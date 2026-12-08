@@ -248,18 +248,7 @@ fn apply_with_waiting(
                     "a turn must begin with a user message".into(),
                 ));
             }
-            let CommandResult::Run(run) = apply(
-                c,
-                &Command::BeginRun {
-                    id: *id,
-                    session_id: *session_id,
-                    branch_id: *branch_id,
-                },
-                now,
-            )?
-            else {
-                unreachable!("begin_run returns a run")
-            };
+            let run = begin_run(c, *id, *session_id, *branch_id, now, true)?;
             apply(
                 c,
                 &Command::AppendNode {
@@ -279,39 +268,14 @@ fn apply_with_waiting(
             id,
             session_id,
             branch_id,
-        } => {
-            let session = writable_session(c, *session_id)?;
-            pi_import::require_executable(c, &session)?;
-            own_branch(c, *session_id, *branch_id)?;
-            if session.active_branch != *branch_id {
-                return Err(StoreError::Conflict(
-                    "run must own the selected branch".into(),
-                ));
-            }
-            if live_run(c, *session_id)?.is_some() {
-                return Err(StoreError::Busy("session already has a live run".into()));
-            }
-            if session_has_unknown(c, *session_id)? {
-                return Err(StoreError::Conflict(
-                    "reconcile unknown tool outcomes before starting another run".into(),
-                ));
-            }
-            unused(c, "runs", &id.to_string())?;
-            let run = Run {
-                id: *id,
-                session_id: *session_id,
-                branch_id: *branch_id,
-                epoch: 1,
-                state: RunState::Running,
-                reason: None,
-                pause_requested: false,
-                pause_reason: None,
-            };
-            c.execute("INSERT INTO runs(id,session_id,branch_id,epoch,state,record) VALUES (?1,?2,?3,?4,?5,?6)",
-                params![id.to_string(), session_id.to_string(), branch_id.to_string(), sql_integer(run.epoch)?, run_state(run.state), json(&run)?])?;
-            emit(c, *session_id, Event::RunChanged(run.clone()), now)?;
-            Ok(CommandResult::Run(run))
-        }
+        } => Ok(CommandResult::Run(begin_run(
+            c,
+            *id,
+            *session_id,
+            *branch_id,
+            now,
+            false,
+        )?)),
         Command::RequestRunPause { lease } | Command::RequestRunStopPause { lease } => {
             let mut run = executing_run(c, *lease, true)?;
             run.pause_requested = true;
@@ -708,6 +672,63 @@ fn apply_with_waiting(
             Ok(CommandResult::Mailbox(cursor))
         }
     }
+}
+
+fn begin_run(
+    c: &Connection,
+    id: RunId,
+    session_id: SessionId,
+    branch_id: BranchId,
+    now: TimestampMs,
+    append_user_message: bool,
+) -> Result<Run> {
+    let session = writable_session(c, session_id)?;
+    let imported = pi_import::require_executable(c, &session)?;
+    if imported && !append_user_message {
+        // Imported tool calls are history. A run must append its own user
+        // turn before the executor can treat a call as pending work.
+        return Err(StoreError::Conflict(
+            "start imported history with a new user turn".into(),
+        ));
+    }
+    own_branch(c, session_id, branch_id)?;
+    if session.active_branch != branch_id {
+        return Err(StoreError::Conflict(
+            "run must own the selected branch".into(),
+        ));
+    }
+    if live_run(c, session_id)?.is_some() {
+        return Err(StoreError::Busy("session already has a live run".into()));
+    }
+    if session_has_unknown(c, session_id)? {
+        return Err(StoreError::Conflict(
+            "reconcile unknown tool outcomes before starting another run".into(),
+        ));
+    }
+    unused(c, "runs", &id.to_string())?;
+    let run = Run {
+        id,
+        session_id,
+        branch_id,
+        epoch: 1,
+        state: RunState::Running,
+        reason: None,
+        pause_requested: false,
+        pause_reason: None,
+    };
+    c.execute(
+        "INSERT INTO runs(id,session_id,branch_id,epoch,state,record) VALUES (?1,?2,?3,?4,?5,?6)",
+        params![
+            id.to_string(),
+            session_id.to_string(),
+            branch_id.to_string(),
+            sql_integer(run.epoch)?,
+            run_state(run.state),
+            json(&run)?
+        ],
+    )?;
+    emit(c, session_id, Event::RunChanged(run.clone()), now)?;
+    Ok(run)
 }
 
 fn validate_name(name: &str, empty_allowed: bool) -> Result<()> {

@@ -64,6 +64,7 @@ pub struct PiImportRevision {
     pub original_session_id: String,
     pub original_parent_session: Option<String>,
     pub source_cwd: Option<String>,
+    pub cwd_override: Option<String>,
     pub original_name: Option<String>,
     pub original_created_at: Option<TimestampMs>,
     pub issue_counts: BTreeMap<String, u64>,
@@ -121,6 +122,12 @@ impl Store {
             });
         }
         if let Some(saved) = digest_revision(&tx, &input)? {
+            if request.cwd_override.is_some() && request.cwd_override != saved.cwd_override {
+                return Err(StoreError::Conflict(
+                    "use explicit environment binding to change an imported working directory"
+                        .into(),
+                ));
+            }
             insert_receipt(&tx, request.command_id, &request_hash, &saved)?;
             tx.commit()?;
             return Ok(PiImportOutcome {
@@ -136,6 +143,11 @@ impl Store {
             ));
         }
         if let Some(latest) = &latest {
+            if request.cwd_override.is_some() {
+                return Err(StoreError::Conflict(
+                    "working directory override applies only to the first import".into(),
+                ));
+            }
             if latest.original_session_id != input.original_session_id
                 || latest.format_version != input.format_version
             {
@@ -270,7 +282,7 @@ impl Store {
     }
 }
 
-pub(super) fn require_executable(connection: &Connection, chat: &Session) -> Result<()> {
+pub(super) fn require_executable(connection: &Connection, chat: &Session) -> Result<bool> {
     if let Some(read_only) = import_restriction(connection, chat.id)? {
         if read_only {
             return Err(StoreError::Conflict(
@@ -282,8 +294,9 @@ pub(super) fn require_executable(connection: &Connection, chat: &Session) -> Res
                 "bind a working directory and environment before running imported history".into(),
             ));
         }
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 pub(super) fn require_editable(connection: &Connection, id: SessionId) -> Result<()> {
@@ -600,6 +613,7 @@ fn publish(
         original_session_id: prepared.original_session_id,
         original_parent_session: prepared.parent_session,
         source_cwd: prepared.source_cwd,
+        cwd_override: request.cwd_override.clone(),
         original_name: prepared.name,
         original_created_at: prepared.created_at,
         issue_counts: prepared.issue_counts,

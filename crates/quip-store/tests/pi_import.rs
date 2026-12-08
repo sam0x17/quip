@@ -339,6 +339,17 @@ fn import_requires_environment_and_read_only_revision_blocks_resume() {
         store.bind_imported_environment(chat.id, 0, "/tmp", env, 73),
         Err(StoreError::Conflict(_))
     ));
+    assert!(
+        matches!(store.execute(&begin, 74), Err(StoreError::Conflict(message)) if message.contains("new user turn"))
+    );
+    let begin = CommandRequest::new(Command::BeginTurn {
+        id: run_id,
+        session_id: first.session_id,
+        branch_id: first.reopened_branch,
+        expected_revision: 0,
+        user_node_id: NodeId::new(),
+        message: Message::text(Role::User, "new user turn"),
+    });
     store.execute(&begin, 74).unwrap();
     let blocked = store.import_pi(&request(Some(1)), prepared("bb", vec![], None, vec![]), 75);
     assert!(matches!(blocked, Err(StoreError::Busy(_))));
@@ -418,4 +429,46 @@ fn import_refuses_cross_branch_edits_and_forged_executable_opaque_history() {
     assert!(store.latest_pi_import(IDENTITY).unwrap().is_none());
     assert_eq!(store.last_event_sequence().unwrap(), 0);
     assert!(store.list_sessions(10).unwrap().is_empty());
+}
+
+#[test]
+fn duplicate_source_cannot_silently_discard_a_new_cwd_override() {
+    let mut store = Store::in_memory().unwrap();
+    let first_request = PiImportRequest {
+        cwd_override: Some("/tmp/original-project".into()),
+        ..request(None)
+    };
+    let make = || prepared("aa", vec![], None, vec![]);
+    let first = store
+        .import_pi(&first_request, make(), 70)
+        .unwrap()
+        .revision;
+    let overwrite = PiImportRequest {
+        cwd_override: Some("/tmp/different-project".into()),
+        ..request(None)
+    };
+    assert!(matches!(
+        store.import_pi(&overwrite, make(), 71),
+        Err(StoreError::Conflict(message)) if message.contains("environment binding")
+    ));
+    assert_eq!(
+        store.get_session(first.session_id).unwrap().cwd,
+        "/tmp/original-project"
+    );
+    assert_eq!(
+        store
+            .import_pi(&request(None), make(), 72)
+            .unwrap()
+            .revision,
+        first
+    );
+    let update = PiImportRequest {
+        cwd_override: Some("/tmp/different-project".into()),
+        ..request(Some(1))
+    };
+    assert!(matches!(
+        store.import_pi(&update, prepared("bb", vec![], None, vec![]), 73),
+        Err(StoreError::Conflict(message)) if message.contains("first import")
+    ));
+    assert_eq!(store.last_event_sequence().unwrap(), first.last_event);
 }
