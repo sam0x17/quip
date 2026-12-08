@@ -777,6 +777,33 @@ fn schema_available(c: &Connection) -> Result<bool> {
     Ok(schema::version(c)? >= schema::GOAL_SCHEMA_VERSION)
 }
 
+pub(super) fn parent_goal(c: &Connection, id: GoalId) -> Result<GoalRecord> {
+    get_goal(c, id)
+}
+
+pub(super) fn goal_for_executor(
+    c: &Connection,
+    id: SessionId,
+    lease: RunLease,
+) -> Result<Option<GoalId>> {
+    Ok(active_goal(c, id)?
+        .filter(|goal| {
+            goal.checkpoint
+                .attempt
+                .is_some_and(|attempt| attempt.lease == lease)
+        })
+        .map(|goal| goal.id))
+}
+
+pub(super) fn blocks_coordination(c: &Connection, id: SessionId) -> Result<bool> {
+    Ok(active_goal(c, id)?.is_some_and(|goal| {
+        matches!(
+            goal.checkpoint.status,
+            GoalStatusKind::Paused | GoalStatusKind::Cancelled
+        )
+    }))
+}
+
 fn slot_name(slot: GoalSlot) -> &'static str {
     match slot {
         GoalSlot::Active => "active",

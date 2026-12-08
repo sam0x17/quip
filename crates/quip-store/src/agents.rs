@@ -1,0 +1,638 @@
+//! Durable delegated session identities, policy snapshots, and lifecycle.
+
+mod mail;
+
+use crate::*;
+use std::num::NonZeroU16;
+
+const MAX_ATTACHMENT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The runtime derives this from the authenticated entry point. It is not a
+/// field the model or client may select in an AgentRequest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum AgentActor {
+    User,
+    Session { id: SessionId, lease: RunLease },
+    Controller,
+}
+
+#[derive(Clone, Debug)]
+pub struct AgentPolicy {
+    pub max_fan_out: NonZeroU16,
+    pub max_depth: NonZeroU16,
+    pub max_pending_mail: NonZeroU16,
+    pub root_permissions: AgentPermissions,
+    pub model: String,
+}
+
+impl AgentPolicy {
+    pub fn new(model: String) -> Self {
+        Self {
+            max_fan_out: NonZeroU16::new(4).unwrap(),
+            max_depth: NonZeroU16::new(2).unwrap(),
+            max_pending_mail: NonZeroU16::new(256).unwrap(),
+            root_permissions: AgentPermissions::FULL,
+            model,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgentExecution {
+    pub outcome: AgentOutcome,
+    pub disposition: CommandDisposition,
+}
+
+impl Store {
+    /// Commit a child or mail operation under the same write reservation as
+    /// ordinary session creation, event publication, and the success receipt.
+    /// A replay never recreates a branch or accepts another mailbox position.
+    pub fn execute_agent(
+        &mut self,
+        request: &AgentRequest,
+        actor: AgentActor,
+        policy: &AgentPolicy,
+        blobs: &BlobStore,
+        now: TimestampMs,
+    ) -> Result<AgentExecution> {
+        let hash = intent_hash(&(actor, &request.command))?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(outcome) = receipt(&tx, request.id, &hash)? {
+            return Ok(AgentExecution {
+                outcome,
+                disposition: CommandDisposition::Replayed,
+            });
+        }
+        sql_integer(now)?;
+        let before = last_sequence(&tx)?;
+        let result = match &request.command {
+            AgentCommand::Spawn(spec) => AgentCommandResult::Agent(Box::new(spawn(
+                &tx,
+                self.path.as_deref(),
+                actor,
+                policy,
+                spec,
+                now,
+            )?)),
+            AgentCommand::Update {
+                id,
+                expected_revision,
+                state,
+                reason,
+                result,
+            } => AgentCommandResult::Agent(Box::new(update(
+                &tx,
+                actor,
+                *id,
+                *expected_revision,
+                Changes {
+                    state: *state,
+                    reason: reason.clone(),
+                    result: result.as_deref().cloned(),
+                },
+                blobs,
+                now,
+            )?)),
+            AgentCommand::SendMail(item) => {
+                let accepted = mail::send(&tx, actor, policy, blobs, item, now)?;
+                let outcome = AgentOutcome {
+                    command_id: request.id,
+                    first_event: accepted.first_event,
+                    last_event: accepted.last_event,
+                    result: AgentCommandResult::Mail(Box::new(accepted.envelope)),
+                };
+                write_receipt(&tx, &hash, &outcome)?;
+                tx.commit()?;
+                return Ok(AgentExecution {
+                    outcome,
+                    disposition: accepted.disposition,
+                });
+            }
+        };
+        let outcome = AgentOutcome {
+            command_id: request.id,
+            first_event: increment(before)?,
+            last_event: last_sequence(&tx)?,
+            result,
+        };
+        write_receipt(&tx, &hash, &outcome)?;
+        tx.commit()?;
+        Ok(AgentExecution {
+            outcome,
+            disposition: CommandDisposition::Applied,
+        })
+    }
+
+    pub fn replay_agent(
+        &self,
+        id: CommandId,
+        command: &AgentCommand,
+        actor: AgentActor,
+    ) -> Result<Option<AgentOutcome>> {
+        receipt(&self.connection, id, &intent_hash(&(actor, command))?)
+    }
+
+    pub fn get_agent(&self, id: AgentId) -> Result<AgentRecord> {
+        find_agent(&self.connection, id)?.ok_or_else(|| missing_agent(id))
+    }
+
+    /// List the parent's direct delegated sessions, including finished ones.
+    pub fn list_agents(
+        &self,
+        parent: SessionId,
+        after: Option<AgentId>,
+        limit: u32,
+    ) -> Result<Vec<AgentRecord>> {
+        query_limit(limit)?;
+        session(&self.connection, parent)?;
+        if !schema_available(&self.connection)? {
+            return Ok(Vec::new());
+        }
+        page_records(
+            &self.connection,
+            "SELECT record FROM agents WHERE parent_id = ?1 AND id > ?2 ORDER BY id LIMIT ?3",
+            params![
+                parent.to_string(),
+                after.map(|id| id.to_string()).unwrap_or_default(),
+                limit
+            ],
+        )
+    }
+}
+
+fn spawn(
+    tx: &rusqlite::Transaction<'_>,
+    path: Option<&Path>,
+    actor: AgentActor,
+    policy: &AgentPolicy,
+    spec: &SpawnAgent,
+    now: TimestampMs,
+) -> Result<AgentRecord> {
+    require_sender(tx, actor, spec.parent_id)?;
+    validate_text(&spec.objective, 65_536, "agent objective")?;
+    let parent = session(tx, spec.parent_id)?;
+    let parent_goal = match actor {
+        AgentActor::Session { lease, .. } => {
+            let running_goal = goals::goal_for_executor(tx, parent.id, lease)?;
+            if spec.parent_goal.is_some() && spec.parent_goal != running_goal {
+                return Err(StoreError::Invalid(
+                    "the parent goal must own the delegating executor".into(),
+                ));
+            }
+            running_goal
+        }
+        _ => spec.parent_goal,
+    };
+    if let Some(goal) = parent_goal {
+        require_parent_goal(tx, parent.id, goal)?;
+    }
+    let registered_parent = find_agent(tx, parent.id)?;
+    let (depth, inherited, model) = match registered_parent.as_ref() {
+        Some(agent) => (
+            agent
+                .depth
+                .checked_add(1)
+                .ok_or_else(|| StoreError::Invalid("agent depth exhausted".into()))?,
+            agent.permissions,
+            agent.model.as_str(),
+        ),
+        None if parent.parent_id.is_none() => (1, policy.root_permissions, policy.model.as_str()),
+        None => {
+            return Err(StoreError::Invalid(
+                "delegation requires a registered parent or a root chat".into(),
+            ));
+        }
+    };
+    if depth > policy.max_depth.get() {
+        return Err(StoreError::Busy(
+            "the configured agent depth limit was reached".into(),
+        ));
+    }
+    if !inherited.spawn
+        || !policy.root_permissions.spawn
+        || !inherited.allows(spec.permissions)
+        || !policy.root_permissions.allows(spec.permissions)
+    {
+        return Err(StoreError::Invalid(
+            "child permissions must be within the parent and root policy".into(),
+        ));
+    }
+    if spec.permissions.shell && spec.permissions.files != AgentFileAccess::ReadWrite {
+        return Err(StoreError::Invalid(
+            "a shell cannot be granted with restricted file access".into(),
+        ));
+    }
+    require_admission(tx, parent.id)?;
+    let cwd = workspace(&parent, spec)?;
+    let model = spec.model.as_deref().unwrap_or(model);
+    validate_text(model, 1_024, "agent model")?;
+    if model != policy.model {
+        return Err(StoreError::Invalid(
+            "agent model must be served by this daemon".into(),
+        ));
+    }
+    let active_schema = schema_available(tx)?;
+    if active_schema {
+        let siblings: u16 = tx.query_row(
+            "SELECT count(*) FROM agents WHERE parent_id = ?1
+             AND state NOT IN ('complete','failed','cancelled')",
+            [parent.id.to_string()],
+            |row| row.get(0),
+        )?;
+        if siblings >= policy.max_fan_out.get() {
+            return Err(StoreError::Busy(
+                "the parent's active agent limit was reached".into(),
+            ));
+        }
+    }
+    commands::apply(
+        tx,
+        &Command::CreateSession {
+            id: spec.id,
+            branch_id: spec.branch_id,
+            parent_id: Some(parent.id),
+            cwd,
+            name: spec.name.clone(),
+            environment: parent.environment,
+        },
+        now,
+    )?;
+    if !active_schema {
+        schema::activate_agents(tx, path)?;
+    }
+    let agent = AgentRecord {
+        id: spec.id,
+        parent_id: parent.id,
+        root_id: parent.root_id,
+        branch_id: spec.branch_id,
+        parent_goal,
+        depth,
+        objective: spec.objective.clone(),
+        model: model.to_owned(),
+        permissions: spec.permissions,
+        workspace: spec.workspace.clone(),
+        state: AgentState::Pending,
+        reason: None,
+        result: None,
+        revision: 1,
+        created_at: now,
+        updated_at: now,
+    };
+    tx.execute(
+        "INSERT INTO agents(id, parent_id, root_id, branch_id, parent_goal, depth, state, revision, record)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', 1, ?7)",
+        params![
+            agent.id.to_string(), agent.parent_id.to_string(), agent.root_id.to_string(),
+            agent.branch_id.to_string(), agent.parent_goal.map(|id| id.to_string()),
+            agent.depth, json(&agent)?,
+        ],
+    )?;
+    emit(
+        tx,
+        parent.id,
+        Event::AgentChanged(Box::new(agent.clone())),
+        now,
+    )?;
+    Ok(agent)
+}
+
+struct Changes {
+    state: AgentState,
+    reason: Option<String>,
+    result: Option<AgentResult>,
+}
+
+fn update(
+    connection: &Connection,
+    actor: AgentActor,
+    id: AgentId,
+    expected_revision: Revision,
+    changes: Changes,
+    blobs: &BlobStore,
+    now: TimestampMs,
+) -> Result<AgentRecord> {
+    let mut child = find_agent(connection, id)?.ok_or_else(|| missing_agent(id))?;
+    if child.revision != expected_revision {
+        return Err(StoreError::Conflict("the agent revision changed".into()));
+    }
+    let Changes {
+        state,
+        reason,
+        result,
+    } = changes;
+    if child.state == state || child.state.is_terminal() {
+        return Err(StoreError::Conflict(
+            "agent state is unchanged or terminal".into(),
+        ));
+    }
+    match actor {
+        AgentActor::Controller if child.state == AgentState::Paused && !state.is_terminal() => {
+            return Err(StoreError::Conflict(
+                "a paused agent needs explicit user resume".into(),
+            ));
+        }
+        AgentActor::Controller if state == AgentState::Running => {
+            require_agent_parent(connection, &child)?;
+            require_executor_stopped(connection, child.id)?;
+        }
+        AgentActor::Controller if state == AgentState::Pending => {
+            return Err(StoreError::Invalid(
+                "only an explicit user resume can requeue an agent".into(),
+            ));
+        }
+        AgentActor::Controller => {}
+        AgentActor::User
+            if matches!(state, AgentState::Paused | AgentState::Cancelled)
+                || (state == AgentState::Pending && child.state == AgentState::Paused) =>
+        {
+            if state == AgentState::Pending {
+                require_agent_parent(connection, &child)?;
+                require_executor_stopped(connection, child.id)?;
+            }
+        }
+        AgentActor::Session { .. }
+            if matches!(state, AgentState::Paused | AgentState::Cancelled) =>
+        {
+            require_sender(connection, actor, child.parent_id)?;
+        }
+        _ => {
+            return Err(StoreError::Invalid(
+                "agent state change is not authorized".into(),
+            ));
+        }
+    }
+    if let Some(text) = &reason {
+        validate_text(text, 4_096, "agent status reason")?;
+    }
+    if let Some(result) = &result {
+        if actor != AgentActor::Controller || !state.is_terminal() {
+            return Err(StoreError::Invalid(
+                "only terminal controller updates can include a result".into(),
+            ));
+        }
+        validate_result(result, blobs)?;
+    }
+    child.state = state;
+    child.reason = reason;
+    child.result = result;
+    child.revision = increment(child.revision)?;
+    child.updated_at = child.updated_at.max(now);
+    connection.execute(
+        "UPDATE agents SET state = ?1, revision = ?2, record = ?3 WHERE id = ?4",
+        params![
+            agent_state(state),
+            sql_integer(child.revision)?,
+            json(&child)?,
+            child.id.to_string()
+        ],
+    )?;
+    emit(
+        connection,
+        child.parent_id,
+        Event::AgentChanged(Box::new(child.clone())),
+        now,
+    )?;
+    Ok(child)
+}
+
+fn workspace(parent: &Session, spec: &SpawnAgent) -> Result<String> {
+    match &spec.workspace {
+        AgentWorkspace::Research => {
+            if spec.permissions.shell || spec.permissions.files == AgentFileAccess::ReadWrite {
+                return Err(StoreError::Invalid(
+                    "research agents cannot modify the shared workspace".into(),
+                ));
+            }
+            Ok(parent.cwd.clone())
+        }
+        AgentWorkspace::Shared => Ok(parent.cwd.clone()),
+        AgentWorkspace::Worktree {
+            directory,
+            branch,
+            base_commit,
+        } => {
+            validate_text(directory, 16_384, "worktree directory")?;
+            validate_text(branch, 1_024, "worktree branch")?;
+            if !Path::new(directory).is_absolute()
+                || directory == &parent.cwd
+                || !git_oid(base_commit)
+            {
+                return Err(StoreError::Invalid(
+                    "invalid prepared worktree assignment".into(),
+                ));
+            }
+            Ok(directory.clone())
+        }
+    }
+}
+
+fn validate_result(result: &AgentResult, blobs: &BlobStore) -> Result<()> {
+    validate_text(&result.summary, 64 * 1024, "agent result summary")?;
+    if result.commit.as_ref().is_some_and(|id| !git_oid(id)) {
+        return Err(StoreError::Invalid(
+            "agent result commit is not a full Git object ID".into(),
+        ));
+    }
+    if result.checks.len() > 128
+        || result.changed_paths.len() > 1_024
+        || result.unresolved.len() > 128
+    {
+        return Err(StoreError::Invalid(
+            "agent result contains too many details".into(),
+        ));
+    }
+    for check in &result.checks {
+        validate_text(&check.command, 16_384, "agent check command")?;
+    }
+    for path in &result.changed_paths {
+        validate_text(path, 4_096, "agent result path")?;
+    }
+    for issue in &result.unresolved {
+        validate_text(issue, 4_096, "agent unresolved issue")?;
+    }
+    validate_record_size(result)?;
+    if let Some(diff) = &result.diff {
+        if diff.byte_length > MAX_ATTACHMENT_BYTES {
+            return Err(StoreError::Invalid(
+                "agent result diff exceeds 64MiB".into(),
+            ));
+        }
+        blobs.open_reader(diff)?;
+    }
+    Ok(())
+}
+
+fn git_oid(value: &str) -> bool {
+    matches!(value.len(), 40 | 64)
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn require_admission(c: &Connection, id: SessionId) -> Result<()> {
+    let mut cursor = Some(id);
+    while let Some(session_id) = cursor {
+        let chat = session(c, session_id)?;
+        if chat.archived || goals::blocks_coordination(c, session_id)? {
+            return Err(StoreError::Busy(
+                "a parent chat is paused, terminal, or archived".into(),
+            ));
+        }
+        if let Some(agent) = find_agent(c, session_id)? {
+            if agent.state == AgentState::Paused || agent.state.is_terminal() {
+                return Err(StoreError::Busy(
+                    "a parent agent is paused or terminal".into(),
+                ));
+            }
+            if let Some(goal) = agent.parent_goal {
+                require_parent_goal(c, agent.parent_id, goal)?;
+            }
+        }
+        cursor = chat.parent_id;
+    }
+    Ok(())
+}
+
+fn require_agent_parent(c: &Connection, child: &AgentRecord) -> Result<()> {
+    if let Some(goal) = child.parent_goal {
+        require_parent_goal(c, child.parent_id, goal)?;
+    }
+    require_admission(c, child.parent_id)
+}
+
+fn require_executor_stopped(c: &Connection, id: SessionId) -> Result<()> {
+    if commands::live_run(c, id)?
+        .is_some_and(|run| matches!(run.state, RunState::Running | RunState::Waiting))
+    {
+        return Err(StoreError::Busy(
+            "the agent's executor must settle first".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn require_parent_goal(c: &Connection, parent: SessionId, goal: GoalId) -> Result<()> {
+    let record = goals::parent_goal(c, goal)?;
+    if record.session_id != parent
+        || record.slot != GoalSlot::Active
+        || record.checkpoint.status.is_terminal()
+    {
+        return Err(StoreError::Conflict(
+            "delegation needs an active goal owned by its parent".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn require_execution(c: &Connection, id: SessionId, branch: BranchId) -> Result<()> {
+    if let Some(child) = find_agent(c, id)? {
+        if child.state != AgentState::Running || child.branch_id != branch {
+            return Err(StoreError::Conflict(
+                "a coordinated agent needs a running assignment on its pinned branch".into(),
+            ));
+        }
+        require_agent_parent(c, &child)?;
+    }
+    Ok(())
+}
+
+fn require_sender(c: &Connection, actor: AgentActor, sender: SessionId) -> Result<()> {
+    match actor {
+        AgentActor::User => Ok(()),
+        AgentActor::Session { id, lease } if id == sender => {
+            let run = commands::executing_run(c, lease, true)?;
+            if run.session_id != sender || run.pause_requested {
+                return Err(StoreError::Conflict(
+                    "agent sender does not own its live executor".into(),
+                ));
+            }
+            require_execution(c, sender, run.branch_id)
+        }
+        _ => Err(StoreError::Invalid("agent sender is not authorized".into())),
+    }
+}
+
+fn validate_text(value: &str, max: usize, field: &str) -> Result<()> {
+    if value.trim().is_empty() || value.len() > max || value.contains('\0') {
+        return Err(StoreError::Invalid(format!(
+            "{field} is empty, too long, or contains NUL"
+        )));
+    }
+    Ok(())
+}
+
+fn missing_agent(id: AgentId) -> StoreError {
+    StoreError::NotFound {
+        kind: "agent",
+        id: id.to_string(),
+    }
+}
+
+fn find_agent(c: &Connection, id: AgentId) -> Result<Option<AgentRecord>> {
+    if !schema_available(c)? {
+        return Ok(None);
+    }
+    let row: Option<String> = c
+        .query_row(
+            "SELECT record FROM agents WHERE id = ?1",
+            [id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    row.map(|value| {
+        check_record(&value)?;
+        Ok(serde_json::from_str(&value)?)
+    })
+    .transpose()
+}
+
+fn schema_available(c: &Connection) -> Result<bool> {
+    Ok(schema::version(c)? >= schema::AGENT_SCHEMA_VERSION)
+}
+
+fn receipt(c: &Connection, id: CommandId, hash: &str) -> Result<Option<AgentOutcome>> {
+    if !schema_available(c)? {
+        return Ok(None);
+    }
+    let row: Option<(String, String)> = c
+        .query_row(
+            "SELECT request_hash, outcome FROM agent_commands WHERE id = ?1",
+            [id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    row.map(|(saved, outcome)| {
+        if saved != hash {
+            return Err(StoreError::Conflict(
+                "agent command identifier already used with another request".into(),
+            ));
+        }
+        check_record(&outcome)?;
+        Ok(serde_json::from_str(&outcome)?)
+    })
+    .transpose()
+}
+
+fn write_receipt(c: &Connection, hash: &str, outcome: &AgentOutcome) -> Result<()> {
+    c.execute(
+        "INSERT INTO agent_commands(id, request_hash, outcome) VALUES (?1, ?2, ?3)",
+        params![outcome.command_id.to_string(), hash, json(outcome)?],
+    )?;
+    Ok(())
+}
+
+fn agent_state(state: AgentState) -> &'static str {
+    match state {
+        AgentState::Pending => "pending",
+        AgentState::Running => "running",
+        AgentState::Waiting => "waiting",
+        AgentState::Paused => "paused",
+        AgentState::Complete => "complete",
+        AgentState::Failed => "failed",
+        AgentState::Cancelled => "cancelled",
+    }
+}
+
+pub(super) use mail::typed_mail_required;

@@ -1,0 +1,751 @@
+use quip_store::{
+    AgentActor, AgentExecution, AgentPolicy, BlobStore, CommandDisposition, GOAL_EVENT_MEDIA_TYPE,
+    GOAL_STATE_MEDIA_TYPE, Store, StoreError,
+};
+use quip_types::*;
+use std::{fs::Permissions, num::NonZeroU16, os::unix::fs::PermissionsExt, path::PathBuf};
+
+struct Fixture {
+    _directory: tempfile::TempDir,
+    path: PathBuf,
+    store: Store,
+    blobs: BlobStore,
+    root: SessionId,
+    branch: BranchId,
+    environment: EnvironmentId,
+    policy: AgentPolicy,
+}
+
+const RESEARCH: AgentPermissions = AgentPermissions {
+    files: AgentFileAccess::Read,
+    shell: false,
+    browser: true,
+    spawn: true,
+};
+
+impl Fixture {
+    fn new() -> Self {
+        let directory = tempfile::Builder::new()
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let path = directory.path().join("journal.sqlite3");
+        let blobs = BlobStore::open(directory.path().join("blobs")).unwrap();
+        let mut store = Store::open(&path).unwrap();
+        let root = SessionId::new();
+        let branch = BranchId::new();
+        let environment = EnvironmentId::new();
+        store
+            .execute(
+                &CommandRequest::new(Command::CreateSession {
+                    id: root,
+                    branch_id: branch,
+                    parent_id: None,
+                    cwd: "/tmp".into(),
+                    name: "Parent chat".into(),
+                    environment: Some(environment),
+                }),
+                1,
+            )
+            .unwrap();
+        Self {
+            _directory: directory,
+            path,
+            store,
+            blobs,
+            root,
+            branch,
+            environment,
+            policy: AgentPolicy::new("fixture-qwen".into()),
+        }
+    }
+
+    fn operation(
+        &mut self,
+        actor: AgentActor,
+        request: &AgentRequest,
+    ) -> quip_store::Result<AgentExecution> {
+        self.store
+            .execute_agent(request, actor, &self.policy, &self.blobs, 2)
+    }
+
+    fn spawn(&mut self, parent: SessionId) -> AgentRecord {
+        let request = child_request(parent);
+        let outcome = self.operation(AgentActor::User, &request).unwrap().outcome;
+        let AgentCommandResult::Agent(agent) = outcome.result else {
+            panic!("expected agent receipt");
+        };
+        *agent
+    }
+
+    fn run(&mut self, session_id: SessionId, branch_id: BranchId) -> RunLease {
+        let receipt = self
+            .store
+            .execute(
+                &CommandRequest::new(Command::BeginRun {
+                    id: RunId::new(),
+                    session_id,
+                    branch_id,
+                }),
+                2,
+            )
+            .unwrap();
+        let CommandResult::Run(run) = receipt.result else {
+            panic!("expected run");
+        };
+        run.lease()
+    }
+
+    fn run_agent(&mut self, agent: &AgentRecord) -> RunLease {
+        self.operation(AgentActor::Controller, &change(agent, AgentState::Running))
+            .unwrap();
+        self.run(agent.id, agent.branch_id)
+    }
+
+    fn reopen(&mut self) {
+        self.store = Store::open(&self.path).unwrap();
+    }
+}
+
+fn child_request(parent: SessionId) -> AgentRequest {
+    AgentRequest {
+        id: CommandId::new(),
+        command: AgentCommand::Spawn(Box::new(SpawnAgent {
+            id: SessionId::new(),
+            parent_id: parent,
+            branch_id: BranchId::new(),
+            parent_goal: None,
+            name: "Research child".into(),
+            objective: "Read the local fixture and summarize the result for me.".into(),
+            model: None,
+            permissions: RESEARCH,
+            workspace: AgentWorkspace::Research,
+        })),
+    }
+}
+
+fn send(
+    from: SessionId,
+    to: SessionId,
+    kind: MailKind,
+    reply_to: Option<MailId>,
+    body: &str,
+) -> AgentRequest {
+    AgentRequest {
+        id: CommandId::new(),
+        command: AgentCommand::SendMail(Box::new(AgentMail {
+            id: MailId::new(),
+            from,
+            to,
+            reply_to,
+            kind,
+            body: body.into(),
+            attachments: Vec::new(),
+        })),
+    }
+}
+
+fn accepted(execution: AgentExecution) -> AgentMailEnvelope {
+    let AgentCommandResult::Mail(mail) = execution.outcome.result else {
+        panic!("expected mail receipt");
+    };
+    *mail
+}
+
+fn change(child: &AgentRecord, state: AgentState) -> AgentRequest {
+    AgentRequest {
+        id: CommandId::new(),
+        command: AgentCommand::Update {
+            id: child.id,
+            expected_revision: child.revision,
+            state,
+            reason: None,
+            result: None,
+        },
+    }
+}
+
+fn version(fixture: &Fixture) -> u32 {
+    rusqlite::Connection::open(&fixture.path)
+        .unwrap()
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap()
+}
+
+#[test]
+fn managed_registration_is_atomic_lazy_and_replays_the_pinned_child() {
+    let mut fixture = Fixture::new();
+    assert_eq!(version(&fixture), 1);
+    assert!(
+        fixture
+            .store
+            .list_agents(fixture.root, None, 10)
+            .unwrap()
+            .is_empty()
+    );
+    let root = fixture.root;
+    let request = child_request(root);
+    let AgentCommand::Spawn(spec) = &request.command else {
+        panic!("expected spawn spec");
+    };
+    let mut invalid = request.clone();
+    let AgentCommand::Spawn(invalid_spec) = &mut invalid.command else {
+        panic!("expected spawn spec");
+    };
+    invalid_spec.branch_id = fixture.branch;
+    assert!(matches!(
+        fixture.operation(AgentActor::User, &invalid),
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(version(&fixture), 1);
+    assert!(fixture.store.get_session(spec.id).is_err());
+    assert!(
+        std::fs::read_dir(fixture.path.parent().unwrap())
+            .unwrap()
+            .all(|entry| !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".pre-v"))
+    );
+    assert!(
+        fixture
+            .store
+            .replay_agent(request.id, &invalid.command, AgentActor::User)
+            .unwrap()
+            .is_none()
+    );
+
+    let lease = fixture.run(root, fixture.branch);
+    let actor = AgentActor::Session { id: root, lease };
+    let created = fixture.operation(actor, &request).unwrap();
+    assert_eq!(created.disposition, CommandDisposition::Applied);
+    assert_eq!(version(&fixture), 4);
+    let child = fixture.store.get_agent(spec.id).unwrap();
+    assert_eq!(child.parent_id, root);
+    assert_eq!(child.root_id, root);
+    assert_eq!(child.depth, 1);
+    assert_eq!(child.branch_id, spec.branch_id);
+    assert_eq!(child.model, fixture.policy.model);
+    assert_eq!(child.permissions, RESEARCH);
+    let session = fixture.store.get_session(child.id).unwrap();
+    assert_eq!(session.parent_id, Some(root));
+    assert_eq!(session.root_id, root);
+    assert_eq!(session.environment, Some(fixture.environment));
+    assert_eq!(session.cwd, "/tmp");
+    assert_eq!(session.active_branch, child.branch_id);
+    let events = fixture
+        .store
+        .read_events(created.outcome.first_event - 1, 10)
+        .unwrap();
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[2].session_id, root);
+    assert!(matches!(&events[2].event, Event::AgentChanged(agent) if **agent == child));
+
+    fixture.reopen();
+    fixture.store.recover_interrupted(4).unwrap();
+    let replay = fixture.operation(actor, &request).unwrap();
+    assert_eq!(replay.disposition, CommandDisposition::Replayed);
+    assert_eq!(replay.outcome, created.outcome);
+    assert_eq!(
+        fixture.store.list_agents(root, None, 10).unwrap(),
+        vec![child]
+    );
+    assert!(matches!(
+        fixture.operation(actor, &child_request(root)),
+        Err(StoreError::Conflict(_))
+    ));
+}
+
+#[test]
+fn active_children_respect_fan_out_depth_and_inherited_permissions() {
+    let mut fixture = Fixture::new();
+    fixture.policy.max_fan_out = NonZeroU16::new(1).unwrap();
+    let root = fixture.root;
+    let child = fixture.spawn(root);
+    assert!(matches!(
+        fixture.operation(AgentActor::User, &child_request(root)),
+        Err(StoreError::Busy(_))
+    ));
+
+    let mut escalated = child_request(child.id);
+    let AgentCommand::Spawn(spec) = &mut escalated.command else {
+        panic!("expected spawn");
+    };
+    spec.permissions = AgentPermissions::FULL;
+    spec.workspace = AgentWorkspace::Shared;
+    assert!(matches!(
+        fixture.operation(AgentActor::User, &escalated),
+        Err(StoreError::Invalid(_))
+    ));
+    let grandchild = fixture.spawn(child.id);
+    assert_eq!(grandchild.depth, 2);
+    assert_eq!(grandchild.root_id, root);
+    assert!(matches!(
+        fixture.operation(AgentActor::User, &child_request(grandchild.id)),
+        Err(StoreError::Busy(_))
+    ));
+
+    fixture
+        .operation(AgentActor::User, &change(&child, AgentState::Paused))
+        .unwrap();
+    assert!(matches!(
+        fixture.operation(
+            AgentActor::Controller,
+            &change(&grandchild, AgentState::Running)
+        ),
+        Err(StoreError::Busy(_))
+    ));
+    let paused = fixture.store.get_agent(child.id).unwrap();
+    assert!(matches!(
+        fixture.operation(
+            AgentActor::Controller,
+            &change(&paused, AgentState::Running)
+        ),
+        Err(StoreError::Conflict(_))
+    ));
+    fixture
+        .operation(AgentActor::User, &change(&paused, AgentState::Pending))
+        .unwrap();
+    fixture
+        .operation(
+            AgentActor::Controller,
+            &change(&grandchild, AgentState::Running),
+        )
+        .unwrap();
+
+    let child = fixture.store.get_agent(child.id).unwrap();
+    let complete = fixture
+        .operation(
+            AgentActor::Controller,
+            &change(&child, AgentState::Complete),
+        )
+        .unwrap();
+    let event = &fixture
+        .store
+        .read_events(complete.outcome.last_event - 1, 1)
+        .unwrap()[0];
+    assert_eq!(event.session_id, root);
+    assert!(matches!(&event.event, Event::AgentChanged(agent)
+        if agent.id == child.id && agent.state == AgentState::Complete && agent.result.is_none()));
+    let replacement = fixture.spawn(root);
+    assert_ne!(child.id, replacement.id);
+}
+
+#[test]
+fn typed_messages_are_correlated_bidirectional_and_deduplicated_after_reopen() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let child = fixture.spawn(root);
+    let child_lease = fixture.run_agent(&child);
+    let parent_lease = fixture.run(root, fixture.branch);
+    let parent = AgentActor::Session {
+        id: root,
+        lease: parent_lease,
+    };
+    let writer = AgentActor::Session {
+        id: child.id,
+        lease: child_lease,
+    };
+    let question = send(
+        child.id,
+        root,
+        MailKind::Question,
+        None,
+        "Should I check the second fixture?",
+    );
+    let accepted_question = accepted(fixture.operation(writer, &question).unwrap());
+    assert_eq!(
+        accepted_question.context.correlation_id,
+        accepted_question.item.mail.id
+    );
+    assert_eq!(accepted_question.context.origin, AgentMailOrigin::Agent);
+    let answer = send(
+        root,
+        child.id,
+        MailKind::Answer,
+        Some(accepted_question.item.mail.id),
+        "Check only the first one.",
+    );
+    let received_answer = accepted(fixture.operation(parent, &answer).unwrap());
+    assert_eq!(
+        received_answer.context.correlation_id,
+        accepted_question.context.correlation_id
+    );
+    assert_eq!(received_answer.item.sequence, 1);
+    let result = send(
+        child.id,
+        root,
+        MailKind::Result,
+        Some(received_answer.item.mail.id),
+        "The first fixture passed.",
+    );
+    let received_result = accepted(fixture.operation(writer, &result).unwrap());
+    assert_eq!(
+        received_result.context.correlation_id,
+        accepted_question.context.correlation_id
+    );
+    assert_eq!(received_result.item.sequence, 2);
+
+    let direct_user = send(
+        root,
+        child.id,
+        MailKind::Update,
+        None,
+        "Keep this note for the report.",
+    );
+    let user = accepted(fixture.operation(AgentActor::User, &direct_user).unwrap());
+    assert_eq!(user.context.origin, AgentMailOrigin::User);
+    assert_eq!(user.item.sequence, 2);
+
+    let cursor_before = fixture.store.last_event_sequence().unwrap();
+    fixture.reopen();
+    let new_receipt_id = AgentRequest {
+        id: CommandId::new(),
+        command: result.command.clone(),
+    };
+    let historical = fixture.operation(writer, &new_receipt_id).unwrap();
+    assert_eq!(historical.disposition, CommandDisposition::Replayed);
+    assert_eq!(accepted(historical), received_result);
+    assert_eq!(fixture.store.last_event_sequence().unwrap(), cursor_before);
+    let inbox = fixture.store.read_agent_inbox(child.id, 0, 10).unwrap();
+    assert_eq!(inbox[0].context.as_ref(), Some(&received_answer.context));
+    assert_eq!(inbox[1].context.as_ref(), Some(&user.context));
+    assert_eq!(fixture.store.mailbox_cursor(child.id).unwrap().consumed, 0);
+
+    assert!(matches!(
+        fixture.operation(
+            writer,
+            &send(child.id, root, MailKind::Redirect, None, "Redirect parent")
+        ),
+        Err(StoreError::Invalid(_))
+    ));
+    assert!(matches!(
+        fixture.operation(
+            parent,
+            &send(
+                root,
+                child.id,
+                MailKind::Answer,
+                Some(user.item.mail.id),
+                "Reply to an update"
+            )
+        ),
+        Err(StoreError::Invalid(_))
+    ));
+    let sibling = fixture.spawn(root);
+    assert!(matches!(
+        fixture.operation(
+            writer,
+            &send(child.id, sibling.id, MailKind::Update, None, "Peer message")
+        ),
+        Err(StoreError::Invalid(_))
+    ));
+}
+
+#[test]
+fn consuming_a_mail_prefix_and_recording_the_turn_are_atomic() {
+    let mut fixture = Fixture::new();
+    fixture.policy.max_pending_mail = NonZeroU16::new(1).unwrap();
+    let root = fixture.root;
+    let child = fixture.spawn(root);
+    let lease = fixture.run_agent(&child);
+    let first = send(
+        root,
+        child.id,
+        MailKind::Update,
+        None,
+        "Include the chosen fixture.",
+    );
+    let first = accepted(fixture.operation(AgentActor::User, &first).unwrap());
+    let later = send(
+        root,
+        child.id,
+        MailKind::Update,
+        None,
+        "Late note for the next turn.",
+    );
+    assert!(matches!(
+        fixture.operation(AgentActor::User, &later),
+        Err(StoreError::Busy(_))
+    ));
+    let append = CommandRequest::new(Command::AppendNode {
+        session_id: child.id,
+        branch_id: child.branch_id,
+        expected_revision: 0,
+        id: NodeId::new(),
+        payload: NodePayload::Message(Message::text(
+            Role::Assistant,
+            "Included the chosen fixture.",
+        )),
+        lease: Some(lease),
+        consume_mail: Some(MailConsumption {
+            expected_consumed: 0,
+            through: first.item.sequence,
+        }),
+    });
+    let before = fixture.store.last_event_sequence().unwrap();
+    assert!(matches!(
+        fixture.store.execute(&append, 5),
+        Err(StoreError::Invalid(_))
+    ));
+    assert_eq!(fixture.store.last_event_sequence().unwrap(), before);
+    assert!(
+        fixture
+            .store
+            .read_branch(child.branch_id, None, 10)
+            .unwrap()
+            .is_empty()
+    );
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::MarkMailDelivered {
+                session_id: child.id,
+                through: first.item.sequence,
+            }),
+            5,
+        )
+        .unwrap();
+    let persisted = fixture.store.execute(&append, 5).unwrap();
+    assert_eq!(persisted.last_event, persisted.first_event + 1);
+    fixture.operation(AgentActor::User, &later).unwrap();
+    fixture.reopen();
+    assert_eq!(fixture.store.execute(&append, 6).unwrap(), persisted);
+    let cursor = fixture.store.mailbox_cursor(child.id).unwrap();
+    assert_eq!(
+        (cursor.accepted, cursor.delivered, cursor.consumed),
+        (2, 1, 1)
+    );
+    let inbox = fixture
+        .store
+        .read_agent_inbox(child.id, cursor.consumed, 10)
+        .unwrap();
+    assert_eq!(inbox[0].item.mail.body, "Late note for the next turn.");
+}
+
+#[test]
+fn paused_child_blocks_new_execution_but_keeps_the_mail_receipt() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let child = fixture.spawn(root);
+    let begin = CommandRequest::new(Command::BeginRun {
+        id: RunId::new(),
+        session_id: child.id,
+        branch_id: child.branch_id,
+    });
+    assert!(matches!(
+        fixture.store.execute(&begin, 2),
+        Err(StoreError::Conflict(_))
+    ));
+    fixture
+        .operation(AgentActor::Controller, &change(&child, AgentState::Running))
+        .unwrap();
+    let alternate = BranchId::new();
+    for command in [
+        Command::ForkBranch {
+            session_id: child.id,
+            id: alternate,
+            from: None,
+        },
+        Command::SelectBranch {
+            session_id: child.id,
+            expected_revision: 0,
+            branch_id: alternate,
+        },
+    ] {
+        fixture
+            .store
+            .execute(&CommandRequest::new(command), 2)
+            .unwrap();
+    }
+    assert!(matches!(
+        fixture.store.execute(
+            &CommandRequest::new(Command::BeginRun {
+                id: RunId::new(),
+                session_id: child.id,
+                branch_id: alternate,
+            }),
+            2
+        ),
+        Err(StoreError::Conflict(_))
+    ));
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::SelectBranch {
+                session_id: child.id,
+                expected_revision: 1,
+                branch_id: child.branch_id,
+            }),
+            2,
+        )
+        .unwrap();
+    let lease = fixture.run(child.id, child.branch_id);
+    let writer = AgentActor::Session {
+        id: child.id,
+        lease,
+    };
+    let mail = send(
+        child.id,
+        root,
+        MailKind::Update,
+        None,
+        "I read the first fixture.",
+    );
+    let receipt = fixture.operation(writer, &mail).unwrap().outcome;
+    let running = fixture.store.get_agent(child.id).unwrap();
+    fixture
+        .operation(AgentActor::User, &change(&running, AgentState::Paused))
+        .unwrap();
+
+    let paused = fixture.store.get_agent(child.id).unwrap();
+    assert!(matches!(
+        fixture.operation(AgentActor::User, &change(&paused, AgentState::Pending)),
+        Err(StoreError::Busy(_))
+    ));
+    let late = send(child.id, root, MailKind::Result, None, "Late result.");
+    assert!(matches!(
+        fixture.operation(writer, &late),
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(fixture.operation(writer, &mail).unwrap().outcome, receipt);
+    let tool = CommandRequest::new(Command::PrepareTool {
+        lease,
+        id: ToolInvocationId::new(),
+        call_id: "another-fixture".into(),
+        name: "read".into(),
+        arguments: serde_json::json!({"path": "/tmp/fixture"}),
+        effect: EffectKind::ReadOnly,
+    });
+    assert!(matches!(
+        fixture.store.execute(&tool, 2),
+        Err(StoreError::Conflict(_))
+    ));
+
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::SetRunState {
+                lease,
+                state: RunState::Cancelled,
+                reason: None,
+            }),
+            2,
+        )
+        .unwrap();
+    fixture
+        .operation(AgentActor::User, &change(&paused, AgentState::Pending))
+        .unwrap();
+    let pending = fixture.store.get_agent(child.id).unwrap();
+    let new_lease = fixture.run_agent(&pending);
+    assert_ne!(lease, new_lease);
+    assert!(matches!(
+        fixture.operation(writer, &late),
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(fixture.store.mailbox_cursor(root).unwrap().accepted, 1);
+}
+
+#[test]
+fn goal_attempt_pins_child_and_cancelled_history_blocks_admission() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let goal = GoalId::new();
+    let state = fixture
+        .blobs
+        .put(b"{}".as_slice(), GOAL_STATE_MEDIA_TYPE, 2)
+        .unwrap();
+    let detail = fixture
+        .blobs
+        .put(b"{}".as_slice(), GOAL_EVENT_MEDIA_TYPE, 2)
+        .unwrap();
+    let checkpoint = GoalCheckpoint {
+        controller_revision: 1,
+        status: GoalStatusKind::Running,
+        wake_at: Some(2),
+        attempt: None,
+        state,
+    };
+    fixture
+        .store
+        .execute_goal_operation(&fixture.blobs, CommandId::new(), &"create", 2, |tx| {
+            tx.create_goal(goal, root, GoalSlot::Active, checkpoint.clone())?;
+            Ok(())
+        })
+        .unwrap();
+    let lease = RunLease {
+        run_id: RunId::new(),
+        epoch: 1,
+    };
+    let branch = fixture.branch;
+    let revision = fixture.store.get_goal(goal).unwrap().revision;
+    let claimed_state = fixture
+        .blobs
+        .put(b"2".as_slice(), GOAL_STATE_MEDIA_TYPE, 1)
+        .unwrap();
+    fixture
+        .store
+        .execute_goal_operation(&fixture.blobs, CommandId::new(), &"claim", 2, |tx| {
+            tx.execute_command(&CommandRequest::new(Command::BeginRun {
+                id: lease.run_id,
+                session_id: root,
+                branch_id: branch,
+            }))?;
+            tx.checkpoint_goal(
+                goal,
+                revision,
+                GoalCheckpoint {
+                    controller_revision: 2,
+                    state: claimed_state,
+                    wake_at: None,
+                    attempt: Some(GoalAttempt { item: 1, lease }),
+                    status: GoalStatusKind::Running,
+                },
+                detail.clone(),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let actor = AgentActor::Session { id: root, lease };
+    let operation = fixture.operation(actor, &child_request(root)).unwrap();
+    let AgentCommandResult::Agent(child) = operation.outcome.result else {
+        panic!("expected agent receipt");
+    };
+    assert_eq!(child.parent_goal, Some(goal));
+
+    let revision = fixture.store.get_goal(goal).unwrap().revision;
+    let cancelled_state = fixture
+        .blobs
+        .put(b"3".as_slice(), GOAL_STATE_MEDIA_TYPE, 1)
+        .unwrap();
+    fixture
+        .store
+        .execute_goal_operation(&fixture.blobs, CommandId::new(), &"cancel", 2, |tx| {
+            tx.execute_command(&CommandRequest::new(Command::SetRunState {
+                lease,
+                state: RunState::Cancelled,
+                reason: None,
+            }))?;
+            tx.checkpoint_goal(
+                goal,
+                revision,
+                GoalCheckpoint {
+                    controller_revision: 3,
+                    state: cancelled_state,
+                    status: GoalStatusKind::Cancelled,
+                    wake_at: None,
+                    attempt: None,
+                },
+                detail,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(fixture.store.active_goal(root).unwrap().is_none());
+    assert!(matches!(
+        fixture.operation(AgentActor::Controller, &change(&child, AgentState::Running)),
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(fixture.spawn(root).parent_goal, None);
+}
