@@ -2,6 +2,8 @@ pub mod browser;
 mod common;
 mod files;
 mod gate;
+#[cfg(feature = "mcp")]
+pub mod mcp;
 mod search;
 mod shell;
 

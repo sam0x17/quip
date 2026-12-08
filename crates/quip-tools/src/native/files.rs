@@ -222,7 +222,7 @@ impl Read for CheckedReader<'_> {
     }
 }
 
-fn image_type(header: &[u8]) -> Option<&'static str> {
+pub(super) fn image_type(header: &[u8]) -> Option<&'static str> {
     if header.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("image/png")
     } else if header.starts_with(b"\xff\xd8\xff") {
