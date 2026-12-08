@@ -26,7 +26,9 @@ quip --print 'Inspect the failing tests'
 quip --json 'Inspect the failing tests'
 ```
 
-Inside a chat, use `/rename`, `/tree`, `/fork`, and `/clone` to manage its history. Use `/goal` to start or inspect ongoing work and `/agents` to see delegated tasks or send a reply. Coding agents use separate Git worktrees by default. While a turn runs, Enter steers after its current tool group, Alt+Enter queues a follow-up, and Alt+Up brings queued text back into the editor. Use `/copy` to copy the last assistant reply. Double Ctrl-C detaches the terminal.
+Inside a chat, use `/rename`, `/tree`, `/fork`, and `/clone` to manage its history. Use `/goal` to start or inspect ongoing work and `/agents` to see delegated tasks or send a reply. Coding agents use separate Git worktrees by default. While a turn runs, Enter steers after its current tool group, Alt+Enter queues a follow-up, and Alt+Up brings queued text back into the editor. Use Ctrl-X or `/copy` to copy the last assistant reply. Double Ctrl-C detaches the terminal. Type `/hotkeys` for the keyboard shortcuts.
+
+Quip compacts context automatically as a chat fills up. In an idle chat, use `/compact` to summarize older messages now. You can tell it what to preserve, for example `/compact keep the failing tests and the attempted fixes`. The original messages and tool results stay in the transcript.
 
 The development daemon also runs on x86_64 Linux with an existing Qwen-compatible endpoint. The macOS migration command supports explicit qwen-pi service cutover and rollback. Managed NVIDIA inference and the remaining Pi interface controls are under development. [Development guide](docs/development.md) · [Implementation progress](docs/progress.md) · [Reviewed plan](docs/implementation-plan.md)
 

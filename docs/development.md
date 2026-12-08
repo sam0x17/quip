@@ -406,9 +406,12 @@ reference. Full text remains stored for model replay and print output.
 | Control | Behavior |
 | --- | --- |
 | Enter | Submit the draft or select a picker row |
-| Alt-Enter or Ctrl-J | Insert a newline |
+| Shift-Enter or Ctrl-J | Insert a newline |
+| Alt-Enter | Queue a follow-up during a turn |
 | Ctrl-G | Edit the draft in your external editor |
-| Alt-Up / Alt-Down | Navigate input history |
+| Ctrl-X | Copy the last assistant reply on the active branch |
+| Up / Down | Move through the draft or browse input history |
+| Alt-Up | Restore queued messages to the editor |
 | Tab | Complete a slash command |
 | Ctrl-T / Ctrl-O | Toggle reasoning / tool display |
 | Page Up / Page Down | Scroll the transcript |
@@ -425,7 +428,8 @@ returns the text to the draft for review before submission.
 You can also supply the name inline with `/rename NAME`. Use `/copy` to copy
 the last assistant reply on the active branch, including its full stored text.
 
-Available commands also include `/help`, `/settings`, `/goal`, `/tree`,
+`/hotkeys` and `/help` show the keyboard shortcuts in the transcript.
+Available commands also include `/settings`, `/goal`, `/tree`,
 `/fork`, `/clone`, `/new`,
 `/resume [ID]`, `/pause`, `/run-resume`, `/session`, `/older`, `/latest`, and
 `/quit`. `/run-resume` retries an unfinished turn after its blockers are resolved.
