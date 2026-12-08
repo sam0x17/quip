@@ -2,11 +2,19 @@
 
 A local coding agent written in Rust, with a Pi-inspired terminal interface and daemon-owned sessions.
 
-Implementation is underway following three Claude Fable Max cold reads and follow-up verification of the [plan](docs/implementation-plan.md). See the [review history](docs/reviews/README.md) and [implementation progress](docs/progress.md).
+The daemon runs chats and goals after you close the terminal. Quip includes file, search and shell tools, a per-chat Lightpanda browser, configurable MCP servers, automatic context compaction, and on-demand loading of installed Codex and Claude skills.
 
-The development build connects to an existing Qwen-compatible endpoint. Run the daemon in the foreground or register it as a user service. It includes interactive chat, a cross-project resume picker, print and JSONL modes, native file/search/shell tools, automatic context compaction, and lazy loading of installed Codex and Claude skills. Chats keep their history and captured environment. Closing a client leaves its accepted work running in the daemon.
+## Run on a Mac
 
-With the development daemon already running:
+From a checkout on Apple Silicon with macOS 15 or later and at least 96 GiB of unified memory, install the development build and start its user service.
+
+```sh
+cargo install --locked --path crates/quip-cli && quip setup
+```
+
+Setup defaults to the 8-bit abliterated Qwen4 model. The download is about 62 GB. Quip can reuse verified qwen-pi weights at their existing location. The daemon loads the model on demand and unloads it after the configured idle timeout. Run `quip doctor` to check the installation.
+
+## Chat
 
 ```sh
 quip                         # New interactive chat in this directory
@@ -17,12 +25,12 @@ quip --print 'Inspect the failing tests'
 quip --json 'Inspect the failing tests'
 ```
 
-Use the built binary's path if it is not on `PATH`. See the development instructions for building, configuring settings, installing the user service, and using terminal and print modes. [Development instructions](docs/development.md)
+Inside a chat, use `/rename`, `/tree`, `/fork`, and `/clone` to manage its history. Use `/goal` to start or inspect ongoing work. Double Ctrl-C detaches the terminal.
 
-The workspace targets Apple Silicon macOS and x86_64 Linux. The remaining release work includes one-command setup, managed model loading and unloading, the `/settings` panel, goals, coordinated subagents, MCP/Lightpanda, migration, and backend qualification on both platforms.
+The development daemon also runs on x86_64 Linux with an existing Qwen-compatible endpoint. Managed NVIDIA inference, coordinated subagents, and the remaining Pi interface and migration workflows are under development. [Development guide](docs/development.md) · [Implementation progress](docs/progress.md) · [Reviewed plan](docs/implementation-plan.md)
 
-The plan retains oMLX and Lightpanda as external engines while moving all harness logic into Rust. The narrowly scoped oMLX compatibility patch remains necessary until upstream fixes the known Qwen4 cache leak.
+Quip uses oMLX and Lightpanda as external engines. Its pinned oMLX patch fixes a Qwen4 prefill cache leak.
 
-Author: [sam0x17](https://github.com/sam0x17). MIT licensed. All eight packages have publication disabled; no crates.io release is authorized.
+MIT licensed. The crate author is [sam0x17](https://github.com/sam0x17).
 
 The workspace pins Rust 1.100.0 and supports a minimum of Rust 1.89.

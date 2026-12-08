@@ -24,7 +24,7 @@ use settings_cli::SettingsAction;
     name = "quip",
     version,
     about = "Local agent runtime (development build)",
-    long_about = "Local coding agent with a persistent daemon. Open a terminal chat, resume an existing session, or use --print for a single response. The daemon must already be running; managed inference installation is still in development.",
+    long_about = "Local coding agent with a persistent daemon. Open a terminal chat, resume an existing session, or use --print for a single response. Run quip setup on a supported Mac to install the model and start the daemon. Use quip doctor to check the installation.",
     subcommand_precedence_over_arg = true
 )]
 struct Arguments {
