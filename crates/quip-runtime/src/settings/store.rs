@@ -71,7 +71,7 @@ impl SettingsStore {
     }
 
     /// Hold this guard through model selection and download, including an override write.
-    pub fn lock_model_download(&self, model: &str) -> SettingsResult<impl Drop> {
+    pub fn lock_model_download(&self, model: &str) -> SettingsResult<impl Drop + use<>> {
         if quip_models::catalog::catalog_entry(model).is_none() {
             return Err(SettingsError::Invalid("unknown model in model storage"));
         }

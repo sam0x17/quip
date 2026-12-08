@@ -125,12 +125,18 @@ reject concurrent changes to the underlying file. Saved settings apply when the
 daemon next starts. The custom prompt is limited to 64 KiB and is applied to
 existing chats when their next execution begins.
 
-In chat, `/settings` edits the system prompt and global skill discovery. The
-model catalog is visible in the panel. Choosing catalog weights and setting
-the resident instance count and unload timeout require managed inference.
-The panel saves settings before attempting a normal
-service restart. If a turn is active, reopen the panel to retry application
-after it finishes. Foreground daemons apply saved changes on restart.
+In chat, `/settings` edits the system prompt and global skill discovery. With
+managed oMLX, it also selects the model, sets the RAM-limited instance count,
+and sets the idle unload interval in seconds. Use `0` to keep models loaded
+while the daemon runs. If a model still needs weights, run the
+`quip model download` command shown in the panel and retry.
+
+Managed edits use the setup transaction. If active work prevents the service
+from stopping, the draft stays open so you can retry. If the new service
+fails to start, Quip restores the prior settings and service. Foreground
+daemons apply saved changes on restart. External inference uses its own model
+alias, instance count, and unload policy. Select a catalog entry for the
+command to switch to managed oMLX.
 
 `quip doctor` checks local setup and prints the saved settings revision,
 the revision loaded by the daemon, service and socket status, and the

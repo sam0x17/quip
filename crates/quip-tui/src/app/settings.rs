@@ -27,7 +27,7 @@ const EDIT_HINT: &[(&str, &str)] = &[
 ];
 const INPUT_HINT: &[(&str, &str)] = &[("enter", "submit"), ("escape/ctrl+c", "cancel")];
 const MODEL_TITLE: &str = "Model for all Quip agents";
-const INSTANCE_TITLE: &str = "Separate model copies in RAM; each copy needs its own memory budget";
+const INSTANCE_TITLE: &str = "Separate model copies in RAM";
 const IDLE_TITLE: &str = "Idle seconds before unloading (0 keeps models loaded)";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,7 +209,9 @@ impl Modal {
                 2 if self.draft.managed_omlx.is_some() => self.edit(Field::IdleTimeout),
                 2 => self.show(Mode::Unavailable(
                     IDLE_TITLE,
-                    "Idle unloading is controlled by the external inference backend.",
+                    self.unmanaged_hint(
+                        "Idle unloading is controlled by the external inference backend.",
+                    ),
                 )),
                 3 if self.draft.lightpanda.is_some() => {
                     self.show(Mode::Toggle(BooleanSetting::Lightpanda))
@@ -236,8 +238,10 @@ impl Modal {
                 self.edit(Field::ModelAlias);
             }
             Mode::Model => {
-                self.error =
-                    Some("Selecting catalog weights requires a managed inference backend.".into());
+                let model = self.models[self.selected].id;
+                self.error = Some(format!(
+                    "On Apple Silicon, run `quip setup --model {model}` to activate managed oMLX."
+                ));
             }
             Mode::Instances => {
                 let mut candidate = self.draft.clone();
@@ -284,7 +288,9 @@ impl Modal {
         let mode = match (self.draft.managed_omlx.is_some(), self.max_instances) {
             (false, _) => Mode::Unavailable(
                 INSTANCE_TITLE,
-                "Separate model copies are controlled by the external inference backend.",
+                self.unmanaged_hint(
+                    "Separate model copies are controlled by the external inference backend.",
+                ),
             ),
             (true, None) => Mode::Unavailable(
                 INSTANCE_TITLE,
@@ -384,6 +390,14 @@ impl Modal {
             .or(self.external_alias.as_deref())
     }
 
+    fn unmanaged_hint(&self, external: &'static str) -> &'static str {
+        if self.model_alias().is_some() {
+            external
+        } else {
+            "Set up managed oMLX from the model picker first."
+        }
+    }
+
     fn edit_external_alias(&self) -> bool {
         self.draft.managed_omlx.is_none() && self.draft.model_alias.is_some()
     }
@@ -393,21 +407,21 @@ impl Modal {
     }
 
     fn model_options(&self) -> Vec<String> {
-        let model = if self.draft.managed_omlx.is_some() {
-            self.original.model_alias.as_deref()
-        } else {
-            self.model_alias()
-        };
         let mut options: Vec<_> = self
             .models
             .iter()
             .map(|entry| {
-                let current = if model == Some(entry.id) {
-                    " (current)"
+                if self.draft.managed_omlx.is_none() {
+                    return format!("Set up {}", entry.name);
+                }
+                let suffix = if self.original.model_alias.as_deref() == Some(entry.id) {
+                    " (saved)"
+                } else if self.draft.model_alias.as_deref() == Some(entry.id) {
+                    " (selected)"
                 } else {
                     ""
                 };
-                format!("{}{current}", entry.name)
+                format!("{}{suffix}", entry.name)
             })
             .collect();
         if self.edit_external_alias() {
@@ -419,11 +433,23 @@ impl Modal {
     fn main_options(&self) -> Vec<String> {
         let dirty = self.original != self.draft;
         let model = self.model_alias().unwrap_or("none");
-        let display_model = self
-            .models
-            .iter()
-            .find(|entry| entry.id == model)
-            .map_or(model, |entry| entry.name);
+        let model_label = if self.draft.managed_omlx.is_some() {
+            let name = self
+                .models
+                .iter()
+                .find(|entry| entry.id == model)
+                .map_or(model, |entry| entry.name);
+            format!("Model: {name}")
+        } else if self.model_alias().is_some() {
+            let active = self
+                .external_alias
+                .as_deref()
+                .filter(|running| *running != model)
+                .map_or_else(String::new, |running| format!(" (running: {running})"));
+            format!("External model: {model}{active}")
+        } else {
+            "Model: none".into()
+        };
         let prompt = &self.draft.system_prompt;
         let prompt = if prompt.is_empty() {
             "none".into()
@@ -449,10 +475,17 @@ impl Modal {
                 };
                 (format!("{} (RAM limit {limit})", managed.instances), idle)
             }
-            None => ("external backend".into(), "external backend".into()),
+            None => {
+                let value = if self.model_alias().is_some() {
+                    "external backend"
+                } else {
+                    "requires managed oMLX"
+                };
+                (value.into(), value.into())
+            }
         };
         vec![
-            format!("Model: {display_model}"),
+            model_label,
             format!("Separate model instances: {instances}"),
             format!("Unload after idle: {idle}"),
             self.draft.lightpanda.map_or_else(
@@ -528,7 +561,13 @@ impl Modal {
                         Mode::Model => {
                             push_text(
                                 &mut rows,
-                                MODEL_TITLE,
+                                if self.draft.managed_omlx.is_some() {
+                                    MODEL_TITLE
+                                } else if self.model_alias().is_some() {
+                                    "External model and managed oMLX setup"
+                                } else {
+                                    "Managed oMLX setup"
+                                },
                                 " ",
                                 width,
                                 accent.add_modifier(Modifier::BOLD),
@@ -850,14 +889,20 @@ mod tests {
         assert_eq!(text[0], "");
         assert_eq!(text[1], " Quip settings");
         assert_eq!(text[2], " /quip-test-config/settings.toml");
-        assert_eq!(text[4], " → Model: local-qwen4");
+        assert_eq!(text[4], " → External model: local-qwen4");
         assert_eq!(text[14], "  (1/11)");
         assert_eq!(text[16], " ↑↓ navigate  enter select  escape/ctrl+c cancel");
         select(&mut modal, 0);
         assert_eq!(modal.model_options().len(), 3);
         modal.key(key(KeyCode::Enter));
         assert!(modal.draft == host.initial);
-        assert!(modal.error.is_some());
+        assert!(
+            modal
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("quip setup --model qwen4-abliterated")
+        );
         assert_eq!(modal.key(key(KeyCode::Esc)), Effect::Stay);
         assert_eq!(modal.key(key(KeyCode::Esc)), Effect::Close);
     }
@@ -881,10 +926,11 @@ mod tests {
 
         select(&mut modal, 0);
         assert_eq!(modal.model_options().len(), 2);
-        assert!(modal.model_options()[0].ends_with(" (current)"));
+        assert!(modal.model_options()[0].ends_with(" (saved)"));
         select(&mut modal, 1);
         assert_eq!(modal.draft.model_alias.as_deref(), Some("qwen4-standard"));
-        assert!(modal.model_options()[0].ends_with(" (current)"));
+        assert!(modal.model_options()[0].ends_with(" (saved)"));
+        assert!(modal.model_options()[1].ends_with(" (selected)"));
 
         select(&mut modal, 1);
         let (rows, _) = modal.rows(100, 32, Style::default(), Style::default());

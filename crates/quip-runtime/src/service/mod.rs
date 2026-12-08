@@ -53,6 +53,8 @@ pub enum ServiceError {
     },
     #[error("service lifecycle request failed: {0}")]
     Lifecycle(String),
+    #[error("the previous settings and service were restored after activation failed: {0}")]
+    SettingsRestored(String),
     #[error("service operation requires recovery: {0}")]
     Degraded(String),
 }
