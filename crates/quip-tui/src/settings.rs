@@ -10,6 +10,7 @@ use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc};
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Draft {
     pub model_alias: Option<String>,
+    pub lightpanda: Option<bool>,
     pub system_prompt: String,
     pub skills_enabled: bool,
     pub codex_skills: bool,

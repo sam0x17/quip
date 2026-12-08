@@ -57,12 +57,13 @@ enum Mode {
     Main,
     Model,
     Unavailable(&'static str, &'static str),
-    Toggle(Skill),
+    Toggle(BooleanSetting),
     Edit(Box<Edit>),
 }
 
 #[derive(Clone, Copy)]
-enum Skill {
+enum BooleanSetting {
+    Lightpanda,
     Codex,
     Claude,
 }
@@ -194,13 +195,16 @@ impl Modal {
                     "Idle seconds before unloading (0 keeps models loaded)",
                     "Idle unloading is controlled by the external inference backend.",
                 )),
+                3 if self.draft.lightpanda.is_some() => {
+                    self.show(Mode::Toggle(BooleanSetting::Lightpanda))
+                }
                 3 => self.show(Mode::Unavailable(
                     "Enable Lightpanda web search and browsing",
-                    "Lightpanda is unavailable in this build.",
+                    "Configure the Lightpanda executable in settings.toml.",
                 )),
                 4 => self.edit(Field::Prompt),
-                5 => self.show(Mode::Toggle(Skill::Codex)),
-                6 => self.show(Mode::Toggle(Skill::Claude)),
+                5 => self.show(Mode::Toggle(BooleanSetting::Codex)),
+                6 => self.show(Mode::Toggle(BooleanSetting::Claude)),
                 7 => self.edit(Field::Directories),
                 8 => self.save(),
                 9 => return Effect::Appearance,
@@ -212,11 +216,12 @@ impl Modal {
                 self.error =
                     Some("Selecting catalog weights requires a managed inference backend.".into());
             }
-            Mode::Toggle(skill) => {
+            Mode::Toggle(setting) => {
                 let enabled = self.selected == 0;
-                match skill {
-                    Skill::Codex => self.draft.codex_skills = enabled,
-                    Skill::Claude => self.draft.claude_skills = enabled,
+                match setting {
+                    BooleanSetting::Lightpanda => self.draft.lightpanda = Some(enabled),
+                    BooleanSetting::Codex => self.draft.codex_skills = enabled,
+                    BooleanSetting::Claude => self.draft.claude_skills = enabled,
                 }
                 self.show(Mode::Main);
             }
@@ -352,7 +357,10 @@ impl Modal {
             format!("Model: {display_model}"),
             "Separate model instances: external backend".into(),
             "Unload after idle: external backend".into(),
-            "Lightpanda: unavailable".into(),
+            self.draft.lightpanda.map_or_else(
+                || "Lightpanda: not configured".into(),
+                |value| format!("Lightpanda: {}", if value { "enabled" } else { "disabled" }),
+            ),
             format!("System prompt additions: {prompt}"),
             format!("Codex skills: {}", enabled(self.draft.codex_skills)),
             format!("Claude skills: {}", enabled(self.draft.claude_skills)),
@@ -429,12 +437,15 @@ impl Modal {
                             );
                             self.model_options()
                         }
-                        Mode::Toggle(skill) => {
-                            let title = match skill {
-                                Skill::Codex => {
+                        Mode::Toggle(setting) => {
+                            let title = match setting {
+                                BooleanSetting::Lightpanda => {
+                                    "Enable Lightpanda web search and browsing"
+                                }
+                                BooleanSetting::Codex => {
                                     "Discover global Codex skills; full instructions load only when used"
                                 }
-                                Skill::Claude => {
+                                BooleanSetting::Claude => {
                                     "Discover global Claude skills; full instructions load only when used"
                                 }
                             };
@@ -751,6 +762,23 @@ mod tests {
         assert!(!modal.draft.codex_skills);
         assert!(host.session.saved.lock().unwrap().is_empty());
         assert_eq!(modal.key(key(KeyCode::Esc)), Effect::Close);
+    }
+
+    #[test]
+    fn configured_lightpanda_can_be_disabled_in_the_draft() {
+        let (_, mut modal) = fixture(false);
+        modal.original.lightpanda = Some(true);
+        modal.draft.lightpanda = Some(true);
+        select(&mut modal, 3);
+        assert!(matches!(
+            modal.mode,
+            Mode::Toggle(BooleanSetting::Lightpanda)
+        ));
+        modal.key(key(KeyCode::Down));
+        modal.key(key(KeyCode::Enter));
+        assert_eq!(modal.draft.lightpanda, Some(false));
+        assert_eq!(modal.main_options()[3], "Lightpanda: disabled");
+        assert_eq!(modal.original.lightpanda, Some(true));
     }
 
     #[tokio::test]

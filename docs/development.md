@@ -148,9 +148,10 @@ Use `--install-path` for a development installation outside
 
 Set `lightpanda_executable` at the top level of `~/.quip/settings.toml` to the
 absolute path of a verified Lightpanda 1.0.7 binary. Start the daemon with this
-configuration. `lightpanda` defaults to `true`. Save `lightpanda = false` to
-refuse new browser calls immediately. The next inference request drops their
-tool definitions when the current tool group finishes.
+configuration. `lightpanda` defaults to `true`. Disable it in `/settings` or
+save `lightpanda = false` to refuse new browser calls immediately. The next
+inference request drops their tool definitions when the current tool group
+finishes. A browser-only toggle needs no daemon restart.
 
 One browser belongs to each chat. Detaching leaves the browser available to
 ongoing work. At idle expiration, or when the daemon stops, Quip closes the

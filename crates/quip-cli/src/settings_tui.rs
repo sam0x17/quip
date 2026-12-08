@@ -25,6 +25,10 @@ impl Source for SettingsSource {
                 ExecutionSettings::ExternalQwen(external) => Some(external.model.clone()),
                 ExecutionSettings::JournalOnly => None,
             },
+            lightpanda: original
+                .lightpanda_executable
+                .as_ref()
+                .map(|_| original.lightpanda),
             system_prompt: original.system_prompt.clone(),
             skills_enabled: original.skills.enabled,
             codex_skills: original.skills.codex,
@@ -69,6 +73,14 @@ impl Session for EditSession {
                 .as_ref()
                 .map(|draft| self.candidate(draft))
                 .transpose()?;
+            let only_lightpanda = settings.as_ref().is_some_and(|candidate| {
+                candidate.lightpanda != self.original.lightpanda
+                    && *candidate
+                        == Settings {
+                            lightpanda: candidate.lightpanda,
+                            ..self.original.clone()
+                        }
+            });
             let store = self.store.clone();
             let stamp = self.stamp.clone();
             let snapshot = tokio::task::spawn_blocking(move || match (stamp, settings) {
@@ -86,6 +98,12 @@ impl Session for EditSession {
             .await
             .map_err(|error| error.to_string())?
             .map_err(|error| error.to_string())?;
+            if only_lightpanda {
+                return Ok(Applied {
+                    message: "Lightpanda setting saved.".into(),
+                    profile: None,
+                });
+            }
             Ok(self.apply(&snapshot).await)
         })
     }
@@ -100,6 +118,12 @@ impl EditSession {
             }
             (ExecutionSettings::JournalOnly, None) => {}
             _ => return Err("The model alias requires an external inference backend.".into()),
+        }
+        if let Some(enabled) = draft.lightpanda {
+            if settings.lightpanda_executable.is_none() {
+                return Err("Configure the Lightpanda executable before enabling it.".into());
+            }
+            settings.lightpanda = enabled;
         }
         settings.system_prompt.clone_from(&draft.system_prompt);
         settings.skills.codex = draft.codex_skills;
@@ -196,6 +220,30 @@ async fn connect(paths: &RuntimePaths) -> Result<(Client, LifecycleStatus), Stri
 mod tests {
     use super::*;
     use quip_runtime::{AuthReference, ExternalQwenSettings};
+
+    #[tokio::test]
+    async fn browser_only_edit_saves_without_service_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        store
+            .initialize(Settings {
+                lightpanda_executable: Some("/bin/true".into()),
+                ..Settings::default()
+            })
+            .unwrap();
+        let Snapshot {
+            mut draft, session, ..
+        } = SettingsSource.open(&paths).unwrap();
+        assert_eq!(draft.lightpanda, Some(true));
+        draft.lightpanda = Some(false);
+        let result = session.save(Some(draft)).await.unwrap();
+        assert_eq!(result.message, "Lightpanda setting saved.");
+        let saved = store.load().unwrap().settings;
+        assert!(!saved.lightpanda);
+        assert_eq!(saved.lightpanda_executable, Some("/bin/true".into()));
+    }
 
     #[tokio::test]
     async fn interactive_save_preserves_other_settings_and_detects_a_conflict() {
