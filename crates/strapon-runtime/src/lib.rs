@@ -29,6 +29,8 @@ pub mod service;
 pub mod settings;
 #[cfg(feature = "server")]
 mod state;
+#[cfg(feature = "server")]
+pub mod update_queue;
 
 #[cfg(feature = "client")]
 pub use client::{Client, proxy_rpc};

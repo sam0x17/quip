@@ -1,7 +1,7 @@
 //! Persisted, externally managed execution configuration. Changing this file
 //! changes desired configuration; activation is recorded separately at startup.
 
-mod filesystem;
+pub(crate) mod filesystem;
 mod store;
 pub use store::SettingsStore;
 

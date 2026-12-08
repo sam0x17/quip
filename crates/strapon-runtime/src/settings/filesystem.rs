@@ -16,13 +16,13 @@ const READ_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::NONBLOCK);
 
 /// All children are accessed relative to this descriptor, including renames.
-pub(super) struct Directory {
+pub(crate) struct Directory {
     file: File,
     path: PathBuf,
 }
 
 impl Directory {
-    pub(super) fn open(path: &Path) -> SettingsResult<Option<Self>> {
+    pub(crate) fn open(path: &Path) -> SettingsResult<Option<Self>> {
         let file = match rustix::fs::open(path, READ_FLAGS | OFlags::DIRECTORY, Mode::empty()) {
             Ok(fd) => File::from(fd),
             Err(rustix::io::Errno::NOENT) => return Ok(None),
@@ -105,7 +105,7 @@ impl Directory {
         })
     }
 
-    pub(super) fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 
@@ -119,7 +119,7 @@ impl Directory {
         Ok(())
     }
 
-    pub(super) fn read(&self, name: &str, max: usize) -> SettingsResult<Option<Vec<u8>>> {
+    pub(crate) fn read(&self, name: &str, max: usize) -> SettingsResult<Option<Vec<u8>>> {
         self.check()?;
         check_name(name)?;
         let file = match rustix::fs::openat(&self.file, name, READ_FLAGS, Mode::empty()) {
@@ -132,6 +132,18 @@ impl Directory {
 
     /// The returned descriptor owns the advisory lock until it is dropped.
     pub(super) fn lock(&self, name: &str) -> SettingsResult<File> {
+        self.lock_with(name, fs2::FileExt::lock_exclusive)
+    }
+
+    pub(crate) fn try_lock(&self, name: &str) -> SettingsResult<File> {
+        self.lock_with(name, fs2::FileExt::try_lock_exclusive)
+    }
+
+    fn lock_with(
+        &self,
+        name: &str,
+        acquire: impl FnOnce(&File) -> io::Result<()>,
+    ) -> SettingsResult<File> {
         self.check()?;
         check_name(name)?;
         let mut file = File::from(
@@ -148,7 +160,7 @@ impl Directory {
             .map_err(io::Error::from)?,
         );
         check_private(&file.metadata()?, false)?;
-        fs2::FileExt::lock_exclusive(&file)?;
+        acquire(&file)?;
         self.check()?;
         let current = File::from(
             rustix::fs::openat(&self.file, name, READ_FLAGS, Mode::empty())
@@ -174,7 +186,7 @@ impl Directory {
         Ok(file)
     }
 
-    pub(super) fn write(
+    pub(crate) fn write(
         &self,
         name: &str,
         bytes: &[u8],
