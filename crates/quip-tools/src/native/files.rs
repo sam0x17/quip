@@ -2,6 +2,7 @@ use super::{Cancellation, DisplayMode, OutputCapture, ToolContext, check_cancell
 use crate::{EditArgs, ReadArgs, ToolError, ToolResult, WriteArgs};
 use quip_types::ContentBlock;
 use serde_json::json;
+use sha2::{Digest as _, Sha256};
 use std::{
     fs::{self, File, Metadata, OpenOptions},
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
@@ -248,6 +249,16 @@ pub(crate) fn write(
         ));
     }
     let path = mutation_path(resolve_path(ctx, &args.path)?)?;
+    let changed = match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_file() && metadata.len() == args.content.len() as u64 => {
+            read_bounded_file(&path, metadata.len(), &budget)
+                .ok()
+                .map(|before| before != args.content.as_bytes())
+        }
+        Ok(metadata) if metadata.is_file() => Some(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(true),
+        _ => None,
+    };
     check_cancelled(cancel)?;
     atomic_replace(&path, args.content.as_bytes(), None, &budget)?;
     let mut result = ToolResult::text(format!(
@@ -255,7 +266,10 @@ pub(crate) fn write(
         args.content.len(),
         args.path
     ));
-    result.structured_content = json!({"bytes_written":args.content.len()});
+    result.structured_content = json!({
+        "bytes_written": args.content.len(),
+        "artifact_version": artifact_version(&path, args.content.as_bytes(), changed),
+    });
     Ok(result)
 }
 
@@ -388,7 +402,26 @@ pub(crate) fn edit(
         args.path,
     ));
     atomic_replace(&path, revised.as_bytes(), Some((&raw, &metadata)), &budget)?;
+    result.structured_content["artifact_version"] =
+        artifact_version(&path, revised.as_bytes(), Some(true));
     Ok(result)
+}
+
+fn artifact_version(path: &Path, bytes: &[u8], changed: Option<bool>) -> serde_json::Value {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return serde_json::Value::Null;
+    };
+    if !metadata.is_file() || metadata.len() != bytes.len() as u64 {
+        return serde_json::Value::Null;
+    }
+    let sha256: [u8; 32] = Sha256::digest(bytes).into();
+    json!({
+        "path": path,
+        "sha256": sha256,
+        "revision": [metadata.dev(), metadata.ino()],
+        "changed_at": [metadata.ctime(), metadata.ctime_nsec()],
+        "content_changed": changed,
+    })
 }
 
 struct PatchWriter<'a, 'b> {

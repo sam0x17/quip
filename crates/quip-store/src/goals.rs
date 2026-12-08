@@ -130,15 +130,8 @@ impl GoalTransaction<'_> {
         commands::live_run(self.connection, id)
     }
 
-    pub fn goal_has_attempts(&self, id: GoalId) -> Result<bool> {
-        if !schema_available(self.connection)? {
-            return Ok(false);
-        }
-        Ok(self.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM goal_attempts WHERE goal_id = ?1)",
-            [id.to_string()],
-            |row| row.get(0),
-        )?)
+    pub fn goal_started_on_branch(&self, id: GoalId, branch_id: BranchId) -> Result<bool> {
+        started_on_branch(self.connection, id, branch_id)
     }
 
     pub fn goal_owns_run(&self, goal: GoalId, id: RunId) -> Result<bool> {
@@ -149,6 +142,76 @@ impl GoalTransaction<'_> {
             "SELECT EXISTS(SELECT 1 FROM goal_attempts WHERE goal_id = ?1 AND run_id = ?2)",
             params![goal.to_string(), id.to_string()],
             |row| row.get(0),
+        )?)
+    }
+
+    /// Find the last assistant node owned by a completed goal attempt. The
+    /// terminal run event fences out unrelated appends after the attempt.
+    pub fn completed_goal_message(
+        &self,
+        goal: GoalId,
+        lease: RunLease,
+    ) -> Result<Option<ConversationNode>> {
+        let run = self.get_run(lease.run_id)?;
+        if run.state != RunState::Completed || run.epoch <= lease.epoch {
+            return Ok(None);
+        }
+        let start: i64 = self.connection.query_row(
+            "SELECT r.event_sequence FROM goal_attempts a JOIN goal_revisions r
+             ON r.goal_id = a.goal_id AND r.revision = a.started_revision
+             WHERE a.goal_id = ?1 AND a.run_id = ?2 AND a.epoch = ?3",
+            params![
+                goal.to_string(),
+                run.id.to_string(),
+                sql_integer(lease.epoch)?
+            ],
+            |row| row.get(0),
+        )?;
+        let end: i64 = self.connection.query_row(
+            "SELECT sequence FROM events WHERE session_id = ?1 AND sequence > ?2
+             AND json_extract(event, '$.type') = 'run_changed'
+             AND json_extract(event, '$.data.id') = ?3
+             AND json_extract(event, '$.data.state') = 'completed'
+             ORDER BY sequence LIMIT 1",
+            params![run.session_id.to_string(), start, run.id.to_string()],
+            |row| row.get(0),
+        )?;
+        let node: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT json_extract(event, '$.data.node') FROM events
+             WHERE session_id = ?1 AND sequence > ?2 AND sequence < ?3
+             AND json_extract(event, '$.type') = 'node_appended'
+             AND json_extract(event, '$.data.node.branch_id') = ?4
+             AND json_extract(event, '$.data.node.payload.type') = 'message'
+             AND json_extract(event, '$.data.node.payload.data.role') = 'assistant'
+             ORDER BY sequence DESC LIMIT 1",
+                params![
+                    run.session_id.to_string(),
+                    start,
+                    end,
+                    run.branch_id.to_string()
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
+        node.map(|value| {
+            check_record(&value)?;
+            Ok(serde_json::from_str(&value)?)
+        })
+        .transpose()
+    }
+
+    /// The last settled journal event for an invocation, for proof ordering.
+    pub fn tool_settlement_sequence(&self, tool: &ToolInvocation) -> Result<EventSequence> {
+        Ok(self.connection.query_row(
+            "SELECT sequence FROM events WHERE session_id = ?1
+             AND json_extract(event, '$.type') = 'tool_changed'
+             AND json_extract(event, '$.data.id') = ?2
+             AND json_extract(event, '$.data.state') = 'settled'
+             ORDER BY sequence DESC LIMIT 1",
+            params![tool.session_id.to_string(), tool.id.to_string()],
+            |row| read_u64(row, 0),
         )?)
     }
 
@@ -207,6 +270,38 @@ impl GoalTransaction<'_> {
         }
     }
 
+    /// Look up the user reconciliation receipt for the invocation's exact
+    /// settled result. The ordinary settlement request has a different hash.
+    pub fn reconciliation_receipt(
+        &self,
+        invocation: ToolInvocationId,
+    ) -> Result<Option<CommandId>> {
+        let tool = self.get_tool(invocation)?;
+        let Some(outcome) = tool.outcome.filter(|_| tool.state == ToolState::Settled) else {
+            return Ok(None);
+        };
+        let hash = intent_hash(&Command::ReconcileTool {
+            id: invocation,
+            outcome,
+        })?;
+        let id: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT id FROM commands WHERE request_hash = ?1 ORDER BY id LIMIT 1",
+                [hash],
+                |row| row.get(0),
+            )
+            .optional()?;
+        id.map(|value| {
+            value.parse().map_err(|_| {
+                StoreError::Corrupt(
+                    "reconciliation receipt has an invalid command identifier".into(),
+                )
+            })
+        })
+        .transpose()
+    }
+
     /// Related commands have their normal receipts. Any newly applied run
     /// acquisition must become a goal attempt before this transaction commits.
     pub fn execute_command(&mut self, request: &CommandRequest) -> Result<CommandExecution> {
@@ -217,7 +312,10 @@ impl GoalTransaction<'_> {
         if execution.disposition == CommandDisposition::Applied
             && matches!(
                 request.command,
-                Command::BeginRun { .. } | Command::BeginTurn { .. } | Command::ResumeRun { .. }
+                Command::BeginRun { .. }
+                    | Command::BeginTurn { .. }
+                    | Command::ResumeRun { .. }
+                    | Command::BeginGoalContinuation { .. }
             )
             && let CommandResult::Run(run) = &execution.outcome.result
         {
@@ -597,6 +695,34 @@ pub(super) fn require_settled_attempt(c: &Connection, session_id: SessionId) -> 
     if pending {
         return Err(StoreError::Busy(
             "the previous goal attempt must settle first".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn started_on_branch(c: &Connection, goal: GoalId, branch: BranchId) -> Result<bool> {
+    if !schema_available(c)? {
+        return Ok(false);
+    }
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM goal_attempts a JOIN runs r ON r.id = a.run_id
+         WHERE a.goal_id = ?1 AND r.branch_id = ?2)",
+        params![goal.to_string(), branch.to_string()],
+        |row| row.get(0),
+    )?)
+}
+
+pub(super) fn require_continuation(
+    c: &Connection,
+    id: GoalId,
+    session: SessionId,
+    branch: BranchId,
+) -> Result<()> {
+    if active_goal(c, session)?.is_none_or(|goal| goal.id != id)
+        || !started_on_branch(c, id, branch)?
+    {
+        return Err(StoreError::Conflict(
+            "goal continuation requires its prior native turn on this branch".into(),
         ));
     }
     Ok(())

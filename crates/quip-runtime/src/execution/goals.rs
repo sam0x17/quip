@@ -1,9 +1,13 @@
 //! Daemon admission and user controls for persistent goal loops.
 
+mod control;
+mod evidence;
+
 use super::*;
+use control::{close_run, promote, require_owner};
 use quip_agent::goals::{
-    AttemptDirective, Authority, BlockReason, Criterion, CriterionId, DependencyId, Digest, Goal,
-    GoalCommand, GoalCriteria, GoalError, GoalOwner, GoalStatus, PauseReason, ProgressSnapshot,
+    Authority, BlockReason, Criterion, CriterionId, DependencyId, Digest, Goal, GoalCommand,
+    GoalCriteria, GoalError, GoalEvent, GoalOwner, GoalStatus, PauseReason, ProgressSnapshot,
     WaitReason, WorkAvailability, WorkItemId, WorkRegistration,
 };
 use quip_store::{
@@ -145,7 +149,7 @@ impl Supervisor {
         let blobs = self.blobs.clone();
         let (outcome, cancel) = self
             .journal
-            .call(move |store| control(store, &blobs, &request))
+            .call(move |store| control::apply(store, &blobs, &request))
             .await
             .map_err(store_error)?;
         if let Some(lease) = cancel
@@ -234,256 +238,6 @@ pub(crate) fn get_goal(
         .transpose()
 }
 
-fn control(
-    store: &mut Store,
-    blobs: &BlobStore,
-    request: &GoalRequest,
-) -> StoreResult<(GoalOperationOutcome, Option<RunLease>)> {
-    let mut cancellation = None;
-    let now = crate::now_ms();
-    let execution = store.execute_goal_operation(
-        blobs,
-        request.id,
-        &(request.session_id, &request.command),
-        now,
-        |tx| {
-            let session = tx.get_session(request.session_id)?;
-            let id = GoalId(request.id.0);
-            match &request.command {
-                GoalUserCommand::Create { spec } => {
-                    no_active_run(tx, session.id)?;
-                    create(tx, blobs, id, &session, GoalSlot::Active, spec, now)?;
-                }
-                GoalUserCommand::Queue { spec } => {
-                    if tx.active_goal(session.id)?.is_none() {
-                        no_active_run(tx, session.id)?;
-                    }
-                    create(tx, blobs, id, &session, GoalSlot::Queued, spec, now)?;
-                    promote(tx, session.id, now)?;
-                }
-                GoalUserCommand::Replace { target, spec } => {
-                    let (record, mut goal) = checked_target(tx, blobs, session.id, *target)?;
-                    if record.slot != GoalSlot::Active || goal.attempt().is_some() {
-                        return Err(StoreError::Busy(
-                            "pause the current goal and wait for its turn before replacing it"
-                                .into(),
-                        ));
-                    }
-                    retire_idle_run(tx, &record)?;
-                    mutate(
-                        tx,
-                        blobs,
-                        &record,
-                        &mut goal,
-                        Authority::User,
-                        GoalCommand::Cancel,
-                        now,
-                    )?;
-                    create(tx, blobs, id, &session, GoalSlot::Active, spec, now)?;
-                }
-                command => {
-                    let (target, operation) = match command {
-                        GoalUserCommand::Edit { target, spec } => {
-                            let (record, mut goal) =
-                                checked_target(tx, blobs, session.id, *target)?;
-                            let criteria = criteria(spec, goal.criteria().revision + 1);
-                            mutate(
-                                tx,
-                                blobs,
-                                &record,
-                                &mut goal,
-                                Authority::User,
-                                GoalCommand::Edit {
-                                    objective: spec.objective.clone(),
-                                    criteria,
-                                },
-                                now,
-                            )?;
-                            return Ok(());
-                        }
-                        GoalUserCommand::Pause { target } => {
-                            (*target, GoalCommand::Pause(PauseReason::UserRequested))
-                        }
-                        GoalUserCommand::Resume { target, retry_item } => (
-                            *target,
-                            GoalCommand::Resume {
-                                retry_item: retry_item.map(WorkItemId),
-                            },
-                        ),
-                        GoalUserCommand::Cancel { target } => (*target, GoalCommand::Cancel),
-                        GoalUserCommand::Reopen { target } => (*target, GoalCommand::Reopen),
-                        _ => unreachable!("handled creation commands"),
-                    };
-                    let (record, mut goal) = checked_target(tx, blobs, session.id, target)?;
-                    if matches!(operation, GoalCommand::Pause(_) | GoalCommand::Cancel) {
-                        cancellation = request_pause(tx, &goal)?;
-                    }
-                    if matches!(operation, GoalCommand::Cancel) && goal.attempt().is_none() {
-                        retire_idle_run(tx, &record)?;
-                    }
-                    mutate(
-                        tx,
-                        blobs,
-                        &record,
-                        &mut goal,
-                        Authority::User,
-                        operation,
-                        now,
-                    )?;
-                    promote(tx, session.id, now)?;
-                }
-            }
-            Ok(())
-        },
-    )?;
-    Ok((execution.outcome, cancellation))
-}
-
-fn create(
-    tx: &mut GoalTransaction<'_>,
-    blobs: &BlobStore,
-    id: GoalId,
-    session: &Session,
-    slot: GoalSlot,
-    spec: &GoalSpec,
-    now: TimestampMs,
-) -> StoreResult<()> {
-    let owner = match session.parent_id {
-        Some(parent) => GoalOwner::Delegated {
-            session: session.id,
-            parent,
-        },
-        None => GoalOwner::Root {
-            session: session.id,
-        },
-    };
-    let first_item = WorkRegistration {
-        key: Digest(Sha256::digest(id.0.as_bytes()).into()),
-        label: "Complete the goal".into(),
-        progress: ProgressSnapshot {
-            criteria_revision: 1,
-            ..ProgressSnapshot::default()
-        },
-        availability: WorkAvailability::Ready,
-    };
-    let goal = Goal::new(
-        id,
-        owner,
-        spec.objective.clone(),
-        criteria(spec, 1),
-        first_item,
-    )
-    .map_err(goal_error)?;
-    tx.create_goal(id, session.id, slot, checkpoint(blobs, &goal, slot, now)?)?;
-    Ok(())
-}
-
-fn criteria(spec: &GoalSpec, revision: Revision) -> GoalCriteria {
-    let default = ["Fulfill the stated objective and report how it was checked.".to_owned()];
-    let descriptions = if spec.criteria.is_empty() {
-        default.as_slice()
-    } else {
-        &spec.criteria
-    };
-    GoalCriteria {
-        revision,
-        criteria: descriptions
-            .iter()
-            .enumerate()
-            .map(|(index, description)| {
-                (
-                    CriterionId(index as u64 + 1),
-                    Criterion {
-                        description: description.clone(),
-                        artifacts: Default::default(),
-                        required_checks: Default::default(),
-                    },
-                )
-            })
-            .collect(),
-    }
-}
-
-fn checked_target(
-    tx: &GoalTransaction<'_>,
-    blobs: &BlobStore,
-    session: SessionId,
-    target: GoalTarget,
-) -> StoreResult<(GoalRecord, Goal)> {
-    let record = tx.get_goal(target.id)?;
-    require_owner(&record, session)?;
-    if record.revision != target.revision {
-        return Err(StoreError::Conflict(
-            "goal changed; refresh its status and retry".into(),
-        ));
-    }
-    let goal = read_goal(blobs, &record)?;
-    Ok((record, goal))
-}
-
-fn require_owner(record: &GoalRecord, session: SessionId) -> StoreResult<()> {
-    if record.session_id != session {
-        return Err(StoreError::Invalid("goal belongs to another chat".into()));
-    }
-    Ok(())
-}
-
-fn no_active_run(tx: &GoalTransaction<'_>, session: SessionId) -> StoreResult<()> {
-    if tx.active_run(session)?.is_some() {
-        return Err(StoreError::Busy(
-            "this chat already has an unfinished turn".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn request_pause(tx: &mut GoalTransaction<'_>, goal: &Goal) -> StoreResult<Option<RunLease>> {
-    let Some(attempt) = goal.attempt() else {
-        return Ok(None);
-    };
-    let run = tx.get_run(attempt.lease.run_id)?;
-    if run.lease() == attempt.lease && matches!(run.state, RunState::Running | RunState::Waiting) {
-        tx.execute_command(&CommandRequest::new(Command::RequestRunPause {
-            lease: attempt.lease,
-        }))?;
-        return Ok(Some(attempt.lease));
-    }
-    Ok(None)
-}
-
-fn retire_idle_run(tx: &mut GoalTransaction<'_>, record: &GoalRecord) -> StoreResult<()> {
-    if record.slot == GoalSlot::Active
-        && let Some(run) = tx.active_run(record.session_id)?
-        && tx.goal_owns_run(record.id, run.id)?
-    {
-        if matches!(run.state, RunState::Running | RunState::Waiting) {
-            return Err(StoreError::Busy("the goal turn is still executing".into()));
-        }
-        close_run(tx, &run)?;
-    }
-    Ok(())
-}
-
-fn close_run(tx: &mut GoalTransaction<'_>, run: &Run) -> StoreResult<()> {
-    tx.execute_command(&CommandRequest::new(Command::SetRunState {
-        lease: run.lease(),
-        state: RunState::Cancelled,
-        reason: Some("goal cancelled".into()),
-    }))?;
-    Ok(())
-}
-
-fn promote(tx: &mut GoalTransaction<'_>, session: SessionId, now: TimestampMs) -> StoreResult<()> {
-    if tx.active_goal(session)?.is_none()
-        && tx.active_run(session)?.is_none()
-        && let Some(queued) = tx.next_queued_goal(session)?
-    {
-        let wake = (queued.checkpoint.status == GoalStatusKind::Running).then_some(now);
-        tx.promote_goal(queued.id, queued.revision, wake)?;
-    }
-    Ok(())
-}
-
 fn claim(
     store: &mut Store,
     blobs: &BlobStore,
@@ -519,9 +273,10 @@ fn claim(
                     run_id: run.id,
                     expected_epoch: run.epoch,
                 }
-            } else if tx.goal_has_attempts(id)? {
-                Command::BeginRun {
+            } else if tx.goal_started_on_branch(id, session.active_branch)? {
+                Command::BeginGoalContinuation {
                     id: RunId::new(),
+                    goal_id: id,
                     session_id: session.id,
                     branch_id: session.active_branch,
                 }
@@ -604,58 +359,37 @@ fn settle(store: &mut Store, blobs: &BlobStore, id: GoalId, lease: RunLease) -> 
             if matches!(goal.status(now), GoalStatus::Cancelled) && !run.state.is_terminal() {
                 close_run(tx, &run)?;
             }
-            let Some(attempt) = goal.attempt() else {
-                return Err(StoreError::Corrupt(
-                    "goal controller is missing its attempt".into(),
-                ));
-            };
-            let progress = goal.work()[&attempt.item].progress.clone();
-            let directive = settlement(tx, &run)?;
-            mutate(
-                tx,
-                blobs,
-                &record,
-                &mut goal,
-                Authority::Controller,
-                GoalCommand::Settle {
-                    lease,
-                    progress,
-                    directive,
-                },
-                now,
-            )?;
+            let (progress, directive, proof) = evidence::settle(tx, blobs, &goal, &run)?;
+            let transition = goal
+                .apply(
+                    Authority::Controller,
+                    record.checkpoint.controller_revision,
+                    GoalCommand::Settle {
+                        lease,
+                        progress,
+                        directive,
+                    },
+                    now,
+                )
+                .map_err(goal_error)?;
+            if let Some(proof) = proof {
+                #[derive(Serialize)]
+                struct SettlementAudit {
+                    transition: GoalEvent,
+                    proof: evidence::Audit,
+                }
+                let audit = SettlementAudit {
+                    transition: transition.event,
+                    proof,
+                };
+                publish(tx, blobs, &record, &goal, false, &audit, now)?;
+            } else {
+                publish(tx, blobs, &record, &goal, false, &transition.event, now)?;
+            }
             promote(tx, record.session_id, now)?;
             Ok(())
         })
         .map(|_| ())
-}
-
-fn settlement(tx: &GoalTransaction<'_>, run: &Run) -> StoreResult<AttemptDirective> {
-    let mut after = None;
-    loop {
-        let tools = tx.list_run_tools(run.id, after, 128)?;
-        if tools.is_empty() {
-            break;
-        }
-        for tool in tools {
-            after = Some(tool.id);
-            if tool.state == ToolState::OutcomeUnknown {
-                return Ok(AttemptDirective::ObserveBlocked(
-                    BlockReason::UncertainEffect {
-                        invocation: tool.id,
-                    },
-                ));
-            }
-        }
-    }
-    if run.state == RunState::Blocked {
-        return Ok(AttemptDirective::ObserveBlocked(dependency(
-            run.reason
-                .clone()
-                .unwrap_or_else(|| "the goal turn was blocked".into()),
-        )));
-    }
-    Ok(AttemptDirective::Continue)
 }
 
 fn dependency(mut detail: String) -> BlockReason {
@@ -693,13 +427,25 @@ fn mutate(
             now,
         )
         .map_err(goal_error)?;
+    publish(tx, blobs, record, goal, reopen, &transition.event, now)
+}
+
+fn publish(
+    tx: &mut GoalTransaction<'_>,
+    blobs: &BlobStore,
+    record: &GoalRecord,
+    goal: &Goal,
+    reopen: bool,
+    event: &impl Serialize,
+    now: TimestampMs,
+) -> StoreResult<GoalRecord> {
     let slot = if reopen {
         GoalSlot::Active
     } else {
         record.slot
     };
     let checkpoint = checkpoint(blobs, goal, slot, now)?;
-    let detail = write_json(blobs, GOAL_EVENT_MEDIA_TYPE, &transition.event)?;
+    let detail = write_json(blobs, GOAL_EVENT_MEDIA_TYPE, event)?;
     if reopen {
         tx.reopen_goal(record.id, record.revision, checkpoint, detail)
     } else {
@@ -783,6 +529,7 @@ fn prompt(goal: &Goal) -> String {
         use std::fmt::Write;
         let _ = write!(prompt, "\n{}: {}", id.0, criterion.description);
     }
+    prompt.push_str(evidence::instructions());
     prompt
 }
 

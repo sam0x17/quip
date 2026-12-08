@@ -1,0 +1,449 @@
+//! Durable evidence derived from an attempt's native tools and final message.
+
+use super::*;
+use quip_agent::goals::{
+    ArtifactId, ArtifactVersion, AttemptDirective, CompletionContext, CompletionProposal,
+    CriterionCompletion, CriterionEvidence, EvidenceBasis, EvidenceId, ToolObservation,
+};
+use serde::Deserialize;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{File, OpenOptions},
+    io::{Read, Seek, SeekFrom},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::Path,
+};
+
+const REPORT_START: &str = "```quip-goal\n";
+const REPORT_END: &str = "\n```";
+const MAX_REPORT_BYTES: usize = 65_536;
+const MAX_VERIFICATION_BYTES: usize = 16_384;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Report {
+    revision: Revision,
+    criteria: BTreeMap<CriterionId, CriterionReport>,
+    #[serde(default)]
+    limitations: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CriterionReport {
+    assessment: String,
+    #[serde(default)]
+    checks: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub(super) struct Audit {
+    node: NodeId,
+    observations: CompletionContext,
+    files: BTreeMap<ArtifactId, PathBuf>,
+    assessments: BTreeMap<CriterionId, String>,
+    verification: Vec<CheckedOutcome>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rejected: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+struct CheckedOutcome {
+    command: String,
+    invocation: ToolInvocationId,
+    sequence: EventSequence,
+    passed: bool,
+}
+
+#[derive(Clone, Deserialize)]
+struct FileVersion {
+    path: PathBuf,
+    sha256: [u8; 32],
+    revision: [u64; 2],
+    changed_at: [i64; 2],
+    content_changed: Option<bool>,
+}
+
+#[derive(Default)]
+struct Observations {
+    files: BTreeMap<PathBuf, (FileVersion, EventSequence)>,
+    checks: BTreeMap<String, CheckedOutcome>,
+    unknown: BTreeSet<ToolInvocationId>,
+}
+
+pub(super) fn settle(
+    tx: &GoalTransaction<'_>,
+    blobs: &BlobStore,
+    goal: &Goal,
+    run: &Run,
+) -> StoreResult<(ProgressSnapshot, AttemptDirective, Option<Audit>)> {
+    let attempt = goal
+        .attempt()
+        .ok_or_else(|| StoreError::Corrupt("goal controller is missing its attempt".into()))?;
+    let mut progress = goal.work()[&attempt.item].progress.clone();
+    let observed = observe_tools(tx, run.id, &mut progress)?;
+    if let Some(&invocation) = observed.unknown.first() {
+        return Ok((
+            progress,
+            AttemptDirective::ObserveBlocked(BlockReason::UncertainEffect { invocation }),
+            None,
+        ));
+    }
+    if run.state == RunState::Blocked {
+        return Ok((
+            progress,
+            AttemptDirective::ObserveBlocked(dependency(
+                run.reason
+                    .clone()
+                    .unwrap_or_else(|| "the goal turn was blocked".into()),
+            )),
+            None,
+        ));
+    }
+    if run.state == RunState::Completed
+        && let Some(node) = tx.completed_goal_message(goal.id(), attempt.lease)?
+        && let Some(report) = report(blobs, &node)?
+    {
+        let requires_checks = !observed.files.is_empty()
+            || progress
+                .tool_observations
+                .iter()
+                .any(|item| matches!(item, ToolObservation::Effect(_)));
+        let (directive, audit) = evaluate(goal, observed, node.id, report, requires_checks);
+        return Ok((progress, directive, Some(audit)));
+    }
+    Ok((progress, AttemptDirective::Continue, None))
+}
+
+fn observe_tools(
+    tx: &GoalTransaction<'_>,
+    id: RunId,
+    progress: &mut ProgressSnapshot,
+) -> StoreResult<Observations> {
+    let mut observed = Observations::default();
+    let mut after = None;
+    loop {
+        let tools = tx.list_run_tools(id, after, 128)?;
+        if tools.is_empty() {
+            break;
+        }
+        for tool in tools {
+            after = Some(tool.id);
+            match tool.state {
+                ToolState::OutcomeUnknown => {
+                    observed.unknown.insert(tool.id);
+                    continue;
+                }
+                ToolState::Prepared | ToolState::Started => continue,
+                ToolState::Settled => {}
+            }
+            let Some(outcome) = &tool.outcome else {
+                continue;
+            };
+            match tool.name.as_str() {
+                "write" | "edit" if !outcome.is_error => {
+                    let Some(version) = outcome
+                        .structured_content
+                        .get("artifact_version")
+                        .and_then(|v| serde_json::from_value::<FileVersion>(v.clone()).ok())
+                    else {
+                        continue;
+                    };
+                    let stamp = tx.tool_settlement_sequence(&tool)?;
+                    if version.content_changed == Some(true) {
+                        progress
+                            .tool_observations
+                            .insert(ToolObservation::Effect(digest(&(
+                                "native_file_version",
+                                &version.path,
+                                &version.sha256,
+                            ))?));
+                    }
+                    if observed
+                        .files
+                        .get(&version.path)
+                        .is_none_or(|(_, prior)| *prior < stamp)
+                    {
+                        observed
+                            .files
+                            .insert(version.path.clone(), (version, stamp));
+                    }
+                }
+                "read" | "grep" | "ls" | "find"
+                    if !outcome.is_error && tool.effect == EffectKind::ReadOnly =>
+                {
+                    progress
+                        .tool_observations
+                        .insert(ToolObservation::Fact(digest(&(
+                            "native_observation",
+                            &tool.name,
+                            &tool.arguments,
+                            &outcome.content,
+                        ))?));
+                }
+                "bash" => {
+                    let Some(command) = tool
+                        .arguments
+                        .get("command")
+                        .and_then(|v| v.as_str())
+                        .filter(|value| {
+                            value.len() <= MAX_VERIFICATION_BYTES && !value.trim().is_empty()
+                        })
+                    else {
+                        continue;
+                    };
+                    let stamp = tx.tool_settlement_sequence(&tool)?;
+                    let passed = !outcome.is_error
+                        && outcome.structured_content["exit_code"] == 0
+                        && outcome.structured_content["output_complete"] == true
+                        && outcome.structured_content["outcome_unknown"] == false;
+                    if observed
+                        .checks
+                        .get(command)
+                        .is_none_or(|prior| prior.sequence < stamp)
+                    {
+                        observed.checks.insert(
+                            command.to_owned(),
+                            CheckedOutcome {
+                                command: command.to_owned(),
+                                invocation: tool.id,
+                                sequence: stamp,
+                                passed,
+                            },
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(observed)
+}
+
+fn evaluate(
+    goal: &Goal,
+    observed: Observations,
+    node: NodeId,
+    report: Report,
+    requires_checks: bool,
+) -> (AttemptDirective, Audit) {
+    let mut audit = Audit {
+        node,
+        observations: CompletionContext {
+            unsettled_effects: observed.unknown,
+            ..CompletionContext::default()
+        },
+        files: BTreeMap::new(),
+        assessments: BTreeMap::new(),
+        verification: Vec::new(),
+        rejected: None,
+    };
+    let mut proposal = CompletionProposal {
+        criteria_revision: report.revision,
+        criteria: BTreeMap::new(),
+        limitations: report.limitations,
+    };
+    let newest_file = observed
+        .files
+        .values()
+        .map(|(_, sequence)| *sequence)
+        .max()
+        .unwrap_or(0);
+    for (path, (file, sequence)) in &observed.files {
+        match verify_file(path, file, *sequence) {
+            Some(artifact) => {
+                if audit
+                    .observations
+                    .artifacts
+                    .insert(artifact.0, artifact.1)
+                    .is_some()
+                {
+                    audit.rejected = Some("artifact identities collided".into());
+                    break;
+                }
+                audit.files.insert(artifact.0, path.clone());
+            }
+            None => {
+                audit.rejected = Some(format!("{} changed after it was written", path.display()));
+                break;
+            }
+        }
+    }
+    for (criterion, summary) in report.criteria {
+        if audit.rejected.is_some() {
+            break;
+        }
+        if summary.assessment.trim().is_empty() || summary.assessment.len() > 4_096 {
+            audit.rejected = Some("each criterion needs a concise assessment".into());
+            break;
+        }
+        if requires_checks && summary.checks.is_empty() {
+            audit.rejected =
+                Some("workspace changes require a successful verification command".into());
+            break;
+        }
+        for command in summary.checks {
+            let Some(outcome) = observed.checks.get(&command) else {
+                audit.rejected = Some("reported verification has no settled shell receipt".into());
+                break;
+            };
+            audit.verification.push(outcome.clone());
+            if !outcome.passed || outcome.sequence <= newest_file {
+                audit.rejected =
+                    Some("reported verification failed or preceded the latest file change".into());
+                break;
+            }
+        }
+        if audit.rejected.is_some() {
+            break;
+        }
+        let id = EvidenceId(criterion.0);
+        audit
+            .assessments
+            .insert(criterion, summary.assessment.clone());
+        let basis = if audit.observations.artifacts.is_empty() {
+            EvidenceBasis::AgentAssessment {
+                statement: summary.assessment,
+            }
+        } else {
+            EvidenceBasis::ArtifactInspection {
+                artifacts: audit.observations.artifacts.clone(),
+            }
+        };
+        audit.observations.evidence.insert(
+            id,
+            CriterionEvidence {
+                criteria_revision: goal.criteria().revision,
+                criterion,
+                met: true,
+                basis,
+            },
+        );
+        proposal.criteria.insert(
+            criterion,
+            CriterionCompletion {
+                evidence: BTreeSet::from([id]),
+                checks: BTreeMap::new(),
+            },
+        );
+    }
+    if audit.rejected.is_some() {
+        proposal.criteria.clear();
+    }
+    (
+        AttemptDirective::ProposeCompletion {
+            proposal,
+            context: audit.observations.clone(),
+        },
+        audit,
+    )
+}
+
+fn verify_file(
+    path: &Path,
+    expected: &FileVersion,
+    sequence: EventSequence,
+) -> Option<(ArtifactId, ArtifactVersion)> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(path)
+        .ok()?;
+    let current = file.metadata().ok()?;
+    if !current.is_file()
+        || [current.dev(), current.ino()] != expected.revision
+        || [current.ctime(), current.ctime_nsec()] != expected.changed_at
+    {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    let mut reader = (&mut file).take(current.len().saturating_add(1));
+    let mut buffer = [0; 16 * 1024];
+    loop {
+        let bytes = reader.read(&mut buffer).ok()?;
+        if bytes == 0 {
+            break;
+        }
+        hasher.update(&buffer[..bytes]);
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    let latest = file.metadata().ok()?;
+    if digest != expected.sha256
+        || [latest.ctime(), latest.ctime_nsec()] != expected.changed_at
+        || [latest.dev(), latest.ino()] != expected.revision
+    {
+        return None;
+    }
+    use std::os::unix::ffi::OsStrExt;
+    let path_hash = Sha256::digest(path.as_os_str().as_bytes());
+    let id = ArtifactId(u64::from_be_bytes(path_hash[..8].try_into().ok()?));
+    Some((
+        id,
+        ArtifactVersion {
+            revision: sequence,
+            digest: Digest(digest),
+        },
+    ))
+}
+
+fn digest(value: &impl Serialize) -> StoreResult<Digest> {
+    Ok(Digest(Sha256::digest(serde_json::to_vec(value)?).into()))
+}
+
+fn report(blobs: &BlobStore, node: &ConversationNode) -> StoreResult<Option<Report>> {
+    let NodePayload::Message(message) = &node.payload else {
+        return Ok(None);
+    };
+    let text = message
+        .content
+        .iter()
+        .rev()
+        .find_map(|block| match block {
+            ContentBlock::Text { text } => Some(Ok(text.clone())),
+            ContentBlock::TextBlob {
+                source,
+                kind: TextBlobKind::Text,
+                ..
+            } => Some(
+                blobs
+                    .open_reader(source)
+                    .and_then(|reader| tail(reader, source.byte_length)),
+            ),
+            _ => None,
+        })
+        .transpose()?;
+    let Some(text) = text else {
+        return Ok(None);
+    };
+    let Some((_, block)) = text.trim_end().rsplit_once(REPORT_START) else {
+        return Ok(None);
+    };
+    let Some(body) = block
+        .strip_suffix(REPORT_END)
+        .filter(|body| body.len() <= MAX_REPORT_BYTES)
+    else {
+        return Ok(None);
+    };
+    Ok(serde_json::from_str(body).ok())
+}
+
+fn tail(mut file: File, size: u64) -> StoreResult<String> {
+    let tail_bytes = (MAX_REPORT_BYTES + REPORT_START.len() + REPORT_END.len() + 256) as u64;
+    file.seek(SeekFrom::Start(size.saturating_sub(tail_bytes)))?;
+    let mut bytes = Vec::new();
+    file.take(tail_bytes).read_to_end(&mut bytes)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+pub(super) fn instructions() -> &'static str {
+    concat!(
+        "\nWork on the objective and verify the result using the available tools. ",
+        "After the work is complete, end a final assistant message with a ```quip-goal fenced JSON block. ",
+        "Use {\"revision\":1,\"criteria\":{\"1\":{\"assessment\":\"What passed and how you checked it\",",
+        "\"checks\":[\"exact shell command already run\"]}},\"limitations\":[]}. ",
+        "Use the current revision shown above and include every criterion. ",
+        "Use an empty checks list for non-code criteria if no executable check applies. ",
+        "For file changes, run the relevant checks after the last change and cite the exact commands. ",
+        "Keep working when the evidence does not satisfy a criterion."
+    )
+}

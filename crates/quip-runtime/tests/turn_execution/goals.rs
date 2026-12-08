@@ -213,5 +213,114 @@ async fn restart_after_an_unsettled_tool_effect_blocks_the_goal_and_does_not_dis
             .await
             .is_err()
     );
+    let resume = GoalRequest {
+        id: CommandId::new(),
+        session_id: session.id,
+        command: GoalUserCommand::Resume {
+            target: GoalTarget {
+                id: goal,
+                revision: blocked.record.revision,
+            },
+            retry_item: None,
+        },
+    };
+    let rejected = client
+        .request(ClientAction::GoalCommand(Box::new(resume.clone())))
+        .await;
+    assert!(
+        matches!(rejected, Err(RuntimeError::Remote(error)) if error.code == ErrorCode::Conflict)
+    );
+    ask(
+        &mut client,
+        ClientAction::Execute(Box::new(CommandRequest::new(Command::ReconcileTool {
+            id: invocation,
+            outcome: ToolOutcome {
+                content: vec![ContentBlock::text(
+                    "Confirmed the interrupted write's result.",
+                )],
+                is_error: false,
+                structured_content: Value::Null,
+            },
+        }))),
+    )
+    .await;
+    submit(&mut client, &resume).await;
+    let (mut continued, _) = request(&listener).await;
+    say(&mut continued, &completion("Inspected the result.", &[])).await;
+    let done = await_status(&mut client, session.id, goal, GoalStatusKind::Complete).await;
+    assert_eq!(done.record.slot, GoalSlot::History);
     second_daemon.stop().await;
+}
+
+fn completion(assessment: &str, checks: &[&str]) -> String {
+    format!(
+        "{assessment}\n```quip-goal\n{}\n```",
+        json!({"revision": 1, "criteria": {"1": {"assessment": assessment, "checks": checks}}})
+    )
+}
+
+#[tokio::test]
+async fn explicit_assessment_can_complete_a_goal_with_no_executable_check() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let request_spec = create(session.id);
+    let goal = GoalId(request_spec.id.0);
+    submit(&mut client, &request_spec).await;
+    let (mut call, _) = request(&listener).await;
+    say(
+        &mut call,
+        &completion("The summary states the fixture's result: 42.", &[]),
+    )
+    .await;
+    let done = await_status(&mut client, session.id, goal, GoalStatusKind::Complete).await;
+    assert_eq!(done.record.slot, GoalSlot::History);
+    assert!(
+        timeout(Duration::from_millis(80), listener.accept())
+            .await
+            .is_err()
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_file_change_keeps_work_moving_and_requires_a_real_verification_receipt() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let request_spec = create(session.id);
+    let goal = GoalId(request_spec.id.0);
+    submit(&mut client, &request_spec).await;
+    let (mut call, _) = request(&listener).await;
+    reply(
+        &mut call,
+        &tool(
+            "write-fixture",
+            "write",
+            json!({
+                "path": "summary.txt", "content": "The result was 42."
+            }),
+        ),
+    )
+    .await;
+    let (mut conclusion, _) = request(&listener).await;
+    say(&mut conclusion, &completion("Wrote the summary.", &[])).await;
+
+    let (mut followup, _) = request(&listener).await;
+    let continued = view(&mut client, session.id, goal).await;
+    assert_eq!(continued.work_items[0].consecutive_unchanged, 0);
+    assert_eq!(
+        fs::read_to_string(fixture.cwd.join("summary.txt")).unwrap(),
+        "The result was 42."
+    );
+    say(
+        &mut followup,
+        &completion("The tests passed.", &["cargo test"]),
+    )
+    .await;
+    let waiting = await_status(&mut client, session.id, goal, GoalStatusKind::Waiting).await;
+    assert_eq!(waiting.work_items[0].consecutive_unchanged, 1);
+    daemon.stop().await;
 }

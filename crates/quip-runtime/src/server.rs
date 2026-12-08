@@ -519,6 +519,7 @@ fn actor_command(action: &ClientAction) -> bool {
         &request.command,
         Command::BeginTurn { .. }
             | Command::BeginRun { .. }
+            | Command::BeginGoalContinuation { .. }
             | Command::ResumeRun { .. }
             | Command::RequestRunPause { .. }
             | Command::RequestRunStopPause { .. }
@@ -553,6 +554,11 @@ fn dispatch(
             if matches!(command.command, Command::BeginTurn { .. }) {
                 return Err(quip_store::StoreError::Invalid(
                     "begin_turn requires start_turn execution control".into(),
+                ));
+            }
+            if matches!(command.command, Command::BeginGoalContinuation { .. }) {
+                return Err(quip_store::StoreError::Invalid(
+                    "goal continuation requires the goal scheduler".into(),
                 ));
             }
             ServerResult::Command(Box::new(store.execute(&command, now_ms())?))
