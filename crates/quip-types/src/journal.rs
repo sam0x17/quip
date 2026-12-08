@@ -218,6 +218,11 @@ pub enum Event {
         name: String,
         metadata_revision: Revision,
     },
+    SessionEnvironmentBound {
+        environment: EnvironmentId,
+        cwd: String,
+        metadata_revision: Revision,
+    },
     BranchCreated(Branch),
     BranchSelected {
         branch_id: BranchId,
@@ -226,6 +231,15 @@ pub enum Event {
     NodeAppended {
         node: ConversationNode,
         context_revision: Revision,
+    },
+    PiImportPublished {
+        revision: Revision,
+        source_sha256: String,
+        format_version: u32,
+        reopened_branch: BranchId,
+        entry_count: u64,
+        created_nodes: u64,
+        read_only: bool,
     },
     RunChanged(Run),
     ToolChanged(ToolInvocation),

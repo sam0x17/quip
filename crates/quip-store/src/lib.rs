@@ -8,10 +8,15 @@ mod blobs;
 mod commands;
 mod error;
 mod migration;
+mod pi_import;
 mod schema;
 
 pub use blobs::{BlobStore, MAX_BLOB_RANGE_BYTES};
 pub use error::{Result, StoreError};
+pub use pi_import::{
+    PiImportBranch, PiImportEntryMapping, PiImportOutcome, PiImportRequest, PiImportRevision,
+    PreparedImport, PreparedImportEntry,
+};
 pub use schema::SCHEMA_VERSION;
 
 use quip_types::*;

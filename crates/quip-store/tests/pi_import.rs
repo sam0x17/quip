@@ -1,0 +1,421 @@
+use std::collections::BTreeMap;
+use quip_store::{PiImportRequest, PreparedImport, PreparedImportEntry, Store, StoreError};
+use quip_types::*;
+
+const IDENTITY: &str = "qwen-pi:synthetic";
+
+fn request(expected_revision: Option<Revision>) -> PiImportRequest {
+    PiImportRequest {
+        command_id: CommandId::new(),
+        expected_revision,
+        cwd_override: None,
+    }
+}
+
+fn entry(
+    id: NodeId,
+    source_id: &str,
+    source_line: usize,
+    parent: Option<(&str, NodeId)>,
+) -> PreparedImportEntry {
+    PreparedImportEntry {
+        source_id: source_id.into(),
+        source_parent_id: parent.map(|(id, _)| id.into()),
+        source_line,
+        source_sha256: "ab".repeat(32),
+        id,
+        parent: parent.map(|(_, id)| id),
+        created_at: 10 + source_line as u64,
+        payload: NodePayload::Message(Message::text(Role::User, source_id)),
+    }
+}
+
+fn prepared(
+    hash_byte: &str,
+    entries: Vec<PreparedImportEntry>,
+    reopened_head: Option<NodeId>,
+    heads: Vec<NodeId>,
+) -> PreparedImport {
+    PreparedImport {
+        source_identity: IDENTITY.into(),
+        format_version: 3,
+        converter_version: 1,
+        source: BlobRef {
+            sha256: hash_byte.repeat(32),
+            byte_length: 257,
+            media_type: "application/x-ndjson".into(),
+        },
+        original_session_id: "source-session-id".into(),
+        name: Some("Imported chat".into()),
+        source_cwd: Some("unresolved-relative-directory".into()),
+        parent_session: Some("fork-source".into()),
+        created_at: Some(9),
+        entries,
+        reopened_head,
+        heads,
+        issue_counts: BTreeMap::new(),
+        read_only: false,
+    }
+}
+
+#[test]
+fn import_preserves_tree_serialization_order_and_receipts_after_reopen() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("journal.sqlite3");
+    let mut store = Store::open(&path).unwrap();
+    let root = NodeId::new();
+    let child = NodeId::new();
+    let sibling = NodeId::new();
+    let make = || {
+        prepared(
+            "aa",
+            vec![
+                entry(root, "root", 4, None),
+                entry(child, "child", 2, Some(("root", root))),
+                entry(sibling, "sibling", 3, Some(("root", root))),
+            ],
+            Some(root),
+            vec![child, sibling],
+        )
+    };
+    let first_request = request(None);
+    let first = store.import_pi(&first_request, make(), 70).unwrap();
+    let imported = first.revision;
+    assert!(first.applied);
+    assert_eq!(imported.first_event, 1);
+    assert_eq!(imported.entry_count, 3);
+    assert_eq!(
+        imported.original_parent_session.as_deref(),
+        Some("fork-source")
+    );
+    assert_eq!(
+        imported.source_cwd.as_deref(),
+        Some("unresolved-relative-directory")
+    );
+    let chat = store.get_session(imported.session_id).unwrap();
+    assert_eq!(chat.name, "Imported chat");
+    assert_eq!(chat.created_at, 9);
+    assert_eq!(chat.active_branch, imported.reopened_branch);
+    assert_eq!(chat.environment, None);
+    assert!(chat.cwd.is_empty());
+    assert_eq!(
+        store.get_branch(chat.active_branch).unwrap().head,
+        Some(root)
+    );
+    assert!(store.active_run(chat.id).unwrap().is_none());
+
+    drop(store);
+    let mut store = Store::open(&path).unwrap();
+    let replay = store.import_pi(&first_request, make(), 90).unwrap();
+    assert!(!replay.applied);
+    assert_eq!(replay.revision, imported);
+
+    // A new command and new converter-generated candidate IDs still deduplicate
+    // by source digest, not by an attempt's native IDs.
+    let other_request = request(None);
+    let fresh_id = NodeId::new();
+    let duplicate = store
+        .import_pi(
+            &other_request,
+            prepared(
+                "aa",
+                vec![entry(fresh_id, "new-id", 2, None)],
+                Some(fresh_id),
+                vec![fresh_id],
+            ),
+            100,
+        )
+        .unwrap();
+    assert!(!duplicate.applied);
+    assert_eq!(duplicate.revision, imported);
+    let failed = store.import_pi(&other_request, prepared("cc", vec![], None, vec![]), 101);
+    assert!(matches!(failed, Err(StoreError::Conflict(_))));
+    assert_eq!(store.last_event_sequence().unwrap(), imported.last_event);
+
+    let mappings = store.pi_import_entry_mappings(IDENTITY, 1).unwrap();
+    assert_eq!(
+        mappings
+            .iter()
+            .map(|entry| entry.node_id)
+            .collect::<Vec<_>>(),
+        [child, sibling, root]
+    );
+    let branches = store.pi_import_branches(IDENTITY, 1, None, 10).unwrap();
+    let heads: Vec<_> = branches
+        .iter()
+        .map(|branch| store.get_branch(branch.branch_id).unwrap().head)
+        .collect();
+    assert_eq!(heads, [Some(root), Some(child), Some(sibling)]);
+    let continuation = store.pi_import_branches(IDENTITY, 1, Some(0), 1).unwrap();
+    assert_eq!(continuation, branches[1..2]);
+    let nodes = store.read_branch(branches[1].branch_id, None, 10).unwrap();
+    assert_eq!(
+        nodes
+            .iter()
+            .find(|node| node.id == child)
+            .unwrap()
+            .created_at,
+        12
+    );
+    assert!(nodes.iter().any(|node| node.id == root));
+}
+
+#[test]
+fn later_revision_preserves_native_branch_and_reuses_verified_ancestor() {
+    let mut store = Store::in_memory().unwrap();
+    let root = NodeId::new();
+    let original = store
+        .import_pi(
+            &request(None),
+            prepared(
+                "aa",
+                vec![entry(root, "root", 2, None)],
+                Some(root),
+                vec![root],
+            ),
+            70,
+        )
+        .unwrap()
+        .revision;
+    let native = NodeId::new();
+    store
+        .execute(
+            &CommandRequest::new(Command::AppendNode {
+                session_id: original.session_id,
+                branch_id: original.reopened_branch,
+                expected_revision: 1,
+                id: native,
+                payload: NodePayload::Message(Message::text(Role::User, "native work")),
+                lease: None,
+                consume_mail: None,
+            }),
+            80,
+        )
+        .unwrap();
+
+    let child = NodeId::new();
+    let make = || {
+        prepared(
+            "bb",
+            vec![
+                entry(root, "root", 2, None),
+                entry(child, "child", 3, Some(("root", root))),
+            ],
+            Some(child),
+            vec![child],
+        )
+    };
+    assert!(matches!(
+        store.import_pi(&request(None), make(), 89),
+        Err(StoreError::Conflict(_))
+    ));
+    let second = store
+        .import_pi(&request(Some(1)), make(), 90)
+        .unwrap()
+        .revision;
+    assert_eq!(second.revision, 2);
+    assert_eq!(second.session_id, original.session_id);
+    let chat = store.get_session(original.session_id).unwrap();
+    assert_eq!(chat.active_branch, original.reopened_branch);
+    assert_eq!(chat.updated_at, 80);
+    assert_eq!(
+        store.get_branch(chat.active_branch).unwrap().head,
+        Some(native)
+    );
+    assert_eq!(original.reopened_head, Some(root));
+    assert_eq!(second.reopened_head, Some(child));
+    assert_eq!(
+        store.pi_import_branches(IDENTITY, 1, None, 1).unwrap()[0].imported_head,
+        Some(root)
+    );
+    let nodes = store.read_branch(second.reopened_branch, None, 10).unwrap();
+    assert_eq!(nodes.len(), 2);
+    assert!(
+        nodes
+            .iter()
+            .any(|node| node.id == root && node.branch_id == original.reopened_branch)
+    );
+    assert!(
+        nodes
+            .iter()
+            .any(|node| node.id == child && node.parent == Some(root))
+    );
+    let original_nodes = store.read_branch(chat.active_branch, None, 10).unwrap();
+    assert!(
+        original_nodes
+            .iter()
+            .any(|node| node.id == native && node.parent == Some(root))
+    );
+    assert!(!original_nodes.iter().any(|node| node.id == child));
+    let events = store.read_events(original.last_event, 10).unwrap();
+    assert!(events.iter().any(|event| matches!(
+        event.event,
+        Event::PiImportPublished {
+            created_nodes: 1,
+            entry_count: 2,
+            ..
+        }
+    )));
+    assert_eq!(store.latest_pi_import(IDENTITY).unwrap(), Some(second));
+}
+
+#[test]
+fn conflict_after_writing_a_node_rolls_back_entire_revision_and_receipt() {
+    let mut store = Store::in_memory().unwrap();
+    let root = NodeId::new();
+    let original = store
+        .import_pi(
+            &request(None),
+            prepared(
+                "aa",
+                vec![entry(root, "root", 2, None)],
+                Some(root),
+                vec![root],
+            ),
+            70,
+        )
+        .unwrap()
+        .revision;
+    let fresh = NodeId::new();
+    let next_request = request(Some(1));
+    let mut changed = entry(root, "root", 2, None);
+    changed.source_sha256 = "cd".repeat(32);
+    let failed = store.import_pi(
+        &next_request,
+        prepared(
+            "bb",
+            vec![entry(fresh, "fresh", 3, None), changed],
+            Some(fresh),
+            vec![root, fresh],
+        ),
+        80,
+    );
+    assert!(matches!(failed, Err(StoreError::Conflict(_))));
+    assert_eq!(store.last_event_sequence().unwrap(), original.last_event);
+    assert_eq!(store.latest_pi_import(IDENTITY).unwrap(), Some(original));
+
+    // The same ID and the earlier staged node can be used on retry.
+    let retried = store
+        .import_pi(
+            &next_request,
+            prepared(
+                "bb",
+                vec![entry(fresh, "fresh", 3, None), entry(root, "root", 2, None)],
+                Some(fresh),
+                vec![root, fresh],
+            ),
+            81,
+        )
+        .unwrap();
+    assert!(retried.applied);
+    assert_eq!(retried.revision.revision, 2);
+}
+
+#[test]
+fn import_requires_environment_and_read_only_revision_blocks_resume() {
+    let mut store = Store::in_memory().unwrap();
+    let first = store
+        .import_pi(&request(None), prepared("aa", vec![], None, vec![]), 70)
+        .unwrap()
+        .revision;
+    let run_id = RunId::new();
+    let begin = CommandRequest::new(Command::BeginRun {
+        id: run_id,
+        session_id: first.session_id,
+        branch_id: first.reopened_branch,
+    });
+    assert!(matches!(
+        store.execute(&begin, 71),
+        Err(StoreError::Conflict(_))
+    ));
+    let env = EnvironmentId::new();
+    let chat = store
+        .bind_imported_environment(first.session_id, 0, "/tmp", env, 72)
+        .unwrap();
+    assert_eq!(chat.metadata_revision, 1);
+    assert_eq!(chat.environment, Some(env));
+    assert_eq!(chat.cwd, "/tmp");
+    assert!(matches!(
+        store.bind_imported_environment(chat.id, 0, "/tmp", env, 73),
+        Err(StoreError::Conflict(_))
+    ));
+    store.execute(&begin, 74).unwrap();
+    let blocked = store.import_pi(&request(Some(1)), prepared("bb", vec![], None, vec![]), 75);
+    assert!(matches!(blocked, Err(StoreError::Busy(_))));
+    let run = store.get_run(run_id).unwrap();
+    store
+        .execute(
+            &CommandRequest::new(Command::SetRunState {
+                lease: run.lease(),
+                state: RunState::Paused,
+                reason: None,
+            }),
+            76,
+        )
+        .unwrap();
+
+    let node = NodeId::new();
+    let mut unknown = entry(node, "opaque", 2, None);
+    unknown.payload = NodePayload::ImportedOpaque {
+        source_format: "pi-v3".into(),
+        original: serde_json::json!({"type":"unknown-executable-history"}),
+    };
+    let mut unsupported = prepared("bb", vec![unknown], Some(node), vec![node]);
+    unsupported.read_only = true;
+    unsupported.issue_counts.insert("unknown_entry".into(), 1);
+    let imported = store
+        .import_pi(&request(Some(1)), unsupported, 80)
+        .unwrap()
+        .revision;
+    assert!(imported.read_only);
+    assert_eq!(
+        store.get_session(chat.id).unwrap().active_branch,
+        first.reopened_branch
+    );
+    let paused = store.get_run(run_id).unwrap();
+    let resume = CommandRequest::new(Command::ResumeRun {
+        run_id,
+        expected_epoch: paused.epoch,
+    });
+    assert!(
+        matches!(store.execute(&resume, 81), Err(StoreError::Conflict(message)) if message.contains("read-only"))
+    );
+    assert_eq!(store.get_run(run_id).unwrap(), paused);
+}
+
+#[test]
+fn import_refuses_cross_branch_edits_and_forged_executable_opaque_history() {
+    let mut store = Store::in_memory().unwrap();
+    let target = NodeId::new();
+    let other = NodeId::new();
+    let mut edit = entry(other, "other", 3, None);
+    edit.payload = NodePayload::ContextEdit {
+        target,
+        replacement: None,
+    };
+    let request = request(None);
+    let cross_branch = prepared(
+        "aa",
+        vec![entry(target, "target", 2, None), edit],
+        Some(other),
+        vec![target, other],
+    );
+    assert!(matches!(
+        store.import_pi(&request, cross_branch, 75),
+        Err(StoreError::Invalid(_))
+    ));
+
+    let mut opaque = entry(other, "other", 2, None);
+    opaque.payload = NodePayload::ImportedOpaque {
+        source_format: "pi-v3".into(),
+        original: serde_json::json!({"type":"unknown"}),
+    };
+    let claimed_compatible = prepared("aa", vec![opaque], Some(other), vec![other]);
+    assert!(matches!(
+        store.import_pi(&request, claimed_compatible, 76),
+        Err(StoreError::Invalid(_))
+    ));
+    assert!(store.latest_pi_import(IDENTITY).unwrap().is_none());
+    assert_eq!(store.last_event_sequence().unwrap(), 0);
+    assert!(store.list_sessions(10).unwrap().is_empty());
+}

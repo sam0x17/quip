@@ -95,6 +95,7 @@ fn apply_with_waiting(
             consume_mail,
         } => {
             let mut session = writable_session(c, *session_id)?;
+            pi_import::require_editable(c, *session_id)?;
             let mut branch = own_branch(c, *session_id, *branch_id)?;
             revision(branch.context_revision, *expected_revision)?;
             actor(
@@ -280,6 +281,7 @@ fn apply_with_waiting(
             branch_id,
         } => {
             let session = writable_session(c, *session_id)?;
+            pi_import::require_executable(c, &session)?;
             own_branch(c, *session_id, *branch_id)?;
             if session.active_branch != *branch_id {
                 return Err(StoreError::Conflict(
@@ -398,7 +400,9 @@ fn apply_with_waiting(
                     "only paused, blocked, or interrupted runs can resume".into(),
                 ));
             }
-            if session(c, run.session_id)?.active_branch != run.branch_id {
+            let chat = writable_session(c, run.session_id)?;
+            pi_import::require_executable(c, &chat)?;
+            if chat.active_branch != run.branch_id {
                 return Err(StoreError::Conflict(
                     "select the run's branch before resuming it".into(),
                 ));
@@ -759,7 +763,7 @@ fn own_node(c: &Connection, session_id: SessionId, id: NodeId) -> Result<Convers
     }
     Ok(node)
 }
-fn insert_branch(c: &Connection, branch: &Branch) -> Result<()> {
+pub(super) fn insert_branch(c: &Connection, branch: &Branch) -> Result<()> {
     c.execute(
         "INSERT INTO branches(id,session_id,head,context_revision,record) VALUES (?1,?2,?3,?4,?5)",
         params![

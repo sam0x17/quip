@@ -5,7 +5,7 @@ use std::path::Path;
 const BASE_SCHEMA_VERSION: u32 = 1;
 // Each entry advances the version once. Keep shipped migrations in this list
 // so a store can open a journal written by any supported older release.
-const MIGRATIONS: &[&str] = &[];
+const MIGRATIONS: &[&str] = &[include_str!("pi_import/schema.sql")];
 pub const SCHEMA_VERSION: u32 = BASE_SCHEMA_VERSION + MIGRATIONS.len() as u32;
 const APPLICATION_ID: u32 = 0x5354_5250;
 const FORMAT: &str = "strapon-sqlite-journal";
