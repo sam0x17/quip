@@ -1,6 +1,7 @@
 //! Owned user-service registration and lifecycle control. External inference
 //! endpoints are never stopped or adopted by these adapters.
 
+mod chat_import;
 mod format;
 mod lifecycle;
 mod manager;
@@ -11,6 +12,7 @@ mod setup;
 mod tests;
 mod update;
 
+pub use chat_import::{ChatImportFailure, ChatImportReceipt, ChatImportReport};
 pub use lifecycle::{LifecycleControl, LifecycleFuture};
 pub use runner::{
     CommandFuture, CommandOutput, CommandRunner, ManagerCommand, SystemCommandRunner,
@@ -159,6 +161,7 @@ impl ServiceManager {
         let _lock = ownership::lock(&layout)?;
         update::require_no_update(&layout)?;
         setup::require_no_setup(&layout)?;
+        chat_import::require_no_chat_import(&layout)?;
         self.install_inner(&layout).await
     }
 
@@ -259,6 +262,7 @@ impl ServiceManager {
         let _lock = ownership::lock(&layout)?;
         update::require_no_update(&layout)?;
         setup::require_no_setup(&layout)?;
+        chat_import::require_no_chat_import(&layout)?;
         let mut manifest = required(&layout)?;
         self.start_inner(&layout, &mut manifest).await
     }
@@ -268,6 +272,7 @@ impl ServiceManager {
         let _lock = ownership::lock(&layout)?;
         update::require_no_update(&layout)?;
         setup::require_no_setup(&layout)?;
+        chat_import::require_no_chat_import(&layout)?;
         let mut manifest = required(&layout)?;
         self.stop_inner(&layout, &mut manifest, force).await
     }
@@ -277,6 +282,7 @@ impl ServiceManager {
         let _lock = ownership::lock(&layout)?;
         update::require_no_update(&layout)?;
         setup::require_no_setup(&layout)?;
+        chat_import::require_no_chat_import(&layout)?;
         let mut manifest = required(&layout)?;
         self.stop_inner(&layout, &mut manifest, force).await?;
         self.start_inner(&layout, &mut manifest).await
@@ -302,6 +308,9 @@ impl ServiceManager {
         if status.pending.is_none() && ownership::read_setup(&layout)?.is_some() {
             status.pending = Some("setting_up".into());
         }
+        if status.pending.is_none() && ownership::read_chat_import(&layout)?.is_some() {
+            status.pending = Some("importing_chats".into());
+        }
         Ok(status)
     }
 
@@ -312,6 +321,7 @@ impl ServiceManager {
         let _lock = ownership::lock(&layout)?;
         update::require_no_update(&layout)?;
         setup::require_no_setup(&layout)?;
+        chat_import::require_no_chat_import(&layout)?;
         let manifest = required(&layout)?;
         // The attempted installation may have stopped after saving its manifest
         // and before publishing its registration. Both recorded bytes are owned.

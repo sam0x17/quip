@@ -5,14 +5,14 @@ use std::{fs, os::unix::fs::PermissionsExt, sync::Mutex};
 const BEFORE: &[u8] = b"fixture executable one";
 const CANDIDATE: &[u8] = b"fixture executable two";
 
-struct Fixture {
+pub(in crate::service) struct Fixture {
     _root: tempfile::TempDir,
-    manager: ServiceManager,
-    daemon: Arc<FakeDaemon>,
+    pub(in crate::service) manager: ServiceManager,
+    pub(in crate::service) daemon: Arc<FakeDaemon>,
 }
 
 impl Fixture {
-    async fn new(running: bool) -> Self {
+    pub(in crate::service) async fn new(running: bool) -> Self {
         Self::with_name(running, InstallationName::Quip).await
     }
 
@@ -58,11 +58,11 @@ impl Fixture {
         }
     }
 
-    fn manifest(&self) -> Manifest {
+    pub(in crate::service) fn manifest(&self) -> Manifest {
         ownership::read(&self.daemon.layout).unwrap().unwrap()
     }
 
-    fn add_candidate(&self) {
+    pub(in crate::service) fn add_candidate(&self) {
         fs::write(&self.manager.spec.executable, CANDIDATE).unwrap();
     }
 
@@ -91,20 +91,20 @@ impl Fixture {
     }
 }
 
-struct FakeDaemon {
-    layout: Layout,
-    state: Mutex<FakeState>,
+pub(in crate::service) struct FakeDaemon {
+    pub(in crate::service) layout: Layout,
+    pub(in crate::service) state: Mutex<FakeState>,
 }
 
 #[derive(Default)]
-struct FakeState {
+pub(in crate::service) struct FakeState {
     enabled: bool,
     loaded: Option<PathBuf>,
     daemon: Option<LifecycleStatus>,
     receipt: Option<ShutdownOperation>,
     actions: Vec<Action>,
-    busy: bool,
-    fail_candidate: bool,
+    pub(in crate::service) busy: bool,
+    pub(in crate::service) fail_candidate: bool,
     pid_counter: u32,
 }
 
