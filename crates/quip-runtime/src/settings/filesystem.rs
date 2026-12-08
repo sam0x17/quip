@@ -31,7 +31,7 @@ impl Directory {
         Self::from_file(path, file).map(Some)
     }
 
-    pub(super) fn create(path: &Path) -> SettingsResult<Self> {
+    pub(crate) fn create(path: &Path) -> SettingsResult<Self> {
         if let Some(directory) = Self::open(path)? {
             if let Some(parent) = directory.path.parent() {
                 File::open(parent)?.sync_all()?;

@@ -13,8 +13,8 @@ mod migration;
 mod pi_import;
 mod schema;
 
-pub use agents::{AgentActor, AgentExecution, AgentPolicy};
 pub use agents::turns::{AgentTurnClaim, AgentTurnTrigger};
+pub use agents::{AgentActor, AgentExecution, AgentPolicy};
 pub use blobs::{BlobStore, MAX_BLOB_RANGE_BYTES};
 pub use error::{Result, StoreError};
 pub use goals::{
@@ -225,6 +225,11 @@ impl Store {
     pub fn active_run(&self, session_id: SessionId) -> Result<Option<Run>> {
         session(&self.connection, session_id)?;
         commands::live_run(&self.connection, session_id)
+    }
+
+    pub fn session_has_unknown_tool_effects(&self, session_id: SessionId) -> Result<bool> {
+        session(&self.connection, session_id)?;
+        commands::session_has_unknown(&self.connection, session_id)
     }
     pub fn get_tool(&self, id: ToolInvocationId) -> Result<ToolInvocation> {
         tool(&self.connection, id)

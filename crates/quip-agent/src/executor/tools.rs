@@ -443,7 +443,7 @@ fn effect(name: &str) -> EffectKind {
             EffectKind::ReadOnly
         }
         "write" | "edit" | "agent_spawn" | "agent_send" | "agent_wait" | "agent_interrupt"
-        | "agent_follow_up" => EffectKind::Mutating,
+        | "agent_follow_up" | "git_integrate" | "git_worktree" => EffectKind::Mutating,
         _ => EffectKind::Unknown,
     }
 }

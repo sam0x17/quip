@@ -1,8 +1,9 @@
 use super::{Executor, Future, NativeProjection, Pin, ToolError, ToolResult};
 use quip_tools::native::Cancellation;
 use quip_types::{
-    AgentFileAccess, AgentId, AgentSendArgs, AgentSpawnArgs, AgentWait, RunLease, SystemPatch,
-    ToolDefinition, ToolInvocation, ToolInvocationId,
+    AgentFileAccess, AgentId, AgentSendArgs, AgentSpawnArgs, AgentWait, AgentWorkspaceChange,
+    AgentWorkspaceChangeKind, RunLease, SystemPatch, ToolDefinition, ToolInvocation,
+    ToolInvocationId,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -37,6 +38,7 @@ pub enum CoordinatedCall {
     Interrupt(AgentTargetArgs),
     FollowUp(AgentFollowUpArgs),
     Result(AgentTargetArgs),
+    Workspace(AgentId, AgentWorkspaceChange),
 }
 
 #[derive(Debug, Deserialize)]
@@ -59,6 +61,15 @@ pub struct AgentFollowUpArgs {
     pub objective: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkspaceTarget {
+    agent_id: AgentId,
+    source_commit: String,
+    target_branch: String,
+    target_commit: String,
+}
+
 const WAIT_MARKER: &str = "agent_wait_registered";
 
 #[derive(Clone, Copy)]
@@ -70,10 +81,12 @@ pub(super) enum ModelTool {
     Interrupt,
     FollowUp,
     Result,
+    GitIntegrate,
+    GitCleanup,
 }
 
 impl ModelTool {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 9] = [
         Self::Spawn,
         Self::List,
         Self::Send,
@@ -81,6 +94,8 @@ impl ModelTool {
         Self::Interrupt,
         Self::FollowUp,
         Self::Result,
+        Self::GitIntegrate,
+        Self::GitCleanup,
     ];
 
     pub(super) fn named(name: &str) -> Option<Self> {
@@ -96,6 +111,8 @@ impl ModelTool {
             Self::Interrupt => "agent_interrupt",
             Self::FollowUp => "agent_follow_up",
             Self::Result => "agent_result",
+            Self::GitIntegrate => "git_integrate",
+            Self::GitCleanup => "git_worktree",
         }
     }
 
@@ -108,6 +125,22 @@ impl ModelTool {
             Self::Interrupt => serde_json::from_value(args).map(CoordinatedCall::Interrupt),
             Self::FollowUp => serde_json::from_value(args).map(CoordinatedCall::FollowUp),
             Self::Result => serde_json::from_value(args).map(CoordinatedCall::Result),
+            Self::GitIntegrate | Self::GitCleanup => {
+                let args: WorkspaceTarget = serde_json::from_value(args)?;
+                Ok(CoordinatedCall::Workspace(
+                    args.agent_id,
+                    AgentWorkspaceChange {
+                        kind: if matches!(self, Self::GitIntegrate) {
+                            AgentWorkspaceChangeKind::Integrate
+                        } else {
+                            AgentWorkspaceChangeKind::Cleanup
+                        },
+                        source_commit: args.source_commit,
+                        target_branch: args.target_branch,
+                        target_commit: args.target_commit,
+                    },
+                ))
+            }
         }
     }
 
@@ -167,6 +200,24 @@ impl ModelTool {
                 json!({"agent_id": id()}),
                 &["agent_id"],
             ),
+            Self::GitIntegrate | Self::GitCleanup => {
+                let commit = json!({"type":"string","pattern":"^([0-9a-f]{40}|[0-9a-f]{64})$"});
+                let description = if matches!(self, Self::GitIntegrate) {
+                    "Explicitly fast-forward the recorded parent branch to the settled, committed result of a direct child. Review the result before calling."
+                } else {
+                    "Remove a clean direct-child worktree after its recorded result has been integrated. The child branch and session are preserved."
+                };
+                schema(
+                    description,
+                    json!({"agent_id": id(), "source_commit": commit, "target_branch": text(), "target_commit": commit}),
+                    &[
+                        "agent_id",
+                        "source_commit",
+                        "target_branch",
+                        "target_commit",
+                    ],
+                )
+            }
         };
         if matches!(self, Self::Wait) {
             definition.parameters["oneOf"] = json!([
@@ -207,7 +258,9 @@ impl Executor {
                 permissions.files >= AgentFileAccess::Read
             }
             "write" | "edit" => permissions.files == AgentFileAccess::ReadWrite,
-            "bash" => permissions.shell && permissions.files == AgentFileAccess::ReadWrite,
+            "bash" | "git_integrate" | "git_worktree" => {
+                permissions.shell && permissions.files == AgentFileAccess::ReadWrite
+            }
             "agent_spawn" | "agent_follow_up" => permissions.spawn,
             _ if ModelTool::named(name).is_some() => true,
             _ if super::browser::is_browser_tool(name) => permissions.browser,
