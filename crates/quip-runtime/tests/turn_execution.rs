@@ -28,6 +28,8 @@ mod browser;
 mod goals;
 #[path = "turn_execution/live.rs"]
 mod live;
+#[path = "turn_execution/mcp.rs"]
+mod mcp;
 
 async fn bounded<T>(future: impl Future<Output = T>) -> T {
     timeout(Duration::from_secs(10), future)

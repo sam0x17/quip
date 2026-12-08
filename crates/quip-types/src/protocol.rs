@@ -23,6 +23,22 @@ pub struct DisplayProfile {
     pub automatic_compaction: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpTransport {
+    Stdio,
+    StreamableHttp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServerStatus {
+    pub name: String,
+    pub transport: McpTransport,
+    pub enabled: bool,
+    pub connected_sessions: u32,
+    pub last_error: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionCard {
     pub active_run: Option<Run>,
@@ -80,6 +96,7 @@ pub struct ClientRequest {
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum ClientAction {
     Status,
+    GetMcpStatus,
     GetDisplayProfile,
     GetSessionCard {
         session_id: SessionId,
@@ -188,6 +205,7 @@ pub struct ServerResponse {
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum ServerResult {
     Lifecycle(LifecycleStatus),
+    McpStatuses(Vec<McpServerStatus>),
     DisplayProfile(Option<DisplayProfile>),
     SessionCard(SessionCard),
     GoalCard(Option<GoalCard>),

@@ -3,14 +3,14 @@ use quip_tools::native::{Cancellation, browser::LIGHTPANDA_TOOL_PREFIX};
 use quip_types::{SystemPatch, ToolDefinition};
 use serde_json::Value;
 
-pub type BrowserFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub type ExternalToolFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Daemon-owned browser tools and the current dispatch policy for one chat.
-pub trait BrowserTools: Send + Sync {
+/// Daemon-owned external tools and their current dispatch policy for one chat.
+pub trait ExternalTools: Send + Sync {
     fn definitions<'a>(
         &'a self,
         cancellation: &'a Cancellation,
-    ) -> BrowserFuture<'a, Vec<ToolDefinition>>;
+    ) -> ExternalToolFuture<'a, Vec<ToolDefinition>>;
 
     /// Return an error result for a known refusal before dispatch. Return
     /// `ToolError::Uncertain` when an admitted operation lost its response.
@@ -20,28 +20,35 @@ pub trait BrowserTools: Send + Sync {
         arguments: &'a Value,
         context: &'a ToolContext,
         cancellation: &'a Cancellation,
-    ) -> BrowserFuture<'a, Result<ToolResult, ToolError>>;
+    ) -> ExternalToolFuture<'a, Result<ToolResult, ToolError>>;
 }
 
 pub(super) fn is_browser_tool(name: &str) -> bool {
     name.starts_with(LIGHTPANDA_TOOL_PREFIX)
 }
 
+pub(super) fn is_mcp_tool(name: &str) -> bool {
+    name.starts_with("mcp__") && !is_browser_tool(name)
+}
+
 impl Executor {
-    pub(super) async fn browser_tools_patch(
+    pub(super) async fn external_tools_patch(
         &self,
         projection: &NativeProjection,
         cancellation: &Cancellation,
     ) -> Option<SystemPatch> {
-        let definitions = match self.browser.as_ref() {
-            Some(browser) => browser.definitions(cancellation).await,
-            None => Vec::new(),
-        };
+        let mut definitions = Vec::new();
+        if let Some(browser) = &self.browser {
+            definitions.extend(browser.definitions(cancellation).await);
+        }
+        if let Some(mcp) = &self.mcp {
+            definitions.extend(mcp.definitions(cancellation).await);
+        }
         let existing = &projection.system.tools;
         let tools_removed: Vec<_> = existing
             .iter()
             .filter(|tool| {
-                is_browser_tool(&tool.name)
+                (is_browser_tool(&tool.name) || is_mcp_tool(&tool.name))
                     && !definitions.iter().any(|current| current.name == tool.name)
             })
             .map(|tool| tool.name.clone())
@@ -60,17 +67,23 @@ impl Executor {
         })
     }
 
-    pub(super) async fn browser_call(
+    pub(super) async fn external_tool_call(
         &self,
         name: &str,
         arguments: &Value,
         context: &ToolContext,
         cancellation: &Cancellation,
     ) -> Result<ToolResult, ToolError> {
-        if let Some(browser) = &self.browser {
-            return browser.call(name, arguments, context, cancellation).await;
+        let browser = is_browser_tool(name);
+        let tools = if browser { &self.browser } else { &self.mcp };
+        if let Some(tools) = tools {
+            return tools.call(name, arguments, context, cancellation).await;
         }
-        let mut refusal = ToolResult::text("Lightpanda is unavailable for this chat.");
+        let mut refusal = ToolResult::text(if browser {
+            "Lightpanda is unavailable for this chat."
+        } else {
+            "MCP tools are unavailable for this chat."
+        });
         refusal.is_error = true;
         Ok(refusal)
     }

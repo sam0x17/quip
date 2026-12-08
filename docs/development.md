@@ -167,6 +167,41 @@ browser and removes its temporary profile. Set `lightpanda_idle_timeout_seconds`
 to change the default of 60 seconds. A request already dispatched when you
 disable Lightpanda can finish within its original deadline.
 
+### Configured MCP servers
+
+Set up a named server in the global settings file. Stdio uses an absolute
+executable path and working directory and passes arguments directly.
+
+```toml
+[mcp.servers.notes]
+transport = "stdio"
+executable = "/absolute/path/to/notes-server"
+cwd = "/absolute/path/to/notes"
+args = ["--stdio"]
+```
+
+The server inherits the chat's captured environment. Set `inherit_environment`
+to a list of variable names to pass a subset.
+
+```toml
+[mcp.servers.catalog]
+transport = "streamable_http"
+url = "https://catalog.example/mcp"
+auth = { kind = "file", path = "/absolute/path/to/private-bearer-token" }
+```
+
+HTTP bearer credentials can come from a private file or a variable in the
+chat's captured environment. Use HTTPS or a loopback address when sending
+bearer credentials. Each enabled server gets its own connection per root chat.
+
+`quip mcp list` lists the global definitions. Use `quip mcp enable notes` to
+approve a server and `quip mcp status notes` to inspect its connections and last
+error. `quip mcp disable notes` applies at the next dispatch check. A request
+already admitted can finish within its deadline.
+
+The global settings file is the approval boundary. Project manifest review
+and in-chat MCP controls are planned separately.
+
 ### Prepare model files
 
 On Apple Silicon with macOS 15 or newer and at least 96 GiB of unified memory,
@@ -323,7 +358,7 @@ A new prompt cannot replace an unfinished turn. Use `--tui-mode=regular` to keep
 the chat on the main terminal screen. The resume picker opens on that screen
 before entering the default fullscreen chat. `quip resume` opens the All view
 when another project has a running or waiting chat. Use Tab to switch scopes.
-Steering queues, model switching, and general MCP server configuration are in
+Steering queues, model switching, and in-chat MCP server controls are in
 development.
 
 ### Print, piped input, and JSONL

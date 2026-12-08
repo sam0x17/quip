@@ -4,7 +4,7 @@ pub(crate) mod goals;
 
 use crate::{
     EnvironmentStore, LightpandaConfig, Result, RuntimeError, RuntimePaths, browser::Browsers,
-    journal::JournalHandle, live::LivePreviews,
+    journal::JournalHandle, live::LivePreviews, mcp::McpServers,
 };
 use quip_agent::{
     bridge::{RequestOptions, StoredArtifacts},
@@ -124,6 +124,7 @@ struct ActiveRun {
 struct PreparedExecution {
     tool_context: ToolContext,
     skill_paths: Option<SkillPaths>,
+    root_session: bool,
 }
 
 pub(crate) struct Supervisor {
@@ -135,6 +136,7 @@ pub(crate) struct Supervisor {
     admission: Arc<Semaphore>,
     preparation_admission: Arc<Semaphore>,
     browsers: Option<Browsers>,
+    mcp: McpServers,
     active: HashMap<RunId, ActiveRun>,
     goal_wake_at: Option<TimestampMs>,
     tasks: JoinSet<(RunLease, std::result::Result<(), String>)>,
@@ -165,6 +167,7 @@ impl Supervisor {
                 .clone()
                 .map(|browser| Browsers::new(browser, paths))
                 .transpose()?,
+            mcp: McpServers::new(paths)?,
             config,
             journal,
             active: HashMap::new(),
@@ -182,14 +185,15 @@ impl Supervisor {
         !self.active.is_empty() || self.has_tasks()
     }
 
-    pub fn has_browsers(&self) -> bool {
-        self.browsers.as_ref().is_some_and(Browsers::has_sessions)
+    pub fn has_tool_sessions(&self) -> bool {
+        self.browsers.as_ref().is_some_and(Browsers::has_sessions) || self.mcp.has_chats()
     }
 
-    pub fn reap_browsers(&mut self) {
+    pub fn reap_tool_sessions(&mut self) {
         if let Some(browsers) = &mut self.browsers {
             browsers.reap_idle();
         }
+        self.mcp.reap();
     }
 
     pub fn cancel_all(&self) {
@@ -263,6 +267,11 @@ impl Supervisor {
 
     pub async fn handle(&mut self, control: Control) {
         let response = match control.action {
+            ClientAction::GetMcpStatus => self
+                .mcp
+                .status()
+                .map(ServerResult::McpStatuses)
+                .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string())),
             ClientAction::StartTurn(request) => self.start(*request, false).await,
             ClientAction::ResumeTurn(request) => self.start(*request, true).await,
             ClientAction::CancelTurn(request) => self.cancel(*request).await,
@@ -404,6 +413,7 @@ impl Supervisor {
         Ok(PreparedExecution {
             tool_context,
             skill_paths,
+            root_session: session.parent_id.is_none(),
         })
     }
 
@@ -416,9 +426,16 @@ impl Supervisor {
         let PreparedExecution {
             tool_context,
             skill_paths,
+            root_session,
         } = prepared;
         let goal_id = goal.as_ref().map(|(id, _)| *id);
         let lease = run.lease();
+        let mcp = if root_session {
+            self.mcp
+                .for_turn(run.session_id, lease, &tool_context.environment)
+        } else {
+            None
+        };
         let (provider, admission, inference_gate, slot_assignment) =
             match &self.config.managed_inference {
                 Some(managed) => {
@@ -455,6 +472,7 @@ impl Supervisor {
                 .browsers
                 .as_mut()
                 .map(|browsers| browsers.session(run.session_id)),
+            mcp,
         };
         let settings = self.config.skill_settings.clone();
         let limits = self.config.skill_limits.clone();
@@ -562,6 +580,9 @@ impl Supervisor {
         if let Some(browsers) = &mut self.browsers
             && let Err(error) = browsers.shutdown().await
         {
+            failure.get_or_insert(error);
+        }
+        if let Err(error) = self.mcp.shutdown().await {
             failure.get_or_insert(error);
         }
         match failure {

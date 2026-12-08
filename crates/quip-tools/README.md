@@ -105,6 +105,22 @@ transport failure closes the browser. A later request starts with fresh state.
 Quip's daemon checks the global setting immediately before dispatch and records
 an uncertain tool outcome if an admitted request loses its result.
 
+## Configured MCP servers
+
+The optional `mcp` feature exposes `native::mcp::McpSession` for servers the
+caller has enabled. A session connects on demand to a stdio executable or a
+Streamable HTTP endpoint. Stdio uses the supplied working directory, arguments,
+and environment. HTTP supports current discovery and legacy initialization,
+including paginated tool discovery and SSE replies.
+
+Keep one session per chat and configured server. Use `definitions` to expose
+tool names under the server's `mcp__SERVER__` prefix. `call_if` checks the caller's
+policy before connecting and before dispatch. It sends one tool request and
+reports lost or incomplete responses through `McpError::effect_uncertain`.
+Record those outcomes for reconciliation before issuing a replacement call.
+Stdio processes are reaped when the session closes. The caller owns server
+configuration, trust, credentials, and the tool journal.
+
 ## Skills
 
 The `skills` feature is included by `native` and can also be enabled on its own.
