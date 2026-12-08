@@ -13,8 +13,16 @@ Start a foreground daemon with `quip daemon run --endpoint URL`, where
 `URL` is a full Qwen-compatible chat-completions endpoint. The `settings`
 commands manage the saved execution profile. Use `quip daemon install` and
 `quip daemon start` to supervise the daemon through the user service manager.
-Managed inference, goals, coordinated subagents, MCP, and migration remain
-pending.
+
+`quip agents SESSION_ID` manages the session's delegated agents. Run
+`quip agents SESSION_ID spawn 'Review the parser' --workspace research` for a
+read-only assignment. Coding assignments use an isolated Git worktree by
+default. `list` and `status` show current assignments. `inbox` includes
+questions and their mail IDs, which `send AGENT_ID 'Answer' --kind answer
+--reply-to MAIL_ID` uses to correlate replies. `wait AGENT_ID` stays attached
+until the agent settles, and `result AGENT_ID` reads the recorded report.
+`follow-up`, `pause`, `resume`, `cancel`, `integrate`, and `cleanup` have
+individual `--help` pages.
 
 Part of the [Quip workspace](https://github.com/sam0x17/quip). See the
 [development guide](https://github.com/sam0x17/quip/blob/main/docs/development.md)

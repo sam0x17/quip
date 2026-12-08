@@ -84,7 +84,7 @@ enum AgentAction {
 
 #[derive(Args)]
 struct Page {
-    #[arg(long, default_value_t = 100, value_parser = value_parser!(u32).range(1..=u64::from(MAX_QUERY_ITEMS)))]
+    #[arg(long, default_value_t = 100, value_parser = value_parser!(u32).range(1..=i64::from(MAX_QUERY_ITEMS)))]
     limit: u32,
 }
 
