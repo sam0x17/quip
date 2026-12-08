@@ -68,6 +68,20 @@ pub enum ClientAction {
         after: Option<GoalId>,
         limit: u32,
     },
+    AgentCommand(Box<AgentControlRequest>),
+    GetAgent {
+        agent_id: AgentId,
+    },
+    ListAgents {
+        parent_id: SessionId,
+        after: Option<AgentId>,
+        limit: u32,
+    },
+    ReadAgentInbox {
+        session_id: SessionId,
+        after: MailSequence,
+        limit: u32,
+    },
     ListSessions {
         limit: u32,
     },
@@ -154,6 +168,11 @@ pub enum ServerResult {
     GoalCommand(GoalOperationOutcome),
     Goal(Option<Box<GoalView>>),
     Goals(Vec<GoalRecord>),
+    AgentCommand(Box<AgentOutcome>),
+    AgentWorkspace(Box<ToolOutcome>),
+    Agent(Box<AgentRecord>),
+    Agents(Vec<AgentRecord>),
+    AgentInbox(Vec<AgentInboxItem>),
     Sessions(Vec<Session>),
     BlobChunk {
         reference: BlobRef,

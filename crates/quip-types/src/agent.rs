@@ -29,6 +29,23 @@ impl AgentPermissions {
         spawn: true,
     };
 
+    pub const RESEARCH: Self = Self {
+        files: AgentFileAccess::Read,
+        shell: false,
+        browser: true,
+        spawn: true,
+    };
+
+    pub fn intersect(self, limit: Self) -> Self {
+        let files = self.files.min(limit.files);
+        Self {
+            files,
+            shell: files == AgentFileAccess::ReadWrite && self.shell && limit.shell,
+            browser: self.browser && limit.browser,
+            spawn: self.spawn && limit.spawn,
+        }
+    }
+
     pub fn allows(self, requested: Self) -> bool {
         requested.files <= self.files
             && (!requested.shell || self.shell)
@@ -184,4 +201,94 @@ pub struct AgentOutcome {
     pub first_event: EventSequence,
     pub last_event: EventSequence,
     pub result: AgentCommandResult,
+}
+
+/// Workspace selection before the daemon resolves the checkout identity.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentWorkspaceChoice {
+    #[default]
+    Worktree,
+    Shared,
+    Research,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentSpawnArgs {
+    pub name: Option<String>,
+    pub objective: String,
+    pub model: Option<String>,
+    pub workspace: Option<AgentWorkspaceChoice>,
+    pub permissions: Option<AgentPermissions>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentSendArgs {
+    pub recipient: AgentId,
+    pub kind: MailKind,
+    pub body: String,
+    pub reply_to: Option<MailId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<BlobRef>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AgentWait {
+    Child { agent_id: AgentId },
+    Answer { correlation_id: MailId },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentWorkspaceChangeKind {
+    Integrate,
+    Cleanup,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentWorkspaceChange {
+    pub kind: AgentWorkspaceChangeKind,
+    pub source_commit: String,
+    pub target_branch: String,
+    pub target_commit: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "data",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum AgentUserCommand {
+    Spawn(Box<AgentSpawnArgs>),
+    Send(Box<AgentSendArgs>),
+    Pause {
+        agent_id: AgentId,
+        expected_revision: Revision,
+    },
+    Resume {
+        agent_id: AgentId,
+        expected_revision: Revision,
+    },
+    Cancel {
+        agent_id: AgentId,
+        expected_revision: Revision,
+    },
+    Workspace {
+        agent_id: AgentId,
+        change: AgentWorkspaceChange,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentControlRequest {
+    pub id: CommandId,
+    pub session_id: SessionId,
+    pub command: AgentUserCommand,
 }
