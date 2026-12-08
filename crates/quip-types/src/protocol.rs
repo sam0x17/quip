@@ -26,6 +26,43 @@ pub struct DisplayProfile {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum EngineCommand {
+    Start,
+    Stop { force: bool },
+    Restart { force: bool },
+    Status,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineStatus {
+    pub backend: EngineBackend,
+    pub inhibited: bool,
+    pub process_id: Option<u32>,
+    pub activity: Option<EngineActivity>,
+    pub affected_runs: Vec<RunId>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineBackend {
+    None,
+    External,
+    Omlx,
+    LlamaCpp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineActivity {
+    pub loaded_models: u32,
+    pub loading_models: u32,
+    pub active_requests: u64,
+    pub queued_requests: u64,
+}
+
+pub const ENGINE_DISABLED_RUN_REASON: &str = "engine_disabled";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum McpTransport {
     Stdio,
@@ -199,6 +236,7 @@ pub enum ClientAction {
         session_id: SessionId,
     },
     Lifecycle(LifecycleCommand),
+    Engine(EngineCommand),
     Execute(Box<CommandRequest>),
     /// Runtime accepts exactly BeginTurn and schedules only a newly applied run.
     StartTurn(Box<CommandRequest>),
@@ -318,6 +356,7 @@ pub struct ServerResponse {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum ServerResult {
+    Engine(EngineStatus),
     UncertainEphemeralEffects(Vec<(RunId, ToolInvocationId)>),
     EphemeralEffectReconciled {
         run_id: RunId,

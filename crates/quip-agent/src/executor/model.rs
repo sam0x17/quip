@@ -3,15 +3,18 @@ use super::*;
 impl Executor {
     pub(super) async fn generate(
         &self,
+        provider: &OpenAiProvider,
         request: CompletionRequest,
         cancellation: &Cancellation,
+        revoked: Option<&Cancellation>,
         progress: &mut Progress,
     ) -> Generation {
         progress.generation();
         let result = tokio::select! {
             biased;
             _ = cancellation.cancelled() => return interrupted_cancel(PartialResponse::default()),
-            result = self.provider.stream(request) => result,
+            _ = wait_for_engine_revoke(revoked) => return interrupted_cancel(PartialResponse::default()),
+            result = provider.stream(request) => result,
         };
         let mut stream = match result {
             Ok(stream) => stream,
@@ -26,6 +29,7 @@ impl Executor {
             let event = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => return interrupted_cancel(stream.partial().clone()),
+                _ = wait_for_engine_revoke(revoked) => return interrupted_cancel(stream.partial().clone()),
                 _ = progress.wait_for_flush() => { progress.flush(); continue; }
                 event = stream.next_event() => event,
             };
@@ -50,7 +54,7 @@ impl Executor {
 
     pub(super) async fn compact(
         &self,
-        lease: RunLease,
+        (lease, provider): (RunLease, &OpenAiProvider),
         loaded: &LoadedContext,
         policy: CompactionPolicy,
         fixed: FixedContextCosts,
@@ -70,7 +74,7 @@ impl Executor {
         };
         let plan = plan.with_blob_store(&self.blobs);
         let summary_cancellation = compaction::Cancellation::default();
-        let mut provider = OpenAiSummarizer(&self.provider);
+        let mut provider = OpenAiSummarizer(provider);
         let preparation =
             compaction::prepare_checkpoint(plan, &mut provider, &summary_cancellation);
         tokio::pin!(preparation);
