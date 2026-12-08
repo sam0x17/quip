@@ -1,4 +1,5 @@
 use super::*;
+use crate::state::InstallationName;
 use std::{fs, os::unix::fs::PermissionsExt, sync::Mutex};
 
 const BEFORE: &[u8] = b"fixture executable one";
@@ -12,6 +13,10 @@ struct Fixture {
 
 impl Fixture {
     async fn new(running: bool) -> Self {
+        Self::with_name(running, InstallationName::Quip).await
+    }
+
+    async fn with_name(running: bool, name: InstallationName) -> Self {
         let root = tempfile::tempdir().unwrap();
         let home = root.path();
         let executable = home.join("executable");
@@ -24,6 +29,16 @@ impl Fixture {
             paths: RuntimePaths::new(home.join("state"), home.join("config")).unwrap(),
             uid: rustix::process::geteuid().as_raw(),
         };
+        if name == InstallationName::Strapon {
+            drop(crate::StateGuard::acquire(&spec.paths).unwrap());
+            let path = spec.paths.state.join("binding.json");
+            let binding = fs::read_to_string(&path).unwrap();
+            fs::write(
+                path,
+                binding.replace(r#""application":"quip""#, r#""application":"strapon""#),
+            )
+            .unwrap();
+        }
         let daemon = Arc::new(FakeDaemon {
             layout: ownership::paths(&spec, true).unwrap(),
             state: Mutex::new(FakeState::default()),
@@ -274,6 +289,9 @@ impl LifecycleControl for FakeDaemon {
 async fn update_replaces_running_daemon_after_exact_nonforced_shutdown() {
     let fixture = Fixture::new(true).await;
     let before = fixture.manifest();
+    assert_eq!(before.application, "quip");
+    assert!(before.identity.service_id.starts_with("io.quip.daemon."));
+    assert_eq!(before.current.executable.file_name().unwrap(), "quip",);
     let previous_daemon = fixture.manager.status().await.unwrap().daemon.unwrap();
     fixture.add_candidate();
 
@@ -288,6 +306,7 @@ async fn update_replaces_running_daemon_after_exact_nonforced_shutdown() {
     assert_ne!(daemon.instance_id, previous_daemon.instance_id);
     assert_eq!(status.executable.as_ref(), Some(&daemon.executable));
     assert_eq!(fs::read(&daemon.executable).unwrap(), CANDIDATE);
+    assert_eq!(daemon.executable.file_name().unwrap(), "quip");
     let updated = fixture.manifest();
     assert_eq!(updated.current.executable, daemon.executable);
     assert_eq!(
@@ -303,6 +322,54 @@ async fn update_replaces_running_daemon_after_exact_nonforced_shutdown() {
             .actions
             .contains(&Action::Commit(receipt.ticket.clone()))
     );
+}
+
+#[tokio::test]
+async fn update_preserves_legacy_binding_registration_name_and_executable_layout() {
+    let fixture = Fixture::with_name(true, InstallationName::Strapon).await;
+    let before = fixture.manifest();
+    let binding_path = before.identity.state.join("binding.json");
+    let binding = fs::read(&binding_path).unwrap();
+    assert_eq!(before.application, "strapon");
+    let mut identity_bytes = before.identity.uid.to_be_bytes().to_vec();
+    identity_bytes.extend(before.identity.state.as_os_str().as_encoded_bytes());
+    let service_id = format!(
+        "io.strapon.daemon.{}",
+        &ownership::hash(&identity_bytes)[..32]
+    );
+    assert_eq!(before.identity.service_id, service_id);
+    assert!(
+        before
+            .identity
+            .registration
+            .ends_with(format!("{service_id}.plist"))
+    );
+    let bin = before.identity.config.join("service/bin");
+    assert_eq!(
+        before.current.executable,
+        bin.join(ownership::hash(BEFORE)).join("strapon")
+    );
+    fixture.add_candidate();
+    let digest = ownership::hash(CANDIDATE);
+    let staged = fixture.manager.stage_update(&digest).unwrap();
+    assert_eq!(staged, bin.join(&digest).join("strapon"));
+    assert_eq!(fixture.manager.staged_update(&digest).unwrap(), staged);
+    let mut spec = fixture.manager.spec.clone();
+    spec.executable = staged.clone();
+    let updater = ServiceManager::new(spec, fixture.daemon.clone())
+        .unwrap()
+        .with_lifecycle(fixture.daemon.clone());
+
+    let status = updater.update().await.unwrap();
+
+    assert_eq!(status.manager_state, ManagerState::Running);
+    assert_eq!(status.executable, Some(staged));
+    let updated = fixture.manifest();
+    assert_eq!(updated.application, "strapon");
+    assert_eq!(updated.identity, before.identity);
+    assert_eq!(updated.previous.as_ref(), Some(&before.current));
+    assert_eq!(fs::read(binding_path).unwrap(), binding);
+    assert_eq!(fs::read(before.current.executable).unwrap(), BEFORE);
 }
 
 #[tokio::test]

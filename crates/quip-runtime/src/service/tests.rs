@@ -93,7 +93,7 @@ impl Fixture {
             ownership::stage_executable(&self.layout, &self.manager.spec.executable).unwrap();
         let contents = self.manager.render(&self.layout, &executable).unwrap();
         let manifest = Manifest {
-            application: "strapon".into(),
+            application: self.layout.name.as_str().into(),
             version: 1,
             identity: self.layout.identity.clone(),
             generation: if previous.is_some() { 2 } else { 1 },

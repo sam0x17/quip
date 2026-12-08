@@ -4,17 +4,47 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 const LOCK_OWNER: &[u8] = b"strapon state lock v1\n";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InstallationName {
+    Quip,
+    Strapon,
+}
+
+impl InstallationName {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Quip => "quip",
+            Self::Strapon => "strapon",
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
-struct Binding {
+pub(crate) struct Binding {
     application: String,
     version: u32,
-    state: std::path::PathBuf,
-    config: std::path::PathBuf,
+    state: PathBuf,
+    config: PathBuf,
+}
+
+impl Binding {
+    pub(crate) fn installation_name(
+        &self,
+        state: &Path,
+        config: &Path,
+    ) -> Option<InstallationName> {
+        if self.version != 1 || self.state != state || self.config != config {
+            return None;
+        }
+        [InstallationName::Quip, InstallationName::Strapon]
+            .into_iter()
+            .find(|name| name.as_str() == self.application)
+    }
 }
 
 /// Holds the exclusive OS lock until all database workers have stopped.
@@ -61,10 +91,9 @@ impl StateGuard {
         let binding_exists = binding_path.try_exists()?;
         if binding_exists {
             let existing: Binding = serde_json::from_slice(&fs::read(&binding_path)?)?;
-            if existing.application != "strapon"
-                || existing.version != 1
-                || existing.state != paths.state
-                || existing.config != paths.config
+            if existing
+                .installation_name(&paths.state, &paths.config)
+                .is_none()
             {
                 return Err(RuntimeError::State(
                     "state/config binding differs; an offline rebind is required".into(),
@@ -78,7 +107,7 @@ impl StateGuard {
         }
         if !binding_exists {
             let binding = Binding {
-                application: "strapon".into(),
+                application: InstallationName::Quip.as_str().into(),
                 version: 1,
                 state: paths.state.clone(),
                 config: paths.config.clone(),

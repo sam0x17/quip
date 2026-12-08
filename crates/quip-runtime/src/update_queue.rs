@@ -4,6 +4,7 @@ use crate::{
     RuntimePaths, SettingsError,
     service::{ServiceError, ServiceResult},
     settings::filesystem::Directory,
+    state::InstallationName,
 };
 use quip_types::CommandId;
 use serde::{Deserialize, Serialize};
@@ -236,13 +237,11 @@ impl UpdateQueue {
     }
 
     fn verify_path(&self, sha256: &str, path: &Path) -> Result<()> {
-        if path
-            != self
-                .config
-                .path()
-                .join("service/bin")
-                .join(sha256)
-                .join("strapon")
+        let generation = self.config.path().join("service/bin").join(sha256);
+        // The service callback verifies which name belongs to this binding.
+        if ![InstallationName::Quip, InstallationName::Strapon]
+            .into_iter()
+            .any(|name| path == generation.join(name.as_str()))
         {
             return Err(UpdateQueueError::Invalid(
                 "candidate is outside the installation's generation store",

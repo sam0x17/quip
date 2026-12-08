@@ -1,6 +1,7 @@
 //! Literal service-manager formats. Filesystem ownership and executable identity
 //! are checked by the installer before these strings are written.
 
+use crate::state::InstallationName;
 use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
@@ -9,6 +10,7 @@ use std::{
 };
 
 pub(super) struct RenderSpec {
+    pub(super) name: InstallationName,
     pub(super) executable: PathBuf,
     pub(super) arguments: Vec<OsString>,
     pub(super) working_directory: PathBuf,
@@ -239,7 +241,8 @@ pub(super) fn systemd(spec: &RenderSpec) -> Result<String, FormatError> {
     let stderr = systemd_path(values.stderr, "stderr path")?;
     // Pending updates compare rendered unit bytes with the saved registration.
     let mut unit = format!(
-        "[Unit]\nDescription=strapon daemon ({})\n\n[Service]\nType=exec\nExecStart=:{}",
+        "[Unit]\nDescription={} daemon ({})\n\n[Service]\nType=exec\nExecStart=:{}",
+        spec.name.as_str(),
         spec.label,
         systemd_word(values.executable),
     );
@@ -268,6 +271,7 @@ mod tests {
 
     fn spec() -> RenderSpec {
         RenderSpec {
+            name: InstallationName::Strapon,
             executable: "/opt/user tools/quip % $HOME".into(),
             arguments: vec![
                 "daemon".into(),
@@ -340,6 +344,31 @@ mod tests {
             );
         }
         assert!(!unit.contains("/bin/sh"));
+    }
+
+    #[test]
+    fn systemd_keeps_legacy_registration_bytes() {
+        let mut spec = spec();
+        spec.label = "org.example.strapon".into();
+        spec.executable = "/home/user/config/service/bin/digest/strapon".into();
+        spec.arguments = vec!["daemon".into()];
+        spec.working_directory = "/home/user".into();
+        spec.stdout = "/home/user/state/logs/out".into();
+        spec.stderr = "/home/user/state/logs/err".into();
+        spec.environment.clear();
+        assert_eq!(
+            systemd(&spec).unwrap(),
+            concat!(
+                "[Unit]\nDescription=strapon daemon (org.example.strapon)\n\n",
+                "[Service]\nType=exec\n",
+                "ExecStart=:\"/home/user/config/service/bin/digest/strapon\" \"daemon\"\n",
+                "WorkingDirectory=/home/user\nStandardInput=null\n",
+                "StandardOutput=append:/home/user/state/logs/out\n",
+                "StandardError=append:/home/user/state/logs/err\n",
+                "UMask=0077\nRestart=on-failure\nRestartSec=5s\nTimeoutStopSec=30s\n\n",
+                "[Install]\nWantedBy=default.target\n",
+            )
+        );
     }
 
     #[test]

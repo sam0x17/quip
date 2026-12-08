@@ -1,4 +1,5 @@
 use super::*;
+use crate::state::{Binding, InstallationName};
 use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -55,11 +56,21 @@ pub(super) struct Manifest {
 }
 
 pub(super) struct Layout {
+    pub name: InstallationName,
     pub identity: Identity,
     pub directory: PathBuf,
     pub manifest: PathBuf,
     pub stdout: PathBuf,
     pub stderr: PathBuf,
+}
+
+impl Layout {
+    pub(super) fn generation_executable(&self, digest: &str) -> PathBuf {
+        self.directory
+            .join("bin")
+            .join(digest)
+            .join(self.name.as_str())
+    }
 }
 
 pub(super) struct OperationLock {
@@ -72,14 +83,6 @@ impl Drop for OperationLock {
         // before exec, even with close-on-exec set. Release the flock now.
         let _ = fs2::FileExt::unlock(&self.file);
     }
-}
-
-#[derive(Deserialize)]
-struct Binding {
-    application: String,
-    version: u32,
-    state: PathBuf,
-    config: PathBuf,
 }
 
 pub(super) fn paths(spec: &ServiceSpec, initialize: bool) -> ServiceResult<Layout> {
@@ -109,20 +112,14 @@ pub(super) fn paths(spec: &ServiceSpec, initialize: bool) -> ServiceResult<Layou
     owned_directory(&config, true)?;
     let binding: Binding =
         serde_json::from_slice(&read_private(&state.join("binding.json"), 16 * 1024)?)?;
-    if binding.application != "strapon"
-        || binding.version != 1
-        || binding.state != state
-        || binding.config != config
-    {
-        return Err(ServiceError::Ownership(
-            "canonical state/config binding differs".into(),
-        ));
-    }
+    let name = binding
+        .installation_name(&state, &config)
+        .ok_or_else(|| ServiceError::Ownership("canonical state/config binding differs".into()))?;
     let mut hasher = Sha256::new();
     hasher.update(spec.uid.to_be_bytes());
     hasher.update(state.as_os_str().as_bytes());
     let digest = hex(&hasher.finalize());
-    let service_id = format!("io.strapon.daemon.{}", &digest[..32]);
+    let service_id = format!("io.{}.daemon.{}", name.as_str(), &digest[..32]);
     let unit_directory = match spec.platform {
         ServicePlatform::Launchd => home.join("Library/LaunchAgents"),
         ServicePlatform::Systemd => home.join(".config/systemd/user"),
@@ -133,7 +130,7 @@ pub(super) fn paths(spec: &ServiceSpec, initialize: bool) -> ServiceResult<Layou
     } else {
         canonical_future(&unit_directory)?
     };
-    let name = match spec.platform {
+    let registration_name = match spec.platform {
         ServicePlatform::Launchd => format!("{service_id}.plist"),
         ServicePlatform::Systemd => format!("{service_id}.service"),
     };
@@ -146,6 +143,7 @@ pub(super) fn paths(spec: &ServiceSpec, initialize: bool) -> ServiceResult<Layou
         create_directory(&logs, true)?;
     }
     Ok(Layout {
+        name,
         identity: Identity {
             service_id,
             platform: spec.platform,
@@ -153,7 +151,7 @@ pub(super) fn paths(spec: &ServiceSpec, initialize: bool) -> ServiceResult<Layou
             state,
             config,
             home,
-            registration: unit_directory.join(name),
+            registration: unit_directory.join(registration_name),
         },
         manifest: directory.join("owner.json"),
         directory,
@@ -232,7 +230,7 @@ pub(super) fn read(layout: &Layout) -> ServiceResult<Option<Manifest>> {
 }
 
 pub(super) fn validate(layout: &Layout, manifest: &Manifest) -> ServiceResult<()> {
-    if manifest.application != "strapon"
+    if manifest.application != layout.name.as_str()
         || manifest.version != 1
         || manifest.identity != layout.identity
         || manifest.current.digest != hash(manifest.current.contents.as_bytes())
@@ -473,12 +471,12 @@ pub(super) fn stage_executable_with_digest(
             rustix::fs::open(&generation, READ_FLAGS | OFlags::DIRECTORY, Mode::empty())
                 .map_err(io::Error::from)?,
         );
-        let path = generation.join("strapon");
+        let path = generation.join(layout.name.as_str());
         match rustix::fs::renameat_with(
             &directory,
             temporary.as_str(),
             &generation_directory,
-            "strapon",
+            layout.name.as_str(),
             RenameFlags::NOREPLACE,
         ) {
             Ok(()) => {}
@@ -522,7 +520,7 @@ pub(super) fn verify_staged_executable(layout: &Layout, digest: &str) -> Service
     owned_directory(&bin, true)?;
     let generation = bin.join(digest);
     owned_directory(&generation, true)?;
-    let path = generation.join("strapon");
+    let path = layout.generation_executable(digest);
     let mut file = open_private(&path)?;
     let before = file.metadata()?;
     if before.mode() & 0o777 != 0o700 || before.len() == 0 {
@@ -769,6 +767,7 @@ mod tests {
         let directory = root.join("config/service");
         create_directory(&directory, true).unwrap();
         Layout {
+            name: InstallationName::Strapon,
             identity: Identity {
                 service_id: "io.strapon.daemon.fixture".into(),
                 platform: ServicePlatform::Systemd,

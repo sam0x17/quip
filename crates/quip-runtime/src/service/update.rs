@@ -47,7 +47,7 @@ impl PendingUpdate {
             || !self.candidate.installed
             || self.candidate.enabled
             || !self.candidate.inhibited
-            || *executable != layout.directory.join("bin").join(digest).join("strapon")
+            || *executable != layout.generation_executable(digest)
             || self.candidate.contents != manager.render(layout, executable)?
             || self.candidate.digest != ownership::hash(self.candidate.contents.as_bytes())
             || same_registration(&self.before.current, &self.candidate)
@@ -243,7 +243,7 @@ impl ServiceManager {
     fn stage_candidate(&self, layout: &Layout) -> ServiceResult<PathBuf> {
         let candidate = &self.spec.executable;
         if let Some(digest) = generation_digest(candidate)
-            && *candidate == layout.directory.join("bin").join(digest).join("strapon")
+            && *candidate == layout.generation_executable(digest)
         {
             return ownership::verify_staged_executable(layout, digest);
         }

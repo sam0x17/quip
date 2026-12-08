@@ -50,6 +50,29 @@ impl Fixture {
 }
 
 #[test]
+fn queue_accepts_the_quip_executable_at_the_approved_digest() {
+    let fixture = Fixture::new();
+    let queue = fixture.queue();
+    assert!(matches!(
+        queue.stage(None, FIRST, |digest| Ok(fixture
+            .staged(digest)
+            .with_file_name("quip-other"))),
+        Err(UpdateQueueError::Invalid(_))
+    ));
+    let candidate = queue
+        .stage(None, FIRST, |digest| {
+            Ok(fixture.staged(digest).with_file_name("quip"))
+        })
+        .unwrap();
+    let claim = queue
+        .claim(|digest| Ok(fixture.staged(digest).with_file_name("quip")))
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim.candidate(), &candidate);
+    claim.complete().unwrap();
+}
+
+#[test]
 fn active_claim_blocks_supersession_and_remains_pending_after_a_retryable_failure() {
     let fixture = Fixture::new();
     let queue = fixture.queue();

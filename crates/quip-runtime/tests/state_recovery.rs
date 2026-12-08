@@ -83,7 +83,7 @@ fn recovers_owned_binding_temporaries_after_interrupted_creation() {
     assert!(!second.exists());
     let binding: serde_json::Value =
         serde_json::from_slice(&fs::read(fixture.binding()).unwrap()).unwrap();
-    assert_eq!(binding["application"], "strapon");
+    assert_eq!(binding["application"], "quip");
     assert_eq!(binding["version"], 1);
     assert_eq!(binding["state"], fixture.paths.state.to_str().unwrap());
     assert_eq!(binding["config"], fixture.paths.config.to_str().unwrap());

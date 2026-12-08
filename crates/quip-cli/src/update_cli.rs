@@ -182,7 +182,7 @@ fn publish(path: &Path, candidate: &Path, before: Option<&Metadata>) -> Result<(
     let temporary = tempfile::Builder::new()
         .prefix(".quip-update-")
         .tempdir_in(directory)?;
-    let staged = temporary.path().join("strapon");
+    let staged = temporary.path().join("quip");
     symlink(candidate, &staged)?;
     let current = match fs::symlink_metadata(path) {
         Ok(metadata) => Some(metadata),

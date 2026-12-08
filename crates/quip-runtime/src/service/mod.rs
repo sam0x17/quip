@@ -207,7 +207,7 @@ impl ServiceManager {
                 .await;
         }
         let mut manifest = Manifest {
-            application: "strapon".into(),
+            application: layout.name.as_str().into(),
             version: 1,
             identity: layout.identity.clone(),
             generation: old
@@ -338,6 +338,7 @@ impl ServiceManager {
 
     fn render(&self, layout: &Layout, executable: &Path) -> ServiceResult<String> {
         let spec = format::RenderSpec {
+            name: layout.name,
             executable: executable.to_owned(),
             arguments: vec![
                 "--state-dir".into(),
