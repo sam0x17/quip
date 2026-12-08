@@ -1,4 +1,12 @@
+use super::coordinated::{ModelTool, preserve_wait_marker, refusal, wait_registered};
 use super::*;
+
+#[derive(Default)]
+pub(super) struct InspectedTools {
+    pub pending: BTreeMap<String, ToolInvocation>,
+    pub blocker: Option<String>,
+    pub waiting: bool,
+}
 
 impl Executor {
     pub(super) async fn execute_tool(
@@ -11,7 +19,8 @@ impl Executor {
         progress: &mut Progress,
     ) -> Result<Option<TurnOutcome>, ExecutorError> {
         let (call_id, name, arguments) = call;
-        let active_skills = if name == "load_skill" {
+        let permitted = self.tool_permitted(&name);
+        let active_skills = if permitted && name == "load_skill" {
             self.active_skills(branch.id).await?
         } else {
             Vec::new()
@@ -104,7 +113,21 @@ impl Executor {
         // observed result (or finds that the runtime already fenced its lease).
         let worker = tokio::task::spawn_blocking(move || {
             handle.block_on(async move {
-                let result = if name == "load_skill" {
+                let result = if !permitted {
+                    Ok(refusal(format!(
+                        "Tool {name} exceeds this agent's permissions."
+                    )))
+                } else if let Some(model_tool) = ModelTool::named(&name) {
+                    owner
+                        .coordinated_call(
+                            model_tool,
+                            lease,
+                            tool.id,
+                            arguments,
+                            &worker_cancellation,
+                        )
+                        .await
+                } else if name == "load_skill" {
                     match &owner.skill_catalog {
                         Some(catalog) => catalog.load_tool(
                             arguments,
@@ -214,7 +237,9 @@ impl Executor {
             let source =
                 self.blobs
                     .put(bytes.as_slice(), "application/json", bytes.len() as u64)?;
-            outcome.structured_content = serde_json::json!({"details_blob": source});
+            let mut details = serde_json::json!({"details_blob": source});
+            preserve_wait_marker(&outcome.structured_content, &mut details);
+            outcome.structured_content = details;
         }
         let result = self
             .command(Command::SettleToolAndAppend {
@@ -291,12 +316,12 @@ impl Executor {
         &self,
         run: RunId,
         pending: &[(String, String, serde_json::Value)],
-    ) -> Result<(BTreeMap<String, ToolInvocation>, Option<String>), ExecutorError> {
+    ) -> Result<InspectedTools, ExecutorError> {
         let wanted = pending
             .iter()
             .map(|(id, _, _)| id.as_str())
             .collect::<BTreeSet<_>>();
-        let mut result = BTreeMap::new();
+        let mut result = InspectedTools::default();
         let mut after = None;
         loop {
             let page = self
@@ -309,26 +334,24 @@ impl Executor {
             after = page.last().map(|tool| tool.id);
             for tool in page {
                 if matches!(tool.state, ToolState::Started | ToolState::OutcomeUnknown) {
-                    return Ok((
-                        result,
-                        Some(
-                            "an earlier tool requires reconciliation before execution can continue"
-                                .into(),
-                        ),
-                    ));
+                    result.blocker = Some(
+                        "an earlier tool requires reconciliation before execution can continue"
+                            .into(),
+                    );
+                    return Ok(result);
                 }
                 if tool.state == ToolState::Prepared && !wanted.contains(tool.call_id.as_str()) {
-                    return Ok((
-                        result,
-                        Some("a prepared tool is absent from the current context".into()),
-                    ));
+                    result.blocker =
+                        Some("a prepared tool is absent from the current context".into());
+                    return Ok(result);
                 }
+                result.waiting |= tool.state == ToolState::Settled && wait_registered(&tool);
                 if wanted.contains(tool.call_id.as_str()) {
-                    result.insert(tool.call_id.clone(), tool);
+                    result.pending.insert(tool.call_id.clone(), tool);
                 }
             }
         }
-        Ok((result, None))
+        Ok(result)
     }
 }
 
@@ -416,8 +439,11 @@ pub(super) fn pending_calls(
 
 fn effect(name: &str) -> EffectKind {
     match name {
-        "read" | "grep" | "find" | "ls" | "load_skill" => EffectKind::ReadOnly,
-        "write" | "edit" => EffectKind::Mutating,
+        "read" | "grep" | "find" | "ls" | "load_skill" | "agent_list" | "agent_result" => {
+            EffectKind::ReadOnly
+        }
+        "write" | "edit" | "agent_spawn" | "agent_send" | "agent_wait" | "agent_interrupt"
+        | "agent_follow_up" => EffectKind::Mutating,
         _ => EffectKind::Unknown,
     }
 }

@@ -38,6 +38,9 @@ mod prompt_execution;
 #[path = "executor_mail/mod.rs"]
 mod mail_execution;
 
+#[path = "executor_coordinated/mod.rs"]
+mod coordinated_execution;
+
 struct MemoryJournal {
     store: Mutex<Store>,
     replay_next_start: AtomicBool,
@@ -360,6 +363,8 @@ impl Fixture {
             observer: None,
             skill_catalog: None,
             browser: None,
+            permissions: None,
+            coordinated: None,
         };
         Self {
             root,

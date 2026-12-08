@@ -1,0 +1,301 @@
+use super::{Executor, Future, NativeProjection, Pin, ToolError, ToolResult};
+use quip_tools::native::Cancellation;
+use quip_types::{
+    AgentFileAccess, AgentId, AgentSendArgs, AgentSpawnArgs, AgentWait, RunLease, SystemPatch,
+    ToolDefinition, ToolInvocation, ToolInvocationId,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+pub type CoordinatedFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<CoordinatedResult, ToolError>> + Send + 'a>>;
+
+/// The daemon validates relationships and persists each operation under its tool invocation.
+pub trait CoordinatedTools: Send + Sync {
+    fn call<'a>(
+        &'a self,
+        lease: RunLease,
+        invocation: ToolInvocationId,
+        call: CoordinatedCall,
+        cancellation: &'a Cancellation,
+    ) -> CoordinatedFuture<'a>;
+}
+
+#[derive(Debug)]
+pub struct CoordinatedResult {
+    pub result: ToolResult,
+    /// A successful wait recorded a dependency and needs to end this run.
+    pub waiting: bool,
+}
+
+#[derive(Debug)]
+pub enum CoordinatedCall {
+    Spawn(AgentSpawnArgs),
+    List(AgentListArgs),
+    Send(AgentSendArgs),
+    Wait(AgentWait),
+    Interrupt(AgentTargetArgs),
+    FollowUp(AgentFollowUpArgs),
+    Result(AgentTargetArgs),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentListArgs {
+    pub after: Option<AgentId>,
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentTargetArgs {
+    pub agent_id: AgentId,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentFollowUpArgs {
+    pub agent_id: AgentId,
+    pub objective: String,
+}
+
+const WAIT_MARKER: &str = "agent_wait_registered";
+
+#[derive(Clone, Copy)]
+pub(super) enum ModelTool {
+    Spawn,
+    List,
+    Send,
+    Wait,
+    Interrupt,
+    FollowUp,
+    Result,
+}
+
+impl ModelTool {
+    const ALL: [Self; 7] = [
+        Self::Spawn,
+        Self::List,
+        Self::Send,
+        Self::Wait,
+        Self::Interrupt,
+        Self::FollowUp,
+        Self::Result,
+    ];
+
+    pub(super) fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|tool| tool.name() == name)
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Spawn => "agent_spawn",
+            Self::List => "agent_list",
+            Self::Send => "agent_send",
+            Self::Wait => "agent_wait",
+            Self::Interrupt => "agent_interrupt",
+            Self::FollowUp => "agent_follow_up",
+            Self::Result => "agent_result",
+        }
+    }
+
+    fn parse(self, args: Value) -> Result<CoordinatedCall, serde_json::Error> {
+        match self {
+            Self::Spawn => serde_json::from_value(args).map(CoordinatedCall::Spawn),
+            Self::List => serde_json::from_value(args).map(CoordinatedCall::List),
+            Self::Send => serde_json::from_value(args).map(CoordinatedCall::Send),
+            Self::Wait => serde_json::from_value(args).map(CoordinatedCall::Wait),
+            Self::Interrupt => serde_json::from_value(args).map(CoordinatedCall::Interrupt),
+            Self::FollowUp => serde_json::from_value(args).map(CoordinatedCall::FollowUp),
+            Self::Result => serde_json::from_value(args).map(CoordinatedCall::Result),
+        }
+    }
+
+    fn definition(self) -> ToolDefinition {
+        let id = || json!({"type": "string", "format": "uuid"});
+        let text = || json!({"type": "string", "minLength": 1});
+        let schema = |description: &str, properties: Value, required: &[&str]| ToolDefinition {
+            name: self.name().into(),
+            description: description.into(),
+            parameters: json!({"type": "object", "properties": properties,
+                "required": required, "additionalProperties": false}),
+        };
+        let mut definition = match self {
+            Self::Spawn => schema(
+                "Start a child agent with an explicit objective. Coding children default to isolated Git worktrees. Select research for read-only local analysis or shared to request the current directory explicitly.",
+                json!({"objective": text(), "name": text(), "model": text(),
+                    "workspace": {"enum": ["worktree", "research", "shared"], "default": "worktree"},
+                    "permissions": {"type": "object", "properties": {
+                        "files": {"enum": ["none", "read", "read_write"]},
+                        "shell": {"type": "boolean"}, "browser": {"type": "boolean"},
+                        "spawn": {"type": "boolean"}
+                    }, "required": ["files", "shell", "browser", "spawn"], "additionalProperties": false}}),
+                &["objective"],
+            ),
+            Self::List => schema(
+                "List direct child agents and their current states. Use after to continue a page.",
+                json!({"after": id(), "limit": {"type": "integer", "minimum": 1}}),
+                &[],
+            ),
+            Self::Send => schema(
+                "Send a durable message to your parent or a direct child. For an answer, set reply_to to the question's message ID.",
+                json!({"recipient": id(), "kind": {"enum": ["update", "question", "answer", "redirect", "result"]},
+                "body": text(), "reply_to": id(), "attachments": {"type": "array", "items": {
+                    "type": "object", "properties": {"sha256": {"type": "string"},
+                        "byte_length": {"type": "integer", "minimum": 0}, "media_type": {"type": "string"}},
+                    "required": ["sha256", "byte_length", "media_type"], "additionalProperties": false
+                }}}),
+                &["recipient", "kind", "body"],
+            ),
+            Self::Wait => schema(
+                "Wait for a child to reach a terminal state or for an answer to a sent question. The turn closes and the daemon wakes it when the dependency settles.",
+                json!({"kind": {"enum": ["child", "answer"]}, "agent_id": id(), "correlation_id": id()}),
+                &["kind"],
+            ),
+            Self::Interrupt => schema(
+                "Pause a direct child and request cancellation of its active turn.",
+                json!({"agent_id": id()}),
+                &["agent_id"],
+            ),
+            Self::FollowUp => schema(
+                "Give a direct child a new objective and resume eligible work in its existing session.",
+                json!({"agent_id": id(), "objective": text()}),
+                &["agent_id", "objective"],
+            ),
+            Self::Result => schema(
+                "Read the current state and result of a direct child.",
+                json!({"agent_id": id()}),
+                &["agent_id"],
+            ),
+        };
+        if matches!(self, Self::Wait) {
+            definition.parameters["oneOf"] = json!([
+                {"properties": {"kind": {"const": "child"}}, "required": ["agent_id"], "not": {"required": ["correlation_id"]}},
+                {"properties": {"kind": {"const": "answer"}}, "required": ["correlation_id"], "not": {"required": ["agent_id"]}}
+            ]);
+        }
+        definition
+    }
+}
+
+pub(super) fn wait_registered(invocation: &ToolInvocation) -> bool {
+    invocation.name == ModelTool::Wait.name()
+        && invocation.outcome.as_ref().is_some_and(|outcome| {
+            !outcome.is_error && outcome.structured_content[WAIT_MARKER].as_bool() == Some(true)
+        })
+}
+
+pub(super) fn preserve_wait_marker(value: &Value, replacement: &mut Value) {
+    if value[WAIT_MARKER].as_bool() == Some(true) {
+        replacement[WAIT_MARKER] = Value::Bool(true);
+    }
+}
+
+pub(super) fn refusal(message: impl Into<String>) -> ToolResult {
+    let mut result = ToolResult::text(message);
+    result.is_error = true;
+    result
+}
+
+impl Executor {
+    pub(super) fn tool_permitted(&self, name: &str) -> bool {
+        let Some(permissions) = self.permissions else {
+            return true;
+        };
+        match name {
+            "read" | "grep" | "find" | "ls" | "load_skill" => {
+                permissions.files >= AgentFileAccess::Read
+            }
+            "write" | "edit" => permissions.files == AgentFileAccess::ReadWrite,
+            "bash" => permissions.shell && permissions.files == AgentFileAccess::ReadWrite,
+            "agent_spawn" | "agent_follow_up" => permissions.spawn,
+            _ if ModelTool::named(name).is_some() => true,
+            _ if super::browser::is_browser_tool(name) => permissions.browser,
+            _ => false,
+        }
+    }
+
+    pub(super) fn tool_scope_patch(&self, projection: &NativeProjection, patch: &mut SystemPatch) {
+        let existing = &projection.system.tools;
+        if self.permissions.is_some() {
+            patch
+                .tools_added
+                .retain(|tool| self.tool_permitted(&tool.name));
+            self.add_tool_changes(self.tools.definitions(), existing, patch);
+        }
+        if self.coordinated.is_some() {
+            self.add_tool_changes(
+                ModelTool::ALL.into_iter().map(ModelTool::definition),
+                existing,
+                patch,
+            );
+        }
+
+        for tool in existing {
+            if (!self.tool_permitted(&tool.name)
+                || (self.coordinated.is_none() && ModelTool::named(&tool.name).is_some()))
+                && !patch.tools_removed.contains(&tool.name)
+            {
+                patch.tools_removed.push(tool.name.clone());
+            }
+        }
+    }
+
+    fn add_tool_changes(
+        &self,
+        definitions: impl IntoIterator<Item = ToolDefinition>,
+        existing: &[ToolDefinition],
+        patch: &mut SystemPatch,
+    ) {
+        for tool in definitions {
+            if self.tool_permitted(&tool.name)
+                && !existing.contains(&tool)
+                && !patch
+                    .tools_added
+                    .iter()
+                    .any(|added| added.name == tool.name)
+            {
+                patch.tools_added.push(tool);
+            }
+        }
+    }
+
+    pub(super) async fn coordinated_call(
+        &self,
+        tool: ModelTool,
+        lease: RunLease,
+        invocation: ToolInvocationId,
+        arguments: Value,
+        cancellation: &Cancellation,
+    ) -> Result<ToolResult, ToolError> {
+        let Some(coordinated) = &self.coordinated else {
+            return Ok(refusal("Coordinated agents are unavailable for this chat."));
+        };
+        let Ok(call) = tool.parse(arguments) else {
+            return Ok(refusal(
+                "Arguments do not match the coordinated tool schema.",
+            ));
+        };
+        if cancellation.is_cancelled() {
+            return Ok(refusal(
+                "The turn was cancelled before coordinated dispatch.",
+            ));
+        }
+        let CoordinatedResult {
+            mut result,
+            waiting,
+        } = coordinated
+            .call(lease, invocation, call, cancellation)
+            .await?;
+        if let Some(details) = result.structured_content.as_object_mut() {
+            details.remove(WAIT_MARKER);
+        }
+        if matches!(tool, ModelTool::Wait) && waiting && !result.is_error {
+            if !result.structured_content.is_object() {
+                result.structured_content = json!({"details": result.structured_content});
+            }
+            result.structured_content[WAIT_MARKER] = Value::Bool(true);
+        }
+        Ok(result)
+    }
+}

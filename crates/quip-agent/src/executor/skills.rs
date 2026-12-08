@@ -59,7 +59,10 @@ impl Executor {
                 ));
             }
         }
-        let catalog = self.skill_catalog.clone();
+        let catalog = self
+            .skill_catalog
+            .clone()
+            .filter(|_| self.tool_permitted("load_skill"));
         let artifacts = StoredArtifacts(self.blobs.clone());
         let journal_lifetime = self.journal.clone();
         let worker_cancellation = cancellation.child_token();
@@ -165,9 +168,11 @@ impl Executor {
         projection: &NativeProjection,
         patch: &mut SystemPatch,
     ) -> Result<(), ExecutorError> {
-        let index = self
+        let catalog = self
             .skill_catalog
             .as_ref()
+            .filter(|_| self.tool_permitted("load_skill"));
+        let index = catalog
             .map(|catalog| catalog.prompt_index())
             .transpose()
             .map_err(|error| ExecutorError::Invariant(error.to_string()))?
@@ -186,7 +191,7 @@ impl Executor {
             .tools
             .iter()
             .find(|tool| tool.name == "load_skill");
-        if self.skill_catalog.is_some() {
+        if catalog.is_some() {
             let definition = load_skill_definition();
             if existing != Some(&definition) {
                 patch.tools_added.push(definition);

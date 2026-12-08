@@ -2,6 +2,7 @@
 //! to dispatch an effect; a historical receipt never launches it again.
 
 mod browser;
+mod coordinated;
 mod journal;
 mod mail;
 mod model;
@@ -11,6 +12,10 @@ mod skills;
 mod tools;
 
 pub use browser::{BrowserFuture, BrowserTools};
+pub use coordinated::{
+    AgentFollowUpArgs, AgentListArgs, AgentTargetArgs, CoordinatedCall, CoordinatedFuture,
+    CoordinatedResult, CoordinatedTools,
+};
 use model::{fixed_costs, has_partial, is_capacity};
 use preview::Progress;
 pub use preview::{
@@ -111,6 +116,8 @@ pub struct Executor {
     pub observer: Option<Arc<dyn TurnObserver>>,
     pub skill_catalog: Option<Arc<quip_tools::skills::SkillCatalog>>,
     pub browser: Option<Arc<dyn BrowserTools>>,
+    pub permissions: Option<AgentPermissions>,
+    pub coordinated: Option<Arc<dyn CoordinatedTools>>,
 }
 
 struct LoadedContext {
@@ -243,6 +250,7 @@ impl Executor {
                 if let Err(error) = self.skill_index_patch(&loaded.projection, &mut patch) {
                     return self.block(lease, error.to_string()).await;
                 }
+                self.tool_scope_patch(&loaded.projection, &mut patch);
                 system_initialized = true;
                 if patch != SystemPatch::default() {
                     self.append(lease, &loaded.branch, NodePayload::SystemPatch(patch))
@@ -255,7 +263,7 @@ impl Executor {
                 Err(reason) => return self.block(lease, reason).await,
             };
             let prior_tools = self.inspect_tools(run.id, &pending).await?;
-            if let Some(reason) = prior_tools.1 {
+            if let Some(reason) = prior_tools.blocker {
                 return self.block(lease, reason).await;
             }
             if !pending.is_empty() {
@@ -270,7 +278,7 @@ impl Executor {
                             lease,
                             &mut loaded.branch,
                             (call_id.clone(), name, arguments),
-                            prior_tools.0.get(&call_id),
+                            prior_tools.pending.get(&call_id),
                             cancellation.clone(),
                             progress,
                         )
@@ -280,6 +288,9 @@ impl Executor {
                     }
                 }
                 continue;
+            }
+            if prior_tools.waiting {
+                return self.complete(lease).await;
             }
             if !loaded.projection.issues.is_empty() {
                 return self
@@ -535,18 +546,7 @@ impl Executor {
                         .await?;
                     mail_staged = false;
                     if !has_tools {
-                        let finished = self.transition(lease, RunState::Completed, None).await?;
-                        return match finished.state {
-                            RunState::Completed => Ok(TurnOutcome::Completed),
-                            RunState::Paused => Ok(TurnOutcome::Paused {
-                                reason: finished
-                                    .reason
-                                    .unwrap_or_else(|| "user requested pause".into()),
-                            }),
-                            _ => Err(ExecutorError::Invariant(
-                                "completion returned an unexpected run state".into(),
-                            )),
-                        };
+                        return self.complete(lease).await;
                     }
                 }
                 Generation::Interrupted { partial, error } => {
@@ -559,6 +559,21 @@ impl Executor {
                     };
                 }
             }
+        }
+    }
+
+    async fn complete(&self, lease: RunLease) -> Result<TurnOutcome, ExecutorError> {
+        let finished = self.transition(lease, RunState::Completed, None).await?;
+        match finished.state {
+            RunState::Completed => Ok(TurnOutcome::Completed),
+            RunState::Paused => Ok(TurnOutcome::Paused {
+                reason: finished
+                    .reason
+                    .unwrap_or_else(|| "user requested pause".into()),
+            }),
+            _ => Err(ExecutorError::Invariant(
+                "completion returned an unexpected run state".into(),
+            )),
         }
     }
 

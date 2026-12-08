@@ -33,7 +33,11 @@ impl Executor {
         projection: &NativeProjection,
         cancellation: &Cancellation,
     ) -> Option<SystemPatch> {
-        let definitions = match self.browser.as_ref() {
+        let definitions = match self
+            .browser
+            .as_ref()
+            .filter(|_| self.tool_permitted(LIGHTPANDA_TOOL_PREFIX))
+        {
             Some(browser) => browser.definitions(cancellation).await,
             None => Vec::new(),
         };
