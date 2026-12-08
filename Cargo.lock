@@ -1383,11 +1383,17 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "base64 0.22.1",
  "bytes",
+ "fs2",
+ "quip-types",
  "reqwest",
+ "rustix",
  "serde",
  "serde_json",
- "quip-types",
+ "sha2",
+ "tempfile",
+ "thiserror",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]

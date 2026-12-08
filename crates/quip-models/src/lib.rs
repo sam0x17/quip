@@ -3,6 +3,7 @@
 
 mod assembler;
 pub mod catalog;
+pub mod download;
 mod provider;
 mod request;
 mod sse;

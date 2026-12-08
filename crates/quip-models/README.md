@@ -44,4 +44,8 @@ Exact text/tool counting is optional. Configure the matching backend explicitly 
 
 The pinned oMLX route uses Qwen4's native segmented tokenization; rendering a string and encoding it again can produce different IDs. Its public tokenizer route rejects images, so image requests return `Unsupported` before HTTP and must use an explicitly labeled estimate. Counting can load and lease model weights; the runtime must hold inference admission for it. Response bytes are bounded and returned token IDs are validated without retaining their array. No independent live-backend qualification is implied by this API.
 
+Use `download::Downloader` with an `ArtifactManifest` to fetch pinned files into an existing owner-only generation directory. Each file needs its relative path, exact byte count, and SHA256. The downloader verifies existing files for reuse, resumes interrupted transfers with a matching strong ETag, and renames new files into place after verifying them. The caller can activate the generation after the manifest succeeds.
+
+The progress callback receives aggregate staged and verified bytes, network bytes, transfer rate, and estimated remaining transfer time. It runs on the caller and leaves terminal rendering to the CLI. Cancelling a transfer keeps eligible partial files for the next attempt.
+
 Tests use local fake HTTP/SSE servers and require no model download or GPU. Run `cargo test -p quip-models`.
