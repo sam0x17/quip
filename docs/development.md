@@ -199,8 +199,7 @@ approve a server and `quip mcp status notes` to inspect its connections and last
 error. `quip mcp disable notes` applies at the next dispatch check. A request
 already admitted can finish within its deadline.
 
-The global settings file is the approval boundary. Project manifest review
-and in-chat MCP controls are planned separately.
+The global settings file controls which MCP servers an unrestricted root chat can use. Generic servers can run commands or modify files, so a restricted root chat or a child agent has no connection to them. Lightpanda has its own browser permission. Project manifest review and in-chat MCP controls are planned separately.
 
 ### Prepare model files
 

@@ -6,10 +6,10 @@ The daemon runs chats and goals after you close the terminal. Quip includes file
 
 ## Run on a Mac
 
-From a checkout on Apple Silicon with macOS 15 or later and at least 96 GiB of unified memory, install the development build and start its user service.
+On Apple Silicon with macOS 15 or later, at least 96 GiB of unified memory, and Cargo on your PATH, install the development build from GitHub and start its user service.
 
 ```sh
-cargo install --locked --path crates/quip-cli && quip setup
+cargo install --locked --git https://github.com/sam0x17/quip quip-cli && quip setup
 ```
 
 Setup defaults to the 8-bit abliterated Qwen4 model. The download is about 62 GB. Quip can reuse verified qwen-pi weights at their existing location. The daemon loads the model on demand and unloads it after the configured idle timeout. Run `quip doctor` to check the installation.
@@ -25,9 +25,9 @@ quip --print 'Inspect the failing tests'
 quip --json 'Inspect the failing tests'
 ```
 
-Inside a chat, use `/rename`, `/tree`, `/fork`, and `/clone` to manage its history. Use `/goal` to start or inspect ongoing work. Double Ctrl-C detaches the terminal.
+Inside a chat, use `/rename`, `/tree`, `/fork`, and `/clone` to manage its history. Use `/goal` to start or inspect ongoing work and `/agents` to see delegated tasks or send a reply. Coding agents use separate Git worktrees by default. Double Ctrl-C detaches the terminal.
 
-The development daemon also runs on x86_64 Linux with an existing Qwen-compatible endpoint. Managed NVIDIA inference, coordinated subagents, and the remaining Pi interface and migration workflows are under development. [Development guide](docs/development.md) · [Implementation progress](docs/progress.md) · [Reviewed plan](docs/implementation-plan.md)
+The development daemon also runs on x86_64 Linux with an existing Qwen-compatible endpoint. Managed NVIDIA inference, the remaining Pi interface controls, and qwen-pi service cutover are under development. [Development guide](docs/development.md) · [Implementation progress](docs/progress.md) · [Reviewed plan](docs/implementation-plan.md)
 
 Quip uses oMLX and Lightpanda as external engines. Its pinned oMLX patch fixes a Qwen4 prefill cache leak.
 
