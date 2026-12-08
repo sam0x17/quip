@@ -304,7 +304,9 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         } else {
             Ok(None)
         };
-        let result = if request.version != PROTOCOL_VERSION {
+        let accepts_lifecycle = request.version == LIFECYCLE_PROTOCOL_VERSION
+            && matches!(request.action, ClientAction::Lifecycle(_));
+        let result = if request.version != PROTOCOL_VERSION && !accepts_lifecycle {
             Err(ProtocolError {
                 code: ErrorCode::VersionMismatch,
                 message: format!(
@@ -466,7 +468,11 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             }
         };
         let response = ServerResponse {
-            version: PROTOCOL_VERSION,
+            version: if request.version == LIFECYCLE_PROTOCOL_VERSION {
+                LIFECYCLE_PROTOCOL_VERSION
+            } else {
+                PROTOCOL_VERSION
+            },
             request_id: request.request_id,
             result,
         };

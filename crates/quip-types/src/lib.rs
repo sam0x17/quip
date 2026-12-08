@@ -4,6 +4,7 @@
 //! the private environment store may cross the journal/client boundary.
 
 mod command;
+mod goal;
 mod ids;
 mod journal;
 mod lifecycle;
@@ -12,6 +13,7 @@ mod message;
 mod protocol;
 
 pub use command::*;
+pub use goal::*;
 pub use ids::*;
 pub use journal::*;
 pub use lifecycle::*;
@@ -20,7 +22,9 @@ pub use message::*;
 pub use protocol::*;
 
 pub const JOURNAL_VERSION: u32 = 1;
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
+/// Lifecycle requests must also work while replacing the previous executable.
+pub const LIFECYCLE_PROTOCOL_VERSION: u32 = 1;
 
 /// Milliseconds since the Unix epoch; supplied by the caller for deterministic tests.
 pub type TimestampMs = u64;

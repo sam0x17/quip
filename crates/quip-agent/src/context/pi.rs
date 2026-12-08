@@ -14,7 +14,7 @@ mod replay;
 
 pub use convert::{
     PI_CONVERTER_VERSION, PiConversionError, PiConversionOptions, PreparedPiEntry,
-    PreparedPiImport, prepare_pi_import,
+    PreparedPiImport, prepare_incremental_pi_import, prepare_pi_import,
 };
 pub use projection::{PiContext, PiModel, PiProjection, PiSourceContribution};
 
@@ -246,6 +246,10 @@ impl PiSession {
 
     pub fn provenance(&self) -> &PiProvenance {
         &self.provenance
+    }
+    pub fn with_source_identity(mut self, identity: String) -> Self {
+        self.provenance.source_identity = identity;
+        self
     }
     pub fn original_text(&self) -> &str {
         &self.source_text

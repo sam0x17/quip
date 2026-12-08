@@ -1,3 +1,4 @@
+pub mod browser;
 mod common;
 mod files;
 mod gate;

@@ -1,30 +1,144 @@
-use clap::Subcommand;
-use quip_runtime::migration::{InventoryLimits, QwenPiSource};
+use clap::{Args, Subcommand};
+use quip_runtime::{
+    RuntimePaths,
+    migration::{
+        ImportSessionRequest, InventoryLimits, QwenPiSource, bind_imported_session,
+        list_imported_branches, write_imported_jsonl,
+    },
+};
+use quip_types::{CommandId, Revision, SessionId};
+use serde_json::Value;
 use std::{io::Write, path::PathBuf};
 
 #[derive(Subcommand)]
 pub enum MigrationAction {
     /// List the chats, settings files, and model directories available for import.
-    Inventory {
-        /// Override the source qwen-pi runtime directory.
+    Inventory(SourceArgs),
+    /// Import one reviewed Pi v3 session while the destination daemon is stopped.
+    ImportSession {
+        #[command(flatten)]
+        source: SourceArgs,
+        /// A path from the inventory, relative to pi/sessions in the source runtime.
+        path: PathBuf,
+        /// The session SHA-256 from the inventory.
         #[arg(long)]
-        source_runtime: Option<PathBuf>,
-        /// Override the source qwen-pi configuration directory.
+        sha256: String,
+        /// Required to add a different digest to a previously imported session.
         #[arg(long)]
-        source_config: Option<PathBuf>,
+        expected_revision: Option<Revision>,
+        /// Override the working directory for the first import.
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        /// Reuse the same command ID if the prior acknowledgement was lost.
+        #[arg(long)]
+        command_id: Option<CommandId>,
+    },
+    /// Bind a directory and this client's environment to an imported session.
+    BindSession {
+        id: SessionId,
+        /// The session's current metadata revision.
+        #[arg(long)]
+        expected_revision: Revision,
+        /// The working directory for future turns.
+        #[arg(long)]
+        cwd: PathBuf,
+    },
+    /// List branch IDs for an import revision while the daemon is stopped.
+    Branches {
+        source_identity: String,
+        revision: Revision,
+        #[arg(long)]
+        after: Option<u64>,
+        #[arg(long, default_value_t = 100)]
+        limit: u32,
+    },
+    /// Write an import revision's original Pi JSONL to standard output.
+    ExportPi {
+        source_identity: String,
+        revision: Revision,
     },
 }
 
-pub fn run(action: &MigrationAction) -> Result<(), Box<dyn std::error::Error>> {
-    let MigrationAction::Inventory {
-        source_runtime,
-        source_config,
-    } = action;
-    let source =
-        QwenPiSource::from_environment(source_runtime.as_deref(), source_config.as_deref())?;
-    let inventory = source.inventory(InventoryLimits::default())?;
+#[derive(Args)]
+pub struct SourceArgs {
+    /// Override the source qwen-pi runtime directory.
+    #[arg(long)]
+    source_runtime: Option<PathBuf>,
+    /// Override the source qwen-pi configuration directory.
+    #[arg(long)]
+    source_config: Option<PathBuf>,
+}
+
+impl SourceArgs {
+    fn resolve(&self) -> std::io::Result<QwenPiSource> {
+        QwenPiSource::from_environment(
+            self.source_runtime.as_deref(),
+            self.source_config.as_deref(),
+        )
+    }
+}
+
+pub fn inventory(args: &SourceArgs) -> Result<(), Box<dyn std::error::Error>> {
+    output(serde_json::to_value(
+        args.resolve()?.inventory(InventoryLimits::default())?,
+    )?)
+}
+
+pub fn run(paths: RuntimePaths, action: MigrationAction) -> Result<(), Box<dyn std::error::Error>> {
+    output(match action {
+        MigrationAction::Inventory(_) => unreachable!("inventory does not resolve a destination"),
+        MigrationAction::ImportSession {
+            source,
+            path,
+            sha256,
+            expected_revision,
+            cwd,
+            command_id,
+        } => serde_json::to_value(source.resolve()?.import_session(
+            &paths,
+            &ImportSessionRequest {
+                path: &path,
+                sha256: &sha256,
+                command_id: command_id.unwrap_or_else(CommandId::new),
+                expected_revision,
+                cwd_override: cwd.as_deref(),
+            },
+        )?)?,
+        MigrationAction::BindSession {
+            id,
+            expected_revision,
+            cwd,
+        } => serde_json::to_value(bind_imported_session(&paths, id, expected_revision, &cwd)?)?,
+        MigrationAction::Branches {
+            source_identity,
+            revision,
+            after,
+            limit,
+        } => serde_json::to_value(list_imported_branches(
+            &paths,
+            &source_identity,
+            revision,
+            after,
+            limit,
+        )?)?,
+        MigrationAction::ExportPi {
+            source_identity,
+            revision,
+        } => {
+            write_imported_jsonl(
+                &paths,
+                &source_identity,
+                revision,
+                &mut std::io::stdout().lock(),
+            )?;
+            return Ok(());
+        }
+    })
+}
+
+fn output(value: Value) -> Result<(), Box<dyn std::error::Error>> {
     let mut output = std::io::stdout().lock();
-    serde_json::to_writer_pretty(&mut output, &inventory)?;
+    serde_json::to_writer_pretty(&mut output, &value)?;
     output.write_all(b"\n")?;
     output.flush()?;
     Ok(())
