@@ -52,6 +52,8 @@ pub enum BrowserError {
     InvalidExecutable,
     #[error("unknown Lightpanda tool or invalid argument object")]
     InvalidCall,
+    #[error("Lightpanda is disabled in global settings")]
+    Disabled,
     #[error("Lightpanda request exceeds the 1 MiB limit")]
     RequestLimit,
     #[error("Lightpanda response exceeds its byte limit")]
@@ -118,6 +120,20 @@ impl LightpandaSession {
         context: &ToolContext,
         cancellation: &Cancellation,
     ) -> Result<ToolResult, BrowserError> {
+        self.call_if(name, arguments, context, cancellation, || true)
+            .await
+    }
+
+    /// Check the caller's current policy after startup and just before MCP
+    /// dispatch. A refusal never sends a tool request to the child.
+    pub async fn call_if(
+        &mut self,
+        name: &str,
+        arguments: &Value,
+        context: &ToolContext,
+        cancellation: &Cancellation,
+        dispatch: impl FnOnce() -> bool,
+    ) -> Result<ToolResult, BrowserError> {
         let Some(name) = name
             .strip_prefix(LIGHTPANDA_TOOL_PREFIX)
             .filter(|name| LIGHTPANDA_TOOLS.contains(name))
@@ -136,10 +152,11 @@ impl LightpandaSession {
         let result: Result<CallResult, _> = within(
             deadline,
             cancellation,
-            connection.rpc.request(
+            connection.rpc.request_if(
                 "tools/call",
                 CallParams { name, arguments },
                 MAX_RESPONSE_BYTES,
+                dispatch,
             ),
         )
         .await;
@@ -155,7 +172,12 @@ impl LightpandaSession {
 
     /// Close the browser if it has been unused for at least this interval.
     pub fn close_if_idle(&mut self, idle_after: Duration) -> bool {
-        self.last_activity.elapsed() >= idle_after && self.close()
+        self.idle_for() >= idle_after && self.close()
+    }
+
+    /// Time since the session started or the most recent call returned.
+    pub fn idle_for(&self) -> Duration {
+        self.last_activity.elapsed()
     }
 
     /// Dispose of an open browser and its private temporary profile.
@@ -204,6 +226,7 @@ impl Connection {
     async fn start(executable: &Path) -> Result<Self, BrowserError> {
         let profile = tempfile::Builder::new()
             .prefix("quip-lightpanda-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()?;
         let child = Command::new(executable)
             .args([

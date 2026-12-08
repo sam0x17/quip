@@ -196,6 +196,8 @@ async fn serve_inner(
         };
         if let Some(on_ready) = options.on_ready.take() { on_ready(&lifecycle.status().identity)?; }
         let mut clients = JoinSet::new();
+        let mut browser_reap = tokio::time::interval(Duration::from_secs(1));
+        browser_reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         tokio::pin!(shutdown);
         let loop_result = loop {
             lifecycle.advance(&journal, supervisor.as_ref()).await;
@@ -219,6 +221,9 @@ async fn serve_inner(
                     if supervisor.as_ref().is_some_and(Supervisor::has_tasks) => {
                         if let Err(error) = supervisor.as_mut().expect("enabled supervisor").finished(completion).await { break Err(error); }
                     },
+                _ = browser_reap.tick(), if supervisor.as_ref().is_some_and(Supervisor::has_browsers) => {
+                    supervisor.as_mut().expect("enabled supervisor").reap_browsers();
+                },
                 Some(_) = clients.join_next(), if !clients.is_empty() => {},
                 accepted = listener.accept(), if clients.len() < 64 => {
                     let (stream, _) = match accepted { Ok(accepted) => accepted, Err(error) => break Err(error.into()) };

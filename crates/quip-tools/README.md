@@ -102,8 +102,8 @@ Each chat owns its browser handle. The caller keeps that handle across turns
 and detaches and disposes of it with `close_if_idle` or `close`. Requests have a
 60-second deadline and a 32 MiB response limit. In-flight cancellation or
 transport failure closes the browser. A later request starts with fresh state.
-The library leaves effect reconciliation and authorization to the caller.
-Quip's daemon still needs to connect these tools to chat execution and settings.
+Quip's daemon checks the global setting immediately before dispatch and records
+an uncertain tool outcome if an admitted request loses its result.
 
 ## Skills
 

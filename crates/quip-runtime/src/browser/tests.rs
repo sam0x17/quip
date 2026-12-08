@@ -1,0 +1,230 @@
+use super::*;
+use crate::Settings;
+use quip_agent::bridge::StoredArtifacts;
+use quip_store::BlobStore;
+use quip_tools::native::{ObserverFuture, ProcessObserver, ToolLimits, browser::LIGHTPANDA_TOOLS};
+use quip_types::{ContentBlock, ProcessIdentity};
+use serde_json::json;
+use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+
+struct NoProcesses;
+impl ProcessObserver for NoProcesses {
+    fn spawned(&self, _: ProcessIdentity) -> ObserverFuture<'_> {
+        panic!("Lightpanda owns one process per chat, independent of tool invocations")
+    }
+}
+
+struct Fixture {
+    root: tempfile::TempDir,
+    executable: PathBuf,
+    settings: SettingsStore,
+    context: ToolContext,
+    pool: Browsers,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let settings = SettingsStore::open(&paths.config).unwrap();
+        let executable = root.path().join("lightpanda");
+        let config = LightpandaConfig {
+            executable: executable.clone(),
+            idle_timeout: Duration::from_millis(40),
+        };
+        settings
+            .initialize(Settings {
+                lightpanda_executable: Some(executable.clone()),
+                ..Settings::default()
+            })
+            .unwrap();
+        let list = json!({"jsonrpc":"2.0","id":2,"result":{"tools": LIGHTPANDA_TOOLS.iter()
+            .map(|name| json!({"name":name,"description":"fixture","inputSchema":{"type":"object"}}))
+            .collect::<Vec<_>>()}});
+        assert!(!root.path().to_str().unwrap().contains('\''));
+        fs::write(&executable, format!(r#"#!/bin/sh
+set -eu
+root='{}'
+read -r initialize
+printf '%s\n' "$HOME" > "$root/profile"
+while [ ! -e "$root/ready" ]; do /bin/sleep 0.02; done
+printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":"2024-11-05","serverInfo":{{"name":"lightpanda"}},"capabilities":{{"tools":{{}}}}}}}}'
+read -r initialized
+read -r list
+printf '%s\n' '{}'
+while IFS= read -r request; do
+    printf '%s\n' "$request" >> "$root/received"
+    if [ -e "$root/fail" ]; then exit 1; fi
+    id=${{request#*'"id":'}}
+    id=${{id%%,*}}
+    printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"fixture result"}}]}}}}\n' "$id"
+done
+"#,
+            root.path().display(), list
+        )).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let context = ToolContext {
+            cwd: root.path().to_owned(),
+            shell: "/bin/sh".into(),
+            exec_helper: "/bin/false".into(),
+            environment: Vec::new(),
+            limits: ToolLimits::default(),
+            artifacts: Arc::new(StoredArtifacts(Arc::new(
+                BlobStore::open(root.path().join("blobs")).unwrap(),
+            ))),
+            process_observer: Arc::new(NoProcesses),
+        };
+        let pool = Browsers::new(config, &paths).unwrap();
+        Self {
+            root,
+            executable,
+            settings,
+            context,
+            pool,
+        }
+    }
+
+    fn marker(&self, name: &str) -> PathBuf {
+        self.root.path().join(name)
+    }
+
+    fn update_enabled(&self, enabled: bool) {
+        let original = self.settings.load().unwrap();
+        self.settings
+            .update(
+                &original.stamp,
+                Settings {
+                    lightpanda: enabled,
+                    ..original.settings
+                },
+            )
+            .unwrap();
+    }
+}
+
+async fn wait_for_path(path: &Path) {
+    timeout(Duration::from_secs(3), async {
+        while !path.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn disabling_during_startup_refuses_before_browser_dispatch() {
+    let mut fixture = Fixture::new();
+    let browser = fixture.pool.session(SessionId::new());
+    let cancellation = Cancellation::new();
+    let args = json!({"query":"fixture"});
+    let (result, ()) = tokio::join!(
+        browser.call(
+            "mcp__lightpanda__search",
+            &args,
+            &fixture.context,
+            &cancellation
+        ),
+        async {
+            wait_for_path(&fixture.marker("profile")).await;
+            fixture.update_enabled(false);
+            fs::write(fixture.marker("ready"), []).unwrap();
+        },
+    );
+    let result = result.unwrap();
+    assert!(result.is_error);
+    assert_eq!(
+        result.content,
+        [ContentBlock::text(
+            "Lightpanda is disabled in global settings"
+        )]
+    );
+    assert!(!fixture.marker("received").exists());
+    assert!(browser.definitions(&cancellation).await.is_empty());
+}
+
+#[tokio::test]
+async fn remote_loss_after_dispatch_is_uncertain_and_never_replayed() {
+    let mut fixture = Fixture::new();
+    let browser = fixture.pool.session(SessionId::new());
+    fs::write(fixture.marker("ready"), []).unwrap();
+    fs::write(fixture.marker("fail"), []).unwrap();
+    let result = browser
+        .call(
+            "mcp__lightpanda__search",
+            &json!({"query":"fixture"}),
+            &fixture.context,
+            &Cancellation::new(),
+        )
+        .await;
+    assert!(matches!(result, Err(ToolError::Uncertain(_))));
+    assert_eq!(
+        fs::read_to_string(fixture.marker("received"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn idle_reap_closes_the_owned_child_and_keeps_the_chat_handle_usable() {
+    let mut fixture = Fixture::new();
+    let browser = fixture.pool.session(SessionId::new());
+    let cancellation = Cancellation::new();
+    let args = json!({"query":"fixture"});
+    fs::write(fixture.marker("ready"), []).unwrap();
+    let result = browser
+        .call(
+            "mcp__lightpanda__search",
+            &args,
+            &fixture.context,
+            &cancellation,
+        )
+        .await
+        .unwrap();
+    assert!(!result.is_error);
+    let profile = fs::read_to_string(fixture.marker("profile")).unwrap();
+    let old_profile = Path::new(profile.trim());
+    assert!(old_profile.exists());
+    assert_eq!(
+        fs::metadata(old_profile).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    fixture.pool.reap_idle();
+    fixture.pool.cleanup.take().unwrap().await.unwrap();
+    assert!(!old_profile.exists());
+    assert!(
+        !browser
+            .call(
+                "mcp__lightpanda__search",
+                &args,
+                &fixture.context,
+                &cancellation
+            )
+            .await
+            .unwrap()
+            .is_error
+    );
+    assert_ne!(
+        fs::read_to_string(fixture.marker("profile"))
+            .unwrap()
+            .trim(),
+        old_profile.to_str().unwrap()
+    );
+    drop(browser);
+    fixture.pool.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn missing_browser_install_keeps_the_model_tool_catalog_available() {
+    let mut fixture = Fixture::new();
+    let browser = fixture.pool.session(SessionId::new());
+    fs::remove_file(&fixture.executable).unwrap();
+    assert!(browser.definitions(&Cancellation::new()).await.is_empty());
+}

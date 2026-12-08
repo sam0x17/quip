@@ -9,6 +9,8 @@ mod framing;
 mod lifecycle;
 mod paths;
 
+#[cfg(feature = "server")]
+mod browser;
 #[cfg(feature = "client")]
 mod client;
 #[cfg(feature = "server")]
@@ -34,6 +36,8 @@ mod state;
 #[cfg(feature = "server")]
 pub mod update_queue;
 
+#[cfg(feature = "server")]
+pub use browser::LightpandaConfig;
 #[cfg(feature = "client")]
 pub use client::{Client, proxy_rpc};
 pub use environment::EnvironmentStore;

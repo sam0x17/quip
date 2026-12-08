@@ -23,6 +23,7 @@ pub const MAX_SETTINGS_BYTES: usize = 256 * 1024;
 // blob-backed system sections that preserve compaction and replay before
 // settings migration is complete. Oversized imports must fail, never truncate.
 pub const MAX_SYSTEM_PROMPT_BYTES: usize = 64 * 1024;
+const DEFAULT_LIGHTPANDA_IDLE_SECONDS: u64 = 60;
 
 pub type SettingsResult<T> = Result<T, SettingsError>;
 
@@ -56,6 +57,18 @@ pub struct Settings {
     pub skills: SkillPreferences,
     #[serde(default, skip_serializing_if = "ModelStorage::is_default")]
     pub model_storage: ModelStorage,
+    #[serde(
+        default = "lightpanda_enabled_by_default",
+        skip_serializing_if = "lightpanda_default_enabled"
+    )]
+    pub lightpanda: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lightpanda_executable: Option<PathBuf>,
+    #[serde(
+        default = "lightpanda_idle_seconds",
+        skip_serializing_if = "lightpanda_default_timeout"
+    )]
+    pub lightpanda_idle_timeout_seconds: u64,
 }
 
 impl Default for Settings {
@@ -67,8 +80,27 @@ impl Default for Settings {
             system_prompt: String::new(),
             skills: SkillPreferences::default(),
             model_storage: ModelStorage::default(),
+            lightpanda: lightpanda_enabled_by_default(),
+            lightpanda_executable: None,
+            lightpanda_idle_timeout_seconds: lightpanda_idle_seconds(),
         }
     }
+}
+
+fn lightpanda_enabled_by_default() -> bool {
+    true
+}
+
+fn lightpanda_idle_seconds() -> u64 {
+    DEFAULT_LIGHTPANDA_IDLE_SECONDS
+}
+
+fn lightpanda_default_enabled(enabled: &bool) -> bool {
+    *enabled == lightpanda_enabled_by_default()
+}
+
+fn lightpanda_default_timeout(seconds: &u64) -> bool {
+    *seconds == lightpanda_idle_seconds()
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -301,6 +333,20 @@ impl Settings {
             ));
         }
         self.model_storage.validate()?;
+        if let Some(path) = &self.lightpanda_executable
+            && (!path.is_absolute()
+                || path.as_os_str().len() > 4096
+                || path.as_os_str().as_encoded_bytes().contains(&0))
+        {
+            return Err(SettingsError::Invalid(
+                "Lightpanda requires a bounded absolute executable path",
+            ));
+        }
+        if self.lightpanda_idle_timeout_seconds == 0 {
+            return Err(SettingsError::Invalid(
+                "Lightpanda idle timeout must be positive",
+            ));
+        }
         if self.skills.additional_dirs.len() > 128 || self.skills.disabled_skills.len() > 1024 {
             return Err(SettingsError::Invalid(
                 "skill preferences exceed their item limit",
@@ -410,6 +456,15 @@ impl Settings {
             additional_dirs: self.skills.additional_dirs.clone(),
             disabled_skills: self.skills.disabled_skills.clone(),
         };
+        config.lightpanda =
+            self.lightpanda_executable
+                .clone()
+                .map(|executable| crate::LightpandaConfig {
+                    executable,
+                    idle_timeout: std::time::Duration::from_secs(
+                        self.lightpanda_idle_timeout_seconds,
+                    ),
+                });
         Ok(Some(config))
     }
 }
@@ -485,6 +540,7 @@ impl fmt::Debug for Settings {
             .field("execution", &self.execution)
             .field("system_prompt", &"[redacted]")
             .field("skills", &"[configured]")
+            .field("lightpanda", &self.lightpanda)
             .finish()
     }
 }

@@ -348,6 +348,7 @@ impl Fixture {
             custom_system_prompt: String::new(),
             observer: None,
             skill_catalog: None,
+            browser: None,
         };
         Self {
             root,

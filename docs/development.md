@@ -126,9 +126,9 @@ daemon next starts. The custom prompt is limited to 64 KiB and is applied to
 existing chats when their next execution begins.
 
 In chat, `/settings` edits the system prompt and global skill discovery. The
-model catalog is visible in the panel. Choosing catalog weights, setting the
-resident instance count and idle timeout, and enabling Lightpanda require
-managed backend support. The panel saves settings before attempting a normal
+model catalog is visible in the panel. Choosing catalog weights and setting
+the resident instance count and unload timeout require managed inference.
+The panel saves settings before attempting a normal
 service restart. If a turn is active, reopen the panel to retry application
 after it finishes. Foreground daemons apply saved changes on restart.
 
@@ -143,6 +143,20 @@ switches the executable on PATH after the replacement daemon starts. If you
 interrupt the wait, run `quip update --wait` to continue the queued update.
 Use `--install-path` for a development installation outside
 `~/.local/bin/quip`.
+
+### Lightpanda browser tools
+
+Set `lightpanda_executable` at the top level of `~/.quip/settings.toml` to the
+absolute path of a verified Lightpanda 1.0.7 binary. Start the daemon with this
+configuration. `lightpanda` defaults to `true`. Save `lightpanda = false` to
+refuse new browser calls immediately. The next inference request drops their
+tool definitions when the current tool group finishes.
+
+One browser belongs to each chat. Detaching leaves the browser available to
+ongoing work. At idle expiration, or when the daemon stops, Quip closes the
+browser and removes its temporary profile. Set `lightpanda_idle_timeout_seconds`
+to change the default of 60 seconds. A request already dispatched when you
+disable Lightpanda can finish within its original deadline.
 
 ### Prepare model files
 

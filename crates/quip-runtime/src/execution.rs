@@ -1,8 +1,8 @@
 //! Daemon-owned turn supervision. Clients only submit work and observe records.
 
 use crate::{
-    EnvironmentStore, Result, RuntimeError, RuntimePaths, journal::JournalHandle,
-    live::LivePreviews,
+    EnvironmentStore, LightpandaConfig, Result, RuntimeError, RuntimePaths, browser::Browsers,
+    journal::JournalHandle, live::LivePreviews,
 };
 use quip_agent::{
     bridge::{RequestOptions, StoredArtifacts},
@@ -36,6 +36,7 @@ pub struct ExecutionConfig {
     /// Explicit paths override captured HOME/CODEX_HOME/CLAUDE_CONFIG_DIR.
     pub skill_paths: Option<SkillPaths>,
     pub skill_limits: DiscoveryLimits,
+    pub lightpanda: Option<LightpandaConfig>,
 }
 
 impl ExecutionConfig {
@@ -84,6 +85,7 @@ impl ExecutionConfig {
             skill_settings: SkillSettings::default(),
             skill_paths: None,
             skill_limits: DiscoveryLimits { max_index_bytes: 64 * 1024, ..DiscoveryLimits::default() },
+            lightpanda: None,
         })
     }
 
@@ -122,6 +124,7 @@ pub(crate) struct Supervisor {
     blobs: Arc<BlobStore>,
     admission: Arc<Semaphore>,
     preparation_admission: Arc<Semaphore>,
+    browsers: Option<Browsers>,
     active: HashMap<RunId, ActiveRun>,
     tasks: JoinSet<(RunLease, std::result::Result<(), String>)>,
     pub(crate) previews: LivePreviews,
@@ -146,6 +149,11 @@ impl Supervisor {
             ),
             admission: Arc::new(Semaphore::new(config.inference_slots)),
             preparation_admission: Arc::new(Semaphore::new(4)),
+            browsers: config
+                .lightpanda
+                .clone()
+                .map(|browser| Browsers::new(browser, paths))
+                .transpose()?,
             config,
             journal,
             active: HashMap::new(),
@@ -160,6 +168,16 @@ impl Supervisor {
 
     pub fn has_owners(&self) -> bool {
         !self.active.is_empty() || self.has_tasks()
+    }
+
+    pub fn has_browsers(&self) -> bool {
+        self.browsers.as_ref().is_some_and(Browsers::has_sessions)
+    }
+
+    pub fn reap_browsers(&mut self) {
+        if let Some(browsers) = &mut self.browsers {
+            browsers.reap_idle();
+        }
     }
 
     pub fn cancel_all(&self) {
@@ -363,6 +381,10 @@ impl Supervisor {
                 custom_system_prompt: self.config.custom_system_prompt.clone(),
                 observer: Some(self.previews.begin(lease)),
                 skill_catalog: None,
+                browser: self
+                    .browsers
+                    .as_mut()
+                    .map(|browsers| browsers.session(session_id)),
             };
             let settings = self.config.skill_settings.clone();
             let limits = self.config.skill_limits.clone();
@@ -462,6 +484,11 @@ impl Supervisor {
             if let Err(error) = self.finished(result).await {
                 failure.get_or_insert(error);
             }
+        }
+        if let Some(browsers) = &mut self.browsers
+            && let Err(error) = browsers.shutdown().await
+        {
+            failure.get_or_insert(error);
         }
         match failure {
             Some(error) => Err(error),

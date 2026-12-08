@@ -27,11 +27,22 @@ impl<In: AsyncWrite + Unpin, Out: AsyncBufRead + Unpin> StdioRpc<In, Out> {
         params: impl Serialize,
         response_limit: usize,
     ) -> Result<R, BrowserError> {
+        self.request_if(method, params, response_limit, || true)
+            .await
+    }
+
+    pub(super) async fn request_if<R: DeserializeOwned>(
+        &mut self,
+        method: &str,
+        params: impl Serialize,
+        response_limit: usize,
+        dispatch: impl FnOnce() -> bool,
+    ) -> Result<R, BrowserError> {
         self.id = self
             .id
             .checked_add(1)
             .ok_or(BrowserError::Protocol("request ID exhausted"))?;
-        self.send(method, Some(self.id), params).await?;
+        self.send(method, Some(self.id), params, dispatch).await?;
         let mut bytes = Vec::new();
         let mut remaining = response_limit;
         for _ in 0..MAX_MESSAGES_PER_REQUEST {
@@ -67,7 +78,7 @@ impl<In: AsyncWrite + Unpin, Out: AsyncBufRead + Unpin> StdioRpc<In, Out> {
     }
 
     pub(super) async fn notify(&mut self, method: &str) -> Result<(), BrowserError> {
-        self.send(method, None, None::<()>).await
+        self.send(method, None, None::<()>, || true).await
     }
 
     async fn send(
@@ -75,6 +86,7 @@ impl<In: AsyncWrite + Unpin, Out: AsyncBufRead + Unpin> StdioRpc<In, Out> {
         method: &str,
         id: Option<u64>,
         params: impl Serialize,
+        dispatch: impl FnOnce() -> bool,
     ) -> Result<(), BrowserError> {
         let mut frame = RequestBuffer(Vec::new());
         let message = Outgoing {
@@ -85,6 +97,9 @@ impl<In: AsyncWrite + Unpin, Out: AsyncBufRead + Unpin> StdioRpc<In, Out> {
         };
         serde_json::to_writer(&mut frame, &message).map_err(|_| BrowserError::RequestLimit)?;
         frame.0.push(b'\n');
+        if !dispatch() {
+            return Err(BrowserError::Disabled);
+        }
         self.input.write_all(&frame.0).await?;
         self.input.flush().await?;
         Ok(())

@@ -115,6 +115,10 @@ impl Executor {
                         ),
                         None => Err(ToolError::Invalid("skill loading is disabled".into())),
                     }
+                } else if super::browser::is_browser_tool(&name) {
+                    owner
+                        .browser_call(&name, &arguments, &context, &worker_cancellation)
+                        .await
                 } else {
                     owner
                         .tools
