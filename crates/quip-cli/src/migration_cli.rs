@@ -14,6 +14,8 @@ use std::{io::Write, path::PathBuf};
 pub enum MigrationAction {
     /// List the chats, settings files, and model directories available for import.
     Inventory(SourceArgs),
+    /// Stop Quip and restore the qwen-pi service recorded during cutover.
+    Rollback,
     /// Import one reviewed Pi v3 session while the destination daemon is stopped.
     ImportSession {
         #[command(flatten)]
@@ -84,9 +86,16 @@ pub fn inventory(args: &SourceArgs) -> Result<(), Box<dyn std::error::Error>> {
     )?)
 }
 
-pub fn run(paths: RuntimePaths, action: MigrationAction) -> Result<(), Box<dyn std::error::Error>> {
+pub async fn run(
+    paths: RuntimePaths,
+    action: MigrationAction,
+) -> Result<(), Box<dyn std::error::Error>> {
     output(match action {
         MigrationAction::Inventory(_) => unreachable!("inventory does not resolve a destination"),
+        MigrationAction::Rollback => {
+            let service = crate::setup_cli::user_service(paths, std::env::current_exe()?)?;
+            serde_json::to_value(service.rollback_qwen_pi_cutover().await?)?
+        }
         MigrationAction::ImportSession {
             source,
             path,

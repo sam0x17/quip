@@ -90,6 +90,7 @@ impl ServiceManager {
             return Ok(None);
         };
         update::require_no_update(&layout)?;
+        self.verify_cutover(&layout).await?;
         if ownership::read_setup(&layout)?.is_some() {
             return Err(ServiceError::Degraded(
                 "setup and chat import both have pending operations".into(),
@@ -112,6 +113,7 @@ impl ServiceManager {
         update::require_no_update(&layout)?;
         setup::require_no_setup(&layout)?;
         require_no_chat_import(&layout)?;
+        self.verify_cutover(&layout).await?;
         let manifest = required(&layout)?;
         let status = self.status_from(&layout, &manifest).await?;
         if status.service_id != activated.service_id

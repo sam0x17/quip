@@ -1,8 +1,10 @@
 //! Apply a prepared settings snapshot together with the owned service.
 
 use super::*;
+use crate::service::legacy_qwen::{LegacySnapshot, PORT};
 use crate::settings::{
-    Settings, SettingsActivation, SettingsError, SettingsStamp, SettingsStore, SetupSettings,
+    ExecutionSettings, Settings, SettingsActivation, SettingsError, SettingsStamp, SettingsStore,
+    SetupSettings,
 };
 
 #[derive(Serialize, Deserialize)]
@@ -14,6 +16,8 @@ pub(super) struct PendingSetup {
     executable: PathBuf,
     settings: SetupSettings,
     restoring: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    legacy: Option<LegacySnapshot>,
 }
 
 pub(super) fn require_no_setup(layout: &Layout) -> ServiceResult<()> {
@@ -32,6 +36,7 @@ impl ServiceManager {
         let _operation = ownership::lock(&layout)?;
         update::require_no_update(&layout)?;
         chat_import::require_no_chat_import(&layout)?;
+        cutover::require_no_rollback(&layout)?;
         let Some(mut pending) = ownership::read_setup(&layout)? else {
             return Ok(());
         };
@@ -48,12 +53,40 @@ impl ServiceManager {
         expected: Option<&SettingsStamp>,
         desired: Settings,
     ) -> ServiceResult<ServiceStatus> {
+        self.activate_setup_inner(expected, desired, None).await
+    }
+
+    /// Activate managed oMLX on the legacy port after parking the verified
+    /// qwen-pi launch agent and recording its original state.
+    pub async fn activate_setup_cutover(
+        &self,
+        expected: Option<&SettingsStamp>,
+        mut desired: Settings,
+        source_runtime: &Path,
+    ) -> ServiceResult<ServiceStatus> {
+        let ExecutionSettings::ManagedOmlx(managed) = &mut desired.execution else {
+            return Err(ServiceError::Invalid(
+                "qwen-pi cutover requires a managed oMLX setup".into(),
+            ));
+        };
+        managed.port = Some(PORT);
+        self.activate_setup_inner(expected, desired, Some(source_runtime))
+            .await
+    }
+
+    async fn activate_setup_inner(
+        &self,
+        expected: Option<&SettingsStamp>,
+        desired: Settings,
+        source_runtime: Option<&Path>,
+    ) -> ServiceResult<ServiceStatus> {
         desired.validate().map_err(settings_error)?;
         let layout = ownership::paths(&self.spec, true)?;
         let _operation = ownership::lock(&layout)?;
         update::require_no_update(&layout)?;
         require_no_setup(&layout)?;
         chat_import::require_no_chat_import(&layout)?;
+        let already_active = self.check_active_cutover(&layout, source_runtime).await?;
         let store = SettingsStore::open(&layout.identity.config).map_err(settings_error)?;
         let settings = store.lock_activation().map_err(settings_error)?;
         let prepared = settings
@@ -70,6 +103,13 @@ impl ServiceManager {
         } else {
             empty_status(&layout)
         };
+        let (legacy, _source_lock) = match source_runtime {
+            Some(source) if !already_active => {
+                let (snapshot, lock) = self.snapshot_legacy(&layout, source).await?;
+                (Some(snapshot), Some(lock))
+            }
+            _ => (None, None),
+        };
         let executable = ownership::stage_executable(&layout, &self.spec.executable)?;
         let mut pending = PendingSetup {
             version: 1,
@@ -78,8 +118,11 @@ impl ServiceManager {
             executable,
             settings: prepared,
             restoring: false,
+            legacy,
         };
-        if target_is_ready(&layout, &baseline, &store, &settings, &pending)? {
+        if pending.legacy.is_none()
+            && target_is_ready(&layout, &baseline, &store, &settings, &pending)?
+        {
             return Ok(baseline);
         }
         ownership::save_setup(&layout, &pending)?;
@@ -87,6 +130,9 @@ impl ServiceManager {
             if let Some(mut manifest) = ownership::read(&layout)? {
                 self.stop_with_transition_wait(&layout, &mut manifest)
                     .await?;
+            }
+            if let Some(legacy) = &pending.legacy {
+                self.park_legacy(&layout, legacy).await?;
             }
             settings.apply(&pending.settings).map_err(settings_error)?;
             self.install_inner(&layout).await?;
@@ -96,6 +142,9 @@ impl ServiceManager {
                 return Err(ServiceError::Lifecycle(
                     "daemon did not apply the prepared settings snapshot".into(),
                 ));
+            }
+            if let Some(legacy) = &pending.legacy {
+                self.commit_cutover(&layout, legacy).await?;
             }
             Ok(started)
         }
@@ -124,12 +173,20 @@ impl ServiceManager {
     ) -> ServiceResult<()> {
         let manifest = ownership::read(layout)?;
         pending.validate(self, layout, manifest.as_ref())?;
+        let _source_lock = pending
+            .legacy
+            .as_ref()
+            .map(|legacy| legacy.lock(layout))
+            .transpose()?;
         if !pending.restoring
             && let Some(manifest) = &manifest
             && manifest.pending.is_none()
             && let Ok(status) = self.status_from(layout, manifest).await
             && target_is_ready(layout, &status, store, settings, pending)?
         {
+            if let Some(legacy) = &pending.legacy {
+                self.commit_cutover(layout, legacy).await?;
+            }
             return ownership::remove_setup(layout);
         }
         self.restore_setup(layout, settings, pending).await
@@ -178,6 +235,9 @@ impl ServiceManager {
         if let Some(current) = &manifest {
             self.restore_install(layout, current, pending.before.as_ref())
                 .await?;
+        }
+        if let Some(legacy) = &pending.legacy {
+            self.restore_setup_legacy(layout, legacy).await?;
         }
         if pending.daemon_before.is_some() {
             let mut before = required(layout)?;

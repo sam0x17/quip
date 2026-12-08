@@ -307,6 +307,34 @@ pub(super) fn remove_setup(layout: &Layout) -> ServiceResult<()> {
     Ok(())
 }
 
+pub(super) fn read_cutover(layout: &Layout) -> ServiceResult<Option<cutover::Cutover>> {
+    match read_private(&layout.directory.join("cutover.json"), MAX_MANIFEST_BYTES) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(ServiceError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) fn save_cutover(layout: &Layout, cutover: &cutover::Cutover) -> ServiceResult<()> {
+    let bytes = serde_json::to_vec(cutover)?;
+    if bytes.len() > MAX_MANIFEST_BYTES {
+        return Err(ServiceError::Invalid(
+            "qwen-pi cutover record exceeds size limit".into(),
+        ));
+    }
+    atomic_write(&layout.directory.join("cutover.json"), &bytes, false)
+}
+
+pub(super) fn remove_cutover(layout: &Layout) -> ServiceResult<()> {
+    let path = layout.directory.join("cutover.json");
+    private_if_present(&path)?;
+    match fs::remove_file(path) {
+        Ok(()) => Ok(File::open(&layout.directory)?.sync_all()?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub(super) fn read_chat_import(
     layout: &Layout,
 ) -> ServiceResult<Option<chat_import::PendingChatImport>> {
