@@ -239,8 +239,8 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
 
 async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
     let chat = chat_target(&arguments)?;
-    if matches!(&arguments.command, Some(Action::Setup(_))) {
-        setup_cli::preflight()?;
+    if let Some(Action::Setup(args)) = &arguments.command {
+        setup_cli::preflight(args)?;
     }
     if let Some(Action::Migration {
         command: migration_cli::MigrationAction::Inventory(source),

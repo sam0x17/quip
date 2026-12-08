@@ -70,7 +70,7 @@ pub struct SourceArgs {
 }
 
 impl SourceArgs {
-    fn resolve(&self) -> std::io::Result<QwenPiSource> {
+    pub(crate) fn resolve(&self) -> std::io::Result<QwenPiSource> {
         QwenPiSource::from_environment(
             self.source_runtime.as_deref(),
             self.source_config.as_deref(),

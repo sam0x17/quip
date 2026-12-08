@@ -1,5 +1,6 @@
 use crate::{
     asset_download::{self, ProgressDisplay},
+    migration_cli::SourceArgs,
     model_cli::{check_model_destination, verify_model},
 };
 use clap::{Args, builder::PossibleValuesParser};
@@ -15,12 +16,13 @@ use quip_runtime::{
         self,
         provision::{self, ProvisionError, ProvisionProgress},
     },
-    migration::QwenPiSource,
+    migration::{InventoryLimits, QwenPiPreferences, QwenPiSource},
     service::{ServiceManager, ServiceSpec, SystemCommandRunner},
     settings::{ExecutionSettings, ManagedOmlxSettings, Settings, SettingsError, SettingsStore},
 };
 use std::{
-    fs, io,
+    fs,
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -34,9 +36,20 @@ pub(crate) struct SetupArgs {
     /// Prepare and activate this Mac model. Defaults to the saved model.
     #[arg(long, value_parser = PossibleValuesParser::new(MODEL_CATALOG.map(|entry| entry.id)))]
     model: Option<String>,
+    /// Review qwen-pi settings and apply compatible preferences during setup.
+    #[arg(long)]
+    import_qwen_pi: bool,
+    /// Print the import review and exit without installing or saving anything.
+    #[arg(long, requires = "import_qwen_pi")]
+    review_import: bool,
+    #[command(flatten)]
+    source: SourceArgs,
 }
 
-pub(crate) fn preflight() -> Result<()> {
+pub(crate) fn preflight(args: &SetupArgs) -> Result<()> {
+    if args.review_import {
+        return Ok(());
+    }
     if cfg!(target_os = "linux") {
         return Err("managed NVIDIA/Linux inference is still being qualified; quip setup currently supports native Apple Silicon macOS 15 or newer".into());
     }
@@ -45,6 +58,33 @@ pub(crate) fn preflight() -> Result<()> {
 }
 
 pub(crate) async fn run(paths: RuntimePaths, args: SetupArgs) -> Result<()> {
+    let source = args.source.resolve()?;
+    let (paths, preferences) = if args.import_qwen_pi {
+        let preferences = {
+            let source = source.clone();
+            tokio::task::spawn_blocking(move || {
+                let inventory = source.inventory(InventoryLimits::default())?;
+                source.review_preferences(inventory)
+            })
+            .await??
+        };
+        let paths = preferences.destination(&paths)?;
+        if args.review_import {
+            write_review(io::stdout().lock(), &preferences)?;
+            return Ok(());
+        }
+        write_review(io::stderr().lock(), &preferences)?;
+        if preferences.review.inventory.settings.is_empty()
+            && preferences.review.inventory.sessions.is_empty()
+            && preferences.review.inventory.models.is_empty()
+        {
+            return Err("no qwen-pi settings, chats, or model directories were found".into());
+        }
+        preferences.verify_sources(&source)?;
+        (paths, Some(preferences))
+    } else {
+        (paths, None)
+    };
     let token = DownloadCancellation::new();
     let signal = tokio::spawn({
         let token = token.clone();
@@ -54,14 +94,23 @@ pub(crate) async fn run(paths: RuntimePaths, args: SetupArgs) -> Result<()> {
             }
         }
     });
-    let result = run_setup(paths, args, &token).await;
+    let result = run_setup(paths, args.model, &source, preferences.as_ref(), &token).await;
     signal.abort();
     result
 }
 
+fn write_review(mut output: impl Write, preferences: &QwenPiPreferences) -> Result<()> {
+    serde_json::to_writer_pretty(&mut output, &preferences.review)?;
+    writeln!(output)?;
+    output.flush()?;
+    Ok(())
+}
+
 async fn run_setup(
     paths: RuntimePaths,
-    args: SetupArgs,
+    requested_model: Option<String>,
+    source: &QwenPiSource,
+    imported: Option<&QwenPiPreferences>,
     token: &DownloadCancellation,
 ) -> Result<()> {
     let home = std::env::var_os("HOME")
@@ -86,9 +135,29 @@ async fn run_setup(
         .as_ref()
         .map(|current| current.settings.clone())
         .unwrap_or_default();
-    let model = selected_model(&settings, args.model.as_deref())?;
-    if let ExecutionSettings::ManagedOmlx(active) = &settings.execution
-        && active.instances.get() > omlx::maximum_instances()?
+    if let Some(imported) = imported {
+        imported.apply_global(&mut settings)?;
+    } else if !matches!(settings.execution, ExecutionSettings::ManagedOmlx(_))
+        && (source.config.join("settings.toml").is_file() || source.runtime.join("pi").is_dir())
+    {
+        eprintln!(
+            "Found qwen-pi data. Run `quip setup --import-qwen-pi --review-import` to review its settings and chats."
+        );
+    }
+    let model = selected_model(
+        &settings,
+        requested_model
+            .as_deref()
+            .or_else(|| imported.and_then(QwenPiPreferences::model)),
+    )?;
+    let instances = imported
+        .and_then(QwenPiPreferences::instances)
+        .or(match &settings.execution {
+            ExecutionSettings::ManagedOmlx(active) => Some(active.instances),
+            _ => None,
+        });
+    if let Some(instances) = instances
+        && instances.get() > omlx::maximum_instances()?
     {
         return Err("the saved oMLX instance count exceeds this Mac's memory budget".into());
     }
@@ -113,6 +182,8 @@ async fn run_setup(
         &paths.config,
         model,
         protected_model.as_deref(),
+        source,
+        imported,
         token,
     )
     .await?
@@ -130,10 +201,16 @@ async fn run_setup(
         lightpanda::smoke(&browser, token).await?;
         settings.lightpanda_executable = Some(browser);
     }
-    let managed = managed_settings(settings.execution, environment.python().into(), model.id);
+    let mut managed = managed_settings(settings.execution, environment.python().into(), model.id);
+    if let Some(imported) = imported {
+        imported.apply_engine(&mut managed);
+    }
     settings.execution = ExecutionSettings::ManagedOmlx(managed);
     settings.managed_omlx_plan(&paths.config, executable)?;
     check_cancelled(token)?;
+    if let Some(imported) = imported {
+        imported.verify_sources(source)?;
+    }
 
     eprintln!("Starting the Quip user service");
     service
@@ -205,6 +282,8 @@ async fn prepare_model(
     config: &Path,
     model: &CatalogEntry,
     protected_model: Option<&Path>,
+    source: &QwenPiSource,
+    imported: Option<&QwenPiPreferences>,
     token: &DownloadCancellation,
 ) -> Result<Option<PathBuf>> {
     let destination = settings.model_storage.destination(config, model.id)?;
@@ -218,12 +297,11 @@ async fn prepare_model(
     let explicit_location = settings.model_storage.directory.is_some()
         || settings.model_storage.locations.contains_key(model.id);
     if !explicit_location && !destination.try_exists()? {
-        let source = QwenPiSource::from_environment(None, None)?;
-        if let Some(legacy) = source
-            .model_candidates()?
-            .into_iter()
-            .find(|entry| entry.id == model.id)
-        {
+        let candidates = match imported {
+            Some(preferences) => preferences.review.inventory.models.clone(),
+            None => source.model_candidates()?,
+        };
+        if let Some(legacy) = candidates.into_iter().find(|entry| entry.id == model.id) {
             check_model_destination(settings, config, model.id, &legacy.canonical_directory)?;
             match verify_model(
                 config,
@@ -249,6 +327,9 @@ async fn prepare_model(
 
     let missing = missing_model_bytes(&manifest, &destination)?;
     if missing > 0 {
+        if let Some(imported) = imported {
+            imported.protect_source_model(&destination)?;
+        }
         if let Some(protected) = protected_model
             && fs::canonicalize(protected)
                 .ok()

@@ -1,4 +1,6 @@
-use super::{InventoryError, QwenPiSource, SourceDigest, changed_source, parse_capture};
+use super::{
+    InventoryError, QwenPiSource, SourceDigest, changed_source, import_destination, parse_capture,
+};
 use crate::{EnvironmentStore, RuntimeError, RuntimePaths, StateGuard, now_ms};
 use quip_agent::context::pi::{
     PI_CONVERTER_VERSION, PiConversionError, PiConversionOptions, PiImportLimits, PreparedPiImport,
@@ -79,7 +81,8 @@ impl QwenPiSource {
             },
         )?;
         drop(captured);
-        let paths = import_destination(paths, &runtime, &self.config)?;
+        let paths = import_destination(paths, &runtime, &self.config)?
+            .ok_or(SessionImportError::OverlappingSource)?;
         let guard = StateGuard::acquire(&paths)?;
         let mut store = Store::open(guard.paths.database())?;
         let blobs = BlobStore::open(guard.paths.state.join("blobs"))?;
@@ -204,42 +207,5 @@ fn working_directory(path: &Path) -> Result<String, SessionImportError> {
     match canonical.to_str() {
         Some(cwd) if canonical.is_dir() && cwd.len() <= 16_384 => Ok(cwd.to_owned()),
         _ => Err(SessionImportError::InvalidWorkingDirectory(path.to_owned())),
-    }
-}
-
-fn import_destination(
-    paths: &RuntimePaths,
-    source_runtime: &Path,
-    source_config: &Path,
-) -> Result<RuntimePaths, SessionImportError> {
-    let state = canonical_future(&paths.state)?;
-    let config = canonical_future(&paths.config)?;
-    let source_config = canonical_future(source_config)?;
-    for destination in [&state, &config] {
-        if [source_runtime, source_config.as_path()]
-            .into_iter()
-            .any(|source| destination.starts_with(source) || source.starts_with(destination))
-        {
-            return Err(SessionImportError::OverlappingSource);
-        }
-    }
-    Ok(RuntimePaths::new(state, config)?)
-}
-
-fn canonical_future(path: &Path) -> io::Result<PathBuf> {
-    let mut missing = Vec::new();
-    let mut ancestor = path;
-    loop {
-        match fs::canonicalize(ancestor) {
-            Ok(mut canonical) => {
-                canonical.extend(missing.into_iter().rev());
-                return Ok(canonical);
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                missing.push(ancestor.file_name().ok_or(error)?);
-                ancestor = ancestor.parent().expect("file name has a parent");
-            }
-            Err(error) => return Err(error),
-        }
     }
 }
