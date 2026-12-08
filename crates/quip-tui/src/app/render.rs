@@ -133,6 +133,16 @@ impl App {
             };
         }
 
+        if let Some(tree) = &mut self.tree {
+            let (mut dock, cursor) = tree.rows(width, height);
+            dock.extend(self.footer(width));
+            return Surface {
+                document,
+                dock,
+                cursor,
+            };
+        }
+
         let max_visible_lines = (height.saturating_mul(3) / 10)
             .max(5)
             .min(height.saturating_sub(5).max(1));

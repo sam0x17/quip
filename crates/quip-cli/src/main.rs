@@ -186,6 +186,28 @@ enum SessionAction {
         #[arg(long)]
         revision: Option<Revision>,
     },
+    /// List the active and inactive paths in one session.
+    Tree {
+        id: SessionId,
+        #[arg(long)]
+        after: Option<NodeId>,
+        #[arg(long, default_value_t = 100)]
+        limit: u32,
+    },
+    /// Attach the same session to an earlier or alternate tree entry.
+    Navigate {
+        id: SessionId,
+        node: NodeId,
+    },
+    /// Copy the path before a user message into an independent session.
+    Fork {
+        id: SessionId,
+        node: NodeId,
+    },
+    /// Copy the active path through its leaf into an independent session.
+    Clone {
+        id: SessionId,
+    },
     /// Append a user message without starting inference.
     Append {
         id: SessionId,
@@ -567,16 +589,29 @@ async fn session_action(
                 branch_id: branch,
             })))
         }
+        SessionAction::Tree { id, after, limit } => ClientAction::ReadSessionTree {
+            session_id: id,
+            after,
+            limit,
+        },
+        SessionAction::Navigate { id, node } => {
+            let (session, branch) = get_active_branch(client, id).await?;
+            ClientAction::Execute(Box::new(CommandRequest::new(Command::NavigateTree {
+                session_id: id,
+                expected_revision: session.metadata_revision,
+                expected_context_revision: branch.context_revision,
+                node_id: node,
+                branch_id: BranchId::new(),
+            })))
+        }
+        SessionAction::Fork { id, node } => {
+            fork_request(client, id, SessionForkTarget::BeforeUser(node)).await?
+        }
+        SessionAction::Clone { id } => {
+            fork_request(client, id, SessionForkTarget::ActiveLeaf).await?
+        }
         SessionAction::Append { id, text } | SessionAction::Prompt { id, text } => {
-            let session = get_session(client, id).await?;
-            let ServerResult::Branch(branch) = client
-                .request(ClientAction::GetBranch {
-                    branch_id: session.active_branch,
-                })
-                .await?
-            else {
-                return Err("daemon returned the wrong result type".into());
-            };
+            let (_, branch) = get_active_branch(client, id).await?;
             if submit {
                 ClientAction::StartTurn(Box::new(CommandRequest::new(Command::BeginTurn {
                     id: RunId::new(),
@@ -604,6 +639,40 @@ async fn session_action(
             limit,
         },
     })
+}
+
+async fn get_active_branch(
+    client: &mut Client,
+    id: SessionId,
+) -> Result<(Session, Branch), Box<dyn std::error::Error>> {
+    let session = get_session(client, id).await?;
+    let ServerResult::Branch(branch) = client
+        .request(ClientAction::GetBranch {
+            branch_id: session.active_branch,
+        })
+        .await?
+    else {
+        return Err("daemon returned the wrong result type".into());
+    };
+    Ok((session, branch))
+}
+
+async fn fork_request(
+    client: &mut Client,
+    id: SessionId,
+    target: SessionForkTarget,
+) -> Result<ClientAction, Box<dyn std::error::Error>> {
+    let (session, branch) = get_active_branch(client, id).await?;
+    Ok(ClientAction::Execute(Box::new(CommandRequest::new(
+        Command::ForkSession {
+            source_session_id: id,
+            expected_revision: session.metadata_revision,
+            expected_context_revision: branch.context_revision,
+            target,
+            id: SessionId::new(),
+            branch_id: BranchId::new(),
+        },
+    ))))
 }
 
 #[cfg(test)]

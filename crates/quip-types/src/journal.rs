@@ -7,6 +7,9 @@ pub struct Session {
     pub id: SessionId,
     pub root_id: SessionId,
     pub parent_id: Option<SessionId>,
+    /// History copied into this independent chat. This does not link agent lifecycles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copied_from: Option<SessionCopySource>,
     pub cwd: String,
     pub name: String,
     pub environment: Option<EnvironmentId>,
@@ -15,6 +18,12 @@ pub struct Session {
     pub created_at: TimestampMs,
     pub updated_at: TimestampMs,
     pub archived: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCopySource {
+    pub session_id: SessionId,
+    pub head: Option<NodeId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
