@@ -54,6 +54,36 @@ impl App {
             }
             return false;
         }
+        if let Some(editor) = &mut self.rename_dialog {
+            let interrupt = control && !alt && key.code == KeyCode::Char('c');
+            if interrupt {
+                let now = Instant::now();
+                if self
+                    .input
+                    .last_clear
+                    .replace(now)
+                    .is_some_and(|last| now.duration_since(last) < DOUBLE_INTERRUPT)
+                {
+                    return true;
+                }
+            }
+            if self.pending {
+                return false;
+            }
+            if key.code == KeyCode::Esc || interrupt {
+                self.rename_dialog = None;
+                self.status.clear();
+            } else if dialog_key(editor, key, true) {
+                let name = editor.text().trim().to_owned();
+                if name.is_empty() {
+                    self.rename_dialog = None;
+                    self.notice("Enter a nonempty chat name.".into());
+                } else if let Some(session) = self.session.clone() {
+                    self.pending = self.send(actions, Action::Rename { session, name });
+                }
+            }
+            return false;
+        }
         if self.screen == Screen::Picker {
             return self.picker_key(key, actions);
         }
@@ -250,4 +280,45 @@ impl App {
         }
         true
     }
+}
+
+pub(super) fn dialog_key(
+    editor: &mut crate::editor::Editor,
+    key: KeyEvent,
+    single_line: bool,
+) -> bool {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let insert_line = !single_line && (key.modifiers.contains(KeyModifiers::SHIFT) || alt);
+    let width = editor.layout_width();
+    match key.code {
+        KeyCode::Enter if insert_line => {
+            let _ = editor.insert("\n");
+        }
+        KeyCode::Enter => return true,
+        KeyCode::Up => editor.navigate_up(width),
+        KeyCode::Down => editor.navigate_down(width),
+        KeyCode::Left if ctrl || alt => editor.word_left(),
+        KeyCode::Right if ctrl || alt => editor.word_right(),
+        KeyCode::Left => editor.left(),
+        KeyCode::Right => editor.right(),
+        KeyCode::Char('a') if ctrl => editor.home(),
+        KeyCode::Char('e') if ctrl => editor.end(),
+        KeyCode::Char('u') if ctrl => editor.kill_to_start(),
+        KeyCode::Char('k') if ctrl => editor.kill_to_end(),
+        KeyCode::Char('w') if ctrl => editor.kill_word_left(),
+        KeyCode::Char('d') if ctrl => editor.delete(),
+        KeyCode::Char('y') if ctrl => {
+            let _ = editor.yank();
+        }
+        KeyCode::Home => editor.home(),
+        KeyCode::End => editor.end(),
+        KeyCode::Backspace => editor.backspace(),
+        KeyCode::Delete => editor.delete(),
+        KeyCode::Char(ch) if !ctrl && !alt => {
+            let _ = editor.type_character(ch);
+        }
+        _ => {}
+    }
+    false
 }

@@ -717,3 +717,67 @@ async fn large_prompt_upload_preserves_all_bytes_and_references_the_blob() {
     .await
     .expect("blob upload must finish");
 }
+
+#[tokio::test]
+async fn copy_last_reply_skips_interrupted_output_and_stops_at_an_empty_completed_reply() {
+    let (_directory, paths, listener) = fixture();
+    let (session, branch) = session();
+    let node = |payload| ConversationNode {
+        id: NodeId::new(),
+        session_id: session.id,
+        branch_id: branch.id,
+        parent: None,
+        payload,
+        created_at: 1,
+    };
+    let interrupted = node(NodePayload::InterruptedAssistant {
+        run_id: RunId::new(),
+        content: vec![ContentBlock::text("discard this fragment")],
+        reason: "interrupted".into(),
+        partial_response: serde_json::Value::Null,
+        model: None,
+        usage: None,
+    });
+    let completed = node(NodePayload::Message(Message::text(
+        Role::Assistant,
+        "  complete  ",
+    )));
+    let no_text = node(NodePayload::Message(Message {
+        content: vec![ContentBlock::Thinking {
+            text: "private reasoning".into(),
+        }],
+        ..Message::text(Role::Assistant, "")
+    }));
+    let branch_id = branch.id;
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = BufReader::new(stream);
+        for nodes in [
+            vec![interrupted, completed.clone()],
+            vec![no_text, completed],
+        ] {
+            let frame = read_request(&mut stream).await;
+            assert!(
+                matches!(frame.action, ClientAction::ReadBranch { branch_id: id, before: None, .. } if id == branch_id)
+            );
+            reply(&mut stream, &frame, ServerResult::Nodes(nodes)).await;
+        }
+    });
+    let mut worker = worker(paths);
+    assert_eq!(
+        worker
+            .last_assistant_text(branch_id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("complete")
+    );
+    assert!(
+        worker
+            .last_assistant_text(branch_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    server.await.unwrap();
+}

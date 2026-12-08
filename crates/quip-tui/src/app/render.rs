@@ -115,6 +115,36 @@ impl App {
             };
         }
 
+        if let Some(editor) = &self.rename_dialog {
+            let view = editor.display(width.saturating_sub(3).max(1), 1);
+            let mut dock = vec![
+                Line::raw(""),
+                rule(width, role("border")),
+                Line::raw(""),
+                Line::from(vec![
+                    Span::raw(" "),
+                    Span::styled("Rename this chat", role("accent")),
+                ]),
+                Line::raw(""),
+                Line::raw(format!(
+                    "> {}",
+                    view.lines.first().map(String::as_str).unwrap_or_default()
+                )),
+                Line::raw(""),
+                super::settings::input_hint(role("muted")),
+                Line::raw(""),
+            ];
+            if visible_status(&self.status) {
+                dock.push(Line::styled(safe_text(&self.status), role("muted")));
+            }
+            dock.push(rule(width, role("border")));
+            dock.extend(self.footer(width));
+            return Surface {
+                document,
+                dock,
+                cursor: Some((view.cursor.0 + 2, 5)),
+            };
+        }
         if let Some(modal) = &self.settings {
             let border = role("border");
             let (body, cursor) = modal.rows(

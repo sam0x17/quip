@@ -31,6 +31,7 @@ pub(crate) enum Action {
         session_id: SessionId,
         after: Option<NodeId>,
     },
+    CopyLastAssistant(SessionId),
     CopyTreeEntry {
         session_id: SessionId,
         node_id: NodeId,
@@ -137,7 +138,7 @@ pub(crate) enum Update {
         mutation: TreeMutation,
         draft: Option<String>,
     },
-    TreeClipboard(Option<String>),
+    Clipboard(String),
     TreeLabelSaved {
         node: Box<ConversationNode>,
         branch: Branch,
@@ -445,6 +446,16 @@ impl Worker {
                 };
                 self.emit(Update::TreePage { page, after }).await;
             }
+            Action::CopyLastAssistant(session_id) => {
+                let branch = self.session(session_id).await?.active_branch;
+                let text = self.last_assistant_text(branch).await?;
+                self.copy_text(
+                    text,
+                    "Copied last agent message to clipboard",
+                    "No agent messages to copy yet.",
+                )
+                .await;
+            }
             Action::CopyTreeEntry {
                 session_id,
                 node_id,
@@ -460,9 +471,11 @@ impl Worker {
                     | NodePayload::BranchSummary { summary, .. } => Some(summary),
                     _ => None,
                 };
-                self.emit(Update::TreeClipboard(
+                self.copy_text(
                     text.filter(|text| !text.trim().is_empty()),
-                ))
+                    "Copied entry text",
+                    "No text to copy",
+                )
                 .await;
             }
             Action::SetTreeLabel {
