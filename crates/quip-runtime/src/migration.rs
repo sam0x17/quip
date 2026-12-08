@@ -1,6 +1,12 @@
-//! Read-only inventory and recapture of qwen-pi migration sources.
+//! Inventory and offline import of qwen-pi migration sources.
 
+mod apply;
 mod source_fs;
+
+pub use apply::{
+    ImportSessionRequest, SessionImportError, bind_imported_session, list_imported_branches,
+    write_imported_jsonl,
+};
 
 use quip_agent::context::{
     IssueKind, ProjectionError,
@@ -285,6 +291,32 @@ impl QwenPiSource {
         limits: PiImportLimits,
     ) -> Result<PiSession, InventoryError> {
         let path = &expected.path;
+        let (runtime, captured) = self.snapshot_session(path, limits)?;
+        let digest = SourceDigest::of(&captured);
+        if digest.bytes != expected.bytes || digest.sha256 != expected.sha256 {
+            return Err(changed_source(path));
+        }
+        let capture =
+            parse_capture(&runtime, path, &captured, digest, limits).map_err(|problem| {
+                InventoryError::Source {
+                    path: path.clone(),
+                    problem,
+                }
+            })?;
+        let actual = &capture.source;
+        if actual.source_identity != expected.source_identity
+            || actual.format_version != expected.format_version
+        {
+            return Err(changed_source(path));
+        }
+        Ok(capture.session)
+    }
+
+    fn snapshot_session(
+        &self,
+        path: &Path,
+        limits: PiImportLimits,
+    ) -> Result<(PathBuf, Vec<u8>), InventoryError> {
         let mut parts = path.components();
         let (child, file) = match (parts.next(), parts.next(), parts.next()) {
             (Some(Component::Normal(file)), None, None) if session_filename(file) => (None, file),
@@ -293,7 +325,7 @@ impl QwenPiSource {
             {
                 (Some(child), file)
             }
-            _ => return Err(InventoryError::InvalidSessionPath(path.clone())),
+            _ => return Err(InventoryError::InvalidSessionPath(path.to_owned())),
         };
         let runtime = canonicalize(&self.runtime)?;
         let root = access(&runtime, source_fs::open_root(&runtime))?;
@@ -316,38 +348,17 @@ impl QwenPiSource {
         let captured =
             source_fs::snapshot(&directory, file, limits.max_source_bytes, &mut remaining)
                 .map_err(|problem| InventoryError::Source {
-                    path: path.clone(),
+                    path: path.to_owned(),
                     problem,
                 })?;
-        let digest = SourceDigest::of(&captured);
-        if digest.bytes != expected.bytes || digest.sha256 != expected.sha256 {
-            return Err(InventoryError::Source {
-                path: path.clone(),
-                problem: SourceProblem::Changed,
-            });
-        }
-        let capture = parse_capture(
-            &runtime,
-            path,
-            &captured,
-            digest,
-            limits,
-            &expected.source_identity,
-        )
-        .map_err(|problem| InventoryError::Source {
-            path: path.clone(),
-            problem,
-        })?;
-        let actual = &capture.source;
-        if actual.source_identity != expected.source_identity
-            || actual.format_version != expected.format_version
-        {
-            return Err(InventoryError::Source {
-                path: path.clone(),
-                problem: SourceProblem::Changed,
-            });
-        }
-        Ok(capture.session)
+        Ok((runtime, captured))
+    }
+}
+
+fn changed_source(path: &Path) -> InventoryError {
+    InventoryError::Source {
+        path: path.to_owned(),
+        problem: SourceProblem::Changed,
     }
 }
 
@@ -433,7 +444,6 @@ fn report_session(
                 &bytes,
                 SourceDigest::of(&bytes),
                 limits,
-                "inventory",
             )
         })
     };
@@ -460,19 +470,17 @@ fn parse_capture(
     bytes: &[u8],
     digest: SourceDigest,
     limits: PiImportLimits,
-    parser_identity: &str,
 ) -> Result<CapturedSession, SourceProblem> {
     let input = std::str::from_utf8(bytes).map_err(|_| SourceProblem::InvalidUtf8)?;
-    let session =
-        PiSession::parse_with_limits(parser_identity, input, limits).map_err(|error| {
-            // Parser failures can include source text. The inventory exposes only
-            // the location and error category.
-            let line = match error {
-                ProjectionError::InvalidImport { line, .. } => Some(line),
-                _ => None,
-            };
-            SourceProblem::InvalidPi { line }
-        })?;
+    let session = PiSession::parse_with_limits("qwen-pi", input, limits).map_err(|error| {
+        // Parser failures can include source text. The inventory exposes only
+        // the location and error category.
+        let line = match error {
+            ProjectionError::InvalidImport { line, .. } => Some(line),
+            _ => None,
+        };
+        SourceProblem::InvalidPi { line }
+    })?;
     let id = session.header()["id"]
         .as_str()
         .expect("Pi parser requires a string ID");
@@ -484,6 +492,7 @@ fn parse_capture(
     identity.update(root.as_os_str().as_bytes());
     identity.update(b"\0");
     identity.update(id.as_bytes());
+    let source_identity = format!("qwen-pi:{}", digest_hex(&identity.finalize()));
     let mut issue_counts = BTreeMap::new();
     for issue in session.import_issues() {
         *issue_counts.entry(issue.kind).or_insert(0) += 1;
@@ -495,7 +504,7 @@ fn parse_capture(
         source: SessionSource {
             path: path.to_owned(),
             aliases: Vec::new(),
-            source_identity: format!("qwen-pi:{}", digest_hex(&identity.finalize())),
+            source_identity: source_identity.clone(),
             pi_session_id: id.into(),
             format_version: session.provenance().format_version,
             sha256: digest.sha256,
@@ -505,7 +514,7 @@ fn parse_capture(
             cwd_requires_override,
             issue_counts,
         },
-        session,
+        session: session.with_source_identity(source_identity),
     })
 }
 

@@ -1,5 +1,5 @@
 use serde_json::{Value, json};
-use std::{fs, process::Command};
+use std::{fs, path::Path, process::Command};
 
 #[test]
 fn inventory_uses_only_the_source_and_reports_metadata() {
@@ -58,4 +58,107 @@ fn inventory_uses_only_the_source_and_reports_metadata() {
         fs::read_to_string(settings).unwrap(),
         "system_prompt = \"synthetic private settings\"\n"
     );
+}
+
+#[test]
+fn cli_imports_binds_and_exports_a_reviewed_session() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = temp.path().join("qwen-pi");
+    let config = temp.path().join("pi-config");
+    let state = temp.path().join("quip-state");
+    let destination_config = temp.path().join("quip-config");
+    let sessions = runtime.join("pi/sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let original = format!(
+        "{}\r\n{}\r\n",
+        json!({
+            "type": "session", "version": 3, "id": "fixture",
+            "timestamp": "2026-03-06T12:00:00Z"
+        }),
+        json!({
+            "type": "message", "id": "m1", "parentId": null,
+            "timestamp": "2026-03-06T12:00:00Z",
+            "message": {"role": "user", "content": [{"type": "text", "text": "fixture"}]},
+        }),
+    );
+    let source_path = sessions.join("fixture.jsonl");
+    fs::write(&source_path, &original).unwrap();
+    let cli = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_quip"));
+        command
+            .env_remove("HOME")
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--config-dir")
+            .arg(&destination_config)
+            .arg("migration");
+        command
+    };
+    let source_args = |command: &mut Command| {
+        command
+            .arg("--source-runtime")
+            .arg(&runtime)
+            .arg("--source-config")
+            .arg(&config);
+    };
+    let mut inventory = cli();
+    inventory.arg("inventory");
+    source_args(&mut inventory);
+    let report: Value = serde_json::from_slice(&checked(&mut inventory)).unwrap();
+    let expected = report["sessions"][0]["sha256"].as_str().unwrap();
+
+    let mut import = cli();
+    import.args(["import-session", "fixture.jsonl", "--sha256", expected]);
+    source_args(&mut import);
+    let receipt: Value = serde_json::from_slice(&checked(&mut import)).unwrap();
+    assert_eq!(receipt["applied"], true);
+    assert_eq!(receipt["revision"]["source"]["sha256"], expected);
+    assert_eq!(receipt["revision"]["revision"], 1);
+    let imported = &receipt["revision"];
+    let session = imported["session_id"].as_str().unwrap();
+    let identity = imported["source_identity"].as_str().unwrap();
+
+    let private = "test-only-env-value-6d88b981";
+    let binding = checked(
+        cli()
+            .env("QUIP_MIGRATION_TEST_SECRET", private)
+            .args(["bind-session", session, "--expected-revision", "0", "--cwd"])
+            .arg(temp.path()),
+    );
+    let session: Value = serde_json::from_slice(&binding).unwrap();
+    assert_eq!(session["metadata_revision"], 1);
+    assert_eq!(
+        Path::new(session["cwd"].as_str().unwrap()),
+        temp.path().canonicalize().unwrap()
+    );
+    assert!(!String::from_utf8(binding).unwrap().contains(private));
+    let environment = session["environment"].as_str().unwrap().parse().unwrap();
+    let captured = quip_runtime::EnvironmentStore::open(&state)
+        .unwrap()
+        .load(environment)
+        .unwrap();
+    assert!(
+        captured
+            .iter()
+            .any(|(key, value)| key == "QUIP_MIGRATION_TEST_SECRET" && value == private)
+    );
+
+    let branches: Value =
+        serde_json::from_slice(&checked(cli().args(["branches", identity, "1"]))).unwrap();
+    assert_eq!(branches[0]["branch_id"], imported["reopened_branch"]);
+    assert_eq!(
+        checked(cli().args(["export-pi", identity, "1"])),
+        original.as_bytes()
+    );
+    assert_eq!(fs::read(source_path).unwrap(), original.as_bytes());
+}
+
+fn checked(command: &mut Command) -> Vec<u8> {
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
 }

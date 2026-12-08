@@ -7,18 +7,30 @@
 mod blobs;
 mod commands;
 mod error;
+mod goals;
 mod migration;
+mod pi_import;
 mod schema;
 
 pub use blobs::{BlobStore, MAX_BLOB_RANGE_BYTES};
 pub use error::{Result, StoreError};
+pub use goals::{
+    GOAL_EVENT_MEDIA_TYPE, GOAL_STATE_MEDIA_TYPE, GoalOperationExecution, GoalTransaction,
+};
+pub use pi_import::{
+    PiImportBranch, PiImportEntryMapping, PiImportOutcome, PiImportRequest, PiImportRevision,
+    PreparedImport, PreparedImportEntry,
+};
 pub use schema::SCHEMA_VERSION;
 
 use quip_types::*;
 use rusqlite::{Connection, OptionalExtension, Params, TransactionBehavior, params};
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 /// Larger content needs references to bytes stored in [`BlobStore`].
 pub const MAX_RECORD_BYTES: usize = 1024 * 1024;
@@ -28,6 +40,7 @@ pub const MAX_PAGE_BYTES: usize = 2 * 1024 * 1024;
 
 pub struct Store {
     connection: Connection,
+    path: Option<PathBuf>,
 }
 
 /// Whether this transaction applied a command or returned its historical receipt.
@@ -95,15 +108,22 @@ impl Store {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
         }
-        let mut connection = Connection::open(path)?;
-        schema::initialize(&mut connection, Some(path))?;
-        Ok(Self { connection })
+        let path = std::path::absolute(path)?;
+        let mut connection = Connection::open(&path)?;
+        schema::initialize(&mut connection)?;
+        Ok(Self {
+            connection,
+            path: Some(path),
+        })
     }
 
     pub fn in_memory() -> Result<Self> {
         let mut connection = Connection::open_in_memory()?;
-        schema::initialize(&mut connection, None)?;
-        Ok(Self { connection })
+        schema::initialize(&mut connection)?;
+        Ok(Self {
+            connection,
+            path: None,
+        })
     }
 
     /// Read an existing success before admission checks. This is historical
@@ -130,40 +150,13 @@ impl Store {
         request: &CommandRequest,
         now: TimestampMs,
     ) -> Result<CommandExecution> {
-        let request_hash = request_hash(request)?;
+        let hash = request_hash(request)?;
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(outcome) = command_receipt(&tx, request.id, &request_hash)? {
-            return Ok(CommandExecution {
-                outcome,
-                disposition: CommandDisposition::Replayed,
-            });
-        }
-        sql_integer(now)?;
-        let before = last_sequence(&tx)?;
-        let result = commands::apply(&tx, &request.command, now)?;
-        let after = last_sequence(&tx)?;
-        if after <= before {
-            return Err(StoreError::Corrupt(
-                "successful command emitted no journal event".into(),
-            ));
-        }
-        let outcome = CommandOutcome {
-            command_id: request.id,
-            first_event: increment(before)?,
-            last_event: after,
-            result,
-        };
-        tx.execute(
-            "INSERT INTO commands(id, request_hash, outcome) VALUES (?1, ?2, ?3)",
-            params![request.id.to_string(), request_hash, json(&outcome)?],
-        )?;
+        let execution = execute_command(&tx, request, &hash, now)?;
         tx.commit()?;
-        Ok(CommandExecution {
-            outcome,
-            disposition: CommandDisposition::Applied,
-        })
+        Ok(execution)
     }
 
     pub fn get_session(&self, id: SessionId) -> Result<Session> {
@@ -319,17 +312,7 @@ impl Store {
         after: Option<ToolInvocationId>,
         limit: u32,
     ) -> Result<Vec<ToolInvocation>> {
-        query_limit(limit)?;
-        run(&self.connection, run_id)?;
-        page_records(
-            &self.connection,
-            "SELECT record FROM tools INDEXED BY tools_run_id WHERE run_id = ?1 AND id > ?2 ORDER BY id LIMIT ?3",
-            params![
-                run_id.to_string(),
-                after.map(|id| id.to_string()).unwrap_or_default(),
-                limit
-            ],
-        )
+        list_run_tools(&self.connection, run_id, after, limit)
     }
 
     /// A cursor is exclusive and must be on this branch's current immutable path.
@@ -432,13 +415,7 @@ impl Store {
         after: MailSequence,
         limit: u32,
     ) -> Result<Vec<MailItem>> {
-        query_limit(limit)?;
-        session(&self.connection, id)?;
-        page_records(
-            &self.connection,
-            "SELECT record FROM mail WHERE recipient = ?1 AND sequence > ?2 ORDER BY sequence LIMIT ?3",
-            params![id.to_string(), sql_integer(after)?, limit],
-        )
+        read_mail(&self.connection, id, after, limit)
     }
 
     pub fn mailbox_cursor(&self, id: SessionId) -> Result<MailboxCursor> {
@@ -537,6 +514,43 @@ pub fn validate_record_size<T: Serialize + ?Sized>(value: &T) -> Result<()> {
     Ok(())
 }
 
+fn execute_command(
+    connection: &Connection,
+    request: &CommandRequest,
+    hash: &str,
+    now: TimestampMs,
+) -> Result<CommandExecution> {
+    if let Some(outcome) = command_receipt(connection, request.id, hash)? {
+        return Ok(CommandExecution {
+            outcome,
+            disposition: CommandDisposition::Replayed,
+        });
+    }
+    sql_integer(now)?;
+    let before = last_sequence(connection)?;
+    let result = commands::apply(connection, &request.command, now)?;
+    let after = last_sequence(connection)?;
+    if after <= before {
+        return Err(StoreError::Corrupt(
+            "successful command emitted no journal event".into(),
+        ));
+    }
+    let outcome = CommandOutcome {
+        command_id: request.id,
+        first_event: increment(before)?,
+        last_event: after,
+        result,
+    };
+    connection.execute(
+        "INSERT INTO commands(id, request_hash, outcome) VALUES (?1, ?2, ?3)",
+        params![request.id.to_string(), hash, json(&outcome)?],
+    )?;
+    Ok(CommandExecution {
+        outcome,
+        disposition: CommandDisposition::Applied,
+    })
+}
+
 fn command_receipt(
     c: &Connection,
     id: CommandId,
@@ -580,6 +594,10 @@ fn check_record(value: &str) -> Result<()> {
 }
 
 fn request_hash(request: &CommandRequest) -> Result<String> {
+    intent_hash(&request.command)
+}
+
+fn intent_hash(intent: &impl Serialize) -> Result<String> {
     fn sort(value: serde_json::Value) -> serde_json::Value {
         match value {
             serde_json::Value::Object(map) => {
@@ -593,7 +611,7 @@ fn request_hash(request: &CommandRequest) -> Result<String> {
             other => other,
         }
     }
-    let canonical = serde_json::to_vec(&sort(serde_json::to_value(&request.command)?))?;
+    let canonical = serde_json::to_vec(&sort(serde_json::to_value(intent)?))?;
     if canonical.len() > MAX_FRAME_BYTES {
         return Err(StoreError::Invalid(
             "command exceeds the maximum frame size".into(),
@@ -707,6 +725,41 @@ fn tool(c: &Connection, id: ToolInvocationId) -> Result<ToolInvocation> {
         "tool invocation",
     )
 }
+
+fn list_run_tools(
+    c: &Connection,
+    id: RunId,
+    after: Option<ToolInvocationId>,
+    limit: u32,
+) -> Result<Vec<ToolInvocation>> {
+    query_limit(limit)?;
+    run(c, id)?;
+    page_records(
+        c,
+        "SELECT record FROM tools INDEXED BY tools_run_id WHERE run_id = ?1 AND id > ?2 ORDER BY id LIMIT ?3",
+        params![
+            id.to_string(),
+            after.map(|id| id.to_string()).unwrap_or_default(),
+            limit
+        ],
+    )
+}
+
+fn read_mail(
+    c: &Connection,
+    id: SessionId,
+    after: MailSequence,
+    limit: u32,
+) -> Result<Vec<MailItem>> {
+    query_limit(limit)?;
+    session(c, id)?;
+    page_records(
+        c,
+        "SELECT record FROM mail WHERE recipient = ?1 AND sequence > ?2 ORDER BY sequence LIMIT ?3",
+        params![id.to_string(), sql_integer(after)?, limit],
+    )
+}
+
 fn mailbox(c: &Connection, id: SessionId) -> Result<MailboxCursor> {
     session(c, id)?;
     Ok(c.query_row(

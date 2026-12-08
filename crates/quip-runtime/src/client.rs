@@ -19,7 +19,11 @@ impl Client {
 
     pub async fn request(&mut self, action: ClientAction) -> Result<ServerResult> {
         let request = ClientRequest {
-            version: PROTOCOL_VERSION,
+            version: if matches!(action, ClientAction::Lifecycle(_)) {
+                LIFECYCLE_PROTOCOL_VERSION
+            } else {
+                PROTOCOL_VERSION
+            },
             request_id: CommandId::new(),
             action,
         };
@@ -45,7 +49,13 @@ impl Client {
             )
         })?;
         let response: ServerResponse = serde_json::from_slice(&frame)?;
-        if response.version != PROTOCOL_VERSION || response.request_id != request.request_id {
+        let version_mismatch = response
+            .result
+            .as_ref()
+            .is_err_and(|error| error.code == ErrorCode::VersionMismatch);
+        if response.request_id != request.request_id
+            || (response.version != request.version && !version_mismatch)
+        {
             return Err(RuntimeError::State(
                 "daemon returned an incompatible or uncorrelated response".into(),
             ));

@@ -213,9 +213,15 @@ pub struct JournalEvent {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Event {
+    GoalChanged(GoalRevision),
     SessionCreated(Session),
     SessionRenamed {
         name: String,
+        metadata_revision: Revision,
+    },
+    SessionEnvironmentBound {
+        environment: EnvironmentId,
+        cwd: String,
         metadata_revision: Revision,
     },
     BranchCreated(Branch),
@@ -226,6 +232,15 @@ pub enum Event {
     NodeAppended {
         node: ConversationNode,
         context_revision: Revision,
+    },
+    PiImportPublished {
+        revision: Revision,
+        source_sha256: String,
+        format_version: u32,
+        reopened_branch: BranchId,
+        entry_count: u64,
+        created_nodes: u64,
+        read_only: bool,
     },
     RunChanged(Run),
     ToolChanged(ToolInvocation),

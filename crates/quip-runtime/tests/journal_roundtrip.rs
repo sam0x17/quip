@@ -543,6 +543,36 @@ async fn unsupported_protocol_is_correlated_and_does_not_execute_the_command() {
 }
 
 #[tokio::test]
+async fn previous_clients_can_manage_lifecycle_but_cannot_read_new_journal_events() {
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start().await;
+    let lifecycle = bounded(quip_runtime::lifecycle_status(&mut client))
+        .await
+        .unwrap();
+    assert_eq!(lifecycle.identity.pid, std::process::id());
+    let request_id = CommandId::new();
+    let response = bounded(client.exchange(ClientRequest {
+        version: LIFECYCLE_PROTOCOL_VERSION,
+        request_id,
+        action: ClientAction::ReadEvents {
+            after: 0,
+            limit: 10,
+        },
+    }))
+    .await
+    .unwrap();
+    assert_eq!(response.version, LIFECYCLE_PROTOCOL_VERSION);
+    assert_eq!(response.request_id, request_id);
+    assert_eq!(
+        response.result.unwrap_err().code,
+        ErrorCode::VersionMismatch
+    );
+    assert_eq!(last_event(&mut client).await, 0);
+    drop(client);
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn client_rejects_incompatible_or_uncorrelated_replies() {
     for wrong_version in [false, true] {
         let fixture = Fixture::new();
