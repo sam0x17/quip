@@ -1,3 +1,5 @@
+mod completion;
+mod input;
 mod render;
 
 use crate::{
@@ -7,27 +9,12 @@ use crate::{
     terminal::TerminalGuard,
     transcript::{Transcript, safe_text},
 };
-use crossterm::event::{
-    Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
-};
+use crossterm::event::{Event, EventStream, KeyEventKind, MouseEventKind};
 use futures_util::StreamExt;
 use std::{collections::HashMap, path::PathBuf, time::Duration};
 use strapon_runtime::RuntimePaths;
 use strapon_types::*;
 use tokio::sync::mpsc;
-
-const COMMANDS: &[&str] = &[
-    "/help",
-    "/rename",
-    "/new",
-    "/resume",
-    "/pause",
-    "/run-resume",
-    "/session",
-    "/older",
-    "/latest",
-    "/quit",
-];
 
 pub(crate) async fn run(paths: RuntimePaths, mode: LaunchMode) -> Result<(), TuiError> {
     tokio::time::timeout(Duration::from_secs(2), strapon_runtime::Client::connect(&paths))
@@ -79,6 +66,7 @@ enum Screen {
 }
 
 struct App {
+    input: input::Input,
     editor: Editor,
     transcript: Transcript,
     session: Option<Session>,
@@ -105,6 +93,7 @@ impl Default for App {
         let mut transcript = Transcript::new();
         transcript.set_visibility(false, false);
         Self {
+            input: input::Input::default(),
             editor: Editor::new(),
             transcript,
             session: None,
@@ -137,6 +126,7 @@ impl App {
                 nodes,
                 run,
             } => {
+                self.input.menu.close();
                 self.model = None;
                 self.usage = None;
                 self.observe_messages(&nodes);
@@ -190,6 +180,8 @@ impl App {
                 }
             }
             Update::Picker(rows) => {
+                self.input.menu.close();
+                self.input.picker_all = false;
                 self.rows = rows;
                 self.selected = 0;
                 self.screen = Screen::Picker;
@@ -212,8 +204,9 @@ impl App {
                         let _ = self.editor.set_text(&text);
                     } else {
                         self.editor.record_history(&text);
-                        self.status
-                            .push_str(" Previous prompt kept in input history (Alt-Up).");
+                        self.status.push_str(
+                            " Previous prompt kept in input history (Up from the first row).",
+                        );
                     }
                 }
             }
@@ -268,6 +261,7 @@ impl App {
             self.status = "Search query exceeds 1024 bytes; paste was not inserted.".into();
             return;
         }
+        self.input.menu.close();
         if let Err(error) = self.editor.insert(text) {
             self.status = error.to_string();
         }
@@ -307,82 +301,6 @@ impl App {
         self.status = "No active turn to pause. /quit detaches.".into();
     }
 
-    fn key(&mut self, key: KeyEvent, actions: &mpsc::Sender<Action>) -> bool {
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        if self.switching && !matches!(key.code, KeyCode::Char('q' | 'c' | 'd')) {
-            self.status = "Opening chat; your draft is preserved.".into();
-            return false;
-        }
-        match key.code {
-            KeyCode::Char('q') if control => return true,
-            KeyCode::Char('d') if control && self.editor.is_empty() => return true,
-            KeyCode::Char('c') if control => self.pause(actions),
-            KeyCode::Esc if self.screen == Screen::Picker && self.session.is_some() => {
-                self.screen = Screen::Chat;
-                let draft = self
-                    .session
-                    .as_ref()
-                    .and_then(|session| self.drafts.remove(&session.id))
-                    .unwrap_or_default();
-                let _ = self.editor.set_text(&draft);
-            }
-            KeyCode::Esc => self.pause(actions),
-            KeyCode::Char('r') if control => {
-                self.send(actions, Action::Picker);
-            }
-            KeyCode::Char('t') if control => {
-                self.thinking = !self.thinking;
-                self.transcript.set_visibility(self.thinking, self.tools);
-            }
-            KeyCode::Char('o') if control => {
-                self.tools = !self.tools;
-                self.transcript.set_visibility(self.thinking, self.tools);
-            }
-            KeyCode::PageUp => self.scroll = self.scroll.saturating_add(12),
-            KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(12),
-            KeyCode::Enter if alt || key.modifiers.contains(KeyModifiers::SHIFT) => {
-                self.insert("\n")
-            }
-            KeyCode::Char('j') if control => self.insert("\n"),
-            KeyCode::Enter if self.screen == Screen::Picker => {
-                let id = self
-                    .filtered_rows()
-                    .get(self.selected)
-                    .map(|row| row.session.id);
-                if let Some(id) = id {
-                    self.send(actions, Action::Attach(id));
-                }
-            }
-            KeyCode::Enter => {
-                if self.submit(actions) {
-                    return true;
-                }
-            }
-            KeyCode::Up if self.screen == Screen::Picker => {
-                self.selected = self.selected.saturating_sub(1)
-            }
-            KeyCode::Down if self.screen == Screen::Picker => {
-                self.selected =
-                    (self.selected + 1).min(self.filtered_rows().len().saturating_sub(1))
-            }
-            KeyCode::Up if alt => self.editor.history_previous(),
-            KeyCode::Down if alt => self.editor.history_next(),
-            KeyCode::Up => self.editor.up(),
-            KeyCode::Down => self.editor.down(),
-            KeyCode::Left => self.editor.left(),
-            KeyCode::Right => self.editor.right(),
-            KeyCode::Home => self.editor.home(),
-            KeyCode::End => self.editor.end(),
-            KeyCode::Backspace => self.editor.backspace(),
-            KeyCode::Delete => self.editor.delete(),
-            KeyCode::Tab => self.complete(),
-            KeyCode::Char(ch) if !control && !alt => self.insert(&ch.to_string()),
-            _ => {}
-        }
-        false
-    }
-
     fn submit(&mut self, actions: &mpsc::Sender<Action>) -> bool {
         if self.pending {
             self.status = "Waiting for the command receipt; your draft is preserved.".into();
@@ -392,8 +310,8 @@ impl App {
         if text.trim().is_empty() {
             return false;
         }
-        if text.starts_with('/') {
-            return self.command(&text, actions);
+        if text.trim_start().starts_with('/') {
+            return self.command(text.trim_start(), actions);
         }
         if self
             .run
@@ -430,12 +348,20 @@ impl App {
             .map_or((text, ""), |(a, b)| (a, b.trim()));
         match command {
             "/quit" => return true,
-            "/help" => {
-                self.status = "Commands: /rename NAME, /new, /resume [ID], /pause, /run-resume, /session, /older, /latest, /quit. Ctrl-T reasoning; Ctrl-O tools; Alt-Enter newline; Alt-Up history.".into();
+            "/help" | "/hotkeys" => {
+                self.status = "escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ctrl+t thinking · ctrl+o more".into();
             }
-            "/rename" => {
+            "/name" | "/rename" => {
                 if argument.is_empty() {
-                    self.status = "Usage: /rename chat name".into();
+                    self.status = self
+                        .session
+                        .as_ref()
+                        .filter(|session| !session.name.is_empty())
+                        .map_or_else(
+                            || format!("Usage: {command} <name>"),
+                            |session| format!("Session name: {}", session.name),
+                        );
+                    self.editor.take();
                     return false;
                 }
                 if let Some(session) = self.session.clone() {
@@ -502,8 +428,14 @@ impl App {
             "/latest" => {
                 self.send(actions, Action::Latest);
             }
+            _ if completion::COMMANDS
+                .iter()
+                .any(|(name, _)| command.strip_prefix('/') == Some(*name)) =>
+            {
+                self.status = format!("{command} is unavailable in this build.");
+            }
             _ => {
-                self.status = format!("Unknown command {command}. /help lists available commands.");
+                self.status = format!("Unknown command {command}. Type / for commands.");
                 return false;
             }
         }
@@ -512,37 +444,24 @@ impl App {
         false
     }
 
-    fn complete(&mut self) {
-        let text = self.editor.text();
-        if self.editor.cursor() != text.len() {
-            self.status = "Move to the end of a command to complete it.".into();
-            return;
-        }
-        if text.starts_with('/') && !text.contains(char::is_whitespace) {
-            let matches = COMMANDS
-                .iter()
-                .filter(|command| command.starts_with(text))
-                .copied()
-                .collect::<Vec<_>>();
-            if matches.len() == 1 {
-                let _ = self.editor.set_text(&format!("{} ", matches[0]));
-            } else {
-                self.status = matches.join("  ");
-            }
-        } else {
-            self.status = "Tab completes slash commands.".into();
-        }
-    }
-
     fn filtered_rows(&self) -> Vec<&PickerRow> {
         let query = self.editor.text().to_lowercase();
+        let cwd = self
+            .session
+            .as_ref()
+            .map(|session| PathBuf::from(&session.cwd))
+            .or_else(|| std::env::current_dir().ok());
         self.rows
             .iter()
             .filter(|row| {
-                query.is_empty()
-                    || row.session.name.to_lowercase().contains(&query)
-                    || row.session.cwd.to_lowercase().contains(&query)
-                    || row.session.id.to_string().contains(&query)
+                (self.input.picker_all
+                    || cwd
+                        .as_ref()
+                        .is_none_or(|cwd| cwd.as_os_str() == row.session.cwd.as_str()))
+                    && (query.is_empty()
+                        || row.session.name.to_lowercase().contains(&query)
+                        || row.session.cwd.to_lowercase().contains(&query)
+                        || row.session.id.to_string().contains(&query))
             })
             .collect()
     }
@@ -551,6 +470,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::{Terminal, backend::TestBackend};
 
     fn attached() -> App {
@@ -636,9 +556,9 @@ mod tests {
         let run = running(&app);
         app.run = Some(run.clone());
         let (tx, mut rx) = mpsc::channel(4);
-        assert!(app.key(key(KeyCode::Char('q'), KeyModifiers::CONTROL), &tx));
+        assert!(app.key(key(KeyCode::Char('d'), KeyModifiers::CONTROL), &tx));
         assert!(rx.try_recv().is_err());
-        assert!(!app.key(key(KeyCode::Char('c'), KeyModifiers::CONTROL), &tx));
+        assert!(!app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx));
         let Action::Pause(lease) = rx.try_recv().unwrap() else {
             panic!()
         };
@@ -647,6 +567,48 @@ mod tests {
         app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
         assert!(rx.try_recv().is_err());
         assert_eq!(app.editor.text(), "still needed");
+    }
+
+    #[test]
+    fn slash_tab_inserts_and_enter_runs_the_selected_command() {
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(2);
+        for ch in "/res".chars() {
+            app.key(key(KeyCode::Char(ch), KeyModifiers::NONE), &tx);
+        }
+        let rows = app.completion_rows(
+            100,
+            ratatui::style::Color::Magenta,
+            ratatui::style::Color::Reset,
+        );
+        assert_eq!(rows[0].to_string(), "→ resume      Resume another session");
+        app.key(key(KeyCode::Tab, KeyModifiers::NONE), &tx);
+        assert_eq!(app.editor.text(), "/resume ");
+        assert!(!app.input.menu.open());
+        assert!(rx.try_recv().is_err());
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(matches!(rx.try_recv().unwrap(), Action::Picker));
+
+        app.update(Update::Picker(Vec::new()));
+        app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+        for ch in "/res".chars() {
+            app.key(key(KeyCode::Char(ch), KeyModifiers::NONE), &tx);
+        }
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(matches!(rx.try_recv().unwrap(), Action::Picker));
+    }
+
+    #[test]
+    fn ctrl_c_clears_then_detaches_without_interrupting_the_run() {
+        let mut app = attached();
+        app.run = Some(running(&app));
+        app.editor.set_text("discard draft").unwrap();
+        let (tx, mut rx) = mpsc::channel(2);
+        let ctrl_c = key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(!app.key(ctrl_c, &tx));
+        assert!(app.editor.is_empty());
+        assert!(app.key(ctrl_c, &tx));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
@@ -662,7 +624,7 @@ mod tests {
         assert_eq!(session.metadata_revision, 3);
         app.update(Update::Accepted);
         app.editor.set_text("unfinished\nλ draft").unwrap();
-        app.key(key(KeyCode::Char('r'), KeyModifiers::CONTROL), &tx);
+        app.send(&tx, Action::Picker);
         assert!(matches!(rx.try_recv().unwrap(), Action::Picker));
         app.update(Update::Picker(Vec::new()));
         app.insert("search");

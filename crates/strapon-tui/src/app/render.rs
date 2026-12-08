@@ -27,11 +27,14 @@ impl App {
             + 3)
         .clamp(3, 8)
         .min(area.height.saturating_sub(4));
+        let mut completion = self.completion_rows(area.width, Color::Cyan, Color::Gray);
+        completion.truncate(usize::from(area.height.saturating_sub(input_height + 5)));
         let areas = Layout::vertical([
             Constraint::Length(1),
             Constraint::Min(1),
             Constraint::Length(2),
             Constraint::Length(input_height),
+            Constraint::Length(completion.len() as u16),
             Constraint::Length(1),
         ])
         .split(area);
@@ -116,10 +119,11 @@ impl App {
             areas[3].x + 1 + view.cursor.0.min(width.saturating_sub(1)),
             areas[3].y + 1 + view.cursor.1.min(height.saturating_sub(1)),
         ));
+        frame.render_widget(Paragraph::new(completion), areas[4]);
         let footer = self.footer();
         frame.render_widget(
             Paragraph::new(safe_text(&footer)).style(Style::default().fg(Color::DarkGray)),
-            areas[4],
+            areas[5],
         );
     }
 

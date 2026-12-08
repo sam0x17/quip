@@ -10,6 +10,8 @@ const MAX_HISTORY_BYTES: usize = 8 * 1024 * 1024;
 const TAB_STOP: usize = 4;
 const MAX_RENDER_GRAPHEME_BYTES: usize = 1024;
 const CHECKPOINT_STRIDE: usize = 4096;
+const MAX_EDIT_RECORDS: usize = 100;
+const MAX_EDIT_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EditError {
@@ -34,6 +36,36 @@ pub(crate) struct Editor {
     history_index: Option<usize>,
     draft: Option<(String, usize)>,
     layout: RefCell<LayoutCache>,
+    edits: EditHistory,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum LastEdit {
+    #[default]
+    Other,
+    Typing,
+    Kill,
+    Yank {
+        start: usize,
+        end: usize,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct UndoEdit {
+    start: usize,
+    inserted: usize,
+    removed: String,
+    cursor: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+struct EditHistory {
+    undo: VecDeque<UndoEdit>,
+    undo_bytes: usize,
+    kills: VecDeque<String>,
+    kill_bytes: usize,
+    last: LastEdit,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,6 +88,13 @@ impl Editor {
         self.cursor
     }
 
+    pub fn layout_width(&self) -> u16 {
+        match self.layout.borrow().width as u16 {
+            0 => 80,
+            width => width,
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.text.is_empty()
     }
@@ -66,11 +105,40 @@ impl Editor {
         if normalized.is_empty() {
             return Ok(());
         }
-        self.leave_history();
-        self.text.insert_str(self.cursor, &normalized);
-        self.invalidate_edit(self.cursor);
-        self.cursor = next_boundary(&self.text, self.cursor + normalized.len());
-        self.preferred_column = None;
+        self.replace(self.cursor, self.cursor, &normalized, false);
+        self.edits.last = LastEdit::Other;
+        Ok(())
+    }
+
+    pub fn type_character(&mut self, ch: char) -> Result<(), EditError> {
+        let mut encoded = [0; 4];
+        let normalized = normalize(
+            ch.encode_utf8(&mut encoded),
+            MAX_INPUT_BYTES - self.text.len(),
+        )?;
+        if normalized.is_empty() {
+            return Ok(());
+        }
+        let merge = self.edits.last == LastEdit::Typing && !ch.is_whitespace();
+        self.replace(self.cursor, self.cursor, &normalized, merge);
+        self.edits.last = LastEdit::Typing;
+        Ok(())
+    }
+
+    /// Apply completion to the characters before the caret and retain its suffix.
+    pub fn complete(&mut self, start: usize, value: &str) -> Result<(), EditError> {
+        if start > self.cursor || !self.text.is_char_boundary(start) {
+            return Ok(());
+        }
+        let free = MAX_INPUT_BYTES - (self.text.len() - (self.cursor - start));
+        let normalized = normalize(value, free)?;
+        let end = if normalized.ends_with(' ') && self.text[self.cursor..].starts_with(' ') {
+            self.cursor + 1
+        } else {
+            self.cursor
+        };
+        self.replace(start, end, &normalized, false);
+        self.edits.last = LastEdit::Other;
         Ok(())
     }
 
@@ -78,6 +146,7 @@ impl Editor {
         let normalized = normalize(text, MAX_INPUT_BYTES)?;
         self.layout.get_mut().clear();
         self.leave_history();
+        self.reset_undo();
         self.cursor = normalized.len();
         self.text = normalized;
         self.preferred_column = None;
@@ -87,6 +156,7 @@ impl Editor {
     pub fn take(&mut self) -> String {
         self.layout.get_mut().clear();
         self.leave_history();
+        self.reset_undo();
         self.cursor = 0;
         self.preferred_column = None;
         std::mem::take(&mut self.text)
@@ -98,6 +168,7 @@ impl Editor {
             .next_back()
             .map_or(0, |(offset, _)| offset);
         self.preferred_column = None;
+        self.edits.last = LastEdit::Other;
     }
 
     pub fn right(&mut self) {
@@ -106,6 +177,7 @@ impl Editor {
             .next()
             .map_or(0, str::len);
         self.preferred_column = None;
+        self.edits.last = LastEdit::Other;
     }
 
     pub fn backspace(&mut self) {
@@ -113,11 +185,13 @@ impl Editor {
             return;
         }
         let end = self.cursor;
-        self.left();
-        self.leave_history();
-        self.text.replace_range(self.cursor..end, "");
-        self.invalidate_edit(self.cursor);
-        self.cursor = next_boundary(&self.text, self.cursor);
+        let start = self.text[..end]
+            .grapheme_indices(true)
+            .next_back()
+            .unwrap()
+            .0;
+        self.replace(start, end, "", false);
+        self.edits.last = LastEdit::Other;
     }
 
     pub fn delete(&mut self) {
@@ -125,27 +199,204 @@ impl Editor {
             return;
         };
         let end = self.cursor + grapheme.len();
-        self.leave_history();
-        self.text.replace_range(self.cursor..end, "");
-        self.invalidate_edit(self.cursor);
-        self.cursor = next_boundary(&self.text, self.cursor);
-        self.preferred_column = None;
+        self.replace(self.cursor, end, "", false);
+        self.edits.last = LastEdit::Other;
     }
 
     /// Move to the beginning of the current logical line.
     pub fn home(&mut self) {
         self.cursor = line_start(&self.text, self.cursor);
         self.preferred_column = None;
+        self.edits.last = LastEdit::Other;
     }
 
     /// Move to the end of the current logical line.
     pub fn end(&mut self) {
         self.cursor = line_end(&self.text, self.cursor);
         self.preferred_column = None;
+        self.edits.last = LastEdit::Other;
+    }
+
+    pub fn word_left(&mut self) {
+        self.cursor = word_left(&self.text, self.cursor);
+        self.preferred_column = None;
+        self.edits.last = LastEdit::Other;
+    }
+
+    pub fn word_right(&mut self) {
+        self.cursor = word_right(&self.text, self.cursor);
+        self.preferred_column = None;
+        self.edits.last = LastEdit::Other;
+    }
+
+    pub fn kill_word_left(&mut self) {
+        self.kill(word_left(&self.text, self.cursor), self.cursor, true);
+    }
+
+    pub fn kill_word_right(&mut self) {
+        self.kill(self.cursor, word_right(&self.text, self.cursor), false);
+    }
+
+    pub fn kill_to_start(&mut self) {
+        let start = line_start(&self.text, self.cursor);
+        let start = if start == self.cursor {
+            start.saturating_sub(1)
+        } else {
+            start
+        };
+        self.kill(start, self.cursor, true);
+    }
+
+    pub fn kill_to_end(&mut self) {
+        let end = line_end(&self.text, self.cursor);
+        let end = if end == self.cursor {
+            (end + 1).min(self.text.len())
+        } else {
+            end
+        };
+        self.kill(self.cursor, end, false);
+    }
+
+    pub fn clear(&mut self) {
+        if self.text.is_empty() {
+            return;
+        }
+        self.replace(0, self.text.len(), "", false);
+        self.edits.last = LastEdit::Other;
+    }
+
+    pub fn undo(&mut self) {
+        let Some(edit) = self.edits.undo.pop_back() else {
+            return;
+        };
+        self.edits.undo_bytes -= edit.removed.len();
+        self.leave_history();
+        self.text
+            .replace_range(edit.start..edit.start + edit.inserted, &edit.removed);
+        self.invalidate_edit(edit.start);
+        self.cursor = edit.cursor;
+        self.preferred_column = None;
+        self.edits.last = LastEdit::Other;
+    }
+
+    pub fn yank(&mut self) -> Result<(), EditError> {
+        let Some(text) = self.edits.kills.back() else {
+            return Ok(());
+        };
+        if self.text.len() + text.len() > MAX_INPUT_BYTES {
+            return Err(EditError::TooLong);
+        }
+        let text = text.clone();
+        let start = self.cursor;
+        self.replace(start, start, &text, false);
+        self.edits.last = LastEdit::Yank {
+            start,
+            end: start + text.len(),
+        };
+        Ok(())
+    }
+
+    pub fn yank_pop(&mut self) -> Result<(), EditError> {
+        let LastEdit::Yank { start, end } = self.edits.last else {
+            return Ok(());
+        };
+        if self.edits.kills.len() < 2 {
+            return Ok(());
+        }
+        let next = &self.edits.kills[self.edits.kills.len() - 2];
+        if self.text.len() - (end - start) + next.len() > MAX_INPUT_BYTES {
+            return Err(EditError::TooLong);
+        }
+        let text = next.clone();
+        self.edits.kills.rotate_right(1);
+        self.replace(start, end, &text, false);
+        self.edits.last = LastEdit::Yank {
+            start,
+            end: start + text.len(),
+        };
+        Ok(())
+    }
+
+    pub fn jump(&mut self, ch: char, forward: bool) {
+        let offset = if forward {
+            self.text[self.cursor..]
+                .char_indices()
+                .skip(1)
+                .find(|(_, current)| *current == ch)
+                .map(|(offset, _)| self.cursor + offset)
+        } else {
+            self.text[..self.cursor].rfind(ch)
+        };
+        if let Some(offset) = offset {
+            self.cursor = next_boundary(&self.text, offset);
+        }
+        self.edits.last = LastEdit::Other;
+        self.preferred_column = None;
+    }
+
+    fn kill(&mut self, start: usize, end: usize, prepend: bool) {
+        if start == end {
+            return;
+        }
+        let killed = self.text[start..end].to_owned();
+        self.edits.kill_bytes += killed.len();
+        if self.edits.last == LastEdit::Kill
+            && let Some(previous) = self.edits.kills.back_mut()
+        {
+            if prepend {
+                previous.insert_str(0, &killed);
+            } else {
+                previous.push_str(&killed);
+            }
+        } else {
+            self.edits.kills.push_back(killed);
+        }
+        while self.edits.kills.len() > MAX_EDIT_RECORDS || self.edits.kill_bytes > MAX_EDIT_BYTES {
+            if let Some(removed) = self.edits.kills.pop_front() {
+                self.edits.kill_bytes -= removed.len();
+            }
+        }
+        self.replace(start, end, "", false);
+        self.edits.last = LastEdit::Kill;
+    }
+
+    fn replace(&mut self, start: usize, end: usize, value: &str, coalesce: bool) {
+        self.leave_history();
+        let removed = self.text[start..end].to_owned();
+        if coalesce
+            && let Some(last) = self.edits.undo.back_mut()
+            && start == last.start + last.inserted
+        {
+            last.inserted += value.len();
+        } else {
+            self.edits.undo_bytes += removed.len();
+            self.edits.undo.push_back(UndoEdit {
+                start,
+                inserted: value.len(),
+                removed,
+                cursor: self.cursor,
+            });
+        }
+        while self.edits.undo.len() > MAX_EDIT_RECORDS || self.edits.undo_bytes > MAX_EDIT_BYTES {
+            if let Some(removed) = self.edits.undo.pop_front() {
+                self.edits.undo_bytes -= removed.removed.len();
+            }
+        }
+        self.text.replace_range(start..end, value);
+        self.invalidate_edit(start);
+        self.cursor = next_boundary(&self.text, start + value.len());
+        self.preferred_column = None;
+    }
+
+    fn reset_undo(&mut self) {
+        self.edits.undo.clear();
+        self.edits.undo_bytes = 0;
+        self.edits.last = LastEdit::Other;
     }
 
     /// Preserve the desired cell column while traversing logical lines.
     pub fn up(&mut self) {
+        self.edits.last = LastEdit::Other;
         let start = line_start(&self.text, self.cursor);
         if start == 0 {
             return;
@@ -161,6 +412,7 @@ impl Editor {
     }
 
     pub fn down(&mut self) {
+        self.edits.last = LastEdit::Other;
         let end = line_end(&self.text, self.cursor);
         if end == self.text.len() {
             return;
@@ -173,6 +425,80 @@ impl Editor {
         let next_end = line_end(&self.text, next_start);
         self.cursor = next_start + offset_for_column(&self.text[next_start..next_end], column);
         self.preferred_column = Some(column);
+    }
+
+    /// Arrow keys walk rendered rows, then browse history at the editor's edge.
+    pub fn navigate_up(&mut self, width: u16) {
+        if width == 0 {
+            self.up();
+        } else if !self.move_visual(-1, width) {
+            if self.is_empty() || self.history_index.is_some() || self.cursor == 0 {
+                self.history_previous();
+            } else {
+                self.home();
+            }
+        }
+    }
+
+    pub fn navigate_down(&mut self, width: u16) {
+        if width == 0 {
+            self.down();
+        } else if !self.move_visual(1, width) {
+            if self.history_index.is_some() {
+                self.history_next();
+            } else {
+                self.end();
+            }
+        }
+    }
+
+    pub fn page(&mut self, down: bool, width: u16, rows: u16) {
+        if width != 0 {
+            let rows = rows as isize;
+            self.move_visual(if down { rows } else { -rows }, width);
+        }
+    }
+
+    fn move_visual(&mut self, delta: isize, width: u16) -> bool {
+        let width = usize::from(width);
+        let cache = self.layout.get_mut();
+        let origin = logical_window_start(&self.text, self.cursor, delta.unsigned_abs() + 1);
+        if cache.width != width || cache.points.first().is_none_or(|point| point.byte > origin) {
+            cache.reset(width, origin);
+        }
+        let (row, column) = cache.locate(&self.text, self.cursor).cursor(width);
+        let target = row.saturating_add_signed(delta);
+        if target == row {
+            return false;
+        }
+        let desired = self.preferred_column.unwrap_or(column);
+        let checkpoint = cache.points.partition_point(|point| point.row < target);
+        let mut position = cache.points[checkpoint.saturating_sub(1)];
+        let mut selected = None;
+        loop {
+            let (line, column) = position.cursor(width);
+            if line > target || (line == target && column > desired && selected.is_some()) {
+                break;
+            }
+            if line == target {
+                selected = Some(position.byte);
+            }
+            if position.byte == self.text.len() {
+                if selected.is_none() && delta > 1 {
+                    selected = Some(position.byte);
+                }
+                break;
+            }
+            let grapheme = cache.grapheme(&self.text, position.byte);
+            position.advance(grapheme, width, |_, _| {});
+        }
+        let Some(selected) = selected else {
+            return false;
+        };
+        self.cursor = selected;
+        self.preferred_column = Some(desired);
+        self.edits.last = LastEdit::Other;
+        true
     }
 
     pub fn record_history(&mut self, text: &str) {
@@ -206,6 +532,7 @@ impl Editor {
                 self.history.len() - 1
             }
         };
+        self.reset_undo();
         self.text.clone_from(&self.history[index]);
         self.layout.get_mut().clear();
         self.cursor = self.text.len();
@@ -217,6 +544,7 @@ impl Editor {
         let Some(index) = self.history_index else {
             return;
         };
+        self.reset_undo();
         self.layout.get_mut().clear();
         if index + 1 < self.history.len() {
             self.history_index = Some(index + 1);
@@ -361,6 +689,73 @@ fn line_end(text: &str, cursor: usize) -> usize {
     text[cursor..]
         .find('\n')
         .map_or(text.len(), |index| cursor + index)
+}
+
+#[derive(PartialEq, Eq)]
+enum WordKind {
+    Space,
+    Word,
+    Punctuation,
+}
+
+fn word_kind(grapheme: &str) -> WordKind {
+    if grapheme.chars().all(char::is_whitespace) {
+        WordKind::Space
+    } else if grapheme.chars().any(char::is_alphanumeric) || grapheme == "_" {
+        WordKind::Word
+    } else {
+        WordKind::Punctuation
+    }
+}
+
+fn word_left(text: &str, cursor: usize) -> usize {
+    let start = line_start(text, cursor);
+    if cursor == start {
+        return start.saturating_sub(1);
+    }
+    let mut graphemes = text[start..cursor].grapheme_indices(true).rev().peekable();
+    let mut offset = cursor;
+    while graphemes
+        .peek()
+        .is_some_and(|(_, grapheme)| word_kind(grapheme) == WordKind::Space)
+    {
+        offset = start + graphemes.next().unwrap().0;
+    }
+    if let Some((_, first)) = graphemes.peek() {
+        let kind = word_kind(first);
+        while graphemes
+            .peek()
+            .is_some_and(|(_, grapheme)| word_kind(grapheme) == kind)
+        {
+            offset = start + graphemes.next().unwrap().0;
+        }
+    }
+    offset
+}
+
+fn word_right(text: &str, cursor: usize) -> usize {
+    let end = line_end(text, cursor);
+    if cursor == end {
+        return (end + 1).min(text.len());
+    }
+    let mut graphemes = text[cursor..end].graphemes(true).peekable();
+    let mut offset = cursor;
+    while graphemes
+        .peek()
+        .is_some_and(|grapheme| word_kind(grapheme) == WordKind::Space)
+    {
+        offset += graphemes.next().unwrap().len();
+    }
+    if let Some(first) = graphemes.peek() {
+        let kind = word_kind(first);
+        while graphemes
+            .peek()
+            .is_some_and(|grapheme| word_kind(grapheme) == kind)
+        {
+            offset += graphemes.next().unwrap().len();
+        }
+    }
+    offset
 }
 
 fn cell_width(grapheme: &str, column: usize) -> usize {
@@ -607,6 +1002,48 @@ fn normalize(input: &str, limit: usize) -> Result<String, EditError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_word_undo_and_yank_preserve_grapheme_boundaries() {
+        let mut editor = Editor::new();
+        for ch in "pi café\u{301}".chars() {
+            editor.type_character(ch).unwrap();
+        }
+        assert_eq!(editor.text(), "pi café\u{301}");
+        editor.undo();
+        assert_eq!(editor.text(), "pi");
+        editor.undo();
+        assert!(editor.is_empty());
+
+        editor.set_text("alpha — βeta").unwrap();
+        editor.kill_word_left();
+        assert_eq!(editor.text(), "alpha — ");
+        editor.word_left();
+        editor.kill_word_left();
+        assert_eq!(editor.text(), "— ");
+        editor.yank().unwrap();
+        assert_eq!(editor.text(), "alpha — ");
+        editor.yank_pop().unwrap();
+        assert_eq!(editor.text(), "βeta— ");
+        editor.undo();
+        assert_eq!(editor.text(), "alpha — ");
+    }
+
+    #[test]
+    fn visual_arrows_move_across_wrapped_rows_before_browsing_history() {
+        let mut editor = Editor::new();
+        editor.record_history("older prompt");
+        editor.set_text("123456789").unwrap();
+        editor.navigate_up(5);
+        assert_eq!(editor.cursor(), 4);
+        editor.navigate_up(5);
+        assert_eq!(editor.cursor(), 0);
+        editor.navigate_up(5);
+        assert_eq!(editor.text(), "older prompt");
+        editor.navigate_down(5);
+        assert_eq!(editor.text(), "123456789");
+        assert_eq!(editor.cursor(), 0);
+    }
 
     #[test]
     fn grapheme_editing_preserves_utf8_and_combined_characters() {
