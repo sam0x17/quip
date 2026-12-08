@@ -1,7 +1,7 @@
 //! Apply a prepared settings snapshot together with the owned service.
 
 use super::*;
-use crate::service::legacy_qwen::{LegacySnapshot, PORT};
+use super::qwen_pi::{LegacySnapshot, PORT};
 use crate::settings::{
     ExecutionSettings, Settings, SettingsActivation, SettingsError, SettingsStamp, SettingsStore,
     SetupSettings,
@@ -77,7 +77,7 @@ impl ServiceManager {
     async fn activate_setup_inner(
         &self,
         expected: Option<&SettingsStamp>,
-        desired: Settings,
+        mut desired: Settings,
         source_runtime: Option<&Path>,
     ) -> ServiceResult<ServiceStatus> {
         desired.validate().map_err(settings_error)?;
@@ -87,6 +87,20 @@ impl ServiceManager {
         require_no_setup(&layout)?;
         chat_import::require_no_chat_import(&layout)?;
         let already_active = self.check_active_cutover(&layout, source_runtime).await?;
+        if already_active {
+            let ExecutionSettings::ManagedOmlx(managed) = &mut desired.execution else {
+                return Err(ServiceError::Invalid(
+                    "the current qwen-pi cutover requires managed oMLX".into(),
+                ));
+            };
+            managed.port = Some(PORT);
+        } else if source_runtime.is_none()
+            && let ExecutionSettings::ManagedOmlx(managed) = &mut desired.execution
+            && managed.port == Some(PORT)
+            && cutover::was_rolled_back(&layout)?
+        {
+            managed.port = None;
+        }
         let store = SettingsStore::open(&layout.identity.config).map_err(settings_error)?;
         let settings = store.lock_activation().map_err(settings_error)?;
         let prepared = settings
@@ -232,12 +246,12 @@ impl ServiceManager {
         settings
             .restore(&pending.settings)
             .map_err(settings_error)?;
+        if let Some(legacy) = &pending.legacy {
+            self.restore_setup_legacy(layout, legacy).await?;
+        }
         if let Some(current) = &manifest {
             self.restore_install(layout, current, pending.before.as_ref())
                 .await?;
-        }
-        if let Some(legacy) = &pending.legacy {
-            self.restore_setup_legacy(layout, legacy).await?;
         }
         if pending.daemon_before.is_some() {
             let mut before = required(layout)?;
@@ -344,7 +358,7 @@ fn target_is_ready(
         }))
 }
 
-fn settings_error(error: SettingsError) -> ServiceError {
+pub(super) fn settings_error(error: SettingsError) -> ServiceError {
     match error {
         SettingsError::Io(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
             ServiceError::Busy("another operation holds the settings lock".into())

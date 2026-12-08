@@ -237,6 +237,22 @@ If a source setting falls outside Quip's supported range, setup reports the
 validation error before activation. The source installation stays available for
 chat import.
 
+### Hand over the qwen-pi service
+
+On Apple Silicon, close Pi and other clients using the legacy oMLX server,
+then run `quip setup --import-qwen-pi --cutover`. Setup verifies the launch
+agent, checks that inference is idle, and disables the old agent before Quip
+takes over port 8000. The old launch agent file, runtime, and weights stay in
+place. Omit `--cutover` to install an independent Quip service while importing
+settings or chats. Add `--review-import` to preview the import before setup.
+
+Rerun `quip setup` after an interrupted activation. To restore the old service
+after a successful handover, let Quip finish its active work and run
+`quip migration rollback`. The command stops Quip, inhibits its service, and
+restores the recorded qwen-pi launch state. Quip keeps its journal and settings,
+including imported chats. Rerun `quip migration rollback` if restoration is
+interrupted. Run `quip setup` to start Quip again on a separate port.
+
 ### Import qwen-pi chats
 
 Run `quip migration inventory` to see which chats, settings files, and model

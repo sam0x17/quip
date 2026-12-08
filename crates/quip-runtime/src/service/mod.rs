@@ -4,10 +4,10 @@
 mod chat_import;
 mod cutover;
 mod format;
-mod legacy_qwen;
 mod lifecycle;
 mod manager;
 mod ownership;
+mod qwen_pi;
 mod runner;
 mod setup;
 #[cfg(test)]
@@ -267,7 +267,7 @@ impl ServiceManager {
         update::require_no_update(&layout)?;
         setup::require_no_setup(&layout)?;
         chat_import::require_no_chat_import(&layout)?;
-        self.verify_cutover(&layout).await?;
+        self.verify_cutover_start(&layout).await?;
         let mut manifest = required(&layout)?;
         self.start_inner(&layout, &mut manifest).await
     }
@@ -289,7 +289,7 @@ impl ServiceManager {
         update::require_no_update(&layout)?;
         setup::require_no_setup(&layout)?;
         chat_import::require_no_chat_import(&layout)?;
-        self.verify_cutover(&layout).await?;
+        self.verify_cutover_start(&layout).await?;
         let mut manifest = required(&layout)?;
         self.stop_inner(&layout, &mut manifest, force).await?;
         self.start_inner(&layout, &mut manifest).await
