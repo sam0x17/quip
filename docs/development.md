@@ -222,6 +222,30 @@ daemon restarts, oMLX reads the Qwen4 PLE embedding rows from the existing model
 files. This keeps the 8-bit weights and can slow generation. The memory guard
 still checks each request.
 
+Resident PLE is the default. A paired benchmark on a 128 GiB M5 Max used the
+same 8-bit abliterated weights in two fresh oMLX processes per mode. The four
+trials ran in resident, SSD, SSD, resident order with the OS file cache
+retained. Requests used greedy decoding with reasoning off.
+
+| Measurement | Resident PLE | SSD-backed PLE |
+| --- | ---: | ---: |
+| Model load | 10.98 s | 4.23 s |
+| Cold chat time to first token | 14.26 s | 4.69 s |
+| Loaded footprint after cold chat | 58.40 GiB | 36.94 GiB |
+| Warm short time to first token | 0.245 s | 0.273 s |
+| Warm short decode | 112.9 tokens/s | 99.9 tokens/s |
+| Warm 17,106-token time to first token | 9.37 s | 10.36 s |
+| Warm 17,106-token effective prompt throughput | 1,823 tokens/s | 1,649 tokens/s |
+| Warm 17,106-token decode | 96.6 tokens/s | 91.9 tokens/s |
+| Cached 17,106-token repeat, elapsed range | 1.41 to 2.38 s | 1.59 to 1.66 s |
+| Peak physical footprint | 60.50 GiB | 39.07 GiB |
+
+Times and rates are medians unless specified. The short prompt used 110
+tokens with zero cached. The moderate prompt reused 34 tokens on its first
+request and 17,101 on repeat. Each warm request generated 128 tokens. Both
+profiles returned identical output for each workload and passed the fixture
+checks.
+
 On a 128 GiB M5 Max, the offloaded abliterated model completed a synthetic
 1,014,927-token prompt in 789.7 seconds. Its footprint after a short turn
 was 37.04 GiB and peaked at 81.69 GiB during the long request. The in-memory
