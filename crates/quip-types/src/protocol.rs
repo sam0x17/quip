@@ -30,6 +30,8 @@ pub struct SessionCard {
     /// The active goal, or the most recently updated historical goal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<GoalCard>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentCard>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
