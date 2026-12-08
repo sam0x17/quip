@@ -2,12 +2,14 @@
 
 mod goals;
 
+mod picker;
+
+pub(crate) use picker::PickerRow;
 use crate::{LaunchMode, TuiError, goal};
 use base64::Engine;
 use quip_runtime::{Client, EnvironmentStore, RuntimeError, RuntimePaths};
 use quip_types::*;
 use std::{
-    collections::HashMap,
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -40,14 +42,6 @@ pub(crate) enum Action {
     Resume(Run),
     Older(NodeId),
     Latest,
-}
-
-pub(crate) struct PickerRow {
-    pub session: Session,
-    pub run: Option<Run>,
-    pub goal: Option<GoalCard>,
-    pub first_prompt: Option<String>,
-    pub message_count: u64,
 }
 
 pub(crate) enum Update {
@@ -680,99 +674,6 @@ impl Worker {
                 id: session.id,
             });
         }
-    }
-    async fn picker(&mut self) -> Result<(), TuiError> {
-        let mut rows: HashMap<SessionId, PickerRow> = HashMap::new();
-        let mut before = None;
-        loop {
-            let sessions = self.sessions(before).await?;
-            if sessions.is_empty() {
-                break;
-            }
-            before = sessions.last().map(|session| SessionCursor {
-                updated_at: session.updated_at,
-                id: session.id,
-            });
-            for session in sessions {
-                if !session.archived {
-                    rows.entry(session.id).or_insert(PickerRow {
-                        session,
-                        run: None,
-                        goal: None,
-                        first_prompt: None,
-                        message_count: 0,
-                    });
-                }
-            }
-            if rows.len() >= 4096 {
-                self.emit(Update::Status(
-                    "Picker shows the 4096 most recent chats; use /resume ID for an older chat."
-                        .into(),
-                ))
-                .await;
-                break;
-            }
-        }
-        let mut cards = true;
-        for row in rows.values_mut() {
-            if cards {
-                match self
-                    .ask(ClientAction::GetSessionCard {
-                        session_id: row.session.id,
-                    })
-                    .await
-                {
-                    Ok(ServerResult::SessionCard(card)) => {
-                        row.run = card.active_run;
-                        row.goal = card.goal;
-                        row.first_prompt = card.first_prompt;
-                        row.message_count = card.message_count;
-                        continue;
-                    }
-                    _ => cards = false,
-                }
-            }
-            row.run = self.active_run(row.session.id).await?;
-        }
-        let mut rows: Vec<_> = rows
-            .into_values()
-            .filter(|row| {
-                !cards
-                    || row.message_count > 0
-                    || row.run.is_some()
-                    || row.goal.is_some()
-                    || !row.session.name.is_empty()
-            })
-            .collect();
-        rows.sort_by_key(|row| {
-            (
-                row.rank(),
-                std::cmp::Reverse(row.session.updated_at),
-                row.session.id,
-            )
-        });
-        self.emit(Update::Picker(rows)).await;
-        Ok(())
-    }
-}
-
-impl PickerRow {
-    pub(crate) fn rank(&self) -> u8 {
-        let run_rank = match self.run.as_ref().map(|run| run.state) {
-            Some(RunState::Running) => 0,
-            Some(RunState::Waiting) => 1,
-            Some(RunState::Blocked | RunState::Interrupted) => 2,
-            Some(RunState::Paused) => 3,
-            _ => 4,
-        };
-        let goal_rank = match self.goal.as_ref().map(|goal| goal.status) {
-            Some(GoalStatusKind::Running) => 0,
-            Some(GoalStatusKind::Waiting) => 1,
-            Some(GoalStatusKind::Blocked) => 2,
-            Some(GoalStatusKind::Paused) => 3,
-            _ => 4,
-        };
-        run_rank.min(goal_rank)
     }
 }
 

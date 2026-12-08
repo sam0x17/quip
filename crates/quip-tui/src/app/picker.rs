@@ -3,7 +3,11 @@ use crate::network::{Action, PickerRow};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use quip_types::SessionId;
 use regex::{Regex, RegexBuilder};
-use std::{cmp::Reverse, collections::HashMap, path::Path};
+use std::{
+    cmp::Reverse,
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 use tokio::sync::mpsc;
 
 impl App {
@@ -73,6 +77,11 @@ impl App {
             KeyCode::Down => self.move_picker_down(1),
             KeyCode::PageUp => self.selected = self.selected.saturating_sub(10),
             KeyCode::PageDown => self.move_picker_down(10),
+            KeyCode::Left | KeyCode::Right
+                if self.picker_sort == PickerSort::Threaded && self.editor.is_empty() =>
+            {
+                self.picker_branch(key.code == KeyCode::Right);
+            }
             KeyCode::Enter => {
                 if let Some(row) = self.filtered_rows().get(self.selected) {
                     self.send(actions, Action::Attach(row.session.id));
@@ -117,6 +126,31 @@ impl App {
             (self.selected + distance).min(self.filtered_rows().len().saturating_sub(1));
     }
 
+    fn picker_branch(&mut self, expand: bool) {
+        let rows = self.filtered_rows();
+        let Some(row) = rows.get(self.selected) else {
+            return;
+        };
+        let id = row.session.id;
+        let has_children = row.coordination.child_count > 0;
+        let parent_index = row.session.parent_id.and_then(|parent| {
+            row.coordination.agent.as_ref()?;
+            rows.iter().position(|row| row.session.id == parent)
+        });
+        let next_is_child = rows.get(self.selected + 1).is_some_and(|next| {
+            next.session.parent_id == Some(id) && next.coordination.agent.is_some()
+        });
+        if expand {
+            if !self.picker_collapsed.remove(&id) && next_is_child {
+                self.selected += 1;
+            }
+        } else if !(has_children && self.picker_collapsed.insert(id))
+            && let Some(index) = parent_index
+        {
+            self.selected = index;
+        }
+    }
+
     pub(super) fn finish_picker_rename(&mut self) {
         if let Some((_, query)) = self.picker_rename.take() {
             let _ = self.editor.set_text(&query);
@@ -131,10 +165,15 @@ impl App {
         let Some(search) = Search::parse(query.trim()) else {
             return Vec::new();
         };
+        let scoped_roots = if self.picker_all {
+            HashSet::new()
+        } else {
+            coordinated_roots_in(&self.rows, &self.launch_cwd)
+        };
         let mut rows: Vec<_> = self
             .rows
             .iter()
-            .filter(|row| self.picker_all || Path::new(&row.session.cwd) == self.launch_cwd)
+            .filter(|row| self.picker_all || in_scope(row, &self.launch_cwd, &scoped_roots))
             .filter(|row| !self.picker_named || !row.session.name.trim().is_empty())
             .filter_map(|row| search.score(row).map(|score| (row, score)))
             .collect();
@@ -145,13 +184,12 @@ impl App {
             } else {
                 *score
             };
-            (rank, score, Reverse(row.session.updated_at), row.session.id)
+            (rank, score, Reverse(row.last_activity()), row.session.id)
         });
         if self.picker_sort != PickerSort::Threaded || !query.trim().is_empty() {
             return rows.into_iter().map(|(row, _)| row).collect();
         }
-        let ids: std::collections::HashSet<_> =
-            rows.iter().map(|(row, _)| row.session.id).collect();
+        let ids: HashSet<_> = rows.iter().map(|(row, _)| row.session.id).collect();
         let mut children = HashMap::<Option<SessionId>, Vec<&PickerRow>>::new();
         for (row, _) in rows {
             let parent = row.session.parent_id.filter(|id| ids.contains(id));
@@ -166,12 +204,36 @@ impl App {
             .collect();
         while let Some(row) = stack.pop() {
             flat.push(row);
-            if let Some(branch) = children.remove(&Some(row.session.id)) {
+            if !self.picker_collapsed.contains(&row.session.id)
+                && let Some(branch) = children.remove(&Some(row.session.id))
+            {
                 stack.extend(branch.into_iter().rev());
             }
         }
         flat
     }
+}
+
+pub(super) fn other_active_project(rows: &[PickerRow], cwd: &Path) -> bool {
+    let scoped_roots = coordinated_roots_in(rows, cwd);
+    rows.iter()
+        .any(|row| row.rank() <= 1 && !in_scope(row, cwd, &scoped_roots))
+}
+
+fn coordinated_roots_in(rows: &[PickerRow], cwd: &Path) -> HashSet<SessionId> {
+    rows.iter()
+        .filter(|row| in_coordinated_family(row) && Path::new(&row.session.cwd) == cwd)
+        .map(|row| row.session.root_id)
+        .collect()
+}
+
+fn in_coordinated_family(row: &PickerRow) -> bool {
+    row.coordination.agent.is_some() || row.coordination.child_count > 0
+}
+
+fn in_scope(row: &PickerRow, cwd: &Path, coordinated_roots: &HashSet<SessionId>) -> bool {
+    Path::new(&row.session.cwd) == cwd
+        || (in_coordinated_family(row) && coordinated_roots.contains(&row.session.root_id))
 }
 
 enum Search {
@@ -215,14 +277,23 @@ impl Search {
     }
 
     fn score(&self, row: &PickerRow) -> Option<usize> {
+        if matches!(self, Self::Terms(terms) if terms.is_empty()) {
+            return Some(0);
+        }
         let id = row.session.id.to_string();
         let name = &row.session.name;
         let objective = row.goal.as_ref().map_or("", |goal| &goal.objective);
+        let agent_objective = row
+            .coordination
+            .agent
+            .as_ref()
+            .map_or("", |agent| agent.objective.as_str());
         let other = [
             row.session.cwd.as_str(),
             row.first_prompt.as_deref().unwrap_or(""),
             id.as_str(),
             objective,
+            agent_objective,
         ];
         match self {
             Self::Regex(regex) => {
@@ -272,4 +343,81 @@ fn is_subsequence(needle: &str, haystack: &str) -> bool {
     needle
         .chars()
         .all(|ch| chars.by_ref().any(|candidate| ch == candidate))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quip_types::{AgentCard, AgentState, BranchId, Session};
+
+    fn row(id: SessionId, parent: Option<SessionId>, cwd: &str) -> PickerRow {
+        PickerRow {
+            session: Session {
+                id,
+                root_id: parent.unwrap_or(id),
+                parent_id: parent,
+                cwd: cwd.into(),
+                name: String::new(),
+                environment: None,
+                active_branch: BranchId::new(),
+                metadata_revision: 1,
+                created_at: 1,
+                updated_at: 1,
+                archived: false,
+            },
+            run: None,
+            goal: None,
+            first_prompt: None,
+            message_count: 0,
+            coordination: Default::default(),
+        }
+    }
+
+    #[test]
+    fn a_waiting_worktree_is_in_its_project_and_searchable_after_collapse() {
+        let parent_id = SessionId::new();
+        let child_id = SessionId::new();
+        let mut parent = row(parent_id, None, "/project");
+        parent.session.name = "Project chat".into();
+        parent.coordination.child_count = 1;
+        parent.coordination.active_descendants = 1;
+        let mut child = row(child_id, Some(parent_id), "/private/worktree");
+        child.coordination.agent = Some(AgentCard {
+            objective: "Check the λ decoder".into(),
+            state: AgentState::Waiting,
+            model: "fixture".into(),
+            updated_at: 3,
+        });
+        let mut app = App {
+            launch_cwd: "/project".into(),
+            ..Default::default()
+        };
+        app.update(super::super::Update::Picker(vec![parent, child]));
+
+        let (actions, mut commands) = mpsc::channel(1);
+        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        assert!(!app.picker_all);
+        assert_eq!(app.filtered_rows().len(), 2);
+        assert_eq!(app.filtered_rows()[1].session.id, child_id);
+
+        app.picker_key(press(KeyCode::Left), &actions);
+        assert_eq!(app.filtered_rows().len(), 1);
+        app.editor.set_text("λ decoder").unwrap();
+        assert_eq!(app.filtered_rows()[0].session.id, child_id);
+        app.editor.clear();
+
+        app.picker_key(press(KeyCode::Right), &actions);
+        assert_eq!(app.filtered_rows().len(), 2);
+        app.picker_key(press(KeyCode::Right), &actions);
+        assert_eq!(app.filtered_rows()[app.selected].session.id, child_id);
+        app.picker_key(press(KeyCode::Enter), &actions);
+        assert!(matches!(commands.try_recv(), Ok(Action::Attach(id)) if id == child_id));
+        assert!(commands.try_recv().is_err());
+
+        assert!(other_active_project(&app.rows, Path::new("/unrelated")));
+        assert!(!other_active_project(
+            &app.rows,
+            Path::new("/private/worktree")
+        ));
+    }
 }
