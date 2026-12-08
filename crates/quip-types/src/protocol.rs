@@ -196,6 +196,10 @@ pub enum ClientAction {
     GetActiveRun {
         session_id: SessionId,
     },
+    GetQueuedInputs {
+        session_id: SessionId,
+        branch_id: BranchId,
+    },
     GetTurnPreview {
         run_id: RunId,
         after: Option<PreviewCursor>,
@@ -252,6 +256,7 @@ pub struct ServerResponse {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum ServerResult {
+    QueuedInputs(Vec<QueuedInputPreview>),
     Lifecycle(LifecycleStatus),
     McpStatuses(Vec<McpServerStatus>),
     DisplayProfile(Option<DisplayProfile>),

@@ -10,6 +10,7 @@ mod branch_summary;
 mod commands;
 mod error;
 mod goals;
+mod input_queue;
 mod migration;
 mod pi_import;
 mod schema;
@@ -23,6 +24,7 @@ pub use error::{Result, StoreError};
 pub use goals::{
     GOAL_EVENT_MEDIA_TYPE, GOAL_STATE_MEDIA_TYPE, GoalOperationExecution, GoalTransaction,
 };
+pub use input_queue::InputAdvance;
 pub use pi_import::{
     PiImportBranch, PiImportEntryMapping, PiImportOutcome, PiImportRequest, PiImportRevision,
     PreparedImport, PreparedImportEntry,
@@ -160,6 +162,9 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if matches!(request.command, Command::QueueInput { .. }) {
+            schema::activate_input_queue(&tx, self.path.as_deref())?;
+        }
         let execution = execute_command(&tx, request, &hash, now)?;
         tx.commit()?;
         Ok(execution)
@@ -513,7 +518,11 @@ fn execute_command(
     let result = commands::apply(connection, &request.command, now)?;
     let after = last_sequence(connection)?;
     if after < before
-        || (after == before && !matches!(request.command, Command::NavigateTree { .. }))
+        || (after == before
+            && !matches!(
+                request.command,
+                Command::NavigateTree { .. } | Command::TakeQueuedInputs { .. }
+            ))
     {
         return Err(StoreError::Corrupt(
             "successful command emitted no journal event".into(),

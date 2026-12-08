@@ -1,0 +1,328 @@
+use crate::*;
+
+const MAX_QUEUED_INPUTS: u32 = 128;
+// The queue and command receipt both have to fit a journal record.
+const QUEUE_RECORD_BUDGET: usize = MAX_RECORD_BYTES - 4096;
+
+#[derive(Debug)]
+pub enum InputAdvance {
+    Empty,
+    Appended,
+    Finished(Run),
+}
+
+impl Store {
+    pub fn queued_inputs(
+        &self,
+        session: SessionId,
+        branch: BranchId,
+    ) -> Result<Vec<QueuedInputPreview>> {
+        commands::own_branch(&self.connection, session, branch)?;
+        if !enabled(&self.connection)? {
+            return Ok(Vec::new());
+        }
+        let mut statement = self.connection.prepare(
+            "SELECT priority, substr(json_extract(record, '$.text'), 1, 256)
+             FROM queued_inputs WHERE branch_id = ?1 ORDER BY priority, ordinal",
+        )?;
+        let rows = statement.query_map([branch.to_string()], |row| {
+            Ok(QueuedInputPreview {
+                kind: if row.get::<_, u32>(0)? == 0 {
+                    QueuedInputKind::Steering
+                } else {
+                    QueuedInputKind::FollowUp
+                },
+                preview: row.get(1)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Append at most one queued input and remove it atomically. At a final
+    /// response, completing the run shares the transaction with the empty
+    /// queue check so a late enqueue cannot be stranded behind completion.
+    pub fn advance_input(
+        &mut self,
+        lease: RunLease,
+        final_response: bool,
+        now: TimestampMs,
+    ) -> Result<InputAdvance> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let run = commands::executing_run(&tx, lease, false)?;
+        let queued = if run.pause_requested {
+            None
+        } else {
+            next(&tx, run.branch_id, final_response)?
+        };
+        let outcome = if let Some(input) = queued {
+            let branch = branch(&tx, run.branch_id)?;
+            commands::apply(
+                &tx,
+                &Command::AppendNode {
+                    session_id: run.session_id,
+                    branch_id: run.branch_id,
+                    expected_revision: branch.context_revision,
+                    id: input.id,
+                    payload: NodePayload::Message(Message::text(Role::User, input.text)),
+                    lease: Some(lease),
+                    consume_mail: None,
+                },
+                now,
+            )?;
+            tx.execute(
+                "DELETE FROM queued_inputs WHERE id = ?1",
+                [input.id.to_string()],
+            )?;
+            changed(&tx, run.session_id, run.branch_id, now)?;
+            InputAdvance::Appended
+        } else if final_response {
+            // SetRunState also preserves a pause that arrived before this commit.
+            let CommandResult::Run(run) = commands::apply(
+                &tx,
+                &Command::SetRunState {
+                    lease,
+                    state: RunState::Completed,
+                    reason: None,
+                },
+                now,
+            )?
+            else {
+                return Err(StoreError::Corrupt(
+                    "completion did not return a run".into(),
+                ));
+            };
+            InputAdvance::Finished(run)
+        } else {
+            InputAdvance::Empty
+        };
+        tx.commit()?;
+        Ok(outcome)
+    }
+}
+
+pub(super) fn enqueue(
+    c: &Connection,
+    session_id: SessionId,
+    branch_id: BranchId,
+    lease: RunLease,
+    input: &QueuedInput,
+    now: TimestampMs,
+) -> Result<CommandResult> {
+    let run = commands::executing_run(c, lease, true)?;
+    if run.session_id != session_id || run.branch_id != branch_id || run.pause_requested {
+        return Err(StoreError::Conflict(
+            "the active turn changed before the input was queued".into(),
+        ));
+    }
+    if agents::find_agent(c, session_id)?.is_some() {
+        return Err(StoreError::Invalid(
+            "send user guidance to a coordinated child through its mailbox".into(),
+        ));
+    }
+    if input.text.trim().is_empty() || input.text.contains('\0') {
+        return Err(StoreError::Invalid("queued input must contain text".into()));
+    }
+    commands::unused(c, "nodes", &input.id.to_string())?;
+    commands::unused(c, "queued_inputs", &input.id.to_string())?;
+    let record = json(input)?;
+    let (count, bytes): (u32, i64) = c.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(length(CAST(record AS BLOB))), 0)
+         FROM queued_inputs WHERE branch_id = ?1",
+        [branch_id.to_string()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if count >= MAX_QUEUED_INPUTS
+        || bytes.saturating_add(record.len() as i64) > QUEUE_RECORD_BUDGET as i64
+    {
+        return Err(StoreError::Busy("the pending input queue is full".into()));
+    }
+    let priority = match input.kind {
+        QueuedInputKind::Steering => 0,
+        QueuedInputKind::FollowUp => 1,
+    };
+    c.execute(
+        "INSERT INTO queued_inputs(id, branch_id, priority, record) VALUES (?1, ?2, ?3, ?4)",
+        params![
+            input.id.to_string(),
+            branch_id.to_string(),
+            priority,
+            record
+        ],
+    )?;
+    changed(c, session_id, branch_id, now)?;
+    Ok(CommandResult::QueuedInput(input.id))
+}
+
+pub(super) fn take(
+    c: &Connection,
+    session: SessionId,
+    branch: BranchId,
+    max_bytes: usize,
+    now: TimestampMs,
+) -> Result<CommandResult> {
+    commands::own_branch(c, session, branch)?;
+    let inputs = read(c, branch)?;
+    let bytes = inputs.iter().map(|input| input.text.len()).sum::<usize>()
+        + inputs.len().saturating_sub(1) * 2;
+    if bytes > max_bytes {
+        return Err(StoreError::Invalid(
+            "the queued messages exceed the remaining editor space".into(),
+        ));
+    }
+    if !inputs.is_empty() {
+        c.execute(
+            "DELETE FROM queued_inputs WHERE branch_id = ?1",
+            [branch.to_string()],
+        )?;
+        changed(c, session, branch, now)?;
+    }
+    Ok(CommandResult::TakenInputs(inputs))
+}
+
+fn read(c: &Connection, branch: BranchId) -> Result<Vec<QueuedInput>> {
+    if !enabled(c)? {
+        return Ok(Vec::new());
+    }
+    records(
+        c,
+        "SELECT record FROM queued_inputs WHERE branch_id = ?1 ORDER BY priority, ordinal",
+        [branch.to_string()],
+    )
+}
+
+fn next(c: &Connection, branch: BranchId, final_response: bool) -> Result<Option<QueuedInput>> {
+    if !enabled(c)? {
+        return Ok(None);
+    }
+    let max_priority = if final_response { 1 } else { 0 };
+    let record: Option<String> = c
+        .query_row(
+            "SELECT record FROM queued_inputs WHERE branch_id = ?1 AND priority <= ?2
+             ORDER BY priority, ordinal LIMIT 1",
+            params![branch.to_string(), max_priority],
+            |row| row.get(0),
+        )
+        .optional()?;
+    record
+        .map(|data| Ok(serde_json::from_str(&data)?))
+        .transpose()
+}
+
+fn enabled(c: &Connection) -> Result<bool> {
+    Ok(schema::version(c)? >= schema::INPUT_QUEUE_SCHEMA_VERSION)
+}
+
+fn changed(
+    c: &Connection,
+    session: SessionId,
+    branch_id: BranchId,
+    now: TimestampMs,
+) -> Result<()> {
+    emit(c, session, Event::InputQueueChanged { branch_id }, now)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_advance_and_retrieval_share_the_run_and_command_transactions() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("journal.sqlite3");
+        let mut store = Store::open(&path).unwrap();
+        let session_id = SessionId::new();
+        let branch_id = BranchId::new();
+        let run_id = RunId::new();
+        store
+            .execute(
+                &CommandRequest::new(Command::CreateSession {
+                    id: session_id,
+                    branch_id,
+                    parent_id: None,
+                    cwd: "/tmp".into(),
+                    name: String::new(),
+                    environment: None,
+                }),
+                1,
+            )
+            .unwrap();
+        store
+            .execute(
+                &CommandRequest::new(Command::BeginTurn {
+                    id: run_id,
+                    session_id,
+                    branch_id,
+                    expected_revision: 0,
+                    user_node_id: NodeId::new(),
+                    message: Message::text(Role::User, "initial"),
+                }),
+                2,
+            )
+            .unwrap();
+        let lease = store.get_run(run_id).unwrap().lease();
+        let queue = |kind, text: &str| {
+            CommandRequest::new(Command::QueueInput {
+                session_id,
+                branch_id,
+                lease,
+                input: QueuedInput {
+                    id: NodeId::new(),
+                    kind,
+                    text: text.into(),
+                },
+            })
+        };
+        let follow_up = queue(QueuedInputKind::FollowUp, "follow up");
+        let steer = queue(QueuedInputKind::Steering, "steering");
+        store.execute(&follow_up, 3).unwrap();
+        let receipt = store.execute(&steer, 4).unwrap();
+        drop(store);
+
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(store.execute(&steer, 5).unwrap(), receipt);
+        assert!(matches!(
+            store.advance_input(lease, false, 6).unwrap(),
+            InputAdvance::Appended
+        ));
+        assert!(matches!(
+            store.advance_input(lease, false, 7).unwrap(),
+            InputAdvance::Empty
+        ));
+        store
+            .execute(&CommandRequest::new(Command::RequestRunPause { lease }), 8)
+            .unwrap();
+        assert!(
+            matches!(store.advance_input(lease, true, 9).unwrap(), InputAdvance::Finished(run) if run.state == RunState::Paused)
+        );
+
+        let take = |max_bytes| {
+            CommandRequest::new(Command::TakeQueuedInputs {
+                session_id,
+                branch_id,
+                max_bytes,
+            })
+        };
+        assert!(store.execute(&take(1), 10).is_err());
+        let retrieval = take(100);
+        let receipt = store.execute(&retrieval, 11).unwrap();
+        assert!(
+            matches!(&receipt.result, CommandResult::TakenInputs(items) if items.len() == 1 && items[0].text == "follow up")
+        );
+        assert_eq!(store.execute(&retrieval, 12).unwrap(), receipt);
+        assert!(
+            store
+                .queued_inputs(session_id, branch_id)
+                .unwrap()
+                .is_empty()
+        );
+        let history = store.read_branch(branch_id, None, 100).unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(
+            history[0].payload,
+            NodePayload::Message(Message::text(Role::User, "steering"))
+        );
+    }
+}

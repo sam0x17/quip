@@ -101,6 +101,17 @@ pub enum Command {
         user_node_id: NodeId,
         message: Message,
     },
+    QueueInput {
+        session_id: SessionId,
+        branch_id: BranchId,
+        lease: RunLease,
+        input: QueuedInput,
+    },
+    TakeQueuedInputs {
+        session_id: SessionId,
+        branch_id: BranchId,
+        max_bytes: usize,
+    },
     SetRunState {
         lease: RunLease,
         state: RunState,
@@ -190,6 +201,8 @@ pub enum CommandResult {
         branch: Branch,
     },
     Run(Run),
+    QueuedInput(NodeId),
+    TakenInputs(Vec<QueuedInput>),
     Tool(ToolInvocation),
     Mail(MailItem),
     Mailbox(MailboxCursor),

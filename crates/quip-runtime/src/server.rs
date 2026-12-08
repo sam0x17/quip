@@ -590,6 +590,10 @@ fn dispatch(
     action: ClientAction,
 ) -> std::result::Result<ServerResult, quip_store::StoreError> {
     Ok(match action {
+        ClientAction::GetQueuedInputs {
+            session_id,
+            branch_id,
+        } => ServerResult::QueuedInputs(store.queued_inputs(session_id, branch_id)?),
         ClientAction::Status => ServerResult::Status {
             journal_version: JOURNAL_VERSION,
             last_event: store.last_event_sequence()?,

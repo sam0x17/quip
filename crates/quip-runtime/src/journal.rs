@@ -1,7 +1,7 @@
 //! A bounded queue to the daemon's sole database owner.
 
 use quip_agent::executor::{Journal, JournalFuture};
-use quip_store::{CommandExecution, Store, StoreError};
+use quip_store::{CommandExecution, InputAdvance, Store, StoreError};
 use quip_types::*;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
@@ -44,6 +44,16 @@ impl Journal for JournalHandle {
         request: CommandRequest,
     ) -> JournalFuture<'_, CommandExecution> {
         Box::pin(self.call(move |store| store.execute_with_disposition(&request, crate::now_ms())))
+    }
+
+    fn advance_input(
+        &self,
+        lease: RunLease,
+        final_response: bool,
+    ) -> JournalFuture<'_, InputAdvance> {
+        Box::pin(
+            self.call(move |store| store.advance_input(lease, final_response, crate::now_ms())),
+        )
     }
 
     fn get_session(&self, id: SessionId) -> JournalFuture<'_, Session> {
