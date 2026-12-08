@@ -18,6 +18,7 @@ workspace = true
 quip-types.workspace = true
 quip-runtime = { workspace = true, features = ["client"] }
 tokio = { workspace = true, features = ["process", "fs"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
 serde_json.workspace = true
 thiserror.workspace = true
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29", "layout-cache"] }

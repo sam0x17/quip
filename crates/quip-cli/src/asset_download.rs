@@ -123,13 +123,18 @@ impl ProgressDisplay {
 }
 
 fn progress_line(label: &str, progress: DownloadProgress) -> String {
+    let (percent, detail) = progress_summary(progress);
+    format!("{label} {percent:>3}% {detail}")
+}
+
+pub(crate) fn progress_summary(progress: DownloadProgress) -> (u8, String) {
     let available = progress.available_bytes.min(progress.total_bytes);
     let percent = if progress.total_bytes == 0 {
         u128::from(progress.verified_files == progress.total_files) * 100
     } else {
         u128::from(available) * 100 / u128::from(progress.total_bytes)
     };
-    format!("{label} {percent:>3}% {}", progress_status(progress))
+    (percent as u8, progress_status(progress))
 }
 
 fn progress_status(progress: DownloadProgress) -> String {

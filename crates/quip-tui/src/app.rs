@@ -360,12 +360,11 @@ impl App {
     }
 
     fn poll_settings(&mut self) -> bool {
-        let Some(outcome) = self
-            .settings
-            .as_mut()
-            .and_then(settings::Modal::take_outcome)
-        else {
+        let Some(modal) = self.settings.as_mut() else {
             return false;
+        };
+        let Some(outcome) = modal.take_outcome() else {
+            return modal.progress_changed();
         };
         if let Some(profile) = outcome.profile {
             self.profile = Some(profile);

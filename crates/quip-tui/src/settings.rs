@@ -6,6 +6,8 @@
 use quip_runtime::RuntimePaths;
 use quip_types::DisplayProfile;
 use std::{future::Future, num::NonZeroU32, path::PathBuf, pin::Pin, sync::Arc};
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Draft {
@@ -50,6 +52,17 @@ pub trait Session: Send + Sync {
 
     /// `None` applies the saved revision without revising it.
     fn save(self: Arc<Self>, draft: Option<Draft>) -> SaveFuture;
+
+    fn save_with_progress(
+        self: Arc<Self>,
+        draft: Option<Draft>,
+        control: SaveControl,
+    ) -> SaveFuture {
+        match control.begin_apply() {
+            Ok(()) => self.save(draft),
+            Err(error) => Box::pin(async move { Err(error) }),
+        }
+    }
 }
 
 pub type SaveFuture = Pin<Box<dyn Future<Output = Result<Applied, String>> + Send>>;
@@ -57,4 +70,83 @@ pub type SaveFuture = Pin<Box<dyn Future<Output = Result<Applied, String>> + Sen
 pub struct Applied {
     pub message: String,
     pub profile: Option<DisplayProfile>,
+}
+
+/// Progress of one settings save. Only preparation and model transfer can be cancelled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SaveStatus {
+    Preparing,
+    Transfer {
+        phase: &'static str,
+        percent: u8,
+        detail: String,
+    },
+    Cancelling,
+    Applying,
+}
+
+#[derive(Clone)]
+pub struct SaveControl {
+    status: watch::Sender<SaveStatus>,
+    cancellation: CancellationToken,
+}
+
+impl SaveControl {
+    pub fn new() -> (Self, watch::Receiver<SaveStatus>) {
+        let (status, receiver) = watch::channel(SaveStatus::Preparing);
+        (
+            Self {
+                status,
+                cancellation: CancellationToken::new(),
+            },
+            receiver,
+        )
+    }
+
+    pub fn cancellation(&self) -> &CancellationToken {
+        &self.cancellation
+    }
+
+    pub fn transfer(&self, phase: &'static str, percent: u8, detail: String) {
+        self.status.send_if_modified(|state| {
+            if matches!(state, SaveStatus::Preparing | SaveStatus::Transfer { .. }) {
+                let next = SaveStatus::Transfer {
+                    phase,
+                    percent: percent.min(100),
+                    detail,
+                };
+                if *state != next {
+                    *state = next;
+                    return true;
+                }
+            }
+            false
+        });
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.status.send_if_modified(|state| {
+            if matches!(state, SaveStatus::Preparing | SaveStatus::Transfer { .. }) {
+                self.cancellation.cancel();
+                *state = SaveStatus::Cancelling;
+                return true;
+            }
+            false
+        });
+    }
+
+    /// Linearize cancellation against the first settings or service mutation.
+    pub fn begin_apply(&self) -> Result<(), String> {
+        self.status.send_if_modified(|state| {
+            if matches!(state, SaveStatus::Preparing | SaveStatus::Transfer { .. }) {
+                *state = SaveStatus::Applying;
+                return true;
+            }
+            false
+        });
+        if self.cancellation.is_cancelled() {
+            return Err("Settings save cancelled.".into());
+        }
+        Ok(())
+    }
 }
