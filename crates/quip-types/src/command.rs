@@ -174,6 +174,7 @@ pub enum SessionForkTarget {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CommandOutcome {
     pub command_id: CommandId,
+    /// An empty event range has `first_event == last_event + 1`.
     pub first_event: EventSequence,
     pub last_event: EventSequence,
     pub result: CommandResult,

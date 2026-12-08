@@ -838,7 +838,7 @@ fn validate_name(name: &str, empty_allowed: bool) -> Result<()> {
     }
     Ok(())
 }
-fn revision(actual: u64, expected: u64) -> Result<()> {
+pub(super) fn revision(actual: u64, expected: u64) -> Result<()> {
     if actual != expected {
         return Err(StoreError::Conflict(format!(
             "expected revision {expected}, current revision is {actual}"
@@ -846,7 +846,7 @@ fn revision(actual: u64, expected: u64) -> Result<()> {
     }
     Ok(())
 }
-fn unused(c: &Connection, table: &str, id: &str) -> Result<()> {
+pub(super) fn unused(c: &Connection, table: &str, id: &str) -> Result<()> {
     let sql = format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE id = ?1)");
     if c.query_row(&sql, [id], |r| r.get::<_, bool>(0))? {
         return Err(StoreError::Conflict(format!(
@@ -855,14 +855,14 @@ fn unused(c: &Connection, table: &str, id: &str) -> Result<()> {
     }
     Ok(())
 }
-fn writable_session(c: &Connection, id: SessionId) -> Result<Session> {
+pub(super) fn writable_session(c: &Connection, id: SessionId) -> Result<Session> {
     let session = session(c, id)?;
     if session.archived {
         return Err(StoreError::Conflict("session is archived".into()));
     }
     Ok(session)
 }
-fn own_branch(c: &Connection, session_id: SessionId, id: BranchId) -> Result<Branch> {
+pub(super) fn own_branch(c: &Connection, session_id: SessionId, id: BranchId) -> Result<Branch> {
     let branch = branch(c, id)?;
     if branch.session_id != session_id {
         return Err(StoreError::Invalid(

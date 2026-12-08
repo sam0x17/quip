@@ -7,6 +7,7 @@ pub const MAX_QUERY_ITEMS: u32 = 1000;
 pub const MAX_BLOB_CHUNK_BYTES: u32 = 64 * 1024;
 pub const MAX_STORED_TEXT_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_TREE_LABEL_BYTES: usize = 1024;
+pub const MAX_BRANCH_SUMMARY_INSTRUCTIONS_BYTES: usize = 8192;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionCursor {
@@ -67,6 +68,36 @@ pub struct SessionTreePage {
     /// Entries are newest first in journal insertion order.
     pub entries: Vec<SessionTreeEntry>,
     pub next: Option<NodeId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchSummaryRequest {
+    pub id: CommandId,
+    pub session_id: SessionId,
+    pub expected_revision: Revision,
+    pub expected_context_revision: Revision,
+    pub node_id: NodeId,
+    pub branch_id: BranchId,
+    pub summary_node_id: NodeId,
+    pub instructions: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum BranchSummaryAction {
+    Start(BranchSummaryRequest),
+    Inspect(BranchSummaryRequest),
+    Cancel(BranchSummaryRequest),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum BranchSummaryStatus {
+    Running,
+    Completed(Box<Session>),
+    Cancelled,
+    Failed(String),
+    Interrupted,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -163,6 +194,7 @@ pub enum ClientAction {
         session_id: SessionId,
         node_id: NodeId,
     },
+    BranchSummary(Box<BranchSummaryAction>),
     ReadEvents {
         after: EventSequence,
         limit: u32,
@@ -193,6 +225,7 @@ pub enum ServerResult {
     GoalCard(Option<GoalCard>),
     SessionTree(Box<SessionTreePage>),
     SessionNode(Box<ConversationNode>),
+    BranchSummary(BranchSummaryStatus),
     Status {
         journal_version: u32,
         last_event: EventSequence,
