@@ -275,6 +275,17 @@ async fn cancelled_transfer_resumes_with_if_range_and_reuses_the_verified_cache(
     assert!(matches!(interrupted, Err(DownloadError::Cancelled)));
     assert!(!destination.path().join(MODEL).exists());
     server.request().await.assert_full();
+    let suffix = (bytes.len() - PREFIX) as u64;
+    assert_eq!(
+        manifest
+            .additional_disk_bytes(destination.path(), &DownloadCancellation::new())
+            .unwrap(),
+        suffix,
+    );
+    assert!(matches!(
+        manifest.additional_disk_bytes(destination.path(), &cancellation),
+        Err(DownloadError::Cancelled)
+    ));
 
     let mut snapshots = Vec::new();
     let resumed = fetch(&manifest, destination.path(), |p| snapshots.push(p))
@@ -284,7 +295,6 @@ async fn cancelled_transfer_resumes_with_if_range_and_reuses_the_verified_cache(
     server.finish().await;
     assert_eq!(resumed.downloaded_files, 1);
     assert_eq!(resumed.cached_files, 0);
-    let suffix = (bytes.len() - PREFIX) as u64;
     assert_eq!(resumed.transferred_bytes, suffix);
     assert!(snapshots.iter().all(|p| p.available_bytes <= p.total_bytes));
     let last = snapshots.last().expect("terminal progress update");
@@ -299,6 +309,20 @@ async fn cancelled_transfer_resumes_with_if_range_and_reuses_the_verified_cache(
     assert_eq!(cached.cached_files, 1);
     assert_eq!(cached.downloaded_files, 0);
     assert_eq!(cached.transferred_bytes, 0);
+    let fresh = DownloadCancellation::new();
+    assert_eq!(
+        manifest
+            .additional_disk_bytes(destination.path(), &fresh)
+            .unwrap(),
+        0
+    );
+    fs::write(destination.path().join(MODEL), vec![0; bytes.len()]).unwrap();
+    assert_eq!(
+        manifest
+            .additional_disk_bytes(destination.path(), &fresh)
+            .unwrap(),
+        bytes.len() as u64
+    );
 }
 
 async fn replacement_after_truncation(invalid_range: bool) {

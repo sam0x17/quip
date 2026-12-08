@@ -266,6 +266,13 @@ impl Partial {
     pub(super) fn offset(&self) -> u64 {
         self.bytes
     }
+
+    pub(super) fn allocated_bytes(&self) -> Result<u64, DownloadError> {
+        let Some(file) = open_file(&self.cache.staging, &self.part_name, OFlags::RDONLY)? else {
+            return Ok(0);
+        };
+        Ok(file.metadata()?.blocks().saturating_mul(512))
+    }
     pub(super) fn etag(&self) -> Option<&str> {
         self.etag.as_deref()
     }
