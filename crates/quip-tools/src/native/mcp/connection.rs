@@ -158,7 +158,10 @@ impl ServerTarget {
                 if let Some(token) = bearer_token {
                     config = config.auth_header(token);
                 }
-                let transport = StreamableHttpClientTransport::with_client(http_client()?, config);
+                let transport = StreamableHttpClientTransport::with_client(
+                    http_client(uri.scheme() == "https")?,
+                    config,
+                );
                 let client = handler
                     .serve_with_lifecycle(
                         transport,
@@ -201,17 +204,25 @@ impl SseRetryPolicy for StreamRetries {
     }
 }
 
-fn http_client() -> Result<reqwest::Client, McpError> {
+fn http_client(https: bool) -> Result<reqwest::Client, McpError> {
     // Explicitly use the provider already linked by Quip's model client.
     #[allow(deprecated)]
     let provider = rustls::crypto::ring::default_provider();
-    let tls = rustls::ClientConfig::builder_with_provider(provider.into())
+    let builder = rustls::ClientConfig::builder_with_provider(provider.into())
         .with_safe_default_protocol_versions()
-        .and_then(|builder| builder.with_platform_verifier())
-        .map_err(|_| McpError::Configuration("cannot configure platform TLS trust"))?
-        .with_no_client_auth();
+        .map_err(|_| McpError::Configuration("cannot configure TLS versions"))?;
+    let builder = if https {
+        builder
+            .with_platform_verifier()
+            .map_err(|_| McpError::Configuration("cannot configure platform TLS trust"))?
+    } else {
+        // Reqwest also builds a TLS connector for plain HTTP. The configured
+        // endpoint is immutable and redirects are disabled.
+        builder.with_root_certificates(rustls::RootCertStore::empty())
+    };
     reqwest::Client::builder()
-        .tls_backend_preconfigured(tls)
+        .tls_backend_preconfigured(builder.with_no_client_auth())
+        .https_only(https)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
