@@ -260,7 +260,7 @@ pub(super) async fn execute_gated(
             "execution helper must be an existing absolute executable path".into(),
         ));
     }
-    let mut capture = OutputCapture::new(&context.limits, DisplayMode::Tail)?;
+    let mut capture = OutputCapture::new(context, DisplayMode::Tail)?;
     let child = Command::new(&context.exec_helper)
         .arg("__exec-gate")
         .env_clear()
@@ -458,7 +458,7 @@ pub(super) async fn execute_gated(
         "shell_exited_before_stop": shell_exited,
     });
     let mut result = capture
-        .finish(context, metadata, !status.success() || uncertain)
+        .finish(metadata, !status.success() || uncertain)
         .map_err(|_| {
             ToolError::Uncertain(
                 "shell finished but its captured output could not be stored".into(),

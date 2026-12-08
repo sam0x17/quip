@@ -367,7 +367,7 @@ enum CallContent {
 }
 
 fn call_output(result: CallResult, context: &ToolContext) -> Result<ToolResult, BrowserError> {
-    let mut output = OutputCapture::new(&context.limits, DisplayMode::Head)?;
+    let mut output = OutputCapture::new(context, DisplayMode::Head)?;
     for (index, block) in result.content.into_iter().enumerate() {
         let CallContent::Text { text } = block else {
             return Err(BrowserError::Protocol("unsupported tool result content"));
@@ -382,7 +382,7 @@ fn call_output(result: CallResult, context: &ToolContext) -> Result<ToolResult, 
         .and_then(Value::as_str)
         .filter(|value| value.len() <= 64 && value.bytes().all(|byte| byte.is_ascii_graphic()));
     let metadata = engine.map_or_else(|| json!({}), |name| json!({"searchEngine": name}));
-    Ok(output.finish(context, metadata, result.is_error)?)
+    Ok(output.finish(metadata, result.is_error)?)
 }
 
 #[cfg(test)]

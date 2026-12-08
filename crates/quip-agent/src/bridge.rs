@@ -467,6 +467,10 @@ fn summary_failure(error: ModelError) -> SummaryFailure {
 }
 
 impl ArtifactSink for StoredArtifacts {
+    fn is_ephemeral(&self) -> bool {
+        self.0.is_ephemeral()
+    }
+
     fn store(
         &self,
         media_type: &str,
@@ -608,4 +612,73 @@ fn load_image(
         media_type: source.media_type.clone(),
         bytes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quip_tools::{
+        Cancellation, NativeTools, ObserverFuture, ProcessObserver, ToolContext, ToolLimits,
+    };
+    use quip_types::ProcessIdentity;
+
+    struct NoProcess;
+
+    impl ProcessObserver for NoProcess {
+        fn spawned(&self, _: ProcessIdentity) -> ObserverFuture<'_> {
+            panic!("this test only reads a blob")
+        }
+    }
+
+    #[tokio::test]
+    async fn ephemeral_tool_capture_works_without_a_writable_temp_directory() {
+        // Run the reader in another process so parallel tests keep their TMPDIR.
+        const CHILD: &str = "QUIP_TEST_EPHEMERAL_CAPTURE";
+        if std::env::var_os(CHILD).is_none() {
+            let thread = std::thread::current();
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", thread.name().unwrap()])
+                .env(CHILD, "1")
+                .env("TMPDIR", "/dev/null")
+                .output()
+                .unwrap();
+            assert!(
+                child.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr)
+            );
+            assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+            return;
+        }
+        assert!(tempfile::tempfile().is_err());
+        let blobs = Arc::new(BlobStore::in_memory());
+        let bytes = [b'x'; 512];
+        let source = blobs.put(&bytes[..], "text/plain", 512).unwrap();
+        let context = ToolContext {
+            cwd: std::env::current_dir().unwrap(),
+            shell: "/bin/sh".into(),
+            exec_helper: "/unused".into(),
+            environment: Vec::new(),
+            limits: ToolLimits {
+                max_inline_bytes: 128,
+                ..ToolLimits::default()
+            },
+            artifacts: Arc::new(StoredArtifacts(blobs.clone())),
+            process_observer: Arc::new(NoProcess),
+        };
+        let output = NativeTools::new()
+            .execute(
+                "read",
+                serde_json::json!({ "blob": source, "byte_limit": 512 }),
+                &context,
+                Cancellation::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(output.content[0], ContentBlock::text("x".repeat(128)));
+        let full_output = output.full_output.unwrap();
+        assert_eq!(full_output.media_type, "application/octet-stream");
+        assert_eq!(blobs.read_range(&full_output, 0, 512).unwrap(), bytes);
+    }
 }
