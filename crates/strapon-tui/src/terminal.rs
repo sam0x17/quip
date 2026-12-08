@@ -1,14 +1,20 @@
 use crate::TuiError;
 use crossterm::{
     event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture},
-    execute,
-    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
+    execute, queue,
+    style::{Attribute, Print, SetAttribute, SetStyle},
+    terminal::{
+        Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
+        enable_raw_mode,
+    },
 };
-use ratatui::{Terminal, backend::CrosstermBackend};
-use std::io::{self, IsTerminal};
+use ratatui::{Terminal, backend::CrosstermBackend, prelude::IntoCrossterm, text::Line};
+use std::io::{self, IsTerminal, Write};
+use unicode_width::UnicodeWidthStr;
 
 pub(crate) struct TerminalGuard {
     pub terminal: Terminal<CrosstermBackend<io::Stdout>>,
+    active: bool,
 }
 
 impl TerminalGuard {
@@ -31,28 +37,73 @@ impl TerminalGuard {
             Terminal::new(CrosstermBackend::new(output))
         })();
         match setup {
-            Ok(terminal) => Ok(Self { terminal }),
+            Ok(terminal) => Ok(Self {
+                terminal,
+                active: true,
+            }),
             Err(error) => {
-                restore();
+                let _ = restore();
                 Err(error.into())
             }
         }
     }
+
+    pub fn finish(mut self, width: u16, lines: Vec<Line<'static>>) -> Result<(), TuiError> {
+        let restored = restore();
+        if restored.is_ok() {
+            self.active = false;
+        }
+        restored?;
+        if lines.is_empty() {
+            return Ok(());
+        }
+        let mut output = io::stdout().lock();
+        for line in lines {
+            let mut remaining = usize::from(width);
+            for span in line.spans {
+                let text = crate::app::render::truncate(&span.content, remaining, "");
+                remaining -= text.width();
+                queue!(
+                    output,
+                    SetAttribute(Attribute::Reset),
+                    SetStyle(line.style.patch(span.style).into_crossterm()),
+                    Print(text)
+                )?;
+                if remaining == 0 {
+                    break;
+                }
+            }
+            queue!(
+                output,
+                SetAttribute(Attribute::Reset),
+                SetStyle(line.style.into_crossterm()),
+                Clear(ClearType::UntilNewLine),
+                SetAttribute(Attribute::Reset),
+                Print("\r\n")
+            )?;
+        }
+        output.flush()?;
+        Ok(())
+    }
 }
 
-fn restore() {
-    let _ = disable_raw_mode();
-    let _ = execute!(
+fn restore() -> io::Result<()> {
+    let raw = disable_raw_mode();
+    let screen = execute!(
         io::stdout(),
         DisableMouseCapture,
         DisableBracketedPaste,
         LeaveAlternateScreen,
+        SetAttribute(Attribute::Reset),
         crossterm::cursor::Show
     );
+    raw.and(screen)
 }
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        restore();
+        if self.active {
+            let _ = restore();
+        }
     }
 }

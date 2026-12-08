@@ -32,6 +32,8 @@ pub(crate) enum Action {
 pub(crate) struct PickerRow {
     pub session: Session,
     pub run: Option<Run>,
+    pub first_prompt: Option<String>,
+    pub message_count: u64,
 }
 
 pub(crate) enum Update {
@@ -47,6 +49,7 @@ pub(crate) enum Update {
         older: bool,
     },
     Session(Session),
+    Renamed(Session),
     Branch(Branch),
     Run(Option<Run>),
     Preview(TurnPreview),
@@ -392,8 +395,14 @@ impl Worker {
                 self.attach(session.id).await?;
             }
             (After::Rename, CommandResult::Session(session)) => {
-                self.attached = Some(session.clone());
-                self.emit(Update::Session(session)).await;
+                if self
+                    .attached
+                    .as_ref()
+                    .is_some_and(|current| current.id == session.id)
+                {
+                    self.attached = Some(session.clone());
+                }
+                self.emit(Update::Renamed(session)).await;
                 self.emit(Update::Accepted).await;
             }
             (After::Submit { .. } | After::RunControl, CommandResult::Run(run)) => {
@@ -612,8 +621,12 @@ impl Worker {
             });
             for session in sessions {
                 if !session.archived {
-                    rows.entry(session.id)
-                        .or_insert(PickerRow { session, run: None });
+                    rows.entry(session.id).or_insert(PickerRow {
+                        session,
+                        run: None,
+                        first_prompt: None,
+                        message_count: 0,
+                    });
                 }
             }
             if rows.len() >= 4096 {
@@ -625,7 +638,24 @@ impl Worker {
                 break;
             }
         }
+        let mut cards = true;
         for row in rows.values_mut() {
+            if cards {
+                match self
+                    .ask(ClientAction::GetSessionCard {
+                        session_id: row.session.id,
+                    })
+                    .await
+                {
+                    Ok(ServerResult::SessionCard(card)) => {
+                        row.run = card.active_run;
+                        row.first_prompt = card.first_prompt;
+                        row.message_count = card.message_count;
+                        continue;
+                    }
+                    _ => cards = false,
+                }
+            }
             row.run = self.active_run(row.session.id).await?;
         }
         let mut rows: Vec<_> = rows.into_values().collect();

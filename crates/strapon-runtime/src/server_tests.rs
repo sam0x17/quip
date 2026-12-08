@@ -59,6 +59,7 @@ async fn disconnected_client_does_not_release_an_accepted_journal_jobs_admission
     let admission = Admission::new();
     let services = ConnectionServices {
         journal: JournalHandle(sender),
+        display_profile: None,
         control: None,
         previews: None,
         blobs: Arc::new(BlobStore::open(guard.paths.state.join("blobs")).unwrap()),
@@ -117,6 +118,7 @@ async fn queued_turn_holds_admission_until_control_dispatch_or_rejection() {
     let admission = Admission::new();
     let services = ConnectionServices {
         journal: JournalHandle(sender),
+        display_profile: None,
         control: Some(control),
         previews: None,
         blobs: Arc::new(BlobStore::open(guard.paths.state.join("blobs")).unwrap()),

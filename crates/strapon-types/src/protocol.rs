@@ -13,6 +13,22 @@ pub struct SessionCursor {
     pub id: SessionId,
 }
 
+/// Active inference settings safe to display in terminal clients.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayProfile {
+    pub model: String,
+    pub thinking: String,
+    pub context_tokens: u64,
+    pub automatic_compaction: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCard {
+    pub active_run: Option<Run>,
+    pub first_prompt: Option<String>,
+    pub message_count: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClientRequest {
     pub version: u32,
@@ -24,6 +40,10 @@ pub struct ClientRequest {
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum ClientAction {
     Status,
+    GetDisplayProfile,
+    GetSessionCard {
+        session_id: SessionId,
+    },
     Lifecycle(LifecycleCommand),
     Execute(Box<CommandRequest>),
     /// Runtime accepts exactly BeginTurn and schedules only a newly applied run.
@@ -106,6 +126,8 @@ pub struct ServerResponse {
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum ServerResult {
     Lifecycle(LifecycleStatus),
+    DisplayProfile(Option<DisplayProfile>),
+    SessionCard(SessionCard),
     Status {
         journal_version: u32,
         last_event: EventSequence,

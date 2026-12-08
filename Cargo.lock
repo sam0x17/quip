@@ -1915,6 +1915,7 @@ dependencies = [
  "crossterm",
  "futures-util",
  "ratatui",
+ "regex",
  "serde_json",
  "strapon-runtime",
  "strapon-types",

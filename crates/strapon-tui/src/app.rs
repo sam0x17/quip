@@ -1,6 +1,7 @@
 mod completion;
 mod input;
-mod render;
+mod picker;
+pub(crate) mod render;
 
 use crate::{
     LaunchMode, TuiError,
@@ -11,19 +12,34 @@ use crate::{
 };
 use crossterm::event::{Event, EventStream, KeyEventKind, MouseEventKind};
 use futures_util::StreamExt;
-use std::{collections::HashMap, path::PathBuf, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 use strapon_runtime::RuntimePaths;
 use strapon_types::*;
 use tokio::sync::mpsc;
 
 pub(crate) async fn run(paths: RuntimePaths, mode: LaunchMode) -> Result<(), TuiError> {
-    tokio::time::timeout(Duration::from_secs(2), strapon_runtime::Client::connect(&paths))
+    let mut client = tokio::time::timeout(Duration::from_secs(2), strapon_runtime::Client::connect(&paths))
         .await
         .map_err(|_| TuiError::Message("daemon connection timed out; start strapon daemon run --endpoint URL in another terminal".into()))?
         .map_err(|error| TuiError::Message(format!("{error}; start strapon daemon run --endpoint URL in another terminal")))?;
+    let profile = match tokio::time::timeout(
+        Duration::from_millis(250),
+        client.request(ClientAction::GetDisplayProfile),
+    )
+    .await
+    {
+        Ok(Ok(ServerResult::DisplayProfile(profile))) => profile,
+        _ => None,
+    };
+    drop(client);
     let mut terminal = TerminalGuard::enter()?;
     let (actions, action_rx) = mpsc::channel(16);
     let (updates, mut update_rx) = mpsc::channel(8);
+    let standalone_picker = matches!(mode, LaunchMode::Resume { session: None });
     let worker = tokio::spawn(network::work(paths, mode, action_rx, updates));
     struct Worker(tokio::task::JoinHandle<()>);
     impl Drop for Worker {
@@ -32,7 +48,15 @@ pub(crate) async fn run(paths: RuntimePaths, mode: LaunchMode) -> Result<(), Tui
         }
     }
     let _worker = Worker(worker);
-    let mut app = App::default();
+    let mut app = App {
+        profile,
+        screen: if standalone_picker {
+            Screen::Picker
+        } else {
+            Screen::Chat
+        },
+        ..App::default()
+    };
     let mut events = EventStream::new();
     let mut draw = tokio::time::interval(Duration::from_millis(33));
     draw.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -52,10 +76,14 @@ pub(crate) async fn run(paths: RuntimePaths, mode: LaunchMode) -> Result<(), Tui
                 _ => {},
             },
             update = update_rx.recv() => match update { Some(update) => { app.update(update); dirty = true; }, None => return Err(TuiError::Message("terminal client worker stopped".into())) },
-            _ = draw.tick(), if dirty => { terminal.terminal.draw(|frame| app.draw(frame))?; dirty = false; },
+            _ = draw.tick(), if dirty || app.is_working() => {
+                terminal.terminal.draw(|frame| app.draw(frame))?;
+                dirty = false;
+            },
         }
     }
-    Ok(())
+    let size = terminal.terminal.size()?;
+    terminal.finish(size.width, app.exit_document(size.width, size.height))
 }
 
 #[derive(Default, PartialEq)]
@@ -63,6 +91,32 @@ enum Screen {
     #[default]
     Chat,
     Picker,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum PickerSort {
+    #[default]
+    Threaded,
+    Recent,
+    Fuzzy,
+}
+
+impl PickerSort {
+    fn next(self) -> Self {
+        match self {
+            Self::Threaded => Self::Recent,
+            Self::Recent => Self::Fuzzy,
+            Self::Fuzzy => Self::Threaded,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Threaded => "Threaded",
+            Self::Recent => "Recent",
+            Self::Fuzzy => "Fuzzy",
+        }
+    }
 }
 
 struct App {
@@ -86,16 +140,25 @@ struct App {
     switching: bool,
     model: Option<String>,
     usage: Option<TokenUsage>,
+    totals: TokenUsage,
+    counted_messages: HashSet<NodeId>,
+    profile: Option<DisplayProfile>,
+    git_branch: Option<String>,
+    picker_all: bool,
+    picker_named: bool,
+    picker_paths: bool,
+    picker_sort: PickerSort,
+    launch_cwd: PathBuf,
+    picker_rename: Option<(Session, String)>,
+    started: Instant,
 }
 
 impl Default for App {
     fn default() -> Self {
-        let mut transcript = Transcript::new();
-        transcript.set_visibility(false, false);
         Self {
             input: input::Input::default(),
             editor: Editor::new(),
-            transcript,
+            transcript: Transcript::new(),
             session: None,
             branch: None,
             run: None,
@@ -113,11 +176,30 @@ impl Default for App {
             switching: false,
             model: None,
             usage: None,
+            totals: TokenUsage::default(),
+            counted_messages: HashSet::new(),
+            profile: None,
+            git_branch: None,
+            picker_all: false,
+            picker_named: false,
+            picker_paths: false,
+            picker_sort: PickerSort::default(),
+            launch_cwd: std::env::current_dir()
+                .map(|cwd| cwd.canonicalize().unwrap_or(cwd))
+                .unwrap_or_default(),
+            picker_rename: None,
+            started: Instant::now(),
         }
     }
 }
 
 impl App {
+    fn is_working(&self) -> bool {
+        self.run
+            .as_ref()
+            .is_some_and(|run| matches!(run.state, RunState::Running | RunState::Waiting))
+    }
+
     fn update(&mut self, update: Update) {
         match update {
             Update::Attached {
@@ -129,6 +211,9 @@ impl App {
                 self.input.menu.close();
                 self.model = None;
                 self.usage = None;
+                self.totals = TokenUsage::default();
+                self.counted_messages.clear();
+                self.git_branch = git_branch(Path::new(&session.cwd));
                 self.observe_messages(&nodes);
                 let draft = self.drafts.remove(&session.id).unwrap_or_default();
                 let _ = self.editor.set_text(&draft);
@@ -160,7 +245,12 @@ impl App {
                     self.status = "Older history page. /older continues backward; /latest returns to the live tail.".into();
                 }
             }
-            Update::Session(session) => self.session = Some(session),
+            Update::Session(session) => self.update_session_metadata(session),
+            Update::Renamed(session) => {
+                self.status = format!("Chat renamed to {}", safe_text(&session.name));
+                self.update_session_metadata(session);
+                self.finish_picker_rename();
+            }
             Update::Branch(branch) => self.branch = Some(branch),
             Update::Run(run) => {
                 if run
@@ -181,11 +271,12 @@ impl App {
             }
             Update::Picker(rows) => {
                 self.input.menu.close();
-                self.input.picker_all = false;
                 self.rows = rows;
                 self.selected = 0;
                 self.screen = Screen::Picker;
                 self.editor.set_text("").expect("empty input");
+                self.picker_rename = None;
+                self.picker_all = false;
                 self.status =
                     "Search chats. Enter attaches without starting a turn; Esc returns.".into();
                 self.pending = false;
@@ -193,7 +284,9 @@ impl App {
             }
             Update::Accepted => {
                 self.pending = false;
-                self.status = "Command accepted.".into();
+                if !self.status.starts_with("Chat renamed to ") {
+                    self.status.clear();
+                }
             }
             Update::Error { message, draft } => {
                 self.pending = false;
@@ -204,9 +297,8 @@ impl App {
                         let _ = self.editor.set_text(&text);
                     } else {
                         self.editor.record_history(&text);
-                        self.status.push_str(
-                            " Previous prompt kept in input history (Up from the first row).",
-                        );
+                        self.status
+                            .push_str(" Previous prompt kept in input history (Alt-Up).");
                     }
                 }
             }
@@ -214,7 +306,36 @@ impl App {
         }
     }
 
+    fn update_session_metadata(&mut self, session: Session) {
+        if let Some(row) = self
+            .rows
+            .iter_mut()
+            .find(|row| row.session.id == session.id)
+        {
+            row.session = session.clone();
+        }
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|current| current.id == session.id)
+        {
+            self.session = Some(session);
+        }
+    }
+
     fn observe_messages(&mut self, nodes: &[ConversationNode]) {
+        for node in nodes {
+            if let NodePayload::Message(message) = &node.payload
+                && message.role == Role::Assistant
+                && let Some(usage) = &message.usage
+                && self.counted_messages.insert(node.id)
+            {
+                self.totals.input = self.totals.input.saturating_add(usage.input);
+                self.totals.output = self.totals.output.saturating_add(usage.output);
+                self.totals.cache_read = self.totals.cache_read.saturating_add(usage.cache_read);
+                self.totals.cache_write = self.totals.cache_write.saturating_add(usage.cache_write);
+            }
+        }
         for node in nodes.iter().rev() {
             if let NodePayload::Message(message) = &node.payload
                 && message.role == Role::Assistant
@@ -265,7 +386,7 @@ impl App {
         if let Err(error) = self.editor.insert(text) {
             self.status = error.to_string();
         }
-        if self.screen == Screen::Picker {
+        if self.screen == Screen::Picker && self.picker_rename.is_none() {
             self.selected = 0;
         }
     }
@@ -444,27 +565,18 @@ impl App {
         false
     }
 
-    fn filtered_rows(&self) -> Vec<&PickerRow> {
-        let query = self.editor.text().to_lowercase();
-        let cwd = self
-            .session
-            .as_ref()
-            .map(|session| PathBuf::from(&session.cwd))
-            .or_else(|| std::env::current_dir().ok());
-        self.rows
-            .iter()
-            .filter(|row| {
-                (self.input.picker_all
-                    || cwd
-                        .as_ref()
-                        .is_none_or(|cwd| cwd.as_os_str() == row.session.cwd.as_str()))
-                    && (query.is_empty()
-                        || row.session.name.to_lowercase().contains(&query)
-                        || row.session.cwd.to_lowercase().contains(&query)
-                        || row.session.id.to_string().contains(&query))
-            })
-            .collect()
-    }
+}
+
+fn git_branch(cwd: &Path) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .current_dir(cwd)
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
 #[cfg(test)]

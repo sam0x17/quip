@@ -13,7 +13,6 @@ pub(super) struct Input {
     pub(super) menu: Menu,
     last_clear: Option<Instant>,
     jump_forward: Option<bool>,
-    pub(super) picker_all: bool,
 }
 
 impl App {
@@ -205,52 +204,4 @@ impl App {
         true
     }
 
-    fn picker_key(&mut self, key: KeyEvent, actions: &mpsc::Sender<Action>) -> bool {
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        if key.code == KeyCode::Esc || (control && key.code == KeyCode::Char('c')) {
-            let Some(session) = &self.session else {
-                return true;
-            };
-            let draft = self.drafts.remove(&session.id).unwrap_or_default();
-            let _ = self.editor.set_text(&draft);
-            self.screen = Screen::Chat;
-            return false;
-        }
-        match key.code {
-            KeyCode::Enter => {
-                if let Some(id) = self
-                    .filtered_rows()
-                    .get(self.selected)
-                    .map(|row| row.session.id)
-                {
-                    self.send(actions, Action::Attach(id));
-                }
-            }
-            KeyCode::Up => self.selected = self.selected.saturating_sub(1),
-            KeyCode::Down => {
-                self.selected =
-                    (self.selected + 1).min(self.filtered_rows().len().saturating_sub(1))
-            }
-            KeyCode::Tab => {
-                self.input.picker_all = !self.input.picker_all;
-                self.selected = 0;
-            }
-            KeyCode::Left => self.editor.left(),
-            KeyCode::Right => self.editor.right(),
-            KeyCode::Home => self.editor.home(),
-            KeyCode::End => self.editor.end(),
-            KeyCode::Backspace => {
-                self.editor.backspace();
-                self.selected = 0;
-            }
-            KeyCode::Delete => {
-                self.editor.delete();
-                self.selected = 0;
-            }
-            KeyCode::Char(ch) if !control && !alt => self.insert(&ch.to_string()),
-            _ => {}
-        }
-        false
-    }
 }

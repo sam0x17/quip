@@ -169,6 +169,54 @@ impl Store {
     pub fn get_session(&self, id: SessionId) -> Result<Session> {
         session(&self.connection, id)
     }
+
+    /// Summarize a session without walking each branch or reloading any blobs.
+    pub fn session_card(&self, id: SessionId) -> Result<SessionCard> {
+        let active_run = self.active_run(id)?;
+        let message_count = self.connection.query_row(
+            "SELECT COUNT(*) FROM nodes
+             WHERE session_id = ?1 AND json_extract(record, '$.payload.type') = 'message'",
+            [id.to_string()],
+            |row| row.get(0),
+        )?;
+        let record = self
+            .connection
+            .query_row(
+                "SELECT record FROM nodes
+                 WHERE session_id = ?1 AND json_extract(record, '$.payload.type') = 'message'
+                   AND json_extract(record, '$.payload.data.role') = 'user'
+                 ORDER BY ordinal LIMIT 1",
+                [id.to_string()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        let mut first_prompt = None;
+        if let Some(record) = record {
+            let node: ConversationNode = serde_json::from_str(&record)?;
+            if let NodePayload::Message(message) = node.payload {
+                let preview: String = message
+                    .content
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::Text { text } => Some(text.as_str()),
+                        ContentBlock::TextBlob { preview, .. } => Some(preview.as_str()),
+                        _ => None,
+                    })
+                    .flat_map(|text| text.chars().chain(std::iter::once(' ')))
+                    .take(512)
+                    .collect();
+                let preview = preview.trim();
+                if !preview.is_empty() {
+                    first_prompt = Some(preview.to_owned());
+                }
+            }
+        }
+        Ok(SessionCard {
+            active_run,
+            first_prompt,
+            message_count,
+        })
+    }
     pub fn get_branch(&self, id: BranchId) -> Result<Branch> {
         branch(&self.connection, id)
     }

@@ -172,6 +172,14 @@ async fn serve_inner(
             .await
             .map_err(|_| RuntimeError::WorkerStopped)?
             .map_err(RuntimeError::State)?;
+        let display_profile = options.execution.as_ref().map(|config| {
+            Arc::new(DisplayProfile {
+                model: config.provider.profile().model.clone(),
+                thinking: config.request_options.reasoning.map_or("off", |level| level.as_str()).to_owned(),
+                context_tokens: config.policy.context_window,
+                automatic_compaction: true,
+            })
+        });
         let mut supervisor = options.execution.take().map(|config| Supervisor::new(config, &paths, journal.clone())).transpose()?;
         let blobs = Arc::new(BlobStore::open(paths.state.join("blobs")).map_err(|error| RuntimeError::State(error.to_string()))?);
         let blob_admission = Arc::new(tokio::sync::Semaphore::new(4));
@@ -216,6 +224,7 @@ async fn serve_inner(
                     let (stream, _) = match accepted { Ok(accepted) => accepted, Err(error) => break Err(error.into()) };
                     let services = ConnectionServices {
                         journal: journal.clone(),
+                        display_profile: display_profile.clone(),
                         control: supervisor.as_ref().map(|_| control_sender.clone()),
                         previews: supervisor.as_ref().map(|supervisor| supervisor.previews.clone()),
                         blobs: blobs.clone(),
@@ -251,6 +260,7 @@ async fn serve_inner(
 
 struct ConnectionServices {
     journal: JournalHandle,
+    display_profile: Option<Arc<DisplayProfile>>,
     control: Option<mpsc::Sender<Control>>,
     previews: Option<LivePreviews>,
     blobs: Arc<BlobStore>,
@@ -262,6 +272,7 @@ struct ConnectionServices {
 async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<()> {
     let ConnectionServices {
         journal,
+        display_profile,
         control,
         previews,
         blobs,
@@ -303,6 +314,10 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             })
         } else if let Err(error) = &activity {
             Err(error.clone())
+        } else if matches!(request.action, ClientAction::GetDisplayProfile) {
+            Ok(ServerResult::DisplayProfile(
+                display_profile.as_deref().cloned(),
+            ))
         } else if let ClientAction::Lifecycle(command) = &request.action {
             let (reply, response) = oneshot::channel();
             let (after_write, write_complete) = oneshot::channel();
@@ -523,6 +538,14 @@ fn dispatch(
         ClientAction::GetRun { run_id } => ServerResult::Run(store.get_run(run_id)?),
         ClientAction::GetActiveRun { session_id } => {
             ServerResult::ActiveRun(store.active_run(session_id)?)
+        }
+        ClientAction::GetSessionCard { session_id } => {
+            ServerResult::SessionCard(store.session_card(session_id)?)
+        }
+        ClientAction::GetDisplayProfile => {
+            return Err(strapon_store::StoreError::Invalid(
+                "display profile is supplied by the runtime".into(),
+            ));
         }
         ClientAction::ListRuns {
             session_id,

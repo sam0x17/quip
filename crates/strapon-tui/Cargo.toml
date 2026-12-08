@@ -26,6 +26,7 @@ futures-util = { version = "0.3.34", default-features = false, features = ["std"
 unicode-segmentation = "1.13.3"
 unicode-width = "0.2.3"
 base64 = "0.22.1"
+regex = "1.13.2"
 
 [dev-dependencies]
 tempfile.workspace = true
