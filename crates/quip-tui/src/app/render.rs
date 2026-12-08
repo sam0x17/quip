@@ -133,7 +133,9 @@ impl App {
             };
         }
 
-        if let Some(tree) = &mut self.tree {
+        if let Some(tree) = &mut self.tree
+            && tree.summary_progress().is_none()
+        {
             let (mut dock, cursor) = tree.rows(width, height);
             dock.extend(self.footer(width));
             return Surface {
@@ -190,6 +192,14 @@ impl App {
                     .into_iter()
                     .map(|line| pad_line(line, role("dim"))),
             );
+        }
+        if let Some(message) = self
+            .tree
+            .as_ref()
+            .and_then(super::tree::Picker::summary_progress)
+        {
+            lines.push(Line::raw(""));
+            lines.push(super::tree::summary::progress_row(self.spinner(), message));
         }
         lines
     }
@@ -317,15 +327,26 @@ impl App {
         )
     }
 
-    fn working_border(&self, width: u16) -> Line<'static> {
+    pub(super) fn branch_summary_working(&self) -> bool {
+        self.tree
+            .as_ref()
+            .and_then(super::tree::Picker::summary_progress)
+            .is_some()
+    }
+
+    fn spinner(&self) -> char {
         let spinner = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
         let frame = (self.started.elapsed().as_millis() / 80) as usize % spinner.len();
+        spinner[frame]
+    }
+
+    fn working_border(&self, width: u16) -> Line<'static> {
         let message = match self.preview.as_ref().map(|preview| preview.phase) {
             Some(TurnPhase::Compacting) => "Compacting",
             _ => "Working",
         };
         let title = truncate(
-            &format!("── {} {message} ", spinner[frame]),
+            &format!("── {} {message} ", self.spinner()),
             usize::from(width),
             "",
         );

@@ -2,7 +2,126 @@
 
 use super::*;
 
+pub(super) struct SummaryJob {
+    request: BranchSummaryRequest,
+    draft: Option<String>,
+    cancel_pending: bool,
+}
+
 impl Worker {
+    pub(super) async fn start_branch_summary(
+        &mut self,
+        request: BranchSummaryRequest,
+    ) -> Result<(), TuiError> {
+        let id = request.id;
+        let draft = match self.tree_draft(request.session_id, request.node_id).await {
+            Ok(draft) => draft,
+            Err(error) => {
+                self.summary_update(id, SummaryUpdate::Failed(error.to_string()))
+                    .await;
+                return Ok(());
+            }
+        };
+        self.branch_summary = Some(SummaryJob {
+            request: request.clone(),
+            draft,
+            cancel_pending: false,
+        });
+        // A transport error may hide a successful Start reply. Inspect the
+        // same operation on reconnect so a cancelled or lost job stays closed.
+        self.request_branch_summary(BranchSummaryAction::Start(request))
+            .await
+    }
+
+    pub(super) async fn cancel_branch_summary(&mut self, id: CommandId) -> Result<(), TuiError> {
+        let Some(job) = self
+            .branch_summary
+            .as_mut()
+            .filter(|job| job.request.id == id)
+        else {
+            return Ok(());
+        };
+        job.cancel_pending = true;
+        self.poll_branch_summary().await
+    }
+
+    pub(super) async fn poll_branch_summary(&mut self) -> Result<(), TuiError> {
+        let Some(job) = &self.branch_summary else {
+            return Ok(());
+        };
+        let action = if job.cancel_pending {
+            BranchSummaryAction::Cancel(job.request.clone())
+        } else {
+            BranchSummaryAction::Inspect(job.request.clone())
+        };
+        self.request_branch_summary(action).await
+    }
+
+    async fn request_branch_summary(
+        &mut self,
+        action: BranchSummaryAction,
+    ) -> Result<(), TuiError> {
+        let id = self
+            .branch_summary
+            .as_ref()
+            .expect("branch summary job")
+            .request
+            .id;
+        let starting = matches!(action, BranchSummaryAction::Start(_));
+        let cancelling = matches!(action, BranchSummaryAction::Cancel(_));
+        let state = match self
+            .ask(ClientAction::BranchSummary(Box::new(action)))
+            .await
+        {
+            Ok(ServerResult::BranchSummary(state)) => state,
+            Ok(_) => {
+                BranchSummaryStatus::Failed("daemon returned an unexpected summary response".into())
+            }
+            Err(TuiError::Runtime(RuntimeError::Remote(error)))
+                if starting || error.code != ErrorCode::Busy =>
+            {
+                BranchSummaryStatus::Failed(error.to_string())
+            }
+            Err(_) => {
+                self.summary_update(id, SummaryUpdate::Reconnecting).await;
+                return Ok(());
+            }
+        };
+        if matches!(state, BranchSummaryStatus::Running) {
+            if cancelling {
+                self.branch_summary
+                    .as_mut()
+                    .expect("branch summary job")
+                    .cancel_pending = false;
+            }
+            self.summary_update(id, SummaryUpdate::Running).await;
+            return Ok(());
+        }
+
+        let job = self.branch_summary.take().expect("branch summary job");
+        let update = match state {
+            BranchSummaryStatus::Completed(session) => {
+                self.summary_update(id, SummaryUpdate::Opening).await;
+                self.deferred_tree = Some((
+                    session.id,
+                    TreeMutation::Navigate(job.request.node_id),
+                    job.draft,
+                ));
+                return self.attach(session.id).await;
+            }
+            BranchSummaryStatus::Cancelled => SummaryUpdate::Cancelled,
+            BranchSummaryStatus::Failed(message) => SummaryUpdate::Failed(message),
+            BranchSummaryStatus::Interrupted => SummaryUpdate::Interrupted,
+            BranchSummaryStatus::Running => unreachable!("handled before terminal states"),
+        };
+        self.summary_update(id, update).await;
+        Ok(())
+    }
+
+    async fn summary_update(&self, id: CommandId, state: SummaryUpdate) {
+        self.emit(Update::BranchSummary { id, state }).await;
+    }
+
     pub(super) async fn apply_tree(
         &mut self,
         session: Session,

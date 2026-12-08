@@ -43,6 +43,8 @@ pub(crate) enum Action {
         branch: Branch,
         mutation: TreeMutation,
     },
+    SummarizeBranch(BranchSummaryRequest),
+    CancelBranchSummary(CommandId),
     Submit {
         session: Session,
         branch: Branch,
@@ -68,6 +70,15 @@ pub(crate) enum TreeMutation {
     Navigate(NodeId),
     Fork(NodeId),
     Clone,
+}
+
+pub(crate) enum SummaryUpdate {
+    Running,
+    Reconnecting,
+    Opening,
+    Cancelled,
+    Failed(String),
+    Interrupted,
 }
 
 pub(crate) struct PickerRow {
@@ -114,6 +125,10 @@ pub(crate) enum Update {
     TreeLabelSaved {
         node: Box<ConversationNode>,
         branch: Branch,
+    },
+    BranchSummary {
+        id: CommandId,
+        state: SummaryUpdate,
     },
     Accepted,
     Error {
@@ -203,6 +218,7 @@ pub(crate) async fn work(
         pending_attach: None,
         deferred_prompt: None,
         deferred_tree: None,
+        branch_summary: None,
         viewing_older: false,
     };
     let initial = match mode {
@@ -231,7 +247,13 @@ pub(crate) async fn work(
             biased;
             action = actions.recv() => match action { Some(action) => worker.handle(action).await, None => break },
             _ = tick.tick() => {
-                if worker.pending.is_some() { worker.finish_pending().await } else { worker.refresh().await }
+                if worker.branch_summary.is_some() {
+                    worker.poll_branch_summary().await
+                } else if worker.pending.is_some() {
+                    worker.finish_pending().await
+                } else {
+                    worker.refresh().await
+                }
             },
         };
         if let Err(error) = result {
@@ -257,6 +279,7 @@ struct Worker {
     pending_attach: Option<SessionId>,
     deferred_prompt: Option<(SessionId, String)>,
     deferred_tree: Option<(SessionId, TreeMutation, Option<String>)>,
+    branch_summary: Option<tree::SummaryJob>,
     viewing_older: bool,
 }
 
@@ -302,7 +325,11 @@ impl Worker {
     }
 
     async fn handle(&mut self, action: Action) -> Result<(), TuiError> {
-        if self.pending.is_some() || self.pending_attach.is_some() {
+        if let Action::CancelBranchSummary(id) = action {
+            return self.cancel_branch_summary(id).await;
+        }
+        if self.pending.is_some() || self.pending_attach.is_some() || self.branch_summary.is_some()
+        {
             let draft = match action {
                 Action::Submit { text, .. } => Some(text),
                 Action::Goal { draft, .. } => Some(draft),
@@ -401,6 +428,8 @@ impl Worker {
             } => {
                 self.apply_tree(session, branch, mutation).await?;
             }
+            Action::SummarizeBranch(request) => self.start_branch_summary(request).await?,
+            Action::CancelBranchSummary(_) => unreachable!("handled before action admission"),
             Action::Submit {
                 session,
                 branch,
