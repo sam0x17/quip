@@ -93,4 +93,10 @@ The daemon now runs goal continuations and accepts goal controls through `quip g
 
 Real terminal fixtures exercised the `/goal` controls, cross-project resume by goal objective, and double Ctrl-C detach with a goal running. Ctrl-G successfully handed stdin to a foreground editor in fullscreen and regular mode. Failed edits preserved the draft, and successful multiline Unicode edits returned to the composer.
 
-Coordinated subagents, the remaining interface parity, managed installation, and qualification of both inference backends remain open.
+The managed Mac setup passed an isolated launchd rehearsal for first install, identical rerun, saved model locations, failed activation rollback, and reuse of the existing qwen-pi model. The combined setup, browser, and goal build passed 674 tests, strict Clippy, and the Rust 1.89 workspace check.
+
+The real abliterated model loaded on the first Quip request in 20.74 seconds. With a 60-second idle timeout, the physical footprint fell from 58.5 GiB to about 600 MiB after 61.81 seconds. A detached goal caused the same backend process to reload the model, execute a shell verification, and complete. Stopping the Quip daemon stopped its owned backend.
+
+The managed endpoint tokenized 1,014,861 input tokens against its 1,048,576-token window. On this run its prefill guard estimated a peak of 85.87 GB against a dynamic limit of 85.21 GB and rejected the request before generation. Full-context qualification and real compaction recovery remain open.
+
+Coordinated subagents, remaining interface parity, a qwen-pi cutover rehearsal, and Linux inference qualification remain open.
