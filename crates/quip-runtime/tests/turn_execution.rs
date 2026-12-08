@@ -22,6 +22,8 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+#[path = "turn_execution/agents.rs"]
+mod agents;
 #[path = "turn_execution/browser.rs"]
 mod browser;
 #[path = "turn_execution/goals.rs"]

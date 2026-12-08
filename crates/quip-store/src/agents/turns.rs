@@ -10,6 +10,7 @@ pub(crate) use waits::condition as wait_condition;
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AgentTurnTrigger {
     Initial,
+    ChildrenSettled,
     Mailbox { sequence: MailSequence },
     WaitResolved { wait: AgentWait },
 }
@@ -43,6 +44,15 @@ impl Store {
             &self.connection,
             "WITH candidates(id) AS (
                  SELECT id FROM agents WHERE state = 'pending'
+                 UNION
+                 SELECT a.id FROM agents a WHERE a.state = 'waiting'
+                       AND json_extract(a.record, '$.reason') = 'awaiting delegated work'
+                       AND NOT EXISTS(SELECT 1 FROM agents child WHERE child.parent_id = a.id
+                                      AND child.state NOT IN ('complete','failed','cancelled'))
+                 UNION
+                 SELECT g.session_id FROM goal_heads g JOIN agents a ON a.parent_goal = g.id
+                     WHERE g.slot = 'active' AND g.status = 'waiting'
+                       AND a.state IN ('complete','failed','cancelled')
                  UNION
                  SELECT a.session_id FROM agent_turns a JOIN runs r ON r.id = a.run_id
                      WHERE a.settled = 0 AND r.state = 'interrupted'
@@ -225,10 +235,17 @@ fn claim(
             .as_ref()
             .is_some_and(|a| a.state == AgentState::Pending) =>
         {
-            AgentTurnTrigger::Initial
+            take_agent_wake(c, id)?.unwrap_or(AgentTurnTrigger::Initial)
         }
         None => {
-            let Some(trigger) = take_agent_wake(c, id)? else {
+            let wake = take_agent_wake(c, id)?;
+            let implicit_child_completion = agent.as_ref().is_some_and(|agent| {
+                agent.state == AgentState::Waiting
+                    && agent.reason.as_deref() == Some("awaiting delegated work")
+            }) && !has_pending_children(c, id)?;
+            let Some(trigger) =
+                wake.or(implicit_child_completion.then_some(AgentTurnTrigger::ChildrenSettled))
+            else {
                 return Ok(None);
             };
             trigger

@@ -212,6 +212,7 @@ impl Store {
             first_prompt,
             message_count,
             goal: None,
+            agent: self.agent_card(id)?,
         })
     }
     pub fn get_branch(&self, id: BranchId) -> Result<Branch> {

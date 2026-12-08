@@ -120,6 +120,18 @@ impl GoalTransaction<'_> {
         agents::turns::take_agent_wake(self.connection, session_id)
     }
 
+    pub fn unresolved_goal_children(&self, id: GoalId) -> Result<Vec<AgentId>> {
+        agents::unresolved_goal_children(self.connection, id)
+    }
+
+    pub fn goal_child_states(&self, id: GoalId) -> Result<Vec<(AgentId, AgentState)>> {
+        agents::goal_child_states(self.connection, id)
+    }
+
+    pub fn cancel_goal_children(&self, id: GoalId) -> Result<()> {
+        agents::cancel_children(self.connection, None, Some(id), self.now)
+    }
+
     pub fn next_queued_goal(&self, session_id: SessionId) -> Result<Option<GoalRecord>> {
         next_queued_goal(self.connection, session_id)
     }

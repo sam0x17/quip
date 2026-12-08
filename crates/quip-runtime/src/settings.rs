@@ -5,7 +5,7 @@ pub(crate) mod filesystem;
 mod store;
 pub use store::SettingsStore;
 
-use crate::ExecutionConfig;
+use crate::{AgentSettings, ExecutionConfig};
 use quip_models::EndpointConfig;
 use quip_types::{DaemonIdentity, TimestampMs};
 use serde::{Deserialize, Serialize};
@@ -57,6 +57,8 @@ pub struct Settings {
     pub external_editor: Option<String>,
     #[serde(default)]
     pub skills: SkillPreferences,
+    #[serde(default, skip_serializing_if = "AgentSettings::is_default")]
+    pub agents: AgentSettings,
     #[serde(default, skip_serializing_if = "ModelStorage::is_default")]
     pub model_storage: ModelStorage,
     #[serde(
@@ -82,6 +84,7 @@ impl Default for Settings {
             system_prompt: String::new(),
             external_editor: None,
             skills: SkillPreferences::default(),
+            agents: AgentSettings::default(),
             model_storage: ModelStorage::default(),
             lightpanda: lightpanda_enabled_by_default(),
             lightpanda_executable: None,
@@ -343,6 +346,11 @@ impl Settings {
             return Err(SettingsError::Invalid("invalid external editor command"));
         }
         self.model_storage.validate()?;
+        if !self.agents.valid() {
+            return Err(SettingsError::Invalid(
+                "agent limits or permissions are inconsistent",
+            ));
+        }
         if let Some(path) = &self.lightpanda_executable
             && (!path.is_absolute()
                 || path.as_os_str().len() > 4096
@@ -454,6 +462,7 @@ impl Settings {
         )
         .map_err(|_| SettingsError::Invalid("execution configuration could not be constructed"))?;
         config.custom_system_prompt = self.system_prompt.clone();
+        config.agents = self.agents;
         config.inference_slots = external.inference_slots;
         config.max_active_runs = external.max_active_runs;
         config.request_options.replay_thinking = external.replay_thinking;

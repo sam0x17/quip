@@ -157,6 +157,9 @@ pub(super) fn send(
         ));
     }
     let first_event = increment(last_sequence(c)?)?;
+    if parent_to_child && mail.kind == MailKind::Redirect {
+        follow_up(c, policy, mail.to, now)?;
+    }
     let item = commands::accept_mail(c, mail, now)?;
     let context = AgentMailContext {
         id: mail.id,
@@ -177,6 +180,45 @@ pub(super) fn send(
         last_event,
         disposition: CommandDisposition::Applied,
     })
+}
+
+fn follow_up(
+    c: &Connection,
+    policy: &AgentPolicy,
+    child_id: AgentId,
+    now: TimestampMs,
+) -> Result<()> {
+    let mut child = find_agent(c, child_id)?.ok_or_else(|| missing_agent(child_id))?;
+    match child.state {
+        AgentState::Cancelled => {
+            return Err(StoreError::Conflict(
+                "a cancelled assignment cannot be redirected".into(),
+            ));
+        }
+        AgentState::Complete | AgentState::Failed => {}
+        _ => return Ok(()),
+    }
+    require_agent_parent(c, &child)?;
+    if commands::session_has_unknown(c, child_id)? || commands::live_run(c, child_id)?.is_some() {
+        return Err(StoreError::Conflict(
+            "resolve the child's previous run before following up".into(),
+        ));
+    }
+    let active: u16 = c.query_row(
+        "SELECT count(*) FROM agents WHERE parent_id = ?1
+         AND state NOT IN ('complete','failed','cancelled')",
+        [child.parent_id.to_string()],
+        |row| row.get(0),
+    )?;
+    if active >= policy.max_fan_out.get() {
+        return Err(StoreError::Busy(
+            "the parent's active agent limit was reached".into(),
+        ));
+    }
+    child.state = AgentState::Pending;
+    child.reason = None;
+    child.result = None;
+    put_agent(c, &mut child, now)
 }
 
 fn correlation(c: &Connection, mail: &AgentMail) -> Result<MailId> {

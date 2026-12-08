@@ -127,6 +127,16 @@ impl Store {
         })
     }
 
+    pub fn preflight_agent_spawn(
+        &self,
+        actor: AgentActor,
+        policy: &AgentPolicy,
+        spec: &SpawnAgent,
+    ) -> Result<()> {
+        check_spawn(&self.connection, actor, policy, spec)?;
+        Ok(())
+    }
+
     pub fn replay_agent(
         &self,
         id: CommandId,
@@ -138,6 +148,52 @@ impl Store {
 
     pub fn get_agent(&self, id: AgentId) -> Result<AgentRecord> {
         find_agent(&self.connection, id)?.ok_or_else(|| missing_agent(id))
+    }
+
+    pub fn agent_card(&self, id: AgentId) -> Result<Option<AgentCard>> {
+        if !schema_available(&self.connection)? {
+            return Ok(None);
+        }
+        let result = self.connection.query_row(
+            "SELECT substr(json_extract(record, '$.objective'), 1, 512), state,
+                    substr(json_extract(record, '$.model'), 1, 256), json_extract(record, '$.updated_at')
+             FROM agents WHERE id = ?1",
+            [id.to_string()],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, read_u64(row, 3)?)),
+        ).optional()?;
+        result
+            .map(|(objective, state, model, updated_at)| {
+                Ok(AgentCard {
+                    objective,
+                    state: serde_json::from_value(serde_json::Value::String(state))?,
+                    model,
+                    updated_at,
+                })
+            })
+            .transpose()
+    }
+
+    pub fn goal_child_states(&self, id: GoalId) -> Result<Vec<(AgentId, AgentState)>> {
+        goal_child_states(&self.connection, id)
+    }
+
+    pub fn agent_turn_permitted(&self, id: SessionId, branch: BranchId) -> Result<bool> {
+        let Some(agent) = find_agent(&self.connection, id)? else {
+            return Ok(true);
+        };
+        Ok(agent.branch_id == branch && agent.state == AgentState::Running)
+    }
+
+    pub fn agent_parent_ready(&self, agent: &AgentRecord) -> Result<bool> {
+        match require_agent_parent(&self.connection, agent) {
+            Ok(()) => Ok(true),
+            Err(StoreError::Busy(_) | StoreError::Conflict(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn has_pending_agent_children(&self, id: AgentId) -> Result<bool> {
+        has_pending_children(&self.connection, id)
     }
 
     /// List the parent's direct delegated sessions, including finished ones.
@@ -164,6 +220,17 @@ impl Store {
     }
 }
 
+fn has_pending_children(connection: &Connection, id: AgentId) -> Result<bool> {
+    if !schema_available(connection)? {
+        return Ok(false);
+    }
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agents WHERE parent_id = ?1 AND state NOT IN ('complete','failed','cancelled'))",
+        [id.to_string()],
+        |row| row.get(0),
+    )?)
+}
+
 fn spawn(
     tx: &rusqlite::Transaction<'_>,
     path: Option<&Path>,
@@ -172,6 +239,79 @@ fn spawn(
     spec: &SpawnAgent,
     now: TimestampMs,
 ) -> Result<AgentRecord> {
+    let SpawnAdmission {
+        parent,
+        parent_goal,
+        depth,
+        model,
+        active_schema,
+    } = check_spawn(tx, actor, policy, spec)?;
+    let cwd = workspace(&parent, spec)?;
+    commands::apply(
+        tx,
+        &Command::CreateSession {
+            id: spec.id,
+            branch_id: spec.branch_id,
+            parent_id: Some(parent.id),
+            cwd,
+            name: spec.name.clone(),
+            environment: parent.environment,
+        },
+        now,
+    )?;
+    if !active_schema {
+        schema::activate_agents(tx, path)?;
+    }
+    let agent = AgentRecord {
+        id: spec.id,
+        parent_id: parent.id,
+        root_id: parent.root_id,
+        branch_id: spec.branch_id,
+        parent_goal,
+        depth,
+        objective: spec.objective.clone(),
+        model,
+        permissions: spec.permissions,
+        workspace: spec.workspace.clone(),
+        state: AgentState::Pending,
+        reason: None,
+        result: None,
+        revision: 1,
+        created_at: now,
+        updated_at: now,
+    };
+    tx.execute(
+        "INSERT INTO agents(id, parent_id, root_id, branch_id, parent_goal, depth, state, revision, record)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', 1, ?7)",
+        params![
+            agent.id.to_string(), agent.parent_id.to_string(), agent.root_id.to_string(),
+            agent.branch_id.to_string(), agent.parent_goal.map(|id| id.to_string()),
+            agent.depth, json(&agent)?,
+        ],
+    )?;
+    emit(
+        tx,
+        parent.id,
+        Event::AgentChanged(Box::new(agent.clone())),
+        now,
+    )?;
+    Ok(agent)
+}
+
+struct SpawnAdmission {
+    parent: Session,
+    parent_goal: Option<GoalId>,
+    depth: u16,
+    model: String,
+    active_schema: bool,
+}
+
+fn check_spawn(
+    tx: &Connection,
+    actor: AgentActor,
+    policy: &AgentPolicy,
+    spec: &SpawnAgent,
+) -> Result<SpawnAdmission> {
     require_sender(tx, actor, spec.parent_id)?;
     validate_text(&spec.objective, 65_536, "agent objective")?;
     let parent = session(tx, spec.parent_id)?;
@@ -227,7 +367,6 @@ fn spawn(
         ));
     }
     require_admission(tx, parent.id)?;
-    let cwd = workspace(&parent, spec)?;
     let model = spec.model.as_deref().unwrap_or(model);
     validate_text(model, 1_024, "agent model")?;
     if model != policy.model {
@@ -249,55 +388,26 @@ fn spawn(
             ));
         }
     }
-    commands::apply(
-        tx,
-        &Command::CreateSession {
-            id: spec.id,
-            branch_id: spec.branch_id,
-            parent_id: Some(parent.id),
-            cwd,
-            name: spec.name.clone(),
-            environment: parent.environment,
-        },
-        now,
-    )?;
-    if !active_schema {
-        schema::activate_agents(tx, path)?;
+    if session_exists(tx, spec.id)? {
+        return Err(StoreError::Conflict(
+            "agent identity is already used by a session".into(),
+        ));
     }
-    let agent = AgentRecord {
-        id: spec.id,
-        parent_id: parent.id,
-        root_id: parent.root_id,
-        branch_id: spec.branch_id,
+    Ok(SpawnAdmission {
+        parent,
         parent_goal,
         depth,
-        objective: spec.objective.clone(),
         model: model.to_owned(),
-        permissions: spec.permissions,
-        workspace: spec.workspace.clone(),
-        state: AgentState::Pending,
-        reason: None,
-        result: None,
-        revision: 1,
-        created_at: now,
-        updated_at: now,
-    };
-    tx.execute(
-        "INSERT INTO agents(id, parent_id, root_id, branch_id, parent_goal, depth, state, revision, record)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', 1, ?7)",
-        params![
-            agent.id.to_string(), agent.parent_id.to_string(), agent.root_id.to_string(),
-            agent.branch_id.to_string(), agent.parent_goal.map(|id| id.to_string()),
-            agent.depth, json(&agent)?,
-        ],
-    )?;
-    emit(
-        tx,
-        parent.id,
-        Event::AgentChanged(Box::new(agent.clone())),
-        now,
-    )?;
-    Ok(agent)
+        active_schema,
+    })
+}
+
+fn session_exists(connection: &Connection, id: SessionId) -> Result<bool> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)",
+        [id.to_string()],
+        |row| row.get(0),
+    )?)
 }
 
 struct Changes {
@@ -385,7 +495,72 @@ fn update(
     child.reason = reason;
     child.result = result;
     put_agent(connection, &mut child, now)?;
+    if child.state == AgentState::Cancelled {
+        cancel_children(connection, Some(child.id), None, now)?;
+    }
     Ok(child)
+}
+
+pub(super) fn unresolved_goal_children(
+    connection: &Connection,
+    id: GoalId,
+) -> Result<Vec<AgentId>> {
+    if !schema_available(connection)? {
+        return Ok(Vec::new());
+    }
+    let mut query = connection.prepare(
+        "SELECT id FROM agents WHERE parent_goal = ?1
+         AND state NOT IN ('complete','failed','cancelled') ORDER BY id",
+    )?;
+    query
+        .query_map([id.to_string()], |row| row.get::<_, String>(0))?
+        .map(|row| {
+            row?.parse()
+                .map_err(|_| StoreError::Corrupt("invalid agent ID".into()))
+        })
+        .collect()
+}
+
+pub(super) fn goal_child_states(
+    connection: &Connection,
+    id: GoalId,
+) -> Result<Vec<(AgentId, AgentState)>> {
+    if !schema_available(connection)? {
+        return Ok(Vec::new());
+    }
+    page_records(
+        connection,
+        "SELECT json_array(id, state) FROM agents WHERE parent_goal = ?1 ORDER BY id DESC LIMIT 64",
+        [id.to_string()],
+    )
+}
+
+pub(super) fn cancel_children(
+    connection: &Connection,
+    parent: Option<AgentId>,
+    goal: Option<GoalId>,
+    now: TimestampMs,
+) -> Result<()> {
+    if !schema_available(connection)? {
+        return Ok(());
+    }
+    loop {
+        let agents = page_records::<AgentRecord>(connection,
+            "WITH RECURSIVE family(id) AS (
+                 SELECT id FROM agents WHERE parent_id = ?1 OR parent_goal = ?2
+                 UNION ALL SELECT child.id FROM agents child JOIN family ON child.parent_id = family.id
+             ) SELECT record FROM agents WHERE id IN family
+               AND state NOT IN ('complete','failed','cancelled') ORDER BY depth, id LIMIT 32",
+            params![parent.map(|id| id.to_string()), goal.map(|id| id.to_string())])?;
+        if agents.is_empty() {
+            return Ok(());
+        }
+        for mut agent in agents {
+            agent.state = AgentState::Cancelled;
+            agent.reason = Some("ancestor cancelled".into());
+            put_agent(connection, &mut agent, now)?;
+        }
+    }
 }
 
 fn put_agent(connection: &Connection, child: &mut AgentRecord, now: TimestampMs) -> Result<()> {

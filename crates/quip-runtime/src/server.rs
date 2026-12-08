@@ -182,8 +182,10 @@ async fn serve_inner(
         });
         let mut supervisor = options.execution.take().map(|config| Supervisor::new(config, &paths, journal.clone())).transpose()?;
         if let Some(supervisor) = &mut supervisor {
+            supervisor.recover_agents().await?;
             supervisor.recover_goals().await?;
         }
+        let agent_signal = supervisor.as_ref().map(Supervisor::agent_signal);
         let blobs = Arc::new(BlobStore::open(paths.state.join("blobs")).map_err(|error| RuntimeError::State(error.to_string()))?);
         let blob_admission = Arc::new(tokio::sync::Semaphore::new(4));
         let (control_sender, mut controls) = mpsc::channel::<Control>(64);
@@ -220,6 +222,13 @@ async fn serve_inner(
                     }
                 },
                 () = admission.changed() => {},
+                () = async { agent_signal.as_ref().expect("enabled supervisor").notified().await },
+                    if agent_signal.is_some() && admission.is_open() => {
+                    if !admission.is_open() { continue; }
+                    if let Err(error) = supervisor.as_mut().expect("enabled supervisor").schedule_agents().await {
+                        break Err(error);
+                    }
+                },
                 () = goals::wait_for_deadline(goal_deadline), if goal_deadline.is_some() => {
                     if !admission.is_open() { continue; }
                     if let Err(error) = supervisor.as_mut().expect("scheduled supervisor").schedule_goals().await {
@@ -318,6 +327,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 | ClientAction::StartTurn(_)
                 | ClientAction::ResumeTurn(_)
                 | ClientAction::GoalCommand(_)
+                | ClientAction::AgentCommand(_)
                 | ClientAction::StoreTextBlob { .. }
         ) {
             admission.enter().map(Some)
@@ -444,6 +454,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     | ClientAction::ResumeTurn(_)
                     | ClientAction::CancelTurn(_)
                     | ClientAction::GoalCommand(_)
+                    | ClientAction::AgentCommand(_)
             ) {
                 if let Some(control) = &control {
                     match control.try_send(Control {
@@ -567,7 +578,8 @@ fn dispatch(
         | ClientAction::StartTurn(_)
         | ClientAction::ResumeTurn(_)
         | ClientAction::CancelTurn(_)
-        | ClientAction::GoalCommand(_) => {
+        | ClientAction::GoalCommand(_)
+        | ClientAction::AgentCommand(_) => {
             return Err(quip_store::StoreError::Invalid(
                 "execution control requires the supervisor".into(),
             ));
@@ -582,6 +594,19 @@ fn dispatch(
             after,
             limit,
         } => ServerResult::Goals(store.list_goals(session_id, after, limit)?),
+        ClientAction::GetAgent { agent_id } => {
+            ServerResult::Agent(Box::new(store.get_agent(agent_id)?))
+        }
+        ClientAction::ListAgents {
+            parent_id,
+            after,
+            limit,
+        } => ServerResult::Agents(store.list_agents(parent_id, after, limit)?),
+        ClientAction::ReadAgentInbox {
+            session_id,
+            after,
+            limit,
+        } => ServerResult::AgentInbox(store.read_agent_inbox(session_id, after, limit)?),
         ClientAction::GetActiveRun { session_id } => {
             ServerResult::ActiveRun(store.active_run(session_id)?)
         }
