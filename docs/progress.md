@@ -31,7 +31,7 @@ The executor discovers Codex, Claude, and enabled Claude plugin skills from expl
 | Milestone | Evidence so far | Still required |
 | --- | --- | --- |
 | 0: evidence and decisions | [Pinned Pi projection fixtures](baseline-parity.md), [Linux candidate research](linux-feasibility.md), compiler/dependency choices, initial schemas | Real Linux inference/tool/image/reasoning qualification; profile and memory measurements; performance baselines |
-| 1: persistent runtime | Typed protocol, SQLite command journal, blobs, actor fences, private client environment store, daemon/client, launchd and systemd adapters, shutdown receipts, Pi import parser | Transactional import and conversion, schema migration rehearsal |
+| 1: persistent runtime | Typed protocol, SQLite command journal, blobs, actor fences, private client environment store, daemon/client, launchd and systemd adapters, shutdown receipts, Pi import parser and source inventory | Transactional import and conversion, schema migration rehearsal |
 | 2: first useful agent | Provider streaming, native tools, context projection/compaction, skills, TUI/print clients, real Mac coding and skill turns, service-managed tool and environment smoke tests | Ephemeral sessions and remaining overflow fixtures |
 | 3: goals and children | Durable run/tool/mail records | Goal executor and scheduler, acceptance checks and stall handling, two-way agent tools, worktrees/integration, resume dashboard |
 | 4: interface and settings | Parity fixtures, streaming TUI, multiline editor, basic resume picker, rename, print/JSONL output, saved settings and CLI editor | Interactive settings, live settings application, session tree/fork/clone, steering/queues, external chat editor, attachments, themes/templates, MCP/Lightpanda, extensions |
@@ -69,6 +69,8 @@ This checkpoint passed 386 unit/integration tests and one documentation example 
 
 Isolated smoke tests exercised actual launchd and systemd user services on Apple Silicon macOS and Linux x86_64 with a synthetic model endpoint. Each passed all seven native tools before and after restart, retained the captured environment, and applied a new prompt to an existing chat. Both refused normal stop during a running shell command, saved a forced pause across service restart, and made no extra model request on restart. Both test registrations were removed after verification.
 
-The service checkpoint passed 484 unit and integration tests and one documentation example on each Rust version locally. Formatting, strict Clippy, rustdoc, and separate client, SDK, and TUI builds passed.
+The service checkpoint passed 484 unit and integration tests and one documentation example on each Rust version locally. Formatting, strict Clippy, rustdoc, and separate client, SDK, and TUI builds passed. [Hosted CI for `3f989ea`](https://github.com/sam0x17/strapon/actions/runs/48102963382) passed all four platform/compiler jobs.
+
+The read-only `strapon migration inventory` command found four Pi v3 chats, two settings files, and one candidate model directory in the existing qwen-pi installation. There were no conflicting or rejected chat sources. Five tests cover alias coalescing, divergent revisions, source mutation, redaction, resource limits, and CLI operation without destination state. They passed on both Rust versions.
 
 The next work adds durable import, goal scheduling, coordinated subagents, and the remaining interface parity. The release also requires managed installation and qualification of both inference backends.

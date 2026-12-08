@@ -130,6 +130,14 @@ to record a pause and wait for owned work to wind down. Restart preserves those
 paused runs for explicit resume. `daemon rollback` restores the previous
 registration after stop, or removes the registration after a first install.
 
+### qwen-pi migration inventory
+
+Run `strapon migration inventory` to see which chats, settings files, and model
+directories Strapon found. The command reports source paths, digests, session
+sizes, and compatibility findings. It reads the existing installation and can
+run without a daemon or destination state directory. Use `--source-runtime`
+and `--source-config` for a nondefault installation.
+
 ### Terminal controls
 
 The terminal client displays the transcript, current model progress, run state,

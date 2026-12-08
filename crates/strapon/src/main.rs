@@ -4,6 +4,7 @@ use strapon_runtime::{Client, EnvironmentStore, RuntimePaths};
 use strapon_types::*;
 
 mod daemon_cli;
+mod migration_cli;
 mod print;
 mod settings_cli;
 
@@ -64,6 +65,11 @@ enum Action {
     Settings {
         #[command(subcommand)]
         command: SettingsAction,
+    },
+    /// Inspect qwen-pi sources before migration.
+    Migration {
+        #[command(subcommand)]
+        command: migration_cli::MigrationAction,
     },
     /// Show the running daemon and its durable event cursor.
     Status,
@@ -183,6 +189,9 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
 
 async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
     let chat = chat_target(&arguments)?;
+    if let Some(Action::Migration { command }) = &arguments.command {
+        return migration_cli::run(command);
+    }
     let paths = match (arguments.state_dir, arguments.config_dir) {
         (Some(state), Some(config)) => RuntimePaths::new(state, config)?,
         (state, config) => {
@@ -231,6 +240,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Action::Daemon { .. }
                 | Action::Settings { .. }
+                | Action::Migration { .. }
                 | Action::Path
                 | Action::ExecGate
                 | Action::Resume { .. }
