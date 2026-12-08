@@ -144,13 +144,45 @@ interrupt the wait, run `quip update --wait` to continue the queued update.
 Use `--install-path` for a development installation outside
 `~/.local/bin/quip`.
 
-### qwen-pi migration inventory
+### Import qwen-pi chats
 
 Run `quip migration inventory` to see which chats, settings files, and model
 directories Quip found. The command reports source paths, digests, session
 sizes, and compatibility findings. It reads the existing installation and can
 run without a daemon or destination state directory. Use `--source-runtime`
 and `--source-config` for a nondefault installation.
+
+Stop the destination daemon before importing. Select one session path and its
+SHA-256 from the inventory. The path is relative to `pi/sessions` in the source
+runtime directory.
+
+```sh
+quip daemon stop
+quip migration import-session 'project/chat.jsonl' --sha256 DIGEST
+quip migration bind-session SESSION_ID --expected-revision 0 --cwd /absolute/project/path
+quip daemon start
+quip resume SESSION_ID
+```
+
+The import prints the session ID, revision, branch ID, and compatibility
+findings. Binding uses the environment of the shell that runs the command.
+The environment remains in the destination's private snapshot store. Record
+the current session metadata revision when rebinding an existing import. An
+imported branch with compatibility findings is available for inspection.
+
+Importing the same digest again returns the original receipt. To add a
+different digest for an existing source identity, pass its latest import
+revision as `--expected-revision`. New revisions add branches. Quip preserves
+the current branch and its native edits. Use `quip migration branches
+SOURCE_IDENTITY REVISION` while the daemon is stopped to find imported branch
+IDs, then `quip session select-branch SESSION_ID BRANCH_ID` after starting it.
+`quip migration export-pi SOURCE_IDENTITY REVISION` writes the original JSONL
+bytes to standard output while the daemon is stopped.
+
+The first import advances the destination journal to schema 2 and saves a
+verified private schema 1 backup for an existing journal. Binaries that
+understand only schema 1 cannot open an imported journal. Keep a Quip
+executable that supports schema 2 when rolling back the service.
 
 ### Terminal controls
 
