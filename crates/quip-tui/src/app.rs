@@ -436,12 +436,18 @@ impl App {
             }
             Update::Picker(rows) => {
                 self.input.menu.close();
+                self.picker_all = self.session.is_none()
+                    && rows.iter().any(|row| {
+                        Path::new(&row.session.cwd) != self.launch_cwd
+                            && row.run.as_ref().is_some_and(|run| {
+                                matches!(run.state, RunState::Running | RunState::Waiting)
+                            })
+                    });
                 self.rows = rows;
                 self.selected = 0;
                 self.screen = Screen::Picker;
                 self.editor.set_text("").expect("empty input");
                 self.picker_rename = None;
-                self.picker_all = false;
                 self.status =
                     "Search chats. Enter attaches without starting a turn; Esc returns.".into();
                 self.pending = false;
@@ -803,6 +809,40 @@ mod tests {
     }
     fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
         KeyEvent::new(code, modifiers)
+    }
+
+    #[test]
+    fn standalone_resume_exposes_active_chats_in_other_projects() {
+        let existing = attached();
+        let mut other = running(&existing);
+        let session = existing.session.unwrap();
+        let mut app = App {
+            launch_cwd: "/different project".into(),
+            ..App::default()
+        };
+
+        other.state = RunState::Waiting;
+        app.update(Update::Picker(vec![PickerRow {
+            session: session.clone(),
+            run: Some(other.clone()),
+            first_prompt: None,
+            message_count: 1,
+        }]));
+        assert!(app.picker_all);
+        assert_eq!(app.filtered_rows()[0].session.id, session.id);
+
+        let (tx, _) = mpsc::channel(2);
+        app.key(key(KeyCode::Tab, KeyModifiers::NONE), &tx);
+        assert!(app.filtered_rows().is_empty());
+
+        other.state = RunState::Paused;
+        app.update(Update::Picker(vec![PickerRow {
+            session,
+            run: Some(other),
+            first_prompt: None,
+            message_count: 1,
+        }]));
+        assert!(!app.picker_all);
     }
 
     #[test]

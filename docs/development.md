@@ -176,7 +176,9 @@ Available commands are `/help`, `/settings`, `/rename NAME`, `/new`,
 `/quit`. `/run-resume` retries an unfinished turn after its blockers are resolved.
 A new prompt cannot replace an unfinished turn. Use `--tui-mode=regular` to keep
 the chat on the main terminal screen. The resume picker opens on that screen
-before entering the default fullscreen chat. Goal loops, steering queues, model
+before entering the default fullscreen chat. `quip resume` opens the All view
+when another project has a running or waiting chat. Use Tab to switch scopes.
+Goal loops, steering queues, model
 switching, MCP/browser tools, and other Pi interface features remain pending.
 
 ### Print, piped input, and JSONL
