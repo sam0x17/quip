@@ -5,6 +5,7 @@ Each round uses a fresh Claude Fable 5.2 session at maximum effort, with memory 
 | Round | Input | Verdict | Report |
 | --- | --- | --- | --- |
 | 1 | `15f6988b56376e1a08ed44a7b32651ceef06a8bd` | Needs revision | [Full report](round-1.md) |
+| 2 | `26e0ff3a51d90c8261dce1e7f5cadf8415e1985d` | Ready; optional clarifications | [Full report](round-2.md) |
 
 Round 1 changes:
 
@@ -16,5 +17,15 @@ Round 1 changes:
 - Keyed daemon locking and socket placement to the canonical state directory.
 - Made child sessions directly selectable from the resume picker.
 - Added measurements for prefix-cache retention and prefill cost when alternating agents.
+
+Round 2 found no substantive blocker. The next revision addresses its non-blocking notes:
+
+- Specified goal-criteria ownership and edit/replace/queue/reopen commands.
+- Defined turn abort as pausing an active goal, with an explicit-resume test.
+- Named mailbox wake conditions and child termination notifications.
+- Separated whole-runtime controls from engine-only controls and defined deliberate shutdown behavior.
+- Isolated the extension SDK behind a minimal Cargo feature and added snapshot cleanup rules.
+
+New user input after the second review supplied a shared Linux qualification host. The plan records its hardware, requires yielding to existing training jobs, and keeps connection details outside Git. The Linux quantization/context preference remains a pending question before selecting the release preset.
 
 The review approves an implementation plan only. Linux backend feasibility, runtime behavior, performance, and migration still require the planned implementation gates.
