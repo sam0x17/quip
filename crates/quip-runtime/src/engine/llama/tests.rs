@@ -233,6 +233,7 @@ mod linux {
                 symlink(file.path(), config.library_directory.join(file.file_name())).unwrap();
             }
         }
+        let generation = config.working_directory.clone();
         let mut engine = LlamaEngine::launch(config, None, Arc::new(|_| Ok(())))
             .await
             .unwrap();
