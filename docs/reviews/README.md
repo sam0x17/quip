@@ -7,6 +7,7 @@ Each round uses a fresh Claude Fable 5.2 session at maximum effort, with memory 
 | 1 | `15f6988b56376e1a08ed44a7b32651ceef06a8bd` | Needs revision | [Full report](round-1.md) |
 | 2 | `26e0ff3a51d90c8261dce1e7f5cadf8415e1985d` | Ready; optional clarifications | [Full report](round-2.md) |
 | 3 | `be75cf612afc67a3fb0e36588c4449a986a146bc` | Needs a local progress-rule repair | [Full report](round-3.md) |
+| Follow-up verification | `6f74e0a6222a6443d38a5bc8241c6b733e282838` | Ready; remaining finding resolved | [Full report](verification.md) |
 
 Round 1 changes:
 
@@ -33,4 +34,6 @@ The review approves an implementation plan only. Linux backend feasibility, runt
 
 Round 3 found one substantive gap: the no-progress rule did not define its comparison state or cover differently worded, successful no-op turns. The revision defines a journaled per-work-item fingerprint, excludes volatile bookkeeping and rephrasing, specifies persisted backoff/exhaustion, and adds adversarial fixtures. It also clarifies forced-stop effects, ordinary engine-stop protections, blocked-goal recovery, project-resource trust, and system-RAM admission on the shared host.
 
-The next review is a targeted follow-up verification of these local repairs against the complete revised plan and the third report. It is not described as a fourth cold read.
+Targeted follow-up verification read the complete revised plan and checked these local repairs against the third report. It confirmed that the remaining substantive finding and wording issues were resolved, found no blocking contradiction, and returned READY. This was verification, not a fourth cold read. The report retains two non-blocking notes for milestone-3 fixtures; it explicitly says neither needs another plan change or review round.
+
+Review completed December 8, 2026. After verification, only the plan's status and review index were updated; its technical body is the verified revision.

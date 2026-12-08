@@ -1,6 +1,6 @@
 # strapon implementation plan
 
-Status: draft for Claude Fable review. This document plans the rewrite; implementation has not started.
+Status: ready for implementation after three Claude Fable Max cold reads and a follow-up verification, completed December 8, 2026. [Reports and dispositions](reviews/README.md) record the reviewed revisions and final READY verdict. Implementation has not started.
 
 ## 1. Product and agreed scope
 
