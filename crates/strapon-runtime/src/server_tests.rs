@@ -44,3 +44,106 @@ async fn cancelling_supervisor_keeps_lock_until_worker_exits() {
     .await
     .expect("the worker must release ownership after observing cancellation");
 }
+
+#[tokio::test]
+async fn disconnected_client_does_not_release_an_accepted_journal_jobs_admission() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = RuntimePaths::new(
+        directory.path().join("state"),
+        directory.path().join("config"),
+    )
+    .unwrap();
+    let guard = StateGuard::acquire(&paths).unwrap();
+    let (sender, mut jobs) = mpsc::channel::<Job>(4);
+    let (lifecycle, _lifecycle_requests) = mpsc::channel(4);
+    let admission = Admission::new();
+    let services = ConnectionServices {
+        journal: JournalHandle(sender),
+        control: None,
+        previews: None,
+        blobs: Arc::new(BlobStore::open(guard.paths.state.join("blobs")).unwrap()),
+        blob_admission: Arc::new(tokio::sync::Semaphore::new(1)),
+        admission: admission.clone(),
+        lifecycle,
+    };
+    let (mut client, server) = UnixStream::pair().unwrap();
+    let connection = tokio::spawn(connection(server, services));
+    let session_id = SessionId::new();
+    let request = ClientRequest {
+        version: PROTOCOL_VERSION,
+        request_id: CommandId::new(),
+        action: ClientAction::Execute(Box::new(CommandRequest::new(Command::CreateSession {
+            id: session_id,
+            branch_id: BranchId::new(),
+            parent_id: None,
+            cwd: directory.path().to_str().unwrap().into(),
+            name: "queued".into(),
+            environment: None,
+        }))),
+    };
+    framing::write_frame(&mut client, &request).await.unwrap();
+    let job = tokio::time::timeout(Duration::from_secs(5), jobs.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(admission.pending(), 1);
+    connection.abort();
+    assert!(connection.await.unwrap_err().is_cancelled());
+    assert_eq!(
+        admission.pending(),
+        1,
+        "journal owns the admitted mutation after disconnect"
+    );
+    admission.set_open(false);
+    assert!(admission.enter().is_err());
+    let mut store = Store::in_memory().unwrap();
+    job(&mut store);
+    assert_eq!(admission.pending(), 0);
+    assert_eq!(store.get_session(session_id).unwrap().name, "queued");
+}
+
+#[tokio::test]
+async fn queued_turn_holds_admission_until_control_dispatch_or_rejection() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = RuntimePaths::new(
+        directory.path().join("state"),
+        directory.path().join("config"),
+    )
+    .unwrap();
+    let guard = StateGuard::acquire(&paths).unwrap();
+    let (sender, _jobs) = mpsc::channel::<Job>(4);
+    let (lifecycle, _lifecycle_requests) = mpsc::channel(4);
+    let (control, mut controls) = mpsc::channel(4);
+    let admission = Admission::new();
+    let services = ConnectionServices {
+        journal: JournalHandle(sender),
+        control: Some(control),
+        previews: None,
+        blobs: Arc::new(BlobStore::open(guard.paths.state.join("blobs")).unwrap()),
+        blob_admission: Arc::new(tokio::sync::Semaphore::new(1)),
+        admission: admission.clone(),
+        lifecycle,
+    };
+    let (mut client, server) = UnixStream::pair().unwrap();
+    let connection = tokio::spawn(connection(server, services));
+    let request = ClientRequest {
+        version: PROTOCOL_VERSION,
+        request_id: CommandId::new(),
+        action: ClientAction::ResumeTurn(Box::new(CommandRequest::new(Command::ResumeRun {
+            run_id: RunId::new(),
+            expected_epoch: 1,
+        }))),
+    };
+    framing::write_frame(&mut client, &request).await.unwrap();
+    let queued = tokio::time::timeout(Duration::from_secs(5), controls.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    connection.abort();
+    assert!(connection.await.unwrap_err().is_cancelled());
+    assert_eq!(admission.pending(), 1);
+    admission.set_open(false);
+    drop(queued);
+    assert_eq!(admission.pending(), 0);
+    assert!(admission.enter().is_err());
+}

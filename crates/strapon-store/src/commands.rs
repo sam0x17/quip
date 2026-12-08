@@ -303,15 +303,20 @@ fn apply_with_waiting(
                 state: RunState::Running,
                 reason: None,
                 pause_requested: false,
+                pause_reason: None,
             };
             c.execute("INSERT INTO runs(id,session_id,branch_id,epoch,state,record) VALUES (?1,?2,?3,?4,?5,?6)",
                 params![id.to_string(), session_id.to_string(), branch_id.to_string(), sql_integer(run.epoch)?, run_state(run.state), json(&run)?])?;
             emit(c, *session_id, Event::RunChanged(run.clone()), now)?;
             Ok(CommandResult::Run(run))
         }
-        Command::RequestRunPause { lease } => {
+        Command::RequestRunPause { lease } | Command::RequestRunStopPause { lease } => {
             let mut run = executing_run(c, *lease, true)?;
             run.pause_requested = true;
+            if matches!(command, Command::RequestRunStopPause { .. }) {
+                run.pause_reason = Some("user_requested_stop".into());
+                run.reason = run.pause_reason.clone();
+            }
             put_run(c, &run)?;
             emit(c, run.session_id, Event::RunChanged(run.clone()), now)?;
             Ok(CommandResult::Run(run))
@@ -330,7 +335,16 @@ fn apply_with_waiting(
             // The pause request can commit after an executor's last check but
             // before completion. Preserve the user's durable intent atomically.
             let paused_completion = *state == RunState::Completed && run.pause_requested;
-            let state = if paused_completion {
+            let stopped = run.pause_requested
+                && run.pause_reason.as_deref() == Some("user_requested_stop")
+                && matches!(
+                    state,
+                    RunState::Paused
+                        | RunState::Blocked
+                        | RunState::Interrupted
+                        | RunState::Completed
+                );
+            let state = if paused_completion || stopped {
                 RunState::Paused
             } else {
                 *state
@@ -359,7 +373,9 @@ fn apply_with_waiting(
                 run.epoch = increment(run.epoch)?;
             }
             run.state = state;
-            run.reason = if paused_completion {
+            run.reason = if stopped {
+                run.pause_reason.clone()
+            } else if paused_completion {
                 Some("user requested pause".into())
             } else {
                 reason.clone()
@@ -396,6 +412,7 @@ fn apply_with_waiting(
             run.state = RunState::Running;
             run.reason = None;
             run.pause_requested = false;
+            run.pause_reason = None;
             put_run(c, &run)?;
             emit(c, run.session_id, Event::RunChanged(run.clone()), now)?;
             Ok(CommandResult::Run(run))

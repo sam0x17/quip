@@ -1,0 +1,450 @@
+//! Persisted, externally managed execution configuration. Changing this file
+//! changes desired configuration; activation is recorded separately at startup.
+
+mod filesystem;
+mod store;
+pub use store::SettingsStore;
+
+use crate::ExecutionConfig;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{fmt, path::PathBuf};
+use strapon_models::EndpointConfig;
+use strapon_types::{DaemonIdentity, TimestampMs};
+
+pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
+pub const MAX_SETTINGS_BYTES: usize = 256 * 1024;
+/// Interim preview ceiling; larger custom prompts are rejected before saving.
+// Interim preview limit. TODO: restore qwen-pi's 1 MiB prompt capacity with
+// blob-backed system sections that preserve compaction and replay before
+// settings migration is complete. Oversized imports must fail, never truncate.
+pub const MAX_SYSTEM_PROMPT_BYTES: usize = 64 * 1024;
+
+pub type SettingsResult<T> = Result<T, SettingsError>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum SettingsError {
+    #[error("settings file is absent; initialize settings explicitly")]
+    Missing,
+    #[error("settings already exist")]
+    AlreadyExists,
+    #[error("settings changed since they were read; reload before updating")]
+    Conflict,
+    #[error("settings schema {0} is unsupported")]
+    UnsupportedVersion(u32),
+    #[error("invalid settings: {0}")]
+    Invalid(&'static str),
+    #[error("model credential: {0}")]
+    Credential(&'static str),
+    #[error("settings filesystem operation failed: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    pub schema_version: u32,
+    pub revision: u64,
+    pub execution: ExecutionSettings,
+    #[serde(default)]
+    pub system_prompt: String,
+    #[serde(default)]
+    pub skills: SkillPreferences,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            schema_version: SETTINGS_SCHEMA_VERSION,
+            revision: 0,
+            execution: ExecutionSettings::JournalOnly,
+            system_prompt: String::new(),
+            skills: SkillPreferences::default(),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ExecutionSettings {
+    JournalOnly,
+    ExternalQwen(ExternalQwenSettings),
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ExternalQwenSettings {
+    pub endpoint: String,
+    pub tokenizer_endpoint: Option<String>,
+    pub model: String,
+    pub context_tokens: u64,
+    pub output_tokens: u32,
+    pub auth: Option<AuthReference>,
+    pub inference_slots: usize,
+    pub max_active_runs: usize,
+    pub replay_thinking: bool,
+}
+
+impl Default for ExternalQwenSettings {
+    fn default() -> Self {
+        Self {
+            endpoint: "http://127.0.0.1:8000/v1/chat/completions".into(),
+            tokenizer_endpoint: None,
+            model: "local-qwen4".into(),
+            context_tokens: 1_048_576,
+            output_tokens: 32_768,
+            auth: None,
+            inference_slots: 1,
+            max_active_runs: 64,
+            replay_thinking: true,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AuthReference {
+    Environment { name: String },
+    File { path: PathBuf },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CredentialMode {
+    Foreground,
+    Service,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct SkillPreferences {
+    pub enabled: bool,
+    pub codex: bool,
+    pub claude: bool,
+    pub claude_plugins: bool,
+    pub additional_dirs: Vec<PathBuf>,
+    pub disabled_skills: Vec<String>,
+}
+
+impl Default for SkillPreferences {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            codex: true,
+            claude: true,
+            claude_plugins: true,
+            additional_dirs: Vec::new(),
+            disabled_skills: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SettingsStamp {
+    pub revision: u64,
+    pub digest: String,
+}
+
+#[derive(Clone)]
+pub struct SettingsSnapshot {
+    pub settings: Settings,
+    pub stamp: SettingsStamp,
+    /// Exact desired document, including comments. Treat as private user data.
+    pub toml: String,
+    pub(crate) origin: PathBuf,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AppliedSettings {
+    pub application: String,
+    pub schema_version: u32,
+    pub state_dir: PathBuf,
+    pub config_dir: PathBuf,
+    pub daemon: DaemonIdentity,
+    pub captured: Option<SettingsStamp>,
+    pub effective_digest: String,
+    pub has_overrides: bool,
+    pub applied_at_ms: TimestampMs,
+}
+
+impl Settings {
+    pub fn from_toml(document: &str) -> SettingsResult<Self> {
+        if document.len() > MAX_SETTINGS_BYTES {
+            return Err(SettingsError::Invalid("document exceeds the byte limit"));
+        }
+        // Look at the version before deserializing the rest. Parser errors can
+        // quote secrets from their input, so never expose their Display/Debug.
+        let parsed: toml_edit::DocumentMut = document
+            .parse()
+            .map_err(|_| SettingsError::Invalid("malformed TOML document"))?;
+        let version = parsed
+            .get("schema_version")
+            .and_then(toml_edit::Item::as_integer)
+            .and_then(|version| u32::try_from(version).ok())
+            .ok_or(SettingsError::Invalid("schema_version is required"))?;
+        if version != SETTINGS_SCHEMA_VERSION {
+            return Err(SettingsError::UnsupportedVersion(version));
+        }
+        let settings: Self = toml_edit::de::from_str(document)
+            .map_err(|_| SettingsError::Invalid("unknown fields or invalid field types"))?;
+        settings.validate()?;
+        Ok(settings)
+    }
+
+    pub fn to_toml(&self) -> SettingsResult<String> {
+        self.validate()?;
+        let document = toml_edit::ser::to_string_pretty(self)
+            .map_err(|_| SettingsError::Invalid("settings cannot be encoded"))?;
+        if document.len() > MAX_SETTINGS_BYTES {
+            return Err(SettingsError::Invalid(
+                "encoded document exceeds the byte limit",
+            ));
+        }
+        Ok(document)
+    }
+
+    /// Validation does not read credentials, skill bodies, or contact a model.
+    pub fn validate(&self) -> SettingsResult<()> {
+        if self.schema_version != SETTINGS_SCHEMA_VERSION {
+            return Err(SettingsError::UnsupportedVersion(self.schema_version));
+        }
+        if self.revision > i64::MAX as u64 {
+            return Err(SettingsError::Invalid(
+                "revision exceeds the supported range",
+            ));
+        }
+        if self.system_prompt.len() > MAX_SYSTEM_PROMPT_BYTES || self.system_prompt.contains('\0') {
+            return Err(SettingsError::Invalid(
+                "custom prompt exceeds its limit or contains NUL",
+            ));
+        }
+        if self.skills.additional_dirs.len() > 128 || self.skills.disabled_skills.len() > 1024 {
+            return Err(SettingsError::Invalid(
+                "skill preferences exceed their item limit",
+            ));
+        }
+        for path in &self.skills.additional_dirs {
+            let text = path
+                .to_str()
+                .ok_or(SettingsError::Invalid("skill paths must be UTF-8"))?;
+            if text.len() > 4096
+                || text.contains('\0')
+                || !(path.is_absolute() || text.starts_with("~/"))
+            {
+                return Err(SettingsError::Invalid(
+                    "skill directories require absolute or home-relative paths",
+                ));
+            }
+        }
+        for name in &self.skills.disabled_skills {
+            if name.is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
+                return Err(SettingsError::Invalid(
+                    "disabled skill names must be nonempty and bounded",
+                ));
+            }
+        }
+        if let ExecutionSettings::ExternalQwen(external) = &self.execution {
+            external.endpoint_config()?;
+            if external.model.is_empty()
+                || external.model.len() > 1024
+                || external.model.chars().any(char::is_control)
+            {
+                return Err(SettingsError::Invalid(
+                    "model name must be nonempty and bounded",
+                ));
+            }
+            if !(1..=64).contains(&external.inference_slots)
+                || !(1..=64).contains(&external.max_active_runs)
+            {
+                return Err(SettingsError::Invalid(
+                    "inference slots and active-run limits must be between 1 and 64",
+                ));
+            }
+            strapon_agent::compaction::CompactionPolicy::for_capacity(
+                external.context_tokens,
+                u64::from(external.output_tokens),
+            )
+            .map_err(|_| SettingsError::Invalid("context and output capacity are inconsistent"))?;
+            if external.context_tokens > i64::MAX as u64 {
+                return Err(SettingsError::Invalid(
+                    "context capacity exceeds the supported range",
+                ));
+            }
+            if let Some(auth) = &external.auth {
+                auth.validate()?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn execution_config(
+        &self,
+        exec_helper: PathBuf,
+        mode: CredentialMode,
+    ) -> SettingsResult<Option<ExecutionConfig>> {
+        self.execution_config_with_environment(exec_helper, mode, |name| std::env::var(name).ok())
+    }
+
+    /// Embedders can provide an explicit foreground credential environment.
+    /// Service mode rejects environment references regardless of this lookup.
+    pub fn execution_config_with_environment(
+        &self,
+        exec_helper: PathBuf,
+        mode: CredentialMode,
+        lookup: impl FnOnce(&str) -> Option<String>,
+    ) -> SettingsResult<Option<ExecutionConfig>> {
+        self.validate()?;
+        let ExecutionSettings::ExternalQwen(external) = &self.execution else {
+            return Ok(None);
+        };
+        let mut endpoint = external.endpoint_config()?;
+        if let Some(auth) = &external.auth {
+            endpoint = endpoint.with_api_key(auth.resolve(mode, lookup)?);
+        }
+        if !exec_helper.is_absolute() || !exec_helper.is_file() {
+            return Err(SettingsError::Invalid(
+                "execution helper must be an existing absolute file",
+            ));
+        }
+        let mut config = ExecutionConfig::qwen_with_endpoint(
+            endpoint,
+            &external.model,
+            exec_helper,
+            external.context_tokens,
+            external.output_tokens,
+        )
+        .map_err(|_| SettingsError::Invalid("execution configuration could not be constructed"))?;
+        config.custom_system_prompt = self.system_prompt.clone();
+        config.inference_slots = external.inference_slots;
+        config.max_active_runs = external.max_active_runs;
+        config.request_options.replay_thinking = external.replay_thinking;
+        config.policy.replay_thinking = external.replay_thinking;
+        config.skill_settings = strapon_tools::skills::SkillSettings {
+            enabled: self.skills.enabled,
+            codex: self.skills.codex,
+            claude: self.skills.claude,
+            claude_plugins: self.skills.claude_plugins,
+            additional_dirs: self.skills.additional_dirs.clone(),
+            disabled_skills: self.skills.disabled_skills.clone(),
+        };
+        Ok(Some(config))
+    }
+}
+
+impl ExternalQwenSettings {
+    fn endpoint_config(&self) -> SettingsResult<EndpointConfig> {
+        let mut endpoint = EndpointConfig::new(&self.endpoint)
+            .map_err(|_| SettingsError::Invalid("invalid chat endpoint"))?;
+        if let Some(tokenizer) = &self.tokenizer_endpoint {
+            endpoint = endpoint
+                .with_tokenizer_endpoint(tokenizer)
+                .map_err(|_| SettingsError::Invalid("invalid tokenizer endpoint"))?;
+        }
+        Ok(endpoint)
+    }
+}
+
+impl AuthReference {
+    fn validate(&self) -> SettingsResult<()> {
+        match self {
+            Self::Environment { name } => {
+                if name.is_empty()
+                    || name.len() > 128
+                    || !name.bytes().enumerate().all(|(index, byte)| {
+                        byte == b'_'
+                            || byte.is_ascii_alphabetic()
+                            || (index != 0 && byte.is_ascii_digit())
+                    })
+                {
+                    return Err(SettingsError::Credential("invalid environment reference"));
+                }
+            }
+            Self::File { path } => {
+                if !path.is_absolute() || path.as_os_str().len() > 4096 {
+                    return Err(SettingsError::Credential(
+                        "credential file requires a bounded absolute path",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+    fn resolve(
+        &self,
+        mode: CredentialMode,
+        lookup: impl FnOnce(&str) -> Option<String>,
+    ) -> SettingsResult<String> {
+        let value = match self {
+            Self::Environment { .. } if mode == CredentialMode::Service => {
+                return Err(SettingsError::Credential(
+                    "environment references are foreground-only; configure a private credential file for a service",
+                ));
+            }
+            Self::Environment { name } => lookup(name).ok_or(SettingsError::Credential(
+                "configured environment credential is missing or not UTF-8",
+            ))?,
+            Self::File { path } => filesystem::credential(path)?,
+        };
+        if value.is_empty() || value.len() > 8192 || value.chars().any(char::is_control) {
+            return Err(SettingsError::Credential(
+                "credential must be nonempty, bounded, and contain no control characters",
+            ));
+        }
+        Ok(value)
+    }
+}
+
+impl fmt::Debug for Settings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Settings")
+            .field("schema_version", &self.schema_version)
+            .field("revision", &self.revision)
+            .field("execution", &self.execution)
+            .field("system_prompt", &"[redacted]")
+            .field("skills", &"[configured]")
+            .finish()
+    }
+}
+impl fmt::Debug for ExecutionSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::JournalOnly => "JournalOnly",
+            Self::ExternalQwen(_) => "ExternalQwen([redacted])",
+        })
+    }
+}
+impl fmt::Debug for ExternalQwenSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ExternalQwenSettings([redacted])")
+    }
+}
+impl fmt::Debug for AuthReference {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Environment { .. } => "Environment([redacted])",
+            Self::File { .. } => "File([redacted])",
+        })
+    }
+}
+impl fmt::Debug for SettingsSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SettingsSnapshot")
+            .field("stamp", &self.stamp)
+            .field("settings", &self.settings)
+            .finish_non_exhaustive()
+    }
+}
+
+fn digest(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+fn valid_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}

@@ -4,7 +4,9 @@
 compile_error!("strapon-runtime currently supports macOS and Linux");
 
 mod environment;
+#[cfg(any(feature = "client", test))]
 mod framing;
+mod lifecycle;
 mod paths;
 
 #[cfg(feature = "client")]
@@ -20,6 +22,10 @@ mod preparation;
 #[cfg(feature = "server")]
 mod server;
 #[cfg(feature = "server")]
+pub mod service;
+#[cfg(feature = "server")]
+pub mod settings;
+#[cfg(feature = "server")]
 mod state;
 
 #[cfg(feature = "client")]
@@ -27,9 +33,18 @@ pub use client::{Client, proxy_rpc};
 pub use environment::EnvironmentStore;
 #[cfg(feature = "server")]
 pub use execution::ExecutionConfig;
+pub use lifecycle::read_shutdown_receipt;
+#[cfg(feature = "client")]
+pub use lifecycle::{abort_shutdown, commit_shutdown, lifecycle_status, prepare_shutdown};
 pub use paths::RuntimePaths;
 #[cfg(feature = "server")]
-pub use server::{serve, serve_with_executor};
+pub use server::{ReadyCallback, ServeOptions, serve, serve_with_executor, serve_with_options};
+#[cfg(feature = "server")]
+pub use settings::{
+    AppliedSettings, AuthReference, CredentialMode, ExecutionSettings, ExternalQwenSettings,
+    MAX_SETTINGS_BYTES, MAX_SYSTEM_PROMPT_BYTES, Settings, SettingsError, SettingsResult,
+    SettingsSnapshot, SettingsStamp, SettingsStore, SkillPreferences,
+};
 #[cfg(feature = "server")]
 pub use state::StateGuard;
 

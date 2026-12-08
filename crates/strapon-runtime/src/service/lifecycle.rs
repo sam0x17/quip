@@ -1,0 +1,493 @@
+use super::*;
+use std::{future::Future, pin::Pin};
+
+pub type LifecycleFuture<'a, T> = Pin<Box<dyn Future<Output = ServiceResult<T>> + Send + 'a>>;
+
+/// Transport injection keeps service-manager and shutdown failure tests isolated.
+pub trait LifecycleControl: Send + Sync {
+    fn inspect(&self) -> LifecycleFuture<'_, Option<LifecycleStatus>>;
+    fn prepare<'a>(&'a self, ticket: &'a ShutdownTicket) -> LifecycleFuture<'a, LifecycleStatus>;
+    fn commit<'a>(&'a self, ticket: &'a ShutdownTicket) -> LifecycleFuture<'a, LifecycleStatus>;
+    fn abort<'a>(&'a self, ticket: &'a ShutdownTicket) -> LifecycleFuture<'a, LifecycleStatus>;
+    fn receipt<'a>(
+        &'a self,
+        ticket: &'a ShutdownTicket,
+    ) -> LifecycleFuture<'a, Option<ShutdownOperation>>;
+}
+
+pub(super) struct SocketLifecycle {
+    paths: RuntimePaths,
+}
+impl SocketLifecycle {
+    pub fn new(paths: RuntimePaths) -> Self {
+        Self { paths }
+    }
+    async fn request(&self, command: LifecycleCommand) -> ServiceResult<LifecycleStatus> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut client = crate::Client::connect(&self.paths)
+                .await
+                .map_err(lifecycle_error)?;
+            match client
+                .request(ClientAction::Lifecycle(command))
+                .await
+                .map_err(lifecycle_error)?
+            {
+                ServerResult::Lifecycle(status) => Ok(status),
+                _ => Err(ServiceError::Lifecycle(
+                    "unexpected daemon lifecycle response".into(),
+                )),
+            }
+        })
+        .await
+        .map_err(|_| ServiceError::Lifecycle("daemon lifecycle request timed out".into()))?
+    }
+}
+impl LifecycleControl for SocketLifecycle {
+    fn inspect(&self) -> LifecycleFuture<'_, Option<LifecycleStatus>> {
+        Box::pin(async move {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let mut client = match crate::Client::connect(&self.paths).await {
+                    Ok(client) => client,
+                    Err(crate::RuntimeError::Io(error))
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                        ) =>
+                    {
+                        return Ok(None);
+                    }
+                    Err(error) => return Err(lifecycle_error(error)),
+                };
+                crate::lifecycle_status(&mut client)
+                    .await
+                    .map(Some)
+                    .map_err(lifecycle_error)
+            })
+            .await
+            .map_err(|_| ServiceError::Lifecycle("daemon inspection timed out".into()))?
+        })
+    }
+    fn prepare<'a>(&'a self, ticket: &'a ShutdownTicket) -> LifecycleFuture<'a, LifecycleStatus> {
+        Box::pin(self.request(LifecycleCommand::Prepare {
+            ticket: ticket.clone(),
+        }))
+    }
+    fn commit<'a>(&'a self, ticket: &'a ShutdownTicket) -> LifecycleFuture<'a, LifecycleStatus> {
+        Box::pin(self.request(LifecycleCommand::Commit {
+            ticket: ticket.clone(),
+        }))
+    }
+    fn abort<'a>(&'a self, ticket: &'a ShutdownTicket) -> LifecycleFuture<'a, LifecycleStatus> {
+        Box::pin(self.request(LifecycleCommand::Abort {
+            ticket: ticket.clone(),
+        }))
+    }
+    fn receipt<'a>(
+        &'a self,
+        ticket: &'a ShutdownTicket,
+    ) -> LifecycleFuture<'a, Option<ShutdownOperation>> {
+        Box::pin(async move {
+            crate::read_shutdown_receipt(&self.paths, ticket).map_err(lifecycle_error)
+        })
+    }
+}
+fn lifecycle_error(error: crate::RuntimeError) -> ServiceError {
+    ServiceError::Lifecycle(error.to_string())
+}
+const OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+impl ServiceManager {
+    pub(super) async fn start_inner(
+        &self,
+        layout: &Layout,
+        manifest: &mut Manifest,
+    ) -> ServiceResult<ServiceStatus> {
+        ownership::check_registration(layout, manifest)?;
+        if manifest
+            .pending
+            .as_deref()
+            .is_some_and(|pending| pending != "starting")
+        {
+            return Err(ServiceError::Degraded(
+                "complete or roll back the pending service operation before starting".into(),
+            ));
+        }
+        let view = self.inspect_manager(layout, Some(manifest)).await?;
+        if let Some(status) = self.live(layout, Some(manifest)).await? {
+            require_manager_pid(&view, &status.identity)?;
+            if !status.admission_open || manifest.current.inhibited {
+                return Err(ServiceError::Busy(
+                    "owned daemon has a pending shutdown; finish stop before start".into(),
+                ));
+            }
+            manifest.pending = None;
+            manifest.operation_before = None;
+            ownership::save(layout, manifest)?;
+            return self.status_from(layout, manifest).await;
+        }
+        if view.state == ManagerState::Running && manifest.pending.is_none() {
+            return Err(ServiceError::Degraded(
+                "manager process is live but daemon identity is unavailable".into(),
+            ));
+        }
+        let before = manifest
+            .operation_before
+            .clone()
+            .unwrap_or_else(|| manifest.current.clone());
+        manifest.operation_before = Some(before.clone());
+        manifest.current.enabled = true;
+        manifest.current.inhibited = false;
+        manifest.pending = Some("starting".into());
+        ownership::save(layout, manifest)?;
+        let result = async {
+            self.enable_manager(layout, manifest).await?;
+            self.activate_manager(layout, manifest).await?;
+            let deadline = tokio::time::Instant::now() + OPERATION_TIMEOUT;
+            loop {
+                if let Some(status) = self.live(layout, Some(manifest)).await? {
+                    if !status.admission_open {
+                        return Err(ServiceError::Lifecycle(
+                            "started daemon has closed admission".into(),
+                        ));
+                    }
+                    match self.inspect_manager(layout, Some(manifest)).await {
+                        Ok(view) if view.state == ManagerState::Running => {
+                            require_manager_pid(&view, &status.identity)?;
+                            manifest.pending = None;
+                            manifest.operation_before = None;
+                            ownership::save(layout, manifest)?;
+                            return self.status_from(layout, manifest).await;
+                        }
+                        Ok(_) | Err(ServiceError::ManagerTransition(_)) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(ServiceError::Lifecycle(
+                        "started daemon did not become ready".into(),
+                    ));
+                }
+                tokio::time::sleep(POLL_INTERVAL).await;
+            }
+        }
+        .await;
+        match result {
+            Ok(status) => Ok(status),
+            Err(error) => {
+                // Persist the failed activation before disabling restart. If a
+                // daemon did start, ordinary lifecycle shutdown must drain it.
+                manifest.current.enabled = false;
+                manifest.current.inhibited = true;
+                manifest.pending = Some("start_failed".into());
+                if let Err(rollback) = ownership::save(layout, manifest) {
+                    return Err(ServiceError::Degraded(format!(
+                        "start failed ({error}); inhibition could not be saved ({rollback})"
+                    )));
+                }
+                let rollback = async {
+                    self.disable_manager(layout).await?;
+                    self.stop_inner(layout, manifest, false).await?;
+                    manifest.current = before;
+                    manifest.pending = None;
+                    manifest.operation_before = None;
+                    ownership::save(layout, manifest)?;
+                    if manifest.current.enabled {
+                        self.enable_manager(layout, manifest).await?;
+                    }
+                    Ok::<_, ServiceError>(())
+                }
+                .await;
+                match rollback {
+                    Ok(()) => Err(error),
+                    Err(rollback) => Err(ServiceError::Degraded(format!(
+                        "start failed ({error}); activation rollback incomplete ({rollback})"
+                    ))),
+                }
+            }
+        }
+    }
+
+    pub(super) async fn stop_inner(
+        &self,
+        layout: &Layout,
+        manifest: &mut Manifest,
+        force: bool,
+    ) -> ServiceResult<ServiceStatus> {
+        ownership::check_registration(layout, manifest)?;
+        if manifest.pending.as_deref().is_some_and(|pending| {
+            !matches!(
+                pending,
+                "stopping" | "committing_stop" | "restoring_stop" | "start_failed" | "starting"
+            )
+        }) {
+            return Err(ServiceError::Degraded(
+                "roll back the pending installation before stopping".into(),
+            ));
+        }
+        let control = self
+            .lifecycle
+            .as_ref()
+            .ok_or_else(|| ServiceError::Lifecycle("lifecycle transport is unavailable".into()))?;
+        if let Some(ticket) = manifest.shutdown_ticket.clone()
+            && control.receipt(&ticket).await?.is_some_and(|receipt| {
+                receipt.ticket == ticket && receipt.phase == ShutdownPhase::Stopped
+            })
+        {
+            if !manifest.current.inhibited || manifest.current.enabled {
+                return Err(ServiceError::Degraded(
+                    "stopped receipt has no durable inhibition".into(),
+                ));
+            }
+            return self.finish_stop(layout, manifest, &ticket).await;
+        }
+        let live = self.live(layout, Some(manifest)).await?;
+        let view = self.inspect_manager(layout, Some(manifest)).await?;
+        let Some(live) = live else {
+            if manifest.shutdown_ticket.is_some() {
+                return Err(ServiceError::Degraded("shutdown outcome lacks its durable stopped receipt; inspect the installation, then roll back offline to recover".into()));
+            }
+            if view.state == ManagerState::Running {
+                return Err(ServiceError::Degraded(
+                    "manager process is live but daemon identity is unavailable".into(),
+                ));
+            }
+            // Own the offline state throughout inhibition and manager unload.
+            // A child that passed an earlier check cannot race into admission.
+            let _offline = crate::StateGuard::acquire(&self.spec.paths)
+                .map_err(|error| ServiceError::Busy(error.to_string()))?;
+            manifest.operation_before = Some(manifest.current.clone());
+            manifest.current.inhibited = true;
+            manifest.current.enabled = false;
+            manifest.pending = Some("stopping".into());
+            ownership::save(layout, manifest)?;
+            self.disable_manager(layout).await?;
+            self.unload_manager(layout, manifest).await?;
+            manifest.pending = None;
+            manifest.operation_before = None;
+            ownership::save(layout, manifest)?;
+            return self.status_from(layout, manifest).await;
+        };
+        require_manager_pid(&view, &live.identity)?;
+        let ticket = match &manifest.shutdown_ticket {
+            Some(ticket) if ticket.instance_id == live.identity.instance_id => ticket.clone(),
+            Some(_) => {
+                return Err(ServiceError::Ownership(
+                    "pending shutdown belongs to a different daemon incarnation".into(),
+                ));
+            }
+            None => ShutdownTicket::new(&live, force),
+        };
+        if manifest.shutdown_ticket.is_none() {
+            manifest.operation_before = Some(manifest.current.clone());
+            manifest.pending = Some("stopping".into());
+            manifest.shutdown_ticket = Some(ticket.clone());
+            ownership::save(layout, manifest)?;
+        }
+        let preparation = async {
+            let mut status = control.prepare(&ticket).await?;
+            let deadline = tokio::time::Instant::now() + OPERATION_TIMEOUT;
+            loop {
+                let phase = exact_phase(&status, &ticket)?;
+                match phase {
+                    ShutdownPhase::Prepared | ShutdownPhase::Committed => return Ok(phase),
+                    // Only commit happens after durable inhibition. The daemon
+                    // permits an exact commit retry when receipt fsync failed.
+                    ShutdownPhase::Failed
+                        if manifest.pending.as_deref() == Some("committing_stop") =>
+                    {
+                        return Ok(phase);
+                    }
+                    ShutdownPhase::Draining => {}
+                    ShutdownPhase::Refused => {
+                        return Err(ServiceError::Busy(
+                            "active work prevents ordinary stop; use --force to pause it".into(),
+                        ));
+                    }
+                    _ => {
+                        return Err(ServiceError::Lifecycle(
+                            "daemon could not prepare shutdown".into(),
+                        ));
+                    }
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(ServiceError::Lifecycle(
+                        "shutdown preparation timed out".into(),
+                    ));
+                }
+                tokio::time::sleep(POLL_INTERVAL).await;
+                status = self.live(layout, Some(manifest)).await?.ok_or_else(|| {
+                    ServiceError::Lifecycle("daemon disappeared during shutdown preparation".into())
+                })?;
+            }
+        }
+        .await;
+        let phase = match preparation {
+            Ok(phase) => phase,
+            Err(error) => return self.abort_stop(layout, manifest, &ticket, error).await,
+        };
+        if phase == ShutdownPhase::Prepared {
+            manifest.current.inhibited = true;
+            manifest.current.enabled = false;
+            if let Err(error) = ownership::save(layout, manifest) {
+                return self.abort_stop(layout, manifest, &ticket, error).await;
+            }
+            if let Err(error) = self.disable_manager(layout).await {
+                return self.abort_stop(layout, manifest, &ticket, error).await;
+            }
+            manifest.pending = Some("committing_stop".into());
+            if let Err(error) = ownership::save(layout, manifest) {
+                return self.abort_stop(layout, manifest, &ticket, error).await;
+            }
+        } else if !manifest.current.inhibited
+            || manifest.current.enabled
+            || manifest.pending.as_deref() != Some("committing_stop")
+        {
+            return Err(ServiceError::Degraded(
+                "committed shutdown has no durable inhibition".into(),
+            ));
+        }
+        // Commit may be applied even when its reply is lost. Never abort or
+        // unload based on EOF; only the exact stopped receipt permits cleanup.
+        let commit = control.commit(&ticket).await;
+        if let Ok(status) = &commit
+            && !matches!(
+                exact_phase(status, &ticket)?,
+                ShutdownPhase::Committed | ShutdownPhase::Stopped
+            )
+        {
+            return Err(ServiceError::Degraded(
+                "shutdown commit was not acknowledged; retry stop with the same stored ticket"
+                    .into(),
+            ));
+        }
+        let deadline = tokio::time::Instant::now() + OPERATION_TIMEOUT;
+        loop {
+            if control.receipt(&ticket).await?.is_some_and(|receipt| {
+                receipt.ticket == ticket && receipt.phase == ShutdownPhase::Stopped
+            }) {
+                return self.finish_stop(layout, manifest, &ticket).await;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(ServiceError::Degraded(format!(
+                    "shutdown stopped receipt not observed; retry stop to recover{}",
+                    if commit.is_err() {
+                        " after lost commit reply"
+                    } else {
+                        ""
+                    }
+                )));
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    }
+
+    async fn abort_stop(
+        &self,
+        layout: &Layout,
+        manifest: &mut Manifest,
+        ticket: &ShutdownTicket,
+        error: ServiceError,
+    ) -> ServiceResult<ServiceStatus> {
+        let control = self.lifecycle.as_ref().expect("stop checked transport");
+        let result = async {
+            let status = control.abort(ticket).await?;
+            if exact_phase(&status, ticket)? != ShutdownPhase::Aborted || !status.admission_open {
+                return Err(ServiceError::Lifecycle(
+                    "daemon did not reopen admission after abort".into(),
+                ));
+            }
+            let before = manifest.operation_before.clone().ok_or_else(|| {
+                ServiceError::Degraded("missing pre-shutdown service flags".into())
+            })?;
+            manifest.current = before;
+            // If restoring the manager flags fails or the controller exits,
+            // another stop invocation uses this same abort and flags.
+            manifest.pending = Some("restoring_stop".into());
+            ownership::save(layout, manifest)?;
+            if manifest.current.enabled {
+                self.enable_manager(layout, manifest).await?;
+            } else {
+                self.disable_manager(layout).await?;
+            }
+            manifest.shutdown_ticket = None;
+            manifest.pending = None;
+            manifest.operation_before = None;
+            ownership::save(layout, manifest)?;
+            Ok::<_, ServiceError>(())
+        }
+        .await;
+        match result {
+            Ok(()) => Err(error),
+            Err(abort) => Err(ServiceError::Degraded(format!(
+                "stop failed ({error}); abort or restart-policy restoration failed ({abort}); admission or manager state requires inspection"
+            ))),
+        }
+    }
+
+    async fn finish_stop(
+        &self,
+        layout: &Layout,
+        manifest: &mut Manifest,
+        ticket: &ShutdownTicket,
+    ) -> ServiceResult<ServiceStatus> {
+        let deadline = tokio::time::Instant::now() + OPERATION_TIMEOUT;
+        let _offline = loop {
+            if let Some(live) = self.live(layout, Some(manifest)).await?
+                && live.identity.instance_id != ticket.instance_id
+            {
+                return Err(ServiceError::Ownership(
+                    "a replacement daemon appeared before service unload".into(),
+                ));
+            }
+            match crate::StateGuard::acquire(&self.spec.paths) {
+                Ok(guard) => break guard,
+                Err(error) if tokio::time::Instant::now() >= deadline => {
+                    return Err(ServiceError::Busy(format!(
+                        "stopped daemon has not released state ownership: {error}"
+                    )));
+                }
+                Err(_) => tokio::time::sleep(POLL_INTERVAL).await,
+            }
+        };
+        manifest.current.inhibited = true;
+        manifest.current.enabled = false;
+        ownership::save(layout, manifest)?;
+        self.disable_manager(layout).await?;
+        // launchd/systemd can retain the exited PID briefly after state release.
+        loop {
+            match self.inspect_manager(layout, Some(manifest)).await {
+                Ok(view) if view.state != ManagerState::Running => break,
+                Ok(_) | Err(ServiceError::ManagerTransition(_)) => {}
+                Err(error) => return Err(error),
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(ServiceError::Degraded(
+                    "manager still reports a process after daemon stopped".into(),
+                ));
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+        self.unload_manager(layout, manifest).await?;
+        manifest.shutdown_ticket = None;
+        manifest.pending = None;
+        manifest.operation_before = None;
+        ownership::save(layout, manifest)?;
+        self.status_from(layout, manifest).await
+    }
+}
+
+fn exact_phase(status: &LifecycleStatus, ticket: &ShutdownTicket) -> ServiceResult<ShutdownPhase> {
+    status
+        .operation
+        .as_ref()
+        .filter(|operation| {
+            operation.ticket == *ticket && status.identity.instance_id == ticket.instance_id
+        })
+        .map(|operation| operation.phase)
+        .ok_or_else(|| {
+            ServiceError::Ownership(
+                "lifecycle response belongs to another shutdown operation".into(),
+            )
+        })
+}

@@ -85,6 +85,7 @@ fn pause_keeps_cleanup_authority_and_wins_the_completion_race() {
     assert_eq!(accepted.disposition, CommandDisposition::Applied);
     let pausing = run(accepted.outcome.result.clone());
     assert!(pausing.pause_requested);
+    assert_eq!(pausing.pause_reason, None);
     assert_eq!(pausing.epoch, owned.epoch);
     assert_eq!(pausing.state, RunState::Running);
     assert!(matches!(
@@ -235,6 +236,13 @@ fn waiting_pause_survives_recovery_and_old_records_default_to_no_request() {
     let (directory, mut store, owned) = fixture();
     let old_record = serde_json::to_value(&owned).unwrap();
     assert!(old_record.get("pause_requested").is_none());
+    assert!(old_record.get("pause_reason").is_none());
+    assert_eq!(
+        serde_json::from_value::<Run>(old_record.clone())
+            .unwrap()
+            .pause_reason,
+        None
+    );
     assert!(
         !serde_json::from_value::<Run>(old_record)
             .unwrap()
@@ -398,4 +406,238 @@ fn pause_rejects_first_process_binding_but_allows_recording_cleanup() {
     );
     assert_eq!(store.get_tool(bound).unwrap().state, ToolState::Settled);
     assert_eq!(store.get_tool(unbound).unwrap().state, ToolState::Settled);
+}
+
+#[test]
+fn stop_intent_preserves_cleanup_and_receipt_replay_cannot_pause_a_resumed_epoch() {
+    let (_directory, mut store, owned) = fixture();
+    let tool = prepare(&mut store, &owned, true);
+    let request = CommandRequest::new(Command::RequestRunStopPause {
+        lease: owned.lease(),
+    });
+    let accepted = store.execute_with_disposition(&request, 11).unwrap();
+    assert_eq!(accepted.disposition, CommandDisposition::Applied);
+    let pausing = run(accepted.outcome.result.clone());
+    assert_eq!(pausing.state, RunState::Running);
+    assert_eq!(pausing.epoch, owned.epoch);
+    assert!(pausing.pause_requested);
+    assert_eq!(pausing.pause_reason.as_deref(), Some("user_requested_stop"));
+    assert_eq!(pausing.reason, pausing.pause_reason);
+
+    // An ordinary pause arriving during shutdown must not erase stop provenance.
+    execute(
+        &mut store,
+        Command::RequestRunPause {
+            lease: owned.lease(),
+        },
+    );
+    execute(
+        &mut store,
+        Command::SettleTool {
+            lease: owned.lease(),
+            id: tool,
+            outcome: outcome(),
+        },
+    );
+    let paused = run(execute(
+        &mut store,
+        Command::SetRunState {
+            lease: owned.lease(),
+            state: RunState::Completed,
+            reason: None,
+        },
+    ));
+    assert_eq!(paused.state, RunState::Paused);
+    assert_eq!(paused.reason.as_deref(), Some("user_requested_stop"));
+    let resumed = run(execute(
+        &mut store,
+        Command::ResumeRun {
+            run_id: owned.id,
+            expected_epoch: paused.epoch,
+        },
+    ));
+    assert!(!resumed.pause_requested);
+    assert_eq!(resumed.pause_reason, None);
+    assert_eq!(resumed.reason, None);
+    let sequence = store.last_event_sequence().unwrap();
+    let replay = store.execute_with_disposition(&request, 99).unwrap();
+    assert_eq!(replay.disposition, CommandDisposition::Replayed);
+    assert_eq!(replay.outcome, accepted.outcome);
+    assert_eq!(store.get_run(owned.id).unwrap(), resumed);
+    assert_eq!(store.last_event_sequence().unwrap(), sequence);
+    assert!(matches!(
+        store.execute(
+            &CommandRequest::new(Command::RequestRunStopPause {
+                lease: owned.lease()
+            }),
+            100
+        ),
+        Err(StoreError::Conflict(_))
+    ));
+}
+
+#[test]
+fn explicit_stop_wins_cleanup_state_races_without_hiding_unknown_effects() {
+    for initial in [RunState::Running, RunState::Waiting] {
+        for cleanup in [
+            RunState::Paused,
+            RunState::Blocked,
+            RunState::Interrupted,
+            RunState::Completed,
+        ] {
+            let (_directory, mut store, owned) = fixture();
+            let tool = prepare(&mut store, &owned, true);
+            execute(
+                &mut store,
+                Command::SetRunState {
+                    lease: owned.lease(),
+                    state: initial,
+                    reason: None,
+                },
+            );
+            execute(
+                &mut store,
+                Command::RequestRunStopPause {
+                    lease: owned.lease(),
+                },
+            );
+            let paused = run(execute(
+                &mut store,
+                Command::SetRunState {
+                    lease: owned.lease(),
+                    state: cleanup,
+                    reason: Some("executor cleanup reason".into()),
+                },
+            ));
+            assert_eq!(paused.state, RunState::Paused);
+            assert_eq!(paused.reason.as_deref(), Some("user_requested_stop"));
+            assert!(paused.epoch > owned.epoch);
+            assert_eq!(
+                store.get_tool(tool).unwrap().state,
+                ToolState::OutcomeUnknown
+            );
+            assert!(matches!(
+                store.execute(
+                    &CommandRequest::new(Command::ResumeRun {
+                        run_id: owned.id,
+                        expected_epoch: paused.epoch
+                    }),
+                    12
+                ),
+                Err(StoreError::Conflict(_))
+            ));
+        }
+    }
+}
+
+#[test]
+fn stop_reason_survives_recovery_and_unknown_effects_still_require_reconciliation() {
+    let (directory, mut store, owned) = fixture();
+    let started = prepare(&mut store, &owned, true);
+    let prepared = prepare(&mut store, &owned, false);
+    execute(
+        &mut store,
+        Command::SetRunState {
+            lease: owned.lease(),
+            state: RunState::Waiting,
+            reason: None,
+        },
+    );
+    execute(
+        &mut store,
+        Command::RequestRunStopPause {
+            lease: owned.lease(),
+        },
+    );
+    drop(store);
+    let mut store = Store::open(directory.path().join("journal.sqlite3")).unwrap();
+    let recovered = store.recover_interrupted(20).unwrap();
+    assert_eq!(recovered.len(), 1);
+    let paused = &recovered[0];
+    assert_eq!(paused.state, RunState::Paused);
+    assert_eq!(paused.pause_reason.as_deref(), Some("user_requested_stop"));
+    assert_eq!(paused.reason, paused.pause_reason);
+    assert_eq!(
+        store.get_tool(started).unwrap().state,
+        ToolState::OutcomeUnknown
+    );
+    assert_eq!(store.get_tool(prepared).unwrap().state, ToolState::Prepared);
+    assert!(store.recover_interrupted(21).unwrap().is_empty());
+    assert!(
+        store
+            .list_executing_runs(None, MAX_QUERY_ITEMS)
+            .unwrap()
+            .is_empty()
+    );
+    let resume = CommandRequest::new(Command::ResumeRun {
+        run_id: owned.id,
+        expected_epoch: paused.epoch,
+    });
+    assert!(matches!(
+        store.execute(&resume, 22),
+        Err(StoreError::Conflict(_))
+    ));
+    assert!(store.replay_command(&resume).unwrap().is_none());
+    execute(
+        &mut store,
+        Command::ReconcileTool {
+            id: started,
+            outcome: outcome(),
+        },
+    );
+    let resumed = run(store.execute(&resume, 23).unwrap().result);
+    assert_eq!(resumed.state, RunState::Running);
+    assert!(!resumed.pause_requested);
+    assert_eq!(resumed.pause_reason, None);
+}
+
+#[test]
+fn stop_requests_leave_inactive_runs_and_their_reasons_unchanged() {
+    for state in [
+        RunState::Paused,
+        RunState::Blocked,
+        RunState::Interrupted,
+        RunState::Completed,
+        RunState::Cancelled,
+    ] {
+        let (_directory, mut store, owned) = fixture();
+        let inactive = run(execute(
+            &mut store,
+            Command::SetRunState {
+                lease: owned.lease(),
+                state,
+                reason: Some("existing reason".into()),
+            },
+        ));
+        let sequence = store.last_event_sequence().unwrap();
+        let request = CommandRequest::new(Command::RequestRunStopPause {
+            lease: inactive.lease(),
+        });
+        assert!(matches!(
+            store.execute(&request, 12),
+            Err(StoreError::Conflict(_))
+        ));
+        assert_eq!(store.get_run(owned.id).unwrap(), inactive);
+        assert_eq!(store.last_event_sequence().unwrap(), sequence);
+        assert!(store.replay_command(&request).unwrap().is_none());
+    }
+}
+
+#[test]
+fn stop_receipt_failure_rolls_back_both_intent_fields_and_reason() {
+    let (directory, mut store, owned) = fixture();
+    let db = Connection::open(directory.path().join("journal.sqlite3")).unwrap();
+    let request = CommandRequest::new(Command::RequestRunStopPause {
+        lease: owned.lease(),
+    });
+    db.execute_batch(&format!("CREATE TRIGGER reject_stop BEFORE INSERT ON commands WHEN NEW.id = '{}' BEGIN SELECT RAISE(ABORT, 'injected receipt failure'); END;", request.id)).unwrap();
+    let sequence = store.last_event_sequence().unwrap();
+    assert!(store.execute(&request, 11).is_err());
+    assert_eq!(store.get_run(owned.id).unwrap(), owned);
+    assert_eq!(store.last_event_sequence().unwrap(), sequence);
+    assert!(store.replay_command(&request).unwrap().is_none());
+    db.execute_batch("DROP TRIGGER reject_stop").unwrap();
+    let pending = run(store.execute(&request, 12).unwrap().result);
+    assert!(pending.pause_requested);
+    assert_eq!(pending.pause_reason.as_deref(), Some("user_requested_stop"));
 }

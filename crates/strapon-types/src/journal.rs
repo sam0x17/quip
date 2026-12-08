@@ -70,6 +70,9 @@ pub struct Run {
     /// Durable user intent; execution cleanup fences the epoch separately.
     #[serde(default, skip_serializing_if = "is_false")]
     pub pause_requested: bool,
+    /// A deliberate runtime stop keeps its reason through cleanup and recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<String>,
 }
 
 fn is_false(value: &bool) -> bool {

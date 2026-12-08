@@ -18,7 +18,11 @@ The daemon now supervises coding turns through an explicitly configured Qwen end
 
 Bare `strapon` now opens a streaming terminal chat. `strapon resume [ID]` opens a picker or attaches directly; `strapon continue` selects the latest session in the working directory. The UI supports multiline Unicode editing, paste/history, paged transcripts, reasoning/tool toggles, `/rename`, pause/resume, and detach. Reattachment does not resume paused work. Large drafts use bounded blob uploads; command retries retain their IDs and rejected drafts remain editable. The picker uses authoritative active-run state rather than assuming run IDs establish chronology.
 
-Print mode accepts `--print`, `--json`, and piped input. Plain output contains the final assistant text; JSONL separates ephemeral previews from durable events. Ctrl-C records a pause for the accepted execution epoch, while a closed output pipe detaches without stopping the run. The administrative session/run commands, status, events, RPC, and path commands remain available. Endpoint, tokenizer, model/context/output limits, and an authentication environment-variable name are explicit development options. Daemon autostart, managed services, and interactive settings remain unimplemented. Development checks use separate state/config paths and leave the existing qwen-pi installation untouched.
+Print mode accepts `--print`, `--json`, and piped input. Plain output contains the final assistant text. JSONL separates ephemeral previews from durable events. Ctrl-C records a pause for the accepted execution epoch, while a closed output pipe detaches without stopping the run. Administrative session/run commands, status, events, RPC, and path commands remain available.
+
+The `settings` commands read and update the private TOML execution profile using revision and digest checks. The daemon records the saved snapshot it applied at startup. The custom prompt is a journaled section that updates when an existing chat next executes. The current CLI supports up to 64 KiB of custom prompt text. The remaining settings work includes the full migration limit, platform model presets, and the interactive panel.
+
+`daemon install/start/stop/restart/status/rollback` control an owned launchd or systemd user service. The registered process is tied to an immutable executable generation and a canonical state/config pair. Ordinary stop refuses admitted work. Forced stop records pause intent before cancelling workers and waits for a durable, instance-bound stop receipt. The service uses an external model endpoint. Managed inference has its own setup and lifecycle gates.
 
 The executor discovers Codex, Claude, and enabled Claude plugin skills from explicitly configured paths or the session's captured environment. It advertises bounded metadata and exposes a journaled `load_skill` tool. Full bodies load on demand with source revalidation; previously loaded skills refresh at execution boundaries. Unused bodies remain unread. Skill bodies and large text/thinking outputs use typed blobs, and context reconstruction and compaction consume their verified full contents. Streaming previews remain bounded transient snapshots, separate from committed history.
 
@@ -27,14 +31,14 @@ The executor discovers Codex, Claude, and enabled Claude plugin skills from expl
 | Milestone | Evidence so far | Still required |
 | --- | --- | --- |
 | 0: evidence and decisions | [Pinned Pi projection fixtures](baseline-parity.md), [Linux candidate research](linux-feasibility.md), compiler/dependency choices, initial schemas | Real Linux inference/tool/image/reasoning qualification; profile and memory measurements; performance baselines |
-| 1: persistent runtime | Typed protocol, SQLite command journal, blobs, actor fences, private client environment store, daemon/client, development CLI, portable recovery tests, Pi import parser | Service adapters; transactional import/conversion; remaining lifecycle fault tests |
-| 2: first useful agent | Provider streaming, native tools, context projection/compaction, daemon-owned executor, skills integration, TUI/print clients, live Mac coding and skill-selection turns | Service-managed tool/environment qualification, remaining overflow and lifecycle gates |
+| 1: persistent runtime | Typed protocol, SQLite command journal, blobs, actor fences, private client environment store, daemon/client, launchd and systemd adapters, shutdown receipts, Pi import parser | Transactional import and conversion, schema migration rehearsal |
+| 2: first useful agent | Provider streaming, native tools, context projection/compaction, skills, TUI/print clients, real Mac coding and skill turns, service-managed tool and environment smoke tests | Ephemeral sessions and remaining overflow fixtures |
 | 3: goals and children | Durable run/tool/mail records | Goal executor and scheduler, acceptance checks and stall handling, two-way agent tools, worktrees/integration, resume dashboard |
-| 4: interface and settings | Parity inventory and fixtures, streaming TUI, multiline editor, basic resume picker, rename, print/JSONL output | Interactive settings, session tree/fork/clone, steering/queues, external editor, attachments, themes/templates, MCP/Lightpanda, extensions |
-| 5: installation and migration | Pinned artifact candidate metadata | Rust downloader/setup/update, service installation, backend management, Pi importer, cutover/rollback rehearsals |
+| 4: interface and settings | Parity fixtures, streaming TUI, multiline editor, basic resume picker, rename, print/JSONL output, saved settings and CLI editor | Interactive settings, live settings application, session tree/fork/clone, steering/queues, external chat editor, attachments, themes/templates, MCP/Lightpanda, extensions |
+| 5: installation and migration | Pinned artifact candidate metadata and daemon service installer | Rust downloader/setup/update, backend management, Pi importer, cutover/rollback rehearsals |
 | 6: qualification | CI configuration for macOS ARM64 and Linux x86_64 | Full parity evidence, hardware/context tests, failure matrix, performance measurements, packaged-artifact builds |
 
-Linux research currently favors a pinned llama.cpp candidate, but its Qwen4 rendering and tool behavior require real tests before selection. Artifact metadata has been checked; model weights have not been downloaded for this qualification. The available GPU was busy during the read-only probe, so no inference or service changes were attempted.
+Linux research currently favors a pinned llama.cpp candidate. Its Qwen4 rendering and tool behavior require tests before selection. Build artifacts are staged. Backend assembly stopped when the host's available memory dropped below the training reserve, and the GPU remains in use.
 
 ## Verification
 
@@ -61,4 +65,10 @@ The chat checkpoint also passed two local end-to-end checks. Through the existin
 
 This checkpoint passed 386 unit/integration tests and one documentation example on each compiler locally. The crash helper is still invoked explicitly by its parent test. Formatting, strict Clippy, rustdoc, separate client/SDK/TUI builds, dependency isolation, and package metadata/content inspection passed. New regressions cover live previews across execution epochs, blob fidelity and bounds, full-body context/compaction, skill refresh and cancellation, session pagination, print interruption, and TUI draft/reconnect behavior.
 
-The next work adds service management and durable import, then goal scheduling, coordinated subagents, and the remaining interface/settings parity. The complete release also requires managed installation and qualification of both inference backends.
+[Hosted CI for the chat checkpoint, `6414b6b`](https://github.com/sam0x17/strapon/actions/runs/48031972232), passed all four platform/compiler jobs, including the isolated TUI build and dependency checks.
+
+Isolated smoke tests exercised actual launchd and systemd user services on Apple Silicon macOS and Linux x86_64 with a synthetic model endpoint. Each passed all seven native tools before and after restart, retained the captured environment, and applied a new prompt to an existing chat. Both refused normal stop during a running shell command, saved a forced pause across service restart, and made no extra model request on restart. Both test registrations were removed after verification.
+
+The service checkpoint passed 484 unit and integration tests and one documentation example on each Rust version locally. Formatting, strict Clippy, rustdoc, and separate client, SDK, and TUI builds passed.
+
+The next work adds durable import, goal scheduling, coordinated subagents, and the remaining interface parity. The release also requires managed installation and qualification of both inference backends.

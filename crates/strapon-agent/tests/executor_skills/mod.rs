@@ -1,7 +1,7 @@
 use super::*;
 use strapon_tools::skills::{DiscoveryLimits, SkillPaths, SkillSettings, discover};
 
-fn install_skill(fixture: &mut Fixture, body: &str) -> (std::path::PathBuf, String) {
+pub(super) fn install_skill(fixture: &mut Fixture, body: &str) -> (std::path::PathBuf, String) {
     let path = fixture.root.path().join(".codex/skills/fix-slop/SKILL.md");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let source = format!(
@@ -19,7 +19,7 @@ fn install_skill(fixture: &mut Fixture, body: &str) -> (std::path::PathBuf, Stri
     (path, source)
 }
 
-fn begin_followup(fixture: &mut Fixture, text: &str) {
+pub(super) fn begin_followup(fixture: &mut Fixture, text: &str) {
     let mut store = fixture.journal.store.lock().unwrap();
     let revision = store
         .get_branch(fixture.run.branch_id)

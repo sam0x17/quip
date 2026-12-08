@@ -95,6 +95,9 @@ pub struct Executor {
     pub policy: CompactionPolicy,
     pub request_options: RequestOptions,
     pub base_system_prompt: String,
+    /// Reconciled as a named section at the start of each accepted execution.
+    /// An empty value removes the prior section without changing the base text.
+    pub custom_system_prompt: String,
     pub observer: Option<Arc<dyn TurnObserver>>,
     pub skill_catalog: Option<Arc<strapon_tools::skills::SkillCatalog>>,
 }
@@ -154,7 +157,7 @@ impl Executor {
         if let Err(error) = self.tool_context.validate() {
             return self.block(lease, error.to_string()).await;
         }
-        let mut skills_initialized = false;
+        let mut system_initialized = false;
         let mut skills_refreshed = false;
         loop {
             if cancellation.is_cancelled() {
@@ -189,7 +192,7 @@ impl Executor {
                         .await;
                 }
             }
-            if !skills_initialized {
+            if !system_initialized {
                 let mut patch = if loaded.initialized {
                     SystemPatch::default()
                 } else {
@@ -199,10 +202,11 @@ impl Executor {
                         ..SystemPatch::default()
                     }
                 };
+                self.custom_prompt_patch(&loaded.projection, &mut patch);
                 if let Err(error) = self.skill_index_patch(&loaded.projection, &mut patch) {
                     return self.block(lease, error.to_string()).await;
                 }
-                skills_initialized = true;
+                system_initialized = true;
                 if patch != SystemPatch::default() {
                     self.append(lease, &loaded.branch, NodePayload::SystemPatch(patch))
                         .await?;
@@ -498,6 +502,21 @@ impl Executor {
                     };
                 }
             }
+        }
+    }
+
+    fn custom_prompt_patch(&self, projection: &NativeProjection, patch: &mut SystemPatch) {
+        let previous = projection
+            .system
+            .sections
+            .iter()
+            .find(|(name, _)| name == "custom_prompt")
+            .map(|(_, value)| value);
+        let desired = (!self.custom_system_prompt.is_empty()).then_some(&self.custom_system_prompt);
+        if previous != desired {
+            patch
+                .sections
+                .push(("custom_prompt".into(), desired.cloned()));
         }
     }
 }

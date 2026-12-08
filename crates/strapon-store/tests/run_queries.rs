@@ -194,6 +194,64 @@ fn runs_paginate_by_id_across_sessions_and_all_states() {
 }
 
 #[test]
+fn executing_runs_filter_inactive_states_and_page_independently_of_creation_order() {
+    let mut store = Store::in_memory().unwrap();
+    let mut expected = Vec::new();
+    for (value, state) in [
+        (70, RunState::Completed),
+        (60, RunState::Running),
+        (50, RunState::Paused),
+        (40, RunState::Blocked),
+        (30, RunState::Interrupted),
+        (20, RunState::Waiting),
+        (10, RunState::Cancelled),
+    ] {
+        let session = create(&mut store);
+        let run = begin(&mut store, &session, value);
+        let run = set_state(&mut store, &run, state);
+        if matches!(state, RunState::Running | RunState::Waiting) {
+            expected.push(run);
+        }
+    }
+    expected.sort_by_key(|run| run.id);
+    assert_eq!(store.list_executing_runs(None, 1).unwrap(), expected[..1]);
+    assert_eq!(
+        store.list_executing_runs(Some(expected[0].id), 1).unwrap(),
+        expected[1..]
+    );
+    assert_eq!(
+        store
+            .list_executing_runs(Some(run_id(25)), MAX_QUERY_ITEMS)
+            .unwrap(),
+        expected[1..]
+    );
+    assert!(
+        store
+            .list_executing_runs(Some(expected[1].id), 1)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(store.list_executing_runs(None, 0).unwrap().is_empty());
+    assert!(matches!(
+        store.list_executing_runs(None, MAX_QUERY_ITEMS + 1),
+        Err(StoreError::Invalid(_))
+    ));
+
+    set_state(&mut store, &expected[1], RunState::Paused);
+    assert_eq!(
+        store.list_executing_runs(None, MAX_QUERY_ITEMS).unwrap(),
+        expected[..1]
+    );
+    set_state(&mut store, &expected[0], RunState::Completed);
+    assert!(
+        store
+            .list_executing_runs(None, MAX_QUERY_ITEMS)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn tools_paginate_within_the_run_without_filtering_states() {
     let mut store = Store::in_memory().unwrap();
     let session = create(&mut store);
@@ -379,8 +437,10 @@ fn query_indexes_are_added_to_existing_databases_and_avoid_payload_sorts() {
     let tool = prepare(&mut store, &run, 1, json!({}));
     drop(store);
     let db = Connection::open(&path).unwrap();
-    db.execute_batch("DROP INDEX runs_session_id; DROP INDEX tools_run_id;")
-        .unwrap();
+    db.execute_batch(
+        "DROP INDEX runs_session_id; DROP INDEX runs_executing_id; DROP INDEX tools_run_id;",
+    )
+    .unwrap();
     drop(db);
 
     let store = Store::open(&path).unwrap();
@@ -389,10 +449,12 @@ fn query_indexes_are_added_to_existing_databases_and_avoid_payload_sorts() {
         std::slice::from_ref(&run)
     );
     assert_eq!(store.list_run_tools(run.id, None, 1).unwrap(), [tool]);
+    assert_eq!(store.list_executing_runs(None, 1).unwrap(), [run]);
     let db = Connection::open(&path).unwrap();
     for sql in [
         "EXPLAIN QUERY PLAN SELECT record FROM runs WHERE id > '' ORDER BY id LIMIT 1000",
         "EXPLAIN QUERY PLAN SELECT record FROM runs INDEXED BY runs_session_id WHERE session_id = '' AND id > '' ORDER BY id LIMIT 1000",
+        "EXPLAIN QUERY PLAN SELECT record FROM runs INDEXED BY runs_executing_id WHERE state IN ('running','waiting') AND id > '' ORDER BY id LIMIT 1000",
         "EXPLAIN QUERY PLAN SELECT record FROM tools INDEXED BY tools_run_id WHERE run_id = '' AND id > '' ORDER BY id LIMIT 1000",
     ] {
         let plan = db

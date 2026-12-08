@@ -75,6 +75,8 @@ pub enum Command {
     },
     /// Persist user pause intent without fencing an executor doing cleanup.
     RequestRunPause { lease: RunLease },
+    /// Persist a deliberate runtime stop before cancelling its executing work.
+    RequestRunStopPause { lease: RunLease },
     /// Acquires a new fencing epoch for a paused/blocked/interrupted run.
     ResumeRun { run_id: RunId, expected_epoch: u64 },
     PrepareTool {

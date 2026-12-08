@@ -24,6 +24,7 @@ pub struct ClientRequest {
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum ClientAction {
     Status,
+    Lifecycle(LifecycleCommand),
     Execute(Box<CommandRequest>),
     /// Runtime accepts exactly BeginTurn and schedules only a newly applied run.
     StartTurn(Box<CommandRequest>),
@@ -104,6 +105,7 @@ pub struct ServerResponse {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum ServerResult {
+    Lifecycle(LifecycleStatus),
     Status {
         journal_version: u32,
         last_event: EventSequence,

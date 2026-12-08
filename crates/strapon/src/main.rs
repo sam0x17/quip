@@ -1,9 +1,14 @@
-use clap::{Args, Parser, Subcommand};
+use clap::{Parser, Subcommand};
 use std::{io::IsTerminal, path::PathBuf};
 use strapon_runtime::{Client, EnvironmentStore, RuntimePaths};
 use strapon_types::*;
 
+mod daemon_cli;
 mod print;
+mod settings_cli;
+
+use daemon_cli::DaemonAction;
+use settings_cli::SettingsAction;
 
 #[derive(Parser)]
 #[command(
@@ -50,10 +55,15 @@ enum Action {
     /// Internal process handoff used after a durable tool start and PID binding.
     #[command(name = "__exec-gate", hide = true)]
     ExecGate,
-    /// Run the foreground daemon; user-service installation comes in a later milestone.
+    /// Run or manage the per-user daemon.
     Daemon {
         #[command(subcommand)]
         command: DaemonAction,
+    },
+    /// Inspect and update global settings.
+    Settings {
+        #[command(subcommand)]
+        command: SettingsAction,
     },
     /// Show the running daemon and its durable event cursor.
     Status,
@@ -78,33 +88,6 @@ enum Action {
     Rpc,
     /// Print this invocation's state and config directories.
     Path,
-}
-
-#[derive(Subcommand)]
-enum DaemonAction {
-    Run(DaemonRun),
-}
-
-#[derive(Args)]
-struct DaemonRun {
-    /// Full chat-completions URL. Omitting it starts a journal-only daemon.
-    #[arg(long)]
-    endpoint: Option<String>,
-    /// Full tokenizer URL using the same model template as generation.
-    #[arg(long, requires = "endpoint")]
-    tokenizer_endpoint: Option<String>,
-    /// Read the API key from this environment variable; never put its value in argv.
-    #[arg(long, requires = "endpoint")]
-    auth_env: Option<String>,
-    /// Model name served by the configured Qwen-compatible endpoint.
-    #[arg(long, default_value = "local-qwen4", requires = "endpoint")]
-    model: String,
-    /// Context capacity supported by this endpoint and hardware profile.
-    #[arg(long, default_value_t = 1_048_576, requires = "endpoint")]
-    context_tokens: u64,
-    /// Maximum output tokens, including reasoning.
-    #[arg(long, default_value_t = 32_768, requires = "endpoint")]
-    output_tokens: u32,
 }
 
 #[derive(Subcommand)]
@@ -224,40 +207,8 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
     match action {
         Action::Resume { .. } | Action::Continue => unreachable!("chat handled above"),
         Action::ExecGate => unreachable!("exec gate is handled before runtime startup"),
-        Action::Daemon {
-            command: DaemonAction::Run(options),
-        } => {
-            let mut terminate =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-            let shutdown = async move {
-                tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = terminate.recv() => {} }
-            };
-            if let Some(endpoint) = options.endpoint {
-                let mut endpoint = strapon_models::EndpointConfig::new(&endpoint)?;
-                if let Some(tokenizer) = options.tokenizer_endpoint {
-                    endpoint = endpoint.with_tokenizer_endpoint(&tokenizer)?;
-                }
-                if let Some(key) = options.auth_env {
-                    let value = std::env::var(&key).map_err(
-                        |_| "the requested model authentication variable is absent or not UTF-8",
-                    )?;
-                    if value.is_empty() {
-                        return Err("the requested model authentication variable is empty".into());
-                    }
-                    endpoint = endpoint.with_api_key(value);
-                }
-                let config = strapon_runtime::ExecutionConfig::qwen_with_endpoint(
-                    endpoint,
-                    &options.model,
-                    std::env::current_exe()?,
-                    options.context_tokens,
-                    options.output_tokens,
-                )?;
-                strapon_runtime::serve_with_executor(paths, config, shutdown).await?;
-            } else {
-                strapon_runtime::serve(paths, shutdown).await?;
-            }
-        }
+        Action::Daemon { command } => daemon_cli::run(paths, command).await?,
+        Action::Settings { command } => settings_cli::run(paths, command).await?,
         Action::Path => println!(
             "{}",
             serde_json::json!({"state": paths.state, "config": paths.config})
@@ -279,6 +230,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                     return Ok(());
                 }
                 Action::Daemon { .. }
+                | Action::Settings { .. }
                 | Action::Path
                 | Action::ExecGate
                 | Action::Resume { .. }
@@ -622,65 +574,6 @@ mod tests {
         assert!(read_input([0xff].as_slice()).await.is_err());
         let oversized = vec![b'x'; MAX_INPUT_BYTES + 1];
         assert!(read_input(oversized.as_slice()).await.is_err());
-    }
-
-    #[test]
-    fn daemon_requires_an_explicit_endpoint_before_enabling_inference() {
-        let arguments = Arguments::try_parse_from(["strapon", "daemon", "run"]).unwrap();
-        let Some(Action::Daemon {
-            command: DaemonAction::Run(options),
-        }) = arguments.command
-        else {
-            panic!("expected daemon run");
-        };
-        assert!(options.endpoint.is_none());
-        assert_eq!(options.context_tokens, 1_048_576);
-        assert_eq!(options.output_tokens, 32_768);
-        for option in [
-            "--model",
-            "--context-tokens",
-            "--output-tokens",
-            "--tokenizer-endpoint",
-            "--auth-env",
-        ] {
-            assert!(
-                Arguments::try_parse_from(["strapon", "daemon", "run", option, "42"]).is_err(),
-                "{option} needs --endpoint"
-            );
-        }
-    }
-
-    #[test]
-    fn explicit_profile_and_authentication_reference_parse() {
-        let arguments = Arguments::try_parse_from([
-            "strapon",
-            "daemon",
-            "run",
-            "--endpoint",
-            "http://127.0.0.1:8000/v1/chat/completions",
-            "--model",
-            "local-test",
-            "--context-tokens",
-            "8192",
-            "--output-tokens",
-            "1024",
-            "--tokenizer-endpoint",
-            "http://127.0.0.1:8000/v1/tokenize",
-            "--auth-env",
-            "STRAPON_TEST_API_KEY",
-        ])
-        .unwrap();
-        let Some(Action::Daemon {
-            command: DaemonAction::Run(options),
-        }) = arguments.command
-        else {
-            panic!("expected daemon run");
-        };
-        assert_eq!(options.model, "local-test");
-        assert_eq!(options.context_tokens, 8192);
-        assert_eq!(options.output_tokens, 1024);
-        assert!(options.tokenizer_endpoint.is_some());
-        assert_eq!(options.auth_env.as_deref(), Some("STRAPON_TEST_API_KEY"));
     }
 
     #[test]

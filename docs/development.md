@@ -48,14 +48,13 @@ export STRAPON_CONFIG_HOME="$STRAPON_DEV_ROOT/config"
   --tokenizer-endpoint http://127.0.0.1:8000/v1/tokenize
 ```
 
-Keep this foreground daemon running while using clients. There is no managed
-autostart or `setup` command yet. If authentication is required, add
-`--auth-env VARIABLE_NAME`; the value is read
-from that environment variable and never passed in command arguments. Omitting
-`--endpoint` keeps the daemon in journal-only mode. The tokenizer URL is optional
-and must match the backend's rendered chat template; without it, context sizing
-uses the labeled conservative estimate. Tokenization can load model weights and
-shares inference admission with generation and compaction.
+Keep the foreground daemon running while using clients. If authentication is
+required, pass `--auth-env VARIABLE_NAME` or `--auth-file PATH`. Both flags
+pass a reference to the credential. With no settings file or endpoint flag, the
+foreground daemon starts in journal-only mode. The optional tokenizer URL must
+match the backend's rendered chat template. Without it, context sizing uses a
+conservative estimate. Tokenization can load model weights and shares inference
+admission with generation and compaction.
 
 The CLI defaults to model `local-qwen4`, a 1,048,576-token context, and a
 32,768-token output ceiling. These are the existing Mac profile's settings.
@@ -82,8 +81,54 @@ existing chat does not generate a turn. Enter a prompt after attaching.
 
 Without directory overrides, state lives in `~/.local/share/strapon` and the
 configuration directory is `~/.strapon`. `--state-dir` and `--config-dir`
-override those paths for an invocation. The global settings file and settings
-editor remain to be implemented.
+override those paths for an invocation. Saved settings live in
+`~/.strapon/settings.toml` by default.
+
+### Saved settings and user services
+
+Use the following in the same isolated directories as the foreground example.
+Adjust the endpoint and context limits to the server and machine you are using.
+
+```sh
+"$STRAPON_DEV_BIN" settings init --stdin <<'TOML'
+schema_version = 1
+revision = 0
+
+[execution]
+mode = "external_qwen"
+endpoint = "http://127.0.0.1:8000/v1/chat/completions"
+model = "local-qwen4"
+context_tokens = 1048576
+output_tokens = 32768
+TOML
+
+"$STRAPON_DEV_BIN" daemon install
+"$STRAPON_DEV_BIN" daemon start
+"$STRAPON_DEV_BIN" daemon status
+```
+
+Stop the foreground daemon before starting the user service. The service uses
+launchd in the macOS GUI login session or the systemd user manager on Linux.
+Linux logout behavior depends on whether the user manager stays active. The
+service starts the Strapon daemon and connects to the configured endpoint.
+Engine installation and ownership are separate milestones.
+
+For an authenticated service, add `[execution.auth]` with `kind = "file"`
+and an absolute `path` to a private credential file with mode 0600. Foreground
+configuration can also use `kind = "environment"` and a variable `name`.
+
+`settings show --json` displays the saved revision and the last applied record.
+`settings edit` opens a private copy in the configured editor. Use
+`settings update --stdin` for a complete TOML document or
+`settings update --system-prompt-stdin` for just the custom prompt. CLI edits
+reject concurrent changes to the underlying file. Saved settings apply when the
+daemon next starts. The custom prompt is limited to 64 KiB and is applied to
+existing chats when their next execution begins.
+
+`daemon stop` and `daemon restart` refuse while work is active. Use `--force`
+to record a pause and wait for owned work to wind down. Restart preserves those
+paused runs for explicit resume. `daemon rollback` restores the previous
+registration after stop, or removes the registration after a first install.
 
 ### Terminal controls
 
@@ -163,7 +208,7 @@ new execution epoch after the previous actor retires; uncertain tool effects mus
 be reconciled first. These commands accept an explicit `--epoch` when a caller
 needs to reject state changes since an earlier observation. After a daemon
 restart, inspect unfinished runs and resume them explicitly. Automatic goal
-continuation and managed services remain later milestones.
+continuation remains a later milestone.
 
 ### Skills and captured environments
 
@@ -178,9 +223,9 @@ The model initially receives a bounded metadata index of skill names,
 descriptions, and paths. That index uses some context; full bodies are read only
 when the model calls `load_skill` for a relevant skill. Loaded instructions are
 stored with source provenance and enter the active context without duplicating
-an already loaded body. Discovery does not execute plugin code. Skill settings
-are currently configurable through the Rust runtime API; the user-facing global
-settings interface remains pending.
+an already loaded body. Configure discovery in the `[skills]` table using
+`enabled`, `codex`, `claude`, `claude_plugins`, `additional_dirs`, and
+`disabled_skills`. Changes apply at the next daemon start.
 
 ## Feature boundaries
 

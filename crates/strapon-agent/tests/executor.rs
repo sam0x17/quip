@@ -32,6 +32,9 @@ use tokio::{
 #[path = "executor_skills/mod.rs"]
 mod skill_execution;
 
+#[path = "executor_prompts/mod.rs"]
+mod prompt_execution;
+
 struct MemoryJournal {
     store: Mutex<Store>,
     replay_next_start: AtomicBool,
@@ -39,6 +42,7 @@ struct MemoryJournal {
     pause_before_prepare: AtomicBool,
     pause_before_start: AtomicBool,
     pause_before_completion: AtomicBool,
+    expected_custom_prompt_before_tool: Mutex<Option<String>>,
 }
 
 impl Journal for MemoryJournal {
@@ -50,6 +54,28 @@ impl Journal for MemoryJournal {
             let replay = matches!(request.command, Command::StartTool { .. })
                 && self.replay_next_start.swap(false, Ordering::SeqCst);
             let mut store = self.store.lock().unwrap();
+            if let Command::PrepareTool { lease, .. } = &request.command
+                && let Some(expected) = self
+                    .expected_custom_prompt_before_tool
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+            {
+                let run = store.get_run(lease.run_id)?;
+                let mut history = store.read_branch(run.branch_id, None, 100)?;
+                history.reverse();
+                let projection = project_native(&history).unwrap();
+                assert_eq!(
+                    projection
+                        .system
+                        .sections
+                        .iter()
+                        .find(|(name, _)| name == "custom_prompt")
+                        .map(|(_, text)| text),
+                    Some(expected),
+                    "the current custom prompt must be durable before preparing a tool"
+                );
+            }
             let pause_lease = match &request.command {
                 Command::PrepareTool { lease, .. }
                     if self.pause_before_prepare.swap(false, Ordering::SeqCst) =>
@@ -216,12 +242,20 @@ impl Fixture {
     }
 
     fn with_system(endpoint: EndpointConfig, initialized: bool) -> Self {
+        Self::with_storage(endpoint, initialized, false)
+    }
+
+    fn with_storage(endpoint: EndpointConfig, initialized: bool, persistent: bool) -> Self {
         let root = tempfile::tempdir().unwrap();
         std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let cwd = std::fs::canonicalize(root.path()).unwrap();
         let tools = Arc::new(NativeTools::new());
         let blobs = Arc::new(BlobStore::open(root.path().join("blobs")).unwrap());
-        let mut store = Store::in_memory().unwrap();
+        let mut store = if persistent {
+            Store::open(root.path().join("sessions.sqlite3")).unwrap()
+        } else {
+            Store::in_memory().unwrap()
+        };
         let session_id = SessionId::new();
         let branch_id = BranchId::new();
         let apply = |store: &mut Store, command| {
@@ -285,6 +319,7 @@ impl Fixture {
             pause_before_prepare: AtomicBool::new(false),
             pause_before_start: AtomicBool::new(false),
             pause_before_completion: AtomicBool::new(false),
+            expected_custom_prompt_before_tool: Mutex::new(None),
         });
         let executor = Executor {
             journal: journal.clone(),
@@ -310,6 +345,7 @@ impl Fixture {
             policy: CompactionPolicy::mac_qwen(),
             request_options: RequestOptions::default(),
             base_system_prompt: "Use the supplied tools to complete the request.".into(),
+            custom_system_prompt: String::new(),
             observer: None,
             skill_catalog: None,
         };
@@ -772,10 +808,11 @@ async fn large_native_output_keeps_a_durable_blob_and_bounded_model_excerpt() {
 }
 
 #[tokio::test]
-async fn new_conversation_persists_configured_prompt_and_native_tool_schemas() {
+async fn new_conversation_persists_base_and_custom_prompts_and_native_tool_schemas() {
     let server = FakeServer::start(vec![answer("Ready.")]).await;
     let mut fixture = Fixture::with_system(server.endpoint.clone(), false);
     fixture.executor.base_system_prompt = "Configured system prompt for this machine.".into();
+    fixture.executor.custom_system_prompt = "  Preserve the user's formatting.\n".into();
     let outcome = fixture
         .executor
         .execute(fixture.run.lease(), Cancellation::new())
@@ -796,6 +833,13 @@ async fn new_conversation_persists_configured_prompt_and_native_tool_schemas() {
         Some("Configured system prompt for this machine.")
     );
     assert_eq!(prompts[0].tools_added.len(), 7);
+    assert_eq!(
+        prompts[0].sections,
+        vec![(
+            "custom_prompt".into(),
+            Some("  Preserve the user's formatting.\n".into())
+        )]
+    );
     let requests = server.finish().await;
     assert!(
         requests[0]["messages"]
@@ -803,7 +847,7 @@ async fn new_conversation_persists_configured_prompt_and_native_tool_schemas() {
             .unwrap()
             .iter()
             .any(|message| message["role"] == "system"
-                && message["content"] == "Configured system prompt for this machine.")
+                && message["content"] == "Configured system prompt for this machine.\n\n  Preserve the user's formatting.\n")
     );
     assert_eq!(requests[0]["tools"].as_array().unwrap().len(), 7);
 }

@@ -47,7 +47,10 @@ fn invalid_authentication_fails_before_startup_without_printing_the_value() {
         assert!(!output.status.success());
         assert!(output.stdout.is_empty());
         let diagnostic = String::from_utf8(output.stderr).unwrap();
-        assert!(diagnostic.contains("authentication"), "{diagnostic}");
+        assert!(
+            diagnostic.contains("authentication") || diagnostic.contains("credential"),
+            "{diagnostic}"
+        );
         assert!(!diagnostic.contains("private-test-token"));
         assert!(!state.exists(), "invalid config must not start a daemon");
     }

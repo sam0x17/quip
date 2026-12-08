@@ -1,0 +1,286 @@
+use super::*;
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+};
+
+#[derive(Default)]
+struct FakeLaunchd {
+    mutations: Mutex<Vec<String>>,
+    live: Mutex<Option<(PathBuf, DaemonIdentity)>>,
+}
+
+impl CommandRunner for FakeLaunchd {
+    fn run(&self, command: ManagerCommand) -> CommandFuture<'_> {
+        Box::pin(async move {
+            let mut output = CommandOutput {
+                code: Some(0),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            };
+            let name = command.arguments[0].to_str().unwrap();
+            match name {
+                "print-disabled" => {
+                    output.stdout = b"disabled services = {\n}\n".to_vec();
+                }
+                "print" => {
+                    if let Some((registration, identity)) = self.live.lock().unwrap().as_ref() {
+                        output.stdout = format!(
+                            "\tpath = {}\n\tstate = running\n\tprogram = {}\n\tpid = {}\n",
+                            registration.display(),
+                            identity.executable.display(),
+                            identity.pid
+                        )
+                        .into_bytes();
+                    } else {
+                        let target = command.arguments[1].to_str().unwrap();
+                        let label = target.rsplit('/').next().unwrap();
+                        output.code = Some(113);
+                        output.stderr =
+                            format!("Could not find service \"{label}\"\n").into_bytes();
+                    }
+                }
+                "disable" | "enable" => self.mutations.lock().unwrap().push(name.into()),
+                _ => panic!("unexpected manager operation {name}"),
+            }
+            Ok(output)
+        })
+    }
+}
+
+struct Fixture {
+    _root: tempfile::TempDir,
+    runner: Arc<FakeLaunchd>,
+    manager: ServiceManager,
+    layout: Layout,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        let paths = RuntimePaths::new(home.join("state"), home.join("config")).unwrap();
+        let source = home.join("test executable");
+        fs::write(&source, b"fixture executable one").unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o700)).unwrap();
+        let runner = Arc::new(FakeLaunchd::default());
+        let manager = ServiceManager::new(
+            ServiceSpec {
+                platform: ServicePlatform::Launchd,
+                executable: source,
+                home: home.to_owned(),
+                paths,
+                uid: rustix::process::geteuid().as_raw(),
+            },
+            runner.clone(),
+        )
+        .unwrap();
+        let layout = ownership::paths(&manager.spec, true).unwrap();
+        Self {
+            _root: root,
+            runner,
+            manager,
+            layout,
+        }
+    }
+
+    fn pending_install(&self, previous: Option<Registration>) -> Manifest {
+        let executable =
+            ownership::stage_executable(&self.layout, &self.manager.spec.executable).unwrap();
+        let contents = self.manager.render(&self.layout, &executable).unwrap();
+        let manifest = Manifest {
+            application: "strapon".into(),
+            version: 1,
+            identity: self.layout.identity.clone(),
+            generation: if previous.is_some() { 2 } else { 1 },
+            previous,
+            current: Registration {
+                executable,
+                digest: ownership::hash(contents.as_bytes()),
+                contents,
+                installed: true,
+                enabled: false,
+                inhibited: true,
+            },
+            pending: Some("installing".into()),
+            shutdown_ticket: None,
+            operation_before: None,
+        };
+        ownership::save(&self.layout, &manifest).unwrap();
+        manifest
+    }
+}
+
+#[tokio::test]
+async fn first_install_can_roll_back_before_publication_or_after_removal() {
+    for phase in ["installing", "rolling_back"] {
+        let fixture = Fixture::new();
+        let mut manifest = fixture.pending_install(None);
+        manifest.pending = Some(phase.into());
+        ownership::save(&fixture.layout, &manifest).unwrap();
+        let status = fixture.manager.status().await.unwrap();
+        assert!(!status.installed);
+        assert_eq!(status.pending.as_deref(), Some(phase));
+        assert!(!fixture.manager.rollback().await.unwrap().installed);
+        assert!(ownership::read(&fixture.layout).unwrap().is_none());
+        assert!(!fixture.layout.identity.registration.exists());
+        assert!(fixture.runner.mutations.lock().unwrap().is_empty());
+        assert!(fixture.layout.identity.state.join("binding.json").exists());
+    }
+}
+
+#[tokio::test]
+async fn rollback_restores_the_previous_generation_at_both_publication_points() {
+    for published in [false, true] {
+        let fixture = Fixture::new();
+        fixture.manager.install().await.unwrap();
+        let previous = ownership::read(&fixture.layout).unwrap().unwrap().current;
+        assert_ne!(previous.executable, fixture.manager.spec.executable);
+        fs::write(&fixture.manager.spec.executable, b"fixture executable two").unwrap();
+        let attempted = fixture.pending_install(Some(previous.clone()));
+        assert_ne!(attempted.current.executable, previous.executable);
+        if published {
+            ownership::activate_file(&fixture.layout, &attempted.current, false).unwrap();
+        }
+        let status = fixture.manager.rollback().await.unwrap();
+        assert!(status.installed);
+        assert!(status.inhibited);
+        let restored = ownership::read(&fixture.layout).unwrap().unwrap();
+        assert_eq!(restored.current, previous);
+        ownership::check_registration(&fixture.layout, &restored).unwrap();
+        assert_eq!(
+            fs::read(&previous.executable).unwrap(),
+            b"fixture executable one"
+        );
+    }
+}
+
+#[tokio::test]
+async fn first_install_rollback_rejects_an_unowned_registration_before_manager_changes() {
+    let fixture = Fixture::new();
+    fixture.pending_install(None);
+    let file = &fixture.layout.identity.registration;
+    fs::write(file, b"unowned").unwrap();
+    fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(matches!(
+        fixture.manager.rollback().await,
+        Err(ServiceError::Ownership(_))
+    ));
+    assert_eq!(fs::read(file).unwrap(), b"unowned");
+    assert!(fixture.runner.mutations.lock().unwrap().is_empty());
+}
+
+struct InterruptedCommit {
+    manager: Arc<FakeLaunchd>,
+    status: LifecycleStatus,
+    committed: AtomicBool,
+    commit_calls: AtomicUsize,
+}
+
+impl LifecycleControl for InterruptedCommit {
+    fn inspect(&self) -> LifecycleFuture<'_, Option<LifecycleStatus>> {
+        Box::pin(async {
+            Ok((!self.committed.load(Ordering::SeqCst)).then(|| self.status.clone()))
+        })
+    }
+
+    fn prepare<'a>(&'a self, ticket: &'a ShutdownTicket) -> LifecycleFuture<'a, LifecycleStatus> {
+        Box::pin(async move {
+            assert_eq!(&self.status.operation.as_ref().unwrap().ticket, ticket);
+            Ok(self.status.clone())
+        })
+    }
+
+    fn commit<'a>(&'a self, ticket: &'a ShutdownTicket) -> LifecycleFuture<'a, LifecycleStatus> {
+        Box::pin(async move {
+            assert_eq!(&self.status.operation.as_ref().unwrap().ticket, ticket);
+            self.commit_calls.fetch_add(1, Ordering::SeqCst);
+            self.committed.store(true, Ordering::SeqCst);
+            *self.manager.live.lock().unwrap() = None;
+            Err(ServiceError::Lifecycle("commit reply was lost".into()))
+        })
+    }
+
+    fn abort<'a>(&'a self, _: &'a ShutdownTicket) -> LifecycleFuture<'a, LifecycleStatus> {
+        Box::pin(async { panic!("ambiguous commit must not be aborted") })
+    }
+
+    fn receipt<'a>(
+        &'a self,
+        ticket: &'a ShutdownTicket,
+    ) -> LifecycleFuture<'a, Option<ShutdownOperation>> {
+        Box::pin(async move {
+            let mut ticket = ticket.clone();
+            if !self.committed.load(Ordering::SeqCst) {
+                // A stopped receipt with a different ticket is never sufficient.
+                ticket.operation_id = CommandId::new();
+            }
+            Ok(Some(ShutdownOperation {
+                ticket,
+                phase: ShutdownPhase::Stopped,
+                reason: None,
+            }))
+        })
+    }
+}
+
+#[tokio::test]
+async fn uncertain_commit_retries_the_exact_ticket_and_waits_for_its_receipt() {
+    let mut fixture = Fixture::new();
+    fixture.manager.install().await.unwrap();
+    let mut manifest = ownership::read(&fixture.layout).unwrap().unwrap();
+    let identity = DaemonIdentity {
+        instance_id: CommandId::new(),
+        pid: 1234,
+        state_dir: fixture.layout.identity.state.clone(),
+        config_dir: fixture.layout.identity.config.clone(),
+        executable: manifest.current.executable.clone(),
+        service_id: Some(fixture.layout.identity.service_id.clone()),
+    };
+    let ticket = ShutdownTicket {
+        instance_id: identity.instance_id,
+        operation_id: CommandId::new(),
+        generation: 0,
+        force: true,
+    };
+    manifest.pending = Some("committing_stop".into());
+    manifest.shutdown_ticket = Some(ticket.clone());
+    manifest.operation_before = Some(Registration {
+        enabled: true,
+        inhibited: false,
+        ..manifest.current.clone()
+    });
+    ownership::save(&fixture.layout, &manifest).unwrap();
+    *fixture.runner.live.lock().unwrap() = Some((
+        fixture.layout.identity.registration.clone(),
+        identity.clone(),
+    ));
+    let lifecycle = Arc::new(InterruptedCommit {
+        manager: fixture.runner.clone(),
+        status: LifecycleStatus {
+            identity,
+            generation: 1,
+            admission_open: false,
+            operation: Some(ShutdownOperation {
+                ticket,
+                phase: ShutdownPhase::Failed,
+                reason: Some("receipt sync was interrupted".into()),
+            }),
+        },
+        committed: AtomicBool::new(false),
+        commit_calls: AtomicUsize::new(0),
+    });
+    fixture.manager = fixture.manager.with_lifecycle(lifecycle.clone());
+    let status = fixture.manager.stop(false).await.unwrap();
+    assert!(status.inhibited);
+    assert_eq!(status.pending, None);
+    assert_eq!(status.manager_state, ManagerState::Unloaded);
+    assert_eq!(lifecycle.commit_calls.load(Ordering::SeqCst), 1);
+    let restored = ownership::read(&fixture.layout).unwrap().unwrap();
+    assert!(restored.shutdown_ticket.is_none());
+    assert!(restored.operation_before.is_none());
+}

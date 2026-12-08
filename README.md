@@ -4,7 +4,7 @@ A local coding agent written in Rust, with a Pi-inspired terminal interface and 
 
 Implementation is underway following three Claude Fable Max cold reads and follow-up verification of the [plan](docs/implementation-plan.md). See the [review history](docs/reviews/README.md) and [implementation progress](docs/progress.md).
 
-The current development build connects a foreground daemon to an existing Qwen-compatible endpoint. It includes interactive chat, a cross-project resume picker, print and JSONL modes, native file/search/shell tools, automatic context compaction, and lazy loading of installed Codex and Claude skills. Chats keep their history and captured environment; closing a client leaves its accepted work running in the daemon.
+The development build connects to an existing Qwen-compatible endpoint. Run the daemon in the foreground or register it as a user service. It includes interactive chat, a cross-project resume picker, print and JSONL modes, native file/search/shell tools, automatic context compaction, and lazy loading of installed Codex and Claude skills. Chats keep their history and captured environment. Closing a client leaves its accepted work running in the daemon.
 
 With the development daemon already running:
 
@@ -17,9 +17,9 @@ strapon --print 'Inspect the failing tests'
 strapon --json 'Inspect the failing tests'
 ```
 
-Use the built binary's path if it is not on `PATH`. [Development instructions](docs/development.md) cover the build, isolated state directories, endpoint configuration, terminal controls, and piped input.
+Use the built binary's path if it is not on `PATH`. See the development instructions for building, configuring settings, installing the user service, and using terminal and print modes. [Development instructions](docs/development.md)
 
-This is an incomplete replacement for qwen-pi. Managed setup, automatic daemon startup, model loading/unloading, `/settings`, goals, coordinated subagents, MCP/Lightpanda, and migration are still pending. Keep the existing qwen-pi installation available. The workspace targets Apple Silicon macOS and x86_64 Linux; managed backend and real-hardware qualification remain release gates.
+The workspace targets Apple Silicon macOS and x86_64 Linux. The remaining release work includes one-command setup, managed model loading and unloading, the `/settings` panel, goals, coordinated subagents, MCP/Lightpanda, migration, and backend qualification on both platforms.
 
 The plan retains oMLX and Lightpanda as external engines while moving all harness logic into Rust. The narrowly scoped oMLX compatibility patch remains necessary until upstream fixes the known Qwen4 cache leak.
 

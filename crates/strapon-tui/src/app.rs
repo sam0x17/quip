@@ -591,6 +591,7 @@ mod tests {
             state: RunState::Running,
             reason: None,
             pause_requested: false,
+            pause_reason: None,
         }
     }
     fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {

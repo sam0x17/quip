@@ -2,6 +2,7 @@ use crate::{
     ExecutionConfig,
     execution::{Control, Supervisor, protocol, store_error},
     journal::{Job, JournalHandle},
+    lifecycle::{Admission, Lifecycle, LifecycleControl},
     live::LivePreviews,
 };
 use crate::{Result, RuntimeError, RuntimePaths, StateGuard, framing, now_ms};
@@ -39,6 +40,25 @@ impl Drop for SocketFile {
     }
 }
 
+/// Configuration captured before the daemon opens admission.
+#[derive(Default)]
+pub struct ServeOptions {
+    pub execution: Option<ExecutionConfig>,
+    pub service_id: Option<String>,
+    pub on_ready: Option<ReadyCallback>,
+}
+
+pub type ReadyCallback = Box<dyn FnOnce(&DaemonIdentity) -> Result<()> + Send>;
+
+/// Runs with an identity-aware readiness hook before accepting clients.
+pub async fn serve_with_options(
+    paths: RuntimePaths,
+    options: ServeOptions,
+    shutdown: impl Future<Output = ()>,
+) -> Result<()> {
+    serve_inner(paths, options, shutdown, || {}).await
+}
+
 /// Runs the persistent journal service with inference disabled.
 pub async fn serve(paths: RuntimePaths, shutdown: impl Future<Output = ()>) -> Result<()> {
     serve_with_worker_start(paths, shutdown, || {}).await
@@ -50,7 +70,15 @@ pub async fn serve_with_executor(
     config: ExecutionConfig,
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
-    serve_inner(paths, Some(config), shutdown, || {}).await
+    serve_with_options(
+        paths,
+        ServeOptions {
+            execution: Some(config),
+            ..ServeOptions::default()
+        },
+        shutdown,
+    )
+    .await
 }
 
 async fn serve_with_worker_start(
@@ -58,16 +86,16 @@ async fn serve_with_worker_start(
     shutdown: impl Future<Output = ()>,
     worker_start: impl FnOnce() + Send + 'static,
 ) -> Result<()> {
-    serve_inner(paths, None, shutdown, worker_start).await
+    serve_inner(paths, ServeOptions::default(), shutdown, worker_start).await
 }
 
 async fn serve_inner(
     paths: RuntimePaths,
-    execution: Option<ExecutionConfig>,
+    mut options: ServeOptions,
     shutdown: impl Future<Output = ()>,
     worker_start: impl FnOnce() + Send + 'static,
 ) -> Result<()> {
-    let guard = StateGuard::acquire(&paths)?;
+    let guard = Arc::new(StateGuard::acquire(&paths)?);
     let paths = guard.paths.clone();
     let socket_path = guard.paths.socket();
     if let Ok(meta) = std::fs::symlink_metadata(&socket_path) {
@@ -97,7 +125,17 @@ async fn serve_inner(
             }
         }
     }
+    let identity = DaemonIdentity {
+        instance_id: CommandId::new(),
+        pid: std::process::id(),
+        state_dir: std::fs::canonicalize(&paths.state)?,
+        config_dir: std::fs::canonicalize(&paths.config)?,
+        executable: std::fs::canonicalize(std::env::current_exe()?)?,
+        service_id: options.service_id.take(),
+    };
+    let mut lifecycle = Lifecycle::new(identity);
     let database = guard.paths.database();
+    let worker_guard = guard.clone();
     let (sender, mut receiver) = mpsc::channel::<Job>(64);
     let journal = JournalHandle(sender);
     let (ready_tx, ready_rx) = oneshot::channel();
@@ -106,7 +144,7 @@ async fn serve_inner(
         .spawn(move || {
             // The worker owns the lock even if its async supervisor is aborted
             // or dropped. Declare this before the store so it drops last.
-            let _guard = guard;
+            let _guard = worker_guard;
             worker_start();
             let store = Store::open(&database).and_then(|mut store| {
                 store.recover_interrupted(now_ms())?;
@@ -134,10 +172,12 @@ async fn serve_inner(
             .await
             .map_err(|_| RuntimeError::WorkerStopped)?
             .map_err(RuntimeError::State)?;
-        let mut supervisor = execution.map(|config| Supervisor::new(config, &paths, journal.clone())).transpose()?;
+        let mut supervisor = options.execution.take().map(|config| Supervisor::new(config, &paths, journal.clone())).transpose()?;
         let blobs = Arc::new(BlobStore::open(paths.state.join("blobs")).map_err(|error| RuntimeError::State(error.to_string()))?);
         let blob_admission = Arc::new(tokio::sync::Semaphore::new(4));
         let (control_sender, mut controls) = mpsc::channel::<Control>(64);
+        let (lifecycle_sender, mut lifecycle_controls) = mpsc::channel::<LifecycleControl>(16);
+        let admission = lifecycle.admission.clone();
         let listener = UnixListener::bind(&socket_path)?;
         std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
         let meta = std::fs::symlink_metadata(&socket_path)?;
@@ -146,13 +186,26 @@ async fn serve_inner(
             dev: meta.dev(),
             ino: meta.ino(),
         };
+        if let Some(on_ready) = options.on_ready.take() { on_ready(&lifecycle.status().identity)?; }
         let mut clients = JoinSet::new();
         tokio::pin!(shutdown);
         let loop_result = loop {
+            lifecycle.advance(&journal, supervisor.as_ref()).await;
             tokio::select! {
                 () = &mut shutdown => break Ok(()),
+                Some(control) = lifecycle_controls.recv() => {
+                    if let Some(written) = lifecycle.handle(control, &journal, supervisor.as_ref()).await {
+                        // Receipt persistence already happened. A bounded response
+                        // write barrier lets the controller observe Commit first.
+                        let _ = tokio::time::timeout(Duration::from_secs(31), written).await;
+                        break Ok(());
+                    }
+                },
+                () = admission.changed() => {},
                 Some(control) = controls.recv(), if supervisor.is_some() => {
-                    if let Some(supervisor) = &mut supervisor { supervisor.handle(control).await; }
+                    if !admission.is_open() && !matches!(control.action, ClientAction::CancelTurn(_)) {
+                        let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "daemon admission is closed for shutdown")));
+                    } else if let Some(supervisor) = &mut supervisor { supervisor.handle(control).await; }
                 },
                 Some(completion) = async { supervisor.as_mut().expect("enabled supervisor").next_completion().await },
                     if supervisor.as_ref().is_some_and(Supervisor::has_tasks) => {
@@ -161,12 +214,16 @@ async fn serve_inner(
                 Some(_) = clients.join_next(), if !clients.is_empty() => {},
                 accepted = listener.accept(), if clients.len() < 64 => {
                     let (stream, _) = match accepted { Ok(accepted) => accepted, Err(error) => break Err(error.into()) };
-                    let journal = journal.clone();
-                    let control = supervisor.as_ref().map(|_| control_sender.clone());
-                    let previews = supervisor.as_ref().map(|supervisor| supervisor.previews.clone());
-                    let blobs = blobs.clone();
-                    let blob_admission = blob_admission.clone();
-                    clients.spawn(async move { let _ = connection(stream, journal, control, previews, blobs, blob_admission).await; });
+                    let services = ConnectionServices {
+                        journal: journal.clone(),
+                        control: supervisor.as_ref().map(|_| control_sender.clone()),
+                        previews: supervisor.as_ref().map(|supervisor| supervisor.previews.clone()),
+                        blobs: blobs.clone(),
+                        blob_admission: blob_admission.clone(),
+                        admission: admission.clone(),
+                        lifecycle: lifecycle_sender.clone(),
+                    };
+                    clients.spawn(async move { let _ = connection(stream, services).await; });
                 }
             }
         };
@@ -181,17 +238,37 @@ async fn serve_inner(
         .await
         .map_err(|_| RuntimeError::WorkerStopped)?
         .map_err(|_| RuntimeError::WorkerStopped)?;
+    if let Err(error) = &outcome {
+        lifecycle.failed(error);
+    }
+    if outcome.is_ok() {
+        lifecycle.stopped()?;
+    }
+    // Both journal and async owners retain the lock until receipt persistence.
+    drop(guard);
     outcome
 }
 
-async fn connection(
-    stream: UnixStream,
+struct ConnectionServices {
     journal: JournalHandle,
     control: Option<mpsc::Sender<Control>>,
     previews: Option<LivePreviews>,
     blobs: Arc<BlobStore>,
     blob_admission: Arc<tokio::sync::Semaphore>,
-) -> Result<()> {
+    admission: Admission,
+    lifecycle: mpsc::Sender<LifecycleControl>,
+}
+
+async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<()> {
+    let ConnectionServices {
+        journal,
+        control,
+        previews,
+        blobs,
+        blob_admission,
+        admission,
+        lifecycle,
+    } = services;
     if stream.peer_cred()?.uid() != rustix::process::geteuid().as_raw() {
         return Err(RuntimeError::ForeignPeer);
     }
@@ -204,6 +281,18 @@ async fn connection(
             return Ok(());
         };
         let request: ClientRequest = serde_json::from_slice(&frame)?;
+        let mut written = None;
+        let mut activity = if matches!(
+            &request.action,
+            ClientAction::Execute(_)
+                | ClientAction::StartTurn(_)
+                | ClientAction::ResumeTurn(_)
+                | ClientAction::StoreTextBlob { .. }
+        ) {
+            admission.enter().map(Some)
+        } else {
+            Ok(None)
+        };
         let result = if request.version != PROTOCOL_VERSION {
             Err(ProtocolError {
                 code: ErrorCode::VersionMismatch,
@@ -212,6 +301,25 @@ async fn connection(
                     request.version, PROTOCOL_VERSION
                 ),
             })
+        } else if let Err(error) = &activity {
+            Err(error.clone())
+        } else if let ClientAction::Lifecycle(command) = &request.action {
+            let (reply, response) = oneshot::channel();
+            let (after_write, write_complete) = oneshot::channel();
+            match lifecycle.try_send(LifecycleControl {
+                command: command.clone(),
+                reply,
+                written: write_complete,
+            }) {
+                Ok(()) => {
+                    written = Some(after_write);
+                    response.await.map_err(|_| RuntimeError::WorkerStopped)?
+                }
+                Err(_) => Err(protocol(
+                    ErrorCode::Busy,
+                    "lifecycle queue is full or closing",
+                )),
+            }
         } else if let ClientAction::GetTurnPreview { run_id, after } = &request.action {
             Ok(ServerResult::TurnPreview(previews.as_ref().and_then(
                 |previews| previews.get(*run_id, after.as_ref()),
@@ -231,13 +339,14 @@ async fn connection(
                 let reference = reference.clone();
                 let (offset, length) = (*offset, *length as usize);
                 let blobs = blobs.clone();
+                let owner = journal.clone();
                 let permit = blob_admission
                     .clone()
                     .acquire_owned()
                     .await
                     .map_err(|_| RuntimeError::WorkerStopped)?;
                 tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
+                    let (_permit, _owner) = (permit, owner);
                     let bytes = blobs
                         .read_range(&reference, offset, length)
                         .map_err(store_error)?;
@@ -260,13 +369,14 @@ async fn connection(
                 let encoded = base64.clone();
                 let blobs = blobs.clone();
                 let owner = journal.clone();
+                let activity = activity.as_mut().expect("admitted upload").take();
                 let permit = blob_admission
                     .clone()
                     .acquire_owned()
                     .await
                     .map_err(|_| RuntimeError::WorkerStopped)?;
                 tokio::task::spawn_blocking(move || {
-                    let (_permit, _owner) = (permit, owner);
+                    let (_permit, _owner, _activity) = (permit, owner, activity);
                     let bytes = base64::engine::general_purpose::STANDARD
                         .decode(encoded)
                         .map_err(|_| {
@@ -301,6 +411,7 @@ async fn connection(
                     match control.try_send(Control {
                         action: request.action,
                         reply,
+                        _activity: activity.as_mut().expect("admitted control").take(),
                     }) {
                         Ok(()) => response.await.map_err(|_| RuntimeError::WorkerStopped)?,
                         Err(mpsc::error::TrySendError::Full(_)) => Err(protocol(
@@ -323,7 +434,9 @@ async fn connection(
                     "actor commands belong to the executor; use start_turn, resume_turn, or cancel_turn",
                 ))
             } else {
+                let activity = activity.as_mut().expect("admitted journal job").take();
                 match journal.0.try_send(Box::new(move |store| {
+                    let _activity = activity;
                     let _ = reply.send(dispatch(store, request.action).map_err(store_error));
                 })) {
                     Ok(()) => response.await.map_err(|_| RuntimeError::WorkerStopped)?,
@@ -348,6 +461,9 @@ async fn connection(
         )
         .await
         .map_err(|_| RuntimeError::State("slow local client timed out".into()))??;
+        if let Some(written) = written {
+            let _ = written.send(());
+        }
     }
 }
 
@@ -361,6 +477,7 @@ fn actor_command(action: &ClientAction) -> bool {
             | Command::BeginRun { .. }
             | Command::ResumeRun { .. }
             | Command::RequestRunPause { .. }
+            | Command::RequestRunStopPause { .. }
             | Command::SetRunState { .. }
             | Command::PrepareTool { .. }
             | Command::StartTool { .. }
@@ -395,7 +512,10 @@ fn dispatch(
             }
             ServerResult::Command(Box::new(store.execute(&command, now_ms())?))
         }
-        ClientAction::StartTurn(_) | ClientAction::ResumeTurn(_) | ClientAction::CancelTurn(_) => {
+        ClientAction::Lifecycle(_)
+        | ClientAction::StartTurn(_)
+        | ClientAction::ResumeTurn(_)
+        | ClientAction::CancelTurn(_) => {
             return Err(strapon_store::StoreError::Invalid(
                 "execution control requires the supervisor".into(),
             ));

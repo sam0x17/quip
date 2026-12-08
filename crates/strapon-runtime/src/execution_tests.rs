@@ -357,3 +357,164 @@ async fn failed_fallback_write_retains_ownership_until_a_fence_is_persisted() {
     .await
     .expect("failed-finalization regression must not hang");
 }
+
+#[tokio::test]
+async fn forced_stop_persists_every_pause_before_signalling_any_executor() {
+    use crate::lifecycle::{Lifecycle, LifecycleControl};
+    let mut fixture = Fixture::new().await;
+    let first = fixture.begin().await;
+    let second = fixture.begin().await;
+    let ids = [first.id, second.id];
+    for run in [&first, &second] {
+        let lease = run.lease();
+        let cancellation = Cancellation::new();
+        let token = cancellation.clone();
+        let journal = fixture.journal.clone();
+        let task = fixture.supervisor.tasks.spawn(async move {
+            token.cancelled().await;
+            for id in ids {
+                let current = journal.get_run(id).await.unwrap();
+                assert!(
+                    current.pause_requested,
+                    "every intent must precede cancellation"
+                );
+                assert_eq!(current.pause_reason.as_deref(), Some("user_requested_stop"));
+            }
+            journal
+                .execute_with_disposition(CommandRequest::new(Command::SetRunState {
+                    lease,
+                    state: RunState::Paused,
+                    reason: Some("executor cleanup".into()),
+                }))
+                .await
+                .unwrap();
+            (lease, Ok(()))
+        });
+        fixture.supervisor.active.insert(
+            lease.run_id,
+            ActiveRun {
+                lease,
+                cancellation,
+                task: task.id(),
+            },
+        );
+    }
+    let mut lifecycle = Lifecycle::new(DaemonIdentity {
+        instance_id: CommandId::new(),
+        pid: std::process::id(),
+        state_dir: fixture.directory.path().join("state"),
+        config_dir: fixture.directory.path().join("config"),
+        executable: std::env::current_exe().unwrap(),
+        service_id: None,
+    });
+    let ticket = ShutdownTicket::new(&lifecycle.status(), true);
+    let pending = lifecycle.admission.enter().unwrap();
+    let (reply, response) = oneshot::channel();
+    let (_written, write_complete) = oneshot::channel();
+    lifecycle
+        .handle(
+            LifecycleControl {
+                command: LifecycleCommand::Prepare { ticket },
+                reply,
+                written: write_complete,
+            },
+            &fixture.journal,
+            Some(&fixture.supervisor),
+        )
+        .await;
+    assert!(matches!(
+        response.await.unwrap().unwrap(),
+        ServerResult::Lifecycle(_)
+    ));
+    lifecycle
+        .advance(&fixture.journal, Some(&fixture.supervisor))
+        .await;
+    for active in fixture.supervisor.active.values() {
+        assert!(!active.cancellation.is_cancelled());
+        assert!(
+            !fixture
+                .journal
+                .get_run(active.lease.run_id)
+                .await
+                .unwrap()
+                .pause_requested
+        );
+    }
+    drop(pending);
+    lifecycle
+        .advance(&fixture.journal, Some(&fixture.supervisor))
+        .await;
+    assert_eq!(
+        lifecycle.status().operation.unwrap().phase,
+        ShutdownPhase::Draining
+    );
+    while let Some(completion) = fixture.supervisor.next_completion().await {
+        fixture.supervisor.finished(completion).await.unwrap();
+    }
+    lifecycle
+        .advance(&fixture.journal, Some(&fixture.supervisor))
+        .await;
+    assert_eq!(
+        lifecycle.status().operation.unwrap().phase,
+        ShutdownPhase::Prepared
+    );
+    for id in ids {
+        let run = fixture.journal.get_run(id).await.unwrap();
+        assert_eq!(run.state, RunState::Paused);
+        assert_eq!(run.reason.as_deref(), Some("user_requested_stop"));
+    }
+}
+
+#[tokio::test]
+async fn forced_stop_storage_failure_keeps_admission_closed_without_cancelling() {
+    use crate::lifecycle::{Lifecycle, LifecycleControl};
+    let mut fixture = Fixture::new().await;
+    let run = fixture.begin().await;
+    fixture.install_waiting_actor(run.lease());
+    let mut lifecycle = Lifecycle::new(DaemonIdentity {
+        instance_id: CommandId::new(),
+        pid: std::process::id(),
+        state_dir: fixture.directory.path().join("state"),
+        config_dir: fixture.directory.path().join("config"),
+        executable: std::env::current_exe().unwrap(),
+        service_id: None,
+    });
+    let ticket = ShutdownTicket::new(&lifecycle.status(), true);
+    let (reply, response) = oneshot::channel();
+    let (_written, write_complete) = oneshot::channel();
+    lifecycle
+        .handle(
+            LifecycleControl {
+                command: LifecycleCommand::Prepare { ticket },
+                reply,
+                written: write_complete,
+            },
+            &fixture.journal,
+            Some(&fixture.supervisor),
+        )
+        .await;
+    response.await.unwrap().unwrap();
+    fixture.drop_job_after.store(1, Ordering::SeqCst);
+    lifecycle
+        .advance(&fixture.journal, Some(&fixture.supervisor))
+        .await;
+    assert_eq!(
+        lifecycle.status().operation.unwrap().phase,
+        ShutdownPhase::Failed
+    );
+    assert!(!lifecycle.admission.is_open());
+    assert!(
+        !fixture.supervisor.active[&run.id]
+            .cancellation
+            .is_cancelled()
+    );
+    assert!(
+        !fixture
+            .journal
+            .get_run(run.id)
+            .await
+            .unwrap()
+            .pause_requested
+    );
+    fixture.stop().await;
+}

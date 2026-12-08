@@ -26,10 +26,15 @@ The client protocol supports UTF-8 text uploads up to 4 MiB and verified blob
 reads in chunks up to 64 KiB.
 
 The `client` feature builds without the store, agent, model, or native-tool
-dependencies. The `server` feature supplies journal ownership and execution.
-This layer does not yet install user services, manage engine loading/unloading,
-or automatically continue goals after restart. Global settings and MCP service
-management are also pending.
+dependencies. The `server` feature supplies journal ownership, execution,
+settings persistence, and launchd and systemd user-service adapters. The service
+controller coordinates shutdown with the daemon before unloading a registration.
+Ordinary stops refuse active work. Forced stops record pause intent before
+cancelling workers and wait for a durable shutdown receipt.
+
+The settings store uses a revision and content digest to detect concurrent
+edits. The applied record identifies the daemon instance that loaded the saved
+configuration. The current execution profile connects to an external endpoint.
 
 Part of the [strapon workspace](https://github.com/sam0x17/strapon). See the
 [development guide](https://github.com/sam0x17/strapon/blob/main/docs/development.md)

@@ -101,6 +101,7 @@ async fn disconnected_mutation_reuses_the_exact_durable_command() {
                             state: RunState::Running,
                             reason: None,
                             pause_requested: false,
+                            pause_reason: None,
                         }),
                     }))),
                 };
@@ -188,6 +189,7 @@ async fn external_branch_selection_discards_previous_branch_run() {
             state: RunState::Running,
             reason: None,
             pause_requested: false,
+            pause_reason: None,
         };
         let mut new_session = old_session.clone();
         new_session.active_branch = BranchId::new();
@@ -206,6 +208,7 @@ async fn external_branch_selection_discards_previous_branch_run() {
             state: RunState::Paused,
             reason: None,
             pause_requested: true,
+            pause_reason: None,
         };
         let expected = new_run.clone();
 

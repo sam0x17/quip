@@ -248,6 +248,19 @@ impl Store {
         }
     }
 
+    /// Lists only running or waiting runs in ascending UUID order. The cursor is
+    /// exclusive, and a page may end at the shared byte limit before `limit`.
+    /// This is not a snapshot: lifecycle callers must close admission before
+    /// using several pages to account for all executing work.
+    pub fn list_executing_runs(&self, after: Option<RunId>, limit: u32) -> Result<Vec<Run>> {
+        query_limit(limit)?;
+        page_records(
+            &self.connection,
+            "SELECT record FROM runs INDEXED BY runs_executing_id WHERE state IN ('running','waiting') AND id > ?1 ORDER BY id LIMIT ?2",
+            params![after.map(|id| id.to_string()).unwrap_or_default(), limit],
+        )
+    }
+
     /// Lists every tool state for a run in ascending UUID order.
     /// The cursor is exclusive; UUID order does not guarantee chronological order.
     /// Pages are not a snapshot: concurrent inserts below the cursor may be omitted.
@@ -414,7 +427,11 @@ impl Store {
                         RunState::Interrupted
                     };
                     run.reason = Some(
-                        if has_unknown {
+                        if run.pause_requested
+                            && run.pause_reason.as_deref() == Some("user_requested_stop")
+                        {
+                            "user_requested_stop"
+                        } else if has_unknown {
                             "tool_outcome_unknown"
                         } else if run.pause_requested {
                             "user requested pause"

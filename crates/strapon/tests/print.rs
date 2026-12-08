@@ -148,6 +148,7 @@ impl Fixture {
             state: RunState::Running,
             reason: None,
             pause_requested: false,
+            pause_reason: None,
         };
         (stream, run, request)
     }
