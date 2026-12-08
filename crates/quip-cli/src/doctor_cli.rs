@@ -1,0 +1,553 @@
+use quip_runtime::{
+    AppliedSettings, Client, CredentialMode, ExecutionSettings, RuntimeError, RuntimePaths,
+    Settings, SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore,
+    engine::omlx::{OmlxError, provision},
+    lifecycle_status,
+    service::{
+        ManagerState, ServiceError, ServiceManager, ServiceSpec, ServiceStatus, SystemCommandRunner,
+    },
+};
+use quip_types::{DaemonIdentity, ErrorCode, LifecycleStatus};
+use serde::Serialize;
+use std::{
+    env,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+#[derive(Debug)]
+pub(crate) struct ChecksFailed;
+
+impl std::fmt::Display for ChecksFailed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("one or more local checks failed")
+    }
+}
+
+impl std::error::Error for ChecksFailed {}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    Ok,
+    Notice,
+    Failed,
+}
+
+impl Status {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Notice => "notice",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Check {
+    name: &'static str,
+    status: Status,
+    detail: String,
+}
+
+#[derive(Serialize)]
+struct Report {
+    version: &'static str,
+    os: &'static str,
+    architecture: &'static str,
+    checks: Vec<Check>,
+}
+
+impl Report {
+    fn record(&mut self, name: &'static str, status: Status, detail: impl Into<String>) {
+        self.checks.push(Check {
+            name,
+            status,
+            detail: detail.into(),
+        });
+    }
+
+    fn write(&self, json: bool, mut output: impl Write) -> io::Result<()> {
+        if json {
+            serde_json::to_writer_pretty(&mut output, self)?;
+            writeln!(output)?;
+        } else {
+            writeln!(
+                output,
+                "Quip {} on {} {}",
+                self.version, self.os, self.architecture
+            )?;
+            for item in &self.checks {
+                writeln!(
+                    output,
+                    "[{}] {}  {}",
+                    item.status.label(),
+                    item.name,
+                    item.detail
+                )?;
+            }
+        }
+        output.flush()
+    }
+}
+
+pub(crate) async fn run(
+    paths: &RuntimePaths,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let executable = env::current_exe()?;
+    let mut report = Report {
+        version: env!("CARGO_PKG_VERSION"),
+        os: env::consts::OS,
+        architecture: env::consts::ARCH,
+        checks: Vec::new(),
+    };
+    check_host(&mut report);
+    check_tools(&mut report, &executable);
+    let (daemon, service) = tokio::join!(
+        inspect_daemon(paths),
+        inspect_service(paths, executable.clone())
+    );
+    let identity = report_daemon(&mut report, daemon);
+    let installed = report_service(&mut report, service);
+    let credential_mode = if identity
+        .as_ref()
+        .map_or(installed, |daemon| daemon.service_id.is_some())
+    {
+        CredentialMode::Service
+    } else {
+        CredentialMode::Foreground
+    };
+    check_settings(
+        &mut report,
+        paths,
+        &executable,
+        identity.as_ref(),
+        credential_mode,
+    );
+
+    report.write(json, io::stdout().lock())?;
+    if report
+        .checks
+        .iter()
+        .any(|check| check.status == Status::Failed)
+    {
+        return Err(ChecksFailed.into());
+    }
+    Ok(())
+}
+
+fn check_host(report: &mut Report) {
+    let (status, detail) = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        match provision::probe_host() {
+            Ok(host) => (
+                Status::Ok,
+                format!(
+                    "macOS {} and {} GiB of unified memory meet oMLX setup requirements.",
+                    host.macos_major,
+                    host.memory_bytes >> 30
+                ),
+            ),
+            Err(error) => (Status::Notice, error.to_string()),
+        }
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        let module = if Path::new("/sys/module/nvidia").is_dir()
+            || Path::new("/proc/driver/nvidia/version").is_file()
+        {
+            "NVIDIA kernel module detected."
+        } else {
+            "NVIDIA kernel module absent."
+        };
+        (
+            Status::Notice,
+            format!("Managed CUDA inference is still being qualified. {module}"),
+        )
+    } else {
+        (
+            Status::Notice,
+            "Managed oMLX requires native Apple Silicon macOS.".into(),
+        )
+    };
+    report.record("managed_backend_host", status, detail);
+}
+
+fn executable_file(path: &Path) -> bool {
+    path.is_file() && rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
+}
+
+fn check_tools(report: &mut Report, executable: &Path) {
+    let shell = env::var_os("SHELL").map_or_else(|| PathBuf::from("/bin/sh"), PathBuf::from);
+    if shell.is_absolute() && executable_file(&shell) {
+        report.record("shell", Status::Ok, "The current shell is executable.");
+    } else {
+        report.record(
+            "shell",
+            Status::Failed,
+            "SHELL must name an absolute executable file for new chats.",
+        );
+    }
+    let git_available = env::var_os("PATH").is_some_and(|value| {
+        env::split_paths(&value).any(|directory| executable_file(&directory.join("git")))
+    });
+    if git_available {
+        report.record("git", Status::Ok, "Git is available on PATH.");
+    } else {
+        report.record(
+            "git",
+            Status::Notice,
+            "Git on PATH is required for coding-agent worktrees.",
+        );
+    }
+    if !executable_file(executable) {
+        report.record(
+            "execution_helper",
+            Status::Failed,
+            "The current Quip executable is unavailable for shell tool handoff.",
+        );
+    }
+}
+
+async fn inspect_daemon(paths: &RuntimePaths) -> Result<Option<LifecycleStatus>, &'static str> {
+    tokio::time::timeout(Duration::from_secs(4), async {
+        let mut client = match Client::connect(paths).await {
+            Ok(client) => client,
+            Err(RuntimeError::Io(error))
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(socket_error(error)),
+        };
+        let status = lifecycle_status(&mut client).await.map_err(socket_error)?;
+        if status.identity.state_dir != paths.state || status.identity.config_dir != paths.config {
+            return Err("The running daemon uses a different state or config directory.");
+        }
+        Ok(Some(status))
+    })
+    .await
+    .map_err(|_| "The daemon status request timed out.")?
+}
+
+fn socket_error(error: RuntimeError) -> &'static str {
+    match error {
+        RuntimeError::Io(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            "Permission denied on the local daemon socket."
+        }
+        RuntimeError::ForeignPeer => "The daemon socket belongs to another user.",
+        RuntimeError::Remote(error) if error.code == ErrorCode::VersionMismatch => {
+            "The daemon and CLI use different protocol versions."
+        }
+        _ => "The local daemon socket could not exchange status.",
+    }
+}
+
+fn report_daemon(
+    report: &mut Report,
+    daemon: Result<Option<LifecycleStatus>, &'static str>,
+) -> Option<DaemonIdentity> {
+    let daemon = match daemon {
+        Ok(Some(daemon)) => daemon,
+        Ok(None) => {
+            report.record(
+                "daemon",
+                Status::Notice,
+                "No daemon listening at the selected state directory.",
+            );
+            return None;
+        }
+        Err(detail) => {
+            report.record("daemon", Status::Failed, detail);
+            return None;
+        }
+    };
+    let mode = if daemon.identity.service_id.is_some() {
+        "user service"
+    } else {
+        "foreground"
+    };
+    let (status, admission) = if daemon.admission_open {
+        (Status::Ok, "admission open")
+    } else {
+        (Status::Notice, "admission closed")
+    };
+    report.record(
+        "daemon",
+        status,
+        format!(
+            "Socket responded from PID {} ({mode}, {admission}).",
+            daemon.identity.pid
+        ),
+    );
+    Some(daemon.identity)
+}
+
+async fn inspect_service(
+    paths: &RuntimePaths,
+    executable: PathBuf,
+) -> Result<ServiceStatus, (Status, &'static str)> {
+    match paths.state.join("binding.json").try_exists() {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err((
+                Status::Notice,
+                "No daemon state binding at the selected state directory.",
+            ));
+        }
+        Err(_) => return Err((Status::Failed, "Could not read the daemon state binding.")),
+    }
+    let home = env::var_os("HOME").map(PathBuf::from).ok_or((
+        Status::Notice,
+        "HOME is unset. The user service could not be inspected.",
+    ))?;
+    let manager = ServiceSpec::for_current_user(paths.clone(), executable, home)
+        .and_then(|spec| ServiceManager::new(spec, Arc::new(SystemCommandRunner)))
+        .map_err(|_| (Status::Failed, "Invalid service paths or executable."))?;
+    tokio::time::timeout(Duration::from_secs(8), manager.status())
+        .await
+        .map_err(|_| {
+            (
+                Status::Failed,
+                "The service manager status request timed out.",
+            )
+        })?
+        .map_err(|error| match error {
+            ServiceError::Ownership(_) => (
+                Status::Failed,
+                "Service ownership differs from its registration. See quip daemon status.",
+            ),
+            ServiceError::ManagerTransition(_) => (
+                Status::Notice,
+                "The service manager is changing the daemon process.",
+            ),
+            ServiceError::Degraded(_) => (
+                Status::Failed,
+                "The service requires recovery. See quip daemon status.",
+            ),
+            ServiceError::ManagerTimeout => (
+                Status::Failed,
+                "The service manager status request timed out.",
+            ),
+            _ => (
+                Status::Failed,
+                "The user service status could not be read. See quip daemon status.",
+            ),
+        })
+}
+
+fn report_service(
+    report: &mut Report,
+    service: Result<ServiceStatus, (Status, &'static str)>,
+) -> bool {
+    let service = match service {
+        Ok(service) => service,
+        Err((status, detail)) => {
+            report.record("service", status, detail);
+            return false;
+        }
+    };
+    let state = match service.manager_state {
+        ManagerState::Running => "running",
+        ManagerState::Stopped => "stopped",
+        ManagerState::Unloaded => "unloaded",
+    };
+    let (status, detail) = if service.pending.is_some() {
+        (
+            Status::Notice,
+            format!(
+                "Service generation {} has a pending operation.",
+                service.generation
+            ),
+        )
+    } else if service.installed {
+        let status = if service.manager_state == ManagerState::Running {
+            Status::Ok
+        } else {
+            Status::Notice
+        };
+        (
+            status,
+            format!("Service generation {} is {state}.", service.generation),
+        )
+    } else {
+        (
+            Status::Notice,
+            "No Quip user service is registered for this state directory.".into(),
+        )
+    };
+    report.record("service", status, detail);
+    service.installed
+}
+
+fn check_settings(
+    report: &mut Report,
+    paths: &RuntimePaths,
+    executable: &Path,
+    identity: Option<&DaemonIdentity>,
+    credential_mode: CredentialMode,
+) {
+    let store = match SettingsStore::open(&paths.config) {
+        Ok(store) => store,
+        Err(error) => {
+            report.record("desired_settings", Status::Failed, error.to_string());
+            return;
+        }
+    };
+    let snapshot: Option<SettingsSnapshot> = match store.load() {
+        Ok(snapshot) => {
+            report.record(
+                "desired_settings",
+                Status::Ok,
+                format!("Saved settings revision {}.", snapshot.stamp.revision),
+            );
+            Some(snapshot)
+        }
+        Err(SettingsError::Missing) => {
+            report.record(
+                "desired_settings",
+                Status::Notice,
+                "No settings.toml at the selected config directory.",
+            );
+            None
+        }
+        Err(error) => {
+            report.record("desired_settings", Status::Failed, error.to_string());
+            return;
+        }
+    };
+    match store.load_applied(&paths.state) {
+        Ok(record) => check_applied(
+            report,
+            snapshot.as_ref().map(|snapshot| &snapshot.stamp),
+            record.as_ref(),
+            identity,
+        ),
+        Err(error) => report.record("applied_settings", Status::Failed, error.to_string()),
+    }
+
+    if let Some(snapshot) = snapshot {
+        check_backend(
+            report,
+            &snapshot.settings,
+            paths,
+            executable,
+            credential_mode,
+        );
+        check_lightpanda(report, &snapshot.settings);
+    }
+}
+
+fn check_lightpanda(report: &mut Report, settings: &Settings) {
+    let (status, detail) = match (
+        settings.lightpanda,
+        settings.lightpanda_executable.as_deref(),
+    ) {
+        (false, _) => (Status::Ok, "Disabled in saved settings."),
+        (true, Some(path)) if executable_file(path) => {
+            (Status::Ok, "The configured Lightpanda file is executable.")
+        }
+        (true, Some(_)) => (
+            Status::Notice,
+            "The configured Lightpanda file is unavailable or lacks execute permission.",
+        ),
+        (true, None) => (
+            Status::Notice,
+            "Lightpanda is enabled. Set lightpanda_executable or run quip setup on Apple Silicon.",
+        ),
+    };
+    report.record("lightpanda", status, detail);
+}
+
+fn check_applied(
+    report: &mut Report,
+    desired: Option<&SettingsStamp>,
+    applied: Option<&AppliedSettings>,
+    identity: Option<&DaemonIdentity>,
+) {
+    let Some(applied) = applied else {
+        report.record(
+            "applied_settings",
+            Status::Notice,
+            "No recorded daemon settings application.",
+        );
+        return;
+    };
+    let revision = applied.captured.as_ref().map_or_else(
+        || "startup defaults".into(),
+        |stamp| format!("revision {}", stamp.revision),
+    );
+    let (status, detail) = if identity != Some(&applied.daemon) {
+        (Status::Notice, format!("Last daemon loaded {revision}."))
+    } else if applied.captured.as_ref() != desired {
+        (
+            Status::Notice,
+            format!("The running daemon loaded {revision}. Saved settings differ from startup."),
+        )
+    } else if applied.has_overrides {
+        (
+            Status::Notice,
+            format!("The running daemon loaded {revision} with startup overrides."),
+        )
+    } else {
+        (
+            Status::Ok,
+            format!("The running daemon loaded the saved settings at {revision}."),
+        )
+    };
+    report.record("applied_settings", status, detail);
+}
+
+fn check_backend(
+    report: &mut Report,
+    settings: &Settings,
+    paths: &RuntimePaths,
+    executable: &Path,
+    credential_mode: CredentialMode,
+) {
+    let (status, detail) = match &settings.execution {
+        ExecutionSettings::JournalOnly => (
+            Status::Notice,
+            "Saved execution mode is journal-only.".into(),
+        ),
+        ExecutionSettings::ExternalQwen(_) => match settings
+            .execution_config(executable.to_path_buf(), credential_mode)
+        {
+            Ok(_) => (
+                Status::Ok,
+                "External Qwen endpoint and configured credentials pass startup validation.".into(),
+            ),
+            Err(error) => (Status::Failed, error.to_string()),
+        },
+        ExecutionSettings::ManagedOmlx(managed) => {
+            match settings.managed_omlx_plan(&paths.config, executable.to_path_buf()) {
+                Ok(_) => (
+                    Status::Ok,
+                    format!(
+                        "Managed oMLX preflight passed for {} ({} instances). Weights match the local verification receipt.",
+                        managed.model, managed.instances
+                    ),
+                ),
+                Err(SettingsError::ManagedOmlx(OmlxError::Io(error)))
+                    if error.kind() == io::ErrorKind::NotFound =>
+                {
+                    let detail = if executable_file(&managed.python) {
+                        format!(
+                            "Managed oMLX model files are missing. Run quip model download {}.",
+                            managed.model
+                        )
+                    } else {
+                        "Managed oMLX Python is missing. Run quip setup.".into()
+                    };
+                    (Status::Failed, detail)
+                }
+                Err(error) => (Status::Failed, error.to_string()),
+            }
+        }
+    };
+    report.record("backend", status, detail);
+}
