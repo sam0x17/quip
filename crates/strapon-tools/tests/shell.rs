@@ -524,6 +524,42 @@ async fn cancelling_or_dropping_a_blocked_large_gate_transfer_cannot_grant_execu
 }
 
 #[tokio::test]
+async fn interrupted_pid_publication_does_not_imply_a_live_descendant() {
+    let fixture = Fixture::new();
+    let context = fixture.context.clone();
+    let task = tokio::spawn(async move {
+        NativeTools::new().execute("bash", json!({"command":"/bin/sh -c 'exec 3>child.1; printf ready > publication-open; while [ ! -e publish ]; do sleep 0.01; done; printf \"%s\\n\" \"$$\" >&3; while [ ! -e release ]; do sleep 0.01; done; printf bad > forbidden.1' & wait"}), &context, Cancellation::new()).await
+    });
+    let _abort = AbortExecution(task.abort_handle());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !fixture.root.path().join("publication-open").exists() {
+            assert!(!task.is_finished());
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let process = fixture.observer.processes.lock().unwrap()[0].clone();
+    assert!(group_has_runnable_descendant(process.pid));
+    assert!(
+        fs::read(fixture.root.path().join("child.1"))
+            .unwrap()
+            .is_empty()
+    );
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert_reaped(process.pid);
+    fs::write(fixture.root.path().join("publish"), b"go").unwrap();
+    fs::write(fixture.root.path().join("release"), b"go").unwrap();
+    assert_fork_descendants_stopped(&fixture, process.pid).await;
+    assert!(
+        fs::read(fixture.root.path().join("child.1"))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn concurrent_forks_cannot_survive_dropped_execution_to_mutate_after_release() {
     // A small fixed batch exercises Darwin's snapshot-based killpg traversal.
     // Every descendant gates its mutation, so none can race ahead of abort.
@@ -553,47 +589,68 @@ async fn concurrent_forks_cannot_survive_dropped_execution_to_mutate_after_relea
         assert!(task.await.unwrap_err().is_cancelled());
         assert_reaped(process.pid);
         fs::write(fixture.root.path().join("release"), b"go").unwrap();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let mut running = group_has_runnable_descendant(process.pid);
-                for entry in fs::read_dir(fixture.root.path()).unwrap() {
-                    let entry = entry.unwrap();
-                    let name = entry.file_name();
-                    let name = name.to_str().unwrap();
-                    assert!(
-                        !name.starts_with("forbidden."),
-                        "a fork survived cleanup and mutated after release"
-                    );
-                    if name.starts_with("child.") {
-                        if let Some(pid) = fs::read_to_string(entry.path())
-                            .ok()
-                            .and_then(|text| text.trim().parse().ok())
-                        {
-                            running |= descendant_can_run(pid, process.pid);
-                        } else {
-                            running = true;
-                        }
-                    }
-                }
-                if !running {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("forked descendants must stop after cancellation");
-        assert!(fs::read_dir(fixture.root.path()).unwrap().all(|entry| {
-            !entry
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with("forbidden.")
-        }));
+        assert_fork_descendants_stopped(&fixture, process.pid).await;
     }
 }
 
+async fn assert_fork_descendants_stopped(fixture: &Fixture, group: u32) {
+    let mut group_live_or_unresolved = Vec::new();
+    let mut published_live_or_unresolved = Vec::new();
+    let mut incomplete_pid_files = Vec::new();
+    let stopped = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            group_live_or_unresolved = runnable_group_descendants(group);
+            published_live_or_unresolved.clear();
+            incomplete_pid_files.clear();
+            for entry in fs::read_dir(fixture.root.path()).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name();
+                let name = name.to_str().unwrap();
+                assert!(
+                    !name.starts_with("forbidden."),
+                    "a fork survived cleanup and mutated after release"
+                );
+                if name.starts_with("child.") {
+                    if let Ok(pid) = fs::read_to_string(entry.path()).unwrap().trim().parse() {
+                        if descendant_can_run(pid, group) {
+                            published_live_or_unresolved.push(pid);
+                        }
+                    } else {
+                        // Redirection creates the file before printf publishes
+                        // the PID. Cancellation can leave it empty permanently;
+                        // the independent group scan still checks unpublished children.
+                        incomplete_pid_files.push(name.to_owned());
+                    }
+                }
+            }
+            if group_live_or_unresolved.is_empty() && published_live_or_unresolved.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(
+        stopped.is_ok(),
+        "forked descendants must stop after cancellation: group={group}, \
+         group_live_or_unresolved={group_live_or_unresolved:?}, \
+         published_live_or_unresolved={published_live_or_unresolved:?}, \
+         incomplete_pid_files={incomplete_pid_files:?}"
+    );
+    assert!(fs::read_dir(fixture.root.path()).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("forbidden.")
+    }));
+}
+
 fn group_has_runnable_descendant(group: u32) -> bool {
+    !runnable_group_descendants(group).is_empty()
+}
+
+fn runnable_group_descendants(group: u32) -> Vec<u32> {
     #[cfg(target_os = "macos")]
     {
         use libproc::processes::{ProcFilter, pids_by_type};
@@ -603,7 +660,8 @@ fn group_has_runnable_descendant(group: u32) -> bool {
             .unwrap()
             .into_iter()
             .filter(|pid| *pid != 0 && *pid != group)
-            .any(|pid| descendant_can_run(pid, group))
+            .filter(|pid| descendant_can_run(*pid, group))
+            .collect()
     }
     #[cfg(target_os = "linux")]
     {
@@ -617,7 +675,8 @@ fn group_has_runnable_descendant(group: u32) -> bool {
                     .and_then(|name| name.parse::<u32>().ok())
             })
             .filter(|pid| *pid != group && *pid != 0)
-            .any(|pid| descendant_can_run(pid, group))
+            .filter(|pid| descendant_can_run(*pid, group))
+            .collect()
     }
 }
 
