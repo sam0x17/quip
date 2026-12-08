@@ -117,6 +117,16 @@ impl Executor {
         branch: &Branch,
         payload: NodePayload,
     ) -> Result<Branch, ExecutorError> {
+        self.append_with_mail(lease, branch, payload, None).await
+    }
+
+    pub(super) async fn append_with_mail(
+        &self,
+        lease: RunLease,
+        branch: &Branch,
+        payload: NodePayload,
+        consume_mail: Option<MailConsumption>,
+    ) -> Result<Branch, ExecutorError> {
         let execution = self
             .command(Command::AppendNode {
                 session_id: branch.session_id,
@@ -125,7 +135,7 @@ impl Executor {
                 id: NodeId::new(),
                 payload,
                 lease: Some(lease),
-                consume_mail: None,
+                consume_mail,
             })
             .await?;
         match execution.outcome.result {

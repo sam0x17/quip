@@ -21,24 +21,79 @@ impl Store {
         query_limit(limit)?;
         let snapshot = self.connection.unchecked_transaction()?;
         session(&snapshot, id)?;
-        if !schema_available(&snapshot)? {
-            return Ok(self
-                .read_mail(id, after, limit)?
+        if schema_available(&snapshot)? {
+            read_context(&snapshot, id, after, limit)
+        } else {
+            Ok(read_mail(&snapshot, id, after, limit)?
                 .into_iter()
                 .map(|item| AgentInboxItem {
                     item,
                     context: None,
                 })
-                .collect());
+                .collect())
         }
-        page_records(
-            &snapshot,
-            "SELECT json_object('item', json(m.record), 'context', json(a.record))
-             FROM mail m LEFT JOIN agent_mail a ON a.id = m.id
-             WHERE m.recipient = ?1 AND m.sequence > ?2 ORDER BY m.sequence LIMIT ?3",
-            params![id.to_string(), sql_integer(after)?, limit],
-        )
     }
+
+    /// Capture the unread prefix and its cursor in the same read transaction.
+    pub fn pending_agent_context(
+        &self,
+        id: SessionId,
+        limit: u32,
+    ) -> Result<(MailboxCursor, Vec<AgentInboxItem>)> {
+        query_limit(limit)?;
+        let snapshot = self.connection.unchecked_transaction()?;
+        if !schema_available(&snapshot)? {
+            return Ok((MailboxCursor::default(), Vec::new()));
+        }
+        let cursor = mailbox(&snapshot, id)?;
+        let items = if cursor.accepted == cursor.consumed {
+            Vec::new()
+        } else {
+            read_context(&snapshot, id, cursor.consumed, limit)?
+        };
+        Ok((cursor, items))
+    }
+}
+
+fn read_context(
+    c: &Connection,
+    id: SessionId,
+    after: MailSequence,
+    limit: u32,
+) -> Result<Vec<AgentInboxItem>> {
+    page_records(
+        c,
+        "SELECT json_object('item', json(m.record), 'context', json(a.record))
+         FROM mail m LEFT JOIN agent_mail a ON a.id = m.id
+         WHERE m.recipient = ?1 AND m.sequence > ?2 ORDER BY m.sequence LIMIT ?3",
+        params![id.to_string(), sql_integer(after)?, limit],
+    )
+}
+
+pub(crate) fn validate_context(
+    c: &Connection,
+    id: SessionId,
+    items: &[AgentInboxItem],
+    consumption: Option<MailConsumption>,
+) -> Result<()> {
+    let Some(consumption) = consumption else {
+        return Err(StoreError::Invalid(
+            "mail context requires consumption".into(),
+        ));
+    };
+    let count = u32::try_from(items.len())
+        .ok()
+        .filter(|count| (1..=MAX_QUERY_ITEMS).contains(count))
+        .ok_or_else(|| StoreError::Invalid("invalid mail context size".into()))?;
+    if !schema_available(c)?
+        || consumption.expected_consumed.checked_add(u64::from(count)) != Some(consumption.through)
+        || read_context(c, id, consumption.expected_consumed, count)? != items
+    {
+        return Err(StoreError::Invalid(
+            "mail context must match the persisted mailbox prefix".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn send(

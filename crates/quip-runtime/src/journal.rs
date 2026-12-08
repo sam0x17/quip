@@ -79,4 +79,12 @@ impl Journal for JournalHandle {
     ) -> JournalFuture<'_, Vec<ToolInvocation>> {
         Box::pin(self.call(move |store| store.list_run_tools(id, after, limit)))
     }
+
+    fn pending_agent_context(
+        &self,
+        id: SessionId,
+        limit: u32,
+    ) -> JournalFuture<'_, (MailboxCursor, Vec<AgentInboxItem>)> {
+        Box::pin(self.call(move |store| store.pending_agent_context(id, limit)))
+    }
 }

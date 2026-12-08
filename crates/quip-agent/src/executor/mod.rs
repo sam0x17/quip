@@ -3,6 +3,7 @@
 
 mod browser;
 mod journal;
+mod mail;
 mod model;
 mod output;
 mod preview;
@@ -65,6 +66,13 @@ pub trait Journal: Send + Sync {
         after: Option<ToolInvocationId>,
         limit: u32,
     ) -> JournalFuture<'_, Vec<ToolInvocation>>;
+    fn pending_agent_context(
+        &self,
+        _id: SessionId,
+        _limit: u32,
+    ) -> JournalFuture<'_, (MailboxCursor, Vec<AgentInboxItem>)> {
+        Box::pin(async { Ok((MailboxCursor::default(), Vec::new())) })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -175,6 +183,7 @@ impl Executor {
         }
         let mut system_initialized = false;
         let mut skills_refreshed = false;
+        let mut mail_staged = false;
         loop {
             if cancellation.is_cancelled() {
                 return self.pause(lease, "turn cancelled").await;
@@ -289,6 +298,12 @@ impl Executor {
                 self.append(lease, &loaded.branch, NodePayload::SystemPatch(patch))
                     .await?;
                 continue;
+            }
+            if !mail_staged {
+                mail_staged = true;
+                if self.stage_pending_mail(lease, &loaded.branch).await? {
+                    continue;
+                }
             }
             progress.phase(TurnPhase::WaitingForModel);
             let permit = tokio::select! {
@@ -518,6 +533,7 @@ impl Executor {
                     }
                     self.append(lease, &loaded.branch, NodePayload::Message(message))
                         .await?;
+                    mail_staged = false;
                     if !has_tools {
                         let finished = self.transition(lease, RunState::Completed, None).await?;
                         return match finished.state {

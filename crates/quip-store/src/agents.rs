@@ -1,6 +1,7 @@
 //! Durable delegated session identities, policy snapshots, and lifecycle.
 
 mod mail;
+pub(super) use mail::validate_context as validate_mail_context;
 
 use crate::*;
 use std::num::NonZeroU16;

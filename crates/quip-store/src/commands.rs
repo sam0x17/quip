@@ -131,6 +131,9 @@ fn apply_with_waiting(
             } else {
                 None
             };
+            if let NodePayload::AgentMail { items } = payload {
+                agents::validate_mail_context(c, *session_id, items, consumption)?;
+            }
             let node = ConversationNode {
                 id: *id,
                 session_id: *session_id,
