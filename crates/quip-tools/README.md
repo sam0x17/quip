@@ -90,6 +90,21 @@ The structured result retains exit code, cancellation/timeout, output completene
 process-binding/cleanup failures, and uncertainty. Nonzero exit codes are error
 results with their captured output intact.
 
+## Lightpanda
+
+`browser::LightpandaSession` accepts an absolute path to a verified Lightpanda
+binary. It negotiates MCP stdio and exposes all 13 browser tools with the
+`mcp__lightpanda__` prefix. The first request launches the browser in a private
+temporary home with a cleared environment and no saved cookies. Public search
+uses Lightpanda's keyless provider. Telemetry and core dumps are disabled.
+
+Each chat owns its browser handle. The caller keeps that handle across turns
+and detaches and disposes of it with `close_if_idle` or `close`. Requests have a
+60-second deadline and a 32 MiB response limit. In-flight cancellation or
+transport failure closes the browser. A later request starts with fresh state.
+The library leaves effect reconciliation and authorization to the caller.
+Quip's daemon still needs to connect these tools to chat execution and settings.
+
 ## Skills
 
 The `skills` feature is included by `native` and can also be enabled on its own.
@@ -184,3 +199,8 @@ Tests use synthetic temporary projects and processes. They do not run inference,
 install engines, or modify live user files. The behavior contract comes from the
 pinned Pi baseline recorded in the repository's implementation plan; the native
 implementation does not invoke Pi.
+
+To exercise the installed Lightpanda binary and local web fixtures, set
+`QUIP_TEST_LIGHTPANDA` to the absolute binary path and run
+`cargo test -p quip-tools --test lightpanda_smoke -- --ignored`. Set
+`QUIP_TEST_LIGHTPANDA_WEB=1` to include public keyless search.

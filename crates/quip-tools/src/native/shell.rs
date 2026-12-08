@@ -23,7 +23,7 @@ const CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Owns an unreaped PID until its process group has been signaled. This matters:
 /// signaling after reaping could target a newly reused PID/process-group ID.
-struct OwnedProcess {
+pub(super) struct OwnedProcess {
     child: Child,
     pid: Pid,
     reaped: bool,
@@ -38,7 +38,7 @@ struct CleanupReport {
 }
 
 impl OwnedProcess {
-    fn new(mut child: Child) -> io::Result<Self> {
+    pub(super) fn new(mut child: Child) -> io::Result<Self> {
         let Some(pid) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) else {
             let _ = child.kill();
             let _ = child.wait();
@@ -50,6 +50,20 @@ impl OwnedProcess {
             reaped: false,
             gate: None,
         })
+    }
+
+    pub(super) fn take_pipes(&mut self) -> io::Result<(ChildStdin, ChildStdout)> {
+        let stdin = self
+            .child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("child has no stdin pipe"))?;
+        let stdout = self
+            .child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("child has no stdout pipe"))?;
+        Ok((ChildStdin::from_std(stdin)?, ChildStdout::from_std(stdout)?))
     }
 
     fn exited(&mut self) -> io::Result<bool> {
