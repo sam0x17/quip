@@ -1,0 +1,985 @@
+//! Styled, bounded Markdown previews for the interactive transcript.
+
+use crate::transcript::safe_text;
+use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag};
+use ratatui::{
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+};
+use std::ops::Range;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+const MAX_DEPTH: usize = 32;
+const MAX_ROWS: usize = 4096;
+const MAX_TABLE_CELLS: usize = 256 * 1024;
+const HEADING: Color = Color::Rgb(205, 154, 34);
+const LINK: Color = Color::Rgb(105, 173, 208);
+const CODE: Color = Color::Rgb(167, 152, 215);
+const CODE_BLOCK: Color = Color::Rgb(104, 183, 141);
+const MUTED: Color = Color::Rgb(157, 165, 169);
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct MarkdownOptions {
+    preserve_source_markers: bool,
+}
+
+impl MarkdownOptions {
+    pub(crate) fn user() -> Self {
+        Self {
+            preserve_source_markers: true,
+        }
+    }
+}
+
+pub(crate) fn render_markdown(
+    text: &str,
+    width: u16,
+    style: Style,
+    options: MarkdownOptions,
+) -> Vec<Line<'static>> {
+    let source = safe_text(text);
+    let width = usize::from(width.max(1));
+    let renderer = Renderer {
+        source: &source,
+        options,
+    };
+    let mut lines = match parse(&source) {
+        Some(nodes) => renderer.blocks(&nodes, width, style, 0..source.len(), true),
+        None => wrap(vec![Span::styled(source, style)], width),
+    };
+    if lines.is_empty() {
+        lines.push(Line::default());
+    }
+    lines
+}
+
+struct Node<'a> {
+    event: Event<'a>,
+    range: Range<usize>,
+    children: Vec<Node<'a>>,
+}
+
+fn parse(source: &str) -> Option<Vec<Node<'_>>> {
+    let options =
+        Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
+    let mut stack: Vec<Node<'_>> = Vec::new();
+    let mut nodes = Vec::new();
+    for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
+        let node = match event {
+            Event::Start(_) => {
+                if stack.len() == MAX_DEPTH {
+                    return None;
+                }
+                stack.push(Node {
+                    event,
+                    range,
+                    children: Vec::new(),
+                });
+                continue;
+            }
+            Event::End(_) => stack.pop()?,
+            _ => Node {
+                event,
+                range,
+                children: Vec::new(),
+            },
+        };
+        match stack.last_mut() {
+            Some(parent) => parent.children.push(node),
+            None => nodes.push(node),
+        }
+    }
+    Some(nodes)
+}
+
+struct Renderer<'a> {
+    source: &'a str,
+    options: MarkdownOptions,
+}
+
+type Cells = Vec<Span<'static>>;
+type Rows = Vec<Line<'static>>;
+
+impl Renderer<'_> {
+    fn blocks(
+        &self,
+        nodes: &[Node<'_>],
+        width: usize,
+        style: Style,
+        bounds: Range<usize>,
+        outer: bool,
+    ) -> Rows {
+        let mut lines = Vec::new();
+        let mut previous = None;
+        let mut index = 0;
+        while index < nodes.len() && lines.len() < MAX_ROWS {
+            let first = &nodes[index];
+            let block = is_block(first);
+            let start = index;
+            index += 1;
+            while !block && index < nodes.len() && !is_block(&nodes[index]) {
+                index += 1;
+            }
+            let mut next = if block {
+                self.block(first, width, style)
+            } else {
+                wrap(self.inline(&nodes[start..index], style), width)
+            };
+            if next.is_empty() {
+                continue;
+            }
+            if let Some(prev) = previous {
+                let prev: &Node<'_> = prev;
+                let blank = self.blank_between(prev.range.end, first.range.start);
+                let paragraph_before_list = matches!(prev.event, Event::Start(Tag::Paragraph))
+                    && matches!(first.event, Event::Start(Tag::List(_)));
+                let spaced = wants_spacing(prev) && !paragraph_before_list;
+                if blank || spaced {
+                    lines.push(Line::default());
+                }
+            } else if outer && self.source[..first.range.start].contains('\n') {
+                lines.push(Line::default());
+            }
+            next.truncate(MAX_ROWS - lines.len());
+            lines.append(&mut next);
+            previous = Some(&nodes[index - 1]);
+        }
+        if outer
+            && lines.len() < MAX_ROWS
+            && previous.is_some_and(|last| self.blank_between(last.range.end, bounds.end))
+        {
+            lines.push(Line::default());
+        }
+        lines
+    }
+
+    fn blank_between(&self, from: usize, to: usize) -> bool {
+        let Some(gap) = self.source.get(from..to) else {
+            return false;
+        };
+        // Block offsets can include one or more terminating newlines.
+        let trailing = self.source.as_bytes()[..from]
+            .iter()
+            .rev()
+            .take_while(|&&byte| matches!(byte, b' ' | b'\t' | b'\n'))
+            .filter(|&&byte| byte == b'\n')
+            .take(2)
+            .count();
+        gap.bytes().filter(|&byte| byte == b'\n').take(2).count() + trailing >= 2
+    }
+
+    fn block(&self, node: &Node<'_>, width: usize, style: Style) -> Rows {
+        match &node.event {
+            Event::Start(Tag::Paragraph) => wrap(self.inline(&node.children, style), width),
+            Event::Start(Tag::Heading { level, .. }) => {
+                let heading_style = style.fg(HEADING).add_modifier(Modifier::BOLD);
+                let heading_style = if *level == HeadingLevel::H1 {
+                    heading_style.add_modifier(Modifier::UNDERLINED)
+                } else {
+                    heading_style
+                };
+                let mut cells = Vec::new();
+                if *level as usize >= 3 {
+                    push(
+                        &mut cells,
+                        &format!("{} ", "#".repeat(*level as usize)),
+                        heading_style,
+                    );
+                }
+                self.append_inline(&node.children, heading_style, &mut cells, &mut false);
+                wrap(cells, width)
+            }
+            Event::Start(Tag::CodeBlock(kind)) => self.code(node, kind, width, style),
+            Event::Start(Tag::BlockQuote(_)) => {
+                let quote = style.fg(MUTED).add_modifier(Modifier::ITALIC);
+                if width < 3 {
+                    return self.blocks(&node.children, width, quote, node.range.clone(), false);
+                }
+                let mut lines =
+                    self.blocks(&node.children, width - 2, quote, node.range.clone(), false);
+                for line in &mut lines {
+                    let border = if line.spans.is_empty() { "│" } else { "│ " };
+                    line.spans.insert(0, Span::styled(border, style.fg(MUTED)));
+                }
+                lines
+            }
+            Event::Start(Tag::List(_)) => self.list(node, width, style, 0),
+            Event::Start(Tag::Table(columns)) => self.table(node, columns.len(), width, style),
+            Event::Start(Tag::HtmlBlock) => {
+                let html = strip_comments(&self.source[node.range.clone()]);
+                if html.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    wrap(vec![Span::styled(html.trim().to_owned(), style)], width)
+                }
+            }
+            Event::Rule => vec![Line::styled("─".repeat(width.min(80)), style.fg(MUTED))],
+            _ => wrap(self.inline(std::slice::from_ref(node), style), width),
+        }
+    }
+
+    fn inline(&self, nodes: &[Node<'_>], style: Style) -> Cells {
+        let mut cells = Vec::new();
+        self.append_inline(nodes, style, &mut cells, &mut false);
+        cells
+    }
+
+    fn append_inline(
+        &self,
+        nodes: &[Node<'_>],
+        style: Style,
+        cells: &mut Cells,
+        drop_space: &mut bool,
+    ) {
+        for node in nodes {
+            let raw = &self.source[node.range.clone()];
+            match &node.event {
+                Event::Start(tag) => {
+                    let nested = match tag {
+                        Tag::Emphasis => style.add_modifier(Modifier::ITALIC),
+                        Tag::Strong => style.add_modifier(Modifier::BOLD),
+                        Tag::Strikethrough if raw.starts_with("~~") => {
+                            style.add_modifier(Modifier::CROSSED_OUT)
+                        }
+                        Tag::Strikethrough => {
+                            push(cells, raw, style);
+                            continue;
+                        }
+                        Tag::Link { .. } => style.fg(LINK).add_modifier(Modifier::UNDERLINED),
+                        _ => style,
+                    };
+                    self.append_inline(&node.children, nested, cells, drop_space);
+                }
+                Event::Text(_) => {
+                    // Offset events skip the backslash in escaped punctuation and keep an entity's raw range.
+                    if self.options.preserve_source_markers
+                        && escaped(self.source, node.range.start)
+                    {
+                        push(cells, "\\", style);
+                    }
+                    let text = if *drop_space {
+                        raw.trim_start_matches([' ', '\t'])
+                    } else {
+                        raw
+                    };
+                    push(cells, text, style);
+                    *drop_space = false;
+                }
+                Event::Code(text) => push(cells, text, style.fg(CODE)),
+                Event::InlineHtml(_) | Event::Html(_) if raw.starts_with("<!--") => {
+                    *drop_space = cells
+                        .last()
+                        .is_none_or(|span| span.content.ends_with([' ', '\t']));
+                }
+                Event::InlineHtml(_) | Event::Html(_) => push(cells, raw, style),
+                Event::SoftBreak | Event::HardBreak => push(cells, "\n", style),
+                Event::TaskListMarker(_) => {}
+                _ => push(cells, raw, style),
+            }
+        }
+    }
+
+    fn code(&self, node: &Node<'_>, kind: &CodeBlockKind<'_>, width: usize, style: Style) -> Rows {
+        let mut content = String::new();
+        for child in &node.children {
+            if let Event::Text(text) = &child.event {
+                content.push_str(text);
+            }
+        }
+        let language = match kind {
+            CodeBlockKind::Fenced(info) => {
+                if node.range.end == self.source.len()
+                    && let Some(tail) = content.trim_end_matches('\n').rsplit('\n').next()
+                    && is_partial_fence(tail, self.source, node.range.start)
+                {
+                    content.truncate(content.trim_end_matches('\n').len() - tail.len());
+                }
+                info.as_ref()
+            }
+            CodeBlockKind::Indented => "",
+        };
+        let border = style.fg(MUTED);
+        let mut lines = wrap(vec![Span::styled(format!("```{language}"), border)], width);
+        let content = content.strip_suffix('\n').unwrap_or(&content);
+        for line in content.split('\n') {
+            if lines.len() == MAX_ROWS {
+                break;
+            }
+            let mut next = wrap(
+                vec![Span::styled(format!("  {line}"), style.fg(CODE_BLOCK))],
+                width,
+            );
+            next.truncate(MAX_ROWS - lines.len());
+            lines.append(&mut next);
+        }
+        if lines.len() < MAX_ROWS {
+            let mut closing = wrap(vec![Span::styled("```", border)], width);
+            closing.truncate(MAX_ROWS - lines.len());
+            lines.append(&mut closing);
+        }
+        lines
+    }
+
+    fn list(&self, node: &Node<'_>, width: usize, style: Style, depth: usize) -> Rows {
+        let Event::Start(Tag::List(start)) = node.event else {
+            return Vec::new();
+        };
+        let loose = node
+            .children
+            .windows(2)
+            .any(|items| self.blank_between(items[0].range.end, items[1].range.start))
+            || node.children.iter().any(|item| {
+                item.children
+                    .windows(2)
+                    .any(|parts| self.blank_between(parts[0].range.end, parts[1].range.start))
+            });
+        let mut lines = Vec::new();
+        for (index, item) in node.children.iter().enumerate() {
+            if lines.len() == MAX_ROWS {
+                break;
+            }
+            if loose && index > 0 {
+                lines.push(Line::default());
+            }
+            let raw = &self.source[item.range.clone()];
+            let marker = if self.options.preserve_source_markers {
+                source_list_marker(raw, start.is_some())
+            } else {
+                None
+            };
+            let mut marker = marker.map_or_else(
+                || start.map_or_else(|| "-".to_owned(), |n| format!("{}.", n + index as u64)),
+                str::to_owned,
+            );
+            marker.push(' ');
+            if let Some(checked) = task_marker(&item.children) {
+                marker.push_str(if checked { "[x] " } else { "[ ] " });
+            }
+            let indent = (depth * 4).min(width.saturating_sub(1));
+            let prefix = format!("{}{marker}", " ".repeat(indent));
+            let prefix_width = prefix.len().min(width.saturating_sub(1));
+            let item_width = width - prefix_width;
+            let mut pending = true;
+            let mut from = 0;
+            while from < item.children.len() && lines.len() < MAX_ROWS {
+                let next_list = item.children[from..]
+                    .iter()
+                    .position(|child| matches!(child.event, Event::Start(Tag::List(_))))
+                    .map_or(item.children.len(), |offset| from + offset);
+                let mut next = if from == next_list {
+                    from += 1;
+                    pending = false;
+                    self.list(&item.children[next_list], width, style, depth + 1)
+                } else {
+                    let mut body = self.blocks(
+                        &item.children[from..next_list],
+                        item_width,
+                        style,
+                        item.range.clone(),
+                        false,
+                    );
+                    from = next_list;
+                    for line in &mut body {
+                        let lead = if pending {
+                            Span::styled(prefix[..prefix_width].to_owned(), style.fg(CODE))
+                        } else {
+                            Span::styled(" ".repeat(prefix_width), style)
+                        };
+                        line.spans.insert(0, lead);
+                        pending = false;
+                    }
+                    body
+                };
+                next.truncate(MAX_ROWS - lines.len());
+                lines.append(&mut next);
+            }
+            if pending && lines.len() < MAX_ROWS {
+                lines.push(Line::styled(
+                    prefix.trim_end()[..prefix.trim_end().len().min(width)].to_owned(),
+                    style.fg(CODE),
+                ));
+            }
+        }
+        lines
+    }
+}
+
+fn is_block(node: &Node<'_>) -> bool {
+    matches!(
+        node.event,
+        Event::Rule
+            | Event::Start(
+                Tag::Paragraph
+                    | Tag::Heading { .. }
+                    | Tag::BlockQuote(_)
+                    | Tag::CodeBlock(_)
+                    | Tag::HtmlBlock
+                    | Tag::List(_)
+                    | Tag::Table(_)
+            )
+    )
+}
+
+fn wants_spacing(node: &Node<'_>) -> bool {
+    is_block(node) && !matches!(node.event, Event::Start(Tag::List(_) | Tag::HtmlBlock))
+}
+
+fn escaped(source: &str, start: usize) -> bool {
+    source.as_bytes()[..start]
+        .iter()
+        .rev()
+        .take_while(|&&byte| byte == b'\\')
+        .count()
+        % 2
+        == 1
+}
+
+fn strip_comments(text: &str) -> String {
+    let mut rest = text;
+    let mut output = String::new();
+    while let Some((before, comment)) = rest.split_once("<!--") {
+        output.push_str(before);
+        match comment.split_once("-->") {
+            Some((_, after)) => rest = after,
+            None => return output,
+        }
+    }
+    output.push_str(rest);
+    output
+}
+
+fn is_partial_fence(tail: &str, source: &str, start: usize) -> bool {
+    let Some(fence) = source[start..].trim_start().chars().next() else {
+        return false;
+    };
+    let tail = tail.trim();
+    matches!(fence, '`' | '~')
+        && (1..=2).contains(&tail.len())
+        && tail.chars().all(|ch| ch == fence)
+}
+
+fn source_list_marker(raw: &str, ordered: bool) -> Option<&str> {
+    let raw = raw.trim_start_matches(' ');
+    if ordered {
+        let digits = raw.bytes().take_while(u8::is_ascii_digit).count();
+        (digits > 0 && matches!(raw.as_bytes().get(digits), Some(b'.' | b')')))
+            .then(|| &raw[..=digits])
+    } else {
+        raw.starts_with(['-', '+', '*']).then(|| &raw[..1])
+    }
+}
+
+fn task_marker(nodes: &[Node<'_>]) -> Option<bool> {
+    let first = nodes.first()?;
+    match first.event {
+        Event::TaskListMarker(checked) => Some(checked),
+        Event::Start(Tag::Paragraph) => task_marker(&first.children),
+        _ => None,
+    }
+}
+
+impl Renderer<'_> {
+    fn table(&self, node: &Node<'_>, columns: usize, width: usize, style: Style) -> Rows {
+        if width < columns * 4 + 1 {
+            return self.raw_table(node, width, style);
+        }
+        let mut natural = vec![1; columns];
+        let mut minimum = vec![1; columns];
+        let cells: Vec<_> = node
+            .children
+            .iter()
+            .map(|row| {
+                let cell_style = if matches!(row.event, Event::Start(Tag::TableHead)) {
+                    style.add_modifier(Modifier::BOLD)
+                } else {
+                    style
+                };
+                row.children
+                    .iter()
+                    .take(columns)
+                    .enumerate()
+                    .map(|(i, cell)| {
+                        let content = self.inline(&cell.children, cell_style);
+                        let plain: String =
+                            content.iter().map(|span| span.content.as_ref()).collect();
+                        let longest = plain
+                            .split_whitespace()
+                            .map(UnicodeWidthStr::width)
+                            .max()
+                            .unwrap_or(1);
+                        natural[i] = natural[i].max(plain.width());
+                        minimum[i] = minimum[i].max(longest.min(30));
+                        content
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let widths = table_widths(natural, minimum, width - (3 * columns + 1));
+        let table_width = widths.iter().sum::<usize>() + 3 * columns + 1;
+        let mut rows = vec![table_border(&widths, ['┌', '┬', '┐'], style)];
+        let separator = table_border(&widths, ['├', '┼', '┤'], style);
+        for (row_index, row) in cells.into_iter().enumerate() {
+            if row_index != 0 {
+                rows.push(separator.clone());
+            }
+            let mut wrapped: Vec<_> = row
+                .into_iter()
+                .zip(&widths)
+                .map(|(cell, &width)| wrap(cell, width).into_iter())
+                .collect();
+            let height = wrapped
+                .iter()
+                .map(ExactSizeIterator::len)
+                .max()
+                .unwrap_or(1);
+            if rows.len() + height + 1 > MAX_ROWS
+                || (rows.len() + height + 1) * table_width > MAX_TABLE_CELLS
+            {
+                return self.raw_table(node, width, style);
+            }
+            for _ in 0..height {
+                let mut output = vec![Span::styled("│ ", style)];
+                for (index, &width) in widths.iter().enumerate() {
+                    let mut padding = width;
+                    if let Some(line) = wrapped.get_mut(index).and_then(Iterator::next) {
+                        padding -= line.width();
+                        output.extend(line.spans);
+                    }
+                    let pad_style = if row_index == 0 {
+                        style.add_modifier(Modifier::BOLD)
+                    } else {
+                        style
+                    };
+                    push(&mut output, &" ".repeat(padding), pad_style);
+                    let separator = if index + 1 == columns {
+                        " │"
+                    } else {
+                        " │ "
+                    };
+                    push(&mut output, separator, style);
+                }
+                rows.push(Line::from(output));
+            }
+        }
+        if rows.len() == 2 {
+            rows.push(separator);
+        }
+        rows.push(table_border(&widths, ['└', '┴', '┘'], style));
+        rows
+    }
+
+    fn raw_table(&self, node: &Node<'_>, width: usize, style: Style) -> Rows {
+        let raw = self.source[node.range.clone()]
+            .trim_end_matches('\n')
+            .to_owned();
+        wrap(vec![Span::styled(raw, style)], width)
+    }
+}
+
+fn table_widths(natural: Vec<usize>, mut minimum: Vec<usize>, available: usize) -> Vec<usize> {
+    let columns = natural.len();
+    let min_total = minimum.iter().sum::<usize>();
+    if min_total > available {
+        let remaining = available - columns;
+        let weight_total = min_total - columns;
+        for min in &mut minimum {
+            *min = 1 + (*min - 1) * remaining / weight_total;
+        }
+        let leftover = available - minimum.iter().sum::<usize>();
+        for min in minimum.iter_mut().take(leftover) {
+            *min += 1;
+        }
+        return minimum;
+    }
+    let total = natural.iter().sum::<usize>();
+    if total <= available {
+        return natural;
+    }
+    let extra = available - min_total;
+    for (min, natural) in minimum.iter_mut().zip(&natural) {
+        *min += (*natural - *min) * extra / (total - min_total);
+    }
+    let mut remaining = available - minimum.iter().sum::<usize>();
+    for (min, natural) in minimum.iter_mut().zip(natural) {
+        if remaining == 0 {
+            break;
+        }
+        if *min < natural {
+            *min += 1;
+            remaining -= 1;
+        }
+    }
+    minimum
+}
+
+fn table_border(widths: &[usize], edges: [char; 3], style: Style) -> Line<'static> {
+    let mut text = String::new();
+    text.push(edges[0]);
+    for (index, width) in widths.iter().enumerate() {
+        text.extend(std::iter::repeat_n('─', width + 2));
+        text.push(if index + 1 == widths.len() {
+            edges[2]
+        } else {
+            edges[1]
+        });
+    }
+    Line::styled(text, style)
+}
+
+fn push(cells: &mut Cells, text: &str, style: Style) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(last) = cells.last_mut().filter(|span| span.style == style) {
+        last.content.to_mut().push_str(text);
+    } else {
+        cells.push(Span::styled(text.to_owned(), style));
+    }
+}
+
+#[derive(Default)]
+struct Segment {
+    cells: Cells,
+    width: usize,
+}
+
+impl Segment {
+    fn push(&mut self, text: &str, style: Style) {
+        push(&mut self.cells, text, style);
+        self.width += text.width();
+    }
+
+    fn append(&mut self, other: Self) {
+        self.cells.extend(other.cells);
+        self.width += other.width;
+    }
+}
+
+fn wrap(cells: Cells, width: usize) -> Rows {
+    let mut rows = Vec::new();
+    let mut tokens = Vec::new();
+    let mut token = Segment::default();
+    let mut spaces = false;
+    for span in &cells {
+        for grapheme in span.content.graphemes(true) {
+            if grapheme == "\n" {
+                tokens.push((std::mem::take(&mut token), spaces));
+                wrap_line(&mut rows, std::mem::take(&mut tokens), width);
+                if rows.len() == MAX_ROWS {
+                    return rows;
+                }
+                continue;
+            }
+            let space = grapheme == " ";
+            let cjk = grapheme.chars().any(is_cjk);
+            if (space != spaces || cjk) && !token.cells.is_empty() {
+                tokens.push((std::mem::take(&mut token), spaces));
+            }
+            token.push(grapheme, span.style);
+            spaces = space;
+            if cjk {
+                tokens.push((std::mem::take(&mut token), spaces));
+            }
+        }
+    }
+    tokens.push((token, spaces));
+    wrap_line(&mut rows, tokens, width);
+    rows
+}
+
+fn wrap_line(rows: &mut Rows, tokens: Vec<(Segment, bool)>, width: usize) {
+    let mut line = Segment::default();
+    let fits = tokens
+        .iter()
+        .map(|(segment, _)| segment.width)
+        .sum::<usize>()
+        <= width;
+    if fits {
+        for (token, _) in tokens {
+            line.append(token);
+        }
+    } else {
+        let mut pending_space = Segment::default();
+        for (token, spaces) in tokens {
+            if spaces {
+                pending_space.append(token);
+                continue;
+            }
+            if token.cells.is_empty() {
+                continue;
+            }
+            if line.width + pending_space.width + token.width > width && line.width > 0 {
+                rows.push(Line::from(std::mem::take(&mut line).cells));
+            } else if pending_space.width + token.width <= width {
+                line.append(std::mem::take(&mut pending_space));
+            }
+            pending_space = Segment::default();
+            if token.width <= width {
+                line.append(token);
+            } else {
+                for span in token.cells {
+                    for grapheme in span.content.graphemes(true) {
+                        let symbol = if grapheme.width() > width {
+                            "�"
+                        } else {
+                            grapheme
+                        };
+                        if line.width + symbol.width() > width {
+                            rows.push(Line::from(std::mem::take(&mut line).cells));
+                        }
+                        if rows.len() == MAX_ROWS {
+                            return;
+                        }
+                        line.push(symbol, span.style);
+                    }
+                }
+            }
+            if rows.len() == MAX_ROWS {
+                return;
+            }
+        }
+    }
+    if rows.len() < MAX_ROWS {
+        rows.push(Line::from(line.cells));
+    }
+}
+
+fn is_cjk(ch: char) -> bool {
+    matches!(ch,
+        '\u{1100}'..='\u{11ff}' | '\u{2e80}'..='\u{2fdf}' | '\u{3000}'..='\u{303f}'
+        | '\u{3040}'..='\u{312f}' | '\u{31a0}'..='\u{31ff}' | '\u{3400}'..='\u{4dbf}'
+        | '\u{4e00}'..='\u{9fff}' | '\u{a960}'..='\u{a97f}' | '\u{ac00}'..='\u{d7ff}'
+        | '\u{f900}'..='\u{faff}' | '\u{ff66}'..='\u{ff9f}' | '\u{1b000}'..='\u{1b16f}'
+        | '\u{20000}'..='\u{323af}')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plain(text: &str, width: u16, options: MarkdownOptions) -> Vec<String> {
+        render_markdown(text, width, Style::default(), options)
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect()
+            })
+            .map(|text: String| text.trim_end().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn pi_blocks_and_inline_syntax() {
+        let text = "# Title\n\n## Subtitle\n### Heading 3\n\nFirst **bold** _italic_ ~~strike~~ `code` and [site](https://example.invalid).\nSecond physical line.\n\n- alpha\n- beta\n  - nested\n\n> a quote\n>\n> another line\n\n---";
+        assert_eq!(
+            plain(text, 70, MarkdownOptions::default()),
+            [
+                "Title",
+                "",
+                "Subtitle",
+                "",
+                "### Heading 3",
+                "",
+                "First bold italic strike code and site.",
+                "Second physical line.",
+                "",
+                "- alpha",
+                "- beta",
+                "    - nested",
+                "",
+                "│ a quote",
+                "│",
+                "│ another line",
+                "",
+                &"─".repeat(70)
+            ]
+        );
+        let rendered = render_markdown(
+            "# Heading\n\n**bold** *italic* ~~strike~~ `code` [link](https://example.invalid)",
+            70,
+            Style::default(),
+            MarkdownOptions::default(),
+        );
+        assert_eq!(
+            rendered[0].spans[0].style,
+            Style::default()
+                .fg(HEADING)
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+        );
+        let body = &rendered[2].spans;
+        for (label, modifier) in [
+            ("bold", Modifier::BOLD),
+            ("italic", Modifier::ITALIC),
+            ("strike", Modifier::CROSSED_OUT),
+            ("link", Modifier::UNDERLINED),
+        ] {
+            assert!(body.iter().any(|span| span.content == label && span.style.add_modifier.contains(modifier)));
+        }
+        assert!(
+            body.iter()
+                .any(|span| span.content == "code" && span.style.fg == Some(CODE))
+        );
+    }
+
+    #[test]
+    fn pi_list_markers_and_backslash_escapes() {
+        let list = "Top\n\n+ alpha\n+ beta\n\n7) one\n8) two\n10) three\n\n- [x] done\n- [ ] todo";
+        assert_eq!(
+            plain(list, 50, MarkdownOptions::default()),
+            [
+                "Top",
+                "",
+                "- alpha",
+                "- beta",
+                "",
+                "7. one",
+                "8. two",
+                "9. three",
+                "",
+                "- [x] done",
+                "- [ ] todo"
+            ]
+        );
+        assert_eq!(
+            plain(list, 50, MarkdownOptions::user()),
+            [
+                "Top",
+                "",
+                "+ alpha",
+                "+ beta",
+                "",
+                "7) one",
+                "8) two",
+                "10) three",
+                "",
+                "- [x] done",
+                "- [ ] todo"
+            ]
+        );
+        let escapes = "\\*literal\\* and \\#literal and foo\\.\n";
+        assert_eq!(
+            plain(escapes, 40, MarkdownOptions::default()),
+            ["*literal* and #literal and foo."]
+        );
+        assert_eq!(
+            plain(escapes, 40, MarkdownOptions::user()),
+            ["\\*literal\\* and \\#literal and foo\\."]
+        );
+    }
+
+    #[test]
+    fn pi_code_and_partial_fences() {
+        let text = "Text\n\n```rust\nfn main() {\n    let x = 42;\n}\n```\n\n    indented\n\nlast";
+        assert_eq!(
+            plain(text, 40, MarkdownOptions::default()),
+            [
+                "Text",
+                "",
+                "```rust",
+                "  fn main() {",
+                "      let x = 42;",
+                "  }",
+                "```",
+                "",
+                "```",
+                "  indented",
+                "```",
+                "",
+                "last"
+            ]
+        );
+        let partial = "Here\n\n```rust\nfn main() {}\n``";
+        assert_eq!(
+            plain(partial, 40, MarkdownOptions::default()),
+            ["Here", "", "```rust", "  fn main() {}", "```"]
+        );
+    }
+
+    #[test]
+    fn pi_tables_and_unicode_wrapping() {
+        let table = "Overview\n\n| City | Score |\n| --- | ---: |\n| New York | 13 |\n| Québec | 99 |\n\nDone.";
+        assert_eq!(
+            plain(table, 45, MarkdownOptions::default()),
+            [
+                "Overview",
+                "",
+                "┌──────────┬───────┐",
+                "│ City     │ Score │",
+                "├──────────┼───────┤",
+                "│ New York │ 13    │",
+                "├──────────┼───────┤",
+                "│ Québec   │ 99    │",
+                "└──────────┴───────┘",
+                "",
+                "Done."
+            ]
+        );
+        let text = "One short word joins 界面 😊 and abcd.\n\n- abc def ghi jkl mno pqr stu\n\n> Hello there wide world.";
+        assert_eq!(
+            plain(text, 17, MarkdownOptions::default()),
+            [
+                "One short word",
+                "joins 界面 😊 and",
+                "abcd.",
+                "",
+                "- abc def ghi jkl",
+                "  mno pqr stu",
+                "",
+                "│ Hello there",
+                "│ wide world."
+            ]
+        );
+        for width in 1..30 {
+            assert!(
+                render_markdown(table, width, Style::default(), MarkdownOptions::default())
+                    .iter()
+                    .all(|line| line.width() <= usize::from(width))
+            );
+        }
+    }
+
+    #[test]
+    fn pi_blank_lines_html_and_terminal_safety() {
+        let options = MarkdownOptions::default();
+        let text = "a <!-- comment --> b\n\n<!-- block comment -->\n\n<script>alert(1)</script>\n\n![caption](https://example.invalid/hidden.png)\n\nA &amp; B";
+        assert_eq!(
+            plain(text, 85, options),
+            [
+                "a b",
+                "",
+                "<script>alert(1)</script>",
+                "",
+                "caption",
+                "",
+                "A &amp; B"
+            ]
+        );
+        let html = "Hello <b>literal</b> and <span>example</span>\n\n<https://example.invalid>\n\n<script>\nhere\n</script>";
+        assert_eq!(
+            plain(html, 80, options),
+            [
+                "Hello <b>literal</b> and <span>example</span>",
+                "",
+                "https://example.invalid",
+                "",
+                "<script>",
+                "here",
+                "</script>"
+            ]
+        );
+        assert_eq!(
+            plain("\n\nhello\n\n\nworld\n\n", 25, options),
+            ["", "hello", "", "world", ""]
+        );
+        assert_eq!(
+            plain("**\x1b]0;hidden\x07visible** \x1b[31mred", 25, options),
+            ["visible red"]
+        );
+        assert!(
+            render_markdown(&"x".repeat(200_000), 1, Style::default(), options).len() <= MAX_ROWS
+        );
+    }
+}

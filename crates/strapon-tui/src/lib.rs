@@ -2,6 +2,7 @@
 
 mod app;
 mod editor;
+mod markdown;
 mod network;
 mod terminal;
 mod transcript;
