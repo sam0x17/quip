@@ -4,6 +4,10 @@
 //! admit that context. Runtime admission must also apply backend and measured
 //! hardware limits. Linux artifacts remain candidates until qualified.
 
+mod mac_download;
+
+pub use mac_download::mac_download_manifest;
+
 /// The four reasoning levels supported by the pinned Qwen4 profile.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ReasoningLevel {

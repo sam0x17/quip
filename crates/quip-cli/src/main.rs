@@ -3,8 +3,10 @@ use quip_runtime::{Client, EnvironmentStore, RuntimePaths};
 use quip_types::*;
 use std::{io::IsTerminal, path::PathBuf, sync::Arc};
 
+mod asset_download;
 mod daemon_cli;
 mod migration_cli;
+mod model_cli;
 mod print;
 mod settings_cli;
 mod settings_tui;
@@ -93,6 +95,11 @@ enum Action {
     Migration {
         #[command(subcommand)]
         command: migration_cli::MigrationAction,
+    },
+    /// Prepare pinned model files for a local inference backend.
+    Model {
+        #[command(subcommand)]
+        command: model_cli::ModelAction,
     },
     /// Show the running daemon and its durable event cursor.
     Status,
@@ -189,9 +196,16 @@ enum SessionAction {
 fn main() {
     if let Err(error) = launch() {
         eprintln!("quip: {error}");
-        let code = error
-            .downcast_ref::<print::PrintExitError>()
-            .map_or(1, |error| i32::from(error.exit_code()));
+        let code = if let Some(error) = error.downcast_ref::<print::PrintExitError>() {
+            i32::from(error.exit_code())
+        } else if matches!(
+            error.downcast_ref::<quip_models::download::DownloadError>(),
+            Some(quip_models::download::DownloadError::Cancelled)
+        ) {
+            130
+        } else {
+            1
+        };
         std::process::exit(code);
     }
 }
@@ -214,6 +228,9 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
     let chat = chat_target(&arguments)?;
     if let Some(Action::Migration { command }) = &arguments.command {
         return migration_cli::run(command);
+    }
+    if let Some(Action::Model { command }) = &arguments.command {
+        return model_cli::run(command).await.map_err(Into::into);
     }
     let paths = match (arguments.state_dir, arguments.config_dir) {
         (Some(state), Some(config)) => RuntimePaths::new(state, config)?,
@@ -267,6 +284,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 | Action::Settings { .. }
                 | Action::Update(_)
                 | Action::Migration { .. }
+                | Action::Model { .. }
                 | Action::Path
                 | Action::ExecGate
                 | Action::Resume { .. }
