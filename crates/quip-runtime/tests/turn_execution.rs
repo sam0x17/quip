@@ -354,6 +354,51 @@ fn receipt_run(receipt: &CommandOutcome) -> Run {
 }
 
 #[tokio::test]
+async fn stale_ephemeral_start_cannot_repeat_a_previous_daemons_external_effect() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let create =
+        EnvironmentStore::create_session(&fixture.paths.state, &fixture.cwd, true).unwrap();
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let created = command(ask(&mut client, create.clone()).await);
+    let CommandResult::Session(session) = created.result else {
+        panic!("expected session")
+    };
+    let turn = prompt(&session, 0);
+    let Command::BeginTurn { id, .. } = turn.command else {
+        panic!("expected begin_turn")
+    };
+    drop(client);
+    daemon.stop().await;
+    {
+        let mut durable = quip_store::Store::open(fixture.paths.database()).unwrap();
+        assert!(
+            durable
+                .start_ephemeral_effect(id, ToolInvocationId::new())
+                .unwrap()
+        );
+    }
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let _ = ask(&mut client, create).await;
+    assert!(matches!(
+        client
+            .request(ClientAction::StartTurn(Box::new(turn)))
+            .await,
+        Err(RuntimeError::Remote(ProtocolError {
+            code: ErrorCode::Conflict,
+            ..
+        }))
+    ));
+    assert!(
+        timeout(Duration::from_millis(40), listener.accept())
+            .await
+            .is_err()
+    );
+    drop(client);
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn ephemeral_turn_detaches_replays_only_its_receipt_and_disappears_on_completion() {
     let (listener, endpoint) = listener().await;
     let fixture = Fixture::new();
