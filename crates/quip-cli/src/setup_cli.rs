@@ -1,6 +1,6 @@
 use crate::{
     asset_download::{self, ProgressDisplay},
-    model_cli::check_model_destination,
+    model_cli::{check_model_destination, verify_model},
 };
 use clap::{Args, builder::PossibleValuesParser};
 use quip_models::{
@@ -180,7 +180,7 @@ async fn prepare_environment(
     let result = provision::provision(root, token, |event| match event {
         ProvisionProgress::Download(sample) => {
             display
-                .get_or_insert_with(|| ProgressDisplay::new(sample.total_bytes))
+                .get_or_insert_with(|| ProgressDisplay::new("Download", sample.total_bytes))
                 .update(sample);
         }
         ProvisionProgress::Step(step) => {
@@ -290,33 +290,6 @@ fn missing_model_bytes(manifest: &ArtifactManifest, destination: &Path) -> io::R
                 Err(error) => Err(error),
             }
         })
-}
-
-async fn verify_model(
-    config: &Path,
-    model: &CatalogEntry,
-    directory: &Path,
-    total_bytes: u64,
-    token: &DownloadCancellation,
-) -> Result<PathBuf> {
-    check_cancelled(token)?;
-    eprintln!("Verifying {} in {}", model.name, directory.display());
-    let config = config.to_path_buf();
-    let model = model.id;
-    let directory = directory.to_path_buf();
-    let cancellation = token.clone();
-    let verified = tokio::task::spawn_blocking(move || {
-        let mut display = ProgressDisplay::new(total_bytes);
-        let result =
-            omlx::verify_model_for_setup(&config, model, &directory, &cancellation, |sample| {
-                display.update(sample);
-            });
-        display.finish(result.is_ok());
-        result
-    })
-    .await?;
-    check_cancelled(token)?;
-    Ok(verified?)
 }
 
 fn check_cancelled(token: &DownloadCancellation) -> Result<()> {

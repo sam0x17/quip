@@ -1,9 +1,13 @@
+use crate::asset_download::{self, ProgressDisplay};
 use clap::{Args, Subcommand, builder::PossibleValuesParser};
 use quip_models::catalog::{
     CatalogEntry, DEFAULT_MODEL_ID, MODEL_CATALOG, catalog_entry, mac_download_manifest,
 };
-use quip_models::download::DownloadError;
-use quip_runtime::settings::{SettingsError, SettingsStore};
+use quip_models::download::{DownloadCancellation, DownloadError};
+use quip_runtime::{
+    engine::omlx,
+    settings::{SettingsError, SettingsStore},
+};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -50,12 +54,25 @@ pub(crate) async fn run(config: &Path, action: &ModelAction) -> Result<()> {
         Err(error) => return Err(error.into()),
     };
     let destination = destination(&store, &config, model, args.destination.as_deref())?;
-    crate::asset_download::run(&manifest, &destination, model.name).await?;
-    let receipt_destination = destination.clone();
-    tokio::task::spawn_blocking(move || {
-        quip_runtime::engine::omlx::record_verified_model(&config, model.id, &receipt_destination)
-    })
-    .await??;
+    if omlx::verified_model_path(&config, model.id, &destination).is_err() {
+        let token = DownloadCancellation::new();
+        let operation = async {
+            asset_download::run_cancellable(&manifest, &destination, model.name, &token).await?;
+            verify_model(&config, model, &destination, manifest.total_bytes(), &token).await
+        };
+        tokio::pin!(operation);
+        tokio::select! {
+            biased;
+            result = &mut operation => { result?; }
+            signal = tokio::signal::ctrl_c() => {
+                token.cancel();
+                // Let workers checkpoint partial files and join verification.
+                let _ = operation.await;
+                signal?;
+                return Err(DownloadError::Cancelled.into());
+            }
+        }
+    }
     println!("Model files ready in {}", destination.display());
     Ok(())
 }
@@ -85,7 +102,10 @@ fn destination(
         };
         check_model_destination(&settings, config, model.id, &selected)?;
 
-        let selected = crate::asset_download::prepare_destination(&selected)?;
+        let selected = match omlx::verified_model_path(config, model.id, &selected) {
+            Ok(verified) => verified,
+            Err(_) => asset_download::prepare_destination(&selected)?,
+        };
         if override_path.is_none()
             || settings.model_storage.locations.get(model.id) == Some(&selected)
         {
@@ -106,6 +126,34 @@ fn destination(
         }
     }
     Err(SettingsError::Conflict.into())
+}
+
+pub(crate) async fn verify_model(
+    config: &Path,
+    model: &CatalogEntry,
+    directory: &Path,
+    total_bytes: u64,
+    token: &DownloadCancellation,
+) -> Result<PathBuf> {
+    eprintln!("Verifying {} in {}", model.name, directory.display());
+    let config = config.to_path_buf();
+    let model = model.id;
+    let directory = directory.to_path_buf();
+    let cancellation = token.clone();
+    let verified = tokio::task::spawn_blocking(move || {
+        let mut display = ProgressDisplay::new("Verify", total_bytes);
+        let result =
+            omlx::verify_model_for_setup(&config, model, &directory, &cancellation, |sample| {
+                display.update(sample);
+            });
+        display.finish(result.is_ok());
+        result
+    })
+    .await?;
+    if token.is_cancelled() {
+        return Err(DownloadError::Cancelled.into());
+    }
+    Ok(verified?)
 }
 
 pub(crate) fn check_model_destination(

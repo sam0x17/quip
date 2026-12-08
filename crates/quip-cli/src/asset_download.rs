@@ -11,26 +11,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(crate) async fn run(
-    manifest: &ArtifactManifest,
-    destination: &Path,
-    label: &str,
-) -> Result<(), DownloadError> {
-    let token = DownloadCancellation::new();
-    let operation = run_cancellable(manifest, destination, label, &token);
-    tokio::pin!(operation);
-    tokio::select! {
-        biased;
-        result = &mut operation => result,
-        signal = tokio::signal::ctrl_c() => {
-            token.cancel();
-            // Let workers checkpoint the partial file before exiting.
-            let _ = operation.await;
-            signal.map_err(DownloadError::from).and(Err(DownloadError::Cancelled))
-        }
-    }
-}
-
 pub(crate) async fn run_cancellable(
     manifest: &ArtifactManifest,
     destination: &Path,
@@ -45,7 +25,7 @@ pub(crate) async fn run_cancellable(
         destination.display(),
     );
 
-    let mut display = ProgressDisplay::new(manifest.total_bytes());
+    let mut display = ProgressDisplay::new("Download", manifest.total_bytes());
     let result = downloader
         .download(manifest, destination, token, |progress| {
             display.update(progress);
@@ -88,13 +68,14 @@ pub(crate) fn prepare_destination(path: &Path) -> Result<PathBuf, DownloadError>
 const LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 pub(crate) struct ProgressDisplay {
+    label: &'static str,
     bar: Option<ProgressBar>,
     latest: Option<DownloadProgress>,
     last_line: Option<(Instant, usize)>,
 }
 
 impl ProgressDisplay {
-    pub(crate) fn new(total_bytes: u64) -> Self {
+    pub(crate) fn new(label: &'static str, total_bytes: u64) -> Self {
         let target = ProgressDrawTarget::stderr_with_hz(8);
         let bar = (io::stderr().is_terminal() && !target.is_hidden()).then(|| {
             let style = ProgressStyle::with_template("{wide_bar:.cyan/blue} {percent:>3}% {msg}")
@@ -103,6 +84,7 @@ impl ProgressDisplay {
             ProgressBar::with_draw_target(Some(total_bytes), target).with_style(style)
         });
         Self {
+            label,
             bar,
             latest: None,
             last_line: None,
@@ -120,7 +102,7 @@ impl ProgressDisplay {
                 .last_line
                 .is_none_or(|(last, _)| now.duration_since(last) >= LOG_INTERVAL)
             {
-                eprintln!("{}", progress_line(progress));
+                eprintln!("{}", progress_line(self.label, progress));
                 self.last_line = Some((now, progress.verified_files));
             }
         }
@@ -135,19 +117,19 @@ impl ProgressDisplay {
                 .last_line
                 .is_none_or(|(_, files)| files != progress.verified_files)
         {
-            eprintln!("{}", progress_line(progress));
+            eprintln!("{}", progress_line(self.label, progress));
         }
     }
 }
 
-fn progress_line(progress: DownloadProgress) -> String {
+fn progress_line(label: &str, progress: DownloadProgress) -> String {
     let available = progress.available_bytes.min(progress.total_bytes);
     let percent = if progress.total_bytes == 0 {
         u128::from(progress.verified_files == progress.total_files) * 100
     } else {
         u128::from(available) * 100 / u128::from(progress.total_bytes)
     };
-    format!("Download {percent:>3}% {}", progress_status(progress))
+    format!("{label} {percent:>3}% {}", progress_status(progress))
 }
 
 fn progress_status(progress: DownloadProgress) -> String {
@@ -199,14 +181,15 @@ mod tests {
 
     #[test]
     fn progress_formats_large_byte_totals_and_unavailable_rate() {
-        assert!(progress_line(progress()).starts_with("Download 100%"));
-        assert!(progress_line(progress()).ends_with("--/s  ETA --:--  files 0/1"));
+        assert!(progress_line("Download", progress()).starts_with("Download 100%"));
+        assert!(progress_line("Download", progress()).ends_with("--/s  ETA --:--  files 0/1"));
         assert_eq!(format_eta(Duration::from_secs(3661)), "1:01:01");
     }
 
     #[test]
     fn non_terminal_updates_keep_the_latest_sample_between_log_lines() {
         let mut display = ProgressDisplay {
+            label: "Download",
             bar: None,
             latest: None,
             last_line: None,
