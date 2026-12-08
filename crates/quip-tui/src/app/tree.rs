@@ -1,0 +1,866 @@
+use super::{Action, App, render::truncate};
+use crate::{editor::Editor, network::TreeMutation, palette::role, transcript::safe_text};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use quip_types::{
+    Branch, ConversationNode, ImportedMetadata, MAX_TREE_LABEL_BYTES, NodeId, NodePayload, Session,
+    SessionId, SessionTreeEntry, SessionTreePage, TreeEntryKind,
+};
+use ratatui::{
+    style::Modifier,
+    text::{Line, Span},
+};
+use std::collections::{HashMap, HashSet};
+use tokio::sync::mpsc;
+use unicode_width::UnicodeWidthStr;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    Tree,
+    Fork,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Filter {
+    #[default]
+    Default,
+    NoTools,
+    User,
+    Labeled,
+    All,
+}
+
+impl Filter {
+    fn suffix(self) -> &'static str {
+        match self {
+            Self::Default => "",
+            Self::NoTools => " [no-tools]",
+            Self::User => " [user]",
+            Self::Labeled => " [labeled]",
+            Self::All => " [all]",
+        }
+    }
+}
+
+const FILTERS: [Filter; 5] = [
+    Filter::Default,
+    Filter::NoTools,
+    Filter::User,
+    Filter::Labeled,
+    Filter::All,
+];
+const QUERY_LIMIT: usize = 4096;
+
+struct Row {
+    entry: usize,
+    indent: usize,
+    connector: Option<bool>,
+    parent: Option<usize>,
+    foldable: bool,
+}
+
+pub(super) struct Picker {
+    pub(super) mode: Mode,
+    pub(super) id: SessionId,
+    snapshot: Option<(Session, Branch)>,
+    entries: Vec<SessionTreeEntry>,
+    next: Option<NodeId>,
+    query: Editor,
+    rows: Vec<Row>,
+    selected: usize,
+    page_size: usize,
+    filter: Filter,
+    folded: HashSet<NodeId>,
+    show_label_times: bool,
+    label_edit: Option<(NodeId, Editor)>,
+}
+
+impl Picker {
+    fn new(mode: Mode, id: SessionId) -> Self {
+        Self {
+            mode,
+            id,
+            snapshot: None,
+            entries: Vec::new(),
+            next: None,
+            query: Editor::new(),
+            rows: Vec::new(),
+            selected: 0,
+            page_size: 10,
+            filter: Filter::Default,
+            folded: HashSet::new(),
+            show_label_times: false,
+            label_edit: None,
+        }
+    }
+
+    fn selected_id(&self) -> Option<NodeId> {
+        self.rows
+            .get(self.selected)
+            .map(|row| self.entries[row.entry].id)
+    }
+
+    fn install(&mut self, page: SessionTreePage, after: Option<NodeId>) -> bool {
+        if page.session.id != self.id || after.is_some() && after != self.next {
+            return false;
+        }
+        let selection = if after.is_none() {
+            self.entries.clear();
+            match self.mode {
+                Mode::Tree => page.branch.head,
+                Mode::Fork => None,
+            }
+        } else {
+            if self.snapshot.as_ref().is_none_or(|(session, branch)| {
+                session.metadata_revision != page.session.metadata_revision
+                    || branch != &page.branch
+            }) {
+                return false;
+            }
+            self.selected_id()
+        };
+        self.snapshot = Some((page.session, page.branch));
+        self.entries.extend(page.entries);
+        self.next = page.next;
+        self.rebuild(selection);
+        true
+    }
+
+    fn rebuild(&mut self, selection: Option<NodeId>) {
+        let terms: Vec<_> = self
+            .query
+            .text()
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect();
+        let leaf = self.snapshot.as_ref().and_then(|(_, branch)| branch.head);
+        let visible = |entry: &SessionTreeEntry| {
+            let visible = match self.mode {
+                Mode::Fork => {
+                    entry.kind == TreeEntryKind::User
+                        && !entry.preview.trim().is_empty()
+                        && entry.preview.trim() != "[image]"
+                }
+                Mode::Tree
+                    if entry.kind == TreeEntryKind::Usage
+                        || entry.kind == TreeEntryKind::AssistantToolCall
+                            && leaf != Some(entry.id) =>
+                {
+                    false
+                }
+                Mode::Tree => match self.filter {
+                    Filter::User => entry.kind == TreeEntryKind::User,
+                    Filter::Labeled => entry.label.is_some(),
+                    Filter::Default => entry.kind != TreeEntryKind::Metadata,
+                    Filter::NoTools => {
+                        !matches!(entry.kind, TreeEntryKind::Metadata | TreeEntryKind::Tool)
+                    }
+                    Filter::All => true,
+                },
+            };
+            visible
+                && (terms.is_empty() || {
+                    let haystack = format!(
+                        "{} {} {}",
+                        label(entry.kind),
+                        entry.preview.to_lowercase(),
+                        entry.label.as_deref().unwrap_or_default().to_lowercase(),
+                    );
+                    terms.iter().all(|term| haystack.contains(term))
+                })
+        };
+        if self.mode == Mode::Fork {
+            self.rows = self
+                .entries
+                .iter()
+                .enumerate()
+                .rev()
+                .filter(|(_, entry)| visible(entry))
+                .map(|(entry, _)| Row {
+                    entry,
+                    indent: 0,
+                    connector: None,
+                    parent: None,
+                    foldable: false,
+                })
+                .collect();
+            self.selected = self
+                .row_for(selection)
+                .unwrap_or(self.rows.len().saturating_sub(1));
+        } else {
+            let ids: HashMap<_, _> = self
+                .entries
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| (entry.id, index))
+                .collect();
+            let root = self.entries.len();
+            let mut children = vec![Vec::new(); root + 1];
+            for (index, entry) in self.entries.iter().enumerate().rev() {
+                let parent = entry
+                    .parent
+                    .and_then(|parent| ids.get(&parent).copied())
+                    .unwrap_or(root);
+                children[parent].push(index);
+            }
+            for siblings in &mut children {
+                siblings.sort_by_key(|index| !self.entries[*index].on_active_path);
+            }
+            // A filtered row attaches to its nearest visible ancestor. Walk the
+            // unfiltered order so hidden siblings still retain their ordering.
+            let mut visible_children = vec![Vec::new(); root + 1];
+            let mut stack: Vec<_> = children[root]
+                .iter()
+                .rev()
+                .map(|&entry| (entry, root))
+                .collect();
+            while let Some((entry, parent)) = stack.pop() {
+                let parent = if visible(&self.entries[entry]) {
+                    visible_children[parent].push(entry);
+                    entry
+                } else {
+                    parent
+                };
+                stack.extend(children[entry].iter().rev().map(|&child| (child, parent)));
+            }
+            self.flatten_visible(root, &visible_children);
+            let mut visible_rows = vec![None; root];
+            for (index, row) in self.rows.iter().enumerate() {
+                visible_rows[row.entry] = Some(index);
+            }
+            let mut cursor = selection.and_then(|id| ids.get(&id).copied());
+            self.selected = loop {
+                let Some(index) = cursor else {
+                    break self
+                        .rows
+                        .iter()
+                        .rposition(|row| self.entries[row.entry].on_active_path)
+                        .unwrap_or(0);
+                };
+                if let Some(row) = visible_rows[index] {
+                    break row;
+                }
+                cursor = self.entries[index]
+                    .parent
+                    .and_then(|id| ids.get(&id).copied());
+            };
+        }
+    }
+
+    fn row_for(&self, id: Option<NodeId>) -> Option<usize> {
+        id.and_then(|id| {
+            self.rows
+                .iter()
+                .position(|row| self.entries[row.entry].id == id)
+        })
+    }
+
+    fn flatten_visible(&mut self, root: usize, children: &[Vec<usize>]) {
+        let multiple_roots = children[root].len() > 1;
+        let mut stack: Vec<_> = children[root]
+            .iter()
+            .rev()
+            .map(|&entry| (entry, 0usize, None, None))
+            .collect();
+        self.rows.clear();
+        while let Some((entry, indent, parent, connector)) = stack.pop() {
+            let row = self.rows.len();
+            let foldable = !children[entry].is_empty() && (parent.is_none() || connector.is_some());
+            self.rows.push(Row {
+                entry,
+                indent,
+                connector,
+                parent,
+                foldable,
+            });
+            if self.folded.contains(&self.entries[entry].id) {
+                continue;
+            }
+            let siblings = &children[entry];
+            let split = siblings.len() > 1;
+            let indent = indent
+                + usize::from(split || connector.is_some() || (multiple_roots && parent.is_none()));
+            stack.extend(siblings.iter().enumerate().rev().map(|(sibling, &entry)| {
+                (
+                    entry,
+                    indent,
+                    Some(row),
+                    split.then_some(sibling + 1 == siblings.len()),
+                )
+            }));
+        }
+    }
+
+    fn prefix(&self, row: &Row, width: usize) -> String {
+        let indent = row.indent.min(width / 3);
+        let mut levels = vec!["   "; indent];
+        let mut ancestor = row.parent;
+        while let Some(index) = ancestor {
+            let row = &self.rows[index];
+            if row.connector == Some(false) && row.indent <= indent {
+                levels[row.indent - 1] = "│  ";
+            }
+            ancestor = row.parent;
+        }
+        let folded = self.folded.contains(&self.entries[row.entry].id);
+        if let Some(last) = row.connector
+            && row.indent <= indent
+        {
+            levels[row.indent - 1] = match (last, folded, row.foldable) {
+                (false, true, _) => "├⊞ ",
+                (true, true, _) => "└⊞ ",
+                (false, false, true) => "├⊟ ",
+                (true, false, true) => "└⊟ ",
+                (false, false, false) => "├─ ",
+                (true, false, false) => "└─ ",
+            };
+        }
+        let mut prefix = levels.concat();
+        if folded && row.connector.is_none() {
+            prefix.push_str("⊞ ");
+        }
+        prefix
+    }
+
+    fn branch_key(&mut self, forward: bool) {
+        let Some(row) = self.rows.get(self.selected) else {
+            return;
+        };
+        let id = self.entries[row.entry].id;
+        if (forward && self.folded.remove(&id))
+            || (!forward && row.foldable && self.folded.insert(id))
+        {
+            self.rebuild(Some(id));
+            return;
+        }
+        if forward {
+            while let Some(next) = self.rows.get(self.selected + 1) {
+                if next.parent != Some(self.selected) {
+                    break;
+                }
+                self.selected += 1;
+                if next.connector.is_some() {
+                    break;
+                }
+            }
+        } else {
+            while let Some(parent) = self.rows[self.selected].parent {
+                self.selected = parent;
+                if self.rows[parent].connector.is_some() {
+                    break;
+                }
+            }
+        }
+    }
+
+    pub(super) fn paste(&mut self, value: &str) {
+        if let Some((_, editor)) = &mut self.label_edit {
+            if editor.text().len().saturating_add(value.len()) <= MAX_TREE_LABEL_BYTES {
+                let _ = editor.insert(&value.replace(['\n', '\r', '\t'], " "));
+            }
+            return;
+        }
+        if self.mode == Mode::Tree
+            && self.query.text().len().saturating_add(value.len()) <= QUERY_LIMIT
+        {
+            let selection = self.selected_id();
+            let _ = self.query.insert(&value.replace(['\n', '\r'], " "));
+            self.rebuild(selection);
+        }
+    }
+
+    pub(super) fn rows(
+        &mut self,
+        width: u16,
+        height: u16,
+    ) -> (Vec<Line<'static>>, Option<(u16, u16)>) {
+        let width = usize::from(width);
+        let border = || Line::styled("─".repeat(width), role("border"));
+        let muted = role("muted");
+        let mut lines = vec![Line::raw("")];
+        let mut cursor = if self.mode == Mode::Tree {
+            lines.push(border());
+            lines.push(Line::styled("   Session Tree", Modifier::BOLD));
+            let hints = [
+                "  ↑/↓ move · ←/→ page · option+←/→ branch · ctrl+x copy · shift+l label · shift+t label time",
+                "  filters ctrl+d/t/u/l/a · cycle ctrl+o/shift+ctrl+o",
+            ];
+            lines.extend(
+                hints
+                    .into_iter()
+                    .map(|hint| Line::styled(truncate(hint, width, ""), muted)),
+            );
+            let prompt = "  Type to search: ";
+            let available = width.saturating_sub(UnicodeWidthStr::width(prompt));
+            let query = self.query.display(available.max(1) as u16, 1);
+            let cursor = (
+                (UnicodeWidthStr::width(prompt) + usize::from(query.cursor.0))
+                    .min(width.saturating_sub(1)) as u16,
+                lines.len() as u16,
+            );
+            lines.push(Line::from(vec![
+                Span::styled(truncate(prompt, width, ""), muted),
+                Span::raw(query.lines.into_iter().next().unwrap_or_default()),
+            ]));
+            Some(cursor)
+        } else {
+            lines.push(Line::styled(" Fork from Message", Modifier::BOLD));
+            lines.push(Line::styled(truncate(
+                " Select a user message to copy the active path up to that point into a new session", width, ""
+            ), muted));
+            lines.push(Line::raw(""));
+            None
+        };
+        lines.push(border());
+        lines.push(Line::raw(""));
+        if let Some((_, editor)) = &self.label_edit {
+            lines.push(Line::styled("  Label (empty to remove):", muted));
+            let value = editor.display(width.saturating_sub(2).max(1) as u16, 1);
+            cursor = Some((
+                (value.cursor.0 + 2).min(width.saturating_sub(1) as u16),
+                lines.len() as u16,
+            ));
+            lines.push(Line::raw(format!(
+                "  {}",
+                value.lines.into_iter().next().unwrap_or_default()
+            )));
+            lines.push(Line::styled("  Enter save  Esc cancel", muted));
+            lines.push(Line::raw(""));
+            lines.push(border());
+            return (lines, cursor);
+        }
+        let available = usize::from(height).saturating_sub(lines.len() + 6);
+        self.page_size = match self.mode {
+            Mode::Tree => (usize::from(height) / 2).max(5).min(available.max(1)),
+            Mode::Fork => (available / 3).clamp(1, 10),
+        };
+        let from = self
+            .selected
+            .saturating_sub(self.page_size / 2)
+            .min(self.rows.len().saturating_sub(self.page_size));
+        for (index, row) in self.rows.iter().enumerate().skip(from).take(self.page_size) {
+            let current = index == self.selected;
+            let entry = &self.entries[row.entry];
+            let text = safe_text(&entry.preview)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut spans = vec![Span::styled(
+                if current { "› " } else { "  " },
+                role("accent"),
+            )];
+            if self.mode == Mode::Tree {
+                let path = if entry.on_active_path { "• " } else { "" };
+                spans.push(Span::styled(self.prefix(row, width), role("dim")));
+                spans.push(Span::styled(path, role("accent")));
+                if let Some(label) = &entry.label {
+                    let label = safe_text(label)
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    spans.push(Span::styled(format!("[{label}] "), role("warning")));
+                    if self.show_label_times
+                        && let Some(timestamp) = entry.label_timestamp.and_then(format_label_time)
+                    {
+                        spans.push(Span::styled(format!("{timestamp} "), muted));
+                    }
+                }
+                let kind = label(entry.kind);
+                if !kind.is_empty() && !(entry.kind == TreeEntryKind::Tool && text.starts_with('['))
+                {
+                    let style = match entry.kind {
+                        TreeEntryKind::User => role("accent"),
+                        TreeEntryKind::Assistant | TreeEntryKind::AssistantToolCall => {
+                            role("success")
+                        }
+                        TreeEntryKind::BranchSummary => role("warning"),
+                        _ => muted,
+                    };
+                    spans.push(Span::styled(format!("{kind}: "), style));
+                }
+            }
+            let body = if entry.kind == TreeEntryKind::Tool || entry.kind == TreeEntryKind::Metadata
+            {
+                muted
+            } else {
+                ratatui::style::Style::default()
+            };
+            let body = if current {
+                body.add_modifier(Modifier::BOLD)
+            } else {
+                body
+            };
+            spans.push(Span::styled(text, body));
+            let mut available = width;
+            for span in &mut spans {
+                let text = truncate(span.content.as_ref(), available, "…");
+                available = available.saturating_sub(UnicodeWidthStr::width(text.as_str()));
+                span.content = text.into();
+            }
+            let line = Line::from(spans);
+            let line = if current && self.mode == Mode::Tree {
+                line.style(role("selectedBg"))
+            } else {
+                line
+            };
+            lines.push(line);
+            if self.mode == Mode::Fork {
+                lines.push(Line::styled(
+                    format!("  Message {} of {}", index + 1, self.rows.len()),
+                    muted,
+                ));
+                lines.push(Line::raw(""));
+            }
+        }
+        if self.rows.is_empty() {
+            let text = if self.snapshot.is_none() {
+                " Loading session history…"
+            } else {
+                "  No entries found"
+            };
+            lines.push(Line::styled(text, muted));
+            if self.mode == Mode::Tree && self.snapshot.is_some() {
+                lines.push(Line::styled(
+                    format!("  (0/0){}", self.filter.suffix()),
+                    muted,
+                ));
+            }
+        } else if self.mode == Mode::Tree || self.rows.len() > self.page_size {
+            lines.push(Line::styled(
+                format!(
+                    "  ({}/{}){}",
+                    self.selected + 1,
+                    self.rows.len(),
+                    self.filter.suffix()
+                ),
+                muted,
+            ));
+        }
+        if self.next.is_some() {
+            lines.push(Line::styled(
+                "  Page Up at the first entry loads older history",
+                muted,
+            ));
+        }
+        lines.push(Line::raw(""));
+        lines.push(border());
+        (lines, cursor)
+    }
+}
+
+fn label(kind: TreeEntryKind) -> &'static str {
+    match kind {
+        TreeEntryKind::User => "user",
+        TreeEntryKind::Assistant | TreeEntryKind::AssistantToolCall => "assistant",
+        TreeEntryKind::Tool => "tool",
+        TreeEntryKind::CustomMessage => "custom",
+        TreeEntryKind::Compaction => "compaction",
+        TreeEntryKind::BranchSummary => "summary",
+        TreeEntryKind::Metadata | TreeEntryKind::Usage => "",
+    }
+}
+
+fn format_label_time(timestamp: u64) -> Option<String> {
+    use time::{OffsetDateTime, UtcOffset};
+    let date = OffsetDateTime::from_unix_timestamp_nanos(i128::from(timestamp) * 1_000_000).ok()?;
+    let offset = UtcOffset::local_offset_at(date).unwrap_or(UtcOffset::UTC);
+    let date = date.checked_to_offset(offset)?;
+    let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
+    let time = format!("{:02}:{:02}", date.hour(), date.minute());
+    if date.date() == now.date() {
+        Some(time)
+    } else if date.year() == now.year() {
+        Some(format!("{}/{} {time}", u8::from(date.month()), date.day()))
+    } else {
+        Some(format!(
+            "{:02}/{}/{} {time}",
+            date.year().rem_euclid(100),
+            u8::from(date.month()),
+            date.day()
+        ))
+    }
+}
+
+impl App {
+    pub(super) fn open_tree(&mut self, mode: Mode, actions: &mpsc::Sender<Action>) {
+        let Some(session_id) = self.session.as_ref().map(|session| session.id) else {
+            self.status = "No chat attached.".into();
+            return;
+        };
+        self.pending = self.send(
+            actions,
+            Action::ReadTree {
+                session_id,
+                after: None,
+            },
+        );
+        if self.pending {
+            self.tree = Some(Picker::new(mode, session_id));
+            self.status.clear();
+        }
+    }
+
+    pub(super) fn tree_page(&mut self, page: SessionTreePage, after: Option<NodeId>) {
+        self.pending = false;
+        let Some(tree) = &mut self.tree else {
+            return;
+        };
+        if !tree.install(page, after) {
+            self.tree = None;
+            self.status = "Session tree changed. Open it again.".into();
+        } else if tree.rows.is_empty() && tree.next.is_none() && after.is_none() {
+            let message = if tree.mode == Mode::Fork {
+                "No messages to fork from"
+            } else {
+                "No entries in session"
+            };
+            self.tree = None;
+            self.notice(message.into());
+        }
+    }
+
+    pub(super) fn tree_key(&mut self, key: KeyEvent, actions: &mpsc::Sender<Action>) {
+        let Some(tree) = self.tree.as_mut() else {
+            return;
+        };
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        if tree.label_edit.is_some() {
+            self.tree_label_key(key, actions);
+            return;
+        }
+        let selection = tree.selected_id();
+        let mut rebuild = false;
+        match key.code {
+            KeyCode::Esc if !tree.query.is_empty() => {
+                tree.query.clear();
+                tree.folded.clear();
+                rebuild = true;
+            }
+            KeyCode::Esc => self.tree = None,
+            _ if self.pending => {}
+            KeyCode::Enter => {
+                if let (Some(node), Some((session, branch))) = (selection, tree.snapshot.clone()) {
+                    let same = tree.mode == Mode::Tree
+                        && branch.head == Some(node)
+                        && !matches!(
+                            tree.entries[tree.rows[tree.selected].entry].kind,
+                            TreeEntryKind::User | TreeEntryKind::CustomMessage
+                        );
+                    if same {
+                        self.tree = None;
+                        self.notice("Already at this point".into());
+                        return;
+                    }
+                    let mutation = match tree.mode {
+                        Mode::Tree => TreeMutation::Navigate(node),
+                        Mode::Fork => TreeMutation::Fork(node),
+                    };
+                    self.apply_tree(session, branch, mutation, actions);
+                }
+                return;
+            }
+            KeyCode::Left | KeyCode::Right if tree.mode == Mode::Tree && (alt || control) => {
+                tree.branch_key(key.code == KeyCode::Right);
+            }
+            KeyCode::PageUp | KeyCode::Left if tree.selected == 0 && tree.next.is_some() => {
+                let request = Action::ReadTree {
+                    session_id: tree.id,
+                    after: tree.next,
+                };
+                self.pending = self.send(actions, request);
+                return;
+            }
+            KeyCode::PageUp | KeyCode::Left => {
+                tree.selected = tree.selected.saturating_sub(tree.page_size)
+            }
+            KeyCode::PageDown | KeyCode::Right => {
+                tree.selected =
+                    (tree.selected + tree.page_size).min(tree.rows.len().saturating_sub(1));
+            }
+            KeyCode::Up if tree.selected == 0 => tree.selected = tree.rows.len().saturating_sub(1),
+            KeyCode::Up => tree.selected -= 1,
+            KeyCode::Down if !tree.rows.is_empty() => {
+                tree.selected = (tree.selected + 1) % tree.rows.len()
+            }
+            KeyCode::Char('t' | 'T') if shift && !control && !alt && tree.mode == Mode::Tree => {
+                tree.show_label_times = !tree.show_label_times;
+            }
+            KeyCode::Char('l' | 'L') if shift && !control && !alt && tree.mode == Mode::Tree => {
+                if let Some(id) = selection {
+                    let mut edit = Editor::new();
+                    let label = tree.entries[tree.rows[tree.selected].entry]
+                        .label
+                        .as_deref()
+                        .unwrap_or_default();
+                    let _ = edit.set_text(label);
+                    tree.label_edit = Some((id, edit));
+                }
+            }
+            KeyCode::Char('x') if control && tree.mode == Mode::Tree => {
+                if let Some(node_id) = selection {
+                    let request = Action::CopyTreeEntry {
+                        session_id: tree.id,
+                        node_id,
+                    };
+                    self.pending = self.send(actions, request);
+                }
+                return;
+            }
+            KeyCode::Char(ch) if control && tree.mode == Mode::Tree => {
+                tree.filter = match ch.to_ascii_lowercase() {
+                    'd' => Filter::Default,
+                    't' if tree.filter != Filter::NoTools => Filter::NoTools,
+                    'u' if tree.filter != Filter::User => Filter::User,
+                    'l' if tree.filter != Filter::Labeled => Filter::Labeled,
+                    'a' if tree.filter != Filter::All => Filter::All,
+                    't' | 'u' | 'l' | 'a' => Filter::Default,
+                    'o' => {
+                        let index = FILTERS
+                            .iter()
+                            .position(|filter| *filter == tree.filter)
+                            .unwrap_or_default();
+                        FILTERS[(index + if shift { FILTERS.len() - 1 } else { 1 }) % FILTERS.len()]
+                    }
+                    _ => return,
+                };
+                tree.folded.clear();
+                rebuild = true;
+            }
+            KeyCode::Backspace if tree.mode == Mode::Tree => {
+                tree.query.backspace();
+                rebuild = true;
+            }
+            KeyCode::Char(ch)
+                if !control
+                    && !alt
+                    && tree.mode == Mode::Tree
+                    && tree.query.text().len() + ch.len_utf8() <= QUERY_LIMIT =>
+            {
+                let _ = tree.query.type_character(ch);
+                rebuild = true;
+            }
+            _ => {}
+        }
+        if rebuild && let Some(tree) = &mut self.tree {
+            tree.rebuild(selection);
+        }
+    }
+
+    fn tree_label_key(&mut self, key: KeyEvent, actions: &mpsc::Sender<Action>) {
+        let Some(tree) = &mut self.tree else {
+            return;
+        };
+        let Some((id, editor)) = &mut tree.label_edit else {
+            return;
+        };
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if self.pending {
+            return;
+        }
+        match key.code {
+            KeyCode::Esc => tree.label_edit = None,
+            KeyCode::Enter => {
+                if let Some((session, branch)) = tree.snapshot.as_ref() {
+                    let text = editor.text().trim();
+                    let request = Action::SetTreeLabel {
+                        session_id: session.id,
+                        expected_revision: session.metadata_revision,
+                        expected_context_revision: branch.context_revision,
+                        node_id: *id,
+                        label: (!text.is_empty()).then(|| text.to_owned()),
+                    };
+                    self.pending = self.send(actions, request);
+                }
+            }
+            KeyCode::Left => editor.left(),
+            KeyCode::Right => editor.right(),
+            KeyCode::Char('a') if control => editor.home(),
+            KeyCode::Char('e') if control => editor.end(),
+            KeyCode::Char('u') if control => editor.clear(),
+            KeyCode::Home => editor.home(),
+            KeyCode::End => editor.end(),
+            KeyCode::Backspace => editor.backspace(),
+            KeyCode::Delete => editor.delete(),
+            KeyCode::Char(ch)
+                if !control
+                    && !alt
+                    && editor.text().len() + ch.len_utf8() <= MAX_TREE_LABEL_BYTES =>
+            {
+                let _ = editor.type_character(ch);
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn tree_label_saved(&mut self, node: ConversationNode, branch: Branch) {
+        self.pending = false;
+        self.status.clear();
+        let Some(tree) = self.tree.as_mut().filter(|tree| tree.id == node.session_id) else {
+            return;
+        };
+        let NodePayload::ImportedMetadata(ImportedMetadata::Label { target, label }) = node.payload
+        else {
+            return;
+        };
+        if let Some((_, current)) = &mut tree.snapshot {
+            *current = branch;
+        }
+        if let Some(entry) = tree.entries.iter_mut().find(|entry| entry.id == target) {
+            entry.label_timestamp = label.as_ref().map(|_| node.created_at);
+            entry.label.clone_from(&label);
+        }
+        tree.entries.insert(
+            0,
+            SessionTreeEntry {
+                id: node.id,
+                parent: node.parent,
+                kind: TreeEntryKind::Metadata,
+                preview: label.unwrap_or_default(),
+                on_active_path: true,
+                label: None,
+                label_timestamp: None,
+            },
+        );
+        tree.label_edit = None;
+        tree.rebuild(Some(target));
+    }
+
+    pub(super) fn clone_session(&mut self, actions: &mpsc::Sender<Action>) {
+        match (self.session.clone(), self.branch.clone()) {
+            (Some(session), Some(branch)) if branch.head.is_some() => {
+                self.apply_tree(session, branch, TreeMutation::Clone, actions);
+            }
+            _ => self.notice("Nothing to clone yet".into()),
+        }
+    }
+
+    fn apply_tree(
+        &mut self,
+        session: Session,
+        branch: Branch,
+        mutation: TreeMutation,
+        actions: &mpsc::Sender<Action>,
+    ) {
+        if self.is_working() {
+            self.status =
+                "Wait for the current response to finish before changing the session tree.".into();
+            self.tree = None;
+            return;
+        }
+        self.pending = self.send(
+            actions,
+            Action::ApplyTree {
+                session,
+                branch,
+                mutation,
+            },
+        );
+        if self.pending {
+            self.tree = None;
+            self.switching = true;
+            self.status = "Opening selected history…".into();
+        }
+    }
+}

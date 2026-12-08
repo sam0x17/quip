@@ -53,6 +53,10 @@ impl App {
         if self.screen == Screen::Picker {
             return self.picker_key(key, actions);
         }
+        if self.tree.is_some() {
+            self.tree_key(key, actions);
+            return false;
+        }
         if let Some(forward) = self.input.jump_forward.take() {
             if let KeyCode::Char(ch) = key.code
                 && !control

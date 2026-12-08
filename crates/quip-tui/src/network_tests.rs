@@ -13,6 +13,7 @@ fn session() -> (Session, Branch) {
             id,
             root_id: id,
             parent_id: None,
+            copied_from: None,
             cwd: "/project".into(),
             name: "chat".into(),
             environment: None,
@@ -44,6 +45,7 @@ fn worker(paths: RuntimePaths) -> Worker {
         pending: None,
         pending_attach: None,
         deferred_prompt: None,
+        deferred_tree: None,
         viewing_older: false,
     }
 }

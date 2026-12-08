@@ -3,6 +3,7 @@ mod input;
 mod picker;
 pub(crate) mod render;
 mod settings;
+mod tree;
 
 use crate::{
     LaunchMode, TerminalMode, TuiError,
@@ -190,6 +191,7 @@ struct App {
     paths: Option<RuntimePaths>,
     settings_source: Option<Arc<dyn crate::settings::Source>>,
     settings: Option<settings::Modal>,
+    tree: Option<tree::Picker>,
     editor: Editor,
     transcript: Transcript,
     session: Option<Session>,
@@ -230,6 +232,7 @@ impl Default for App {
             paths: None,
             settings_source: None,
             settings: None,
+            tree: None,
             editor: Editor::new(),
             transcript: Transcript::new(),
             session: None,
@@ -327,6 +330,8 @@ impl App {
             Event::Paste(text) => {
                 if let Some(modal) = &mut self.settings {
                     modal.paste(&text);
+                } else if let Some(tree) = &mut self.tree {
+                    tree.paste(&text);
                 } else {
                     self.insert(&text);
                 }
@@ -363,6 +368,7 @@ impl App {
                 run,
             } => {
                 self.input.menu.close();
+                self.tree = None;
                 self.notices.clear();
                 self.model = None;
                 self.usage = None;
@@ -453,6 +459,43 @@ impl App {
                 self.pending = false;
                 self.switching = false;
             }
+            Update::TreePage { page, after } => self.tree_page(*page, after),
+            Update::TreeApplied {
+                session_id,
+                mutation,
+                draft,
+            } if self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.id == session_id) =>
+            {
+                if self.editor.is_empty()
+                    && let Some(draft) = draft
+                {
+                    let _ = self.editor.set_text(&draft);
+                }
+                self.notice(
+                    match mutation {
+                        network::TreeMutation::Navigate(_) => "Navigated to selected point",
+                        network::TreeMutation::Fork(_) => "Forked to new session",
+                        network::TreeMutation::Clone => "Cloned to new session",
+                    }
+                    .into(),
+                );
+            }
+            Update::TreeApplied { .. } => {}
+            Update::TreeClipboard(text) => {
+                self.pending = false;
+                let message = match text {
+                    Some(text) => match crate::terminal::copy_to_clipboard(&text) {
+                        Ok(()) => "Copied entry text".into(),
+                        Err(error) => format!("Clipboard write failed: {error}"),
+                    },
+                    None => "No text to copy".into(),
+                };
+                self.notice(message);
+            }
+            Update::TreeLabelSaved { node, branch } => self.tree_label_saved(*node, branch),
             Update::Accepted => {
                 self.pending = false;
                 self.status.clear();
@@ -651,6 +694,9 @@ impl App {
         match command {
             "/quit" => return true,
             "/settings" | "/qwen-settings" => self.open_settings(),
+            "/tree" => self.open_tree(tree::Mode::Tree, actions),
+            "/fork" => self.open_tree(tree::Mode::Fork, actions),
+            "/clone" => self.clone_session(actions),
             "/help" | "/hotkeys" => {
                 self.status = "escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ctrl+t thinking · ctrl+o more".into();
             }
@@ -775,6 +821,7 @@ mod tests {
                 id: session_id,
                 root_id: session_id,
                 parent_id: None,
+                copied_from: None,
                 cwd: "/project with spaces".into(),
                 name: "A chat".into(),
                 environment: None,

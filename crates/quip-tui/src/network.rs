@@ -1,5 +1,7 @@
 //! The UI owns this client worker; accepted inference remains in the daemon.
 
+mod tree;
+
 use crate::{LaunchMode, TuiError};
 use base64::Engine;
 use quip_runtime::{Client, EnvironmentStore, RuntimeError, RuntimePaths};
@@ -14,6 +16,26 @@ pub(crate) enum Action {
     },
     Attach(SessionId),
     Picker,
+    ReadTree {
+        session_id: SessionId,
+        after: Option<NodeId>,
+    },
+    CopyTreeEntry {
+        session_id: SessionId,
+        node_id: NodeId,
+    },
+    SetTreeLabel {
+        session_id: SessionId,
+        expected_revision: Revision,
+        expected_context_revision: Revision,
+        node_id: NodeId,
+        label: Option<String>,
+    },
+    ApplyTree {
+        session: Session,
+        branch: Branch,
+        mutation: TreeMutation,
+    },
     Submit {
         session: Session,
         branch: Branch,
@@ -27,6 +49,13 @@ pub(crate) enum Action {
     Resume(Run),
     Older(NodeId),
     Latest,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TreeMutation {
+    Navigate(NodeId),
+    Fork(NodeId),
+    Clone,
 }
 
 pub(crate) struct PickerRow {
@@ -54,6 +83,20 @@ pub(crate) enum Update {
     Run(Option<Run>),
     Preview(TurnPreview),
     Picker(Vec<PickerRow>),
+    TreePage {
+        page: Box<SessionTreePage>,
+        after: Option<NodeId>,
+    },
+    TreeApplied {
+        session_id: SessionId,
+        mutation: TreeMutation,
+        draft: Option<String>,
+    },
+    TreeClipboard(Option<String>),
+    TreeLabelSaved {
+        node: Box<ConversationNode>,
+        branch: Branch,
+    },
     Accepted,
     Error {
         message: String,
@@ -76,6 +119,11 @@ enum After {
     },
     Rename,
     RunControl,
+    Tree {
+        mutation: TreeMutation,
+        draft: Option<String>,
+    },
+    TreeLabel,
     Upload {
         session: Box<Session>,
         branch: Branch,
@@ -130,6 +178,7 @@ pub(crate) async fn work(
         pending: None,
         pending_attach: None,
         deferred_prompt: None,
+        deferred_tree: None,
         viewing_older: false,
     };
     let initial = match mode {
@@ -181,6 +230,7 @@ struct Worker {
     pending: Option<Pending>,
     pending_attach: Option<SessionId>,
     deferred_prompt: Option<(SessionId, String)>,
+    deferred_tree: Option<(SessionId, TreeMutation, Option<String>)>,
     viewing_older: bool,
 }
 
@@ -263,6 +313,67 @@ impl Worker {
             }
             Action::Attach(id) => self.attach(id).await?,
             Action::Picker => self.picker().await?,
+            Action::ReadTree { session_id, after } => {
+                let ServerResult::SessionTree(page) = self
+                    .ask(ClientAction::ReadSessionTree {
+                        session_id,
+                        after,
+                        limit: 256,
+                    })
+                    .await?
+                else {
+                    return Err(TuiError::Message("unexpected session tree response".into()));
+                };
+                self.emit(Update::TreePage { page, after }).await;
+            }
+            Action::CopyTreeEntry {
+                session_id,
+                node_id,
+            } => {
+                let entry = self.tree_entry(session_id, node_id).await?;
+                let text = match entry.payload {
+                    NodePayload::Message(message) => self.tree_text(message.content).await?,
+                    NodePayload::CustomMessage { content, .. } => self.tree_text(content).await?,
+                    NodePayload::InterruptedAssistant {
+                        content, reason, ..
+                    } => self.tree_text(content).await?.or(Some(reason)),
+                    NodePayload::Compaction { summary, .. }
+                    | NodePayload::BranchSummary { summary, .. } => Some(summary),
+                    _ => None,
+                };
+                self.emit(Update::TreeClipboard(
+                    text.filter(|text| !text.trim().is_empty()),
+                ))
+                .await;
+            }
+            Action::SetTreeLabel {
+                session_id,
+                expected_revision,
+                expected_context_revision,
+                node_id,
+                label,
+            } => {
+                self.pending = Some(Pending {
+                    action: ClientAction::Execute(Box::new(CommandRequest::new(
+                        Command::SetTreeLabel {
+                            session_id,
+                            expected_revision,
+                            expected_context_revision,
+                            node_id,
+                            label,
+                        },
+                    ))),
+                    after: After::TreeLabel,
+                });
+                self.finish_pending().await?;
+            }
+            Action::ApplyTree {
+                session,
+                branch,
+                mutation,
+            } => {
+                self.apply_tree(session, branch, mutation).await?;
+            }
             Action::Submit {
                 session,
                 branch,
@@ -405,6 +516,18 @@ impl Worker {
                 self.emit(Update::Renamed(session)).await;
                 self.emit(Update::Accepted).await;
             }
+            (After::Tree { mutation, draft }, CommandResult::Session(session)) => {
+                self.deferred_tree = Some((session.id, mutation, draft));
+                self.attach(session.id).await?;
+            }
+            (After::TreeLabel, CommandResult::Node { node, branch }) => {
+                self.emit(Update::TreeLabelSaved {
+                    node: Box::new(node),
+                    branch,
+                })
+                .await;
+                self.refresh().await?;
+            }
             (After::Submit { .. } | After::RunControl, CommandResult::Run(run)) => {
                 self.viewing_older = false;
                 self.branch = None;
@@ -484,6 +607,19 @@ impl Worker {
             run: self.run.clone(),
         })
         .await;
+        if self
+            .deferred_tree
+            .as_ref()
+            .is_some_and(|(session_id, ..)| *session_id == id)
+            && let Some((session_id, mutation, draft)) = self.deferred_tree.take()
+        {
+            self.emit(Update::TreeApplied {
+                session_id,
+                mutation,
+                draft,
+            })
+            .await;
+        }
         if self
             .deferred_prompt
             .as_ref()

@@ -28,6 +28,7 @@ unicode-width = "0.2.3"
 base64 = "0.22.1"
 regex = "1.13.2"
 pulldown-cmark = { version = "0.13.0", default-features = false }
+time = { workspace = true, features = ["local-offset"] }
 
 [dev-dependencies]
 tempfile.workspace = true

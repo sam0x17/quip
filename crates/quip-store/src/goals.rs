@@ -6,6 +6,10 @@ mod queries;
 use crate::*;
 use queries::{active_goal, get_goal, next_queued_goal};
 
+pub(super) fn has_active_goal(connection: &Connection, session: SessionId) -> Result<bool> {
+    Ok(active_goal(connection, session)?.is_some())
+}
+
 pub const GOAL_STATE_MEDIA_TYPE: &str = "application/vnd.quip.goal-state+json";
 pub const GOAL_EVENT_MEDIA_TYPE: &str = "application/vnd.quip.goal-event+json";
 
