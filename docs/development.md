@@ -366,12 +366,18 @@ Available commands are `/help`, `/settings`, `/rename NAME`, `/goal`, `/tree`,
 `/fork`, `/clone`, `/new`,
 `/resume [ID]`, `/pause`, `/run-resume`, `/session`, `/older`, `/latest`, and
 `/quit`. `/run-resume` retries an unfinished turn after its blockers are resolved.
-A new prompt cannot replace an unfinished turn. Use `--tui-mode=regular` to keep
-the chat on the main terminal screen. The resume picker opens on that screen
+During an active turn, Enter submits a steering message after the current
+response and tool group. Alt+Enter queues a follow-up for when the turn would
+otherwise finish. Alt+Up moves pending input back to the editor, with steering
+messages first, follow-ups next, and the original draft last. Pending inputs
+stay with the chat when its terminal closes or the daemon restarts. Use
+`/run-resume` to continue a paused or interrupted turn.
+
+Use `--tui-mode=regular` to keep the chat on the main terminal screen.
+The resume picker opens on that screen
 before entering the default fullscreen chat. `quip resume` opens the All view
 when another project has a running or waiting chat. Use Tab to switch scopes.
-Steering queues, model switching, and in-chat MCP server controls are in
-development.
+Model switching and in-chat MCP server controls are in development.
 
 ### Print, piped input, and JSONL
 

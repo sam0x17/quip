@@ -54,6 +54,11 @@ pub type JournalFuture<'a, T> = Pin<Box<dyn Future<Output = quip_store::Result<T
 
 /// Implemented by the daemon's journal worker; no SQLite guard crosses an await.
 pub trait Journal: Send + Sync {
+    fn advance_input(
+        &self,
+        lease: RunLease,
+        final_response: bool,
+    ) -> JournalFuture<'_, quip_store::InputAdvance>;
     fn execute_with_disposition(
         &self,
         request: CommandRequest,
@@ -202,6 +207,7 @@ impl Executor {
         let mut system_initialized = false;
         let mut skills_refreshed = false;
         let mut mail_staged = false;
+        let mut steering_checked = false;
         loop {
             if cancellation.is_cancelled() {
                 return self.pause(lease, "turn cancelled").await;
@@ -320,6 +326,23 @@ impl Executor {
                 self.append(lease, &loaded.branch, NodePayload::SystemPatch(patch))
                     .await?;
                 continue;
+            }
+            if !steering_checked {
+                steering_checked = true;
+                // A user message at the tail may be a queued message appended
+                // just before a pause or crash. Give it a response first.
+                if loaded
+                    .projection
+                    .messages
+                    .last()
+                    .is_some_and(|message| message.role != Role::User)
+                    && matches!(
+                        self.journal.advance_input(lease, false).await?,
+                        quip_store::InputAdvance::Appended
+                    )
+                {
+                    continue;
+                }
             }
             if !mail_staged {
                 mail_staged = true;
@@ -574,8 +597,17 @@ impl Executor {
                     self.append(lease, &loaded.branch, NodePayload::Message(message))
                         .await?;
                     mail_staged = false;
+                    steering_checked = false;
                     if !has_tools {
-                        return self.complete(lease).await;
+                        match self.journal.advance_input(lease, true).await? {
+                            quip_store::InputAdvance::Appended => steering_checked = true,
+                            quip_store::InputAdvance::Finished(run) => return Self::completed(run),
+                            quip_store::InputAdvance::Empty => {
+                                return Err(ExecutorError::Invariant(
+                                    "final input boundary returned no run".into(),
+                                ));
+                            }
+                        }
                     }
                 }
                 Generation::Interrupted { partial, error } => {
@@ -593,6 +625,10 @@ impl Executor {
 
     async fn complete(&self, lease: RunLease) -> Result<TurnOutcome, ExecutorError> {
         let finished = self.transition(lease, RunState::Completed, None).await?;
+        Self::completed(finished)
+    }
+
+    fn completed(finished: Run) -> Result<TurnOutcome, ExecutorError> {
         match finished.state {
             RunState::Completed => Ok(TurnOutcome::Completed),
             RunState::Paused => Ok(TurnOutcome::Paused {

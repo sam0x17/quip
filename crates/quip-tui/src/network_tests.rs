@@ -47,6 +47,7 @@ fn worker(paths: RuntimePaths) -> Worker {
         agent_card: None,
         goal_refresh: None,
         preview: None,
+        input_queue: None,
         pending: None,
         pending_attach: None,
         deferred_prompt: None,
@@ -540,13 +541,14 @@ async fn initial_prompt_survives_lost_attachment_after_session_creation() {
             reply(&mut stream, &request, ServerResult::Command(Box::new(CommandOutcome { command_id: created.id, first_event: 1, last_event: 1, result: CommandResult::Session(session.clone()) }))).await;
             let request = read_request(&mut stream).await; assert!(matches!(request.action, ClientAction::BindSession { session_id } if session_id == session.id)); drop(stream);
             let (stream,_) = listener.accept().await.unwrap(); let mut stream = BufReader::new(stream);
-            for expected in 0..4 {
+            for expected in 0..5 {
                 let request = read_request(&mut stream).await;
                 let result = match (&request.action,expected) {
                     (ClientAction::BindSession {..},0) => ServerResult::BoundSession { session: session.clone(), ephemeral: false },
                     (ClientAction::GetBranch {..},1) => ServerResult::Branch(branch.clone()),
                     (ClientAction::ReadBranch {..},2) => ServerResult::Nodes(Vec::new()),
                     (ClientAction::GetActiveRun {..},3) => ServerResult::ActiveRun(None),
+                    (ClientAction::GetQueuedInputs {..},4) => ServerResult::QueuedInputs(Vec::new()),
                     _ => panic!("unexpected attach request {request:?}"),
                 }; reply(&mut stream,&request,result).await;
             }
@@ -598,7 +600,7 @@ async fn external_branch_selection_discards_previous_branch_run() {
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(stream);
-            for step in 0..4 {
+            for step in 0..5 {
                 let request = read_request(&mut stream).await;
                 let result = match (&request.action, step) {
                     (ClientAction::GetSession { .. }, 0) => {
@@ -616,6 +618,11 @@ async fn external_branch_selection_discards_previous_branch_run() {
                         if *session_id == new_run.session_id =>
                     {
                         ServerResult::ActiveRun(Some(new_run.clone()))
+                    }
+                    (ClientAction::GetQueuedInputs { branch_id, .. }, 4)
+                        if *branch_id == new_branch.id =>
+                    {
+                        ServerResult::QueuedInputs(Vec::new())
                     }
                     _ => panic!("unexpected branch refresh {request:?}"),
                 };

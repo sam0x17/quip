@@ -210,6 +210,26 @@ pub struct MailConsumption {
     pub through: MailSequence,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueuedInputKind {
+    Steering,
+    FollowUp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedInput {
+    pub id: NodeId,
+    pub kind: QueuedInputKind,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedInputPreview {
+    pub kind: QueuedInputKind,
+    pub preview: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct JournalEvent {
     pub version: u32,
@@ -254,6 +274,9 @@ pub enum Event {
         read_only: bool,
     },
     RunChanged(Run),
+    InputQueueChanged {
+        branch_id: BranchId,
+    },
     ToolChanged(ToolInvocation),
     MailAccepted(MailItem),
     MailDelivered {

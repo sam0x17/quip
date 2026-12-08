@@ -635,6 +635,8 @@ fn mutation_session(action: &ClientAction) -> Option<SessionId> {
             | Command::RenameSession { session_id, .. }
             | Command::AppendNode { session_id, .. }
             | Command::SetTreeLabel { session_id, .. }
+            | Command::QueueInput { session_id, .. }
+            | Command::TakeQueuedInputs { session_id, .. }
             | Command::NavigateTree { session_id, .. } => Some(*session_id),
             _ => None,
         },
@@ -697,6 +699,10 @@ fn dispatch(
     action: ClientAction,
 ) -> std::result::Result<ServerResult, quip_store::StoreError> {
     Ok(match action {
+        ClientAction::GetQueuedInputs {
+            session_id,
+            branch_id,
+        } => ServerResult::QueuedInputs(store.queued_inputs(session_id, branch_id)?),
         ClientAction::Status => ServerResult::Status {
             journal_version: JOURNAL_VERSION,
             last_event: store.last_event_sequence()?,
