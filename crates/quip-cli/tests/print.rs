@@ -122,15 +122,23 @@ impl Fixture {
         if get_session {
             self.bind(&mut stream);
         }
-        let request = read(&mut stream);
+        self.branch(&mut stream);
+        self.turn(stream, expected)
+    }
+
+    fn branch(&self, stream: &mut BufReader<UnixStream>) {
+        let request = read(stream);
         assert!(
             matches!(request.action, ClientAction::GetBranch { branch_id } if branch_id == self.branch.id)
         );
-        reply(
-            &mut stream,
-            &request,
-            ServerResult::Branch(self.branch.clone()),
-        );
+        reply(stream, &request, ServerResult::Branch(self.branch.clone()));
+    }
+
+    fn turn(
+        &self,
+        mut stream: BufReader<UnixStream>,
+        expected: Message,
+    ) -> (BufReader<UnixStream>, Run, ClientRequest) {
         let request = read(&mut stream);
         let ClientAction::StartTurn(command) = &request.action else {
             panic!("expected supervised turn");
@@ -809,6 +817,7 @@ fn large_piped_prompt_uploads_before_submission_and_keeps_exact_utf8() {
     let server = std::thread::spawn(move || {
         let mut stream = accept(&fixture.listener);
         fixture.bind(&mut stream);
+        fixture.branch(&mut stream);
         let request = read(&mut stream);
         let ClientAction::StoreTextBlob { base64 } = &request.action else {
             panic!("large prompt needs an upload after session selection");
@@ -839,7 +848,7 @@ fn large_piped_prompt_uploads_before_submission_and_keeps_exact_utf8() {
             preview: expected[..end].to_owned(),
             kind: TextBlobKind::Text,
         }];
-        let (mut stream, run, request) = fixture.prepare(stream, message, false);
+        let (mut stream, run, request) = fixture.turn(stream, message);
         let ClientAction::StartTurn(command) = &request.action else {
             unreachable!()
         };
@@ -1161,3 +1170,67 @@ fn interruption_during_terminal_json_write_does_not_follow_a_resumed_run() {
 
 #[path = "print/ephemeral.rs"]
 mod ephemeral;
+
+#[test]
+fn cli_prompts_expand_templates_once_and_preserve_unknown_and_builtin_commands() {
+    for (input, query, expansion) in [
+        ("/review \"two words\"", true, Some("/quit as literal text")),
+        ("/unknown arg", true, None),
+        ("/quit", false, None),
+    ] {
+        for print in [true, false] {
+            let fixture = Fixture::new();
+            let mut command = fixture.base_command();
+            if print {
+                command.args([
+                    "--print",
+                    "--session",
+                    &fixture.session.id.to_string(),
+                    input,
+                ]);
+            } else {
+                command.args(["session", "prompt", &fixture.session.id.to_string(), input]);
+            }
+            let server = std::thread::spawn(move || {
+                let mut stream = accept(&fixture.listener);
+                fixture.bind(&mut stream);
+                fixture.branch(&mut stream);
+                if query {
+                    let request = read(&mut stream);
+                    assert!(matches!(
+                        &request.action,
+                        ClientAction::ExpandPromptTemplate { session_id, input: typed }
+                            if *session_id == fixture.session.id && typed == input
+                    ));
+                    reply(
+                        &mut stream,
+                        &request,
+                        ServerResult::ExpandedPrompt(expansion.map(str::to_owned)),
+                    );
+                }
+                let expected = Message::text(Role::User, expansion.unwrap_or(input));
+                let (mut stream, run, request) = fixture.turn(stream, expected);
+                let ClientAction::StartTurn(command) = &request.action else {
+                    unreachable!()
+                };
+                reply(&mut stream, &request, receipt(command.id, &run));
+                if print {
+                    let request = read(&mut stream);
+                    assert_events(&request);
+                    reply(
+                        &mut stream,
+                        &request,
+                        ServerResult::Events(vec![ended(&run, 12, RunState::Completed)]),
+                    );
+                }
+            });
+            let output = command.output().unwrap();
+            server.join().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+}

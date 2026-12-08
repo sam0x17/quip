@@ -29,25 +29,28 @@ fn prompt_uses_branch_revision_and_returns_after_durable_acceptance() {
         let mut stream = BufReader::new(stream);
         let request = read_request(&mut stream);
         assert!(
-            matches!(request.action, ClientAction::GetSession { session_id: id } if id == session_id)
+            matches!(request.action, ClientAction::BindSession { session_id: id } if id == session_id)
         );
         respond(
             &mut stream,
             &request,
-            ServerResult::Session(Session {
-                id: session_id,
-                root_id: session_id,
-                parent_id: None,
-                copied_from: None,
-                cwd: "/tmp".into(),
-                name: "test".into(),
-                environment: None,
-                active_branch: branch_id,
-                metadata_revision: 2,
-                created_at: 1,
-                updated_at: 1,
-                archived: false,
-            }),
+            ServerResult::BoundSession {
+                ephemeral: false,
+                session: Session {
+                    id: session_id,
+                    root_id: session_id,
+                    parent_id: None,
+                    copied_from: None,
+                    cwd: "/tmp".into(),
+                    name: "test".into(),
+                    environment: None,
+                    active_branch: branch_id,
+                    metadata_revision: 2,
+                    created_at: 1,
+                    updated_at: 1,
+                    archived: false,
+                },
+            },
         );
         let request = read_request(&mut stream);
         assert!(

@@ -86,10 +86,6 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
     if options.prompt.len() > MAX_STORED_TEXT_BYTES {
         return Err(format!("prompt exceeds the {MAX_STORED_TEXT_BYTES}-byte input limit; no session or turn was created").into());
     }
-    let mut message = Message::text(Role::User, options.prompt.clone());
-    // Leave space for the node, event, and command envelopes within the current
-    // 1 MiB journal-record limit. This is an inline limit, not a context limit.
-    let upload = serde_json::to_vec(&message)?.len() > INLINE_PROMPT_BYTES;
     let mut interrupts = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let mut client = tokio::select! {
         result = connect(&paths) => result?,
@@ -100,44 +96,11 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
         _ = interrupts.recv() => return Err(before_turn_interrupt()),
     };
     let private_scope = ephemeral.then_some(session.id);
-    if upload {
-        let base64 = base64::engine::general_purpose::STANDARD.encode(options.prompt.as_bytes());
-        let response = tokio::select! {
-            result = request(&mut client, ClientAction::StoreTextBlob { base64 }) => result?,
-            _ = interrupts.recv() => return Err(before_turn_interrupt()),
-        };
-        let ServerResult::StoredBlob(source) = response else {
-            return Err("daemon returned the wrong text upload response".into());
-        };
-        if source.byte_length != options.prompt.len() as u64 || source.media_type != "text/plain" {
-            return Err("daemon returned inconsistent uploaded-text metadata".into());
-        }
-        let mut end = options.prompt.len().min(MAX_TEXT_BLOB_PREVIEW_BYTES);
-        while !options.prompt.is_char_boundary(end) {
-            end -= 1;
-        }
-        message.content = vec![ContentBlock::TextBlob {
-            source,
-            preview: options.prompt[..end].to_owned(),
-            kind: TextBlobKind::Text,
-        }];
-    }
-    let response = tokio::select! {
-        result = request(&mut client, ClientAction::GetBranch { branch_id: session.active_branch }) => result?,
+    let run_id = RunId::new();
+    let command = tokio::select! {
+        result = prepare_turn(&mut client, &session, run_id, options.prompt) => result?,
         _ = interrupts.recv() => return Err(before_turn_interrupt()),
     };
-    let ServerResult::Branch(branch) = response else {
-        return Err("daemon returned the wrong branch response".into());
-    };
-    let run_id = RunId::new();
-    let command = CommandRequest::new(Command::BeginTurn {
-        id: run_id,
-        session_id: session.id,
-        branch_id: branch.id,
-        expected_revision: branch.context_revision,
-        user_node_id: NodeId::new(),
-        message,
-    });
     let command_id = command.id;
     let inspect = if ephemeral {
         format!("quip resume {}", session.id)
@@ -273,6 +236,87 @@ async fn request(client: &mut Client, action: ClientAction) -> Result<ServerResu
                 |_| "daemon request timed out; any accepted turn remains owned by the daemon",
             )??,
     )
+}
+
+/// Resolve a template against the selected session and freeze its expanded message
+/// with the observed branch revision before submitting the turn.
+pub(super) async fn prepare_turn(
+    client: &mut Client,
+    session: &Session,
+    run_id: RunId,
+    mut text: String,
+) -> Result<CommandRequest> {
+    if text.len() > MAX_STORED_TEXT_BYTES {
+        return Err("prompt exceeds 4 MiB".into());
+    }
+    let ServerResult::Branch(branch) = request(
+        client,
+        ClientAction::GetBranch {
+            branch_id: session.active_branch,
+        },
+    )
+    .await?
+    else {
+        return Err("daemon returned the wrong branch response".into());
+    };
+    if branch.session_id != session.id || branch.id != session.active_branch {
+        return Err("daemon returned a branch outside the selected chat".into());
+    }
+    if quip_tui::prompt_template_name(&text).is_some() {
+        let ServerResult::ExpandedPrompt(expansion) = request(
+            client,
+            ClientAction::ExpandPromptTemplate {
+                session_id: session.id,
+                input: text.clone(),
+            },
+        )
+        .await?
+        else {
+            return Err("daemon returned the wrong prompt expansion response".into());
+        };
+        if let Some(expanded) = expansion {
+            if expanded.len() > MAX_STORED_TEXT_BYTES {
+                return Err("expanded prompt exceeds 4 MiB".into());
+            }
+            text = expanded;
+        }
+    }
+    let message = user_message(client, text).await?;
+    Ok(CommandRequest::new(Command::BeginTurn {
+        id: run_id,
+        session_id: session.id,
+        branch_id: branch.id,
+        expected_revision: branch.context_revision,
+        user_node_id: NodeId::new(),
+        message,
+    }))
+}
+
+async fn user_message(client: &mut Client, text: String) -> Result<Message> {
+    // Leave room in the 1 MiB journal record for the node, event and command envelopes.
+    let mut message = Message::text(Role::User, &text);
+    if text.len() > INLINE_PROMPT_BYTES || serde_json::to_vec(&message)?.len() > INLINE_PROMPT_BYTES
+    {
+        let base64 = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+        let ServerResult::StoredBlob(source) =
+            request(client, ClientAction::StoreTextBlob { base64 }).await?
+        else {
+            return Err("daemon returned the wrong text upload response".into());
+        };
+        if source.byte_length != text.len() as u64 || source.media_type != "text/plain" {
+            return Err("daemon returned inconsistent uploaded-text metadata".into());
+        }
+        let mut end = text.len().min(MAX_TEXT_BLOB_PREVIEW_BYTES);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        message.content = vec![ContentBlock::TextBlob {
+            source,
+            preview: text[..end].to_owned(),
+            kind: TextBlobKind::Text,
+        }];
+    }
+    Ok(message)
 }
 
 async fn select_session(
@@ -485,7 +529,7 @@ async fn monitor(
     }
 }
 
-async fn bind(client: &mut Client, session_id: SessionId) -> Result<(Session, bool)> {
+pub(super) async fn bind(client: &mut Client, session_id: SessionId) -> Result<(Session, bool)> {
     match request(client, ClientAction::BindSession { session_id }).await? {
         ServerResult::BoundSession { session, ephemeral } if session.id == session_id => {
             Ok((session, ephemeral))
