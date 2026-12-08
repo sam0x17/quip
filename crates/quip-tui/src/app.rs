@@ -249,6 +249,8 @@ struct App {
     status: String,
     notices: std::collections::VecDeque<String>,
     pending: bool,
+    input_queue: Option<(BranchId, Vec<QueuedInputPreview>)>,
+    restoring_inputs: bool,
     scroll: usize,
     thinking: bool,
     tools: bool,
@@ -293,6 +295,8 @@ impl Default for App {
             status: "Connecting to daemon...".into(),
             notices: std::collections::VecDeque::new(),
             pending: false,
+            input_queue: None,
+            restoring_inputs: false,
             scroll: 0,
             thinking: true,
             tools: false,
@@ -427,6 +431,9 @@ impl App {
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => (self.key(key, actions), true),
             Event::Paste(text) => {
+                if self.restoring_inputs {
+                    return (false, false);
+                }
                 if let Some(modal) = &mut self.settings {
                     modal.paste(&text);
                 } else if let Some(tree) = &mut self.tree
@@ -491,6 +498,7 @@ impl App {
                 self.session = Some(session);
                 self.branch = Some(branch);
                 self.run = run;
+                self.input_queue = None;
                 self.goal = None;
                 self.agent = None;
                 self.transcript.replace(&nodes);
@@ -609,6 +617,33 @@ impl App {
                 self.pending = false;
                 self.status.clear();
             }
+            Update::InputQueue { branch_id, items } => {
+                self.input_queue = Some((branch_id, items));
+            }
+            Update::RestoredInputs(items) => {
+                self.pending = false;
+                self.restoring_inputs = false;
+                if items.is_empty() {
+                    self.status = "No queued messages to restore".into();
+                } else {
+                    let count = items.len();
+                    let mut parts: Vec<_> = items.iter().map(|input| input.text.as_str()).collect();
+                    if !self.editor.is_empty() {
+                        parts.push(self.editor.text());
+                    }
+                    let text = parts.join("\n\n");
+                    if self.editor.set_text(&text).is_ok() {
+                        self.input.menu.close();
+                        self.status = format!(
+                            "Restored {count} queued message{} to editor",
+                            if count == 1 { "" } else { "s" }
+                        );
+                    } else {
+                        self.editor.record_history(&text);
+                        self.status = "Restored queued messages to input history.".into();
+                    }
+                }
+            }
             Update::GoalNotice(message) | Update::AgentNotice(message) => {
                 self.pending = false;
                 self.status.clear();
@@ -642,6 +677,7 @@ impl App {
             }
             Update::Error { message, draft } => {
                 self.pending = false;
+                self.restoring_inputs = false;
                 self.switching = false;
                 self.status = safe_text(&message);
                 if let Some(text) = draft {
@@ -784,13 +820,14 @@ impl App {
         }
         if let Some(run) = &self.run
             && matches!(run.state, RunState::Running | RunState::Waiting)
+            && self.send(actions, Action::Pause(run.lease()))
         {
-            self.send(actions, Action::Pause(run.lease()));
+            self.pending = true;
             self.status = "Requesting pause; waiting for tool cleanup.".into();
         }
     }
 
-    fn submit(&mut self, actions: &mpsc::Sender<Action>) -> bool {
+    fn submit(&mut self, actions: &mpsc::Sender<Action>, kind: QueuedInputKind) -> bool {
         if self.pending {
             self.status = "Waiting for the command receipt; your draft is preserved.".into();
             return false;
@@ -802,32 +839,43 @@ impl App {
         if text.trim_start().starts_with('/') {
             return self.command(text.trim_start(), actions);
         }
-        if self.agent.is_none()
-            && self
-                .run
-                .as_ref()
-                .is_some_and(|run| !run.state.is_terminal())
-        {
-            self.status = "This chat owns an unfinished turn. Wait for completion, or use /pause and /run-resume. Your draft is preserved.".into();
-            return false;
-        }
         let (Some(session), Some(branch)) = (self.session.clone(), self.branch.clone()) else {
             self.status = "Attach or create a chat before sending a prompt.".into();
             return false;
         };
-        if self.send(
-            actions,
+        let action = if let Some(run) = &self.run
+            && self.agent.is_none()
+            && !run.state.is_terminal()
+        {
+            if !self.is_working() || run.pause_requested {
+                self.status =
+                    "Use /run-resume to continue the unfinished turn. Your draft is preserved."
+                        .into();
+                return false;
+            }
+            Action::QueueInput {
+                session_id: session.id,
+                branch_id: branch.id,
+                lease: run.lease(),
+                kind,
+                text: text.clone(),
+            }
+        } else {
             Action::Submit {
                 session,
                 branch,
                 text: text.clone(),
-            },
-        ) {
+            }
+        };
+        let queueing = matches!(action, Action::QueueInput { .. });
+        if self.send(actions, action) {
             self.editor.record_history(&text);
             self.editor.take();
             self.pending = true;
             self.scroll = 0;
-            self.status = if self.agent.is_some() {
+            self.status = if queueing {
+                "Queueing prompt..."
+            } else if self.agent.is_some() {
                 "Sending agent guidance..."
             } else {
                 "Submitting prompt..."
@@ -835,6 +883,27 @@ impl App {
             .into();
         }
         false
+    }
+
+    fn restore_queued_inputs(&mut self, actions: &mpsc::Sender<Action>) {
+        if self.pending {
+            return;
+        }
+        let (Some(session), Some(branch)) = (&self.session, &self.branch) else {
+            self.status = "No queued messages to restore".into();
+            return;
+        };
+        let draft = self.editor.text();
+        let occupied = if draft.is_empty() { 0 } else { draft.len() + 2 };
+        let action = Action::TakeQueuedInputs {
+            session_id: session.id,
+            branch_id: branch.id,
+            max_bytes: MAX_INPUT_BYTES.saturating_sub(occupied),
+        };
+        if self.send(actions, action) {
+            self.pending = true;
+            self.restoring_inputs = true;
+        }
     }
 
     fn command(&mut self, text: &str, actions: &mpsc::Sender<Action>) -> bool {
