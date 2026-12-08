@@ -194,6 +194,44 @@ fn private_directory() -> tempfile::TempDir {
         .unwrap()
 }
 
+#[test]
+fn verifies_a_read_only_model_without_creating_a_download_cache() {
+    let root = private_directory();
+    let weights = root.path().join("weights");
+    fs::create_dir(&weights).unwrap();
+    let path = root.path().join(MODEL);
+    fs::write(&path, b"model").unwrap();
+    fs::set_permissions(&weights, fs::Permissions::from_mode(0o555)).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+    let manifest = manifest("http://127.0.0.1:1/weights", b"model");
+    let mut verified = Vec::new();
+    let token = DownloadCancellation::new();
+    assert_eq!(
+        manifest
+            .verify_existing(root.path(), &token, |artifact| verified
+                .push(artifact.path().to_owned()))
+            .unwrap(),
+        root.path().canonicalize().unwrap()
+    );
+    assert_eq!(verified, [MODEL]);
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    assert_eq!(fs::read(&path).unwrap(), b"model");
+
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&path, b"wrong").unwrap();
+    assert!(matches!(
+        manifest.verify_existing(root.path(), &token, |_| panic!("corrupt artifact verified")),
+        Err(DownloadError::Artifact { source, .. }) if matches!(*source, DownloadError::DigestMismatch)
+    ));
+    fs::set_permissions(&weights, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(root.path().join("something-else"), &path).unwrap();
+    assert!(matches!(
+        manifest.verify_existing(root.path(), &token, |_| panic!("symlink verified")),
+        Err(DownloadError::Artifact { source, .. }) if matches!(*source, DownloadError::UnsafeDestination(_))
+    ));
+}
+
 async fn fetch(
     manifest: &ArtifactManifest,
     destination: &Path,

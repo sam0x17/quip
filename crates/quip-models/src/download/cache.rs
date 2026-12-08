@@ -1,15 +1,15 @@
 //! Private descriptor-relative storage for partial and verified files.
 
 use super::{
-    Artifact, DownloadCancellation, DownloadError, check_cancelled, digest_hex, http::strong_etag,
-    identity,
+    Artifact, ArtifactManifest, DownloadCancellation, DownloadError, check_cancelled, digest_hex,
+    http::strong_etag, identity,
 };
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     ffi::OsStr,
-    fs::{File, Metadata},
+    fs::{self, File, Metadata},
     io::{self, Read, Seek, Write},
     os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
@@ -25,6 +25,78 @@ const OPEN_FLAGS: OFlags = OFlags::NOFOLLOW
     .union(OFlags::NOCTTY);
 const METADATA_LIMIT: usize = 8192;
 const HASH_BUFFER_BYTES: usize = 256 * 1024;
+
+pub(super) fn verify_existing(
+    source: &Path,
+    manifest: &ArtifactManifest,
+    token: &DownloadCancellation,
+    mut on_verified: impl FnMut(&Artifact),
+) -> Result<PathBuf, DownloadError> {
+    check_cancelled(token)?;
+    let source = fs::canonicalize(source)?;
+    let flags = OPEN_FLAGS | OFlags::RDONLY | OFlags::DIRECTORY;
+    let root =
+        File::from(rustix::fs::open(&source, flags, Mode::empty()).map_err(io::Error::from)?);
+    let identity = stamp(&root.metadata()?);
+    verify_source_directory(&root)?;
+    for artifact in manifest.artifacts() {
+        let result = (|| {
+            check_cancelled(token)?;
+            let mut parent = root.try_clone()?;
+            let (path, name) = artifact
+                .path
+                .rsplit_once('/')
+                .unwrap_or(("", &artifact.path));
+            for component in path.split('/').filter(|component| !component.is_empty()) {
+                parent = File::from(
+                    rustix::fs::openat(&parent, component, flags, Mode::empty())
+                        .map_err(io::Error::from)?,
+                );
+                verify_source_directory(&parent)?;
+            }
+            let mut file = open_file(&parent, name, OFlags::RDONLY)?
+                .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+            let actual = file.metadata()?.len();
+            if actual != artifact.size {
+                return Err(DownloadError::Length {
+                    expected: artifact.size,
+                    actual,
+                });
+            }
+            if digest_hex(hash_prefix(&mut file, artifact.size, token)?) != artifact.sha256 {
+                return Err(DownloadError::DigestMismatch);
+            }
+            verify_name(&parent, name, &file)
+        })();
+        match result {
+            Ok(()) => on_verified(artifact),
+            Err(DownloadError::Cancelled) => return Err(DownloadError::Cancelled),
+            Err(error) => {
+                return Err(DownloadError::Artifact {
+                    path: artifact.path.clone(),
+                    source: Box::new(error),
+                });
+            }
+        }
+    }
+    check_cancelled(token)?;
+    if identity != stamp(&fs::symlink_metadata(&source)?) {
+        return Err(DownloadError::UnsafeDestination(
+            "model source changed during verification",
+        ));
+    }
+    Ok(source)
+}
+
+fn verify_source_directory(directory: &File) -> Result<(), DownloadError> {
+    let meta = directory.metadata()?;
+    if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o022 != 0 {
+        return Err(DownloadError::UnsafeDestination(
+            "model source directories must be owned and writable only by the current user",
+        ));
+    }
+    Ok(())
+}
 
 pub(super) struct Cache {
     root: File,

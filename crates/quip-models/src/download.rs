@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fmt, io,
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -198,6 +198,17 @@ impl ArtifactManifest {
     }
     pub fn artifacts(&self) -> &[Artifact] {
         &self.artifacts
+    }
+
+    /// Verify a complete model in place without opening a writable cache or using the network.
+    /// This performs blocking I/O. The returned path is canonical and can be reused by setup.
+    pub fn verify_existing(
+        &self,
+        source: &Path,
+        token: &DownloadCancellation,
+        on_verified: impl FnMut(&Artifact),
+    ) -> Result<PathBuf, DownloadError> {
+        cache::verify_existing(source, self, token, on_verified)
     }
 }
 
