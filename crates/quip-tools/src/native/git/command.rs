@@ -113,20 +113,45 @@ impl Git {
 
     async fn query(&self, cwd: &Path, args: &[&str]) -> Result<(ExitStatus, Vec<u8>), ToolError> {
         const MAX_QUERY_BYTES: u64 = 64 * 1024;
+        self.query_bounded(cwd, args, MAX_QUERY_BYTES)
+            .await?
+            .ok_or_else(|| invalid("Git query exceeded its output limit"))
+    }
+
+    async fn query_bounded(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+        limit: u64,
+    ) -> Result<Option<(ExitStatus, Vec<u8>)>, ToolError> {
         self.within_deadline(async {
             let mut process = self.command(cwd, args).spawn()?;
             let stdout = process.stdout.take().expect("piped git stdout");
             let mut data = Vec::new();
             stdout
-                .take(MAX_QUERY_BYTES + 1)
+                .take(limit.saturating_add(1))
                 .read_to_end(&mut data)
                 .await?;
-            if data.len() as u64 > MAX_QUERY_BYTES {
-                return Err(invalid("Git query exceeded its output limit"));
+            if data.len() as u64 > limit {
+                // Discard the partial result. Output beyond the cap is never stored.
+                return Ok(None);
             }
-            Ok((process.wait().await?, data))
+            Ok(Some((process.wait().await?, data)))
         })
         .await?
+    }
+
+    pub(super) async fn result_output(
+        &self,
+        checkout: &Checkout,
+        args: &[&str],
+        limit: u64,
+    ) -> Result<Option<Vec<u8>>, ToolError> {
+        match self.query_bounded(&checkout.root, args, limit).await? {
+            Some((status, data)) if status.success() => Ok(Some(data)),
+            Some(_) => Err(invalid("Git could not read the committed worktree changes")),
+            None => Ok(None),
+        }
     }
 
     async fn read(&self, cwd: &Path, args: &[&str]) -> Result<Vec<u8>, ToolError> {
@@ -174,6 +199,19 @@ impl Git {
         parent: &Checkout,
         worktree: &GitWorktree,
     ) -> Result<Checkout, ToolError> {
+        let checkout = self.registered_worktree(worktree).await?;
+        if checkout.git_dir == parent.git_dir || checkout.common_dir != parent.common_dir {
+            return Err(invalid(
+                "recorded child is not a separate worktree of the parent repository",
+            ));
+        }
+        Ok(checkout)
+    }
+
+    pub(super) async fn registered_worktree(
+        &self,
+        worktree: &GitWorktree,
+    ) -> Result<Checkout, ToolError> {
         if fs::canonicalize(&worktree.directory)? != worktree.directory {
             return Err(invalid(
                 "recorded worktree directory is no longer canonical",
@@ -181,13 +219,9 @@ impl Git {
         }
         let checkout = self.checkout(&worktree.directory).await?;
         if checkout.root != worktree.directory
-            || checkout.git_dir == parent.git_dir
             || checkout.git_dir.parent() != Some(&checkout.common_dir.join("worktrees"))
-            || checkout.common_dir != parent.common_dir
         {
-            return Err(invalid(
-                "recorded child is not a separate worktree of the parent repository",
-            ));
+            return Err(invalid("recorded child is not a registered Git worktree"));
         }
         let mut pointer = Vec::new();
         const MAX_POINTER_BYTES: u64 = 16 * 1024;
@@ -268,6 +302,39 @@ impl Git {
         checkout: &Checkout,
         including_ignored: bool,
     ) -> Result<(), ToolError> {
+        self.clean_status(checkout, including_ignored, "--ignore-submodules=none")
+            .await
+    }
+
+    pub(super) async fn result_clean(&self, checkout: &Checkout) -> Result<(), ToolError> {
+        // Git status can launch a configured clean filter and inspect nested
+        // repositories. Terminal result inspection has no process allowance.
+        let (status, _) = self
+            .query(
+                &checkout.root,
+                &[
+                    "config",
+                    "--name-only",
+                    "--get-regexp",
+                    r"^filter\..*\.(clean|process)$",
+                ],
+            )
+            .await?;
+        if predicate(status)? {
+            return Err(invalid(
+                "verify checkout cleanliness manually because Git clean filters are configured",
+            ));
+        }
+        self.clean_status(checkout, false, "--ignore-submodules=dirty")
+            .await
+    }
+
+    async fn clean_status(
+        &self,
+        checkout: &Checkout,
+        including_ignored: bool,
+        submodules: &str,
+    ) -> Result<(), ToolError> {
         for state in [
             "MERGE_HEAD",
             "CHERRY_PICK_HEAD",
@@ -286,7 +353,7 @@ impl Git {
             "--porcelain=v1",
             "-z",
             "--untracked-files=all",
-            "--ignore-submodules=none",
+            submodules,
         ];
         if including_ignored {
             args.push("--ignored=matching");

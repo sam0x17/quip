@@ -5,8 +5,8 @@ use quip_store::{CommandDisposition, StoreError};
 use quip_tools::{
     ToolError, ToolResult,
     native::{
-        Cancellation, GitIntegrateArgs, GitWorktree, GitWorktreeArgs, NativeTools, ObserverFuture,
-        ProcessObserver, ToolContext,
+        Cancellation, GitIntegrateArgs, GitWorktree, GitWorktreeArgs, GitWorktreeResult,
+        NativeTools, ObserverFuture, ProcessObserver, ToolContext,
     },
 };
 use quip_types::{
@@ -77,6 +77,34 @@ impl Workspaces {
             journal,
             tools,
         }
+    }
+
+    pub(super) async fn inspect(
+        &self,
+        assignment: &AgentWorkspace,
+        context: &ToolContext,
+        cancellation: Cancellation,
+    ) -> Result<Option<GitWorktreeResult>, ToolError> {
+        let AgentWorkspace::Worktree {
+            directory,
+            branch,
+            base_commit,
+        } = assignment
+        else {
+            return Ok(None);
+        };
+        self.tools
+            .inspect_git_worktree(
+                &GitWorktree {
+                    directory: directory.into(),
+                    branch: branch.clone(),
+                    base_commit: base_commit.clone(),
+                },
+                context,
+                cancellation,
+            )
+            .await
+            .map(Some)
     }
 
     pub(super) async fn prepare(

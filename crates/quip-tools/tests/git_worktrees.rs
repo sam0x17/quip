@@ -391,3 +391,143 @@ async fn integration_preserves_ignored_parent_files_and_cleanup_preserves_ignore
         "hidden modification\n"
     );
 }
+
+#[tokio::test]
+async fn inspects_the_committed_child_delta_and_reports_uncommitted_work() {
+    let repo = Repo::new();
+    let worktree = repo.create().await;
+    let mut context = repo.fixture.context.clone();
+    context.cwd = repo.child.clone();
+    commit_file(
+        &repo.child,
+        "changed λ\nfile.txt",
+        "observed child content\n",
+    );
+    fs::write(repo.child.join("tracked.txt"), "uncommitted edit\n").unwrap();
+    let source = head(&repo.child);
+    let report = repo
+        .fixture
+        .tools
+        .inspect_git_worktree(&worktree, &context, Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(report.commit, source);
+    assert_eq!(report.changed_paths, ["changed λ\nfile.txt"]);
+    assert!(
+        report
+            .unresolved
+            .iter()
+            .any(|item| item.contains("uncommitted"))
+    );
+    let diff = report.diff.unwrap();
+    assert_eq!(diff.media_type, "text/x-diff");
+    let committed = repo.fixture.artifacts.bytes(&diff);
+    let committed = std::str::from_utf8(&committed).unwrap();
+    assert!(committed.contains("+observed child content"));
+    assert!(!committed.contains("uncommitted edit"));
+    assert_eq!(head(&repo.parent), repo.base);
+    assert_eq!(
+        fs::read_to_string(repo.child.join("tracked.txt")).unwrap(),
+        "uncommitted edit\n"
+    );
+
+    git(&repo.child, &["checkout", "--detach", "HEAD"]);
+    let error = repo
+        .fixture
+        .tools
+        .inspect_git_worktree(&worktree, &context, Cancellation::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ToolError::Invalid(_)));
+
+    let tree = git(&repo.child, &["rev-parse", "HEAD^{tree}"]);
+    let unrelated = git(&repo.child, &["commit-tree", &tree, "-m", "Unrelated root"]);
+    git(
+        &repo.child,
+        &[
+            "update-ref",
+            &format!("refs/heads/{}", worktree.branch),
+            &unrelated,
+        ],
+    );
+    git(&repo.child, &["checkout", &worktree.branch]);
+    let error = repo
+        .fixture
+        .tools
+        .inspect_git_worktree(&worktree, &context, Cancellation::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ToolError::Invalid(message) if message.contains("assigned base")));
+}
+
+#[tokio::test]
+async fn result_artifact_cap_keeps_paths_and_reports_omitted_diff() {
+    let repo = Repo::new();
+    let worktree = repo.create().await;
+    let mut context = repo.fixture.context.clone();
+    context.cwd = repo.child.clone();
+    context.limits.max_inline_bytes = 128;
+    context.limits.max_artifact_bytes = 128;
+    commit_file(
+        &repo.child,
+        "tracked.txt",
+        &"expanded fixture data\n".repeat(50),
+    );
+    let report = repo
+        .fixture
+        .tools
+        .inspect_git_worktree(&worktree, &context, Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(report.commit, head(&repo.child));
+    assert_eq!(report.changed_paths, ["tracked.txt"]);
+    assert!(report.diff.is_none());
+    assert!(
+        report
+            .unresolved
+            .iter()
+            .any(|item| item.contains("128-byte artifact limit"))
+    );
+}
+
+#[tokio::test]
+async fn result_inspection_disables_git_filters_and_external_diff() {
+    let repo = Repo::new();
+    let worktree = repo.create().await;
+    let mut context = repo.fixture.context.clone();
+    context.cwd = repo.child.clone();
+    commit_file(
+        &repo.child,
+        ".gitattributes",
+        "tracked.txt filter=fixture diff=fixture\n",
+    );
+    commit_file(&repo.child, "tracked.txt", "child committed content\n");
+    fs::write(
+        repo.child.join("tracked.txt"),
+        "would run a clean filter on this edit\n",
+    )
+    .unwrap();
+    let marker = repo.fixture.root.path().join("external tool did run");
+    let command = format!("printf invoked > '{}'; cat", marker.display());
+    for key in [
+        "filter.fixture.clean",
+        "diff.fixture.textconv",
+        "diff.external",
+    ] {
+        git(&repo.parent, &["config", key, &command]);
+    }
+    let report = repo
+        .fixture
+        .tools
+        .inspect_git_worktree(&worktree, &context, Cancellation::new())
+        .await
+        .unwrap();
+    assert!(report.diff.is_some());
+    assert!(
+        report
+            .unresolved
+            .iter()
+            .any(|item| item.contains("clean filters"))
+    );
+    assert!(!marker.exists());
+}

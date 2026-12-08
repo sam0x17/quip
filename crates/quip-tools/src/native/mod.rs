@@ -9,7 +9,7 @@ mod shell;
 pub(crate) use common::*;
 pub(crate) use gate::encode_exec_gate;
 pub use gate::{MAX_EXEC_GATE_BYTES, exec_shell_gate};
-pub use git::{GitIntegrateArgs, GitWorktree, GitWorktreeArgs};
+pub use git::{GitIntegrateArgs, GitWorktree, GitWorktreeArgs, GitWorktreeResult};
 
 use crate::{ToolError, ToolResult};
 use quip_types::{BlobRef, ProcessIdentity, ToolDefinition};

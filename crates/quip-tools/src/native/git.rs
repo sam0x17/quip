@@ -9,7 +9,9 @@ use std::{
 };
 
 mod command;
+mod result;
 use command::{Checkout, Git};
+pub use result::GitWorktreeResult;
 
 /// A managed child checkout. Persist the complete record with the child session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
