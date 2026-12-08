@@ -1,6 +1,5 @@
 use super::{
-    Entry, EntryKind, MAX_SCAN_BYTES, MUTED, Rows, TOOL_TITLE, ToolPreview, fragment, json_preview,
-    sanitize,
+    Entry, EntryKind, MAX_SCAN_BYTES, MUTED, Rows, ToolPreview, fragment, json_preview, sanitize,
 };
 use ratatui::{style::Style, text::Span};
 
@@ -24,12 +23,16 @@ pub(super) fn render_tool(
     rows.blank(base);
     let shell = matches!(name, "bash" | "shell");
     let title_name = if shell { "$" } else { name };
-    let mut title = vec![Span::styled(title_name, TOOL_TITLE)];
+    let mut title = vec![Span::styled(title_name, rows.theme.tool_title)];
     if !call.detail.is_empty() {
         title.push(Span::raw(" "));
         title.push(Span::styled(
             call.detail.as_str(),
-            if shell { TOOL_TITLE } else { rows.theme.accent },
+            if shell {
+                rows.theme.tool_title
+            } else {
+                rows.theme.accent
+            },
         ));
     }
     if !call.range.is_empty() {

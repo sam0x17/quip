@@ -2,13 +2,15 @@ mod completion;
 mod input;
 mod picker;
 pub(crate) mod render;
+mod settings;
 
 use crate::{
-    LaunchMode, TuiError,
+    LaunchMode, TerminalMode, TuiError,
     editor::Editor,
     network::{self, Action, PickerRow, Update},
+    palette::{Probe, role},
     terminal::TerminalGuard,
-    transcript::{Transcript, safe_text},
+    transcript::{Transcript, TranscriptTheme, safe_text},
 };
 use crossterm::event::{Event, EventStream, KeyEventKind, MouseEventKind};
 use futures_util::StreamExt;
@@ -17,11 +19,17 @@ use quip_types::*;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
 
-pub(crate) async fn run(paths: RuntimePaths, mode: LaunchMode) -> Result<(), TuiError> {
+pub(crate) async fn run(
+    paths: RuntimePaths,
+    mode: LaunchMode,
+    terminal_mode: TerminalMode,
+    settings_source: Option<Arc<dyn crate::settings::Source>>,
+) -> Result<(), TuiError> {
     let mut client = tokio::time::timeout(
         Duration::from_secs(2),
         quip_runtime::Client::connect(&paths),
@@ -48,11 +56,11 @@ pub(crate) async fn run(paths: RuntimePaths, mode: LaunchMode) -> Result<(), Tui
         _ => None,
     };
     drop(client);
-    let mut terminal = TerminalGuard::enter()?;
+    let mut terminal = TerminalGuard::enter(terminal_mode)?;
     let (actions, action_rx) = mpsc::channel(16);
     let (updates, mut update_rx) = mpsc::channel(8);
     let standalone_picker = matches!(mode, LaunchMode::Resume { session: None });
-    let worker = tokio::spawn(network::work(paths, mode, action_rx, updates));
+    let worker = tokio::spawn(network::work(paths.clone(), mode, action_rx, updates));
     struct Worker(tokio::task::JoinHandle<()>);
     impl Drop for Worker {
         fn drop(&mut self) {
@@ -62,6 +70,8 @@ pub(crate) async fn run(paths: RuntimePaths, mode: LaunchMode) -> Result<(), Tui
     let _worker = Worker(worker);
     let mut app = App {
         profile,
+        paths: Some(paths),
+        settings_source,
         screen: if standalone_picker {
             Screen::Picker
         } else {
@@ -69,6 +79,7 @@ pub(crate) async fn run(paths: RuntimePaths, mode: LaunchMode) -> Result<(), Tui
         },
         ..App::default()
     };
+    let mut palette = Probe::query();
     let mut events = EventStream::new();
     let mut draw = tokio::time::interval(Duration::from_millis(33));
     draw.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -76,26 +87,57 @@ pub(crate) async fn run(paths: RuntimePaths, mode: LaunchMode) -> Result<(), Tui
     loop {
         tokio::select! {
             event = events.next() => match event {
-                Some(Ok(Event::Key(key))) if key.kind != KeyEventKind::Release => {
-                    if app.key(key, &actions) { break; }
-                    dirty = true;
+                Some(Ok(event)) => {
+                    let mut exit = false;
+                    let changed = palette.filter(event, |event| {
+                        let (quit, redraw) = app.event(event, &actions);
+                        exit |= quit;
+                        dirty |= redraw;
+                    });
+                    if exit { break; }
+                    if changed {
+                        app.update_theme();
+                        dirty = true;
+                    }
                 }
-                Some(Ok(Event::Paste(text))) => { app.insert(&text); dirty = true; }
-                Some(Ok(Event::Mouse(mouse))) => { match mouse.kind { MouseEventKind::ScrollUp => app.scroll = app.scroll.saturating_add(3), MouseEventKind::ScrollDown => app.scroll = app.scroll.saturating_sub(3), _ => {} }; dirty = true; }
-                Some(Ok(Event::Resize(_, _))) => dirty = true,
                 Some(Err(error)) => return Err(error.into()),
                 None => break,
-                _ => {},
             },
-            update = update_rx.recv() => match update { Some(update) => { app.update(update); dirty = true; }, None => return Err(TuiError::Message("terminal client worker stopped".into())) },
-            _ = draw.tick(), if dirty || app.is_working() => {
-                terminal.terminal.draw(|frame| app.draw(frame))?;
-                dirty = false;
+            update = update_rx.recv() => match update {
+                Some(update) => { app.update(update); dirty = true; },
+                None => return Err(TuiError::Message("terminal client worker stopped".into())),
+            },
+            _ = draw.tick(), if dirty || app.is_working() || palette.needs_tick() || app.settings_pending() => {
+                let mut exit = false;
+                let changed = palette.tick(|event| {
+                    let (quit, redraw) = app.event(event, &actions);
+                    exit |= quit;
+                    dirty |= redraw;
+                });
+                if exit { break; }
+                if changed {
+                    app.update_theme();
+                    dirty = true;
+                }
+                dirty |= app.poll_settings();
+                if dirty || app.is_working() {
+                    if terminal_mode == TerminalMode::Regular {
+                        let size = terminal.terminal.size()?;
+                        terminal.draw_inline(size.width, size.height, app.inline_document(size.width, size.height))?;
+                    } else {
+                        terminal.terminal.draw(|frame| app.draw(frame))?;
+                    }
+                    dirty = false;
+                }
             },
         }
     }
     let size = terminal.terminal.size()?;
-    terminal.finish(size.width, app.exit_document(size.width, size.height))
+    terminal.finish(
+        size.width,
+        size.height,
+        app.exit_document(size.width, size.height),
+    )
 }
 
 #[derive(Default, PartialEq)]
@@ -133,6 +175,9 @@ impl PickerSort {
 
 struct App {
     input: input::Input,
+    paths: Option<RuntimePaths>,
+    settings_source: Option<Arc<dyn crate::settings::Source>>,
+    settings: Option<settings::Modal>,
     editor: Editor,
     transcript: Transcript,
     session: Option<Session>,
@@ -143,6 +188,7 @@ struct App {
     selected: usize,
     screen: Screen,
     status: String,
+    notices: std::collections::VecDeque<String>,
     pending: bool,
     scroll: usize,
     thinking: bool,
@@ -169,6 +215,9 @@ impl Default for App {
     fn default() -> Self {
         Self {
             input: input::Input::default(),
+            paths: None,
+            settings_source: None,
+            settings: None,
             editor: Editor::new(),
             transcript: Transcript::new(),
             session: None,
@@ -179,6 +228,7 @@ impl Default for App {
             selected: 0,
             screen: Screen::Chat,
             status: "Connecting to daemon...".into(),
+            notices: std::collections::VecDeque::new(),
             pending: false,
             scroll: 0,
             thinking: true,
@@ -206,6 +256,86 @@ impl Default for App {
 }
 
 impl App {
+    fn update_theme(&mut self) {
+        self.transcript.set_theme(TranscriptTheme {
+            user: role("userMessageBg").patch(role("userMessageText")),
+            custom: role("customMessageBg").patch(role("customMessageText")),
+            tool_pending: role("toolPendingBg"),
+            tool_success: role("toolSuccessBg"),
+            tool_error: role("toolErrorBg"),
+            thinking: role("thinkingText").add_modifier(ratatui::style::Modifier::ITALIC),
+            tool_output: role("toolOutput"),
+            tool_title: role("toolTitle").add_modifier(ratatui::style::Modifier::BOLD),
+            accent: role("accent"),
+            error: role("error"),
+            warning: role("warning"),
+        });
+    }
+
+    fn settings_pending(&self) -> bool {
+        self.settings.as_ref().is_some_and(settings::Modal::pending)
+    }
+
+    fn poll_settings(&mut self) -> bool {
+        let Some(outcome) = self
+            .settings
+            .as_mut()
+            .and_then(settings::Modal::take_outcome)
+        else {
+            return false;
+        };
+        if let Some(profile) = outcome.profile {
+            self.profile = Some(profile);
+        }
+        if outcome.close {
+            self.settings = None;
+            self.notice(safe_text(&outcome.message));
+        }
+        true
+    }
+
+    fn open_settings(&mut self) {
+        let (Some(paths), Some(source)) = (self.paths.as_ref(), self.settings_source.as_deref())
+        else {
+            self.status = "Global settings are unavailable.".into();
+            return;
+        };
+        match settings::Modal::open(source, paths, self.profile.as_ref()) {
+            Ok(modal) => {
+                self.settings = Some(modal);
+                self.status.clear();
+            }
+            Err(error) => self.status = safe_text(&error),
+        }
+    }
+
+    fn event(&mut self, event: Event, actions: &mpsc::Sender<Action>) -> (bool, bool) {
+        match event {
+            Event::Key(key) if key.kind != KeyEventKind::Release => (self.key(key, actions), true),
+            Event::Paste(text) => {
+                if let Some(modal) = &mut self.settings {
+                    modal.paste(&text);
+                } else {
+                    self.insert(&text);
+                }
+                (false, true)
+            }
+            Event::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::ScrollUp => {
+                    self.scroll = self.scroll.saturating_add(3);
+                    (false, true)
+                }
+                MouseEventKind::ScrollDown => {
+                    self.scroll = self.scroll.saturating_sub(3);
+                    (false, true)
+                }
+                _ => (false, false),
+            },
+            Event::Resize(_, _) => (false, true),
+            _ => (false, false),
+        }
+    }
+
     fn is_working(&self) -> bool {
         self.run
             .as_ref()
@@ -221,6 +351,7 @@ impl App {
                 run,
             } => {
                 self.input.menu.close();
+                self.notices.clear();
                 self.model = None;
                 self.usage = None;
                 self.totals = TokenUsage::default();
@@ -269,7 +400,7 @@ impl App {
             }
             Update::Session(session) => self.update_session_metadata(session),
             Update::Renamed(session) => {
-                self.status = format!("Chat renamed to {}", safe_text(&session.name));
+                self.notice(format!("Chat renamed to {}", safe_text(&session.name)));
                 self.update_session_metadata(session);
                 self.finish_picker_rename();
             }
@@ -306,9 +437,7 @@ impl App {
             }
             Update::Accepted => {
                 self.pending = false;
-                if !self.status.starts_with("Chat renamed to ") {
-                    self.status.clear();
-                }
+                self.status.clear();
             }
             Update::Error { message, draft } => {
                 self.pending = false;
@@ -326,6 +455,13 @@ impl App {
             }
             Update::Status(status) => self.status = safe_text(&status),
         }
+    }
+
+    fn notice(&mut self, message: String) {
+        if self.notices.len() == 32 {
+            self.notices.pop_front();
+        }
+        self.notices.push_back(message);
     }
 
     fn update_session_metadata(&mut self, session: Session) {
@@ -446,9 +582,7 @@ impl App {
         {
             self.send(actions, Action::Pause(run.lease()));
             self.status = "Requesting pause; waiting for tool cleanup.".into();
-            return;
         }
-        self.status = "No active turn to pause. /quit detaches.".into();
     }
 
     fn submit(&mut self, actions: &mpsc::Sender<Action>) -> bool {
@@ -498,6 +632,7 @@ impl App {
             .map_or((text, ""), |(a, b)| (a, b.trim()));
         match command {
             "/quit" => return true,
+            "/settings" | "/qwen-settings" => self.open_settings(),
             "/help" | "/hotkeys" => {
                 self.status = "escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ctrl+t thinking · ctrl+o more".into();
             }
@@ -716,11 +851,7 @@ mod tests {
         for ch in "/res".chars() {
             app.key(key(KeyCode::Char(ch), KeyModifiers::NONE), &tx);
         }
-        let rows = app.completion_rows(
-            100,
-            ratatui::style::Color::Magenta,
-            ratatui::style::Color::Reset,
-        );
+        let rows = app.completion_rows(100, role("accent"), role("muted"));
         assert_eq!(rows[0].to_string(), "→ resume      Resume another session");
         app.key(key(KeyCode::Tab, KeyModifiers::NONE), &tx);
         assert_eq!(app.editor.text(), "/resume ");

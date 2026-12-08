@@ -2,7 +2,7 @@
 
 use super::{Action, App, Screen, completion::Menu};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::{style::Color, text::Line};
+use ratatui::{style::Style, text::Line};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
@@ -19,8 +19,8 @@ impl App {
     pub(super) fn completion_rows(
         &self,
         width: u16,
-        accent: Color,
-        muted: Color,
+        accent: Style,
+        muted: Style,
     ) -> Vec<Line<'static>> {
         self.input.menu.render(width, accent, muted)
     }
@@ -37,6 +37,17 @@ impl App {
         }
         if self.switching && !matches!(key.code, KeyCode::Esc | KeyCode::Char('c' | 'd')) {
             self.status = "Opening chat; your draft is preserved.".into();
+            return false;
+        }
+        if let Some(modal) = &mut self.settings {
+            match modal.key(key) {
+                super::settings::Effect::Stay => {}
+                super::settings::Effect::Close => self.settings = None,
+                super::settings::Effect::Appearance => {
+                    self.settings = None;
+                    let _ = self.editor.set_text("/pi-settings");
+                }
+            }
             return false;
         }
         if self.screen == Screen::Picker {
@@ -105,12 +116,11 @@ impl App {
             KeyCode::Char('t') if control && !alt => {
                 self.thinking = !self.thinking;
                 self.transcript.set_visibility(self.thinking, self.tools);
-                self.status = if self.thinking {
-                    "Thinking blocks: visible"
+                self.notice(if self.thinking {
+                    "Thinking blocks: visible".into()
                 } else {
-                    "Thinking blocks: hidden"
-                }
-                .into();
+                    "Thinking blocks: hidden".into()
+                });
             }
             KeyCode::Char('o') if control && !alt => {
                 self.tools = !self.tools;

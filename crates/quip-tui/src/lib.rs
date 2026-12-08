@@ -4,12 +4,14 @@ mod app;
 mod editor;
 mod markdown;
 mod network;
+mod palette;
+pub mod settings;
 mod terminal;
 mod transcript;
 
 use quip_runtime::RuntimePaths;
 use quip_types::SessionId;
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 #[derive(Clone, Debug)]
 pub enum LaunchMode {
@@ -23,6 +25,13 @@ pub enum LaunchMode {
     Continue {
         cwd: PathBuf,
     },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TerminalMode {
+    #[default]
+    Fullscreen,
+    Regular,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -44,5 +53,15 @@ impl From<quip_types::ProtocolError> for TuiError {
 /// Attach a terminal without moving model/tool ownership into the client.
 /// Returning or dropping this future detaches; an explicit pause is separate.
 pub async fn run(paths: RuntimePaths, mode: LaunchMode) -> Result<(), TuiError> {
-    app::run(paths, mode).await
+    app::run(paths, mode, TerminalMode::Fullscreen, None).await
+}
+
+/// Run chat with the selected terminal layout and a provider for global settings.
+pub async fn run_with_settings(
+    paths: RuntimePaths,
+    mode: LaunchMode,
+    terminal: TerminalMode,
+    source: Arc<dyn settings::Source>,
+) -> Result<(), TuiError> {
+    app::run(paths, mode, terminal, Some(source)).await
 }

@@ -32,7 +32,6 @@ const THINKING: Style = MUTED.add_modifier(Modifier::ITALIC);
 const ACCENT: Style = Style::new().fg(Color::Magenta);
 const WARNING: Style = Style::new().fg(Color::Yellow);
 const ERROR: Style = Style::new().fg(Color::Red);
-const TOOL_TITLE: Style = Style::new().add_modifier(Modifier::BOLD);
 
 /// Styles shared by journal entries and the live preview. Default styles use
 /// Pi's ANSI palette fallback when the terminal cannot report its colors.
@@ -45,6 +44,7 @@ pub(crate) struct TranscriptTheme {
     pub(crate) tool_error: Style,
     pub(crate) thinking: Style,
     pub(crate) tool_output: Style,
+    pub(crate) tool_title: Style,
     pub(crate) accent: Style,
     pub(crate) error: Style,
     pub(crate) warning: Style,
@@ -60,6 +60,7 @@ impl Default for TranscriptTheme {
             tool_error: Style::new(),
             thinking: THINKING,
             tool_output: MUTED,
+            tool_title: Style::new().add_modifier(Modifier::BOLD),
             accent: ACCENT,
             error: ERROR,
             warning: WARNING,
@@ -226,7 +227,6 @@ impl Transcript {
     }
 
     // The terminal may discover theme colors after the first frame.
-    #[allow(dead_code)]
     pub(crate) fn set_theme(&mut self, theme: TranscriptTheme) {
         if self.theme != theme {
             self.theme = theme;
@@ -318,7 +318,7 @@ impl Entry {
         if self.sections.is_empty() && !matches!(self.kind, EntryKind::Tool { .. }) {
             return;
         }
-        let base = Style::new();
+        let base = crate::palette::role("text");
         match &self.kind {
             EntryKind::User => {
                 let style = rows.theme.user;

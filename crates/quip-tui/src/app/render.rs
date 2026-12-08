@@ -1,7 +1,10 @@
 //! Fullscreen chat layout. The transcript scrolls independently of the editor.
 
 use super::{App, Screen};
-use crate::transcript::{safe_text, wrap_preview};
+use crate::{
+    palette::{editor_border, role},
+    transcript::{safe_text, wrap_preview},
+};
 use quip_types::{RunState, TurnPhase};
 use ratatui::{
     Frame,
@@ -12,10 +15,6 @@ use ratatui::{
 use std::path::Path;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
-
-const DIM: Style = Style::new().add_modifier(Modifier::DIM);
-const ACCENT: Style = Style::new().fg(Color::Magenta);
-const BORDER: Style = Style::new().fg(Color::Magenta);
 
 struct Surface {
     document: Vec<Line<'static>>,
@@ -92,7 +91,11 @@ impl App {
                 let thumb = (thumb_top..thumb_top + thumb_height).contains(&index);
                 spans.push(Span::styled(
                     if thumb { "█" } else { "│" },
-                    Style::default().fg(if thumb { Color::Gray } else { Color::DarkGray }),
+                    role(if thumb {
+                        "scrollbarThumb"
+                    } else {
+                        "scrollbarTrack"
+                    }),
                 ));
                 Line::from(spans).style(style)
             })
@@ -110,6 +113,25 @@ impl App {
             };
         }
 
+        if let Some(modal) = &self.settings {
+            let border = role("border");
+            let (body, cursor) = modal.rows(
+                width,
+                height.saturating_sub(5),
+                role("accent"),
+                role("muted"),
+            );
+            let mut dock = vec![Line::raw(""), rule(width, border)];
+            dock.extend(body);
+            dock.push(rule(width, border));
+            dock.extend(self.footer(width));
+            return Surface {
+                document,
+                dock,
+                cursor: cursor.map(|(column, row)| (column, row.saturating_add(2))),
+            };
+        }
+
         let max_visible_lines = (height.saturating_mul(3) / 10)
             .max(5)
             .min(height.saturating_sub(5).max(1));
@@ -123,12 +145,12 @@ impl App {
         let top = if working {
             self.working_border(width)
         } else {
-            rule(width)
+            rule(width, self.border_style())
         };
         let mut dock = vec![Line::raw(""), top];
         dock.extend(view.lines.into_iter().map(Line::raw));
-        dock.push(rule(width));
-        dock.extend(self.completion_rows(width, Color::Magenta, Color::Reset));
+        dock.push(rule(width, self.border_style()));
+        dock.extend(self.completion_rows(width, role("accent"), role("muted")));
 
         let cursor = Some((view.cursor.0, view.cursor.1 + 2));
         dock.extend(self.footer(width));
@@ -145,15 +167,34 @@ impl App {
         if !self.older {
             lines.extend(self.preview_rows(width));
         }
-        if visible_status(&self.status) {
+        for status in self
+            .notices
+            .iter()
+            .map(String::as_str)
+            .chain(visible_status(&self.status).then_some(self.status.as_str()))
+        {
             lines.push(Line::raw(""));
             lines.extend(
-                wrap_preview(&self.status, width.saturating_sub(1))
+                wrap_preview(status, width.saturating_sub(1))
                     .into_iter()
-                    .map(|line| pad_line(line, DIM)),
+                    .map(|line| pad_line(line, role("dim"))),
             );
         }
         lines
+    }
+
+    pub(super) fn inline_document(&mut self, width: u16, height: u16) -> Vec<Line<'static>> {
+        let mut surface = self.surface(width, height);
+        if let Some((column, row)) = surface.cursor
+            && let Some(line) = surface.dock.get_mut(usize::from(row))
+        {
+            paint_inline_cursor(line, usize::from(column));
+        }
+        if self.screen == Screen::Picker && self.session.is_none() {
+            return surface.dock;
+        }
+        surface.document.extend(surface.dock);
+        surface.document
     }
 
     pub(super) fn exit_document(&mut self, width: u16, height: u16) -> Vec<Line<'static>> {
@@ -165,7 +206,7 @@ impl App {
         if let Some(session) = &self.session
             && !self.transcript.is_empty()
         {
-            lines.push(Line::styled("To resume this session:", DIM));
+            lines.push(Line::styled("To resume this session:", role("dim")));
             lines.push(Line::raw(format!("quip resume {}", session.id)));
         }
         lines
@@ -249,9 +290,17 @@ impl App {
             .unwrap_or_else(|| "no-model".into());
 
         [
-            Line::styled(truncate(&safe_text(&cwd), width, "..."), DIM),
+            Line::styled(truncate(&safe_text(&cwd), width, "..."), role("dim")),
             footer_stats(parts.join(" "), &safe_text(&model), width),
         ]
+    }
+
+    fn border_style(&self) -> Style {
+        editor_border(
+            self.profile
+                .as_ref()
+                .map_or("off", |profile| &profile.thinking),
+        )
     }
 
     fn working_border(&self, width: u16) -> Line<'static> {
@@ -267,7 +316,7 @@ impl App {
             "",
         );
         let rest = "─".repeat(usize::from(width).saturating_sub(title.width()));
-        Line::styled(title + &rest, BORDER)
+        Line::styled(title + &rest, self.border_style())
     }
 
     fn preview_rows(&self, width: u16) -> Vec<Line<'static>> {
@@ -278,7 +327,7 @@ impl App {
         if preview.truncated {
             lines.push(Line::styled(
                 " [Earlier stream content omitted from preview; saved output follows when complete.]",
-                DIM,
+                role("dim"),
             ));
         }
         lines.extend(self.transcript.assistant_preview_rows(
@@ -299,22 +348,22 @@ impl App {
     fn picker(&mut self, width: u16, height: u16) -> (Vec<Line<'static>>, (u16, u16)) {
         let view = self.editor.display(width.saturating_sub(2).max(1), 1);
         let query = view.lines.first().cloned().unwrap_or_default();
-        let input = Line::from(vec![Span::styled("> ", ACCENT), Span::raw(query)]);
+        let input = Line::from(vec![Span::styled("> ", role("accent")), Span::raw(query)]);
         if self.picker_rename.is_some() {
             let mut lines = vec![
                 Line::raw(""),
-                rule(width),
+                rule(width, role("accent")),
                 Line::raw(""),
                 Line::styled(" Rename Session", Style::new().add_modifier(Modifier::BOLD)),
                 Line::raw(""),
                 input,
                 Line::raw(""),
-                Line::styled(" enter to save · esc to cancel", DIM),
+                Line::styled(" enter to save · esc to cancel", role("dim")),
             ];
             if visible_status(&self.status) {
-                lines.push(Line::styled(safe_text(&self.status), DIM));
+                lines.push(Line::styled(safe_text(&self.status), role("dim")));
             }
-            lines.extend([Line::raw(""), rule(width)]);
+            lines.extend([Line::raw(""), rule(width, role("accent"))]);
             lines.extend(self.footer(width));
             return (lines, (view.cursor.0 + 2, 5));
         }
@@ -340,28 +389,42 @@ impl App {
                 } else {
                     "○ Current Folder"
                 },
-                if cwd_scope { ACCENT } else { DIM },
+                if cwd_scope {
+                    role("accent")
+                } else {
+                    role("dim")
+                },
             ),
-            Span::styled(" | ", DIM),
+            Span::styled(" | ", role("dim")),
             Span::styled(
                 if cwd_scope { "○ All" } else { "◉ All" },
-                if cwd_scope { DIM } else { ACCENT },
+                if cwd_scope {
+                    role("dim")
+                } else {
+                    role("accent")
+                },
             ),
-            Span::styled("  Name: ", DIM),
-            Span::styled(if self.picker_named { "Named" } else { "All" }, ACCENT),
-            Span::styled("  Sort: ", DIM),
-            Span::styled(self.picker_sort.label(), ACCENT),
+            Span::styled("  Name: ", role("dim")),
+            Span::styled(
+                if self.picker_named { "Named" } else { "All" },
+                role("accent"),
+            ),
+            Span::styled("  Sort: ", role("dim")),
+            Span::styled(self.picker_sort.label(), role("accent")),
         ]);
         let mut lines = vec![
             Line::raw(""),
-            rule(width),
+            rule(width, role("accent")),
             Line::raw(""),
             pair(
                 Line::styled(title, Style::new().add_modifier(Modifier::BOLD)),
                 right,
                 usize::from(width),
             ),
-            Line::styled("tab scope · re:<pattern> regex · \"phrase\" exact", DIM),
+            Line::styled(
+                "tab scope · re:<pattern> regex · \"phrase\" exact",
+                role("dim"),
+            ),
             Line::styled(
                 format!(
                     "ctrl+s sort · ctrl+n named · ctrl+d delete · ctrl+p path ({}){}",
@@ -372,7 +435,7 @@ impl App {
                         ""
                     },
                 ),
-                DIM,
+                role("dim"),
             ),
             Line::raw(""),
             input,
@@ -387,7 +450,7 @@ impl App {
                 (false, true) => "  No sessions in current folder. Press tab to view all.",
                 (false, false) => "  No sessions found",
             };
-            lines.push(Line::styled(empty, DIM));
+            lines.push(Line::styled(empty, role("dim")));
         }
         for (index, row) in rows.iter().enumerate().skip(start).take(available) {
             let selected = index == self.selected;
@@ -400,14 +463,14 @@ impl App {
             let mut name_style = if row.session.name.is_empty() {
                 Style::default()
             } else {
-                Style::default().fg(Color::Yellow)
+                role("warning")
             };
             if self
                 .session
                 .as_ref()
                 .is_some_and(|session| session.id == row.session.id)
             {
-                name_style = ACCENT;
+                name_style = role("accent");
             }
             if selected {
                 name_style = name_style.add_modifier(Modifier::BOLD);
@@ -446,8 +509,8 @@ impl App {
                 .saturating_sub(cursor.width() + marker.width() + right.width() + 2)
                 .max(10);
             let left = Line::from(vec![
-                Span::styled(cursor, ACCENT),
-                Span::styled(marker, DIM),
+                Span::styled(cursor, role("accent")),
+                Span::styled(marker, role("dim")),
                 Span::styled(truncate(&name, name_width, "…"), name_style),
             ]);
             let left_width = left.width();
@@ -459,25 +522,67 @@ impl App {
                         .max(1),
                 ),
             ));
-            spans.push(Span::styled(safe_text(&right), DIM));
+            spans.push(Span::styled(safe_text(&right), role("dim")));
             let row = clip_line(Line::from(spans), usize::from(width));
-            lines.push(row);
+            lines.push(if selected {
+                row.style(role("selectedBg"))
+            } else {
+                row
+            });
         }
         if start != 0 || start + available < rows.len() {
             lines.push(Line::styled(
                 format!("  ({}/{})", self.selected + 1, rows.len()),
-                DIM,
+                role("dim"),
             ));
         }
         if visible_status(&self.status) {
-            lines.push(Line::styled(safe_text(&self.status), DIM));
+            lines.push(Line::styled(safe_text(&self.status), role("dim")));
         }
-        lines.extend([Line::raw(""), rule(width)]);
+        lines.extend([Line::raw(""), rule(width, role("accent"))]);
         if self.session.is_some() {
             lines.extend(self.footer(width));
         }
         (lines, (view.cursor.0 + 2, 7))
     }
+}
+
+fn paint_inline_cursor(line: &mut Line<'static>, column: usize) {
+    let mut cell = 0;
+    for index in 0..line.spans.len() {
+        let span = &line.spans[index];
+        let next = cell + span.width();
+        if column < next {
+            let mut offset = cell;
+            for (from, grapheme) in span.content.grapheme_indices(true) {
+                let end = offset + grapheme.width();
+                if column < end {
+                    let to = from + grapheme.len();
+                    let mut replacement = Vec::with_capacity(3);
+                    if from > 0 {
+                        replacement.push(Span::styled(span.content[..from].to_owned(), span.style));
+                    }
+                    replacement.push(Span::styled(
+                        grapheme.to_owned(),
+                        span.style.add_modifier(Modifier::REVERSED),
+                    ));
+                    if to < span.content.len() {
+                        replacement.push(Span::styled(span.content[to..].to_owned(), span.style));
+                    }
+                    line.spans.splice(index..=index, replacement);
+                    return;
+                }
+                offset = end;
+            }
+        }
+        cell = next;
+    }
+    line.spans
+        .push(Span::raw(" ".repeat(column.saturating_sub(cell))));
+    line.spans.push(Span::styled(
+        " ",
+        Style::new().add_modifier(Modifier::REVERSED),
+    ));
 }
 
 fn render_rows(frame: &mut Frame, area: Rect, offset: u16, lines: Vec<Line<'static>>) {
@@ -500,12 +605,12 @@ fn visible_status(status: &str) -> bool {
     )
 }
 
-fn rule(width: u16) -> Line<'static> {
-    Line::styled("─".repeat(usize::from(width)), BORDER)
+fn rule(width: u16, style: Style) -> Line<'static> {
+    Line::styled("─".repeat(usize::from(width)), style)
 }
 
 fn header(width: u16, expanded: bool) -> Vec<Line<'static>> {
-    let version = format!(" v{}", env!("CARGO_PKG_VERSION"));
+    let version = format!("v{}", env!("CARGO_PKG_VERSION"));
     let intro =
         "Quip can explain its own features and look up its docs. Ask it how to use or extend Quip.";
     let hints = [
@@ -533,7 +638,7 @@ fn header(width: u16, expanded: bool) -> Vec<Line<'static>> {
         Line::raw(""),
         Line::from(vec![
             Span::styled(" /-\\  ", Style::new().fg(Color::Rgb(228, 138, 122))),
-            Span::styled(version, DIM),
+            Span::styled(version, role("dim")),
         ]),
     ];
     let mut first = vec![Span::styled(
@@ -541,13 +646,13 @@ fn header(width: u16, expanded: bool) -> Vec<Line<'static>> {
         Style::new().fg(Color::Rgb(79, 142, 179)),
     )];
     if expanded {
-        first.push(Span::styled("escape", DIM));
-        first.push(Span::raw(" to interrupt"));
+        first.push(Span::styled("escape", role("dim")));
+        first.push(Span::styled(" to interrupt", role("muted")));
         lines.push(Line::from(first));
         for (key, text) in hints.into_iter().skip(1) {
             lines.push(Line::from(vec![
-                Span::styled(format!(" {key}"), DIM),
-                Span::raw(format!(" {text}")),
+                Span::styled(format!(" {key}"), role("dim")),
+                Span::styled(format!(" {text}"), role("muted")),
             ]));
         }
     } else {
@@ -562,22 +667,25 @@ fn header(width: u16, expanded: bool) -> Vec<Line<'static>> {
         .enumerate()
         {
             if index != 0 {
-                first.push(Span::styled(" · ", DIM));
+                first.push(Span::styled(" · ", role("muted")));
             }
-            first.push(Span::styled(key, DIM));
-            first.push(Span::raw(format!(" {text}")));
+            first.push(Span::styled(key, role("dim")));
+            first.push(Span::styled(format!(" {text}"), role("muted")));
         }
         lines.push(Line::from(first));
-        lines.push(Line::styled(
-            " Press ctrl+o to show full startup help and loaded resources.",
-            DIM,
-        ));
+        lines.push(Line::from(vec![
+            Span::raw(" "),
+            Span::styled(
+                "Press ctrl+o to show full startup help and loaded resources.",
+                role("dim"),
+            ),
+        ]));
     }
     lines.push(Line::raw(""));
     lines.extend(
         wrap_preview(intro, width.saturating_sub(1))
             .into_iter()
-            .map(|line| pad_line(line, DIM)),
+            .map(|line| pad_line(line, role("dim"))),
     );
     lines.push(Line::raw(""));
     lines
@@ -587,9 +695,13 @@ fn footer_stats(stats: String, model: &str, width: usize) -> Line<'static> {
     let stats = truncate(&stats, width, "...");
     let right = truncate(model, width.saturating_sub(stats.width() + 2), "");
     if right.is_empty() {
-        return Line::styled(stats, DIM);
+        return Line::styled(stats, role("dim"));
     }
-    pair(Line::styled(stats, DIM), Line::styled(right, DIM), width)
+    let padding = width.saturating_sub(stats.width() + right.width());
+    Line::styled(
+        format!("{}{}{right}", stats, " ".repeat(padding)),
+        role("dim"),
+    )
 }
 
 fn pair(left: Line<'static>, right: Line<'static>, width: usize) -> Line<'static> {
@@ -617,9 +729,8 @@ fn clip_line(line: Line<'static>, width: usize) -> Line<'static> {
     Line::from(spans)
 }
 
-fn pad_line(mut line: Line<'static>, style: Style) -> Line<'static> {
-    line.spans.insert(0, Span::raw(" "));
-    line.style(style)
+fn pad_line(line: Line<'static>, style: Style) -> Line<'static> {
+    Line::from(vec![Span::raw(" "), Span::styled(line.to_string(), style)])
 }
 
 pub(crate) fn truncate(text: &str, width: usize, ellipsis: &str) -> String {

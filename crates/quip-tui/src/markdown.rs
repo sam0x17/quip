@@ -1,9 +1,9 @@
 //! Styled, bounded Markdown previews for the interactive transcript.
 
-use crate::transcript::safe_text;
+use crate::{palette::role, transcript::safe_text};
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag};
 use ratatui::{
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
 };
 use std::ops::Range;
@@ -13,11 +13,6 @@ use unicode_width::UnicodeWidthStr;
 const MAX_DEPTH: usize = 32;
 const MAX_ROWS: usize = 4096;
 const MAX_TABLE_CELLS: usize = 256 * 1024;
-const HEADING: Color = Color::Rgb(205, 154, 34);
-const LINK: Color = Color::Rgb(105, 173, 208);
-const CODE: Color = Color::Rgb(167, 152, 215);
-const CODE_BLOCK: Color = Color::Rgb(104, 183, 141);
-const MUTED: Color = Color::Rgb(157, 165, 169);
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct MarkdownOptions {
@@ -181,7 +176,7 @@ impl Renderer<'_> {
         match &node.event {
             Event::Start(Tag::Paragraph) => wrap(self.inline(&node.children, style), width),
             Event::Start(Tag::Heading { level, .. }) => {
-                let heading_style = style.fg(HEADING).add_modifier(Modifier::BOLD);
+                let heading_style = style.patch(role("mdHeading")).add_modifier(Modifier::BOLD);
                 let heading_style = if *level == HeadingLevel::H1 {
                     heading_style.add_modifier(Modifier::UNDERLINED)
                 } else {
@@ -200,14 +195,15 @@ impl Renderer<'_> {
             }
             Event::Start(Tag::CodeBlock(kind)) => self.code(node, kind, width, style),
             Event::Start(Tag::BlockQuote(_)) => {
-                let quote = style.fg(MUTED).add_modifier(Modifier::ITALIC);
+                let quote = style.patch(role("mdQuote")).add_modifier(Modifier::ITALIC);
                 if width < 3 {
                     return self.blocks(&node.children, width, quote, false);
                 }
                 let mut lines = self.blocks(&node.children, width - 2, quote, false);
                 for line in &mut lines {
                     let border = if line.spans.is_empty() { "│" } else { "│ " };
-                    line.spans.insert(0, Span::styled(border, style.fg(MUTED)));
+                    line.spans
+                        .insert(0, Span::styled(border, style.patch(role("mdQuoteBorder"))));
                 }
                 lines
             }
@@ -221,7 +217,10 @@ impl Renderer<'_> {
                     wrap(vec![Span::styled(html.trim().to_owned(), style)], width)
                 }
             }
-            Event::Rule => vec![Line::styled("─".repeat(width.min(80)), style.fg(MUTED))],
+            Event::Rule => vec![Line::styled(
+                "─".repeat(width.min(80)),
+                style.patch(role("mdCodeBlockBorder")),
+            )],
             _ => wrap(self.inline(std::slice::from_ref(node), style), width),
         }
     }
@@ -253,7 +252,9 @@ impl Renderer<'_> {
                             push(cells, raw, style);
                             continue;
                         }
-                        Tag::Link { .. } => style.fg(LINK).add_modifier(Modifier::UNDERLINED),
+                        Tag::Link { .. } => style
+                            .patch(role("mdLink"))
+                            .add_modifier(Modifier::UNDERLINED),
                         _ => style,
                     };
                     self.append_inline(&node.children, nested, cells, drop_space);
@@ -271,7 +272,7 @@ impl Renderer<'_> {
                     push(cells, text, style);
                     *drop_space = false;
                 }
-                Event::Code(text) => push(cells, text, style.fg(CODE)),
+                Event::Code(text) => push(cells, text, style.patch(role("mdCode"))),
                 Event::InlineHtml(_) | Event::Html(_) if raw.starts_with("<!--") => {
                     *drop_space = cells
                         .last()
@@ -314,7 +315,7 @@ impl Renderer<'_> {
             }
             CodeBlockKind::Indented => String::new(),
         };
-        let border = style.fg(MUTED);
+        let border = style.patch(role("mdCodeBlockBorder"));
         let mut lines = wrap(vec![Span::styled(format!("```{language}"), border)], width);
         let content = content.strip_suffix('\n').unwrap_or(&content);
         for line in content.split('\n') {
@@ -322,7 +323,10 @@ impl Renderer<'_> {
                 break;
             }
             let mut next = wrap(
-                vec![Span::styled(format!("  {line}"), style.fg(CODE_BLOCK))],
+                vec![Span::styled(
+                    format!("  {line}"),
+                    style.patch(role("mdCodeBlock")),
+                )],
                 width,
             );
             next.truncate(MAX_ROWS - lines.len());
@@ -392,7 +396,10 @@ impl Renderer<'_> {
                     from = next_list;
                     for line in &mut body {
                         let lead = if pending {
-                            Span::styled(prefix[..prefix_width].to_owned(), style.fg(CODE))
+                            Span::styled(
+                                prefix[..prefix_width].to_owned(),
+                                style.patch(role("mdListBullet")),
+                            )
                         } else {
                             Span::styled(" ".repeat(prefix_width), style)
                         };
@@ -407,7 +414,7 @@ impl Renderer<'_> {
             if pending && lines.len() < MAX_ROWS {
                 lines.push(Line::styled(
                     prefix.trim_end()[..prefix.trim_end().len().min(width)].to_owned(),
-                    style.fg(CODE),
+                    style.patch(role("mdCode")),
                 ));
             }
         }
@@ -824,7 +831,7 @@ mod tests {
         assert_eq!(
             rendered[0].spans[0].style,
             Style::default()
-                .fg(HEADING)
+                .patch(role("mdHeading"))
                 .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
         );
         let body = &rendered[2].spans;
@@ -838,7 +845,7 @@ mod tests {
         }
         assert!(
             body.iter()
-                .any(|span| span.content == "code" && span.style.fg == Some(CODE))
+                .any(|span| span.content == "code" && span.style.fg == role("mdCode").fg)
         );
     }
 

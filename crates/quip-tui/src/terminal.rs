@@ -1,5 +1,6 @@
-use crate::TuiError;
+use crate::{TerminalMode, TuiError, app::render::truncate};
 use crossterm::{
+    cursor::{Hide, MoveToColumn, MoveUp, Show},
     event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture},
     execute, queue,
     style::{Attribute, Print, SetAttribute, SetStyle},
@@ -14,11 +15,14 @@ use unicode_width::UnicodeWidthStr;
 
 pub(crate) struct TerminalGuard {
     pub terminal: Terminal<CrosstermBackend<io::Stdout>>,
+    mode: TerminalMode,
+    previous_inline: Vec<Line<'static>>,
+    inline_width: u16,
     active: bool,
 }
 
 impl TerminalGuard {
-    pub fn enter() -> Result<Self, TuiError> {
+    pub fn enter(mode: TerminalMode) -> Result<Self, TuiError> {
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
             return Err(TuiError::Message(
                 "interactive mode requires a terminal; use print mode for piped input/output"
@@ -28,82 +32,128 @@ impl TerminalGuard {
         enable_raw_mode()?;
         let setup = (|| -> io::Result<_> {
             let mut output = io::stdout();
-            execute!(
-                output,
-                EnterAlternateScreen,
-                EnableBracketedPaste,
-                EnableMouseCapture
-            )?;
+            if mode == TerminalMode::Fullscreen {
+                execute!(output, EnterAlternateScreen, EnableMouseCapture)?;
+            }
+            execute!(output, EnableBracketedPaste, Hide)?;
             Terminal::new(CrosstermBackend::new(output))
         })();
         match setup {
             Ok(terminal) => Ok(Self {
                 terminal,
+                mode,
+                previous_inline: Vec::new(),
+                inline_width: 0,
                 active: true,
             }),
             Err(error) => {
-                let _ = restore();
+                let _ = restore(mode);
                 Err(error.into())
             }
         }
     }
 
-    pub fn finish(mut self, width: u16, lines: Vec<Line<'static>>) -> Result<(), TuiError> {
-        let restored = restore();
-        if restored.is_ok() {
-            self.active = false;
-        }
-        restored?;
-        if lines.is_empty() {
+    pub fn draw_inline(
+        &mut self,
+        width: u16,
+        height: u16,
+        lines: Vec<Line<'static>>,
+    ) -> Result<(), TuiError> {
+        let same_width = width == self.inline_width;
+        if same_width && lines == self.previous_inline {
             return Ok(());
         }
+        let prefix = if same_width {
+            self.previous_inline
+                .iter()
+                .zip(&lines)
+                .take_while(|(old, new)| old == new)
+                .count()
+        } else {
+            0
+        };
+        let maximum_rewind = usize::from(height.saturating_sub(1));
+        let rewind = (self.previous_inline.len() - prefix).min(maximum_rewind);
+        let from = (self.previous_inline.len() - rewind).min(lines.len());
         let mut output = io::stdout().lock();
-        for line in lines {
-            let mut remaining = usize::from(width);
-            for span in line.spans {
-                let text = crate::app::render::truncate(&span.content, remaining, "");
-                remaining -= text.width();
-                queue!(
-                    output,
-                    SetAttribute(Attribute::Reset),
-                    SetStyle(line.style.patch(span.style).into_crossterm()),
-                    Print(text)
-                )?;
-                if remaining == 0 {
-                    break;
-                }
-            }
-            queue!(
-                output,
-                SetAttribute(Attribute::Reset),
-                SetStyle(line.style.into_crossterm()),
-                Clear(ClearType::UntilNewLine),
-                SetAttribute(Attribute::Reset),
-                Print("\r\n")
-            )?;
+        if rewind > 0 {
+            queue!(output, MoveUp(rewind as u16))?;
         }
-        output.flush()?;
+        queue!(output, MoveToColumn(0), Clear(ClearType::FromCursorDown))?;
+        write_rows(&mut output, width, &lines[from..])?;
+        self.previous_inline = lines;
+        self.inline_width = width;
+        Ok(())
+    }
+
+    pub fn finish(
+        mut self,
+        width: u16,
+        height: u16,
+        lines: Vec<Line<'static>>,
+    ) -> Result<(), TuiError> {
+        if self.mode == TerminalMode::Regular && !lines.is_empty() {
+            self.draw_inline(width, height, lines)?;
+            restore(self.mode)?;
+        } else {
+            restore(self.mode)?;
+            write_rows(&mut io::stdout().lock(), width, &lines)?;
+        }
+        self.active = false;
         Ok(())
     }
 }
 
-fn restore() -> io::Result<()> {
+fn write_rows(output: &mut impl Write, width: u16, lines: &[Line<'_>]) -> io::Result<()> {
+    for line in lines {
+        let mut remaining = usize::from(width);
+        for span in &line.spans {
+            let text = truncate(&span.content, remaining, "");
+            remaining -= text.width();
+            queue!(
+                output,
+                SetAttribute(Attribute::Reset),
+                SetStyle(line.style.patch(span.style).into_crossterm()),
+                Print(text)
+            )?;
+            if remaining == 0 {
+                break;
+            }
+        }
+        if remaining > 0 {
+            queue!(
+                output,
+                SetAttribute(Attribute::Reset),
+                SetStyle(line.style.into_crossterm()),
+                Clear(ClearType::UntilNewLine)
+            )?;
+        }
+        queue!(output, SetAttribute(Attribute::Reset), Print("\r\n"))?;
+    }
+    output.flush()
+}
+
+fn restore(mode: TerminalMode) -> io::Result<()> {
     let raw = disable_raw_mode();
+    let mut output = io::stdout();
+    let alternate = if mode == TerminalMode::Fullscreen {
+        execute!(output, DisableMouseCapture, LeaveAlternateScreen)
+    } else {
+        Ok(())
+    };
     let screen = execute!(
-        io::stdout(),
-        DisableMouseCapture,
+        output,
         DisableBracketedPaste,
-        LeaveAlternateScreen,
         SetAttribute(Attribute::Reset),
-        crossterm::cursor::Show
+        Show
     );
-    raw.and(screen)
+    raw.and(alternate).and(screen)
 }
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         if self.active {
-            let _ = restore();
+            let _ = restore(self.mode);
         }
     }
 }

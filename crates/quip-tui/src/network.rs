@@ -554,8 +554,11 @@ impl Worker {
             self.emit(Update::Branch(branch.clone())).await;
             self.branch = Some(branch);
         }
+        let previous_run = self.run.clone();
         self.refresh_runs().await?;
-        self.emit(Update::Run(self.run.clone())).await;
+        if self.run != previous_run {
+            self.emit(Update::Run(self.run.clone())).await;
+        }
         if let Some(run) = &self.run
             && matches!(run.state, RunState::Running | RunState::Waiting)
         {
@@ -658,7 +661,12 @@ impl Worker {
             }
             row.run = self.active_run(row.session.id).await?;
         }
-        let mut rows: Vec<_> = rows.into_values().collect();
+        let mut rows: Vec<_> = rows
+            .into_values()
+            .filter(|row| {
+                !cards || row.message_count > 0 || row.run.is_some() || !row.session.name.is_empty()
+            })
+            .collect();
         rows.sort_by_key(|row| {
             (
                 rank(row.run.as_ref()),

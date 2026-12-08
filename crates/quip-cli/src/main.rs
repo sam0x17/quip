@@ -1,12 +1,13 @@
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use quip_runtime::{Client, EnvironmentStore, RuntimePaths};
 use quip_types::*;
-use std::{io::IsTerminal, path::PathBuf};
+use std::{io::IsTerminal, path::PathBuf, sync::Arc};
 
 mod daemon_cli;
 mod migration_cli;
 mod print;
 mod settings_cli;
+mod settings_tui;
 mod update_cli;
 
 use daemon_cli::DaemonAction;
@@ -27,6 +28,9 @@ struct Arguments {
     /// Override the global configuration directory.
     #[arg(long, global = true)]
     config_dir: Option<PathBuf>,
+    /// Choose how chat uses the terminal screen.
+    #[arg(long, global = true, value_enum, default_value = "fullscreen")]
+    tui_mode: TuiMode,
     /// Initial prompt for a new chat, or the prompt to submit in print mode.
     #[arg(value_name = "PROMPT")]
     prompt: Option<String>,
@@ -47,6 +51,21 @@ struct Arguments {
     session: Option<SessionId>,
     #[command(subcommand)]
     command: Option<Action>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum TuiMode {
+    Fullscreen,
+    Regular,
+}
+
+impl From<TuiMode> for quip_tui::TerminalMode {
+    fn from(mode: TuiMode) -> Self {
+        match mode {
+            TuiMode::Fullscreen => Self::Fullscreen,
+            TuiMode::Regular => Self::Regular,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -213,6 +232,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             arguments.prompt,
             arguments.print,
             arguments.json,
+            arguments.tui_mode.into(),
         )
         .await;
     }
@@ -298,6 +318,7 @@ async fn run_chat(
     explicit_prompt: Option<String>,
     print_requested: bool,
     json: bool,
+    terminal_mode: quip_tui::TerminalMode,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let stdin_is_terminal = std::io::stdin().is_terminal();
     let print_mode =
@@ -353,7 +374,13 @@ async fn run_chat(
             }
         }
     };
-    quip_tui::run(paths, launch).await?;
+    quip_tui::run_with_settings(
+        paths,
+        launch,
+        terminal_mode,
+        Arc::new(settings_tui::SettingsSource),
+    )
+    .await?;
     Ok(())
 }
 
@@ -569,6 +596,12 @@ mod tests {
             assert!(chat_target(&arguments).is_err());
         }
         assert!(Arguments::try_parse_from(["quip", "--resume", "--continue"]).is_err());
+        let regular = Arguments::try_parse_from(["quip", "resume", "--tui-mode=regular"]).unwrap();
+        assert_eq!(regular.tui_mode, TuiMode::Regular);
+        assert_eq!(
+            chat_target(&regular).unwrap(),
+            Some(ChatTarget::Resume(None))
+        );
     }
 
     #[tokio::test]

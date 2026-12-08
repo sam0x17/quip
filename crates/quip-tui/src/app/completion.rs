@@ -2,7 +2,7 @@
 //! See ../PI-LICENSE for the upstream MIT notice.
 
 use ratatui::{
-    style::{Color, Modifier, Style},
+    style::Style,
     text::{Line, Span},
 };
 use unicode_segmentation::UnicodeSegmentation;
@@ -117,13 +117,8 @@ impl Menu {
         Some((self.start, COMMANDS[index].0))
     }
 
-    pub(super) fn render(&self, width: u16, accent: Color, muted: Color) -> Vec<Line<'static>> {
+    pub(super) fn render(&self, width: u16, accent: Style, muted: Style) -> Vec<Line<'static>> {
         let width = usize::from(width);
-        let muted = if muted == Color::Reset {
-            Style::default().add_modifier(Modifier::DIM)
-        } else {
-            Style::default().fg(muted)
-        };
         let column = self
             .matches
             .iter()
@@ -164,7 +159,7 @@ impl Menu {
                     String::new()
                 };
                 if selected {
-                    Line::styled(format!("{title}{description}"), Style::default().fg(accent))
+                    Line::styled(format!("{title}{description}"), accent)
                 } else {
                     Line::from(vec![Span::raw(title), Span::styled(description, muted)])
                 }
@@ -249,7 +244,7 @@ mod tests {
         let mut menu = Menu::default();
         menu.refresh("/");
         let rows: Vec<_> = menu
-            .render(100, Color::Cyan, Color::Gray)
+            .render(100, Style::default(), Style::default())
             .into_iter()
             .map(|line| line.to_string())
             .collect();
@@ -269,7 +264,7 @@ mod tests {
 
         menu.refresh("  /res");
         assert_eq!(
-            menu.render(100, Color::Cyan, Color::Gray)[0].to_string(),
+            menu.render(100, Style::default(), Style::default())[0].to_string(),
             "→ resume      Resume another session"
         );
         assert_eq!(menu.take_selection(), Some((2, "resume")));
