@@ -564,7 +564,6 @@ impl App {
         self.editor.take();
         false
     }
-
 }
 
 fn git_branch(cwd: &Path) -> Option<String> {

@@ -177,7 +177,7 @@ impl Store {
             "SELECT COUNT(*) FROM nodes
              WHERE session_id = ?1 AND json_extract(record, '$.payload.type') = 'message'",
             [id.to_string()],
-            |row| row.get(0),
+            |row| read_u64(row, 0),
         )?;
         let record = self
             .connection
