@@ -49,6 +49,7 @@ fn worker(paths: RuntimePaths) -> Worker {
         pending_attach: None,
         deferred_prompt: None,
         deferred_tree: None,
+        branch_summary: None,
         viewing_older: false,
     }
 }
@@ -244,6 +245,80 @@ async fn reply_result(
     let mut bytes = serde_json::to_vec(&response).unwrap();
     bytes.push(b'\n');
     stream.get_mut().write_all(&bytes).await.unwrap();
+}
+
+#[tokio::test]
+async fn summary_inspects_after_a_lost_start_and_retries_a_lost_cancel() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let request = BranchSummaryRequest {
+            id: CommandId::new(),
+            session_id: session.id,
+            expected_revision: session.metadata_revision,
+            expected_context_revision: branch.context_revision,
+            node_id: NodeId::new(),
+            branch_id: BranchId::new(),
+            summary_node_id: NodeId::new(),
+            instructions: Some("Keep λ".into()),
+        };
+        let expected = request.clone();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let query = read_request(&mut stream).await;
+            assert!(matches!(query.action, ClientAction::GetSessionNode { session_id, node_id }
+                if session_id == expected.session_id && node_id == expected.node_id));
+            reply(&mut stream, &query, ServerResult::SessionNode(Box::new(ConversationNode {
+                id: expected.node_id,
+                session_id: expected.session_id,
+                branch_id: branch.id,
+                parent: None,
+                payload: NodePayload::Message(Message::text(Role::User, "selected user draft")),
+                created_at: 1,
+            }))).await;
+            let start = read_request(&mut stream).await;
+            assert!(matches!(start.action, ClientAction::BranchSummary(action)
+                if matches!(action.as_ref(), BranchSummaryAction::Start(value) if value == &expected)));
+            drop(stream);
+
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let inspect = read_request(&mut stream).await;
+            assert!(matches!(&inspect.action, ClientAction::BranchSummary(action)
+                if matches!(action.as_ref(), BranchSummaryAction::Inspect(value) if value == &expected)));
+            reply(&mut stream, &inspect, ServerResult::BranchSummary(BranchSummaryStatus::Running)).await;
+            let cancel = read_request(&mut stream).await;
+            assert!(matches!(cancel.action, ClientAction::BranchSummary(action)
+                if matches!(action.as_ref(), BranchSummaryAction::Cancel(value) if value == &expected)));
+            drop(stream);
+
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let cancel = read_request(&mut stream).await;
+            assert!(matches!(&cancel.action, ClientAction::BranchSummary(action)
+                if matches!(action.as_ref(), BranchSummaryAction::Cancel(value) if value == &expected)));
+            reply(&mut stream, &cancel, ServerResult::BranchSummary(BranchSummaryStatus::Cancelled)).await;
+        });
+
+        let mut worker = worker(paths);
+        let (updates, mut notices) = mpsc::channel(8);
+        worker.updates = updates;
+        let id = request.id;
+        worker.handle(Action::SummarizeBranch(request)).await.unwrap();
+        assert!(matches!(notices.recv().await, Some(Update::BranchSummary { id: received, state: SummaryUpdate::Reconnecting }) if received == id));
+        worker.poll_branch_summary().await.unwrap();
+        assert!(matches!(notices.recv().await, Some(Update::BranchSummary { id: received, state: SummaryUpdate::Running }) if received == id));
+        worker.handle(Action::CancelBranchSummary(id)).await.unwrap();
+        assert!(matches!(notices.recv().await, Some(Update::BranchSummary { id: received, state: SummaryUpdate::Reconnecting }) if received == id));
+        worker.poll_branch_summary().await.unwrap();
+        assert!(matches!(notices.recv().await, Some(Update::BranchSummary { id: received, state: SummaryUpdate::Cancelled }) if received == id));
+        assert!(worker.branch_summary.is_none());
+        assert!(worker.deferred_tree.is_none());
+        server.await.unwrap();
+    })
+    .await
+    .expect("summary acknowledgement recovery must finish");
 }
 
 #[tokio::test]

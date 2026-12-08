@@ -108,12 +108,7 @@ pub(super) fn navigate(
     fresh_branch: BranchId,
     now: TimestampMs,
 ) -> Result<CommandResult> {
-    let selected = commands::own_node(c, session.id, id)?;
-    let head = match &selected.payload {
-        NodePayload::Message(message) if message.role == Role::User => selected.parent,
-        NodePayload::CustomMessage { .. } => selected.parent,
-        _ => Some(selected.id),
-    };
+    let head = navigation_target(commands::own_node(c, session.id, id)?);
     if active.head == head {
         return Ok(CommandResult::Session(session.clone()));
     }
@@ -173,6 +168,14 @@ pub(super) fn navigate(
         },
         now,
     )
+}
+
+pub(super) fn navigation_target(selected: ConversationNode) -> Option<NodeId> {
+    match &selected.payload {
+        NodePayload::Message(message) if message.role == Role::User => selected.parent,
+        NodePayload::CustomMessage { .. } => selected.parent,
+        _ => Some(selected.id),
+    }
 }
 
 pub(super) fn set_label(

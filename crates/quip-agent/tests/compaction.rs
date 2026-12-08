@@ -2,7 +2,9 @@ use quip_agent::compaction::*;
 use quip_agent::context::{NativeProjection, project_native};
 use quip_types::*;
 use std::collections::VecDeque;
+use std::fs::Permissions;
 use std::future::pending;
+use std::os::unix::fs::PermissionsExt;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -131,6 +133,71 @@ impl SummaryProvider for Scripted {
             .pop_front()
             .expect("unexpected additional summary request")
     }
+}
+
+#[tokio::test]
+async fn abandoned_branch_summary_honors_edits_and_custom_focus_without_tool_results() {
+    struct BranchProvider;
+    impl SummaryProvider for BranchProvider {
+        async fn summarize<'a>(
+            &'a mut self,
+            request: SummaryRequest<'a>,
+        ) -> Result<SummaryResponse, SummaryFailure> {
+            assert_eq!(request.focus, Some("Keep fixture paths"));
+            assert_eq!(request.reasoning, SummaryReasoning::Off);
+            assert!(request.tools.is_empty());
+            assert!(request.transcript_segment.contains("Edited request"));
+            assert!(request.transcript_segment.contains("Read tests/fixture.rs"));
+            assert!(!request.transcript_segment.contains("Raw request"));
+            assert!(!request.transcript_segment.contains("Raw tool payload"));
+            assert!(!request.transcript_segment.contains("Omitted note"));
+            Ok(SummaryResponse::text("The test fixture was read."))
+        }
+    }
+
+    let mut path = nodes(vec![
+        NodePayload::Message(Message::text(Role::User, "Raw request")),
+        NodePayload::Message(Message::text(Role::Assistant, "Read tests/fixture.rs")),
+        NodePayload::Message(Message::text(Role::Tool, "Raw tool payload")),
+        NodePayload::Message(Message::text(Role::User, "Omitted note")),
+    ]);
+    let session_id = path[0].session_id;
+    let branch_id = path[0].branch_id;
+    let original = path[0].id;
+    let omitted = path[3].id;
+    for (target, replacement) in [
+        (original, Some(vec![ContentBlock::text("Edited request")])),
+        (omitted, None),
+    ] {
+        path.push(ConversationNode {
+            id: NodeId::new(),
+            session_id,
+            branch_id,
+            parent: path.last().map(|node| node.id),
+            created_at: 1,
+            payload: NodePayload::ContextEdit {
+                target,
+                replacement,
+            },
+        });
+    }
+    let storage = tempfile::Builder::new()
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let blobs = quip_store::BlobStore::open(storage.path().join("blobs")).unwrap();
+    let summary = summarize_abandoned_branch(
+        &path,
+        &blobs,
+        CompactionPolicy::mac_qwen(),
+        Some("Keep fixture paths"),
+        &mut BranchProvider,
+        &Cancellation::default(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(summary.contains("The test fixture was read."));
 }
 
 #[test]

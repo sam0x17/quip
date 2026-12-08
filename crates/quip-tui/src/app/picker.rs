@@ -356,6 +356,7 @@ mod tests {
                 id,
                 root_id: parent.unwrap_or(id),
                 parent_id: parent,
+                copied_from: None,
                 cwd: cwd.into(),
                 name: String::new(),
                 environment: None,

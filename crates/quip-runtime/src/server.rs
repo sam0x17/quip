@@ -256,7 +256,10 @@ async fn serve_inner(
                     }
                 },
                 Some(control) = controls.recv(), if supervisor.is_some() => {
-                    if !admission.is_open() && !matches!(control.action, ClientAction::CancelTurn(_) | ClientAction::GetMcpStatus) {
+                    let may_drain = matches!(control.action, ClientAction::CancelTurn(_) | ClientAction::GetMcpStatus)
+                        || matches!(&control.action, ClientAction::BranchSummary(action)
+                            if !matches!(action.as_ref(), BranchSummaryAction::Start(_)));
+                    if !admission.is_open() && !may_drain {
                         let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "daemon admission is closed for shutdown")));
                     } else if let Some(supervisor) = &mut supervisor { supervisor.handle(control).await; }
                 },
@@ -356,7 +359,9 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 | ClientAction::GoalCommand(_)
                 | ClientAction::AgentCommand(_)
                 | ClientAction::StoreTextBlob { .. }
-        ) {
+        ) || matches!(&request.action, ClientAction::BranchSummary(action)
+            if matches!(action.as_ref(), BranchSummaryAction::Start(_)))
+        {
             admission.enter().map(Some)
         } else {
             Ok(None)
@@ -483,7 +488,8 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     | ClientAction::GoalCommand(_)
                     | ClientAction::GetMcpStatus
                     | ClientAction::AgentCommand(_)
-            ) {
+            ) || (control.is_some() && matches!(&request.action, ClientAction::BranchSummary(_)))
+            {
                 if let Some(control) = &control {
                     match control.try_send(Control {
                         action: request.action,
@@ -612,6 +618,24 @@ fn dispatch(
             return Err(quip_store::StoreError::Invalid(
                 "execution control requires the supervisor".into(),
             ));
+        }
+        ClientAction::BranchSummary(action) => {
+            let request = match *action {
+                BranchSummaryAction::Inspect(request) | BranchSummaryAction::Cancel(request) => {
+                    request
+                }
+                BranchSummaryAction::Start(_) => {
+                    return Err(quip_store::StoreError::Invalid(
+                        "daemon has no configured inference endpoint for branch summaries".into(),
+                    ));
+                }
+            };
+            let status = store
+                .replay_branch_summary(&request)?
+                .map_or(BranchSummaryStatus::Interrupted, |session| {
+                    BranchSummaryStatus::Completed(Box::new(session))
+                });
+            ServerResult::BranchSummary(status)
         }
         ClientAction::GetRun { run_id } => ServerResult::Run(store.get_run(run_id)?),
         ClientAction::GetGoal {

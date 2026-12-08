@@ -54,8 +54,21 @@ impl App {
         if self.screen == Screen::Picker {
             return self.picker_key(key, actions);
         }
-        if self.tree.is_some() {
-            self.tree_key(key, actions);
+        if self.tree.is_some() && (!self.branch_summary_working() || key.code == KeyCode::Esc) {
+            if control && !alt && key.code == KeyCode::Char('c') {
+                let now = Instant::now();
+                if self
+                    .input
+                    .last_clear
+                    .is_some_and(|last| now.duration_since(last) < DOUBLE_INTERRUPT)
+                {
+                    return true;
+                }
+                self.input.last_clear = Some(now);
+                self.tree_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), actions);
+            } else {
+                self.tree_key(key, actions);
+            }
             return false;
         }
         if let Some(forward) = self.input.jump_forward.take() {

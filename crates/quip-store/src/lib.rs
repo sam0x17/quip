@@ -6,6 +6,7 @@
 
 mod agents;
 mod blobs;
+mod branch_summary;
 mod commands;
 mod error;
 mod goals;
@@ -17,6 +18,7 @@ mod session_tree;
 pub use agents::turns::{AgentTurnClaim, AgentTurnTrigger};
 pub use agents::{AgentActor, AgentExecution, AgentPolicy};
 pub use blobs::{BlobStore, MAX_BLOB_RANGE_BYTES};
+pub use branch_summary::BranchSummaryPlan;
 pub use error::{Result, StoreError};
 pub use goals::{
     GOAL_EVENT_MEDIA_TYPE, GOAL_STATE_MEDIA_TYPE, GoalOperationExecution, GoalTransaction,
@@ -347,41 +349,7 @@ impl Store {
         } else {
             branch.head
         };
-        let Some(start) = start else {
-            return Ok(Vec::new());
-        };
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let mut statement = self
-            .connection
-            .prepare("SELECT parent_id, record FROM nodes WHERE id = ?1 AND session_id = ?2")?;
-        let mut cursor = Some(start);
-        let mut result = Vec::new();
-        let mut bytes = 0;
-        while let Some(id) = cursor {
-            if result.len() >= limit as usize {
-                break;
-            }
-            let (parent, value): (Option<String>, String) = statement.query_row(
-                params![id.to_string(), branch.session_id.to_string()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-            check_record(&value)?;
-            if !result.is_empty() && bytes + value.len() > MAX_PAGE_BYTES {
-                break;
-            }
-            bytes += value.len();
-            result.push(serde_json::from_str(&value)?);
-            cursor = parent
-                .map(|parent| {
-                    parent
-                        .parse()
-                        .map_err(|_| StoreError::Corrupt("invalid parent node ID".into()))
-                })
-                .transpose()?;
-        }
-        Ok(result)
+        read_history_page(&self.connection, branch.session_id, start, None, limit)
     }
 
     pub fn read_events(&self, after: EventSequence, limit: u32) -> Result<Vec<JournalEvent>> {
@@ -544,25 +512,39 @@ fn execute_command(
     let before = last_sequence(connection)?;
     let result = commands::apply(connection, &request.command, now)?;
     let after = last_sequence(connection)?;
-    if after <= before {
+    if after < before
+        || (after == before && !matches!(request.command, Command::NavigateTree { .. }))
+    {
         return Err(StoreError::Corrupt(
             "successful command emitted no journal event".into(),
         ));
     }
-    let outcome = CommandOutcome {
-        command_id: request.id,
-        first_event: increment(before)?,
-        last_event: after,
-        result,
-    };
-    connection.execute(
-        "INSERT INTO commands(id, request_hash, outcome) VALUES (?1, ?2, ?3)",
-        params![request.id.to_string(), hash, json(&outcome)?],
-    )?;
+    let outcome = record_command_receipt(connection, request.id, hash, before, after, result)?;
     Ok(CommandExecution {
         outcome,
         disposition: CommandDisposition::Applied,
     })
+}
+
+fn record_command_receipt(
+    c: &Connection,
+    id: CommandId,
+    hash: &str,
+    before: EventSequence,
+    after: EventSequence,
+    result: CommandResult,
+) -> Result<CommandOutcome> {
+    let outcome = CommandOutcome {
+        command_id: id,
+        first_event: increment(before)?,
+        last_event: after,
+        result,
+    };
+    c.execute(
+        "INSERT INTO commands(id, request_hash, outcome) VALUES (?1, ?2, ?3)",
+        params![id.to_string(), hash, json(&outcome)?],
+    )?;
+    Ok(outcome)
 }
 
 fn command_receipt(
@@ -876,6 +858,45 @@ fn is_ancestor(
         SELECT id, parent_id FROM nodes WHERE id = ?1 AND session_id = ?2
         UNION ALL SELECT n.id, n.parent_id FROM nodes n JOIN ancestry a ON n.id = a.parent_id WHERE n.session_id = ?2
     ) SELECT EXISTS(SELECT 1 FROM ancestry WHERE id = ?3)", params![head.to_string(), session.to_string(), target.to_string()], |r| r.get(0))?)
+}
+
+fn read_history_page(
+    c: &Connection,
+    session_id: SessionId,
+    mut cursor: Option<NodeId>,
+    stop_before: Option<NodeId>,
+    limit: u32,
+) -> Result<Vec<ConversationNode>> {
+    if cursor == stop_before || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut statement =
+        c.prepare("SELECT parent_id, record FROM nodes WHERE id = ?1 AND session_id = ?2")?;
+    let mut result = Vec::new();
+    let mut bytes = 0;
+    while let Some(id) = cursor {
+        if Some(id) == stop_before || result.len() >= limit as usize {
+            break;
+        }
+        let (parent, value): (Option<String>, String) = statement
+            .query_row(params![id.to_string(), session_id.to_string()], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
+        check_record(&value)?;
+        if !result.is_empty() && bytes + value.len() > MAX_PAGE_BYTES {
+            break;
+        }
+        bytes += value.len();
+        result.push(serde_json::from_str(&value)?);
+        cursor = parent
+            .map(|parent| {
+                parent
+                    .parse()
+                    .map_err(|_| StoreError::Corrupt("invalid parent node ID".into()))
+            })
+            .transpose()?;
+    }
+    Ok(result)
 }
 
 fn read_u64(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u64> {

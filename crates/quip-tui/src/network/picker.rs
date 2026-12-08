@@ -218,6 +218,7 @@ mod tests {
             id,
             root_id: root,
             parent_id: parent,
+            copied_from: None,
             cwd: project.into(),
             name: String::new(),
             environment: None,

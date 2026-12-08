@@ -44,7 +44,7 @@ impl Supervisor {
     }
 
     pub fn goal_deadline(&self) -> Option<TimestampMs> {
-        if self.active.len() < self.config.max_active_runs {
+        if !self.at_active_work_limit() {
             self.goal_wake_at
         } else {
             None

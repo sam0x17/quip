@@ -1,3 +1,5 @@
+pub(super) mod summary;
+
 use super::{Action, App, render::truncate};
 use crate::{editor::Editor, network::TreeMutation, palette::role, transcript::safe_text};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -72,6 +74,7 @@ pub(super) struct Picker {
     folded: HashSet<NodeId>,
     show_label_times: bool,
     label_edit: Option<(NodeId, Editor)>,
+    summary: Option<summary::Summary>,
 }
 
 impl Picker {
@@ -90,6 +93,7 @@ impl Picker {
             folded: HashSet::new(),
             show_label_times: false,
             label_edit: None,
+            summary: None,
         }
     }
 
@@ -353,6 +357,15 @@ impl Picker {
     }
 
     pub(super) fn paste(&mut self, value: &str) {
+        if let Some(summary) = &mut self.summary {
+            if let Some(editor) = summary.editor()
+                && editor.text().len().saturating_add(value.len())
+                    <= quip_types::MAX_BRANCH_SUMMARY_INSTRUCTIONS_BYTES
+            {
+                let _ = editor.insert(value);
+            }
+            return;
+        }
         if let Some((_, editor)) = &mut self.label_edit {
             if editor.text().len().saturating_add(value.len()) <= MAX_TREE_LABEL_BYTES {
                 let _ = editor.insert(&value.replace(['\n', '\r', '\t'], " "));
@@ -373,6 +386,9 @@ impl Picker {
         width: u16,
         height: u16,
     ) -> (Vec<Line<'static>>, Option<(u16, u16)>) {
+        if let Some(summary) = &self.summary {
+            return summary.rows(width, height);
+        }
         let width = usize::from(width);
         let border = || Line::styled("─".repeat(width), role("border"));
         let muted = role("muted");
@@ -629,6 +645,10 @@ impl App {
             self.tree_label_key(key, actions);
             return;
         }
+        if tree.summary.is_some() {
+            self.tree_summary_key(key, actions);
+            return;
+        }
         let selection = tree.selected_id();
         let mut rebuild = false;
         match key.code {
@@ -652,11 +672,17 @@ impl App {
                         self.notice("Already at this point".into());
                         return;
                     }
-                    let mutation = match tree.mode {
-                        Mode::Tree => TreeMutation::Navigate(node),
-                        Mode::Fork => TreeMutation::Fork(node),
-                    };
-                    self.apply_tree(session, branch, mutation, actions);
+                    match tree.mode {
+                        Mode::Tree => {
+                            tree.summary = Some(summary::Summary::Choice {
+                                target: node,
+                                selected: 0,
+                            });
+                        }
+                        Mode::Fork => {
+                            self.apply_tree(session, branch, TreeMutation::Fork(node), actions)
+                        }
+                    }
                 }
                 return;
             }

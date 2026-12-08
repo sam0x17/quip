@@ -126,7 +126,7 @@ pub(crate) async fn run(
                 },
                 None => return Err(TuiError::Message("terminal client worker stopped".into())),
             },
-            _ = draw.tick(), if dirty || app.is_working() || palette.needs_tick() || app.settings_pending() => {
+            _ = draw.tick(), if dirty || app.is_working() || app.branch_summary_working() || palette.needs_tick() || app.settings_pending() => {
                 let mut exit = false;
                 let changed = palette.tick(|event| {
                     let (quit, redraw) = app.event(event, &actions);
@@ -139,7 +139,7 @@ pub(crate) async fn run(
                     dirty = true;
                 }
                 dirty |= app.poll_settings();
-                if dirty || app.is_working() {
+                if dirty || app.is_working() || app.branch_summary_working() {
                     if layout == TerminalMode::Regular {
                         let size = terminal.terminal.size()?;
                         terminal.draw_inline(size.width, size.height, app.inline_document(size.width, size.height))?;
@@ -159,7 +159,8 @@ pub(crate) async fn run(
                         "Launching external editor: {}\nQuip will resume when the editor exits.",
                         safe_text(&edit.program().to_string_lossy())
                     );
-                    let result = wait_for_editor(edit, &mut interrupts).await;
+                    let result =
+                        wait_for_editor(edit, &mut interrupts, app.external_editor_limit()).await;
                     terminal = TerminalGuard::enter(layout)?;
                     events = EventStream::new();
                     app.finish_external_edit(result);
@@ -180,8 +181,9 @@ pub(crate) async fn run(
 async fn wait_for_editor(
     edit: external_editor::Edit,
     interrupts: &mut Signal,
+    limit: usize,
 ) -> Result<String, external_editor::Error> {
-    let edit = edit.run(MAX_INPUT_BYTES + '\u{feff}'.len_utf8() + "\r\n".len());
+    let edit = edit.run(limit + '\u{feff}'.len_utf8() + "\r\n".len());
     tokio::pin!(edit);
     loop {
         tokio::select! {
@@ -376,8 +378,26 @@ impl App {
             (Some(paths), Some(source)) => source.external_editor(paths)?,
             _ => None,
         };
-        external_editor::Edit::prepare(self.editor.text(), "prompt.md", command.as_deref(), "nano")
+        let editor = self
+            .tree
+            .as_ref()
+            .and_then(tree::Picker::summary_editor)
+            .unwrap_or(&self.editor);
+        external_editor::Edit::prepare(editor.text(), "prompt.md", command.as_deref(), "nano")
             .map_err(|error| format!("External editor failed: {error}"))
+    }
+
+    fn external_editor_limit(&self) -> usize {
+        if self
+            .tree
+            .as_ref()
+            .and_then(tree::Picker::summary_editor)
+            .is_some()
+        {
+            MAX_BRANCH_SUMMARY_INSTRUCTIONS_BYTES
+        } else {
+            MAX_INPUT_BYTES
+        }
     }
 
     fn finish_external_edit(&mut self, result: Result<String, external_editor::Error>) {
@@ -387,7 +407,14 @@ impl App {
                 .strip_suffix("\r\n")
                 .or_else(|| text.strip_suffix('\n'))
                 .unwrap_or(text);
-            self.editor
+            let limit = self.external_editor_limit();
+            if text.len() > limit {
+                return Err(format!("Input exceeds the {limit}-byte editor limit"));
+            }
+            self.tree
+                .as_mut()
+                .and_then(tree::Picker::summary_editor_mut)
+                .unwrap_or(&mut self.editor)
                 .set_text(text)
                 .map_err(|error| error.to_string())
         });
@@ -402,7 +429,9 @@ impl App {
             Event::Paste(text) => {
                 if let Some(modal) = &mut self.settings {
                     modal.paste(&text);
-                } else if let Some(tree) = &mut self.tree {
+                } else if let Some(tree) = &mut self.tree
+                    && tree.summary_progress().is_none()
+                {
                     tree.paste(&text);
                 } else {
                     self.insert(&text);
@@ -440,11 +469,18 @@ impl App {
                 run,
             } => {
                 self.input.menu.close();
+                let keep_summary_draft = self.branch_summary_working()
+                    && self
+                        .session
+                        .as_ref()
+                        .is_some_and(|current| current.id == session.id);
                 self.tree = None;
                 if self.session.is_some() || self.screen == Screen::Picker {
                     self.notices.clear();
-                    let draft = self.drafts.remove(&session.id).unwrap_or_default();
-                    let _ = self.editor.set_text(&draft);
+                    if !keep_summary_draft {
+                        let draft = self.drafts.remove(&session.id).unwrap_or_default();
+                        let _ = self.editor.set_text(&draft);
+                    }
                 }
                 self.model = None;
                 self.usage = None;
@@ -568,6 +604,7 @@ impl App {
                 self.notice(message);
             }
             Update::TreeLabelSaved { node, branch } => self.tree_label_saved(*node, branch),
+            Update::BranchSummary { id, state } => self.update_branch_summary(id, state),
             Update::Accepted => {
                 self.pending = false;
                 self.status.clear();

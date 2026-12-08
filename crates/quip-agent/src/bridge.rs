@@ -396,15 +396,19 @@ impl SummaryProvider for OpenAiSummarizer<'_> {
         let max_output_tokens = u32::try_from(request.max_output_tokens).map_err(|_| {
             SummaryFailure::InvalidRequest("summary output exceeds provider range".into())
         })?;
+        let mut messages = vec![
+            RequestMessage::system(request.system_prompt),
+            RequestMessage::user(format!("Previous summary:\n{}", request.previous_summary)),
+            RequestMessage::user(format!(
+                "Transcript segment:\n{}",
+                request.transcript_segment
+            )),
+        ];
+        if let Some(focus) = request.focus {
+            messages.push(RequestMessage::user(format!("Additional focus: {focus}")));
+        }
         let request = CompletionRequest {
-            messages: vec![
-                RequestMessage::system(request.system_prompt),
-                RequestMessage::user(format!("Previous summary:\n{}", request.previous_summary)),
-                RequestMessage::user(format!(
-                    "Transcript segment:\n{}",
-                    request.transcript_segment
-                )),
-            ],
+            messages,
             tools: Vec::new(),
             reasoning: self
                 .0

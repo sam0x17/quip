@@ -55,10 +55,10 @@ impl Supervisor {
             }
             for id in page {
                 after = Some(id);
-                if self.wake_agent_goal(id).await? {
+                if self.branch_summaries.owns_session(id) || self.wake_agent_goal(id).await? {
                     continue;
                 }
-                if self.active.len() >= self.config.max_active_runs
+                if self.at_active_work_limit()
                     || self.active.values().any(|run| run.session_id == id)
                 {
                     continue;

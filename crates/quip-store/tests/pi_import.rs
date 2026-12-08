@@ -608,6 +608,19 @@ fn incompatible_revision_and_forks_from_unvetted_nodes_are_read_only() {
         assert!(
             matches!(store.execute(&label, 76), Err(StoreError::Conflict(message)) if message.contains("read-only"))
         );
+        let summary = BranchSummaryRequest {
+            id: CommandId::new(),
+            session_id: chat.id,
+            expected_revision: metadata_revision + 1,
+            expected_context_revision: revision,
+            node_id: shared,
+            branch_id: BranchId::new(),
+            summary_node_id: NodeId::new(),
+            instructions: None,
+        };
+        assert!(
+            matches!(store.prepare_branch_summary(&summary), Err(StoreError::Conflict(message)) if message.contains("read-only"))
+        );
     }
     assert!(store.active_run(chat.id).unwrap().is_none());
     store

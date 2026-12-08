@@ -300,7 +300,7 @@ async fn stale_success_and_failure_cannot_retire_or_fence_a_new_epoch() {
         for result in [Ok(()), Err("obsolete actor failed".into())] {
             fixture
                 .supervisor
-                .finished(Ok((original.lease(), result)))
+                .finished(TaskCompletion::Turn(Ok((original.lease(), result))))
                 .await
                 .unwrap();
             let active = &fixture.supervisor.active[&original.id];
@@ -365,7 +365,10 @@ async fn failed_fallback_write_retains_ownership_until_a_fence_is_persisted() {
 
         fixture
             .supervisor
-            .finished(Ok((lease, Err("retry durable actor fence".into()))))
+            .finished(TaskCompletion::Turn(Ok((
+                lease,
+                Err("retry durable actor fence".into()),
+            ))))
             .await
             .unwrap();
         assert!(!fixture.supervisor.active.contains_key(&run.id));

@@ -1,4 +1,4 @@
-use quip_store::{Store, StoreError};
+use quip_store::{BranchSummaryPlan, MAX_RECORD_BYTES, Store, StoreError};
 use quip_types::*;
 
 fn execute(store: &mut Store, command: Command) -> CommandResult {
@@ -56,6 +56,280 @@ fn copy_request(session: &Session, branch: &Branch, target: SessionForkTarget) -
         id: SessionId::new(),
         branch_id: BranchId::new(),
     })
+}
+
+fn summary_request(session: &Session, branch: &Branch, target: NodeId) -> BranchSummaryRequest {
+    BranchSummaryRequest {
+        id: CommandId::new(),
+        session_id: session.id,
+        expected_revision: session.metadata_revision,
+        expected_context_revision: branch.context_revision,
+        node_id: target,
+        branch_id: BranchId::new(),
+        summary_node_id: NodeId::new(),
+        instructions: Some("Focus on verification".into()),
+    }
+}
+
+#[test]
+fn branch_summary_uses_only_abandoned_ancestry_and_replays_after_restart() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("journal.sqlite3");
+    let mut store = Store::open(&path).unwrap();
+    let session = new_session(&mut store);
+    append(&mut store, &session, message(Role::User, "common task"));
+    let common = append(
+        &mut store,
+        &session,
+        message(Role::Assistant, "common reply"),
+    );
+    let old_user = append(
+        &mut store,
+        &session,
+        message(Role::User, "earlier approach"),
+    );
+    let old_head = append(
+        &mut store,
+        &session,
+        message(Role::Assistant, "earlier result"),
+    );
+    let old_branch = store.get_branch(session.active_branch).unwrap();
+    let CommandResult::Session(working) = execute(
+        &mut store,
+        Command::NavigateTree {
+            session_id: session.id,
+            expected_revision: session.metadata_revision,
+            expected_context_revision: old_branch.context_revision,
+            node_id: old_user,
+            branch_id: BranchId::new(),
+        },
+    ) else {
+        panic!("expected alternate branch");
+    };
+    let new_user = append(
+        &mut store,
+        &working,
+        message(Role::User, "different approach"),
+    );
+    let new_head = append(
+        &mut store,
+        &working,
+        message(Role::Assistant, "different result"),
+    );
+    let new_branch = store.get_branch(working.active_branch).unwrap();
+    let request = summary_request(&working, &new_branch, old_head);
+
+    assert_eq!(
+        store.prepare_branch_summary(&request).unwrap(),
+        BranchSummaryPlan {
+            from: Some(new_head),
+            common_ancestor: Some(common),
+        }
+    );
+    let newest = store
+        .read_branch_summary_entries(session.id, Some(new_head), Some(common), 1)
+        .unwrap();
+    assert_eq!(newest[0].id, new_head);
+    let oldest = store
+        .read_branch_summary_entries(session.id, newest[0].parent, Some(common), 2)
+        .unwrap();
+    assert_eq!(oldest.len(), 1);
+    assert_eq!(oldest[0].id, new_user);
+    assert_eq!(oldest[0].parent, Some(common));
+    assert!(store.replay_branch_summary(&request).unwrap().is_none());
+    assert_eq!(
+        store.get_session(session.id).unwrap().active_branch,
+        new_branch.id
+    );
+
+    let moved = store
+        .commit_branch_summary(&request, Some("Verified the different approach."), 51)
+        .unwrap();
+    let result = store.get_branch(moved.active_branch).unwrap();
+    assert_eq!(result.head, Some(request.summary_node_id));
+    let summary = store
+        .get_session_node(session.id, request.summary_node_id)
+        .unwrap();
+    assert_eq!(summary.parent, Some(old_head));
+    assert_eq!(
+        summary.payload,
+        NodePayload::BranchSummary {
+            from: new_head,
+            summary: "Verified the different approach.".into(),
+        }
+    );
+    assert_eq!(store.get_branch(old_branch.id).unwrap(), old_branch);
+    assert_eq!(store.get_branch(new_branch.id).unwrap(), new_branch);
+    let seq = store.last_event_sequence().unwrap();
+    drop(store);
+
+    let mut store = Store::open(path).unwrap();
+    assert_eq!(
+        store.replay_branch_summary(&request).unwrap(),
+        Some(moved.clone())
+    );
+    assert_eq!(
+        store.commit_branch_summary(&request, None, 52).unwrap(),
+        moved
+    );
+    assert_eq!(store.last_event_sequence().unwrap(), seq);
+    let mut different = request.clone();
+    different.instructions = None;
+    assert!(matches!(
+        store.replay_branch_summary(&different),
+        Err(StoreError::Conflict(_))
+    ));
+    let unrelated_command = CommandRequest {
+        id: request.id,
+        command: Command::NavigateTree {
+            session_id: session.id,
+            expected_revision: moved.metadata_revision,
+            expected_context_revision: result.context_revision,
+            node_id: old_head,
+            branch_id: BranchId::new(),
+        },
+    };
+    assert!(matches!(
+        store.replay_command(&unrelated_command),
+        Err(StoreError::Conflict(_))
+    ));
+}
+
+#[test]
+fn branch_summary_is_atomic_and_rechecks_context_before_switching() {
+    let mut store = Store::in_memory().unwrap();
+    let session = new_session(&mut store);
+    let target = append(&mut store, &session, message(Role::User, "root question"));
+    append(
+        &mut store,
+        &session,
+        message(Role::Assistant, "earlier result"),
+    );
+    let original = store.get_branch(session.active_branch).unwrap();
+    let request = summary_request(&session, &original, target);
+    assert_eq!(
+        store
+            .prepare_branch_summary(&request)
+            .unwrap()
+            .common_ancestor,
+        None
+    );
+    let seq = store.last_event_sequence().unwrap();
+    assert!(matches!(
+        store.commit_branch_summary(&request, Some(" "), 51),
+        Err(StoreError::Invalid(_))
+    ));
+    let oversized = "x".repeat(MAX_RECORD_BYTES);
+    assert!(matches!(
+        store.commit_branch_summary(&request, Some(&oversized), 51),
+        Err(StoreError::Invalid(_))
+    ));
+    assert_eq!(store.last_event_sequence().unwrap(), seq);
+    assert!(store.get_branch(request.branch_id).is_err());
+    assert!(store.replay_branch_summary(&request).unwrap().is_none());
+
+    append(&mut store, &session, message(Role::User, "newly appended"));
+    assert!(matches!(
+        store.commit_branch_summary(&request, Some("Stale summary"), 52),
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(
+        store.get_session(session.id).unwrap().active_branch,
+        original.id
+    );
+    let updated = store.get_branch(original.id).unwrap();
+    let request = summary_request(&session, &updated, target);
+    let moved = store
+        .commit_branch_summary(&request, Some("Root navigation summary"), 53)
+        .unwrap();
+    assert_eq!(moved.active_branch, request.branch_id);
+    assert_eq!(
+        store
+            .get_session_node(session.id, request.summary_node_id)
+            .unwrap()
+            .parent,
+        None
+    );
+    assert_eq!(store.get_branch(original.id).unwrap(), updated);
+}
+
+#[test]
+fn current_head_navigation_has_a_replayable_empty_event_range() {
+    let mut store = Store::in_memory().unwrap();
+    let session = new_session(&mut store);
+    append(&mut store, &session, message(Role::User, "root question"));
+    let target = append(&mut store, &session, message(Role::Assistant, "root reply"));
+    let branch = store.get_branch(session.active_branch).unwrap();
+    let session = store.get_session(session.id).unwrap();
+    let seq = store.last_event_sequence().unwrap();
+    let request = CommandRequest::new(Command::NavigateTree {
+        session_id: session.id,
+        expected_revision: session.metadata_revision,
+        expected_context_revision: branch.context_revision,
+        node_id: target,
+        branch_id: BranchId::new(),
+    });
+    let outcome = store.execute(&request, 51).unwrap();
+    assert_eq!(outcome.result, CommandResult::Session(session.clone()));
+    assert_eq!((outcome.first_event, outcome.last_event), (seq + 1, seq));
+    assert_eq!(store.execute(&request, 52).unwrap(), outcome);
+
+    let request = summary_request(&session, &branch, target);
+    let plan = store.prepare_branch_summary(&request).unwrap();
+    assert_eq!(plan.from, plan.common_ancestor);
+    assert_eq!(
+        store.commit_branch_summary(&request, None, 53).unwrap(),
+        session
+    );
+    assert_eq!(
+        store.replay_branch_summary(&request).unwrap(),
+        Some(session)
+    );
+    assert_eq!(store.last_event_sequence().unwrap(), seq);
+}
+
+#[test]
+fn branch_summary_rejects_foreign_targets_and_a_turn_started_during_generation() {
+    let mut store = Store::in_memory().unwrap();
+    let session = new_session(&mut store);
+    let target = append(&mut store, &session, message(Role::User, "root question"));
+    append(&mut store, &session, message(Role::Assistant, "root reply"));
+    let branch = store.get_branch(session.active_branch).unwrap();
+    let other = new_session(&mut store);
+    let foreign_target = append(&mut store, &other, message(Role::User, "other chat"));
+    let foreign = summary_request(&session, &branch, foreign_target);
+    assert!(matches!(
+        store.prepare_branch_summary(&foreign),
+        Err(StoreError::Invalid(_))
+    ));
+
+    let request = summary_request(&session, &branch, target);
+    let invalid_instructions = BranchSummaryRequest {
+        instructions: Some("φ".repeat(MAX_BRANCH_SUMMARY_INSTRUCTIONS_BYTES)),
+        ..request.clone()
+    };
+    assert!(matches!(
+        store.prepare_branch_summary(&invalid_instructions),
+        Err(StoreError::Invalid(_))
+    ));
+
+    store.prepare_branch_summary(&request).unwrap();
+    execute(
+        &mut store,
+        Command::BeginRun {
+            id: RunId::new(),
+            session_id: session.id,
+            branch_id: branch.id,
+        },
+    );
+    let seq = store.last_event_sequence().unwrap();
+    assert!(matches!(
+        store.commit_branch_summary(&request, Some("Stale summary"), 51),
+        Err(StoreError::Conflict(message)) if message.contains("unfinished turn")
+    ));
+    assert_eq!(store.last_event_sequence().unwrap(), seq);
+    assert_eq!(store.get_branch(branch.id).unwrap(), branch);
+    assert!(store.replay_branch_summary(&request).unwrap().is_none());
 }
 
 #[test]
