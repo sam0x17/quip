@@ -5,7 +5,6 @@ use quip_runtime::{
 };
 use std::{
     io::{IsTerminal, Write},
-    os::unix::fs::OpenOptionsExt,
     path::PathBuf,
 };
 use tokio::io::AsyncReadExt;
@@ -195,52 +194,15 @@ async fn read_text(
 }
 
 async fn edit_document(document: &str, editor: Option<String>) -> Result<String> {
-    let editor = match editor {
-        Some(editor) => editor,
-        None => match editor_variable("VISUAL")? {
-            Some(editor) => editor,
-            None => editor_variable("EDITOR")?.unwrap_or_else(|| "vi".into()),
-        },
-    };
-    if editor.len() > 4096 {
-        return Err("editor command exceeds its size limit".into());
-    }
-    let arguments =
-        shell_words::split(&editor).map_err(|_| "editor command has invalid quoting")?;
-    let (program, arguments) = arguments.split_first().ok_or("editor command is empty")?;
-    if program.is_empty() {
-        return Err("editor program is empty".into());
-    }
-    let directory = tempfile::Builder::new()
-        .prefix("quip-settings-")
-        .tempdir()?;
-    let path = directory.path().join("settings.toml");
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)?;
-    file.write_all(document.as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-    let status = tokio::process::Command::new(program)
-        .args(arguments)
-        .arg(&path)
-        .kill_on_drop(true)
-        .status()
-        .await?;
-    if !status.success() {
-        return Err("editor exited unsuccessfully; settings were not changed".into());
-    }
-    read_document(Some(path)).await
-}
-
-fn editor_variable(name: &str) -> Result<Option<String>> {
-    match std::env::var(name) {
-        Ok(value) if !value.trim().is_empty() => Ok(Some(value)),
-        Ok(_) | Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(std::env::VarError::NotUnicode(_)) => Err(format!("{name} must be UTF-8").into()),
-    }
+    let edit = quip_tui::external_editor::Edit::prepare(
+        document,
+        "settings.toml",
+        editor.as_deref(),
+        "vi",
+    )?;
+    edit.run(MAX_SETTINGS_BYTES)
+        .await
+        .map_err(|error| error.into())
 }
 
 #[cfg(test)]

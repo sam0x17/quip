@@ -2,6 +2,7 @@
 
 mod app;
 mod editor;
+pub mod external_editor;
 mod markdown;
 mod network;
 mod palette;

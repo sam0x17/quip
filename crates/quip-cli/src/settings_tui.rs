@@ -13,6 +13,18 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 pub(crate) struct SettingsSource;
 
 impl Source for SettingsSource {
+    fn external_editor(&self, paths: &RuntimePaths) -> Result<Option<String>, String> {
+        let store = SettingsStore::open(&paths.config).map_err(|error| error.to_string())?;
+        match store.load() {
+            Ok(snapshot) => Ok(snapshot
+                .settings
+                .external_editor
+                .filter(|command| !command.trim().is_empty())),
+            Err(SettingsError::Missing) => Ok(None),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
     fn open(&self, paths: &RuntimePaths) -> Result<Snapshot, String> {
         let store = SettingsStore::open(&paths.config).map_err(|error| error.to_string())?;
         let (stamp, original) = match store.load() {

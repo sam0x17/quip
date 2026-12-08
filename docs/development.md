@@ -243,6 +243,7 @@ reference. Full text remains stored for model replay and print output.
 | --- | --- |
 | Enter | Submit the draft or select a picker row |
 | Alt-Enter or Ctrl-J | Insert a newline |
+| Ctrl-G | Edit the draft in your external editor |
 | Alt-Up / Alt-Down | Navigate input history |
 | Tab | Complete a slash command |
 | Ctrl-T / Ctrl-O | Toggle reasoning / tool display |
@@ -250,6 +251,11 @@ reference. Full text remains stored for model replay and print output.
 | Esc | Interrupt an active turn or return from the picker to an attached chat |
 | Ctrl-C | Clear the draft |
 | Ctrl-C twice, Ctrl-D on an empty draft, or `/quit` | Detach the client while accepted work continues |
+
+Ctrl-G uses `external_editor` from `~/.quip/settings.toml`, then `$VISUAL`,
+`$EDITOR`, or `nano`. Include arguments when the editor needs to wait for the
+file to close, as in `external_editor = "code --wait"`. Saving and exiting
+returns the text to the draft for review before submission.
 
 Available commands are `/help`, `/settings`, `/rename NAME`, `/new`,
 `/resume [ID]`, `/pause`, `/run-resume`, `/session`, `/older`, `/latest`, and

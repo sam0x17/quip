@@ -1,6 +1,6 @@
 use crate::{TerminalMode, TuiError, app::render::truncate};
 use crossterm::{
-    cursor::{Hide, MoveToColumn, MoveUp, Show},
+    cursor::{Hide, MoveTo, MoveToColumn, MoveUp, Show},
     event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture},
     execute, queue,
     style::{Attribute, Print, SetAttribute, SetStyle},
@@ -33,7 +33,13 @@ impl TerminalGuard {
         let setup = (|| -> io::Result<_> {
             let mut output = io::stdout();
             if mode == TerminalMode::Fullscreen {
-                execute!(output, EnterAlternateScreen, EnableMouseCapture)?;
+                execute!(
+                    output,
+                    EnterAlternateScreen,
+                    Clear(ClearType::All),
+                    MoveTo(0, 0),
+                    EnableMouseCapture
+                )?;
             }
             execute!(output, EnableBracketedPaste, Hide)?;
             Terminal::new(CrosstermBackend::new(output))
@@ -114,6 +120,16 @@ impl TerminalGuard {
         self.active = result.is_err();
         result?;
         write_rows(&mut io::stdout().lock(), width, &lines)?;
+        Ok(())
+    }
+
+    pub fn suspend(&mut self) -> Result<(), TuiError> {
+        if self.mode == TerminalMode::Regular {
+            let size = self.terminal.size()?;
+            self.draw_inline(size.width, size.height, Vec::new())?;
+        }
+        restore(self.mode)?;
+        self.active = false;
         Ok(())
     }
 }

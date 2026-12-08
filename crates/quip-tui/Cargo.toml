@@ -17,7 +17,7 @@ workspace = true
 [dependencies]
 quip-types.workspace = true
 quip-runtime = { workspace = true, features = ["client"] }
-tokio.workspace = true
+tokio = { workspace = true, features = ["process", "fs"] }
 serde_json.workspace = true
 thiserror.workspace = true
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29", "layout-cache"] }
@@ -28,6 +28,5 @@ unicode-width = "0.2.3"
 base64 = "0.22.1"
 regex = "1.13.2"
 pulldown-cmark = { version = "0.13.0", default-features = false }
-
-[dev-dependencies]
+shell-words = "1.1.1"
 tempfile.workspace = true

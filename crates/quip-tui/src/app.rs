@@ -6,7 +6,8 @@ mod settings;
 
 use crate::{
     LaunchMode, TerminalMode, TuiError,
-    editor::Editor,
+    editor::{Editor, MAX_INPUT_BYTES},
+    external_editor,
     network::{self, Action, PickerRow, Update},
     palette::{Probe, role},
     terminal::TerminalGuard,
@@ -22,7 +23,10 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::mpsc;
+use tokio::{
+    signal::unix::{Signal, SignalKind, signal},
+    sync::mpsc,
+};
 
 pub(crate) async fn run(
     paths: RuntimePaths,
@@ -86,11 +90,13 @@ pub(crate) async fn run(
     };
     let mut palette = Probe::query();
     let mut events = EventStream::new();
+    let mut interrupts = signal(SignalKind::interrupt())?;
     let mut draw = tokio::time::interval(Duration::from_millis(33));
     draw.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut dirty = true;
     loop {
         tokio::select! {
+            _ = interrupts.recv() => break,
             event = events.next() => match event {
                 Some(Ok(event)) => {
                     let mut exit = false;
@@ -143,6 +149,24 @@ pub(crate) async fn run(
                 }
             },
         }
+        if std::mem::take(&mut app.input.edit_external) {
+            match app.prepare_external_editor() {
+                Ok(edit) => {
+                    drop(events);
+                    terminal.suspend()?;
+                    println!(
+                        "Launching external editor: {}\nQuip will resume when the editor exits.",
+                        safe_text(&edit.program().to_string_lossy())
+                    );
+                    let result = wait_for_editor(edit, &mut interrupts).await;
+                    terminal = TerminalGuard::enter(layout)?;
+                    events = EventStream::new();
+                    app.finish_external_edit(result);
+                }
+                Err(error) => app.notice(error),
+            }
+            dirty = true;
+        }
     }
     let size = terminal.terminal.size()?;
     terminal.finish(
@@ -150,6 +174,23 @@ pub(crate) async fn run(
         size.height,
         app.exit_document(size.width, size.height),
     )
+}
+
+async fn wait_for_editor(
+    edit: external_editor::Edit,
+    interrupts: &mut Signal,
+) -> Result<String, external_editor::Error> {
+    let edit = edit.run(MAX_INPUT_BYTES + '\u{feff}'.len_utf8() + "\r\n".len());
+    tokio::pin!(edit);
+    loop {
+        tokio::select! {
+            biased;
+            // Foreground terminal interrupts also reach the editor. Leave the
+            // draft alone until it exits and reports whether it saved the file.
+            _ = interrupts.recv() => {},
+            result = &mut edit => return result,
+        }
+    }
 }
 
 #[derive(Default, PartialEq)]
@@ -321,6 +362,31 @@ impl App {
         }
     }
 
+    fn prepare_external_editor(&self) -> Result<external_editor::Edit, String> {
+        let command = match (&self.paths, &self.settings_source) {
+            (Some(paths), Some(source)) => source.external_editor(paths)?,
+            _ => None,
+        };
+        external_editor::Edit::prepare(self.editor.text(), "prompt.md", command.as_deref(), "nano")
+            .map_err(|error| format!("External editor failed: {error}"))
+    }
+
+    fn finish_external_edit(&mut self, result: Result<String, external_editor::Error>) {
+        let result = result.map_err(|error| error.to_string()).and_then(|text| {
+            let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+            let text = text
+                .strip_suffix("\r\n")
+                .or_else(|| text.strip_suffix('\n'))
+                .unwrap_or(text);
+            self.editor
+                .set_text(text)
+                .map_err(|error| error.to_string())
+        });
+        if let Err(error) = result {
+            self.notice(format!("External editor failed: {error}"));
+        }
+    }
+
     fn event(&mut self, event: Event, actions: &mpsc::Sender<Action>) -> (bool, bool) {
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => (self.key(key, actions), true),
@@ -363,15 +429,17 @@ impl App {
                 run,
             } => {
                 self.input.menu.close();
-                self.notices.clear();
+                if self.session.is_some() || self.screen == Screen::Picker {
+                    self.notices.clear();
+                    let draft = self.drafts.remove(&session.id).unwrap_or_default();
+                    let _ = self.editor.set_text(&draft);
+                }
                 self.model = None;
                 self.usage = None;
                 self.totals = TokenUsage::default();
                 self.usage_tail = None;
                 self.git_branch = git_branch(Path::new(&session.cwd));
                 self.observe_messages(&nodes);
-                let draft = self.drafts.remove(&session.id).unwrap_or_default();
-                let _ = self.editor.set_text(&draft);
                 self.session = Some(session);
                 self.branch = Some(branch);
                 self.run = run;
@@ -809,6 +877,20 @@ mod tests {
     }
     fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
         KeyEvent::new(code, modifiers)
+    }
+
+    #[test]
+    fn first_attach_preserves_a_draft_edited_while_connecting() {
+        let existing = attached();
+        let mut app = App::default();
+        app.finish_external_edit(Ok("edited draft\n".into()));
+        app.update(Update::Attached {
+            session: existing.session.unwrap(),
+            branch: existing.branch.unwrap(),
+            nodes: Vec::new(),
+            run: None,
+        });
+        assert_eq!(app.editor.text(), "edited draft");
     }
 
     #[test]

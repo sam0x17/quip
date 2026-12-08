@@ -25,6 +25,10 @@ pub struct ModelSummary {
 
 pub trait Source: Send + Sync {
     fn open(&self, paths: &RuntimePaths) -> Result<Snapshot, String>;
+
+    fn external_editor(&self, _paths: &RuntimePaths) -> Result<Option<String>, String> {
+        Ok(None)
+    }
 }
 
 pub struct Snapshot {

@@ -11,6 +11,7 @@ const DOUBLE_INTERRUPT: Duration = Duration::from_millis(500);
 #[derive(Default)]
 pub(super) struct Input {
     pub(super) menu: Menu,
+    pub(super) edit_external: bool,
     last_clear: Option<Instant>,
     jump_forward: Option<bool>,
 }
@@ -113,6 +114,11 @@ impl App {
         let menu_was_open = self.input.menu.open();
         match key.code {
             KeyCode::Esc => self.pause(actions),
+            KeyCode::Char('g') if control && !alt => {
+                self.input.menu.close();
+                self.input.edit_external = true;
+                return false;
+            }
             KeyCode::Char('t') if control && !alt => {
                 self.thinking = !self.thinking;
                 self.transcript.set_visibility(self.thinking, self.tools);

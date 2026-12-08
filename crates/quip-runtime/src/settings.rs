@@ -53,6 +53,8 @@ pub struct Settings {
     pub execution: ExecutionSettings,
     #[serde(default)]
     pub system_prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_editor: Option<String>,
     #[serde(default)]
     pub skills: SkillPreferences,
     #[serde(default, skip_serializing_if = "ModelStorage::is_default")]
@@ -78,6 +80,7 @@ impl Default for Settings {
             revision: 0,
             execution: ExecutionSettings::JournalOnly,
             system_prompt: String::new(),
+            external_editor: None,
             skills: SkillPreferences::default(),
             model_storage: ModelStorage::default(),
             lightpanda: lightpanda_enabled_by_default(),
@@ -331,6 +334,13 @@ impl Settings {
             return Err(SettingsError::Invalid(
                 "custom prompt exceeds its limit or contains NUL",
             ));
+        }
+        if self
+            .external_editor
+            .as_ref()
+            .is_some_and(|editor| editor.len() > 4096 || editor.chars().any(char::is_control))
+        {
+            return Err(SettingsError::Invalid("invalid external editor command"));
         }
         self.model_storage.validate()?;
         if let Some(path) = &self.lightpanda_executable
