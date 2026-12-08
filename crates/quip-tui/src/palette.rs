@@ -134,6 +134,9 @@ pub(crate) struct Probe {
 impl Probe {
     /// Run after entering raw mode so terminal replies arrive without line buffering.
     pub(crate) fn query() -> Self {
+        if let Ok(mut styles) = STYLES.write() {
+            *styles = None;
+        }
         let mut probe = Self::new(Instant::now(), supports_truecolor());
         let stdout = io::stdout();
         let mut output = stdout.lock();

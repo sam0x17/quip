@@ -102,14 +102,18 @@ impl TerminalGuard {
         height: u16,
         lines: Vec<Line<'static>>,
     ) -> Result<(), TuiError> {
-        if self.mode == TerminalMode::Regular && !lines.is_empty() {
-            self.draw_inline(width, height, lines)?;
-            restore(self.mode)?;
+        let lines = if self.mode == TerminalMode::Regular {
+            if !lines.is_empty() {
+                self.draw_inline(width, height, lines)?;
+            }
+            Vec::new()
         } else {
-            restore(self.mode)?;
-            write_rows(&mut io::stdout().lock(), width, &lines)?;
-        }
-        self.active = false;
+            lines
+        };
+        let result = restore(self.mode);
+        self.active = result.is_err();
+        result?;
+        write_rows(&mut io::stdout().lock(), width, &lines)?;
         Ok(())
     }
 }
