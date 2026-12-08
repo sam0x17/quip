@@ -1407,7 +1407,12 @@ mod tests {
         assert!(app.rename_dialog.as_ref().unwrap().is_empty());
         app.event(Event::Paste("new λ".into()), &tx);
         app.key(enter, &tx);
-        let Action::Rename { mut session, name } = rx.try_recv().unwrap() else {
+        let Action::Rename {
+            mut session,
+            name,
+            ephemeral: false,
+        } = rx.try_recv().unwrap()
+        else {
             panic!("rename must issue a metadata command")
         };
         assert_eq!(name, "new λ");
@@ -1416,7 +1421,7 @@ mod tests {
         let interrupt = key(KeyCode::Char('c'), KeyModifiers::CONTROL);
         assert!(!app.key(interrupt, &tx));
         assert!(app.key(interrupt, &tx));
-        app.input.last_clear = None;
+        app.input = input::Input::default();
         assert!(rx.try_recv().is_err());
         app.update(Update::Error {
             message: "revision conflict".into(),

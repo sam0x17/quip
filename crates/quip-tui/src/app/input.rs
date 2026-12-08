@@ -79,7 +79,14 @@ impl App {
                     self.rename_dialog = None;
                     self.notice("Enter a nonempty chat name.".into());
                 } else if let Some(session) = self.session.clone() {
-                    self.pending = self.send(actions, Action::Rename { session, name });
+                    self.pending = self.send(
+                        actions,
+                        Action::Rename {
+                            session,
+                            name,
+                            ephemeral: self.ephemeral,
+                        },
+                    );
                 }
             }
             return false;
