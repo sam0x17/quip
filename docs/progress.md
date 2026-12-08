@@ -73,4 +73,10 @@ The service checkpoint passed 484 unit and integration tests and one documentati
 
 The read-only `strapon migration inventory` command found four Pi v3 chats, two settings files, and one candidate model directory in the existing qwen-pi installation. There were no conflicting or rejected chat sources. Five tests cover alias coalescing, divergent revisions, source mutation, redaction, resource limits, and CLI operation without destination state. They passed on both Rust versions.
 
+The workspace moved to `sam0x17/quip`. The `quip-cli` package builds the `quip` executable. New services use Quip labels and data directories. Quip also recognizes the preview's service binding so its existing journal can be read during a cutover.
+
+The renamed build passed 535 local tests on Rust 1.100 and strict Clippy. The launchd cutover rehearsal verified history, blobs, settings, and the captured tool environment, and exercised rollback after a failed copy. The Mac preview now runs Quip from the new directories with both of its saved chats. A PTY check verified that Ctrl-C clears the draft, a quick second press detaches, and the daemon completes the turn after detach.
+
+The terminal uses Pi's fullscreen transcript, editor area, footer, and resume picker layout, with a Q logo. The fixture replay still shows differences in styling and some interactions. The interactive settings panel remains open.
+
 The next work adds durable import, goal scheduling, coordinated subagents, and the remaining interface parity. The release also requires managed installation and qualification of both inference backends.
