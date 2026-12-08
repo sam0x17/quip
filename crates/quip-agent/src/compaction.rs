@@ -14,9 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::fs::File;
 use std::future::{Future, poll_fn};
-use std::os::unix::fs::FileExt;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -948,7 +946,7 @@ pub struct TranscriptCursor<'a> {
 
 struct CachedReader {
     reference: BlobRef,
-    file: Arc<File>,
+    file: Arc<quip_store::BlobReader>,
 }
 
 #[derive(Clone)]
@@ -978,7 +976,7 @@ impl CursorText<'_> {
 #[derive(Clone)]
 struct BlobCursor<'a> {
     source: &'a BlobRef,
-    file: Arc<File>,
+    file: Arc<quip_store::BlobReader>,
     offset: u64,
 }
 

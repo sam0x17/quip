@@ -9,11 +9,13 @@ const MIGRATIONS: &[&str] = &[
     include_str!("pi_import/schema.sql"),
     include_str!("goals/schema.sql"),
     include_str!("agents/schema.sql"),
+    include_str!("ephemeral/schema.sql"),
 ];
 pub const SCHEMA_VERSION: u32 = BASE_SCHEMA_VERSION + MIGRATIONS.len() as u32;
 pub(super) const PI_IMPORT_SCHEMA_VERSION: u32 = 2;
 pub(super) const GOAL_SCHEMA_VERSION: u32 = 3;
 pub(super) const AGENT_SCHEMA_VERSION: u32 = 4;
+pub(super) const EPHEMERAL_EFFECT_SCHEMA_VERSION: u32 = 5;
 const APPLICATION_ID: u32 = 0x5354_5250;
 const FORMAT: &str = "strapon-sqlite-journal";
 
@@ -112,6 +114,16 @@ pub(super) fn activate_agents(tx: &Transaction<'_>, path: Option<&Path>) -> Resu
         path,
         validate(tx, SCHEMA_VERSION)?,
         AGENT_SCHEMA_VERSION,
+        MIGRATIONS,
+    )
+}
+
+pub(super) fn activate_ephemeral_effects(tx: &Transaction<'_>, path: Option<&Path>) -> Result<()> {
+    apply_steps(
+        tx,
+        path,
+        validate(tx, SCHEMA_VERSION)?,
+        EPHEMERAL_EFFECT_SCHEMA_VERSION,
         MIGRATIONS,
     )
 }

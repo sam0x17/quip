@@ -1,0 +1,187 @@
+//! A connection and an accepted executor each own a live chat. The picker holds
+//! weak references so detaching from an idle chat releases its entire journal.
+use crate::{
+    execution::{protocol, store_error},
+    journal::{Job, JournalHandle},
+    live::LivePreviews,
+};
+use quip_store::{BlobStore, Store};
+use quip_types::*;
+use std::{
+    collections::HashMap,
+    ffi::OsString,
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use tokio::sync::{Mutex, mpsc};
+
+type Reply<T> = Result<T, ProtocolError>;
+
+pub(crate) struct EphemeralChat {
+    pub id: SessionId,
+    pub journal: JournalHandle,
+    pub blobs: Arc<BlobStore>,
+    pub previews: LivePreviews,
+    pub summaries: crate::execution::SummaryHistory,
+    pub environment: Vec<(OsString, OsString)>,
+    active: AtomicBool,
+}
+
+impl EphemeralChat {
+    pub fn set_active(&self, active: bool) {
+        self.active.store(active, Ordering::Release);
+    }
+
+    fn active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct EphemeralChats(Arc<Mutex<HashMap<SessionId, Weak<EphemeralChat>>>>);
+
+impl EphemeralChats {
+    pub async fn open(
+        &self,
+        request: CommandRequest,
+        environment: InlineEnvironment,
+        durable: &JournalHandle,
+    ) -> Reply<(Arc<EphemeralChat>, ServerResult)> {
+        let Command::CreateSession {
+            id,
+            parent_id: None,
+            environment: None,
+            ..
+        } = request.command
+        else {
+            return Err(protocol(
+                ErrorCode::InvalidRequest,
+                "ephemeral creation requires a root chat and an inline environment",
+            ));
+        };
+        let environment = crate::environment::decode_ephemeral_environment(environment)
+            .map_err(|_| protocol(ErrorCode::InvalidRequest, "invalid ephemeral environment"))?;
+        let mut chats = self.0.lock().await;
+        chats.retain(|_, chat| chat.strong_count() != 0);
+        if let Some(chat) = chats.get(&id).and_then(Weak::upgrade) {
+            if chat.environment != environment {
+                return Err(protocol(
+                    ErrorCode::Conflict,
+                    "ephemeral creation parameters changed",
+                ));
+            }
+            let outcome = chat
+                .journal
+                .call(move |store| store.replay_command(&request))
+                .await
+                .map_err(store_error)?
+                .ok_or_else(|| {
+                    protocol(
+                        ErrorCode::Conflict,
+                        "ephemeral session ID is already in use",
+                    )
+                })?;
+            return Ok((chat, ServerResult::Command(Box::new(outcome))));
+        }
+        let persistent = durable
+            .call(move |store| match store.get_session(id) {
+                Ok(_) => Ok(true),
+                Err(quip_store::StoreError::NotFound { .. }) => Ok(false),
+                Err(error) => Err(error),
+            })
+            .await
+            .map_err(store_error)?;
+        if persistent {
+            return Err(protocol(
+                ErrorCode::Conflict,
+                "a persistent chat already uses this session ID",
+            ));
+        }
+        if chats.len() >= 128 {
+            return Err(protocol(ErrorCode::Busy, "ephemeral chat limit reached"));
+        }
+        // The initializer only touches SQLite memory. Initialize it before exposing
+        // the chat, so a failed schema or create cannot leave a registered handle.
+        let (sender, mut receiver) = mpsc::channel::<Job>(64);
+        let (ready, initialized) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("quip-ephemeral".into())
+            .spawn(move || {
+                let opened = Store::in_memory().and_then(|mut store| {
+                    let outcome = store.execute(&request, crate::now_ms())?;
+                    Ok((store, outcome))
+                });
+                match opened {
+                    Ok((mut store, outcome)) => {
+                        let _ = ready.send(Ok(outcome));
+                        while let Some(job) = receiver.blocking_recv() {
+                            job(&mut store);
+                        }
+                    }
+                    Err(error) => {
+                        let _ = ready.send(Err(error));
+                    }
+                }
+            })
+            .map_err(|_| protocol(ErrorCode::Busy, "unable to allocate an ephemeral journal"))?;
+        let outcome = initialized
+            .await
+            .map_err(|_| protocol(ErrorCode::Internal, "ephemeral journal stopped"))?
+            .map_err(store_error)?;
+        let chat = Arc::new(EphemeralChat {
+            id,
+            journal: JournalHandle(sender, Some(durable.0.clone())),
+            blobs: Arc::new(BlobStore::in_memory()),
+            previews: LivePreviews::default(),
+            summaries: Default::default(),
+            environment,
+            active: AtomicBool::new(false),
+        });
+        chats.insert(id, Arc::downgrade(&chat));
+        Ok((chat, ServerResult::Command(Box::new(outcome))))
+    }
+
+    pub async fn contains(&self, id: SessionId) -> bool {
+        self.0
+            .lock()
+            .await
+            .get(&id)
+            .and_then(Weak::upgrade)
+            .is_some()
+    }
+
+    pub async fn active(&self, id: SessionId) -> Option<Arc<EphemeralChat>> {
+        self.0
+            .lock()
+            .await
+            .get(&id)
+            .and_then(Weak::upgrade)
+            .filter(|chat| chat.active())
+    }
+
+    pub async fn list(&self) -> Reply<ServerResult> {
+        let chats: Vec<_> = self
+            .0
+            .lock()
+            .await
+            .values()
+            .filter_map(Weak::upgrade)
+            .filter(|chat| chat.active())
+            .collect();
+        let mut rows = Vec::new();
+        for chat in chats {
+            let id = chat.id;
+            let row = chat
+                .journal
+                .call(move |store| store.get_session(id))
+                .await
+                .map_err(store_error)?;
+            if chat.active() {
+                rows.push(row);
+            }
+        }
+        Ok(ServerResult::Sessions(rows))
+    }
+}

@@ -118,6 +118,17 @@ pub enum BranchSummaryStatus {
     Interrupted,
 }
 
+/// Base64 of NUL-terminated Unix environment entries. Values can be non-UTF-8.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct InlineEnvironment(pub String);
+
+impl std::fmt::Debug for InlineEnvironment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("InlineEnvironment([redacted])")
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClientRequest {
     pub version: u32,
@@ -128,6 +139,25 @@ pub struct ClientRequest {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum ClientAction {
+    /// Create a memory-only root chat and bind this connection to its journal.
+    OpenEphemeral {
+        request: Box<CommandRequest>,
+        environment: InlineEnvironment,
+    },
+    /// Select the journal for all following operations, including reads and uploads.
+    BindSession {
+        session_id: SessionId,
+    },
+    ListEphemeral,
+    ListUncertainEphemeralEffects {
+        after: Option<ToolInvocationId>,
+        limit: u32,
+    },
+    ReconcileEphemeralEffect {
+        run_id: RunId,
+        tool_id: ToolInvocationId,
+        is_error: bool,
+    },
     Status,
     GetMcpStatus,
     GetDisplayProfile,
@@ -252,6 +282,16 @@ pub struct ServerResponse {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum ServerResult {
+    UncertainEphemeralEffects(Vec<(RunId, ToolInvocationId)>),
+    EphemeralEffectReconciled {
+        run_id: RunId,
+        tool_id: ToolInvocationId,
+        is_error: bool,
+    },
+    BoundSession {
+        session: Session,
+        ephemeral: bool,
+    },
     Lifecycle(LifecycleStatus),
     McpStatuses(Vec<McpServerStatus>),
     DisplayProfile(Option<DisplayProfile>),

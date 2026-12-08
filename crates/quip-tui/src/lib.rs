@@ -19,6 +19,7 @@ use std::{path::PathBuf, sync::Arc};
 #[derive(Clone, Debug)]
 pub enum LaunchMode {
     New {
+        ephemeral: bool,
         cwd: PathBuf,
         initial_prompt: Option<String>,
     },

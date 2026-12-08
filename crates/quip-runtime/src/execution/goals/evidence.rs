@@ -9,7 +9,7 @@ use quip_agent::goals::{
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{File, OpenOptions},
+    fs::OpenOptions,
     io::{Read, Seek, SeekFrom},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
@@ -526,7 +526,7 @@ fn report(blobs: &BlobStore, node: &ConversationNode) -> StoreResult<Option<Repo
     Ok(serde_json::from_str(body).ok())
 }
 
-fn tail(mut file: File, size: u64) -> StoreResult<String> {
+fn tail(mut file: impl Read + Seek, size: u64) -> StoreResult<String> {
     let tail_bytes = (MAX_REPORT_BYTES + REPORT_START.len() + REPORT_END.len() + 256) as u64;
     file.seek(SeekFrom::Start(size.saturating_sub(tail_bytes)))?;
     let mut bytes = Vec::new();

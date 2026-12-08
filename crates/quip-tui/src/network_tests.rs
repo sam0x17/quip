@@ -36,6 +36,8 @@ fn worker(paths: RuntimePaths) -> Worker {
     let (updates, _) = mpsc::channel(8);
     Worker {
         paths,
+        ephemeral_launch: false,
+        private_scope: None,
         client: None,
         updates,
         attached: None,
@@ -63,6 +65,49 @@ fn fixture() -> (tempfile::TempDir, RuntimePaths, UnixListener) {
     let paths = RuntimePaths::new(directory.path(), directory.path().join("config")).unwrap();
     let listener = UnixListener::bind(paths.socket()).unwrap();
     (directory, paths, listener)
+}
+
+#[tokio::test]
+async fn reconnect_after_a_failed_switch_binds_before_sending_ephemeral_content() {
+    let (_directory, paths, listener) = fixture();
+    let id = SessionId::new();
+    let missing = SessionId::new();
+    let server = tokio::spawn(async move {
+        for expected in [missing, id] {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let request = read_request(&mut stream).await;
+            assert!(
+                matches!(request.action, ClientAction::BindSession { session_id } if session_id == expected)
+            );
+            reply_result(
+                &mut stream,
+                &request,
+                Err(ProtocolError {
+                    code: ErrorCode::NotFound,
+                    message: "session expired".into(),
+                }),
+            )
+            .await;
+            let mut extra = String::new();
+            assert_eq!(stream.read_line(&mut extra).await.unwrap(), 0);
+        }
+    });
+    let mut worker = worker(paths);
+    worker.private_scope = Some(id);
+    assert!(worker.attach(missing).await.is_err());
+    assert!(
+        worker
+            .ask(ClientAction::StoreTextBlob {
+                base64: "cHJpdmF0ZQ==".into()
+            })
+            .await
+            .is_err()
+    );
+    tokio::time::timeout(Duration::from_secs(3), server)
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test]
@@ -493,12 +538,12 @@ async fn initial_prompt_survives_lost_attachment_after_session_creation() {
             let (stream,_) = listener.accept().await.unwrap(); let mut stream = BufReader::new(stream);
             let request = read_request(&mut stream).await; let ClientAction::Execute(ref created) = request.action else { panic!() };
             reply(&mut stream, &request, ServerResult::Command(Box::new(CommandOutcome { command_id: created.id, first_event: 1, last_event: 1, result: CommandResult::Session(session.clone()) }))).await;
-            let request = read_request(&mut stream).await; assert!(matches!(request.action, ClientAction::GetSession { session_id } if session_id == session.id)); drop(stream);
+            let request = read_request(&mut stream).await; assert!(matches!(request.action, ClientAction::BindSession { session_id } if session_id == session.id)); drop(stream);
             let (stream,_) = listener.accept().await.unwrap(); let mut stream = BufReader::new(stream);
             for expected in 0..4 {
                 let request = read_request(&mut stream).await;
                 let result = match (&request.action,expected) {
-                    (ClientAction::GetSession {..},0) => ServerResult::Session(session.clone()),
+                    (ClientAction::BindSession {..},0) => ServerResult::BoundSession { session: session.clone(), ephemeral: false },
                     (ClientAction::GetBranch {..},1) => ServerResult::Branch(branch.clone()),
                     (ClientAction::ReadBranch {..},2) => ServerResult::Nodes(Vec::new()),
                     (ClientAction::GetActiveRun {..},3) => ServerResult::ActiveRun(None),

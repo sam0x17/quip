@@ -543,7 +543,11 @@ impl App {
                 Some(RunState::Interrupted) => " interrupted",
                 _ => "",
             };
-            let mut marker = String::new();
+            let mut marker = if row.ephemeral {
+                "[ephemeral] ".to_owned()
+            } else {
+                String::new()
+            };
             if threaded {
                 if agent.is_some() {
                     let indent = row

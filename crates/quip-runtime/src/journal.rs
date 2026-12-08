@@ -9,7 +9,10 @@ use tokio::sync::{mpsc, oneshot};
 pub(crate) type Job = Box<dyn FnOnce(&mut Store) + Send>;
 
 #[derive(Clone)]
-pub(crate) struct JournalHandle(pub(crate) mpsc::Sender<Job>);
+pub(crate) struct JournalHandle(
+    pub(crate) mpsc::Sender<Job>,
+    pub(crate) Option<mpsc::Sender<Job>>,
+);
 
 impl JournalHandle {
     pub(crate) async fn call<T: Send + 'static>(
@@ -31,6 +34,12 @@ impl JournalHandle {
     }
 }
 
+enum EffectUpdate {
+    Start,
+    Settled(bool),
+    Unknown,
+}
+
 fn stopped() -> StoreError {
     StoreError::Io(std::io::Error::new(
         std::io::ErrorKind::BrokenPipe,
@@ -43,7 +52,50 @@ impl Journal for JournalHandle {
         &self,
         request: CommandRequest,
     ) -> JournalFuture<'_, CommandExecution> {
-        Box::pin(self.call(move |store| store.execute_with_disposition(&request, crate::now_ms())))
+        Box::pin(async move {
+            let mirror = self.1.as_ref().and_then(|sender| {
+                let (run, id, update) = match &request.command {
+                    Command::StartTool { lease, id } => (lease.run_id, *id, EffectUpdate::Start),
+                    Command::SettleTool { lease, id, outcome }
+                    | Command::SettleToolAndAppend {
+                        lease, id, outcome, ..
+                    } => (lease.run_id, *id, EffectUpdate::Settled(outcome.is_error)),
+                    Command::MarkToolUncertain { lease, id, .. } => {
+                        (lease.run_id, *id, EffectUpdate::Unknown)
+                    }
+                    _ => return None,
+                };
+                Some((JournalHandle(sender.clone(), None), run, id, update))
+            });
+            let result = self
+                .call(move |store| store.execute_with_disposition(&request, crate::now_ms()))
+                .await?;
+            if result.disposition == quip_store::CommandDisposition::Applied
+                && let Some((durable, run, id, update)) = mirror
+                && self.get_tool(id).await?.effect != EffectKind::ReadOnly
+            {
+                // Native dispatch only proceeds once StartTool's caller receives
+                // this acknowledgement. Crashes subsequently fence a started effect.
+                durable
+                    .call(move |store| match update {
+                        EffectUpdate::Start => {
+                            if store.start_ephemeral_effect(run, id)? {
+                                Ok(())
+                            } else {
+                                Err(StoreError::Conflict(
+                                    "ephemeral effect already recorded".into(),
+                                ))
+                            }
+                        }
+                        EffectUpdate::Settled(is_error) => {
+                            store.settle_ephemeral_effect(run, id, is_error)
+                        }
+                        EffectUpdate::Unknown => store.mark_ephemeral_effect_unknown(run, id),
+                    })
+                    .await?;
+            }
+            Ok(result)
+        })
     }
 
     fn get_session(&self, id: SessionId) -> JournalFuture<'_, Session> {

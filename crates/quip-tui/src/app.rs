@@ -61,6 +61,13 @@ pub(crate) async fn run(
         _ => None,
     };
     drop(client);
+    let ephemeral = matches!(
+        mode,
+        LaunchMode::New {
+            ephemeral: true,
+            ..
+        }
+    );
     let standalone_picker = matches!(mode, LaunchMode::Resume { session: None });
     let mut layout = if standalone_picker {
         TerminalMode::Regular
@@ -79,6 +86,7 @@ pub(crate) async fn run(
     }
     let _worker = Worker(worker);
     let mut app = App {
+        ephemeral,
         profile,
         paths: Some(paths),
         settings_source,
@@ -94,10 +102,15 @@ pub(crate) async fn run(
     let mut interrupts = signal(SignalKind::interrupt())?;
     let mut draw = tokio::time::interval(Duration::from_millis(33));
     draw.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut expiry = tokio::time::interval(Duration::from_secs(1));
+    expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut dirty = true;
     loop {
         tokio::select! {
             _ = interrupts.recv() => break,
+            _ = expiry.tick(), if app.screen == Screen::Picker && !app.pending && !app.switching && app.rows.iter().any(|row| row.ephemeral) => {
+                let _ = actions.try_send(Action::CheckEphemeral);
+            }
             event = events.next() => match event {
                 Some(Ok(event)) => {
                     let mut exit = false;
@@ -230,6 +243,7 @@ impl PickerSort {
 }
 
 struct App {
+    ephemeral: bool,
     input: input::Input,
     paths: Option<RuntimePaths>,
     settings_source: Option<Arc<dyn crate::settings::Source>>,
@@ -273,6 +287,7 @@ struct App {
 impl Default for App {
     fn default() -> Self {
         Self {
+            ephemeral: false,
             input: input::Input::default(),
             paths: None,
             settings_source: None,
@@ -372,6 +387,12 @@ impl App {
     }
 
     fn prepare_external_editor(&self) -> Result<external_editor::Edit, String> {
+        if self.session.is_none() || self.switching {
+            return Err("Wait for the chat to open before launching an external editor.".into());
+        }
+        if self.ephemeral {
+            return Err("Use the built-in editor for an ephemeral chat. External editors write the draft to a file.".into());
+        }
         let command = match (&self.paths, &self.settings_source) {
             (Some(paths), Some(source)) => source.external_editor(paths)?,
             _ => None,
@@ -461,11 +482,21 @@ impl App {
     fn update(&mut self, update: Update) {
         match update {
             Update::Attached {
+                ephemeral,
                 session,
                 branch,
                 nodes,
                 run,
             } => {
+                if (self.ephemeral || ephemeral)
+                    && self
+                        .session
+                        .as_ref()
+                        .is_some_and(|old| old.id != session.id)
+                {
+                    self.editor = Editor::new();
+                }
+                self.ephemeral = ephemeral;
                 self.input.menu.close();
                 let keep_summary_draft = self.branch_summary_working()
                     && self
@@ -486,7 +517,7 @@ impl App {
                 self.usage_tail = None;
                 self.git_branch = git_branch(Path::new(&session.cwd));
                 self.observe_messages(&nodes);
-                self.session = Some(session);
+                self.session = Some(*session);
                 self.branch = Some(branch);
                 self.run = run;
                 self.goal = None;
@@ -551,6 +582,27 @@ impl App {
                         && matches!(run.state, RunState::Running | RunState::Waiting)
                 }) {
                     self.preview = Some(preview);
+                }
+            }
+            Update::ActiveEphemeral(active) => {
+                if self.screen == Screen::Picker {
+                    let selected = self
+                        .filtered_rows()
+                        .get(self.selected)
+                        .map(|row| row.session.id);
+                    self.rows
+                        .retain(|row| !row.ephemeral || active.contains(&row.session.id));
+                    let rows = self.filtered_rows();
+                    self.selected = selected
+                        .and_then(|id| rows.iter().position(|row| row.session.id == id))
+                        .unwrap_or_else(|| self.selected.min(rows.len().saturating_sub(1)));
+                    if self
+                        .picker_rename
+                        .as_ref()
+                        .is_some_and(|(s, _)| !self.rows.iter().any(|row| row.session.id == s.id))
+                    {
+                        self.finish_picker_rename();
+                    }
                 }
             }
             Update::Picker(rows) => {
@@ -921,6 +973,7 @@ impl App {
                     self.pending = self.send(
                         actions,
                         Action::Rename {
+                            ephemeral: self.ephemeral,
                             session,
                             name: argument.into(),
                         },
@@ -1021,7 +1074,8 @@ mod tests {
         let branch_id = BranchId::new();
         let mut app = App::default();
         app.update(Update::Attached {
-            session: Session {
+            ephemeral: false,
+            session: Box::new(Session {
                 id: session_id,
                 root_id: session_id,
                 parent_id: None,
@@ -1034,7 +1088,7 @@ mod tests {
                 created_at: 1,
                 updated_at: 2,
                 archived: false,
-            },
+            }),
             branch: Branch {
                 id: branch_id,
                 session_id,
@@ -1068,7 +1122,8 @@ mod tests {
         let mut app = App::default();
         app.finish_external_edit(Ok("edited draft\n".into()));
         app.update(Update::Attached {
-            session: existing.session.unwrap(),
+            ephemeral: false,
+            session: Box::new(existing.session.unwrap()),
             branch: existing.branch.unwrap(),
             nodes: Vec::new(),
             run: None,
@@ -1088,6 +1143,7 @@ mod tests {
 
         other.state = RunState::Waiting;
         app.update(Update::Picker(vec![PickerRow {
+            ephemeral: false,
             session: session.clone(),
             run: Some(other.clone()),
             goal: None,
@@ -1104,6 +1160,7 @@ mod tests {
 
         other.state = RunState::Paused;
         app.update(Update::Picker(vec![PickerRow {
+            ephemeral: false,
             session,
             run: Some(other),
             goal: None,
@@ -1122,6 +1179,7 @@ mod tests {
             ..App::default()
         };
         app.update(Update::Picker(vec![PickerRow {
+            ephemeral: false,
             session: session.clone(),
             run: None,
             goal: Some(GoalCard {
@@ -1232,7 +1290,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(4);
         app.editor.set_text("/rename λ renamed").unwrap();
         app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
-        let Action::Rename { session, name } = rx.try_recv().unwrap() else {
+        let Action::Rename { session, name, .. } = rx.try_recv().unwrap() else {
             panic!()
         };
         assert_eq!(name, "λ renamed");

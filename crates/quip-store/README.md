@@ -97,14 +97,25 @@ process death can leave an inactive `.partial-` file. Blob publication and journ
 commits are separate, so a later failed journal transaction can leave an
 unreferenced blob. No automatic deletion or garbage collection runs yet.
 
-`open_reader` verifies the complete file using bounded memory, then returns a
-read-only file at offset zero. `read_range` returns at most 1 MiB and verifies the
+`open_reader` verifies the complete file using bounded memory and returns a
+seekable `BlobReader` at offset zero. `read_range` returns at most 1 MiB and verifies the
 whole blob first. Reuse a reader and seek when making repeated range reads. Files
 are immutable by convention; verification cannot prevent another process running
 as the same user from changing a returned file later. Digests must be exactly 64
 lowercase hexadecimal characters. Storage uses pinned directory descriptors and
 rejects symlink entries, foreign owners, hardlinked blob files, and permissions
 that grant group or other access.
+
+`Store::in_memory()` keeps the database, journal, and temporary tables in RAM.
+`BlobStore::in_memory()` accepts up to 128 MiB across 16,384 distinct blobs.
+Its readers share immutable bytes. Both stores live for the duration of an
+ephemeral chat.
+
+Before dispatching an ephemeral tool that might have external effects, the daemon
+records the harness-generated run and invocation IDs in the durable journal.
+The first such intent activates schema 5. Settlement adds a success or failure
+flag. On restart, `recover_interrupted` marks outstanding intents unknown.
+`uncertain_ephemeral_effects` lists these IDs for manual reconciliation.
 
 Importing existing chats, projecting model context, and managing goal state remain
 outside this crate's current scope.

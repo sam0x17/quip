@@ -445,8 +445,25 @@ Ctrl-C records a pause request for the accepted execution epoch and waits for
 cleanup. A second Ctrl-C detaches while cleanup remains owned by the daemon.
 If acceptance or cancellation cannot be confirmed, the diagnostic includes the
 run ID for inspection. A closed output pipe or client disconnect detaches without
-requesting cancellation. Print sessions are persistent; ephemeral sessions are
-not implemented yet.
+requesting cancellation.
+
+Use `quip --ephemeral` for an interactive chat or `quip --ephemeral --print 'task'`
+for one answer. The daemon keeps the transcript, attachments, environment, and tool
+output in memory. Closing the terminal detaches it. While work runs, select the
+entry marked ephemeral in `quip resume`. The entry disappears when the work
+ends. An attached terminal can still read the answer and submit another turn.
+Restarting the daemon discards these chats.
+
+A persistent goal or a coordinated child needs a persistent chat. Native tools
+in ephemeral chats retain their usual permissions. Files a tool writes in the
+working directory survive the chat. Quip asks its managed oMLX backend to skip
+storing these requests in its prefix cache. External inference endpoints and
+MCP servers control their own storage.
+
+After a daemon crash, use `quip run uncertain-effects` to list the run and
+invocation IDs of tools with an unknown outcome. Check the external effect,
+then run `quip run reconcile-effect RUN_ID TOOL_ID succeeded` or use `failed`.
+Quip records the outcome without running the tool again.
 
 ### Session and run inspection
 

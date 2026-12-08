@@ -1,11 +1,13 @@
-use super::{Update, Worker};
+use super::{Update, Worker, connect, exchange};
 use crate::TuiError;
+use quip_runtime::RuntimeError;
 use quip_types::*;
 use std::{cmp::Reverse, collections::HashMap};
 
 const SESSION_LIMIT: usize = 4096;
 
 pub(crate) struct PickerRow {
+    pub ephemeral: bool,
     pub session: Session,
     pub run: Option<Run>,
     pub goal: Option<GoalCard>,
@@ -42,6 +44,7 @@ impl PickerCoordination {
 impl PickerRow {
     fn new(session: Session) -> Self {
         Self {
+            ephemeral: false,
             session,
             run: None,
             goal: None,
@@ -91,12 +94,31 @@ impl PickerRow {
     }
 }
 
+pub(super) async fn list_ephemeral(
+    client: &mut quip_runtime::Client,
+) -> Result<Vec<Session>, TuiError> {
+    match exchange(client, ClientAction::ListEphemeral).await? {
+        ServerResult::Sessions(sessions) => Ok(sessions),
+        _ => Err(TuiError::Message(
+            "unexpected ephemeral sessions response".into(),
+        )),
+    }
+}
+
 impl Worker {
     pub(super) async fn picker(&mut self) -> Result<(), TuiError> {
+        let mut client = connect(&self.paths).await?;
         let mut rows = HashMap::<SessionId, PickerRow>::new();
         let mut before = None;
         loop {
-            let sessions = self.sessions(before).await?;
+            let ServerResult::Sessions(sessions) = exchange(
+                &mut client,
+                ClientAction::ListSessionPage { before, limit: 100 },
+            )
+            .await?
+            else {
+                return Err(TuiError::Message("unexpected sessions response".into()));
+            };
             if sessions.is_empty() {
                 break;
             }
@@ -120,14 +142,22 @@ impl Worker {
                 break;
             }
         }
+        for session in list_ephemeral(&mut client).await? {
+            let mut row = PickerRow::new(session);
+            row.ephemeral = true;
+            rows.insert(row.session.id, row);
+        }
+        let mut expired = Vec::new();
         let mut cards = true;
         for row in rows.values_mut() {
-            if cards {
-                match self
-                    .ask(ClientAction::GetSessionCard {
+            if cards || row.ephemeral {
+                match exchange(
+                    &mut client,
+                    ClientAction::GetSessionCard {
                         session_id: row.session.id,
-                    })
-                    .await
+                    },
+                )
+                .await
                 {
                     Ok(ServerResult::SessionCard(card)) => {
                         row.run = card.active_run;
@@ -137,10 +167,30 @@ impl Worker {
                         row.coordination.agent = card.agent;
                         continue;
                     }
+                    Err(TuiError::Runtime(RuntimeError::Remote(error)))
+                        if row.ephemeral && error.code == ErrorCode::NotFound =>
+                    {
+                        expired.push(row.session.id);
+                        continue;
+                    }
+                    Err(error) if row.ephemeral => return Err(error),
                     _ => cards = false,
                 }
             }
-            row.run = self.active_run(row.session.id).await?;
+            let ServerResult::ActiveRun(run) = exchange(
+                &mut client,
+                ClientAction::GetActiveRun {
+                    session_id: row.session.id,
+                },
+            )
+            .await?
+            else {
+                return Err(TuiError::Message("unexpected active-run response".into()));
+            };
+            row.run = run;
+        }
+        for id in expired {
+            rows.remove(&id);
         }
         summarize_agents(&mut rows);
         let mut rows: Vec<_> = rows

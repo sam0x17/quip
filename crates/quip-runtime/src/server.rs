@@ -1,6 +1,7 @@
 use crate::{
     ExecutionConfig,
     engine::omlx::ManagedOmlxPlan,
+    ephemeral::{EphemeralChat, EphemeralChats},
     execution::{Control, Supervisor, goals, protocol, store_error},
     journal::{Job, JournalHandle},
     lifecycle::{Admission, Lifecycle, LifecycleControl},
@@ -144,7 +145,7 @@ async fn serve_inner(
     let database = guard.paths.database();
     let worker_guard = guard.clone();
     let (sender, mut receiver) = mpsc::channel::<Job>(64);
-    let journal = JournalHandle(sender);
+    let journal = JournalHandle(sender, None);
     let (ready_tx, ready_rx) = oneshot::channel();
     let worker = std::thread::Builder::new()
         .name("quip-journal".into())
@@ -216,6 +217,7 @@ async fn serve_inner(
             ino: meta.ino(),
         };
         if let Some(on_ready) = options.on_ready.take() { on_ready(&lifecycle.status().identity)?; }
+        let ephemeral_chats = EphemeralChats::default();
         let mut clients = JoinSet::new();
         let mut tool_reap = tokio::time::interval(Duration::from_secs(1));
         tool_reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -274,6 +276,7 @@ async fn serve_inner(
                 accepted = listener.accept(), if clients.len() < 64 => {
                     let (stream, _) = match accepted { Ok(accepted) => accepted, Err(error) => break Err(error.into()) };
                     let services = ConnectionServices {
+                        ephemeral_chats: ephemeral_chats.clone(),
                         journal: journal.clone(),
                         display_profile: display_profile.clone(),
                         control: supervisor.as_ref().map(|_| control_sender.clone()),
@@ -317,6 +320,7 @@ async fn serve_inner(
 }
 
 struct ConnectionServices {
+    ephemeral_chats: EphemeralChats,
     journal: JournalHandle,
     display_profile: Option<Arc<DisplayProfile>>,
     control: Option<mpsc::Sender<Control>>,
@@ -329,11 +333,12 @@ struct ConnectionServices {
 
 async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<()> {
     let ConnectionServices {
-        journal,
+        ephemeral_chats,
+        journal: durable,
         display_profile,
         control,
-        previews,
-        blobs,
+        previews: durable_previews,
+        blobs: durable_blobs,
         blob_admission,
         admission,
         lifecycle,
@@ -341,6 +346,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
     if stream.peer_cred()?.uid() != rustix::process::geteuid().as_raw() {
         return Err(RuntimeError::ForeignPeer);
     }
+    let mut bound: Option<Arc<EphemeralChat>> = None;
     let mut stream = BufReader::new(stream);
     loop {
         let frame = tokio::time::timeout(Duration::from_secs(60), framing::read_frame(&mut stream))
@@ -350,10 +356,18 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             return Ok(());
         };
         let request: ClientRequest = serde_json::from_slice(&frame)?;
+        let journal = bound.as_ref().map_or(&durable, |chat| &chat.journal);
+        let blobs = bound.as_ref().map_or(&durable_blobs, |chat| &chat.blobs);
+        let previews = bound
+            .as_ref()
+            .map(|chat| &chat.previews)
+            .or(durable_previews.as_ref());
         let mut written = None;
         let mut activity = if matches!(
             &request.action,
-            ClientAction::Execute(_)
+            ClientAction::OpenEphemeral { .. }
+                | ClientAction::ReconcileEphemeralEffect { .. }
+                | ClientAction::Execute(_)
                 | ClientAction::StartTurn(_)
                 | ClientAction::ResumeTurn(_)
                 | ClientAction::GoalCommand(_)
@@ -378,6 +392,61 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             })
         } else if let Err(error) = &activity {
             Err(error.clone())
+        } else if let ClientAction::OpenEphemeral {
+            request,
+            environment,
+        } = request.action
+        {
+            match ephemeral_chats.open(*request, environment, &durable).await {
+                Ok((chat, receipt)) => {
+                    bound = Some(chat);
+                    Ok(receipt)
+                }
+                Err(error) => Err(error),
+            }
+        } else if let ClientAction::BindSession { session_id } = request.action {
+            // An attached observer can consume the final event after the chat has
+            // disappeared from the picker. Other clients can attach only while active.
+            let chat = if bound.as_ref().is_some_and(|chat| chat.id == session_id) {
+                bound.clone()
+            } else {
+                ephemeral_chats.active(session_id).await
+            };
+            let binding = chat.as_ref().map_or(&durable, |chat| &chat.journal);
+            match binding
+                .call(move |store| store.get_session(session_id))
+                .await
+            {
+                Ok(session) => {
+                    let ephemeral = chat.is_some();
+                    bound = chat;
+                    Ok(ServerResult::BoundSession { session, ephemeral })
+                }
+                Err(error) => Err(store_error(error)),
+            }
+        } else if matches!(request.action, ClientAction::ListEphemeral) {
+            ephemeral_chats.list().await
+        } else if let ClientAction::GetSessionCard { session_id } = request.action
+            && let Some(chat) = ephemeral_chats.active(session_id).await
+        {
+            chat.journal
+                .call(move |store| store.session_card(session_id))
+                .await
+                .map(ServerResult::SessionCard)
+                .map_err(store_error)
+        } else if bound.is_none()
+            && let Some(id) = mutation_session(&request.action)
+            && ephemeral_chats.contains(id).await
+        {
+            Err(protocol(
+                ErrorCode::InvalidRequest,
+                "bind the ephemeral session before sending commands",
+            ))
+        } else if bound.is_some() && unsupported_ephemeral(&request.action) {
+            Err(protocol(
+                ErrorCode::InvalidRequest,
+                "this operation requires a persistent chat",
+            ))
         } else if matches!(request.action, ClientAction::GetDisplayProfile) {
             Ok(ServerResult::DisplayProfile(
                 display_profile.as_deref().cloned(),
@@ -493,6 +562,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 if let Some(control) = &control {
                     match control.try_send(Control {
                         action: request.action,
+                        ephemeral: bound.clone(),
                         reply,
                         _activity: activity.as_mut().expect("admitted control").take(),
                     }) {
@@ -556,6 +626,43 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
     }
 }
 
+fn mutation_session(action: &ClientAction) -> Option<SessionId> {
+    match action {
+        ClientAction::Execute(request) | ClientAction::StartTurn(request) => match &request.command
+        {
+            Command::CreateSession { id, .. } => Some(*id),
+            Command::BeginTurn { session_id, .. }
+            | Command::RenameSession { session_id, .. }
+            | Command::AppendNode { session_id, .. }
+            | Command::SetTreeLabel { session_id, .. }
+            | Command::NavigateTree { session_id, .. } => Some(*session_id),
+            _ => None,
+        },
+        ClientAction::GoalCommand(request) => Some(request.session_id),
+        ClientAction::AgentCommand(request) => Some(request.session_id),
+        ClientAction::BranchSummary(action) => match action.as_ref() {
+            BranchSummaryAction::Inspect(request)
+            | BranchSummaryAction::Start(request)
+            | BranchSummaryAction::Cancel(request) => Some(request.session_id),
+        },
+        _ => None,
+    }
+}
+
+fn unsupported_ephemeral(action: &ClientAction) -> bool {
+    match action {
+        ClientAction::GoalCommand(_)
+        | ClientAction::AgentCommand(_)
+        | ClientAction::ReconcileEphemeralEffect { .. }
+        | ClientAction::ListUncertainEphemeralEffects { .. } => true,
+        ClientAction::Execute(request) => matches!(
+            request.command,
+            Command::CreateSession { .. } | Command::ForkSession { .. } | Command::SendMail { .. }
+        ),
+        _ => false,
+    }
+}
+
 fn actor_command(action: &ClientAction) -> bool {
     let ClientAction::Execute(request) = action else {
         return false;
@@ -595,6 +702,23 @@ fn dispatch(
             last_event: store.last_event_sequence()?,
             daemon_pid: std::process::id(),
         },
+        ClientAction::ListUncertainEphemeralEffects { after, limit } => {
+            ServerResult::UncertainEphemeralEffects(
+                store.uncertain_ephemeral_effects(after, limit)?,
+            )
+        }
+        ClientAction::ReconcileEphemeralEffect {
+            run_id,
+            tool_id,
+            is_error,
+        } => {
+            store.reconcile_ephemeral_effect(run_id, tool_id, is_error)?;
+            ServerResult::EphemeralEffectReconciled {
+                run_id,
+                tool_id,
+                is_error,
+            }
+        }
         ClientAction::Execute(command) => {
             if matches!(command.command, Command::BeginTurn { .. }) {
                 return Err(quip_store::StoreError::Invalid(
@@ -608,7 +732,10 @@ fn dispatch(
             }
             ServerResult::Command(Box::new(store.execute(&command, now_ms())?))
         }
-        ClientAction::Lifecycle(_)
+        ClientAction::OpenEphemeral { .. }
+        | ClientAction::BindSession { .. }
+        | ClientAction::ListEphemeral
+        | ClientAction::Lifecycle(_)
         | ClientAction::StartTurn(_)
         | ClientAction::ResumeTurn(_)
         | ClientAction::CancelTurn(_)
