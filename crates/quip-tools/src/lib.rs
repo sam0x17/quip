@@ -10,3 +10,6 @@ pub mod skills;
 pub mod native;
 #[cfg(feature = "native")]
 pub use native::*;
+
+#[cfg(feature = "native")]
+pub mod resources;
