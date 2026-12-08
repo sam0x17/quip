@@ -27,6 +27,9 @@ pub struct SessionCard {
     pub active_run: Option<Run>,
     pub first_prompt: Option<String>,
     pub message_count: u64,
+    /// The active goal, or the most recently updated historical goal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<GoalCard>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

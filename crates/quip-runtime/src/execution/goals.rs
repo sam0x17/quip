@@ -238,6 +238,26 @@ pub(crate) fn get_goal(
         .transpose()
 }
 
+pub(crate) fn session_card_goal(
+    store: &Store,
+    blobs: &BlobStore,
+    session: SessionId,
+) -> StoreResult<Option<GoalCard>> {
+    let record = match store.active_goal(session)? {
+        Some(record) => Some(record),
+        None => store.latest_historical_goal(session)?,
+    };
+    record
+        .map(|record| {
+            let goal = read_goal(blobs, &record)?;
+            Ok(GoalCard {
+                objective: goal.objective().trim().chars().take(512).collect(),
+                status: record.checkpoint.status,
+            })
+        })
+        .transpose()
+}
+
 fn claim(
     store: &mut Store,
     blobs: &BlobStore,

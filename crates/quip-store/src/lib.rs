@@ -208,6 +208,7 @@ impl Store {
             active_run,
             first_prompt,
             message_count,
+            goal: None,
         })
     }
     pub fn get_branch(&self, id: BranchId) -> Result<Branch> {

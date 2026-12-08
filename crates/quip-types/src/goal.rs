@@ -151,6 +151,13 @@ pub struct GoalView {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalCard {
+    /// At most 512 characters of the objective.
+    pub objective: String,
+    pub status: GoalStatusKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoalWorkView {
     pub id: u64,
     pub label: String,
