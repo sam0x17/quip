@@ -13,8 +13,8 @@
     "license": "MIT",
     "observed_stable_release": "v1.1.1",
     "observed_stable_revision": "1579b02545274244eb159d204218d8dfab37baf0",
-    "binary_digest": null,
-    "build_verified": false,
+    "binary_digest": "sha256:58f016e60d05853db12f863a9ad1e8294887f0f0f61e68c9b5bc42549fc0f281",
+    "build_verified": true,
     "native_chat_token_id_equivalence": false,
     "rendering_caveats": [
       "flat-string compatibility template cannot reproduce native allow_special=false data encoding",
@@ -27,6 +27,62 @@
       "chat_tests": "https://github.com/ggml-org/llama.cpp/blob/aa16847d7c49c1094d076dc8e1cdd2413b485a98/tests/test-chat.cpp",
       "template": "https://github.com/ggml-org/llama.cpp/blob/aa16847d7c49c1094d076dc8e1cdd2413b485a98/models/templates/Qwen4-35B-A3B.jinja",
       "lazy_loading": "https://github.com/ggml-org/llama.cpp/blob/aa16847d7c49c1094d076dc8e1cdd2413b485a98/common/arg.cpp"
+    },
+    "upstream_server": {
+      "tag": "b13085",
+      "platform": "linux/amd64",
+      "cuda_toolkit": "12.8.1",
+      "compiler": "GNU 14.2.0",
+      "oci_repository": "ghcr.io/ggml-org/llama.cpp",
+      "manifest": "sha256:5f0ce00b9b329be78ae0810af460ae9e254a5dbd3247d440f6fd8cf68f11b60f",
+      "configuration": "sha256:e51a4c0f52e700044a1789ebd095fc0ce6f1281d58fab151ff1ade258e3b690d",
+      "application_layers": [
+        "sha256:b5e1d5e6995a31241752fcf60937560fce83b149a66f75a379fa026e8f9c8d27",
+        "sha256:94bb366f992f640061cd9c02cfece006e9493dea346ee920c760d91569569ba0"
+      ],
+      "entrypoint": "/app/llama-server",
+      "cuda_backend_sha256": "f04fda77a1cb4012b75028a7201805c11c4e11c03941a74d6dbc6dcb69a2a817",
+      "build_job": "https://github.com/ggml-org/llama.cpp/actions/runs/47985437431/job/147206884137",
+      "verified_sm89_cubins": 153,
+      "verification": "Verified OCI manifest and configuration, application layer digests and diff IDs, ELF architecture, SM89 cubins, server version, and empty-router HTTP health under Linux x86_64 emulation.",
+      "native_gpu_inference_verified": false,
+      "driver_dependency": "libcuda.so.1 from the host NVIDIA driver",
+      "cuda_runtime_packages": {
+        "upstream": "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/",
+        "index_signer": "EB693B3035CD5710E231E123A4B469963BF863CC",
+        "packages": [
+          {
+            "package": "cuda-cudart-12-8",
+            "version": "12.8.90-1",
+            "architecture": "amd64",
+            "bytes": 169754,
+            "sha256": "929554bc2f0831eefec4e212897d0cbb0db70cab75c5eeadd2a4a43e7d7ffb68",
+            "url": "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-cudart-12-8_12.8.90-1_amd64.deb"
+          },
+          {
+            "package": "libcublas-12-8",
+            "version": "12.8.4.1-1",
+            "architecture": "amd64",
+            "bytes": 463506160,
+            "sha256": "4542f8bf12d6f21c4ec305da66ce59cfe694458e38768a7bf80bed07601c10e7",
+            "url": "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/libcublas-12-8_12.8.4.1-1_amd64.deb"
+          },
+          {
+            "package": "libnccl2",
+            "version": "2.25.1-1+cuda12.8",
+            "architecture": "amd64",
+            "bytes": 178939324,
+            "sha256": "6f5e4ae46de66133bc9699338b5a60871f3e42e0ad1601563a7612d96812eb3f",
+            "url": "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/libnccl2_2.25.1-1+cuda12.8_amd64.deb"
+          }
+        ]
+      },
+      "verified_private_runtime_sonames": [
+        "libcublas.so.12",
+        "libcublasLt.so.12",
+        "libcudart.so.12",
+        "libnccl.so.2"
+      ]
     }
   },
   "models": [

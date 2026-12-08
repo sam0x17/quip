@@ -25,7 +25,7 @@ Sources: [pinned uncensored MLX card](https://huggingface.co/zviratko/Qwen4-35B-
 
 ## llama.cpp candidate
 
-Source pin: `aa16847d7c49c1094d076dc8e1cdd2413b485a98`, MIT. The latest stable release observed was `v1.1.1`, commit `1579b02545274244eb159d204218d8dfab37baf0`. Qualification should build and record the evaluated source pin, toolchain, CUDA architecture, and final binary digest; it must not silently follow `main` or a mutable release URL.
+The evaluated source is `aa16847d7c49c1094d076dc8e1cdd2413b485a98` (MIT), tagged `b13085`. The latest stable release observed was `v1.1.1`, commit `1579b02545274244eb159d204218d8dfab37baf0`.
 
 Dedicated Qwen4 support landed in [PR #33626](https://github.com/ggml-org/llama.cpp/pull/33626), merge `74e7f44650e264c311e777cd894e24f9847dc050`. The evaluated source contains:
 
@@ -33,6 +33,14 @@ Dedicated Qwen4 support landed in [PR #33626](https://github.com/ggml-org/llama.
 - A [Qwen4 execution implementation](https://github.com/ggml-org/llama.cpp/blob/aa16847d7c49c1094d076dc8e1cdd2413b485a98/src/models/qwen4exp.cpp) for QSA, Gated DeltaNet, hyper-connections, and PLE.
 - [Chat-parser tests](https://github.com/ggml-org/llama.cpp/blob/aa16847d7c49c1094d076dc8e1cdd2413b485a98/tests/test-chat.cpp#L2918) covering reasoning, tool calls, multiple calls, and [fragmented streaming](https://github.com/ggml-org/llama.cpp/blob/aa16847d7c49c1094d076dc8e1cdd2413b485a98/tests/test-chat.cpp#L9765).
 - [`--lazy-mode auto`](https://github.com/ggml-org/llama.cpp/blob/aa16847d7c49c1094d076dc8e1cdd2413b485a98/common/arg.cpp#L2697), which keeps eligible large tensors disk-backed and fetches rows on demand. It requires mmap. This can reduce resident memory for PLE, but does not eliminate host page-cache, I/O, or working-set costs.
+
+### Upstream CUDA server
+
+The upstream CUDA 12.8.1 build produced a Linux x86_64 server at the evaluated revision. The AMD64 OCI manifest is `ghcr.io/ggml-org/llama.cpp@sha256:5f0ce00b9b329be78ae0810af460ae9e254a5dbd3247d440f6fd8cf68f11b60f`. The manifest, configuration, two application layers and their uncompressed contents matched their digests. The server reported build 13085, source `aa16847d7`, and GNU 14.2.0. NVIDIA's `cuobjdump --list-elf --gpu-architecture sm_89` found 153 SM89 cubins in the CUDA backend's fat binary. [Upstream build job](https://github.com/ggml-org/llama.cpp/actions/runs/47985437431/job/147206884137) · [Artifact digests](../fixtures/backends/linux-candidates.json)
+
+Under Linux x86_64 emulation on the Mac, the server listed its flags and reported zero available GPU devices. In a container limited to half a CPU and 384 MiB RAM, it started with an empty model directory and returned HTTP 200 with `{"status":"ok"}` from `/health`. The container used the two application layers and GNU OpenMP from Debian. The next hardware test can use the upstream binary without compiling CUDA on the shared machine.
+
+The CUDA backend dynamically links the NVIDIA driver, CUDA runtime, cuBLAS, cuBLASLt and NCCL. The qualification host exposes the driver through the system linker. NVIDIA's signed Ubuntu package index lists the CUDA runtime, cuBLAS and NCCL versions used by the upstream build. All three packages matched their published SHA-256 digests on download. With those packages extracted into a private directory, the Linux linker resolved every dependency of the server and CUDA backend except the host driver, `libcuda.so.1`. The shared machine already provides that library. GPU initialization, model loading and inference remain untested.
 
 ### Candidate artifacts
 
@@ -85,12 +93,12 @@ The existing Lightpanda pin has a Linux x86_64 binary:
 
 This proves an appropriate published artifact exists. Its actual download checksum, stdio MCP behavior, all 13 tools, and resource limits still need the planned Linux smoke tests.
 
-The host probe found Ubuntu 26.04.1 LTS, NVIDIA driver `595.91.07`, Python 3.14.4, and Docker on PATH. `vllm`, `llama-server`, `uv`, and `nvcc` were not found on PATH; this is not an exhaustive inventory of private environments. The root filesystem reported about 769 GiB free. A compiler/container-runtime preflight and pinned backend build remain necessary; never change the installed driver or existing training environments to satisfy a test.
+The host probe found Ubuntu 26.04.1 LTS, NVIDIA driver `595.91.07`, Python 3.14.4, and Docker on PATH. `vllm`, `llama-server`, `uv`, and `nvcc` were not found on PATH; this is not an exhaustive inventory of private environments. The root filesystem reported about 769 GiB free. The shared host has the system driver and ordinary Docker runtimes. The GPU test still needs a private user-space CUDA environment.
 
 ## Remaining milestone-0 gates
 
 1. Wait for an idle or explicitly coordinated GPU window. Recheck training activity and reserve/document CPU, system RAM, VRAM, disk, and download headroom. The observation above supplies no resource lease.
-2. Build the selected immutable llama.cpp source in a task-owned directory, with bounded compiler concurrency. Record compiler/CUDA versions, build options, license, and executable hash. Inspect existing Docker/NVIDIA runtime support before deciding how to build; do not alter global drivers or packages.
+2. Stage the verified upstream server with its CUDA 12 and NCCL 2 dependencies in a task-owned environment. Verify the backend can load the host driver. If a source build is needed, reuse the existing pinned SM89 build directory with bounded compiler concurrency.
 3. Download one candidate plus its matching projector with rate limits and digest verification. Probe the uncensored default first; qualify the standard variant separately. Avoid fetching every quantization at once.
 4. Start a task-owned loopback server, MTP off, one inference slot, lazy PLE enabled, and a small context. Measure resident VRAM, host RSS/page-cache behavior, disk traffic, startup and reload, then raise context only when the measured resource contract permits it.
 5. Exercise reasoning controls, streaming text/tool calls, a full tool-result round trip, the rendering edge cases above, and image comprehension. HTTP 200 or parser unit tests alone do not pass this gate.
