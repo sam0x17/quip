@@ -2,6 +2,8 @@ use base64::Engine as _;
 use quip_types::*;
 use std::{
     io::{BufRead, BufReader, Read, Write},
+    net::Shutdown,
+    os::fd::OwnedFd,
     os::unix::{
         fs::PermissionsExt,
         net::{UnixListener, UnixStream},
@@ -465,6 +467,8 @@ fn stopped_runs_print_partial_text_and_return_distinct_statuses() {
 fn broken_stdout_detaches_without_sending_a_pause() {
     let fixture = Fixture::new();
     let mut command = fixture.command(true);
+    let (_reader, writer) = UnixStream::pair().unwrap();
+    let stdout = OwnedFd::from(writer.try_clone().unwrap());
     let (closed, wait_closed) = mpsc::channel();
     let server = std::thread::spawn(move || {
         let (mut stream, run, request) = fixture.prepare(
@@ -489,12 +493,14 @@ fn broken_stdout_detaches_without_sending_a_pause() {
     });
     let mut child = ChildGuard(Some(
         command
-            .stdout(Stdio::piped())
+            .stdout(Stdio::from(stdout))
             .stderr(Stdio::piped())
             .spawn()
             .unwrap(),
     ));
-    drop(child.stdout.take());
+    // Closing a pipe's reader can leave it open in a concurrent fork until
+    // exec. Shutdown causes EPIPE even when another process inherits a copy.
+    writer.shutdown(Shutdown::Write).unwrap();
     closed.send(()).unwrap();
     wait_exit(&mut child);
     let output = child.wait_with_output().unwrap();
