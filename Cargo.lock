@@ -1403,6 +1403,7 @@ dependencies = [
  "quip-tui",
  "quip-types",
  "rustix",
+ "serde",
  "serde_json",
  "shell-words",
  "tempfile",

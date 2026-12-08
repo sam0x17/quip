@@ -3,6 +3,7 @@ use quip_runtime::{Client, EnvironmentStore, RuntimePaths};
 use quip_types::*;
 use std::{io::IsTerminal, path::PathBuf, sync::Arc};
 
+mod agent_cli;
 mod asset_download;
 mod daemon_cli;
 mod goal_cli;
@@ -111,6 +112,9 @@ enum Action {
     },
     /// Manage persistent goals in a session.
     Goal(goal_cli::GoalArgs),
+    /// Manage coordinated agents and their mail.
+    #[command(visible_alias = "agent")]
+    Agents(agent_cli::AgentArgs),
     /// Inspect or control daemon-owned turns.
     Run {
         #[command(subcommand)]
@@ -278,6 +282,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         Action::Settings { command } => settings_cli::run(paths, command).await?,
         Action::Update(options) => update_cli::run(paths, options).await?,
         Action::Goal(options) => goal_cli::run(paths, options).await?,
+        Action::Agents(options) => agent_cli::run(paths, options).await?,
         Action::Migration { command } => migration_cli::run(paths, command)?,
         Action::Path => println!(
             "{}",
@@ -303,6 +308,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 | Action::Settings { .. }
                 | Action::Update(_)
                 | Action::Goal(_)
+                | Action::Agents(_)
                 | Action::Migration { .. }
                 | Action::Model { .. }
                 | Action::Path

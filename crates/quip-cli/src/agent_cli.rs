@@ -1,0 +1,479 @@
+use clap::{Args, Subcommand, ValueEnum, value_parser};
+use quip_runtime::{Client, RuntimeError, RuntimePaths};
+use quip_types::*;
+use std::time::Duration;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+#[derive(Args)]
+pub(crate) struct AgentArgs {
+    /// Acting chat or agent session ID.
+    session_id: SessionId,
+    #[command(subcommand)]
+    command: AgentAction,
+}
+
+#[derive(Subcommand)]
+enum AgentAction {
+    /// Start a delegated agent in its assigned workspace.
+    Spawn {
+        objective: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long, value_enum)]
+        workspace: Option<Workspace>,
+        /// Narrow the assigned permissions with a JSON permission object.
+        #[arg(long, value_parser = parse_permissions)]
+        permissions: Option<AgentPermissions>,
+        #[command(flatten)]
+        request: RequestId,
+    },
+    /// List this session's direct agents, including completed ones.
+    List {
+        #[arg(long)]
+        after: Option<AgentId>,
+        #[command(flatten)]
+        page: Page,
+    },
+    /// Show an agent's assignment and status. Defaults to the acting agent.
+    Status { agent_id: Option<AgentId> },
+    /// Read incoming mail and its user or agent provenance.
+    #[command(visible_alias = "mail")]
+    Inbox {
+        #[arg(long, default_value_t = 0)]
+        after: MailSequence,
+        #[command(flatten)]
+        page: Page,
+    },
+    /// Send a user-authored update, question, answer, or redirect.
+    Send {
+        recipient: AgentId,
+        body: String,
+        #[arg(long, value_enum, default_value = "update")]
+        kind: MailType,
+        #[arg(long)]
+        reply_to: Option<MailId>,
+        #[command(flatten)]
+        request: RequestId,
+    },
+    /// Give a direct child another task or add guidance to its current task.
+    FollowUp {
+        agent_id: AgentId,
+        objective: String,
+        #[command(flatten)]
+        request: RequestId,
+    },
+    /// Pause a direct child and interrupt its current turn.
+    #[command(visible_alias = "interrupt")]
+    Pause(RevisionTarget),
+    /// Resume a paused direct child.
+    Resume(RevisionTarget),
+    /// Cancel a direct child and its descendants.
+    Cancel(RevisionTarget),
+    /// Wait for an agent to finish. Ctrl-C detaches from the wait.
+    Wait { agent_id: Option<AgentId> },
+    /// Read recorded results for an agent, including checks and changed paths.
+    Result { agent_id: Option<AgentId> },
+    /// Fast-forward the parent checkout to the recorded child work.
+    Integrate(WorkspaceTarget),
+    /// Remove an integrated, clean child worktree while keeping its branch.
+    Cleanup(WorkspaceTarget),
+}
+
+#[derive(Args)]
+struct Page {
+    #[arg(long, default_value_t = 100, value_parser = value_parser!(u32).range(1..=u64::from(MAX_QUERY_ITEMS)))]
+    limit: u32,
+}
+
+#[derive(Args)]
+struct RequestId {
+    /// Reuse this command ID when retrying the same request.
+    #[arg(long)]
+    command_id: Option<CommandId>,
+}
+
+#[derive(Args)]
+struct RevisionTarget {
+    agent_id: AgentId,
+    /// Compare against this revision. Required when retrying with --command-id.
+    #[arg(long)]
+    expected_revision: Option<Revision>,
+    #[command(flatten)]
+    request: RequestId,
+}
+
+#[derive(Args)]
+struct WorkspaceTarget {
+    agent_id: AgentId,
+    #[arg(long)]
+    source_commit: String,
+    #[arg(long)]
+    target_branch: String,
+    #[arg(long)]
+    target_commit: String,
+    #[command(flatten)]
+    request: RequestId,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Workspace {
+    Worktree,
+    Shared,
+    Research,
+}
+
+impl From<Workspace> for AgentWorkspaceChoice {
+    fn from(workspace: Workspace) -> Self {
+        match workspace {
+            Workspace::Worktree => Self::Worktree,
+            Workspace::Shared => Self::Shared,
+            Workspace::Research => Self::Research,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum MailType {
+    Update,
+    Question,
+    Answer,
+    Redirect,
+}
+
+impl From<MailType> for MailKind {
+    fn from(kind: MailType) -> Self {
+        match kind {
+            MailType::Update => Self::Update,
+            MailType::Question => Self::Question,
+            MailType::Answer => Self::Answer,
+            MailType::Redirect => Self::Redirect,
+        }
+    }
+}
+
+fn parse_permissions(value: &str) -> std::result::Result<AgentPermissions, serde_json::Error> {
+    serde_json::from_str(value)
+}
+
+pub(crate) async fn run(paths: RuntimePaths, args: AgentArgs) -> Result<()> {
+    let session = args.session_id;
+    let (command, request) = match args.command {
+        AgentAction::Spawn {
+            objective,
+            name,
+            model,
+            workspace,
+            permissions,
+            request,
+        } => (
+            AgentUserCommand::Spawn(Box::new(AgentSpawnArgs {
+                objective,
+                name,
+                model,
+                workspace: workspace.map(Into::into),
+                permissions,
+            })),
+            request,
+        ),
+        AgentAction::List { after, page } => {
+            let ServerResult::Agents(agents) = query(
+                &paths,
+                ClientAction::ListAgents {
+                    parent_id: session,
+                    after,
+                    limit: page.limit,
+                },
+            )
+            .await?
+            else {
+                return Err("daemon returned the wrong agent list response".into());
+            };
+            return print(&agents);
+        }
+        AgentAction::Status { agent_id } => {
+            return print(&record(&paths, session, agent_id).await?);
+        }
+        AgentAction::Inbox { after, page } => {
+            let ServerResult::AgentInbox(inbox) = query(
+                &paths,
+                ClientAction::ReadAgentInbox {
+                    session_id: session,
+                    after,
+                    limit: page.limit,
+                },
+            )
+            .await?
+            else {
+                return Err("daemon returned the wrong agent inbox response".into());
+            };
+            return print(&inbox);
+        }
+        AgentAction::Send {
+            recipient,
+            body,
+            kind,
+            reply_to,
+            request,
+        } => (mail(recipient, kind.into(), body, reply_to), request),
+        AgentAction::FollowUp {
+            agent_id,
+            objective,
+            request,
+        } => (mail(agent_id, MailKind::Redirect, objective, None), request),
+        AgentAction::Wait { agent_id } => loop {
+            let record = record(&paths, session, agent_id).await?;
+            if record.state.is_terminal() {
+                return print(&record);
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        },
+        AgentAction::Result { agent_id } => {
+            let record = record(&paths, session, agent_id).await?;
+            return print(
+                &serde_json::json!({"id":record.id,"state":record.state,"reason":record.reason,"result":record.result}),
+            );
+        }
+        AgentAction::Pause(target) => {
+            revision_command(&paths, session, target, |agent_id, expected_revision| {
+                AgentUserCommand::Pause {
+                    agent_id,
+                    expected_revision,
+                }
+            })
+            .await?
+        }
+        AgentAction::Resume(target) => {
+            revision_command(&paths, session, target, |agent_id, expected_revision| {
+                AgentUserCommand::Resume {
+                    agent_id,
+                    expected_revision,
+                }
+            })
+            .await?
+        }
+        AgentAction::Cancel(target) => {
+            revision_command(&paths, session, target, |agent_id, expected_revision| {
+                AgentUserCommand::Cancel {
+                    agent_id,
+                    expected_revision,
+                }
+            })
+            .await?
+        }
+        AgentAction::Integrate(target) => {
+            workspace_command(target, AgentWorkspaceChangeKind::Integrate)
+        }
+        AgentAction::Cleanup(target) => {
+            workspace_command(target, AgentWorkspaceChangeKind::Cleanup)
+        }
+    };
+    mutate(
+        &paths,
+        AgentControlRequest {
+            id: request.command_id.unwrap_or_default(),
+            session_id: session,
+            command,
+        },
+    )
+    .await
+}
+
+fn mail(
+    recipient: AgentId,
+    kind: MailKind,
+    body: String,
+    reply_to: Option<MailId>,
+) -> AgentUserCommand {
+    AgentUserCommand::Send(Box::new(AgentSendArgs {
+        recipient,
+        kind,
+        body,
+        reply_to,
+        attachments: Vec::new(),
+    }))
+}
+
+async fn revision_command(
+    paths: &RuntimePaths,
+    session: SessionId,
+    target: RevisionTarget,
+    command: impl FnOnce(AgentId, Revision) -> AgentUserCommand,
+) -> Result<(AgentUserCommand, RequestId)> {
+    if target.request.command_id.is_some() && target.expected_revision.is_none() {
+        return Err("--command-id on a revisioned command requires --expected-revision".into());
+    }
+    let revision = match target.expected_revision {
+        Some(revision) => revision,
+        None => {
+            record(paths, session, Some(target.agent_id))
+                .await?
+                .revision
+        }
+    };
+    Ok((command(target.agent_id, revision), target.request))
+}
+
+fn workspace_command(
+    target: WorkspaceTarget,
+    kind: AgentWorkspaceChangeKind,
+) -> (AgentUserCommand, RequestId) {
+    (
+        AgentUserCommand::Workspace {
+            agent_id: target.agent_id,
+            change: AgentWorkspaceChange {
+                kind,
+                source_commit: target.source_commit,
+                target_branch: target.target_branch,
+                target_commit: target.target_commit,
+            },
+        },
+        target.request,
+    )
+}
+
+async fn record(
+    paths: &RuntimePaths,
+    session: SessionId,
+    id: Option<AgentId>,
+) -> Result<AgentRecord> {
+    let agent_id = id.unwrap_or(session);
+    let ServerResult::Agent(agent) = query(paths, ClientAction::GetAgent { agent_id }).await?
+    else {
+        return Err("daemon returned the wrong agent status response".into());
+    };
+    if agent.id != agent_id || (agent.id != session && agent.parent_id != session) {
+        return Err("agent must be the acting session or one of its direct children".into());
+    }
+    Ok(*agent)
+}
+
+async fn query(paths: &RuntimePaths, action: ClientAction) -> quip_runtime::Result<ServerResult> {
+    Client::connect(paths).await?.request(action).await
+}
+
+async fn mutate(paths: &RuntimePaths, request: AgentControlRequest) -> Result<()> {
+    let workspace = matches!(request.command, AgentUserCommand::Workspace { .. });
+    let action = ClientAction::AgentCommand(Box::new(request.clone()));
+    let result = match query(paths, action.clone()).await {
+        Ok(result) => result,
+        Err(error @ RuntimeError::Remote(_)) => return Err(error.into()),
+        Err(_) => query(paths, action).await.map_err(|error| {
+            format!(
+                "Agent receipt unavailable ({error}). To retry, use --command-id {}{}.",
+                request.id,
+                revision_hint(&request.command)
+            )
+        })?,
+    };
+    match result {
+        ServerResult::AgentCommand(receipt) if !workspace && receipt.command_id == request.id => {
+            print(&receipt)
+        }
+        ServerResult::AgentWorkspace(outcome) if workspace => {
+            print(&outcome)?;
+            if outcome.is_error {
+                return Err("workspace operation reported an error".into());
+            }
+            Ok(())
+        }
+        _ => Err(format!(
+            "Agent receipt did not match. To retry, use --command-id {}{}.",
+            request.id,
+            revision_hint(&request.command)
+        )
+        .into()),
+    }
+}
+
+fn revision_hint(command: &AgentUserCommand) -> String {
+    match command {
+        AgentUserCommand::Pause {
+            expected_revision, ..
+        }
+        | AgentUserCommand::Resume {
+            expected_revision, ..
+        }
+        | AgentUserCommand::Cancel {
+            expected_revision, ..
+        } => format!(" --expected-revision {expected_revision}"),
+        _ => String::new(),
+    }
+}
+
+fn print(value: &impl serde::Serialize) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Action, Arguments};
+    use clap::Parser;
+
+    #[test]
+    fn agent_spawn_preserves_default_workspace_and_accepts_explicit_research() {
+        let session = SessionId::new().to_string();
+        let parse = |tail: &[&str]| {
+            let mut args = vec![
+                "quip",
+                "agents",
+                &session,
+                "spawn",
+                "Review the latest commit",
+            ];
+            args.extend(tail);
+            let Some(Action::Agents(parsed)) = Arguments::try_parse_from(args).unwrap().command
+            else {
+                panic!("expected an agent command");
+            };
+            let AgentAction::Spawn { workspace, .. } = parsed.command else {
+                panic!("expected spawn");
+            };
+            workspace.map(AgentWorkspaceChoice::from)
+        };
+        assert_eq!(parse(&[]), None);
+        assert_eq!(
+            parse(&["--workspace", "research"]),
+            Some(AgentWorkspaceChoice::Research)
+        );
+    }
+
+    #[tokio::test]
+    async fn retrying_a_revisioned_command_does_not_read_a_new_revision() {
+        let paths = RuntimePaths::new("/unused-state", "/unused-config").unwrap();
+        let parent = SessionId::new();
+        let child = SessionId::new();
+        let id = CommandId::new();
+        let args = |expected_revision| RevisionTarget {
+            agent_id: child,
+            expected_revision,
+            request: RequestId {
+                command_id: Some(id),
+            },
+        };
+        let pause = |agent_id, expected_revision| AgentUserCommand::Pause {
+            agent_id,
+            expected_revision,
+        };
+        assert!(
+            revision_command(&paths, parent, args(None), pause)
+                .await
+                .is_err()
+        );
+        let (command, request) = revision_command(&paths, parent, args(Some(4)), pause)
+            .await
+            .unwrap();
+        assert_eq!(request.command_id, Some(id));
+        assert_eq!(
+            command,
+            AgentUserCommand::Pause {
+                agent_id: child,
+                expected_revision: 4
+            }
+        );
+    }
+}
