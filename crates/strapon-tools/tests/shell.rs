@@ -661,32 +661,40 @@ async fn gated_descendant(
 }
 
 fn descendant_can_run(pid: u32, group: u32) -> bool {
-    let pid = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
-    match rustix::process::getpgid(Some(pid)) {
-        Err(rustix::io::Errno::SRCH) => return false,
-        Ok(actual) if actual.as_raw_nonzero().get() as u32 != group => return false,
-        Ok(_) => {}
-        Err(error) => panic!("cannot verify descendant process group: {error}"),
-    }
     #[cfg(target_os = "macos")]
     {
+        let pid = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
+        match rustix::process::getpgid(Some(pid)) {
+            Err(rustix::io::Errno::SRCH) => return false,
+            Ok(actual) if actual.as_raw_nonzero().get() as u32 != group => return false,
+            Ok(_) => {}
+            Err(error) => panic!("cannot verify descendant process group: {error}"),
+        }
         libproc::proc_pid::pidinfo::<libproc::bsd_info::BSDInfo>(pid.as_raw_nonzero().get(), 0)
             .map(|info| info.pbi_status != 5) // Darwin SZOMB cannot execute.
             .unwrap_or(true)
     }
     #[cfg(target_os = "linux")]
     {
-        match fs::read(format!("/proc/{}/stat", pid.as_raw_nonzero().get())) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        match fs::read(format!("/proc/{pid}/stat")) {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    || error.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error()) =>
+            {
+                false
+            }
             Err(error) => panic!("cannot verify descendant state: {error}"),
             Ok(stat) => {
                 let boundary = stat.iter().rposition(|byte| *byte == b')').unwrap();
-                let state = stat[boundary + 1..]
-                    .iter()
-                    .copied()
-                    .find(|byte| !byte.is_ascii_whitespace())
-                    .unwrap();
-                !matches!(state, b'Z' | b'X')
+                let mut fields = std::str::from_utf8(&stat[boundary + 1..])
+                    .unwrap()
+                    .split_ascii_whitespace();
+                let state = fields.next().unwrap();
+                let actual_group: i64 = fields.nth(1).unwrap().parse().unwrap();
+                // An exiting task can temporarily report -1. Retry the scan
+                // instead of treating an unknown group as proven absence.
+                actual_group < 0
+                    || (actual_group == i64::from(group) && !matches!(state, "Z" | "X"))
             }
         }
     }

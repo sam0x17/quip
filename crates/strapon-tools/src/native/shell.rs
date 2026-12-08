@@ -19,6 +19,8 @@ use tokio::{
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
+const PASSIVE_INSPECTION_TIMEOUT: Duration = Duration::from_millis(100);
+const PASSIVE_INSPECTION_RETRIES: usize = 2;
 
 /// Owns an unreaped PID until its process group has been signaled. This matters:
 /// signaling after reaping could target a newly reused PID/process-group ID.
@@ -81,18 +83,30 @@ impl OwnedProcess {
     /// Darwin signals a snapshot of group members. Forks during that traversal
     /// can miss one signal, so rescan/re-signal before releasing our PID reservation.
     fn kill_group(&mut self) -> io::Result<CleanupReport> {
+        self.kill_group_with(group_snapshot, std::time::Instant::now)
+    }
+
+    fn kill_group_with(
+        &mut self,
+        mut inspect: impl FnMut(Pid) -> io::Result<Vec<GroupMember>>,
+        mut now: impl FnMut() -> std::time::Instant,
+    ) -> io::Result<CleanupReport> {
         if self.reaped {
             return Ok(CleanupReport::default());
         }
-        let deadline = std::time::Instant::now() + CLEANUP_TIMEOUT;
+        let started = now();
+        let deadline = started + CLEANUP_TIMEOUT;
+        let passive_deadline = started + PASSIVE_INSPECTION_TIMEOUT;
         let mut quiescent = None;
         let mut report = CleanupReport::default();
+        let mut inspection_failures = 0;
+        let mut signal_attempted = false;
         loop {
             // ECHILD disarms before any further signal. The runtime must own
             // child reaping exclusively during the syscall gap that remains.
             let leader_exited = self.exited()?;
             let mut should_signal = true;
-            let inspection_error = match group_snapshot(self.pid) {
+            let inspection_error = match inspect(self.pid) {
                 Ok(snapshot) => {
                     let running = snapshot.iter().any(|member| member.runnable);
                     report.background_interrupted |= running;
@@ -114,13 +128,25 @@ impl OwnedProcess {
                 }
                 Err(error) => {
                     quiescent = None;
-                    // A signal after failed inspection may interrupt unseen work.
-                    // Preserve this uncertainty even if later snapshots succeed.
-                    report.inspection_failed = true;
+                    inspection_failures += 1;
+                    // Unrelated /proc churn can invalidate a snapshot. Retry
+                    // briefly without signaling if the leader is already dead.
+                    should_signal = !leader_exited
+                        || signal_attempted
+                        || inspection_failures > PASSIVE_INSPECTION_RETRIES
+                        || now() >= passive_deadline;
                     Some(error)
                 }
             };
+            // Even a slow first scan must attempt cleanup before returning an
+            // error; the caller's direct-child fallback cannot stop descendants.
+            let deadline_reached = now() >= deadline;
+            should_signal |= deadline_reached;
             let signal_error = if should_signal {
+                signal_attempted = true;
+                // A signal after failed inspection may interrupt unseen work.
+                // Preserve that uncertainty even if later snapshots succeed.
+                report.inspection_failed |= inspection_error.is_some();
                 match kill_process_group(self.pid, Signal::KILL) {
                     Ok(()) | Err(rustix::io::Errno::SRCH) => None,
                     Err(error) => Some(io::Error::from(error)),
@@ -128,7 +154,7 @@ impl OwnedProcess {
             } else {
                 None
             };
-            if std::time::Instant::now() >= deadline {
+            if deadline_reached {
                 return Err(inspection_error.or(signal_error).unwrap_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::TimedOut,
@@ -502,9 +528,14 @@ struct GroupMember {
 
 #[cfg(target_os = "linux")]
 fn group_snapshot(group: Pid) -> io::Result<Vec<GroupMember>> {
+    linux_group_snapshot(group, std::path::Path::new("/proc"))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_group_snapshot(group: Pid, proc_root: &std::path::Path) -> io::Result<Vec<GroupMember>> {
     use std::io::Read;
     let mut members = Vec::new();
-    for (index, entry) in std::fs::read_dir("/proc")?.enumerate() {
+    for (index, entry) in std::fs::read_dir(proc_root)?.enumerate() {
         if index >= 100_000 {
             return Err(io::Error::other("process inspection limit reached"));
         }
@@ -522,27 +553,22 @@ fn group_snapshot(group: Pid) -> io::Result<Vec<GroupMember>> {
         if pid == group {
             continue;
         }
-        match rustix::process::getpgid(Some(pid)) {
-            Ok(actual) if actual == group => {}
-            Ok(_) | Err(rustix::io::Errno::SRCH) => continue,
-            Err(error) => return Err(error.into()),
-        }
-        let file = match std::fs::File::open(entry.path().join("stat")) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        };
+        // Kernel threads can have group zero. Rustix getpgid assumes a positive
+        // result; read the signed group field from stat with the other identity
+        // fields instead. Unreadable entries remain an inspection failure.
+        // A disappearing process may have forked a child after enumeration.
+        // Skipping it could make successive incomplete scans look quiescent.
+        let file = std::fs::File::open(entry.path().join("stat"))?;
         let mut stat = Vec::new();
-        if let Err(error) = file.take(16_385).read_to_end(&mut stat) {
-            if error.kind() == io::ErrorKind::NotFound {
-                continue;
-            }
-            return Err(error);
-        }
+        file.take(16_385).read_to_end(&mut stat)?;
         if stat.len() > 16_384 {
             return Err(io::Error::other("process stat exceeds its limit"));
         }
         let stat = parse_linux_stat(&stat)?;
+        // Linux can emit -1 during exit when task signal state is unavailable.
+        if stat.process_group < 0 {
+            return Err(io::Error::other("process group identity is unavailable"));
+        }
         if stat.process_group == group.as_raw_nonzero().get() {
             members.push(GroupMember {
                 pid: pid.as_raw_nonzero().get() as u32,
@@ -660,6 +686,99 @@ fn platform_identity(pid: i32) -> io::Result<(String, String)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn terminal_leader_allows_bounded_passive_snapshot_retries() {
+        use super::*;
+
+        for failures in [1, PASSIVE_INSPECTION_RETRIES + 1] {
+            let child = Command::new("/bin/sh")
+                .args(["-c", "exit 0"])
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let mut process = OwnedProcess::new(child).unwrap();
+            assert!(
+                waitid(
+                    WaitId::Pid(process.pid),
+                    WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+                )
+                .unwrap()
+                .unwrap()
+                .exited()
+            );
+            let mut calls = 0;
+            let fixed_time = std::time::Instant::now();
+            let report = process
+                .kill_group_with(
+                    |_| {
+                        calls += 1;
+                        if calls <= failures {
+                            Err(io::Error::other("simulated incomplete process snapshot"))
+                        } else {
+                            Ok(Vec::new())
+                        }
+                    },
+                    || fixed_time,
+                )
+                .unwrap();
+            process.reap().unwrap();
+            assert_eq!(calls, failures + 2);
+            assert_eq!(
+                report.inspection_failed,
+                failures > PASSIVE_INSPECTION_RETRIES
+            );
+            assert!(!report.background_interrupted);
+        }
+    }
+
+    #[test]
+    fn linux_group_snapshot_handles_zero_groups_and_rejects_incomplete_scans() {
+        use super::*;
+
+        let proc_root = tempfile::tempdir().unwrap();
+        for (pid, group, state, start) in [
+            (2, 0, 'S', 1),
+            (100, 100, 'Z', 10),
+            (101, 100, 'S', 11),
+            (102, 100, 'Z', 12),
+            (200, 200, 'S', 20),
+        ] {
+            let entry = proc_root.path().join(pid.to_string());
+            std::fs::create_dir(&entry).unwrap();
+            std::fs::write(
+                entry.join("stat"),
+                format!(
+                    "{pid} (fixture (command)) {state} 1 {group} {group} 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 {start} 0\n"
+                ),
+            )
+            .unwrap();
+        }
+        let group = Pid::from_raw(100).unwrap();
+        let members = linux_group_snapshot(group, proc_root.path()).unwrap();
+        assert_eq!(members.len(), 2);
+        assert_eq!(members[0].pid, 101);
+        assert_eq!(members[0].start_identity, "11");
+        assert!(members[0].runnable);
+        assert_eq!(members[1].pid, 102);
+        assert_eq!(members[1].start_identity, "12");
+        assert!(!members[1].runnable);
+
+        // A process can disappear between enumerating and opening its stat file.
+        // That incomplete snapshot cannot prove that no descendants remain.
+        std::fs::create_dir(proc_root.path().join("103")).unwrap();
+        assert!(linux_group_snapshot(group, proc_root.path()).is_err());
+        // A malformed stat file also cannot prove quiescence.
+        std::fs::write(proc_root.path().join("103/stat"), b"invalid").unwrap();
+        assert!(linux_group_snapshot(group, proc_root.path()).is_err());
+        // A readable process in the middle of exit can have an unknown group.
+        std::fs::write(
+            proc_root.path().join("103/stat"),
+            b"103 (exiting) Z 1 -1 100 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 13 0\n",
+        )
+        .unwrap();
+        assert!(linux_group_snapshot(group, proc_root.path()).is_err());
+    }
+
     #[test]
     fn stopped_child_is_not_reported_as_exited() {
         use super::*;
