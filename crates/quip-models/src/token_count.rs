@@ -5,6 +5,31 @@ use serde::{
 };
 use std::fmt;
 
+pub(crate) fn decode_llama_count(bytes: &[u8]) -> Result<TokenCount> {
+    #[derive(Deserialize)]
+    struct InputTokens {
+        object: String,
+        input_tokens: u64,
+        error: Option<IgnoredAny>,
+    }
+    let response: InputTokens = serde_json::from_slice(bytes)
+        .map_err(|_| ModelError::new(ErrorKind::Protocol, "invalid llama.cpp input token count"))?;
+    if response.object != "response.input_tokens"
+        || response.input_tokens == 0
+        || response.error.is_some()
+    {
+        return Err(ModelError::new(
+            ErrorKind::Protocol,
+            "inconsistent llama.cpp input token count",
+        ));
+    }
+    Ok(TokenCount {
+        input_tokens: response.input_tokens,
+        backend_max_model_len: None,
+        exactness: TokenCountExactness::BackendTextAndTools,
+    })
+}
+
 #[derive(Deserialize)]
 struct CountResponse {
     count: u64,

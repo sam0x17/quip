@@ -92,6 +92,10 @@ pub trait Journal: Send + Sync {
 /// queue until the current model operation settles. Rejections are journaled.
 pub trait InferenceGate: Send + Sync {
     fn acquire(&self) -> Result<Box<dyn Send>, String>;
+    /// Recheck host conditions after waiting for an inference slot.
+    fn check_dispatch(&self) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -374,6 +378,20 @@ impl Executor {
                 permit = self.admission.acquire() => permit.map_err(|_| ExecutorError::Invariant("model admission closed".into()))?,
             };
             let permit = (slot, inference_lease);
+            if let Some(gate) = &self.inference_gate {
+                let allowed = tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => {
+                        drop(permit);
+                        return self.pause(lease, "turn cancelled before model dispatch").await;
+                    }
+                    result = gate.check_dispatch() => result,
+                };
+                if let Err(reason) = allowed {
+                    drop(permit);
+                    return self.block(lease, reason).await;
+                }
+            }
             let mut recovered_capacity = false;
             let generation = loop {
                 let mut policy = self.policy;

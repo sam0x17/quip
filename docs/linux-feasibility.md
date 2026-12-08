@@ -1,6 +1,6 @@
 # Linux inference feasibility
 
-Milestone 0 source evaluation, December 8, 2026. **Linux inference is not qualified yet.** No model was downloaded or loaded, no GPU benchmark ran, and no host software or service was changed during this evaluation.
+The RTX 4090 profile is available through `quip setup --linux-candidate`. Hardware inference qualification is pending. The uncensored Q3_K_M weights and F16 projector have been downloaded and verified off-host. The shared training machine has run no Quip model benchmark.
 
 Use **llama.cpp as the first qualification candidate** on the shared RTX 4090 host. It has dedicated support for the exact Qwen4 architecture, matching-source GGUF families for both configured variants, and lazy loading of the large PLE embedding table. vLLM remains a possible alternative, but its current official NVIDIA recipe does not establish a 24 GiB configuration. This is a candidate choice, not release-backend selection.
 
@@ -44,7 +44,7 @@ The CUDA backend dynamically links the NVIDIA driver, CUDA runtime, cuBLAS, cuBL
 
 ### Candidate artifacts
 
-Use the paired Bartowski families for the first comparison so both variants have the same named quantization choices and F16 projectors. Exact filenames, immutable revisions, lengths, and Hugging Face LFS SHA-256 values are in [the evidence manifest](../fixtures/backends/linux-candidates.json). The digests have been obtained from provider metadata; the files themselves have not been downloaded or hashed locally.
+Use the paired Bartowski families for the first comparison so both variants have the same named quantization choices and F16 projectors. Exact filenames, immutable revisions, lengths, and Hugging Face LFS SHA-256 values are in [the evidence manifest](../fixtures/backends/linux-candidates.json). A complete off-host download of the uncensored Q3_K_M and F16 pair matched both pinned SHA-256 values. The standard variant still needs the same check.
 
 | Variant | Repository revision | Q3_K_M disk bytes | Q4_K_M disk bytes | F16 projector bytes |
 | --- | --- | ---: | ---: | ---: |
@@ -91,18 +91,26 @@ The existing Lightpanda pin has a Linux x86_64 binary:
 - GitHub-reported SHA-256: `955491863b0eec8c92a2093697205d331a8944174965ba3f772c67492e3a4d16`.
 - [Release and asset](https://github.com/lightpanda-io/browser/releases/tag/1.0.7).
 
-This proves an appropriate published artifact exists. Its actual download checksum, stdio MCP behavior, all 13 tools, and resource limits still need the planned Linux smoke tests.
+The downloaded release matched this digest. In Linux x86_64 emulation the browser initialized stdio MCP, exposed all 13 tools and read a loopback page with external networking disabled.
 
-The host probe found Ubuntu 26.04.1 LTS, NVIDIA driver `595.91.07`, Python 3.14.4, and Docker on PATH. `vllm`, `llama-server`, `uv`, and `nvcc` were not found on PATH; this is not an exhaustive inventory of private environments. The root filesystem reported about 769 GiB free. The shared host has the system driver and ordinary Docker runtimes. The GPU test still needs a private user-space CUDA environment.
+The host probe found Ubuntu 26.04.1 LTS, NVIDIA driver `595.91.07`, Python 3.14.4, and Docker on PATH. `vllm`, `llama-server`, `uv`, and `nvcc` were not found on PATH; this is not an exhaustive inventory of private environments. The root filesystem reported about 769 GiB free. The shared host has the system driver and ordinary Docker runtimes. Quip can now provision the pinned user-space CUDA dependencies privately. The host supplies the NVIDIA driver and ordinary system libraries, including OpenMP and OpenSSL.
+
+## Managed candidate
+
+Setup checks for x86_64 Linux, at least 60 GiB of visible system RAM, and an RTX 4090 with compute capability 8.9, at least 24,000 MiB of VRAM and driver 570.124.06 or newer. It provisions the pinned server and CUDA libraries without changing the host driver. It verifies the Q3_K_M weights and F16 projector before activating the user service. `quip model download qwen4-standard` prepares the other variant. Both use the configured model directory and per-model overrides. The default directory is `~/.quip/models/<model>`.
+
+The daemon starts an authenticated loopback router with a single inference slot. The first request loads the model. The initial profile uses an 8,192-token context, 1,024 output tokens, lazy PLE and a 900-second idle timeout. Zero disables idle sleep. At dispatch Quip checks the selected GPU for other compute processes and requires at least 16 GiB of available system RAM. Other applications can acquire the GPU after this check.
+
+Quip sends the same chat body to the server's native input-token count and streaming completion routes. An x86_64 CPU fixture using the uncensored candidate's embedded template returned the same count through both routes for high, off, low and xhigh reasoning. It used a small model with a different vocabulary. The Qwen4 GGUF still needs real inference, vision, tool-call and native control-token checks.
 
 ## Remaining milestone-0 gates
 
 1. Wait for an idle or explicitly coordinated GPU window. Recheck training activity and reserve/document CPU, system RAM, VRAM, disk, and download headroom. The observation above supplies no resource lease.
 2. Stage the verified upstream server with its CUDA 12 and NCCL 2 dependencies in a task-owned environment. Verify the backend can load the host driver. If a source build is needed, reuse the existing pinned SM89 build directory with bounded compiler concurrency.
-3. Download one candidate plus its matching projector with rate limits and digest verification. Probe the uncensored default first; qualify the standard variant separately. Avoid fetching every quantization at once.
+3. Transfer the verified uncensored files into a private location on the qualification host. Run the local model verifier there. Qualify the standard variant in a separate run.
 4. Start a task-owned loopback server, MTP off, one inference slot, lazy PLE enabled, and a small context. Measure resident VRAM, host RSS/page-cache behavior, disk traffic, startup and reload, then raise context only when the measured resource contract permits it.
 5. Exercise reasoning controls, streaming text/tool calls, a full tool-result round trip, the rendering edge cases above, and image comprehension. HTTP 200 or parser unit tests alone do not pass this gate.
 6. Compare Q3_K_M and Q4_K_M on the same coding/tool fixtures when capacity permits. Choose the best measured quality/performance profile, with a pinned effective context and output limit. Keep both variants and the Mac's current profile.
-7. Record cancellation, memory/admission failures, idle unload/reload, and cleanup of only task-owned resources. Run the Linux Lightpanda smoke tests. Mark the runtime catalog entry qualified only after these results exist.
+7. Record cancellation, memory/admission failures, idle unload/reload, and cleanup of only task-owned resources. Exercise Lightpanda with the managed service on the host. Mark the runtime catalog entry qualified only after these results exist.
 
 Until then, portable runtime work and Mac integration may proceed, but the complete release cannot claim managed Linux inference is ready.

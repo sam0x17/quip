@@ -1,0 +1,259 @@
+use super::*;
+use std::{
+    fs::Permissions,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
+};
+
+fn directory(path: &Path) -> PathBuf {
+    fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+    path.to_path_buf()
+}
+
+fn fixture(root: &Path) -> LlamaConfig {
+    let libraries = directory(&root.join("runtime"));
+    let state = directory(&root.join("state"));
+    let model = directory(&root.join("models # with spaces"));
+    let weights = model.join("model.Q3_K_M.gguf");
+    let projector = model.join("projector.gguf");
+    // Minimal metadata containers. The native router can discover them without
+    // being able to execute a model request.
+    let header = b"GGUF\x03\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+    fs::write(&weights, header).unwrap();
+    fs::write(&projector, header).unwrap();
+    LlamaConfig {
+        executable: libraries.join("llama-server"),
+        library_directory: libraries,
+        weights,
+        projector,
+        model_id: "local-qwen4".into(),
+        context_tokens: 4096,
+        output_tokens: 256,
+        idle_timeout_seconds: 60,
+        working_directory: directory(&state.join("generation-1")),
+    }
+}
+
+fn private_temp() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap()
+}
+
+#[test]
+fn staged_preset_is_private_and_does_not_map_download_paths_into_ini() {
+    let root = private_temp();
+    let mut config = fixture(root.path());
+    fs::write(&config.executable, []).unwrap();
+    config.idle_timeout_seconds = 0;
+    let device = "GPU-00000001-2345-6789-abcd-ef0123456789";
+    let (command, key) = config.prepare(Some(device)).unwrap();
+    assert_eq!(key.len(), 64);
+    let root = &config.working_directory;
+    let preset = fs::read_to_string(root.join("models.ini")).unwrap();
+    assert!(preset.contains("[local-qwen4]\nmodel = weights/model.Q3_K_M.gguf\n"));
+    assert!(preset.contains("sleep-idle-seconds = -1\n"));
+    assert!(preset.contains("device = CUDA0\n"));
+    assert!(preset.contains("lazy-mode = auto\n"));
+    assert!(preset.contains("spec-type = none\n"));
+    assert_eq!(
+        root.join("weights/model.Q3_K_M.gguf")
+            .canonicalize()
+            .unwrap(),
+        config.weights.canonicalize().unwrap()
+    );
+    for file in ["models.ini", "api-key"] {
+        assert_eq!(root.join(file).metadata().unwrap().mode() & 0o777, 0o600);
+    }
+    assert!(!root.join("llama.log").exists());
+    assert!(!format!("{command:?}").contains(&key));
+    let state = root.parent().unwrap();
+    assert!(matches!(
+        engine_lease(state),
+        Err(LlamaError::PreviousEngineAlive)
+    ));
+    drop(command);
+    assert!(engine_lease(state).is_ok());
+}
+
+#[test]
+fn busy_or_ambiguous_router_status_never_authorizes_shutdown() {
+    let active = b"llamacpp:requests_processing 1\nllamacpp:requests_deferred 0\n";
+    let queued = b"llamacpp:requests_processing 0\nllamacpp:requests_deferred 1\n";
+    let idle = b"llamacpp:requests_processing 0\nllamacpp:requests_deferred 0\n";
+    assert!(!metrics_idle(active).unwrap());
+    assert!(!metrics_idle(queued).unwrap());
+    assert!(metrics_idle(idle).unwrap());
+    assert!(metrics_idle(b"llamacpp:requests_processing 0\n").is_err());
+    assert!(metrics_idle(&[&idle[..], &idle[..]].concat()).is_err());
+    assert!(model_state(br#"{"data":[]}"#, "local-qwen4").is_err());
+    assert!(
+        model_state(
+            br#"{"data":[{"id":"foreign","status":{"value":"unloaded"}}]}"#,
+            "local-qwen4"
+        )
+        .is_err()
+    );
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+
+    #[test]
+    fn router_fixture_child() {
+        let Ok(port) = std::env::var("QUIP_TEST_LLAMA_FIXTURE_PORT") else {
+            return;
+        };
+        let listener = TcpListener::bind(format!("127.0.0.1:{port}")).unwrap();
+        let key = fs::read_to_string("api-key").unwrap();
+        let expected = format!("Bearer {}", key.trim_end());
+        let mut initializing = true;
+        for incoming in listener.incoming() {
+            let mut incoming = incoming.unwrap();
+            let mut request = BufReader::new(&incoming);
+            let mut line = String::new();
+            request.read_line(&mut line).unwrap();
+            let path = line.split_whitespace().nth(1).unwrap_or("").to_owned();
+            let mut authorized = false;
+            loop {
+                line.clear();
+                if request.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("authorization")
+                {
+                    authorized = value.trim() == expected;
+                }
+            }
+            let (status, body) = if !authorized {
+                ("401 Unauthorized", "{}".to_owned())
+            } else if path == "/v1/models" && initializing {
+                initializing = false;
+                ("503 Service Unavailable", "{}".to_owned())
+            } else if path == "/v1/models" {
+                let state = fs::read_to_string("model-state").unwrap_or_else(|_| "unloaded".into());
+                (
+                    "200 OK",
+                    serde_json::json!({"data": [{"id": "local-qwen4", "status": {"value": state}}]}).to_string(),
+                )
+            } else if path == "/metrics?model=local-qwen4&autoload=false" {
+                ("200 OK", fs::read_to_string("metrics").unwrap())
+            } else {
+                ("404 Not Found", "{}".into())
+            };
+            write!(
+                incoming,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn ownership_admission_and_busy_stop_are_enforced_by_the_router() {
+        let root = private_temp();
+        let config = fixture(root.path());
+        let generation = config.working_directory.clone();
+        let runner = std::env::current_exe().unwrap();
+        let wrapper = format!(
+            "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do\n\
+             if [ \"$1\" = --port ]; then export QUIP_TEST_LLAMA_FIXTURE_PORT=\"$2\"; fi\n\
+             shift\ndone\nexec '{}' --exact engine::llama::tests::linux::router_fixture_child\n",
+            runner.to_str().unwrap().replace('\'', "'\\''")
+        );
+        fs::write(&config.executable, wrapper).unwrap();
+        fs::set_permissions(&config.executable, Permissions::from_mode(0o700)).unwrap();
+
+        let foreign = Arc::new(AtomicBool::new(false));
+        let flag = foreign.clone();
+        let mut engine = LlamaEngine::launch(
+            config,
+            None,
+            Arc::new(move |_| {
+                if flag.load(Ordering::Acquire) {
+                    Err("foreign job".into())
+                } else {
+                    Ok(())
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let address = engine.control.address;
+        assert!(owns_listener(engine.pid(), address).unwrap());
+        assert!(!owns_listener(std::process::id(), address).unwrap());
+        assert!(matches!(
+            engine_lease(generation.parent().unwrap()),
+            Err(LlamaError::PreviousEngineAlive)
+        ));
+        let gate = engine.gate();
+        let lease = gate.acquire().unwrap();
+        assert!(matches!(engine.prepare_stop().await, Err(LlamaError::Busy)));
+        assert!(matches!(engine.stop(true).await, Err(LlamaError::Busy)));
+
+        foreign.store(true, Ordering::Release);
+        assert_eq!(
+            gate.check_dispatch().await.err().as_deref(),
+            Some("foreign job")
+        );
+        foreign.store(false, Ordering::Release);
+        assert!(gate.check_dispatch().await.is_ok());
+        drop(lease);
+        fs::write(generation.join("model-state"), "loading").unwrap();
+        assert!(matches!(engine.prepare_stop().await, Err(LlamaError::Busy)));
+        fs::write(generation.join("model-state"), "loaded").unwrap();
+        fs::write(
+            generation.join("metrics"),
+            "llamacpp:requests_processing 0\nllamacpp:requests_deferred 1\n",
+        )
+        .unwrap();
+        assert!(matches!(engine.prepare_stop().await, Err(LlamaError::Busy)));
+        fs::write(generation.join("model-state"), "sleeping").unwrap();
+        let permit = engine.prepare_stop().await.unwrap();
+        assert!(gate.acquire().is_err());
+        engine.stop_prepared(permit).await.unwrap();
+        assert!(gate.acquire().is_err());
+        assert!(engine_lease(generation.parent().unwrap()).is_ok());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an extracted pinned native llama-server and its system libraries"]
+    async fn pinned_router_boots_without_loading_or_exposing_model_requests() {
+        let artifact = PathBuf::from(std::env::var_os("QUIP_TEST_LLAMA_APP").unwrap());
+        let root = private_temp();
+        let config = fixture(root.path());
+        fs::copy(artifact.join("llama-server"), &config.executable).unwrap();
+        for file in fs::read_dir(artifact).unwrap() {
+            let file = file.unwrap();
+            if file.file_name().to_string_lossy().starts_with("lib") {
+                symlink(file.path(), config.library_directory.join(file.file_name())).unwrap();
+            }
+        }
+        let mut engine = LlamaEngine::launch(config, None, Arc::new(|_| Ok(())))
+            .await
+            .unwrap();
+        let address = engine.control.address;
+        let response = engine
+            .control
+            .client
+            .get(format!("http://{address}/v1/models"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(matches!(
+            engine.control.model_state("local-qwen4").await.unwrap(),
+            ModelState::Unloaded
+        ));
+        let gate = engine.gate();
+        let lease = gate.acquire().unwrap();
+        assert!(gate.check_dispatch().await.is_ok());
+        drop(lease);
+        engine.stop(false).await.unwrap();
+        assert!(engine_lease(generation.parent().unwrap()).is_ok());
+    }
+}

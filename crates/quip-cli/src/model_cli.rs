@@ -1,29 +1,43 @@
 use crate::asset_download::{self, ProgressDisplay};
 use clap::{Args, Subcommand, builder::PossibleValuesParser};
-use quip_models::catalog::{
-    CatalogEntry, DEFAULT_MODEL_ID, MODEL_CATALOG, catalog_entry, mac_download_manifest,
-};
+#[cfg(target_os = "linux")]
+pub(crate) use quip_models::catalog::linux_download_manifest as platform_manifest;
+#[cfg(not(target_os = "linux"))]
+pub(crate) use quip_models::catalog::mac_download_manifest as platform_manifest;
+use quip_models::catalog::{CatalogEntry, DEFAULT_MODEL_ID, MODEL_CATALOG, catalog_entry};
 use quip_models::download::{DownloadCancellation, DownloadError};
-use quip_runtime::{
-    engine::omlx,
-    settings::{SettingsError, SettingsStore},
-};
+#[cfg(target_os = "linux")]
+pub(crate) use quip_runtime::engine::llama_weights as platform_weights;
+#[cfg(not(target_os = "linux"))]
+pub(crate) use quip_runtime::engine::omlx as platform_weights;
+use quip_runtime::settings::{SettingsError, SettingsStore};
 use std::{
     fs, io,
     path::{Path, PathBuf},
 };
 
+pub(crate) fn model_name(entry: &CatalogEntry) -> &'static str {
+    if cfg!(target_os = "linux") {
+        match entry.variant {
+            quip_models::catalog::ModelVariant::Abliterated => "Qwen4 35B A3B Uncensored (Q3_K_M)",
+            quip_models::catalog::ModelVariant::Standard => "Qwen4 35B A3B Standard (Q3_K_M)",
+        }
+    } else {
+        entry.name
+    }
+}
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Subcommand)]
 pub(crate) enum ModelAction {
-    /// Download a pinned Mac model into its private storage directory.
+    /// Download a pinned model for this platform into its private storage directory.
     Download(ModelDownload),
 }
 
 #[derive(Args)]
 pub(crate) struct ModelDownload {
-    /// Mac model variant to download. Defaults to qwen4-abliterated.
+    /// Model variant to download. Defaults to qwen4-abliterated.
     #[arg(value_parser = PossibleValuesParser::new(MODEL_CATALOG.map(|entry| entry.id)))]
     model: Option<String>,
     /// Select the model by name instead of the positional argument.
@@ -42,8 +56,8 @@ pub(crate) async fn run(config: &Path, action: &ModelAction) -> Result<()> {
         .as_deref()
         .or(args.model_flag.as_deref())
         .unwrap_or(DEFAULT_MODEL_ID);
-    let model = catalog_entry(id).ok_or("unknown Mac model variant")?;
-    let manifest = mac_download_manifest(model)?;
+    let model = catalog_entry(id).ok_or("unknown model variant")?;
+    let manifest = platform_manifest(model)?;
     let config = absolute(config)?;
     let store = SettingsStore::open(&config)?;
     let _download_lock = match store.lock_model_download(model.id) {
@@ -54,10 +68,11 @@ pub(crate) async fn run(config: &Path, action: &ModelAction) -> Result<()> {
         Err(error) => return Err(error.into()),
     };
     let destination = destination(&store, &config, model, args.destination.as_deref())?;
-    if omlx::verified_model_path(&config, model.id, &destination).is_err() {
+    if platform_weights::verified_model_path(&config, model.id, &destination).is_err() {
         let token = DownloadCancellation::new();
         let operation = async {
-            asset_download::run_cancellable(&manifest, &destination, model.name, &token).await?;
+            asset_download::run_cancellable(&manifest, &destination, model_name(model), &token)
+                .await?;
             verify_model(&config, model, &destination, manifest.total_bytes(), &token).await
         };
         tokio::pin!(operation);
@@ -102,7 +117,7 @@ fn destination(
         };
         check_model_destination(&settings, config, model.id, &selected)?;
 
-        let selected = match omlx::verified_model_path(config, model.id, &selected) {
+        let selected = match platform_weights::verified_model_path(config, model.id, &selected) {
             Ok(verified) => verified,
             Err(_) => asset_download::prepare_destination(&selected)?,
         };
@@ -135,17 +150,22 @@ pub(crate) async fn verify_model(
     total_bytes: u64,
     token: &DownloadCancellation,
 ) -> Result<PathBuf> {
-    eprintln!("Verifying {} in {}", model.name, directory.display());
+    eprintln!("Verifying {} in {}", model_name(model), directory.display());
     let config = config.to_path_buf();
     let model = model.id;
     let directory = directory.to_path_buf();
     let cancellation = token.clone();
     let verified = tokio::task::spawn_blocking(move || {
         let mut display = ProgressDisplay::new("Verify", total_bytes);
-        let result =
-            omlx::verify_model_for_setup(&config, model, &directory, &cancellation, |sample| {
+        let result = platform_weights::verify_model_for_setup(
+            &config,
+            model,
+            &directory,
+            &cancellation,
+            |sample| {
                 display.update(sample);
-            });
+            },
+        );
         display.finish(result.is_ok());
         result
     })
