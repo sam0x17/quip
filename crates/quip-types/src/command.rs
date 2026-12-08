@@ -59,6 +59,14 @@ pub enum Command {
         session_id: SessionId,
         branch_id: BranchId,
     },
+    /// Continue a goal on a branch where it has already supplied a native
+    /// user instruction. Only the goal scheduler may publish this command.
+    BeginGoalContinuation {
+        id: RunId,
+        goal_id: GoalId,
+        session_id: SessionId,
+        branch_id: BranchId,
+    },
     /// Append a user message and acquire its executor in one transaction.
     BeginTurn {
         id: RunId,

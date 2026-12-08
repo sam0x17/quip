@@ -1,6 +1,6 @@
 use crate::{
     ExecutionConfig,
-    execution::{Control, Supervisor, protocol, store_error},
+    execution::{Control, Supervisor, goals, protocol, store_error},
     journal::{Job, JournalHandle},
     lifecycle::{Admission, Lifecycle, LifecycleControl},
     live::LivePreviews,
@@ -181,6 +181,9 @@ async fn serve_inner(
             })
         });
         let mut supervisor = options.execution.take().map(|config| Supervisor::new(config, &paths, journal.clone())).transpose()?;
+        if let Some(supervisor) = &mut supervisor {
+            supervisor.recover_goals().await?;
+        }
         let blobs = Arc::new(BlobStore::open(paths.state.join("blobs")).map_err(|error| RuntimeError::State(error.to_string()))?);
         let blob_admission = Arc::new(tokio::sync::Semaphore::new(4));
         let (control_sender, mut controls) = mpsc::channel::<Control>(64);
@@ -201,6 +204,11 @@ async fn serve_inner(
         tokio::pin!(shutdown);
         let loop_result = loop {
             lifecycle.advance(&journal, supervisor.as_ref()).await;
+            let goal_deadline = if admission.is_open() {
+                supervisor.as_ref().and_then(Supervisor::goal_deadline)
+            } else {
+                None
+            };
             tokio::select! {
                 () = &mut shutdown => break Ok(()),
                 Some(control) = lifecycle_controls.recv() => {
@@ -212,6 +220,12 @@ async fn serve_inner(
                     }
                 },
                 () = admission.changed() => {},
+                () = goals::wait_for_deadline(goal_deadline), if goal_deadline.is_some() => {
+                    if !admission.is_open() { continue; }
+                    if let Err(error) = supervisor.as_mut().expect("scheduled supervisor").schedule_goals().await {
+                        break Err(error);
+                    }
+                },
                 Some(control) = controls.recv(), if supervisor.is_some() => {
                     if !admission.is_open() && !matches!(control.action, ClientAction::CancelTurn(_)) {
                         let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "daemon admission is closed for shutdown")));
@@ -303,6 +317,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             ClientAction::Execute(_)
                 | ClientAction::StartTurn(_)
                 | ClientAction::ResumeTurn(_)
+                | ClientAction::GoalCommand(_)
                 | ClientAction::StoreTextBlob { .. }
         ) {
             admission.enter().map(Some)
@@ -428,6 +443,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 ClientAction::StartTurn(_)
                     | ClientAction::ResumeTurn(_)
                     | ClientAction::CancelTurn(_)
+                    | ClientAction::GoalCommand(_)
             ) {
                 if let Some(control) = &control {
                     match control.try_send(Control {
@@ -457,9 +473,11 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 ))
             } else {
                 let activity = activity.as_mut().expect("admitted journal job").take();
+                let blobs = blobs.clone();
                 match journal.0.try_send(Box::new(move |store| {
                     let _activity = activity;
-                    let _ = reply.send(dispatch(store, request.action).map_err(store_error));
+                    let _ =
+                        reply.send(dispatch(store, &blobs, request.action).map_err(store_error));
                 })) {
                     Ok(()) => response.await.map_err(|_| RuntimeError::WorkerStopped)?,
                     Err(mpsc::error::TrySendError::Full(_)) => Err(protocol(
@@ -501,6 +519,7 @@ fn actor_command(action: &ClientAction) -> bool {
         &request.command,
         Command::BeginTurn { .. }
             | Command::BeginRun { .. }
+            | Command::BeginGoalContinuation { .. }
             | Command::ResumeRun { .. }
             | Command::RequestRunPause { .. }
             | Command::RequestRunStopPause { .. }
@@ -522,6 +541,7 @@ mod tests;
 
 fn dispatch(
     store: &mut Store,
+    blobs: &BlobStore,
     action: ClientAction,
 ) -> std::result::Result<ServerResult, quip_store::StoreError> {
     Ok(match action {
@@ -536,17 +556,32 @@ fn dispatch(
                     "begin_turn requires start_turn execution control".into(),
                 ));
             }
+            if matches!(command.command, Command::BeginGoalContinuation { .. }) {
+                return Err(quip_store::StoreError::Invalid(
+                    "goal continuation requires the goal scheduler".into(),
+                ));
+            }
             ServerResult::Command(Box::new(store.execute(&command, now_ms())?))
         }
         ClientAction::Lifecycle(_)
         | ClientAction::StartTurn(_)
         | ClientAction::ResumeTurn(_)
-        | ClientAction::CancelTurn(_) => {
+        | ClientAction::CancelTurn(_)
+        | ClientAction::GoalCommand(_) => {
             return Err(quip_store::StoreError::Invalid(
                 "execution control requires the supervisor".into(),
             ));
         }
         ClientAction::GetRun { run_id } => ServerResult::Run(store.get_run(run_id)?),
+        ClientAction::GetGoal {
+            session_id,
+            goal_id,
+        } => ServerResult::Goal(goals::get_goal(store, blobs, session_id, goal_id)?.map(Box::new)),
+        ClientAction::ListGoals {
+            session_id,
+            after,
+            limit,
+        } => ServerResult::Goals(store.list_goals(session_id, after, limit)?),
         ClientAction::GetActiveRun { session_id } => {
             ServerResult::ActiveRun(store.active_run(session_id)?)
         }

@@ -1,0 +1,326 @@
+use super::*;
+
+fn create(session_id: SessionId) -> GoalRequest {
+    GoalRequest {
+        id: CommandId::new(),
+        session_id,
+        command: GoalUserCommand::Create {
+            spec: GoalSpec {
+                objective: "Review the fixture and write a concise summary.".into(),
+                criteria: vec!["Cover the fixture's result.".into()],
+            },
+        },
+    }
+}
+
+async fn submit(client: &mut Client, request: &GoalRequest) -> GoalOperationOutcome {
+    let ServerResult::GoalCommand(outcome) =
+        ask(client, ClientAction::GoalCommand(Box::new(request.clone()))).await
+    else {
+        panic!("expected goal receipt");
+    };
+    outcome
+}
+
+async fn view(client: &mut Client, session_id: SessionId, id: GoalId) -> GoalView {
+    let ServerResult::Goal(Some(view)) = ask(
+        client,
+        ClientAction::GetGoal {
+            session_id,
+            goal_id: Some(id),
+        },
+    )
+    .await
+    else {
+        panic!("expected goal view");
+    };
+    *view
+}
+
+async fn await_status(
+    client: &mut Client,
+    session: SessionId,
+    goal: GoalId,
+    status: GoalStatusKind,
+) -> GoalView {
+    bounded(async {
+        loop {
+            let current = view(client, session, goal).await;
+            if current.record.checkpoint.status == status
+                && current.record.checkpoint.attempt.is_none()
+            {
+                break current;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+}
+
+async fn say(stream: &mut TcpStream, text: &str) {
+    reply(
+        stream,
+        &(delta(json!({"content": text}), json!("stop")) + "data: [DONE]\n\n"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn detached_goal_continues_after_restart_then_stalls_after_three_unchanged_turns() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (first_daemon, mut submitter) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut submitter).await;
+    let request_spec = create(session.id);
+    let goal = GoalId(request_spec.id.0);
+
+    let first = submit(&mut submitter, &request_spec).await;
+    drop(submitter);
+    let (mut first_call, body) = request(&listener).await;
+    assert!(body.to_string().contains("Cover the fixture's result."));
+    say(&mut first_call, "All done.").await;
+    let mut observer = Client::connect(&fixture.paths).await.unwrap();
+    let waiting = await_status(&mut observer, session.id, goal, GoalStatusKind::Waiting).await;
+    assert_eq!(waiting.work_items[0].consecutive_unchanged, 1);
+    assert_eq!(submit(&mut observer, &request_spec).await, first);
+    first_daemon.stop().await;
+
+    let (second_daemon, mut observer) = fixture.start(&endpoint).await;
+    let (mut second_call, _) = request(&listener).await;
+    say(&mut second_call, "The work is finished.").await;
+    let waiting = await_status(&mut observer, session.id, goal, GoalStatusKind::Waiting).await;
+    assert_eq!(waiting.work_items[0].consecutive_unchanged, 2);
+    let (mut third_call, _) = request(&listener).await;
+    say(&mut third_call, "That concludes the task.").await;
+    let blocked = await_status(&mut observer, session.id, goal, GoalStatusKind::Blocked).await;
+    assert_eq!(blocked.work_items[0].consecutive_unchanged, 3);
+    assert!(blocked.reason.unwrap().contains("NoProgress"));
+    assert!(
+        timeout(Duration::from_millis(80), listener.accept())
+            .await
+            .is_err()
+    );
+    second_daemon.stop().await;
+}
+
+#[tokio::test]
+async fn turn_abort_pauses_goal_and_restart_does_not_schedule_it() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (first_daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let request_spec = create(session.id);
+    let goal = GoalId(request_spec.id.0);
+    submit(&mut client, &request_spec).await;
+    let (call, _) = request(&listener).await;
+    let current = view(&mut client, session.id, goal).await;
+    let lease = current.record.checkpoint.attempt.unwrap().lease;
+    ask(
+        &mut client,
+        ClientAction::CancelTurn(Box::new(CommandRequest::new(Command::RequestRunPause {
+            lease,
+        }))),
+    )
+    .await;
+    drop(call);
+    let paused = await_status(&mut client, session.id, goal, GoalStatusKind::Paused).await;
+    assert!(paused.reason.as_deref().unwrap().contains("TurnAborted"));
+    first_daemon.stop().await;
+    let (second_daemon, mut client) = fixture.start(&endpoint).await;
+    assert_eq!(view(&mut client, session.id, goal).await, paused);
+    assert!(
+        timeout(Duration::from_millis(80), listener.accept())
+            .await
+            .is_err()
+    );
+    second_daemon.stop().await;
+}
+
+#[tokio::test]
+async fn restart_after_an_unsettled_tool_effect_blocks_the_goal_and_does_not_dispatch() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (mut daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let request_spec = create(session.id);
+    let goal = GoalId(request_spec.id.0);
+    submit(&mut client, &request_spec).await;
+    let (call, _) = request(&listener).await;
+    let current = view(&mut client, session.id, goal).await;
+    let lease = current.record.checkpoint.attempt.unwrap().lease;
+
+    // Drop the daemon supervisor before it can journal a provider result.
+    let task = daemon.task.take().unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    drop(daemon);
+    drop(call);
+    drop(client);
+    let guard = bounded(async {
+        loop {
+            if let Ok(guard) = quip_runtime::StateGuard::acquire(&fixture.paths) {
+                break guard;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    let mut store = quip_store::Store::open(fixture.paths.database()).unwrap();
+    let invocation = ToolInvocationId::new();
+    for command in [
+        Command::PrepareTool {
+            lease,
+            id: invocation,
+            call_id: "lost-tool".into(),
+            name: "write".into(),
+            arguments: json!({"path": "fixture", "content": "effect"}),
+            effect: EffectKind::Mutating,
+        },
+        Command::StartTool {
+            lease,
+            id: invocation,
+        },
+    ] {
+        store
+            .execute(&CommandRequest::new(command), quip_runtime::now_ms())
+            .unwrap();
+    }
+    drop(store);
+    drop(guard);
+
+    let (second_daemon, mut client) = fixture.start(&endpoint).await;
+    let blocked = await_status(&mut client, session.id, goal, GoalStatusKind::Blocked).await;
+    assert!(
+        blocked
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("UncertainEffect")
+    );
+    let ServerResult::Tool(tool) = ask(
+        &mut client,
+        ClientAction::GetTool {
+            tool_id: invocation,
+        },
+    )
+    .await
+    else {
+        panic!("expected tool");
+    };
+    assert_eq!(tool.state, ToolState::OutcomeUnknown);
+    assert!(
+        timeout(Duration::from_millis(80), listener.accept())
+            .await
+            .is_err()
+    );
+    let resume = GoalRequest {
+        id: CommandId::new(),
+        session_id: session.id,
+        command: GoalUserCommand::Resume {
+            target: GoalTarget {
+                id: goal,
+                revision: blocked.record.revision,
+            },
+            retry_item: None,
+        },
+    };
+    let rejected = client
+        .request(ClientAction::GoalCommand(Box::new(resume.clone())))
+        .await;
+    assert!(
+        matches!(rejected, Err(RuntimeError::Remote(error)) if error.code == ErrorCode::Conflict)
+    );
+    ask(
+        &mut client,
+        ClientAction::Execute(Box::new(CommandRequest::new(Command::ReconcileTool {
+            id: invocation,
+            outcome: ToolOutcome {
+                content: vec![ContentBlock::text(
+                    "Confirmed the interrupted write's result.",
+                )],
+                is_error: false,
+                structured_content: Value::Null,
+            },
+        }))),
+    )
+    .await;
+    submit(&mut client, &resume).await;
+    let (mut continued, _) = request(&listener).await;
+    say(&mut continued, &completion("Inspected the result.", &[])).await;
+    let done = await_status(&mut client, session.id, goal, GoalStatusKind::Complete).await;
+    assert_eq!(done.record.slot, GoalSlot::History);
+    second_daemon.stop().await;
+}
+
+fn completion(assessment: &str, checks: &[&str]) -> String {
+    format!(
+        "{assessment}\n```quip-goal\n{}\n```",
+        json!({"revision": 1, "criteria": {"1": {"assessment": assessment, "checks": checks}}})
+    )
+}
+
+#[tokio::test]
+async fn explicit_assessment_can_complete_a_goal_with_no_executable_check() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let request_spec = create(session.id);
+    let goal = GoalId(request_spec.id.0);
+    submit(&mut client, &request_spec).await;
+    let (mut call, _) = request(&listener).await;
+    say(
+        &mut call,
+        &completion("The summary states the fixture's result: 42.", &[]),
+    )
+    .await;
+    let done = await_status(&mut client, session.id, goal, GoalStatusKind::Complete).await;
+    assert_eq!(done.record.slot, GoalSlot::History);
+    assert!(
+        timeout(Duration::from_millis(80), listener.accept())
+            .await
+            .is_err()
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_file_change_keeps_work_moving_and_requires_a_real_verification_receipt() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let request_spec = create(session.id);
+    let goal = GoalId(request_spec.id.0);
+    submit(&mut client, &request_spec).await;
+    let (mut call, _) = request(&listener).await;
+    reply(
+        &mut call,
+        &tool(
+            "write-fixture",
+            "write",
+            json!({
+                "path": "summary.txt", "content": "The result was 42."
+            }),
+        ),
+    )
+    .await;
+    let (mut conclusion, _) = request(&listener).await;
+    say(&mut conclusion, &completion("Wrote the summary.", &[])).await;
+
+    let (mut followup, _) = request(&listener).await;
+    let continued = view(&mut client, session.id, goal).await;
+    assert_eq!(continued.work_items[0].consecutive_unchanged, 0);
+    assert_eq!(
+        fs::read_to_string(fixture.cwd.join("summary.txt")).unwrap(),
+        "The result was 42."
+    );
+    say(
+        &mut followup,
+        &completion("The tests passed.", &["cargo test"]),
+    )
+    .await;
+    let waiting = await_status(&mut client, session.id, goal, GoalStatusKind::Waiting).await;
+    assert_eq!(waiting.work_items[0].consecutive_unchanged, 1);
+    daemon.stop().await;
+}

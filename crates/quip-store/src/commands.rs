@@ -276,6 +276,22 @@ fn apply_with_waiting(
             now,
             false,
         )?)),
+        Command::BeginGoalContinuation {
+            id,
+            goal_id,
+            session_id,
+            branch_id,
+        } => {
+            goals::require_continuation(c, *goal_id, *session_id, *branch_id)?;
+            Ok(CommandResult::Run(begin_run(
+                c,
+                *id,
+                *session_id,
+                *branch_id,
+                now,
+                true,
+            )?))
+        }
         Command::RequestRunPause { lease } | Command::RequestRunStopPause { lease } => {
             let mut run = executing_run(c, *lease, true)?;
             run.pause_requested = true;

@@ -1,5 +1,7 @@
 //! Daemon-owned turn supervision. Clients only submit work and observe records.
 
+pub(crate) mod goals;
+
 use crate::{
     EnvironmentStore, LightpandaConfig, Result, RuntimeError, RuntimePaths, browser::Browsers,
     journal::JournalHandle, live::LivePreviews,
@@ -114,6 +116,12 @@ struct ActiveRun {
     lease: RunLease,
     cancellation: Cancellation,
     task: Id,
+    goal: Option<GoalId>,
+}
+
+struct PreparedExecution {
+    tool_context: ToolContext,
+    skill_paths: Option<SkillPaths>,
 }
 
 pub(crate) struct Supervisor {
@@ -126,6 +134,7 @@ pub(crate) struct Supervisor {
     preparation_admission: Arc<Semaphore>,
     browsers: Option<Browsers>,
     active: HashMap<RunId, ActiveRun>,
+    goal_wake_at: Option<TimestampMs>,
     tasks: JoinSet<(RunLease, std::result::Result<(), String>)>,
     pub(crate) previews: LivePreviews,
 }
@@ -157,6 +166,7 @@ impl Supervisor {
             config,
             journal,
             active: HashMap::new(),
+            goal_wake_at: None,
             tasks: JoinSet::new(),
             previews: LivePreviews::default(),
         })
@@ -240,8 +250,12 @@ impl Supervisor {
                 }
             }
         }
+        let goal = run.goal;
         self.active.remove(&id);
         self.previews.finish(lease);
+        if let Some(goal) = goal {
+            self.settle_goal(goal, lease).await?;
+        }
         Ok(())
     }
 
@@ -250,6 +264,7 @@ impl Supervisor {
             ClientAction::StartTurn(request) => self.start(*request, false).await,
             ClientAction::ResumeTurn(request) => self.start(*request, true).await,
             ClientAction::CancelTurn(request) => self.cancel(*request).await,
+            ClientAction::GoalCommand(request) => self.control_goal(*request).await,
             _ => Err(protocol(
                 ErrorCode::InvalidRequest,
                 "unsupported execution control",
@@ -313,6 +328,35 @@ impl Supervisor {
             .get_session(session_id)
             .await
             .map_err(store_error)?;
+        let prepared = self.prepare_execution(session)?;
+        let execution = self
+            .journal
+            .call(move |store| {
+                if store.active_goal(session_id)?.is_some() {
+                    return Err(quip_store::StoreError::Busy(
+                        "this chat has an active goal; use its goal controls".into(),
+                    ));
+                }
+                store.execute_with_disposition(&request, crate::now_ms())
+            })
+            .await
+            .map_err(store_error)?;
+        if execution.disposition == CommandDisposition::Applied {
+            let CommandResult::Run(run) = &execution.outcome.result else {
+                return Err(protocol(
+                    ErrorCode::Internal,
+                    "begin_turn did not return a run",
+                ));
+            };
+            self.spawn_execution(run, prepared, None);
+        }
+        Ok(ServerResult::Command(Box::new(execution.outcome)))
+    }
+
+    fn prepare_execution(
+        &self,
+        session: Session,
+    ) -> std::result::Result<PreparedExecution, ProtocolError> {
         let environment = session.environment.ok_or_else(|| {
             protocol(
                 ErrorCode::InvalidRequest,
@@ -355,93 +399,101 @@ impl Supervisor {
         tool_context
             .validate()
             .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()))?;
-        let execution = self
-            .journal
-            .execute_with_disposition(request)
-            .await
-            .map_err(store_error)?;
-        if execution.disposition == CommandDisposition::Applied {
-            let CommandResult::Run(run) = &execution.outcome.result else {
-                return Err(protocol(
-                    ErrorCode::Internal,
-                    "begin_turn did not return a run",
-                ));
-            };
-            let lease = run.lease();
-            let mut executor = Executor {
-                journal: self.journal.shared(),
-                provider: self.config.provider.clone(),
-                tools: self.tools.clone(),
-                blobs: self.blobs.clone(),
-                admission: self.admission.clone(),
-                tool_context,
-                policy: self.config.policy,
-                request_options: self.config.request_options.clone(),
-                base_system_prompt: self.config.base_system_prompt.clone(),
-                custom_system_prompt: self.config.custom_system_prompt.clone(),
-                observer: Some(self.previews.begin(lease)),
-                skill_catalog: None,
-                browser: self
-                    .browsers
-                    .as_mut()
-                    .map(|browsers| browsers.session(session_id)),
-            };
-            let settings = self.config.skill_settings.clone();
-            let limits = self.config.skill_limits.clone();
-            let preparation_admission = self.preparation_admission.clone();
-            let cancellation = Cancellation::new();
-            let token = cancellation.clone();
-            let task = self.tasks.spawn(async move {
-                let result = async {
-                    if let Some(paths) = skill_paths {
-                        match crate::preparation::readonly(
-                            preparation_admission,
-                            &token,
-                            move |cancelled| {
-                                skills::discover_with_cancellation(
-                                    &paths, &settings, &limits, cancelled,
-                                )
-                                .map_err(|error| error.to_string())
-                            },
-                        )
-                        .await
-                        {
-                            Ok(catalog) => executor.skill_catalog = catalog.map(Arc::new),
-                            Err(reason) => {
-                                executor
-                                    .journal
-                                    .execute_with_disposition(CommandRequest::new(
-                                        Command::SetRunState {
-                                            lease,
-                                            state: RunState::Blocked,
-                                            reason: Some(reason),
-                                        },
-                                    ))
-                                    .await
-                                    .map_err(|error| error.to_string())?;
-                                return Ok(());
-                            }
+        Ok(PreparedExecution {
+            tool_context,
+            skill_paths,
+        })
+    }
+
+    fn spawn_execution(
+        &mut self,
+        run: &Run,
+        prepared: PreparedExecution,
+        goal: Option<(GoalId, String)>,
+    ) {
+        let PreparedExecution {
+            tool_context,
+            skill_paths,
+        } = prepared;
+        let goal_id = goal.as_ref().map(|(id, _)| *id);
+        let lease = run.lease();
+        let mut executor = Executor {
+            journal: self.journal.shared(),
+            provider: self.config.provider.clone(),
+            tools: self.tools.clone(),
+            blobs: self.blobs.clone(),
+            admission: self.admission.clone(),
+            tool_context,
+            policy: self.config.policy,
+            request_options: self.config.request_options.clone(),
+            base_system_prompt: self.config.base_system_prompt.clone(),
+            custom_system_prompt: self.config.custom_system_prompt.clone(),
+            observer: Some(self.previews.begin(lease)),
+            skill_catalog: None,
+            browser: self
+                .browsers
+                .as_mut()
+                .map(|browsers| browsers.session(run.session_id)),
+        };
+        let settings = self.config.skill_settings.clone();
+        let limits = self.config.skill_limits.clone();
+        let preparation_admission = self.preparation_admission.clone();
+        let cancellation = Cancellation::new();
+        let token = cancellation.clone();
+        let task = self.tasks.spawn(async move {
+            let result = async {
+                if let Some(paths) = skill_paths {
+                    match crate::preparation::readonly(
+                        preparation_admission,
+                        &token,
+                        move |cancelled| {
+                            skills::discover_with_cancellation(
+                                &paths, &settings, &limits, cancelled,
+                            )
+                            .map_err(|error| error.to_string())
+                        },
+                    )
+                    .await
+                    {
+                        Ok(catalog) => executor.skill_catalog = catalog.map(Arc::new),
+                        Err(reason) => {
+                            executor
+                                .journal
+                                .execute_with_disposition(CommandRequest::new(
+                                    Command::SetRunState {
+                                        lease,
+                                        state: RunState::Blocked,
+                                        reason: Some(reason),
+                                    },
+                                ))
+                                .await
+                                .map_err(|error| error.to_string())?;
+                            return Ok(());
                         }
                     }
-                    executor
-                        .execute(lease, token)
-                        .await
-                        .map(|_| ())
-                        .map_err(|error| error.to_string())
                 }
-                .await;
-                (lease, result)
-            });
-            self.active.insert(
-                run.id,
-                ActiveRun {
-                    lease,
-                    cancellation,
-                    task: task.id(),
-                },
-            );
-        }
-        Ok(ServerResult::Command(Box::new(execution.outcome)))
+                executor
+                    .execute_with_goal_prompt(
+                        lease,
+                        token,
+                        goal.as_ref().map(|(_, prompt)| prompt.as_str()),
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+            }
+            .await;
+            (lease, result)
+        });
+        self.active.insert(
+            run.id,
+            ActiveRun {
+                lease,
+                cancellation,
+                task: task.id(),
+                goal: goal_id,
+            },
+        );
     }
 
     async fn cancel(
