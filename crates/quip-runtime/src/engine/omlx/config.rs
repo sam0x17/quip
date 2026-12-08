@@ -74,7 +74,7 @@ impl OmlxConfig {
     /// The caller verifies the catalog revision's weights before staging. The
     /// instance directories point to those weights without modifying them.
     pub fn stage(&self, base: &Path, host_memory_bytes: u64) -> Result<PreparedOmlx, OmlxError> {
-        self.stage_with_cache(base, host_memory_bytes, None)
+        self.stage_with_cache(base, host_memory_bytes, None, false)
     }
 
     pub(super) fn stage_with_cache(
@@ -82,6 +82,7 @@ impl OmlxConfig {
         base: &Path,
         host_memory_bytes: u64,
         cache: Option<&Path>,
+        qwen4_ple_ssd_offload: bool,
     ) -> Result<PreparedOmlx, OmlxError> {
         let model = catalog_entry(&self.model_id).ok_or(OmlxError::Invalid(
             "unknown oMLX model from the Qwen catalog",
@@ -181,7 +182,7 @@ impl OmlxConfig {
                         "repetition_penalty": 1.0,
                         "mtp_enabled": profile.mtp_enabled,
                         "mtp_adaptive_max_depth": 3,
-                        "qwen4_ple_ssd_offload": false,
+                        "qwen4_ple_ssd_offload": qwen4_ple_ssd_offload,
                         "turboquant_kv_enabled": false,
                         "chat_template_kwargs": {"reasoning_effort": reasoning.as_str()},
                     }),
@@ -394,9 +395,28 @@ mod tests {
             assert_eq!(slot["max_context_window"], 1_048_576);
             assert_eq!(slot["max_tokens"], 32_768);
             assert_eq!(slot["mtp_enabled"], false);
+            assert_eq!(slot["qwen4_ple_ssd_offload"], false);
             assert_eq!(slot["chat_template_kwargs"]["reasoning_effort"], "high");
         }
         assert_eq!(fs::read(weights.join("config.json")).unwrap(), b"{}\n");
+    }
+
+    #[test]
+    fn stages_ple_offload_for_each_instance_when_enabled() {
+        let root = tempfile::tempdir().unwrap();
+        let state = private_state(root.path());
+        let mut config = fixture(root.path());
+        config.instances = NonZeroU32::new(2).unwrap();
+        let prepared = config
+            .stage_with_cache(&state.join("offload"), 256 * GIB, None, true)
+            .unwrap();
+        let settings = read_json(prepared.base.join("model_settings.json"));
+        let models = settings["models"].as_object().unwrap();
+        assert_eq!(models.len(), 2);
+        for model in models.values() {
+            assert_eq!(model["qwen4_ple_ssd_offload"], true);
+            assert_eq!(model["max_context_window"], 1_048_576);
+        }
     }
 
     #[test]

@@ -216,6 +216,17 @@ chooses that model for activation. A rerun uses the saved model and verifies
 existing files. If the default model directory is absent, setup looks for the
 same pinned model in qwen-pi and can reuse it from its original location.
 
+To reduce unified memory use, run `quip settings edit` and set
+`qwen4_ple_ssd_offload = true` under `[execution]` for managed oMLX. After the
+daemon restarts, oMLX reads the Qwen4 PLE embedding rows from the existing model
+files. This keeps the 8-bit weights and can slow generation. The memory guard
+still checks each request.
+
+On a 128 GiB M5 Max, the offloaded abliterated model completed a synthetic
+1,014,927-token prompt in 789.7 seconds. Its footprint after a short turn
+was 37.04 GiB and peaked at 81.69 GiB during the long request. With other apps
+running on the same Mac, the in-memory profile hit its prefill memory limit.
+
 On Apple Silicon, run `quip model download qwen4-standard` or
 `quip model download qwen4-abliterated`. With no model argument, Quip picks the
 abliterated variant. Each takes about 62 GB and goes into its own directory under
