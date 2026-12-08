@@ -154,11 +154,7 @@ pub(super) fn call_details(name: &str, args: &serde_json::Value) -> (String, Str
                 (start, Some(count)) => {
                     let start = start.unwrap_or(1);
                     let end = start.saturating_add(count.saturating_sub(1));
-                    if start == end {
-                        format!(":{start}")
-                    } else {
-                        format!(":{start}-{end}")
-                    }
+                    format!(":{start}-{end}")
                 }
             };
             let blob_id = args

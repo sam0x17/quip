@@ -332,21 +332,10 @@ impl Entry {
             }
             EntryKind::Assistant | EntryKind::Diagnostic => {
                 let mut needs_spacer = true;
-                let mut sections = self.sections.iter().enumerate().peekable();
-                while let Some((index, section)) = sections.next() {
+                let mut sections = self.sections.iter().peekable();
+                while let Some(section) = sections.next() {
                     match &section.kind {
-                        Kind::Tool(call) => {
-                            render_tool(
-                                rows,
-                                width,
-                                &section.title,
-                                call,
-                                &section.body,
-                                result(index),
-                                tools,
-                            );
-                            needs_spacer = false;
-                        }
+                        Kind::Tool(_) => {}
                         Kind::Reasoning => {
                             let mut paragraphs: Vec<_> = Some(section.body.trim())
                                 .filter(|body| !body.is_empty())
@@ -354,9 +343,9 @@ impl Entry {
                                 .collect();
                             while sections
                                 .peek()
-                                .is_some_and(|(_, next)| matches!(next.kind, Kind::Reasoning))
+                                .is_some_and(|next| matches!(next.kind, Kind::Reasoning))
                             {
-                                if let Some((_, next)) = sections.next() {
+                                if let Some(next) = sections.next() {
                                     let body = next.body.trim();
                                     if !body.is_empty() {
                                         paragraphs.push(body);
@@ -426,6 +415,21 @@ impl Entry {
                                 rows.padded(&section.body, width, style, base, true);
                             }
                         }
+                    }
+                }
+                // Pi renders the assistant's whole message before its tool cards,
+                // even when the provider interleaves calls and text in one response.
+                for (index, section) in self.sections.iter().enumerate() {
+                    if let Kind::Tool(call) = &section.kind {
+                        render_tool(
+                            rows,
+                            width,
+                            &section.title,
+                            call,
+                            &section.body,
+                            result(index),
+                            tools,
+                        );
                     }
                 }
             }
