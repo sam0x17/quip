@@ -29,6 +29,41 @@ Keep `Cargo.lock` checked in. Dependency updates must pass on both compilers;
 raising the MSRV requires an explicit change to the workspace metadata, CI,
 and this document.
 
+## Development turns
+
+Build the CLI with `cargo build -p strapon --locked`. The foreground daemon can
+use an existing Qwen-compatible endpoint without installing or controlling its
+backend. Use separate development state and config directories:
+
+```sh
+export STRAPON_HOME="$(mktemp -d /tmp/strapon-dev.XXXXXX)"
+export STRAPON_CONFIG_HOME="$STRAPON_HOME/config"
+target/debug/strapon daemon run \
+  --endpoint http://127.0.0.1:8000/v1/chat/completions \
+  --tokenizer-endpoint http://127.0.0.1:8000/v1/tokenize
+```
+
+If authentication is required, add `--auth-env VARIABLE_NAME`; the value is read
+from that environment variable and never passed in command arguments. Omitting
+`--endpoint` keeps the daemon in journal-only mode. The tokenizer URL is optional
+and must match the backend's rendered chat template; without it, context sizing
+uses the labeled conservative estimate.
+
+In another terminal with the same two directory variables, run `strapon session
+new --cwd /absolute/project/path`, followed by `strapon session prompt SESSION_ID
+'task text'`. Use the built binary's path if it is not on PATH. The prompt command
+prints a receipt and disconnects; the daemon continues inference and tool work.
+`run show RUN_ID`, `run list`, and `session history SESSION_ID` inspect progress.
+`session append` only appends history and does not start inference.
+
+`run cancel RUN_ID` journals a pause request, then signals execution. Its receipt
+does not claim that cleanup has already finished. `run resume RUN_ID` acquires a
+new execution epoch after the previous actor retires; uncertain tool effects must
+be reconciled first. These commands accept an explicit `--epoch` when a caller
+needs to reject state changes since an earlier observation. Automatic goal
+continuation, interactive streaming display, and managed services remain later
+milestones.
+
 ## Feature boundaries
 
 Run these commands separately from a workspace build. Workspace feature

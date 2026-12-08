@@ -3,6 +3,9 @@
 mod sdk;
 pub use sdk::*;
 
+#[cfg(feature = "skills")]
+pub mod skills;
+
 #[cfg(feature = "native")]
 pub mod native;
 #[cfg(feature = "native")]

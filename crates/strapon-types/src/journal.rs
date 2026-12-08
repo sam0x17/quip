@@ -67,6 +67,13 @@ pub struct Run {
     pub epoch: u64,
     pub state: RunState,
     pub reason: Option<String>,
+    /// Durable user intent; execution cleanup fences the epoch separately.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pause_requested: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl Run {
@@ -114,6 +121,24 @@ pub struct ToolOutcome {
     pub structured_content: Value,
 }
 
+impl ToolOutcome {
+    /// Machine-readable evidence remains on the outcome, outside model context.
+    pub fn message(&self, call_id: String) -> Message {
+        let mut content = Vec::new();
+        if self.is_error {
+            content.push(ContentBlock::text("Tool reported an error:\n"));
+        }
+        content.extend(self.content.clone());
+        Message {
+            role: Role::Tool,
+            content,
+            tool_call_id: Some(call_id),
+            model: None,
+            usage: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolInvocation {
     pub id: ToolInvocationId,
@@ -126,6 +151,9 @@ pub struct ToolInvocation {
     pub state: ToolState,
     pub process: Option<ProcessIdentity>,
     pub outcome: Option<ToolOutcome>,
+    /// The atomically appended conversation result, if one has been recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_node_id: Option<NodeId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

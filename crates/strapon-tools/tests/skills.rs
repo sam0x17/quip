@@ -1,0 +1,586 @@
+#![cfg(feature = "skills")]
+
+use std::{
+    fs,
+    os::unix::fs::symlink,
+    path::{Path, PathBuf},
+};
+use strapon_tools::skills::{
+    DiscoveryLimits, Invocation, SkillCatalog, SkillError, SkillPaths, SkillSettings, SkillSource,
+    discover,
+};
+use tempfile::TempDir;
+
+struct Fixture {
+    directory: TempDir,
+    paths: SkillPaths,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let directory = tempfile::Builder::new()
+            .prefix("strapon skills ü ")
+            .tempdir()
+            .unwrap();
+        let paths = SkillPaths::from_home(directory.path());
+        Self { directory, paths }
+    }
+    fn root(&self) -> &Path {
+        self.directory.path()
+    }
+    fn skill(&self, directory: &str, name: &str) -> PathBuf {
+        self.raw(directory, &format!("---\nname: {name}\ndescription: >\n  Useful editing\n  instructions.\n---\nBODY_ONLY_SENTINEL\n"))
+    }
+    fn raw(&self, directory: &str, text: &str) -> PathBuf {
+        let path = self.root().join(directory).join("SKILL.md");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, text).unwrap();
+        path
+    }
+    fn catalog(&self) -> SkillCatalog {
+        discover(
+            &self.paths,
+            &SkillSettings::default(),
+            &DiscoveryLimits::default(),
+        )
+        .unwrap()
+    }
+    fn plugins(&self, enabled: serde_json::Value) {
+        fs::create_dir_all(self.paths.claude.join("plugins")).unwrap();
+        fs::write(
+            self.paths.claude.join("settings.json"),
+            serde_json::to_vec(&serde_json::json!({"enabledPlugins": enabled})).unwrap(),
+        )
+        .unwrap();
+        let data = serde_json::json!({"version": 2, "plugins": {
+            "active@example": [{"scope":"user", "installPath": self.root().join("plugin-active")}],
+            "absent@example": [{"scope":"user", "installPath": self.root().join("plugin-absent")}],
+            "disabled@example": [{"scope":"user", "installPath": self.root().join("plugin-disabled")}],
+            "project@example": [{"scope":"project", "installPath": self.root().join("plugin-project")}]
+        }});
+        fs::write(
+            self.paths.claude.join("plugins/installed_plugins.json"),
+            serde_json::to_vec(&data).unwrap(),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn metadata_only_discovery_and_explicit_body_load() {
+    let fixture = Fixture::new();
+    let path = fixture.skill(".codex/skills/fix-slop", "fix-slop");
+    let catalog = fixture.catalog();
+    assert!(catalog.diagnostics.is_empty());
+    assert_eq!(catalog.skills.len(), 1);
+    assert_eq!(catalog.skills[0].path, fs::canonicalize(path).unwrap());
+    assert_eq!(
+        catalog.skills[0].description,
+        "Useful editing instructions.\n"
+    );
+    let serialized = serde_json::to_string(&catalog).unwrap();
+    assert!(!serialized.contains("BODY_ONLY_SENTINEL"));
+    let loaded = catalog.load("fix-slop", Invocation::Model).unwrap();
+    assert!(loaded.markdown.ends_with("BODY_ONLY_SENTINEL\n"));
+    assert_eq!(loaded.sha256.len(), 64);
+    assert_eq!(loaded.skill, catalog.skills[0]);
+}
+
+#[test]
+fn discovery_does_not_decode_or_require_a_bounded_body() {
+    let fixture = Fixture::new();
+    let path = fixture.skill(".codex/skills/large", "large");
+    let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    std::io::Write::write_all(&mut file, &[0xff]).unwrap();
+    let catalog = fixture.catalog();
+    assert_eq!(catalog.skills.len(), 1);
+    assert!(matches!(
+        catalog.load("large", Invocation::User),
+        Err(SkillError::Invalid(_))
+    ));
+    file.set_len(32 * 1024 * 1024).unwrap();
+    let catalog = fixture.catalog();
+    assert_eq!(catalog.skills.len(), 1);
+    assert!(matches!(
+        catalog.load("large", Invocation::User),
+        Err(SkillError::Limit(_))
+    ));
+}
+
+#[test]
+fn precedence_is_explicit_then_codex_then_claude() {
+    let fixture = Fixture::new();
+    fixture.skill(".claude/skills/first", "writing");
+    let codex = fixture.skill(".codex/skills/second", "writing");
+    let override_path = fixture.skill("custom/override", "writing");
+    let catalog = fixture.catalog();
+    assert_eq!(catalog.skills[0].path, fs::canonicalize(codex).unwrap());
+    assert_eq!(catalog.diagnostics.len(), 1);
+    let settings = SkillSettings {
+        additional_dirs: vec![PathBuf::from("~/custom")],
+        ..SkillSettings::default()
+    };
+    let catalog = discover(&fixture.paths, &settings, &DiscoveryLimits::default()).unwrap();
+    assert_eq!(
+        catalog.skills[0].path,
+        fs::canonicalize(override_path).unwrap()
+    );
+    assert_eq!(catalog.skills[0].source, SkillSource::Additional);
+    assert_eq!(catalog.diagnostics.len(), 2);
+}
+
+#[test]
+fn source_toggles_and_disabled_names_apply() {
+    let fixture = Fixture::new();
+    fixture.skill(".codex/skills/one", "one");
+    fixture.skill(".claude/skills/two", "two");
+    let settings = SkillSettings {
+        codex: false,
+        ..SkillSettings::default()
+    };
+    assert_eq!(
+        discover(&fixture.paths, &settings, &DiscoveryLimits::default())
+            .unwrap()
+            .skills[0]
+            .name,
+        "two"
+    );
+    let settings = SkillSettings {
+        disabled_skills: vec!["one".into(), "two".into()],
+        ..SkillSettings::default()
+    };
+    assert!(
+        discover(&fixture.paths, &settings, &DiscoveryLimits::default())
+            .unwrap()
+            .skills
+            .is_empty()
+    );
+    let settings = SkillSettings {
+        enabled: false,
+        ..SkillSettings::default()
+    };
+    assert!(
+        discover(&fixture.paths, &settings, &DiscoveryLimits::default())
+            .unwrap()
+            .skills
+            .is_empty()
+    );
+}
+
+#[test]
+fn symlinks_hardlinks_and_cycles_do_not_duplicate_skills() {
+    let fixture = Fixture::new();
+    let target = fixture.skill("shared/writing", "writing");
+    let codex = fixture.paths.codex.join("skills");
+    let claude = fixture.paths.claude.join("skills");
+    fs::create_dir_all(&codex).unwrap();
+    fs::create_dir_all(&claude).unwrap();
+    symlink(target.parent().unwrap(), codex.join("a-writing")).unwrap();
+    symlink(target.parent().unwrap(), claude.join("writing")).unwrap();
+    symlink(&codex, codex.join("cycle")).unwrap();
+    fs::create_dir(codex.join("hardlink")).unwrap();
+    fs::hard_link(&target, codex.join("hardlink/SKILL.md")).unwrap();
+    let catalog = fixture.catalog();
+    assert_eq!(catalog.skills.len(), 1);
+    assert!(catalog.diagnostics.is_empty());
+}
+
+#[test]
+fn deep_symlink_route_does_not_hide_a_shallower_directory() {
+    let fixture = Fixture::new();
+    fixture.skill(".codex/skills/z/inner", "inner");
+    let root = fixture.paths.codex.join("skills");
+    fs::create_dir(root.join("a")).unwrap();
+    symlink(root.join("z"), root.join("a/link")).unwrap();
+    let limits = DiscoveryLimits {
+        max_depth: 2,
+        ..DiscoveryLimits::default()
+    };
+    let catalog = discover(&fixture.paths, &SkillSettings::default(), &limits).unwrap();
+    assert_eq!(
+        catalog
+            .skills
+            .iter()
+            .map(|skill| skill.name.as_str())
+            .collect::<Vec<_>>(),
+        ["inner"]
+    );
+}
+
+#[test]
+fn system_directory_is_allowed_but_other_hidden_or_dependency_trees_are_skipped() {
+    let fixture = Fixture::new();
+    fixture.skill(".codex/skills/.system/builder", "builder");
+    fixture.skill(".codex/skills/.git/hidden", "hidden");
+    fixture.skill(".codex/skills/node_modules/ignored", "ignored");
+    fixture.skill(".codex/skills/target/ignored", "target");
+    assert_eq!(
+        fixture
+            .catalog()
+            .skills
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>(),
+        ["builder"]
+    );
+}
+
+#[test]
+fn only_registered_enabled_user_plugins_are_discovered() {
+    let fixture = Fixture::new();
+    fixture.skill("plugin-active/skills/review", "review");
+    fixture.skill("plugin-absent/skills/legacy", "legacy");
+    fixture.skill("plugin-disabled/skills/disabled", "disabled");
+    fixture.skill("plugin-project/skills/project", "project");
+    fixture.skill(".claude/plugins/cache/unused/skills/old", "old");
+    fixture.plugins(serde_json::json!({"active@example":true, "disabled@example":false}));
+    let catalog = fixture.catalog();
+    assert_eq!(
+        catalog
+            .skills
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>(),
+        ["legacy", "review"]
+    );
+    assert_eq!(
+        catalog
+            .load("review", Invocation::Model)
+            .unwrap()
+            .skill
+            .source,
+        SkillSource::ClaudePlugin {
+            plugin: "active@example".into()
+        }
+    );
+    fixture.plugins(serde_json::json!({"active@example":false, "disabled@example":false}));
+    assert!(matches!(
+        catalog.load("review", Invocation::Model),
+        Err(SkillError::Changed)
+    ));
+    let settings = SkillSettings {
+        claude_plugins: false,
+        ..SkillSettings::default()
+    };
+    assert!(
+        discover(&fixture.paths, &settings, &DiscoveryLimits::default())
+            .unwrap()
+            .skills
+            .is_empty()
+    );
+}
+
+#[test]
+fn broken_plugin_settings_do_not_enable_plugins_or_hide_codex_skills() {
+    let fixture = Fixture::new();
+    fixture.skill(".codex/skills/one", "one");
+    fixture.skill("plugin-active/skills/review", "review");
+    fixture.plugins(serde_json::json!({}));
+    fs::write(
+        fixture.paths.claude.join("settings.json"),
+        "{ PRIVATE_CONFIGURATION_SENTINEL",
+    )
+    .unwrap();
+    let catalog = fixture.catalog();
+    assert_eq!(catalog.skills.len(), 1);
+    assert_eq!(catalog.skills[0].name, "one");
+    assert_eq!(catalog.diagnostics.len(), 1);
+    assert!(
+        !serde_json::to_string(&catalog)
+            .unwrap()
+            .contains("PRIVATE_CONFIGURATION_SENTINEL")
+    );
+}
+
+#[test]
+fn model_hidden_skills_require_explicit_user_invocation() {
+    let fixture = Fixture::new();
+    fixture.raw(".codex/skills/hidden", "---\nname: hidden\ndescription: Explicit action\ndisable-model-invocation: true\n---\nbody");
+    fixture.raw(
+        ".codex/skills/quoted",
+        "---\nname: quoted\ndescription: Available\ndisable-model-invocation: 'true'\n---\nbody",
+    );
+    let catalog = fixture.catalog();
+    assert_eq!(
+        catalog
+            .model_index()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>(),
+        ["quoted"]
+    );
+    assert!(matches!(
+        catalog.load("hidden", Invocation::Model),
+        Err(SkillError::ModelInvocationDisabled)
+    ));
+    assert!(catalog.load("hidden", Invocation::User).is_ok());
+}
+
+#[test]
+fn bom_crlf_quoted_and_folded_yaml_and_nested_metadata_work() {
+    let fixture = Fixture::new();
+    fixture.raw(".codex/skills/fallback", "\u{feff}---\r\ndescription: >-\r\n  Read \"quoted\" text\r\n  over lines.\r\nmetadata:\r\n  name: ignored\r\n  description: ignored\r\nallowed-tools: [bash, read]\r\n---\r\nbody");
+    fixture.raw(
+        ".codex/skills/quoted",
+        "---\nname: 'quote: name'\ndescription: !!str true\n...\nbody",
+    );
+    let catalog = fixture.catalog();
+    assert!(catalog.diagnostics.is_empty(), "{:?}", catalog.diagnostics);
+    assert_eq!(catalog.skills[0].name, "fallback");
+    assert_eq!(
+        catalog.skills[0].description,
+        "Read \"quoted\" text over lines."
+    );
+    assert_eq!(catalog.skills[1].name, "quote: name");
+    assert_eq!(catalog.skills[1].description, "true");
+}
+
+#[test]
+fn invalid_yaml_is_reported_without_body_or_parser_excerpts() {
+    let fixture = Fixture::new();
+    let headers = [
+        "description: [bad",
+        "description: true",
+        "description: 42",
+        "description: null",
+        "description: NULL",
+        "description: ''",
+        "description: {}",
+        "name: 42\ndescription: words",
+        "description: words\ndescription: duplicate",
+        "description: &x words",
+        "description: !custom words",
+        "- description: words",
+    ];
+    for (i, header) in headers.iter().enumerate() {
+        fixture.raw(
+            &format!(".codex/skills/invalid{i}"),
+            &format!("---\n{header}\n---\nSECRET_BODY"),
+        );
+    }
+    let catalog = fixture.catalog();
+    assert!(catalog.skills.is_empty());
+    assert_eq!(catalog.diagnostics.len(), headers.len());
+    assert!(
+        !serde_json::to_string(&catalog)
+            .unwrap()
+            .contains("SECRET_BODY")
+    );
+}
+
+#[test]
+fn deep_yaml_and_large_unterminated_headers_are_bounded() {
+    let fixture = Fixture::new();
+    fixture.raw(
+        ".codex/skills/deep",
+        &format!(
+            "---\ndescription: words\nmetadata: {}0{}\n---\nbody",
+            "[".repeat(1000),
+            "]".repeat(1000)
+        ),
+    );
+    fixture.raw(
+        ".codex/skills/unclosed",
+        &format!("---\ndescription: {}", "a".repeat(300_000)),
+    );
+    let catalog = fixture.catalog();
+    assert!(catalog.skills.is_empty());
+    assert_eq!(catalog.diagnostics.len(), 2);
+}
+
+#[test]
+fn modified_bodies_headers_replacement_and_retargeted_links_are_rejected() {
+    let fixture = Fixture::new();
+    let path = fixture.skill(".codex/skills/one", "one");
+    let catalog = fixture.catalog();
+    let old_times = fs::metadata(&path).unwrap();
+    fs::write(
+        &path,
+        fs::read_to_string(&path)
+            .unwrap()
+            .replace("BODY_ONLY_SENTINEL", "OTHER_BODY_STRING!"),
+    )
+    .unwrap();
+    let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_times(
+        std::fs::FileTimes::new()
+            .set_modified(old_times.modified().unwrap())
+            .set_accessed(old_times.accessed().unwrap()),
+    )
+    .unwrap();
+    assert!(matches!(
+        catalog.load("one", Invocation::User),
+        Err(SkillError::Changed)
+    ));
+    let catalog = fixture.catalog();
+    fs::rename(&path, path.with_extension("old")).unwrap();
+    fs::copy(path.with_extension("old"), &path).unwrap();
+    assert!(matches!(
+        catalog.load("one", Invocation::User),
+        Err(SkillError::Changed)
+    ));
+    let target = fixture.skill("shared/two", "two");
+    let link = fixture.paths.codex.join("skills/link");
+    symlink(target.parent().unwrap(), &link).unwrap();
+    let catalog = fixture.catalog();
+    fs::remove_file(&link).unwrap();
+    symlink(path.parent().unwrap(), &link).unwrap();
+    assert!(matches!(
+        catalog.load("two", Invocation::User),
+        Err(SkillError::Changed)
+    ));
+}
+
+#[test]
+fn direct_paths_non_utf8_and_nonregular_sources_are_handled() {
+    let fixture = Fixture::new();
+    let path = fixture.skill("custom/one", "one");
+    let settings = SkillSettings {
+        additional_dirs: vec![path.clone()],
+        ..SkillSettings::default()
+    };
+    assert_eq!(
+        discover(&fixture.paths, &settings, &DiscoveryLimits::default())
+            .unwrap()
+            .skills
+            .len(),
+        1
+    );
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let weird = fixture
+            .paths
+            .codex
+            .join("skills")
+            .join(std::ffi::OsString::from_vec(vec![0xff]));
+        fs::create_dir_all(&weird).unwrap();
+        fs::copy(&path, weird.join("SKILL.md")).unwrap();
+    }
+    let fifo = fixture.paths.codex.join("skills/fifo");
+    fs::create_dir_all(&fifo).unwrap();
+    assert!(
+        std::process::Command::new("/usr/bin/mkfifo")
+            .arg(fifo.join("SKILL.md"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    let catalog = fixture.catalog();
+    assert!(catalog.skills.is_empty());
+    assert!(serde_json::to_string(&catalog).is_ok());
+    assert_eq!(
+        catalog.diagnostics.len(),
+        if cfg!(target_os = "linux") { 2 } else { 1 }
+    );
+}
+
+#[test]
+fn traversal_and_index_limits_are_reported_without_partial_directory_order() {
+    let fixture = Fixture::new();
+    for i in 0..5 {
+        fixture.skill(&format!(".codex/skills/{i}"), &format!("skill{i}"));
+    }
+    let limits = DiscoveryLimits {
+        max_entries: 2,
+        ..DiscoveryLimits::default()
+    };
+    let catalog = discover(&fixture.paths, &SkillSettings::default(), &limits).unwrap();
+    assert!(catalog.skills.is_empty());
+    assert!(catalog.diagnostics[0].message.contains("entry limit"));
+    let limits = DiscoveryLimits {
+        max_skills: 2,
+        ..DiscoveryLimits::default()
+    };
+    let catalog = discover(&fixture.paths, &SkillSettings::default(), &limits).unwrap();
+    assert_eq!(
+        catalog
+            .skills
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>(),
+        ["skill0", "skill1"]
+    );
+    let limits = DiscoveryLimits {
+        max_index_bytes: 2,
+        ..DiscoveryLimits::default()
+    };
+    assert!(
+        discover(&fixture.paths, &SkillSettings::default(), &limits)
+            .unwrap()
+            .skills
+            .is_empty()
+    );
+}
+
+#[test]
+fn index_byte_limit_includes_json_escaping_and_array_separators() {
+    let fixture = Fixture::new();
+    let description = "\\x01".repeat(200);
+    for i in 0..3 {
+        fixture.raw(
+            &format!(".codex/skills/{i}"),
+            &format!("---\nname: skill{i}\ndescription: \"{description}\"\n---\nbody"),
+        );
+    }
+    let limits = DiscoveryLimits {
+        max_index_bytes: 1024,
+        ..DiscoveryLimits::default()
+    };
+    let catalog = discover(&fixture.paths, &SkillSettings::default(), &limits).unwrap();
+    assert!(catalog.skills.is_empty());
+    assert!(serde_json::to_vec(&catalog.skills).unwrap().len() <= limits.max_index_bytes);
+    let baseline = fixture.catalog();
+    let exact = serde_json::to_vec(&baseline.skills[..2]).unwrap().len();
+    let limits = DiscoveryLimits {
+        max_index_bytes: exact,
+        ..DiscoveryLimits::default()
+    };
+    let catalog = discover(&fixture.paths, &SkillSettings::default(), &limits).unwrap();
+    assert_eq!(catalog.skills.len(), 2);
+    assert_eq!(serde_json::to_vec(&catalog.skills).unwrap().len(), exact);
+}
+
+#[test]
+fn non_utf8_diagnostic_paths_remain_serializable() {
+    use std::os::unix::ffi::OsStringExt;
+    let diagnostic = strapon_tools::skills::SkillDiagnostic {
+        path: std::ffi::OsString::from_vec(vec![b'/', 0xff]).into(),
+        message: "source path is not UTF-8".into(),
+    };
+    assert!(
+        serde_json::to_string(&diagnostic)
+            .unwrap()
+            .contains("source path is not UTF-8")
+    );
+}
+
+#[test]
+fn diagnostics_are_bounded_and_relative_config_paths_are_rejected() {
+    let fixture = Fixture::new();
+    for i in 0..5 {
+        fixture.raw(&format!(".codex/skills/{i}"), "invalid");
+    }
+    let limits = DiscoveryLimits {
+        max_diagnostics: 1,
+        ..DiscoveryLimits::default()
+    };
+    let catalog = discover(&fixture.paths, &SkillSettings::default(), &limits).unwrap();
+    assert_eq!(catalog.diagnostics.len(), 1);
+    assert_eq!(catalog.omitted_diagnostics, 4);
+    let settings = SkillSettings {
+        additional_dirs: vec![PathBuf::from("relative")],
+        ..SkillSettings::default()
+    };
+    assert!(matches!(
+        discover(&fixture.paths, &settings, &limits),
+        Err(SkillError::Configuration(_))
+    ));
+    assert!(
+        discover(
+            &SkillPaths::from_home("relative"),
+            &SkillSettings::default(),
+            &limits
+        )
+        .is_err()
+    );
+}

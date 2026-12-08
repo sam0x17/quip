@@ -691,10 +691,12 @@ fn descendant_can_run(pid: u32, group: u32) -> bool {
                     .split_ascii_whitespace();
                 let state = fields.next().unwrap();
                 let actual_group: i64 = fields.nth(1).unwrap().parse().unwrap();
+                let threads: u64 = fields.nth(14).unwrap().parse().unwrap();
                 // An exiting task can temporarily report -1. Retry the scan
                 // instead of treating an unknown group as proven absence.
                 actual_group < 0
-                    || (actual_group == i64::from(group) && !matches!(state, "Z" | "X"))
+                    || (actual_group == i64::from(group)
+                        && (threads > 1 || !matches!(state, "Z" | "X")))
             }
         }
     }

@@ -20,6 +20,23 @@ within the same transaction; tool dispatch requires `Applied`. The `execute`
 wrapper returns only the original command outcome for protocol compatibility.
 Publish wake notifications only after a successful commit.
 
+`replay_command` reads the same validated historical receipt before runtime
+admission checks. It does not claim an executor or authorize new effects.
+`BeginTurn` appends the user message and creates its selected-branch run in one
+transaction. `SettleToolAndAppend` commits a tool outcome with its derived
+conversation message and records `result_node_id`; retrying with a different
+command ID cannot append another result. An identical standalone settled outcome
+can acquire its missing result node without dispatching the tool again.
+`MarkToolUncertain` blocks and fences the run while marking its started tools
+unknown. Interrupted assistant nodes retain visible partial text and opaque
+diagnostics, require their run lease, and cannot contain executable tool calls.
+
+`RequestRunPause` durably records pause intent without changing the current epoch,
+so an executor can finish recording cleanup. Further tool preparation, dispatch,
+or first process binding is rejected. A racing completion becomes `Paused`, and
+restart recovery preserves that state even when tool effects need reconciliation.
+`ResumeRun` acquires a new epoch and clears the pause request.
+
 The store enforces these boundaries:
 
 - Session metadata revisions, branch context revisions, audit event sequences,
@@ -56,6 +73,14 @@ limit can shorten a page. Continue branch history from the last returned node
 (newest first, exclusive cursor), and events or mail from the last returned
 sequence. `list_sessions` currently returns a bounded recent window without a
 pagination cursor.
+
+`list_runs` and `list_run_tools` page in ascending ID order with exclusive cursors.
+Their indexes avoid sorting record payloads before the byte limit is applied.
+IDs do not establish chronology, and pages are not a snapshot: a concurrent insert
+below an already returned cursor can be omitted. Recovery enumeration requires
+the runtime to stop admitting new work. `validate_record_size` can check complete
+encoded records without allocating their JSON; callers checking only a payload
+must reserve room for the surrounding event, receipt, or invocation.
 
 `BlobStore::open(blob_directory)` creates an owner-only directory beneath an
 existing private parent. `put(reader, media_type, max_bytes)` streams raw bytes

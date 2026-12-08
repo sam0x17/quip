@@ -121,6 +121,7 @@ impl ProjectionBuilder {
                     None
                 }
                 NodePayload::Message(message) => Some(message.clone()),
+                NodePayload::InterruptedAssistant { .. } => None,
                 NodePayload::SystemPatch(patch) => {
                     system.apply(patch);
                     None

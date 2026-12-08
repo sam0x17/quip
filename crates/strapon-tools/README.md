@@ -90,6 +90,63 @@ The structured result retains exit code, cancellation/timeout, output completene
 process-binding/cleanup failures, and uncertainty. Nonzero exit codes are error
 results with their captured output intact.
 
+## Skills
+
+The `skills` feature is included by `native` and can also be enabled on its own.
+It discovers global Codex and Claude skills, registered user Claude plugin
+skills, and explicit additional directories. The caller supplies home and config
+paths; discovery never reads the daemon's environment to choose them.
+
+```rust,no_run
+use strapon_tools::skills::{discover, DiscoveryLimits, Invocation, SkillPaths, SkillSettings};
+
+# fn example(home: std::path::PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+let catalog = discover(&SkillPaths::from_home(home), &SkillSettings::default(), &DiscoveryLimits::default())?;
+// Advertise only this metadata index to the model. It consumes some context;
+// complete instruction bodies are absent until a skill is selected.
+let index: Vec<_> = catalog.model_index().collect();
+let selected = catalog.load("fix-slop", Invocation::Model)?;
+// Journal selected.markdown (or a blob) and selected.sha256 before use.
+# let _ = (index, selected);
+# Ok(())
+# }
+```
+
+Additional directories have precedence in their configured order, followed by
+Codex, Claude, and Claude plugins. Duplicate names keep the earlier source;
+canonical inode identity deduplicates symlinks and hard links. Directory entries
+are sorted, hidden directories are skipped except `.system`, and traversal has
+depth, entry, directory, path-byte, skill-count, and index-byte limits. A skill
+directory stops traversal below that directory. Limits and malformed metadata
+produce bounded diagnostics rather than an unbounded scan.
+
+Plugin discovery uses `plugins/installed_plugins.json` under the supplied Claude
+directory, with `settings.json` enable flags. Only `user` records qualify. An
+explicit `false` disables a plugin; an absent flag retains qwen-pi's enabled-by-
+installation behavior. Cache and marketplace directories are never scanned for
+plugins. Malformed settings exclude plugin skills and report a diagnostic while
+other sources remain available. Loading rechecks the plugin registration.
+
+Discovery parses only bounded YAML frontmatter, including quoted and folded
+strings, BOM/CRLF, and nested informational metadata. The parser uses iterative
+events with depth/count limits. YAML aliases, anchors, custom tags, collection
+tags, and duplicate top-level keys are rejected explicitly. `allowed-tools` and
+other informational fields never grant tool permissions. A true
+`disable-model-invocation` hides the skill from `model_index` and rejects a model
+load; an explicit user invocation can still load it. `disabled_skills` removes
+selected names entirely. The `enabled`, `codex`, `claude`, and `claude_plugins`
+settings control sources, with `claude = false` also disabling its plugins.
+
+Loading checks the original path and canonical file identity, size, mtime, ctime,
+and frontmatter SHA256 against discovery. Changed sources require rediscovery.
+The body is read only at load time, bounded to 2 MiB by default, and returned as
+an immutable UTF-8 copy with a full-source digest. This detects ordinary edits
+and replacements, including edits that restore mtime; it is not an integrity
+boundary against an actor who controls the filesystem and its metadata. Relative
+references resolve against the canonical `SKILL.md` directory. The runtime owns
+instruction precedence and must record the exact loaded source before adding it
+to context. This module executes no scripts or resource hooks.
+
 ## Checks
 
 ```sh

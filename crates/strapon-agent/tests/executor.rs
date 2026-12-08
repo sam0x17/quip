@@ -1,0 +1,1324 @@
+use serde_json::{Value, json};
+use std::{
+    os::unix::fs::PermissionsExt,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use strapon_agent::{
+    bridge::{RequestOptions, StoredArtifacts},
+    compaction::CompactionPolicy,
+    context::project_native,
+    executor::{Executor, Journal, JournalFuture, TurnOutcome},
+};
+use strapon_models::{EndpointConfig, OpenAiProvider, ProviderProfile, StreamLimits};
+use strapon_store::{BlobStore, CommandExecution, Store};
+use strapon_tools::{
+    Cancellation, NativeTools, ObserverFuture, ProcessObserver, ToolContext, ToolLimits,
+};
+use strapon_types::*;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+    sync::{Notify, Semaphore},
+    task::JoinHandle,
+};
+
+struct MemoryJournal {
+    store: Mutex<Store>,
+    replay_next_start: AtomicBool,
+    conflict_next_compaction: AtomicBool,
+    pause_before_prepare: AtomicBool,
+    pause_before_start: AtomicBool,
+    pause_before_completion: AtomicBool,
+}
+
+impl Journal for MemoryJournal {
+    fn execute_with_disposition(
+        &self,
+        request: CommandRequest,
+    ) -> JournalFuture<'_, CommandExecution> {
+        Box::pin(async move {
+            let replay = matches!(request.command, Command::StartTool { .. })
+                && self.replay_next_start.swap(false, Ordering::SeqCst);
+            let mut store = self.store.lock().unwrap();
+            let pause_lease = match &request.command {
+                Command::PrepareTool { lease, .. }
+                    if self.pause_before_prepare.swap(false, Ordering::SeqCst) =>
+                {
+                    Some(*lease)
+                }
+                Command::StartTool { lease, .. }
+                    if self.pause_before_start.swap(false, Ordering::SeqCst) =>
+                {
+                    Some(*lease)
+                }
+                Command::SetRunState {
+                    lease,
+                    state: RunState::Completed,
+                    ..
+                } if self.pause_before_completion.swap(false, Ordering::SeqCst) => Some(*lease),
+                _ => None,
+            };
+            if let Some(lease) = pause_lease {
+                store.execute(
+                    &CommandRequest::new(Command::RequestRunPause { lease }),
+                    1_000,
+                )?;
+            }
+            if let Command::AppendNode {
+                session_id,
+                branch_id,
+                payload: NodePayload::Compaction { .. },
+                lease,
+                ..
+            } = &request.command
+                && self.conflict_next_compaction.swap(false, Ordering::SeqCst)
+            {
+                let revision = store.get_branch(*branch_id)?.context_revision;
+                store.execute(
+                    &CommandRequest::new(Command::AppendNode {
+                        session_id: *session_id,
+                        branch_id: *branch_id,
+                        expected_revision: revision,
+                        id: NodeId::new(),
+                        payload: NodePayload::Message(Message::text(
+                            Role::User,
+                            "Concurrent correction while the summary was generated.",
+                        )),
+                        lease: *lease,
+                        consume_mail: None,
+                    }),
+                    1_000,
+                )?;
+            }
+            let applied = store.execute_with_disposition(&request, 1_000)?;
+            if replay {
+                // Simulate an already committed start whose original receipt
+                // did not reach this executor. It grants no new launch authority.
+                store.execute_with_disposition(&request, 1_000)
+            } else {
+                Ok(applied)
+            }
+        })
+    }
+
+    fn get_session(&self, id: SessionId) -> JournalFuture<'_, Session> {
+        Box::pin(async move { self.store.lock().unwrap().get_session(id) })
+    }
+
+    fn get_branch(&self, id: BranchId) -> JournalFuture<'_, Branch> {
+        Box::pin(async move { self.store.lock().unwrap().get_branch(id) })
+    }
+
+    fn get_run(&self, id: RunId) -> JournalFuture<'_, Run> {
+        Box::pin(async move { self.store.lock().unwrap().get_run(id) })
+    }
+
+    fn get_tool(&self, id: ToolInvocationId) -> JournalFuture<'_, ToolInvocation> {
+        Box::pin(async move { self.store.lock().unwrap().get_tool(id) })
+    }
+
+    fn read_branch(
+        &self,
+        id: BranchId,
+        before: Option<NodeId>,
+        limit: u32,
+    ) -> JournalFuture<'_, Vec<ConversationNode>> {
+        Box::pin(async move { self.store.lock().unwrap().read_branch(id, before, limit) })
+    }
+
+    fn list_run_tools(
+        &self,
+        id: RunId,
+        after: Option<ToolInvocationId>,
+        limit: u32,
+    ) -> JournalFuture<'_, Vec<ToolInvocation>> {
+        Box::pin(async move { self.store.lock().unwrap().list_run_tools(id, after, limit) })
+    }
+}
+
+struct NoProcesses;
+impl ProcessObserver for NoProcesses {
+    fn spawned(&self, _process: ProcessIdentity) -> ObserverFuture<'_> {
+        Box::pin(async { panic!("file tools must not spawn a process") })
+    }
+}
+
+struct Fixture {
+    root: tempfile::TempDir,
+    journal: Arc<MemoryJournal>,
+    run: Run,
+    executor: Executor,
+}
+
+impl Fixture {
+    fn new(endpoint: EndpointConfig) -> Self {
+        Self::with_system(endpoint, true)
+    }
+
+    fn with_system(endpoint: EndpointConfig, initialized: bool) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let cwd = std::fs::canonicalize(root.path()).unwrap();
+        let tools = Arc::new(NativeTools::new());
+        let blobs = Arc::new(BlobStore::open(root.path().join("blobs")).unwrap());
+        let mut store = Store::in_memory().unwrap();
+        let session_id = SessionId::new();
+        let branch_id = BranchId::new();
+        let apply = |store: &mut Store, command| {
+            store
+                .execute(&CommandRequest::new(command), 1_000)
+                .unwrap()
+                .result
+        };
+        apply(
+            &mut store,
+            Command::CreateSession {
+                id: session_id,
+                branch_id,
+                parent_id: None,
+                cwd: cwd.to_string_lossy().into_owned(),
+                name: "Executor fixture".into(),
+                environment: None,
+            },
+        );
+        let mut payloads = Vec::new();
+        if initialized {
+            payloads.push(NodePayload::SystemPatch(SystemPatch {
+                text: Some("Use the supplied tools to complete the request.".into()),
+                tools_added: tools.definitions(),
+                ..SystemPatch::default()
+            }));
+        }
+        payloads.push(NodePayload::Message(Message::text(
+            Role::User,
+            "Write a file, read it, and report.",
+        )));
+        for payload in payloads {
+            let revision = store.get_branch(branch_id).unwrap().context_revision;
+            apply(
+                &mut store,
+                Command::AppendNode {
+                    session_id,
+                    branch_id,
+                    expected_revision: revision,
+                    id: NodeId::new(),
+                    payload,
+                    lease: None,
+                    consume_mail: None,
+                },
+            );
+        }
+        let CommandResult::Run(run) = apply(
+            &mut store,
+            Command::BeginRun {
+                id: RunId::new(),
+                session_id,
+                branch_id,
+            },
+        ) else {
+            panic!("begin run did not return its lease")
+        };
+        let journal = Arc::new(MemoryJournal {
+            store: Mutex::new(store),
+            replay_next_start: AtomicBool::new(false),
+            conflict_next_compaction: AtomicBool::new(false),
+            pause_before_prepare: AtomicBool::new(false),
+            pause_before_start: AtomicBool::new(false),
+            pause_before_completion: AtomicBool::new(false),
+        });
+        let executor = Executor {
+            journal: journal.clone(),
+            provider: OpenAiProvider::new(
+                endpoint,
+                ProviderProfile::qwen_omlx("fixture-qwen"),
+                StreamLimits::default(),
+            )
+            .unwrap(),
+            tools,
+            blobs: blobs.clone(),
+            admission: Arc::new(Semaphore::new(1)),
+            tool_context: ToolContext {
+                cwd,
+                shell: "/bin/sh".into(),
+                // These tests use native file tools, so no helper is invoked.
+                exec_helper: std::env::current_exe().unwrap(),
+                environment: vec![("PATH".into(), "/usr/bin:/bin".into())],
+                limits: ToolLimits::default(),
+                artifacts: Arc::new(StoredArtifacts(blobs)),
+                process_observer: Arc::new(NoProcesses),
+            },
+            policy: CompactionPolicy::mac_qwen(),
+            request_options: RequestOptions::default(),
+            base_system_prompt: "Use the supplied tools to complete the request.".into(),
+        };
+        Self {
+            root,
+            journal,
+            run,
+            executor,
+        }
+    }
+
+    fn saved_run(&self) -> Run {
+        self.journal
+            .store
+            .lock()
+            .unwrap()
+            .get_run(self.run.id)
+            .unwrap()
+    }
+
+    fn tools(&self) -> Vec<ToolInvocation> {
+        self.journal
+            .store
+            .lock()
+            .unwrap()
+            .list_run_tools(self.run.id, None, 100)
+            .unwrap()
+    }
+
+    fn history(&self) -> Vec<ConversationNode> {
+        let mut nodes = self
+            .journal
+            .store
+            .lock()
+            .unwrap()
+            .read_branch(self.run.branch_id, None, 100)
+            .unwrap();
+        nodes.reverse();
+        nodes
+    }
+
+    fn append(&self, payload: NodePayload) {
+        let mut store = self.journal.store.lock().unwrap();
+        let revision = store
+            .get_branch(self.run.branch_id)
+            .unwrap()
+            .context_revision;
+        store
+            .execute(
+                &CommandRequest::new(Command::AppendNode {
+                    session_id: self.run.session_id,
+                    branch_id: self.run.branch_id,
+                    expected_revision: revision,
+                    id: NodeId::new(),
+                    payload,
+                    lease: Some(self.run.lease()),
+                    consume_mail: None,
+                }),
+                1_000,
+            )
+            .unwrap();
+    }
+}
+
+struct Reply {
+    bytes: Vec<u8>,
+    hold_open: bool,
+    status: u16,
+}
+
+fn delta(value: Value, finish: Value) -> Vec<u8> {
+    format!(
+        "data: {}\n\n",
+        json!({"choices":[{"index":0,"delta":value,"finish_reason":finish}]})
+    )
+    .into_bytes()
+}
+
+fn tool_reply(id: &str, name: &str, arguments: Value) -> Reply {
+    Reply {
+        bytes: [
+            delta(
+                json!({"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":name,"arguments":arguments.to_string()}}]}),
+                json!("tool_calls"),
+            ),
+            b"data: [DONE]\n\n".to_vec(),
+        ]
+        .concat(),
+        hold_open: false,
+        status: 200,
+    }
+}
+
+fn answer(text: &str) -> Reply {
+    Reply {
+        bytes: [
+            delta(json!({"content":text}), json!("stop")),
+            b"data: [DONE]\n\n".to_vec(),
+        ]
+        .concat(),
+        hold_open: false,
+        status: 200,
+    }
+}
+
+fn capacity_error() -> Reply {
+    Reply {
+        bytes: serde_json::to_vec(&json!({"error":{"code":"context_length_exceeded","message":"Fixture context capacity exceeded"}})).unwrap(),
+        hold_open: false,
+        status: 400,
+    }
+}
+
+async fn read_request(stream: TcpStream) -> (TcpStream, Value) {
+    let mut reader = BufReader::new(stream);
+    let mut length = None;
+    loop {
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).await.unwrap() > 0);
+        if line == "\r\n" {
+            break;
+        }
+        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            length = Some(value.trim().parse::<usize>().unwrap());
+        }
+    }
+    let length = length.expect("provider request needs a bounded content length");
+    assert!(length < 2 * 1024 * 1024);
+    let mut bytes = vec![0; length];
+    reader.read_exact(&mut bytes).await.unwrap();
+    (reader.into_inner(), serde_json::from_slice(&bytes).unwrap())
+}
+
+struct FakeServer {
+    endpoint: EndpointConfig,
+    sent: Arc<Notify>,
+    sent_count: Arc<AtomicUsize>,
+    task: JoinHandle<Vec<Value>>,
+}
+
+impl FakeServer {
+    async fn start(replies: Vec<Reply>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = EndpointConfig::new(&format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let sent = Arc::new(Notify::new());
+        let notify = sent.clone();
+        let sent_count = Arc::new(AtomicUsize::new(0));
+        let count = sent_count.clone();
+        let task = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for reply in replies {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (mut stream, request) = read_request(stream).await;
+                requests.push(request);
+                let content_type = if reply.status == 200 {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                };
+                stream.write_all(format!("HTTP/1.1 {} Fixture\r\nContent-Type: {content_type}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n", reply.status).as_bytes()).await.unwrap();
+                let frame = [
+                    format!("{:x}\r\n", reply.bytes.len()).into_bytes(),
+                    reply.bytes,
+                    b"\r\n".to_vec(),
+                ]
+                .concat();
+                if stream.write_all(&frame).await.is_err() {
+                    break;
+                }
+                count.fetch_add(1, Ordering::SeqCst);
+                notify.notify_one();
+                if reply.hold_open {
+                    let mut byte = [0; 1];
+                    let _ = stream.read(&mut byte).await;
+                } else {
+                    let _ = stream.write_all(b"0\r\n\r\n").await;
+                }
+            }
+            requests
+        });
+        Self {
+            endpoint,
+            sent,
+            sent_count,
+            task,
+        }
+    }
+
+    async fn finish(self) -> Vec<Value> {
+        tokio::time::timeout(Duration::from_secs(5), self.task)
+            .await
+            .expect("fake provider must finish without more inference requests")
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn tool_round_trip_persists_file_effects_results_and_final_answer() {
+    let server = FakeServer::start(vec![
+        tool_reply(
+            "write-1",
+            "write",
+            json!({"path":"result.txt","content":"saved λ\n"}),
+        ),
+        tool_reply("read-1", "read", json!({"path":"result.txt"})),
+        answer("The file contains saved λ."),
+    ])
+    .await;
+    let fixture = Fixture::new(server.endpoint.clone());
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(outcome, TurnOutcome::Completed));
+    assert_eq!(fixture.saved_run().state, RunState::Completed);
+    assert_eq!(
+        std::fs::read(fixture.root.path().join("result.txt")).unwrap(),
+        "saved λ\n".as_bytes()
+    );
+    let tools = fixture.tools();
+    assert_eq!(tools.len(), 2);
+    assert!(tools.iter().all(|tool| tool.state == ToolState::Settled));
+    assert!(
+        tools
+            .iter()
+            .all(|tool| !tool.outcome.as_ref().unwrap().is_error)
+    );
+    let history = fixture.history();
+    let tool_messages = history
+        .iter()
+        .filter_map(|node| match &node.payload {
+            NodePayload::Message(message) if message.role == Role::Tool => Some(message),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(tool_messages.len(), 2);
+    let write_id = &tools
+        .iter()
+        .find(|tool| tool.name == "write")
+        .unwrap()
+        .call_id;
+    let read_id = &tools
+        .iter()
+        .find(|tool| tool.name == "read")
+        .unwrap()
+        .call_id;
+    assert_eq!(tool_messages[0].tool_call_id.as_ref(), Some(write_id));
+    assert_eq!(tool_messages[1].tool_call_id.as_ref(), Some(read_id));
+    let assistant_ids = history
+        .iter()
+        .filter_map(|node| match &node.payload {
+            NodePayload::Message(message) if message.role == Role::Assistant => {
+                Some(&message.content)
+            }
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|block| match block {
+            ContentBlock::ToolCall { call_id, .. } => Some(call_id),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(assistant_ids, vec![write_id, read_id]);
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 3);
+    let last = requests.last().unwrap()["messages"].as_array().unwrap();
+    assert!(last.iter().any(|message| message["role"] == "tool"
+        && message["tool_call_id"] == read_id.as_str()
+        && message["content"].as_str().unwrap().contains("saved λ")));
+    assert!(
+        serde_json::to_string(&history.last().unwrap().payload)
+            .unwrap()
+            .contains("The file contains saved λ.")
+    );
+}
+
+#[tokio::test]
+async fn malformed_and_incomplete_tool_streams_never_dispatch_native_effects() {
+    for malformed in [true, false] {
+        let arguments = if malformed {
+            "{unfinished".into()
+        } else {
+            json!({"path":"forbidden.txt","content":"must not execute"}).to_string()
+        };
+        let mut bytes = delta(
+            json!({"content":"Partial work remains uncommitted", "tool_calls":[{"index":0,"id":"write-1","type":"function","function":{"name":"write","arguments":arguments}}]}),
+            json!("tool_calls"),
+        );
+        if malformed {
+            bytes.extend_from_slice(b"data: [DONE]\n\n");
+        }
+        let server = FakeServer::start(vec![Reply {
+            bytes,
+            hold_open: false,
+            status: 200,
+        }])
+        .await;
+        let fixture = Fixture::new(server.endpoint.clone());
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            fixture
+                .executor
+                .execute(fixture.run.lease(), Cancellation::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(matches!(outcome, TurnOutcome::Blocked { .. }));
+        assert_eq!(fixture.saved_run().state, RunState::Blocked);
+        assert!(!fixture.root.path().join("forbidden.txt").exists());
+        assert!(fixture.tools().is_empty());
+        let history = fixture.history();
+        assert!(
+            history.iter().any(|node| matches!(
+                &node.payload,
+                NodePayload::InterruptedAssistant { run_id, content, .. }
+                    if *run_id == fixture.run.id && content.iter().any(|block|
+                        matches!(block, ContentBlock::Text { text }
+                            if text.contains("Partial work remains uncommitted")))
+            )),
+            "partial assistant evidence must survive provider failure"
+        );
+        let projection = project_native(&history).unwrap();
+        assert!(projection.issues.is_empty());
+        assert!(projection.messages.iter().all(|message| {
+            message
+                .content
+                .iter()
+                .all(|block| !matches!(block, ContentBlock::ToolCall { .. }))
+        }));
+        assert_eq!(server.finish().await.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn cancellation_during_a_partial_tool_stream_pauses_without_dispatch() {
+    let server = FakeServer::start(vec![Reply {
+        bytes: delta(json!({"content":"Still generating", "tool_calls":[{"index":0,"id":"write-1","type":"function","function":{"name":"write","arguments":"{\"path\":\"forbidden.txt\""}}]}), Value::Null),
+        hold_open: true,
+        status: 200,
+    }]).await;
+    let fixture = Fixture::new(server.endpoint.clone());
+    let cancellation = Cancellation::new();
+    let cancel = async {
+        server.sent.notified().await;
+        cancellation.cancel();
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            fixture
+                .executor
+                .execute(fixture.run.lease(), cancellation.clone()),
+            cancel
+        )
+    })
+    .await
+    .unwrap();
+    assert!(matches!(outcome.unwrap(), TurnOutcome::Paused { .. }));
+    assert_eq!(fixture.saved_run().state, RunState::Paused);
+    assert!(!fixture.root.path().join("forbidden.txt").exists());
+    assert!(fixture.tools().is_empty());
+    assert_eq!(server.finish().await.len(), 1);
+}
+
+#[tokio::test]
+async fn replayed_start_receipt_cannot_authorize_a_new_native_effect() {
+    let server = FakeServer::start(vec![tool_reply(
+        "write-1",
+        "write",
+        json!({"path":"forbidden.txt","content":"duplicate execution"}),
+    )])
+    .await;
+    let fixture = Fixture::new(server.endpoint.clone());
+    fixture
+        .journal
+        .replay_next_start
+        .store(true, Ordering::SeqCst);
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(outcome, TurnOutcome::Blocked { .. }));
+    assert_eq!(fixture.saved_run().state, RunState::Blocked);
+    assert!(!fixture.root.path().join("forbidden.txt").exists());
+    assert_eq!(fixture.tools().len(), 1);
+    assert_eq!(fixture.tools()[0].state, ToolState::OutcomeUnknown);
+    assert_eq!(server.finish().await.len(), 1);
+}
+
+#[tokio::test]
+async fn large_native_output_keeps_a_durable_blob_and_bounded_model_excerpt() {
+    let server = FakeServer::start(vec![
+        tool_reply("read-1", "read", json!({"path":"large.txt"})),
+        answer("The captured output is available."),
+    ])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    fixture.executor.tool_context.limits.max_inline_bytes = 128;
+    fixture.executor.tool_context.limits.max_inline_lines = 3;
+    let raw = (0..100)
+        .map(|index| format!("line-{index}: retained λ\n"))
+        .collect::<String>();
+    std::fs::write(fixture.root.path().join("large.txt"), &raw).unwrap();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(outcome, TurnOutcome::Completed));
+    let tools = fixture.tools();
+    assert_eq!(tools.len(), 1);
+    let outcome = tools[0].outcome.as_ref().unwrap();
+    assert_eq!(outcome.structured_content["display_truncated"], true);
+    let reference = outcome
+        .content
+        .iter()
+        .find_map(|block| match block {
+            ContentBlock::Resource { source, .. } => Some(source),
+            _ => None,
+        })
+        .expect("truncated output must retain its blob reference in the journal");
+    assert_eq!(
+        fixture
+            .executor
+            .blobs
+            .read_range(reference, 0, raw.len())
+            .unwrap(),
+        raw.as_bytes()
+    );
+    let requests = server.finish().await;
+    let model_output = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(model_output.contains(&reference.sha256));
+    assert!(model_output.len() < 1_024);
+    assert!(!model_output.contains("line-99:"));
+}
+
+#[tokio::test]
+async fn new_conversation_persists_configured_prompt_and_native_tool_schemas() {
+    let server = FakeServer::start(vec![answer("Ready.")]).await;
+    let mut fixture = Fixture::with_system(server.endpoint.clone(), false);
+    fixture.executor.base_system_prompt = "Configured system prompt for this machine.".into();
+    let outcome = fixture
+        .executor
+        .execute(fixture.run.lease(), Cancellation::new())
+        .await
+        .unwrap();
+    assert!(matches!(outcome, TurnOutcome::Completed));
+    let history = fixture.history();
+    let prompts = history
+        .iter()
+        .filter_map(|node| match &node.payload {
+            NodePayload::SystemPatch(patch) => Some(patch),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(
+        prompts[0].text.as_deref(),
+        Some("Configured system prompt for this machine.")
+    );
+    assert_eq!(prompts[0].tools_added.len(), 7);
+    let requests = server.finish().await;
+    assert!(
+        requests[0]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["role"] == "system"
+                && message["content"] == "Configured system prompt for this machine.")
+    );
+    assert_eq!(requests[0]["tools"].as_array().unwrap().len(), 7);
+}
+
+fn call_message(id: &str, name: &str, arguments: Value) -> Message {
+    Message {
+        role: Role::Assistant,
+        content: vec![ContentBlock::ToolCall {
+            call_id: id.into(),
+            name: name.into(),
+            arguments,
+        }],
+        tool_call_id: None,
+        model: None,
+        usage: None,
+    }
+}
+
+#[tokio::test]
+async fn invalid_context_blocks_pending_calls_before_any_model_or_native_execution() {
+    for old_incomplete_group in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = EndpointConfig::new(&format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let fixture = Fixture::new(endpoint);
+        if old_incomplete_group {
+            fixture.append(NodePayload::Message(call_message(
+                "old-read",
+                "read",
+                json!({"path":"missing.txt"}),
+            )));
+            fixture.append(NodePayload::Message(Message::text(
+                Role::User,
+                "A later user turn.",
+            )));
+        } else {
+            let mut orphan = Message::text(Role::Tool, "Orphan result");
+            orphan.tool_call_id = Some("missing-call".into());
+            fixture.append(NodePayload::Message(orphan));
+        }
+        fixture.append(NodePayload::Message(call_message(
+            "write-1",
+            "write",
+            json!({"path":"forbidden.txt","content":"invalid context effect"}),
+        )));
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            fixture
+                .executor
+                .execute(fixture.run.lease(), Cancellation::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(matches!(outcome, TurnOutcome::Blocked { .. }));
+        assert_eq!(fixture.saved_run().state, RunState::Blocked);
+        assert!(!fixture.root.path().join("forbidden.txt").exists());
+        assert!(fixture.tools().is_empty());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), listener.accept())
+                .await
+                .is_err(),
+            "invalid context must not contact the model"
+        );
+    }
+}
+
+#[tokio::test]
+async fn repeated_provider_tool_ids_receive_distinct_durable_invocations() {
+    let server = FakeServer::start(vec![
+        tool_reply(
+            "same-provider-id",
+            "write",
+            json!({"path":"revised.txt","content":"first"}),
+        ),
+        tool_reply(
+            "same-provider-id",
+            "write",
+            json!({"path":"revised.txt","content":"second"}),
+        ),
+        answer("The second write completed."),
+    ])
+    .await;
+    let fixture = Fixture::new(server.endpoint.clone());
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(outcome, TurnOutcome::Completed));
+    assert_eq!(
+        std::fs::read_to_string(fixture.root.path().join("revised.txt")).unwrap(),
+        "second"
+    );
+    let tools = fixture.tools();
+    assert_eq!(tools.len(), 2);
+    assert_ne!(tools[0].call_id, tools[1].call_id);
+    assert!(tools.iter().all(|tool| tool.state == ToolState::Settled));
+    let projection = project_native(&fixture.history()).unwrap();
+    assert!(projection.issues.is_empty());
+    let calls = projection
+        .messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|block| match block {
+            ContentBlock::ToolCall { call_id, .. } => Some(call_id),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(calls.len(), 2);
+    assert_ne!(calls[0], calls[1]);
+    assert!(
+        calls
+            .iter()
+            .all(|id| tools.iter().any(|tool| &tool.call_id == *id))
+    );
+    assert_eq!(server.finish().await.len(), 3);
+}
+
+async fn wait_for_file(path: &std::path::Path) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !path.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("test command must reach its execution sentinel");
+}
+
+#[tokio::test]
+async fn cancelling_or_dropping_executor_stops_native_work_and_retains_uncertainty_evidence() {
+    for drop_executor in [false, true] {
+        let server = FakeServer::start(vec![
+            tool_reply(
+                "shell-1",
+                "bash",
+                json!({"command":"test sentinel command"}),
+            ),
+            answer("Recovered without rerunning the command."),
+        ])
+        .await;
+        let mut fixture = Fixture::new(server.endpoint.clone());
+        let helper = fixture.root.path().join("test-exec-helper");
+        // The native tool suite tests frame decoding. This helper isolates the
+        // executor lifecycle: stdin EOF grants its deterministic sentinel work.
+        std::fs::write(&helper, "#!/bin/sh\n/bin/cat >/dev/null\nprintf 'captured before cancellation\\n'\nprintf started > started\nwhile [ ! -f release ]; do /bin/sleep 0.01; done\nprintf forbidden > forbidden.txt\n").unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        fixture.executor.tool_context.exec_helper = helper;
+        let cancellation = Cancellation::new();
+        let mut execution = Box::pin(
+            fixture
+                .executor
+                .execute(fixture.run.lease(), cancellation.clone()),
+        );
+        let started = fixture.root.path().join("started");
+        tokio::select! {
+            result = &mut execution => panic!("execution finished before its sentinel: {result:?}"),
+            () = wait_for_file(&started) => {}
+        }
+        assert!(!fixture.root.path().join("forbidden.txt").exists());
+        if drop_executor {
+            drop(execution);
+        } else {
+            cancellation.cancel();
+            let outcome = tokio::time::timeout(Duration::from_secs(5), execution)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(outcome, TurnOutcome::Blocked { .. }));
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while fixture.saved_run().state != RunState::Blocked {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("worker must durably report its uncertain effect after cleanup");
+        let tools = fixture.tools();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].state, ToolState::OutcomeUnknown);
+        assert!(
+            tools[0].process.is_some(),
+            "process identity must be durable before command execution"
+        );
+        let history = fixture.history();
+        let reference = history
+            .iter()
+            .filter_map(|node| match &node.payload {
+                NodePayload::CustomMessage { content, .. }
+                | NodePayload::InterruptedAssistant { content, .. } => Some(content),
+                _ => None,
+            })
+            .flatten()
+            .find_map(|block| match block {
+                ContentBlock::Resource {
+                    source,
+                    description,
+                } if description.contains("Observed tool output") => Some(source),
+                _ => None,
+            })
+            .expect("uncertain tool output must remain available for reconciliation");
+        let bytes = fixture
+            .executor
+            .blobs
+            .read_range(reference, 0, reference.byte_length as usize)
+            .unwrap();
+        let evidence: strapon_tools::ToolResult = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(evidence.structured_content["cancelled"], true);
+        assert_eq!(evidence.structured_content["outcome_unknown"], true);
+        assert!(evidence.content.iter().any(|block| matches!(block, ContentBlock::Text { text } if text.contains("captured before cancellation"))));
+        std::fs::write(fixture.root.path().join("release"), "go").unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !fixture.root.path().join("forbidden.txt").exists(),
+            "cancelled worker descendants must not survive to mutate files"
+        );
+        let resumed = {
+            let mut store = fixture.journal.store.lock().unwrap();
+            store.execute(&CommandRequest::new(Command::ReconcileTool {
+                id: tools[0].id,
+                outcome: ToolOutcome {
+                    content: vec![ContentBlock::text("Explicit recovery confirmed that the command stopped before the gated mutation.")],
+                    is_error: true,
+                    structured_content: json!({"reconciled":true}),
+                },
+            }), 1_001).unwrap();
+            let current = store.get_run(fixture.run.id).unwrap();
+            let result = store
+                .execute(
+                    &CommandRequest::new(Command::ResumeRun {
+                        run_id: current.id,
+                        expected_epoch: current.epoch,
+                    }),
+                    1_002,
+                )
+                .unwrap();
+            let CommandResult::Run(run) = result.result else {
+                panic!("resume must return a fresh lease")
+            };
+            run
+        };
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            fixture
+                .executor
+                .execute(resumed.lease(), Cancellation::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(matches!(outcome, TurnOutcome::Completed));
+        assert_eq!(fixture.saved_run().state, RunState::Completed);
+        assert_eq!(fixture.tools().len(), 1);
+        assert_eq!(fixture.tools()[0].state, ToolState::Settled);
+        assert!(
+            !fixture.root.path().join("forbidden.txt").exists(),
+            "resuming a reconciled tool must not dispatch its effect again"
+        );
+        let projection = project_native(&fixture.history()).unwrap();
+        assert!(projection.issues.is_empty());
+        assert_eq!(server.finish().await.len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn capacity_failure_compacts_once_and_retries_with_a_changed_projection() {
+    for fail_again in [false, true] {
+        let server = FakeServer::start(vec![
+            capacity_error(),
+            answer("The user requested a file write, a read, and a report. No tools have run yet."),
+            if fail_again {
+                capacity_error()
+            } else {
+                answer("The compacted conversation can continue.")
+            },
+        ])
+        .await;
+        let fixture = Fixture::new(server.endpoint.clone());
+        let original_revision = fixture
+            .journal
+            .store
+            .lock()
+            .unwrap()
+            .get_branch(fixture.run.branch_id)
+            .unwrap()
+            .context_revision;
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            fixture
+                .executor
+                .execute(fixture.run.lease(), Cancellation::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        if fail_again {
+            assert!(matches!(outcome, TurnOutcome::Blocked { .. }));
+            assert_eq!(fixture.saved_run().state, RunState::Blocked);
+        } else {
+            assert!(matches!(outcome, TurnOutcome::Completed));
+            assert_eq!(fixture.saved_run().state, RunState::Completed);
+        }
+        let history = fixture.history();
+        let checkpoints = history
+            .iter()
+            .filter_map(|node| match &node.payload {
+                NodePayload::Compaction {
+                    source_revision, ..
+                } => Some(*source_revision),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(checkpoints, vec![original_revision]);
+        assert!(history.iter().any(|node| matches!(&node.payload, NodePayload::Message(message) if message.role == Role::User)), "raw user history must survive compaction");
+        assert!(fixture.tools().is_empty());
+        let requests = server.finish().await;
+        assert_eq!(
+            requests.len(),
+            3,
+            "capacity recovery must have one summary and one retry"
+        );
+        assert_eq!(requests[1]["reasoning_effort"], "off");
+        assert_eq!(requests[1]["max_tokens"], 4_096);
+        assert!(requests[1].get("tools").is_none());
+        assert_ne!(requests[0]["messages"], requests[2]["messages"]);
+        assert!(
+            requests[2]["messages"]
+                .to_string()
+                .contains("No tools have run yet.")
+        );
+        assert_eq!(
+            requests[0]["tools"], requests[2]["tools"],
+            "compaction must preserve tool schemas"
+        );
+    }
+}
+
+#[tokio::test]
+async fn tokenizer_and_generation_share_admission_and_honor_backend_capacity() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let endpoint = EndpointConfig::new(&format!("http://{address}/v1/chat/completions"))
+        .unwrap()
+        .with_tokenizer_endpoint(&format!("http://{address}/tokenize"))
+        .unwrap();
+    let fixture = Fixture::new(endpoint);
+    let admission = fixture.executor.admission.clone();
+    let server_admission = admission.clone();
+    let server = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        let count = json!({"count":3,"tokens":[11,22,33],"max_model_len":8192})
+            .to_string()
+            .into_bytes();
+        for (content_type, bytes) in [
+            ("application/json", count),
+            (
+                "text/event-stream",
+                answer("Counted within actual backend capacity.").bytes,
+            ),
+        ] {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (mut stream, request) = read_request(stream).await;
+            assert_eq!(
+                server_admission.available_permits(),
+                0,
+                "tokenization and generation must both own model admission"
+            );
+            requests.push(request);
+            stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len()).as_bytes()).await.unwrap();
+            stream.write_all(&bytes).await.unwrap();
+        }
+        requests
+    });
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(outcome, TurnOutcome::Completed));
+    assert_eq!(admission.available_permits(), 1);
+    let requests = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["messages"], requests[1]["messages"]);
+    assert_eq!(requests[0]["tools"], requests[1]["tools"]);
+    assert_eq!(
+        requests[1]["max_tokens"], 1_024,
+        "8,192-token backend must scale output reserve below the Mac profile"
+    );
+}
+
+#[tokio::test]
+async fn cancellation_during_summary_preserves_the_original_history_without_checkpoint() {
+    let server = FakeServer::start(vec![
+        capacity_error(),
+        Reply {
+            bytes: delta(json!({"content":"Incomplete rolling summary"}), Value::Null),
+            hold_open: true,
+            status: 200,
+        },
+    ])
+    .await;
+    let fixture = Fixture::new(server.endpoint.clone());
+    let original = fixture.history();
+    let cancellation = Cancellation::new();
+    let cancel_summary = async {
+        while server.sent_count.load(Ordering::SeqCst) < 2 {
+            server.sent.notified().await;
+        }
+        cancellation.cancel();
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            fixture
+                .executor
+                .execute(fixture.run.lease(), cancellation.clone()),
+            cancel_summary
+        )
+    })
+    .await
+    .unwrap();
+    assert!(matches!(outcome.unwrap(), TurnOutcome::Paused { .. }));
+    assert_eq!(fixture.saved_run().state, RunState::Paused);
+    assert_eq!(
+        fixture.history(),
+        original,
+        "cancelled compaction must not replace or truncate any source node"
+    );
+    assert!(fixture.tools().is_empty());
+    assert_eq!(fixture.executor.admission.available_permits(), 1);
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1]["reasoning_effort"], "off");
+    assert!(requests[1].get("tools").is_none());
+}
+
+#[tokio::test]
+async fn summary_revision_conflict_never_commits_a_stale_checkpoint() {
+    let server = FakeServer::start(vec![
+        capacity_error(),
+        answer("A complete summary of the earlier revision."),
+    ])
+    .await;
+    let fixture = Fixture::new(server.endpoint.clone());
+    let original = fixture.history();
+    fixture
+        .journal
+        .conflict_next_compaction
+        .store(true, Ordering::SeqCst);
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new()),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        outcome,
+        Err(strapon_agent::executor::ExecutorError::Journal(
+            strapon_store::StoreError::Conflict(_)
+        ))
+    ));
+    let history = fixture.history();
+    assert_eq!(&history[..original.len()], original.as_slice());
+    assert_eq!(history.len(), original.len() + 1);
+    assert!(
+        matches!(&history.last().unwrap().payload, NodePayload::Message(message) if message.content.iter().any(|block| matches!(block, ContentBlock::Text { text } if text.contains("Concurrent correction"))))
+    );
+    assert!(
+        history
+            .iter()
+            .all(|node| !matches!(node.payload, NodePayload::Compaction { .. }))
+    );
+    assert!(fixture.tools().is_empty());
+    assert_eq!(fixture.executor.admission.available_permits(), 1);
+    assert_eq!(
+        server.finish().await.len(),
+        2,
+        "a failed checkpoint CAS must not issue a stale generation retry"
+    );
+}
+
+#[tokio::test]
+async fn durable_pause_before_prepare_or_start_prevents_native_dispatch() {
+    for before_prepare in [false, true] {
+        let server = FakeServer::start(vec![tool_reply(
+            "write-1",
+            "write",
+            json!({"path":"forbidden.txt","content":"pause must win"}),
+        )])
+        .await;
+        let fixture = Fixture::new(server.endpoint.clone());
+        if before_prepare {
+            fixture
+                .journal
+                .pause_before_prepare
+                .store(true, Ordering::SeqCst);
+        } else {
+            fixture
+                .journal
+                .pause_before_start
+                .store(true, Ordering::SeqCst);
+        }
+        // The cancellation token stays live: the journal's pause request alone
+        // must prevent a dispatch that lost the race to the user.
+        let cancellation = Cancellation::new();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            fixture
+                .executor
+                .execute(fixture.run.lease(), cancellation.clone()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!cancellation.is_cancelled());
+        assert!(matches!(outcome, TurnOutcome::Paused { .. }));
+        let run = fixture.saved_run();
+        assert_eq!(run.state, RunState::Paused);
+        assert!(run.pause_requested);
+        assert!(!fixture.root.path().join("forbidden.txt").exists());
+        let tools = fixture.tools();
+        if before_prepare {
+            assert!(tools.is_empty());
+        } else {
+            assert_eq!(tools.len(), 1);
+            assert_eq!(tools[0].state, ToolState::Prepared);
+            assert!(tools[0].process.is_none());
+            assert!(tools[0].outcome.is_none());
+        }
+        assert_eq!(server.finish().await.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn pause_committed_before_completion_is_returned_as_paused() {
+    let server = FakeServer::start(vec![answer("The final answer remains saved.")]).await;
+    let fixture = Fixture::new(server.endpoint.clone());
+    fixture
+        .journal
+        .pause_before_completion
+        .store(true, Ordering::SeqCst);
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let run = fixture.saved_run();
+    assert_eq!(run.state, RunState::Paused);
+    assert!(run.pause_requested);
+    let TurnOutcome::Paused { reason } = outcome else {
+        panic!("executor must report the authoritative paused completion")
+    };
+    assert_eq!(Some(reason), run.reason);
+    assert!(fixture.history().iter().any(|node| matches!(&node.payload, NodePayload::Message(message) if message.role == Role::Assistant && message.content.iter().any(|block| matches!(block, ContentBlock::Text { text } if text == "The final answer remains saved.")))));
+    assert!(fixture.tools().is_empty());
+    assert_eq!(server.finish().await.len(), 1);
+}

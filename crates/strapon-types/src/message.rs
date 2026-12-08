@@ -99,6 +99,17 @@ pub struct SystemPatch {
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum NodePayload {
     Message(Message),
+    /// Visible diagnostic history; never projected into executable context.
+    InterruptedAssistant {
+        run_id: crate::RunId,
+        content: Vec<ContentBlock>,
+        model: Option<String>,
+        usage: Option<TokenUsage>,
+        reason: String,
+        /// Opaque incomplete tool arguments and provider diagnostics.
+        #[serde(default, skip_serializing_if = "Value::is_null")]
+        partial_response: Value,
+    },
     SystemPatch(SystemPatch),
     ContextEdit {
         target: NodeId,

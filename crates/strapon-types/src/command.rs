@@ -59,11 +59,22 @@ pub enum Command {
         session_id: SessionId,
         branch_id: BranchId,
     },
+    /// Append a user message and acquire its executor in one transaction.
+    BeginTurn {
+        id: RunId,
+        session_id: SessionId,
+        branch_id: BranchId,
+        expected_revision: Revision,
+        user_node_id: NodeId,
+        message: Message,
+    },
     SetRunState {
         lease: RunLease,
         state: RunState,
         reason: Option<String>,
     },
+    /// Persist user pause intent without fencing an executor doing cleanup.
+    RequestRunPause { lease: RunLease },
     /// Acquires a new fencing epoch for a paused/blocked/interrupted run.
     ResumeRun { run_id: RunId, expected_epoch: u64 },
     PrepareTool {
@@ -87,6 +98,20 @@ pub enum Command {
         lease: RunLease,
         id: ToolInvocationId,
         outcome: ToolOutcome,
+    },
+    /// The conversation result is derived from this exact durable outcome.
+    SettleToolAndAppend {
+        lease: RunLease,
+        id: ToolInvocationId,
+        outcome: ToolOutcome,
+        expected_revision: Revision,
+        node_id: NodeId,
+    },
+    /// Fence the run and retain uncertain effects for explicit recovery.
+    MarkToolUncertain {
+        lease: RunLease,
+        id: ToolInvocationId,
+        reason: String,
     },
     /// Restricted to explicit user recovery by the runtime; never exposed as an agent tool.
     ReconcileTool {

@@ -105,6 +105,12 @@ impl Store {
         Ok(Self { connection })
     }
 
+    /// Read an existing success before admission checks. This is historical
+    /// acknowledgement only; execution still decides disposition transactionally.
+    pub fn replay_command(&self, request: &CommandRequest) -> Result<Option<CommandOutcome>> {
+        command_receipt(&self.connection, request.id, &request_hash(request)?)
+    }
+
     /// Replayed success receipts precede CAS/lease validation. A receipt is an
     /// acknowledgement of past work, not fresh authority to launch a process.
     pub fn execute(
@@ -127,21 +133,9 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let receipt: Option<(String, String)> = tx
-            .query_row(
-                "SELECT request_hash, outcome FROM commands WHERE id = ?1",
-                [request.id.to_string()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        if let Some((saved_hash, outcome)) = receipt {
-            if saved_hash != request_hash {
-                return Err(StoreError::Conflict(
-                    "command ID was already used with another request".into(),
-                ));
-            }
+        if let Some(outcome) = command_receipt(&tx, request.id, &request_hash)? {
             return Ok(CommandExecution {
-                outcome: serde_json::from_str(&outcome)?,
+                outcome,
                 disposition: CommandDisposition::Replayed,
             });
         }
@@ -190,6 +184,55 @@ impl Store {
             &self.connection,
             "SELECT record FROM sessions WHERE archived = 0 ORDER BY updated_at DESC, id DESC LIMIT ?1",
             [limit],
+        )
+    }
+
+    /// Lists all run states in ascending UUID order, optionally within a session.
+    /// The cursor is exclusive; UUID order does not guarantee chronological order.
+    /// Pages are not a snapshot: concurrent inserts below the cursor may be omitted.
+    pub fn list_runs(
+        &self,
+        session_id: Option<SessionId>,
+        after: Option<RunId>,
+        limit: u32,
+    ) -> Result<Vec<Run>> {
+        query_limit(limit)?;
+        let after = after.map(|id| id.to_string()).unwrap_or_default();
+        if let Some(session_id) = session_id {
+            session(&self.connection, session_id)?;
+            page_records(
+                &self.connection,
+                "SELECT record FROM runs INDEXED BY runs_session_id WHERE session_id = ?1 AND id > ?2 ORDER BY id LIMIT ?3",
+                params![session_id.to_string(), after, limit],
+            )
+        } else {
+            page_records(
+                &self.connection,
+                "SELECT record FROM runs WHERE id > ?1 ORDER BY id LIMIT ?2",
+                params![after, limit],
+            )
+        }
+    }
+
+    /// Lists every tool state for a run in ascending UUID order.
+    /// The cursor is exclusive; UUID order does not guarantee chronological order.
+    /// Pages are not a snapshot: concurrent inserts below the cursor may be omitted.
+    pub fn list_run_tools(
+        &self,
+        run_id: RunId,
+        after: Option<ToolInvocationId>,
+        limit: u32,
+    ) -> Result<Vec<ToolInvocation>> {
+        query_limit(limit)?;
+        run(&self.connection, run_id)?;
+        page_records(
+            &self.connection,
+            "SELECT record FROM tools INDEXED BY tools_run_id WHERE run_id = ?1 AND id > ?2 ORDER BY id LIMIT ?3",
+            params![
+                run_id.to_string(),
+                after.map(|id| id.to_string()).unwrap_or_default(),
+                limit
+            ],
         )
     }
 
@@ -329,7 +372,9 @@ impl Store {
                 run.epoch = increment(run.epoch)?;
                 if active {
                     let has_unknown = commands::has_unknown(&tx, run.id)?;
-                    run.state = if has_unknown {
+                    run.state = if run.pause_requested {
+                        RunState::Paused
+                    } else if has_unknown {
                         RunState::Blocked
                     } else {
                         RunState::Interrupted
@@ -337,6 +382,8 @@ impl Store {
                     run.reason = Some(
                         if has_unknown {
                             "tool_outcome_unknown"
+                        } else if run.pause_requested {
+                            "user requested pause"
                         } else {
                             "daemon_interrupted"
                         }
@@ -351,6 +398,67 @@ impl Store {
         tx.commit()?;
         Ok(changed)
     }
+}
+
+/// Check one complete serialized record without allocating its encoded bytes.
+/// Callers must include envelope overhead or reserve room before spilling data;
+/// validating only a payload does not guarantee its eventual record fits.
+pub fn validate_record_size<T: Serialize + ?Sized>(value: &T) -> Result<()> {
+    #[derive(Default)]
+    struct Counter {
+        bytes: usize,
+        exceeded: bool,
+    }
+    impl std::io::Write for Counter {
+        fn write(&mut self, value: &[u8]) -> std::io::Result<usize> {
+            let Some(bytes) = self
+                .bytes
+                .checked_add(value.len())
+                .filter(|&n| n <= MAX_RECORD_BYTES)
+            else {
+                self.exceeded = true;
+                return Err(std::io::Error::other("record size limit exceeded"));
+            };
+            self.bytes = bytes;
+            Ok(value.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter::default();
+    let result = serde_json::to_writer(&mut counter, value);
+    if counter.exceeded {
+        return Err(StoreError::Invalid(
+            "journal record exceeds 1MiB; large content requires blob storage".into(),
+        ));
+    }
+    result?;
+    Ok(())
+}
+
+fn command_receipt(
+    c: &Connection,
+    id: CommandId,
+    request_hash: &str,
+) -> Result<Option<CommandOutcome>> {
+    let receipt: Option<(String, String)> = c
+        .query_row(
+            "SELECT request_hash, outcome FROM commands WHERE id = ?1",
+            [id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((saved_hash, outcome)) = receipt else {
+        return Ok(None);
+    };
+    if saved_hash != request_hash {
+        return Err(StoreError::Conflict(
+            "command ID was already used with another request".into(),
+        ));
+    }
+    check_record(&outcome)?;
+    Ok(Some(serde_json::from_str(&outcome)?))
 }
 
 fn json<T: Serialize>(value: &T) -> Result<String> {

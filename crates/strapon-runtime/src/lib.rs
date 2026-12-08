@@ -10,6 +10,10 @@ mod paths;
 #[cfg(feature = "client")]
 mod client;
 #[cfg(feature = "server")]
+mod execution;
+#[cfg(feature = "server")]
+mod journal;
+#[cfg(feature = "server")]
 mod server;
 #[cfg(feature = "server")]
 mod state;
@@ -17,9 +21,11 @@ mod state;
 #[cfg(feature = "client")]
 pub use client::{Client, proxy_rpc};
 pub use environment::EnvironmentStore;
+#[cfg(feature = "server")]
+pub use execution::ExecutionConfig;
 pub use paths::RuntimePaths;
 #[cfg(feature = "server")]
-pub use server::serve;
+pub use server::{serve, serve_with_executor};
 #[cfg(feature = "server")]
 pub use state::StateGuard;
 

@@ -17,6 +17,12 @@ pub struct ClientRequest {
 pub enum ClientAction {
     Status,
     Execute(Box<CommandRequest>),
+    /// Runtime accepts exactly BeginTurn and schedules only a newly applied run.
+    StartTurn(Box<CommandRequest>),
+    /// Runtime accepts exactly ResumeRun and schedules its fresh executor epoch.
+    ResumeTurn(Box<CommandRequest>),
+    /// Runtime accepts exactly RequestRunPause, then signals cancellation.
+    CancelTurn(Box<CommandRequest>),
     ListSessions {
         limit: u32,
     },
@@ -25,6 +31,22 @@ pub enum ClientAction {
     },
     GetBranch {
         branch_id: BranchId,
+    },
+    GetRun {
+        run_id: RunId,
+    },
+    ListRuns {
+        session_id: Option<SessionId>,
+        after: Option<RunId>,
+        limit: u32,
+    },
+    GetTool {
+        tool_id: ToolInvocationId,
+    },
+    ListRunTools {
+        run_id: RunId,
+        after: Option<ToolInvocationId>,
+        limit: u32,
     },
     ReadBranch {
         branch_id: BranchId,
@@ -64,6 +86,10 @@ pub enum ServerResult {
     Sessions(Vec<Session>),
     Session(Session),
     Branch(Branch),
+    Run(Run),
+    Runs(Vec<Run>),
+    Tool(ToolInvocation),
+    Tools(Vec<ToolInvocation>),
     Nodes(Vec<ConversationNode>),
     Events(Vec<JournalEvent>),
     Mail(Vec<MailItem>),

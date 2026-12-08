@@ -74,6 +74,12 @@ pub fn initialize(connection: &mut Connection) -> Result<()> {
     } else {
         validate(&tx)?;
     }
+    // Additive indexes also apply to existing v1 databases. Their ordering lets
+    // cursor queries stop at the page byte limit without sorting record payloads.
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS runs_session_id ON runs(session_id, id);
+         CREATE INDEX IF NOT EXISTS tools_run_id ON tools(run_id, id);",
+    )?;
     tx.commit()?;
     Ok(())
 }

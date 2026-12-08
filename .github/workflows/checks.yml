@@ -90,7 +90,7 @@ jobs:
 
           server = {"strapon-store", "strapon-agent", "strapon-models"}
           check_tree("strapon-runtime", "client", server)
-          native = {"ignore", "globset", "regex", "libproc", "sysctl"}
+          native = {"ignore", "globset", "regex", "libproc", "sysctl", "yaml-rust2"}
           check_tree("strapon-tools", "sdk", server | native | {"strapon-runtime", "rmcp"})
           PY
       - name: Check package manifests and contents

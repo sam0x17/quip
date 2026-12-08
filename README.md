@@ -4,7 +4,7 @@ A Rust coding-agent harness with a Pi-inspired terminal interface, persistent go
 
 Implementation is underway following three Claude Fable Max cold reads and follow-up verification of the [plan](docs/implementation-plan.md). See the [review history](docs/reviews/README.md) and [implementation progress](docs/progress.md).
 
-The current development build provides a foreground journal daemon, local IPC, and session inspection commands. Its libraries implement model streaming, native tools, context projection, and compaction, but the CLI does not yet execute model turns. The interactive UI, goals, managed setup, and migration remain ahead. Keep using qwen-pi for agent work.
+The current development build can execute coding turns through a foreground daemon with an explicitly configured model endpoint. It provides native tools, context compaction, durable cancellation/resume, local IPC, and session inspection commands. The interactive UI, goals, managed setup, and migration remain ahead. Keep using qwen-pi as the installed harness until those gates pass.
 
 The workspace will support macOS and Linux, retain oMLX and Lightpanda as external engines, and replace qwen-pi's agent, interface, installer, configuration, and service-management code with Rust. A narrowly scoped oMLX compatibility patch remains until an upstream release fixes the known Qwen4 cache leak.
 

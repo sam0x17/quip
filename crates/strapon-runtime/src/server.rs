@@ -1,3 +1,8 @@
+use crate::{
+    ExecutionConfig,
+    execution::{Control, Supervisor, protocol, store_error},
+    journal::{Job, JournalHandle},
+};
 use crate::{Result, RuntimeError, RuntimePaths, StateGuard, framing, now_ms};
 use std::{
     future::Future,
@@ -13,11 +18,6 @@ use tokio::{
     sync::{mpsc, oneshot},
     task::JoinSet,
 };
-
-struct Work {
-    action: ClientAction,
-    reply: oneshot::Sender<std::result::Result<ServerResult, ProtocolError>>,
-}
 
 struct SocketFile {
     path: PathBuf,
@@ -36,9 +36,18 @@ impl Drop for SocketFile {
     }
 }
 
-/// Runs the persistent journal service until shutdown. Inference execution is a later layer.
+/// Runs the persistent journal service with inference disabled.
 pub async fn serve(paths: RuntimePaths, shutdown: impl Future<Output = ()>) -> Result<()> {
     serve_with_worker_start(paths, shutdown, || {}).await
+}
+
+/// Runs a daemon that owns accepted turns independently of attached clients.
+pub async fn serve_with_executor(
+    paths: RuntimePaths,
+    config: ExecutionConfig,
+    shutdown: impl Future<Output = ()>,
+) -> Result<()> {
+    serve_inner(paths, Some(config), shutdown, || {}).await
 }
 
 async fn serve_with_worker_start(
@@ -46,7 +55,17 @@ async fn serve_with_worker_start(
     shutdown: impl Future<Output = ()>,
     worker_start: impl FnOnce() + Send + 'static,
 ) -> Result<()> {
+    serve_inner(paths, None, shutdown, worker_start).await
+}
+
+async fn serve_inner(
+    paths: RuntimePaths,
+    execution: Option<ExecutionConfig>,
+    shutdown: impl Future<Output = ()>,
+    worker_start: impl FnOnce() + Send + 'static,
+) -> Result<()> {
     let guard = StateGuard::acquire(&paths)?;
+    let paths = guard.paths.clone();
     let socket_path = guard.paths.socket();
     if let Ok(meta) = std::fs::symlink_metadata(&socket_path) {
         if !meta.file_type().is_socket() || meta.uid() != rustix::process::geteuid().as_raw() {
@@ -76,7 +95,8 @@ async fn serve_with_worker_start(
         }
     }
     let database = guard.paths.database();
-    let (sender, mut receiver) = mpsc::channel::<Work>(64);
+    let (sender, mut receiver) = mpsc::channel::<Job>(64);
+    let journal = JournalHandle(sender);
     let (ready_tx, ready_rx) = oneshot::channel();
     let worker = std::thread::Builder::new()
         .name("strapon-journal".into())
@@ -100,11 +120,7 @@ async fn serve_with_worker_start(
                 }
             };
             while let Some(work) = receiver.blocking_recv() {
-                let response = dispatch(&mut store, work.action).map_err(|error| ProtocolError {
-                    code: error.code(),
-                    message: error.to_string(),
-                });
-                let _ = work.reply.send(response);
+                work(&mut store);
             }
         })?;
 
@@ -115,6 +131,8 @@ async fn serve_with_worker_start(
             .await
             .map_err(|_| RuntimeError::WorkerStopped)?
             .map_err(RuntimeError::State)?;
+        let mut supervisor = execution.map(|config| Supervisor::new(config, &paths, journal.clone())).transpose()?;
+        let (control_sender, mut controls) = mpsc::channel::<Control>(64);
         let listener = UnixListener::bind(&socket_path)?;
         std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
         let meta = std::fs::symlink_metadata(&socket_path)?;
@@ -125,23 +143,32 @@ async fn serve_with_worker_start(
         };
         let mut clients = JoinSet::new();
         tokio::pin!(shutdown);
-        loop {
+        let loop_result = loop {
             tokio::select! {
-                () = &mut shutdown => break,
+                () = &mut shutdown => break Ok(()),
+                Some(control) = controls.recv(), if supervisor.is_some() => {
+                    if let Some(supervisor) = &mut supervisor { supervisor.handle(control).await; }
+                },
+                Some(completion) = async { supervisor.as_mut().expect("enabled supervisor").next_completion().await },
+                    if supervisor.as_ref().is_some_and(Supervisor::has_tasks) => {
+                        if let Err(error) = supervisor.as_mut().expect("enabled supervisor").finished(completion).await { break Err(error); }
+                    },
                 Some(_) = clients.join_next(), if !clients.is_empty() => {},
                 accepted = listener.accept(), if clients.len() < 64 => {
-                    let (stream, _) = accepted?;
-                    let sender = sender.clone();
-                    clients.spawn(async move { let _ = connection(stream, sender).await; });
+                    let (stream, _) = match accepted { Ok(accepted) => accepted, Err(error) => break Err(error.into()) };
+                    let journal = journal.clone();
+                    let control = supervisor.as_ref().map(|_| control_sender.clone());
+                    clients.spawn(async move { let _ = connection(stream, journal, control).await; });
                 }
             }
-        }
+        };
         clients.abort_all();
         while clients.join_next().await.is_some() {}
-        Ok(())
+        if let Some(supervisor) = &mut supervisor { supervisor.shutdown(&mut controls).await?; }
+        loop_result
     }
     .await;
-    drop(sender);
+    drop(journal);
     tokio::task::spawn_blocking(move || worker.join())
         .await
         .map_err(|_| RuntimeError::WorkerStopped)?
@@ -149,7 +176,11 @@ async fn serve_with_worker_start(
     outcome
 }
 
-async fn connection(stream: UnixStream, sender: mpsc::Sender<Work>) -> Result<()> {
+async fn connection(
+    stream: UnixStream,
+    journal: JournalHandle,
+    control: Option<mpsc::Sender<Control>>,
+) -> Result<()> {
     if stream.peer_cred()?.uid() != rustix::process::geteuid().as_raw() {
         return Err(RuntimeError::ForeignPeer);
     }
@@ -172,17 +203,49 @@ async fn connection(stream: UnixStream, sender: mpsc::Sender<Work>) -> Result<()
             })
         } else {
             let (reply, response) = oneshot::channel();
-            match sender.try_send(Work {
-                action: request.action,
-                reply,
-            }) {
-                Ok(()) => response.await.map_err(|_| RuntimeError::WorkerStopped)?,
-                Err(mpsc::error::TrySendError::Full(_)) => Err(ProtocolError {
-                    code: ErrorCode::Busy,
-                    message: "journal queue is full; retry the same command ID".into(),
-                }),
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    return Err(RuntimeError::WorkerStopped);
+            if matches!(
+                &request.action,
+                ClientAction::StartTurn(_)
+                    | ClientAction::ResumeTurn(_)
+                    | ClientAction::CancelTurn(_)
+            ) {
+                if let Some(control) = &control {
+                    match control.try_send(Control {
+                        action: request.action,
+                        reply,
+                    }) {
+                        Ok(()) => response.await.map_err(|_| RuntimeError::WorkerStopped)?,
+                        Err(mpsc::error::TrySendError::Full(_)) => Err(protocol(
+                            ErrorCode::Busy,
+                            "execution queue is full; retry the same command ID",
+                        )),
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            Err(protocol(ErrorCode::Busy, "daemon is shutting down"))
+                        }
+                    }
+                } else {
+                    Err(protocol(
+                        ErrorCode::InvalidRequest,
+                        "daemon has no configured inference endpoint",
+                    ))
+                }
+            } else if control.is_some() && actor_command(&request.action) {
+                Err(protocol(
+                    ErrorCode::InvalidRequest,
+                    "actor commands belong to the executor; use start_turn, resume_turn, or cancel_turn",
+                ))
+            } else {
+                match journal.0.try_send(Box::new(move |store| {
+                    let _ = reply.send(dispatch(store, request.action).map_err(store_error));
+                })) {
+                    Ok(()) => response.await.map_err(|_| RuntimeError::WorkerStopped)?,
+                    Err(mpsc::error::TrySendError::Full(_)) => Err(protocol(
+                        ErrorCode::Busy,
+                        "journal queue is full; retry the same command ID",
+                    )),
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        return Err(RuntimeError::WorkerStopped);
+                    }
                 }
             }
         };
@@ -200,6 +263,28 @@ async fn connection(stream: UnixStream, sender: mpsc::Sender<Work>) -> Result<()
     }
 }
 
+fn actor_command(action: &ClientAction) -> bool {
+    let ClientAction::Execute(request) = action else {
+        return false;
+    };
+    matches!(
+        &request.command,
+        Command::BeginTurn { .. }
+            | Command::BeginRun { .. }
+            | Command::ResumeRun { .. }
+            | Command::RequestRunPause { .. }
+            | Command::SetRunState { .. }
+            | Command::PrepareTool { .. }
+            | Command::StartTool { .. }
+            | Command::BindToolProcess { .. }
+            | Command::SettleTool { .. }
+            | Command::SettleToolAndAppend { .. }
+            | Command::MarkToolUncertain { .. }
+            | Command::AppendNode { lease: Some(_), .. }
+            | Command::SendMail { lease: Some(_), .. }
+    )
+}
+
 #[cfg(test)]
 #[path = "server_tests.rs"]
 mod tests;
@@ -215,8 +300,30 @@ fn dispatch(
             daemon_pid: std::process::id(),
         },
         ClientAction::Execute(command) => {
+            if matches!(command.command, Command::BeginTurn { .. }) {
+                return Err(strapon_store::StoreError::Invalid(
+                    "begin_turn requires start_turn execution control".into(),
+                ));
+            }
             ServerResult::Command(Box::new(store.execute(&command, now_ms())?))
         }
+        ClientAction::StartTurn(_) | ClientAction::ResumeTurn(_) | ClientAction::CancelTurn(_) => {
+            return Err(strapon_store::StoreError::Invalid(
+                "execution control requires the supervisor".into(),
+            ));
+        }
+        ClientAction::GetRun { run_id } => ServerResult::Run(store.get_run(run_id)?),
+        ClientAction::ListRuns {
+            session_id,
+            after,
+            limit,
+        } => ServerResult::Runs(store.list_runs(session_id, after, limit)?),
+        ClientAction::GetTool { tool_id } => ServerResult::Tool(store.get_tool(tool_id)?),
+        ClientAction::ListRunTools {
+            run_id,
+            after,
+            limit,
+        } => ServerResult::Tools(store.list_run_tools(run_id, after, limit)?),
         ClientAction::ListSessions { limit } => ServerResult::Sessions(store.list_sessions(limit)?),
         ClientAction::GetSession { session_id } => {
             ServerResult::Session(store.get_session(session_id)?)

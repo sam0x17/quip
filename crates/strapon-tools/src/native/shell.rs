@@ -18,9 +18,8 @@ use tokio::{
 
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+const INSPECTION_TIMEOUT: Duration = Duration::from_secs(1);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
-const PASSIVE_INSPECTION_TIMEOUT: Duration = Duration::from_millis(100);
-const PASSIVE_INSPECTION_RETRIES: usize = 2;
 
 /// Owns an unreaped PID until its process group has been signaled. This matters:
 /// signaling after reaping could target a newly reused PID/process-group ID.
@@ -82,12 +81,13 @@ impl OwnedProcess {
 
     /// Darwin signals a snapshot of group members. Forks during that traversal
     /// can miss one signal, so rescan/re-signal before releasing our PID reservation.
-    fn kill_group(&mut self) -> io::Result<CleanupReport> {
-        self.kill_group_with(group_snapshot, std::time::Instant::now)
+    fn kill_group(&mut self, force: bool) -> io::Result<CleanupReport> {
+        self.kill_group_with(force, group_snapshot, std::time::Instant::now)
     }
 
     fn kill_group_with(
         &mut self,
+        force: bool,
         mut inspect: impl FnMut(Pid) -> io::Result<Vec<GroupMember>>,
         mut now: impl FnMut() -> std::time::Instant,
     ) -> io::Result<CleanupReport> {
@@ -95,12 +95,10 @@ impl OwnedProcess {
             return Ok(CleanupReport::default());
         }
         let started = now();
-        let deadline = started + CLEANUP_TIMEOUT;
-        let passive_deadline = started + PASSIVE_INSPECTION_TIMEOUT;
+        let inspection_deadline = started + INSPECTION_TIMEOUT;
+        let mut cleanup_deadline = force.then_some(started + CLEANUP_TIMEOUT);
         let mut quiescent = None;
         let mut report = CleanupReport::default();
-        let mut inspection_failures = 0;
-        let mut signal_attempted = false;
         loop {
             // ECHILD disarms before any further signal. The runtime must own
             // child reaping exclusively during the syscall gap that remains.
@@ -128,22 +126,23 @@ impl OwnedProcess {
                 }
                 Err(error) => {
                     quiescent = None;
-                    inspection_failures += 1;
-                    // Unrelated /proc churn can invalidate a snapshot. Retry
-                    // briefly without signaling if the leader is already dead.
-                    should_signal = !leader_exited
-                        || signal_attempted
-                        || inspection_failures > PASSIVE_INSPECTION_RETRIES
-                        || now() >= passive_deadline;
+                    // Unrelated /proc churn does not establish group activity.
+                    // Keep inspecting until proof or the classification deadline.
+                    should_signal = !leader_exited || cleanup_deadline.is_some();
                     Some(error)
                 }
             };
-            // Even a slow first scan must attempt cleanup before returning an
-            // error; the caller's direct-child fallback cannot stop descendants.
-            let deadline_reached = now() >= deadline;
-            should_signal |= deadline_reached;
+            let observed_at = now();
+            if cleanup_deadline.is_none() && observed_at >= inspection_deadline {
+                // Inspection was inconclusive. Forced cleanup gets its own full
+                // budget; a busy host cannot consume that budget before signaling.
+                report.inspection_failed = true;
+                should_signal = true;
+            }
+            let deadline_reached = cleanup_deadline.is_some_and(|end| observed_at >= end);
+            should_signal |= force || deadline_reached;
             let signal_error = if should_signal {
-                signal_attempted = true;
+                cleanup_deadline.get_or_insert(observed_at + CLEANUP_TIMEOUT);
                 // A signal after failed inspection may interrupt unseen work.
                 // Preserve that uncertainty even if later snapshots succeed.
                 report.inspection_failed |= inspection_error.is_some();
@@ -188,7 +187,7 @@ impl OwnedProcess {
 impl Drop for OwnedProcess {
     fn drop(&mut self) {
         if !self.reaped {
-            if self.kill_group().is_err() && !self.reaped {
+            if self.kill_group(true).is_err() && !self.reaped {
                 let _ = self.child.kill();
             }
             // A dropped execution future leaves no detached cleanup task. As
@@ -370,7 +369,7 @@ pub(crate) async fn bash(
     }
 
     // Keep the unreaped group leader reserved until every signal is sent.
-    let cleanup = process.kill_group();
+    let cleanup = process.kill_group(stop != Stop::Finished);
     // A redirected background job can retain no pipe and outlive the leader.
     // Cleaning it up is an interrupted effect, even if the leader exited zero.
     let background_interrupted = stop == Stop::Finished
@@ -573,7 +572,8 @@ fn linux_group_snapshot(group: Pid, proc_root: &std::path::Path) -> io::Result<V
             members.push(GroupMember {
                 pid: pid.as_raw_nonzero().get() as u32,
                 start_identity: stat.start_ticks.to_string(),
-                runnable: !matches!(stat.state, b'Z' | b'X'),
+                // The main thread may be a zombie while worker threads run.
+                runnable: stat.threads > 1 || !matches!(stat.state, b'Z' | b'X'),
             });
         }
     }
@@ -636,6 +636,7 @@ fn platform_identity(pid: i32) -> io::Result<(String, String)> {
 struct LinuxStat {
     state: u8,
     process_group: i32,
+    threads: u64,
     start_ticks: u64,
 }
 
@@ -657,6 +658,9 @@ fn parse_linux_stat(raw: &[u8]) -> io::Result<LinuxStat> {
         process_group: fields[2]
             .parse()
             .map_err(|_| io::Error::other("process group is invalid"))?,
+        threads: fields[17]
+            .parse()
+            .map_err(|_| io::Error::other("process thread count is invalid"))?,
         start_ticks: fields[19]
             .parse()
             .map_err(|_| io::Error::other("process start identity is invalid"))?,
@@ -687,10 +691,10 @@ fn platform_identity(pid: i32) -> io::Result<(String, String)> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn terminal_leader_allows_bounded_passive_snapshot_retries() {
+    fn terminal_leader_inspection_is_separate_from_forced_cleanup() {
         use super::*;
 
-        for failures in [1, PASSIVE_INSPECTION_RETRIES + 1] {
+        for (force, expire_inspection) in [(false, false), (false, true), (true, false)] {
             let child = Command::new("/bin/sh")
                 .args(["-c", "exit 0"])
                 .process_group(0)
@@ -706,29 +710,70 @@ mod tests {
                 .unwrap()
                 .exited()
             );
-            let mut calls = 0;
+            let calls = std::cell::Cell::new(0);
             let fixed_time = std::time::Instant::now();
             let report = process
                 .kill_group_with(
+                    force,
                     |_| {
-                        calls += 1;
-                        if calls <= failures {
+                        calls.set(calls.get() + 1);
+                        if calls.get() <= 5 {
                             Err(io::Error::other("simulated incomplete process snapshot"))
                         } else {
                             Ok(Vec::new())
                         }
                     },
-                    || fixed_time,
+                    || {
+                        if expire_inspection && calls.get() >= 2 {
+                            fixed_time + INSPECTION_TIMEOUT
+                        } else {
+                            fixed_time
+                        }
+                    },
                 )
                 .unwrap();
             process.reap().unwrap();
-            assert_eq!(calls, failures + 2);
-            assert_eq!(
-                report.inspection_failed,
-                failures > PASSIVE_INSPECTION_RETRIES
-            );
+            assert_eq!(calls.get(), 7);
+            assert_eq!(report.inspection_failed, force || expire_inspection);
             assert!(!report.background_interrupted);
         }
+    }
+
+    #[test]
+    fn forced_cleanup_gets_a_fresh_deadline_that_does_not_extend() {
+        use super::*;
+
+        let child = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut process = OwnedProcess::new(child).unwrap();
+        waitid(
+            WaitId::Pid(process.pid),
+            WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+        )
+        .unwrap();
+        let calls = std::cell::Cell::new(0);
+        let started = std::time::Instant::now();
+        let result = process.kill_group_with(
+            false,
+            |_| {
+                calls.set(calls.get() + 1);
+                if calls.get() <= 3 {
+                    Err(io::Error::other("persistent incomplete process snapshot"))
+                } else {
+                    Ok(Vec::new())
+                }
+            },
+            || match calls.get() {
+                0 => started,
+                count => started + INSPECTION_TIMEOUT + CLEANUP_TIMEOUT * (count - 1),
+            },
+        );
+        process.reap().unwrap();
+        assert!(result.is_err());
+        assert_eq!(calls.get(), 2);
     }
 
     #[test]
@@ -736,32 +781,39 @@ mod tests {
         use super::*;
 
         let proc_root = tempfile::tempdir().unwrap();
-        for (pid, group, state, start) in [
-            (2, 0, 'S', 1),
-            (100, 100, 'Z', 10),
-            (101, 100, 'S', 11),
-            (102, 100, 'Z', 12),
-            (200, 200, 'S', 20),
+        for (pid, group, state, threads, start) in [
+            (2, 0, 'S', 1, 1),
+            (100, 100, 'Z', 1, 10),
+            (101, 100, 'S', 1, 11),
+            (102, 100, 'Z', 1, 12),
+            (104, 100, 'Z', 2, 14),
+            (200, 200, 'S', 1, 20),
         ] {
             let entry = proc_root.path().join(pid.to_string());
             std::fs::create_dir(&entry).unwrap();
             std::fs::write(
                 entry.join("stat"),
                 format!(
-                    "{pid} (fixture (command)) {state} 1 {group} {group} 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 {start} 0\n"
+                    "{pid} (fixture (command)) {state} 1 {group} {group} 0 0 0 0 0 0 0 0 0 0 0 0 0 {threads} 0 {start} 0\n"
                 ),
             )
             .unwrap();
         }
         let group = Pid::from_raw(100).unwrap();
         let members = linux_group_snapshot(group, proc_root.path()).unwrap();
-        assert_eq!(members.len(), 2);
+        assert_eq!(members.len(), 3);
         assert_eq!(members[0].pid, 101);
         assert_eq!(members[0].start_identity, "11");
         assert!(members[0].runnable);
         assert_eq!(members[1].pid, 102);
         assert_eq!(members[1].start_identity, "12");
         assert!(!members[1].runnable);
+        assert_eq!(members[2].pid, 104);
+        assert_eq!(members[2].start_identity, "14");
+        assert!(
+            members[2].runnable,
+            "worker threads can outlive their leader"
+        );
 
         // A process can disappear between enumerating and opening its stat file.
         // That incomplete snapshot cannot prove that no descendants remain.
@@ -813,6 +865,7 @@ mod tests {
         let value = super::parse_linux_stat(raw).unwrap();
         assert_eq!(value.state, b'S');
         assert_eq!(value.process_group, 123);
+        assert_eq!(value.threads, 1);
         assert_eq!(value.start_ticks, 987654);
         assert!(super::parse_linux_stat(b"123 no command fields").is_err());
     }

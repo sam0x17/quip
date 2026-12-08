@@ -1,6 +1,15 @@
 use crate::*;
 
 pub(super) fn apply(c: &Connection, command: &Command, now: TimestampMs) -> Result<CommandResult> {
+    apply_with_waiting(c, command, now, false)
+}
+
+fn apply_with_waiting(
+    c: &Connection,
+    command: &Command,
+    now: TimestampMs,
+    allow_waiting_append: bool,
+) -> Result<CommandResult> {
     match command {
         Command::CreateSession {
             id,
@@ -88,7 +97,20 @@ pub(super) fn apply(c: &Connection, command: &Command, now: TimestampMs) -> Resu
             let mut session = writable_session(c, *session_id)?;
             let mut branch = own_branch(c, *session_id, *branch_id)?;
             revision(branch.context_revision, *expected_revision)?;
-            actor(c, *session_id, *lease, false, Some(*branch_id))?;
+            actor(
+                c,
+                *session_id,
+                *lease,
+                allow_waiting_append || matches!(payload, NodePayload::InterruptedAssistant { .. }),
+                Some(*branch_id),
+            )?;
+            if let NodePayload::InterruptedAssistant { run_id, .. } = payload
+                && lease.map(|lease| lease.run_id) != Some(*run_id)
+            {
+                return Err(StoreError::Invalid(
+                    "interrupted assistant history requires its own run lease".into(),
+                ));
+            }
             unused(c, "nodes", &id.to_string())?;
             validate_node(c, &branch, payload)?;
             let consumption = if let Some(consumption) = consume_mail {
@@ -198,6 +220,56 @@ pub(super) fn apply(c: &Connection, command: &Command, now: TimestampMs) -> Resu
             )?;
             Ok(CommandResult::Session(session))
         }
+        Command::BeginTurn {
+            id,
+            session_id,
+            branch_id,
+            expected_revision,
+            user_node_id,
+            message,
+        } => {
+            if message.role != Role::User
+                || message.tool_call_id.is_some()
+                || message.content.iter().any(|block| {
+                    !matches!(
+                        block,
+                        ContentBlock::Text { .. }
+                            | ContentBlock::Image { .. }
+                            | ContentBlock::Resource { .. }
+                    )
+                })
+            {
+                return Err(StoreError::Invalid(
+                    "a turn must begin with a user message".into(),
+                ));
+            }
+            let CommandResult::Run(run) = apply(
+                c,
+                &Command::BeginRun {
+                    id: *id,
+                    session_id: *session_id,
+                    branch_id: *branch_id,
+                },
+                now,
+            )?
+            else {
+                unreachable!("begin_run returns a run")
+            };
+            apply(
+                c,
+                &Command::AppendNode {
+                    session_id: *session_id,
+                    branch_id: *branch_id,
+                    expected_revision: *expected_revision,
+                    id: *user_node_id,
+                    payload: NodePayload::Message(message.clone()),
+                    lease: Some(run.lease()),
+                    consume_mail: None,
+                },
+                now,
+            )?;
+            Ok(CommandResult::Run(run))
+        }
         Command::BeginRun {
             id,
             session_id,
@@ -226,10 +298,18 @@ pub(super) fn apply(c: &Connection, command: &Command, now: TimestampMs) -> Resu
                 epoch: 1,
                 state: RunState::Running,
                 reason: None,
+                pause_requested: false,
             };
             c.execute("INSERT INTO runs(id,session_id,branch_id,epoch,state,record) VALUES (?1,?2,?3,?4,?5,?6)",
                 params![id.to_string(), session_id.to_string(), branch_id.to_string(), sql_integer(run.epoch)?, run_state(run.state), json(&run)?])?;
             emit(c, *session_id, Event::RunChanged(run.clone()), now)?;
+            Ok(CommandResult::Run(run))
+        }
+        Command::RequestRunPause { lease } => {
+            let mut run = executing_run(c, *lease, true)?;
+            run.pause_requested = true;
+            put_run(c, &run)?;
+            emit(c, run.session_id, Event::RunChanged(run.clone()), now)?;
             Ok(CommandResult::Run(run))
         }
         Command::SetRunState {
@@ -243,6 +323,14 @@ pub(super) fn apply(c: &Connection, command: &Command, now: TimestampMs) -> Resu
                     "terminal runs cannot be changed".into(),
                 ));
             }
+            // The pause request can commit after an executor's last check but
+            // before completion. Preserve the user's durable intent atomically.
+            let paused_completion = *state == RunState::Completed && run.pause_requested;
+            let state = if paused_completion {
+                RunState::Paused
+            } else {
+                *state
+            };
             if matches!(state, RunState::Running | RunState::Waiting)
                 && !matches!(run.state, RunState::Running | RunState::Waiting)
             {
@@ -250,7 +338,7 @@ pub(super) fn apply(c: &Connection, command: &Command, now: TimestampMs) -> Resu
                     "use resume_run to obtain a fresh executor epoch".into(),
                 ));
             }
-            if *state == RunState::Completed {
+            if state == RunState::Completed {
                 let pending: bool = c.query_row(
                     "SELECT EXISTS(SELECT 1 FROM tools WHERE run_id = ?1 AND state != 'settled')",
                     [run.id.to_string()],
@@ -266,8 +354,12 @@ pub(super) fn apply(c: &Connection, command: &Command, now: TimestampMs) -> Resu
                 mark_started_unknown(c, &run, now)?;
                 run.epoch = increment(run.epoch)?;
             }
-            run.state = *state;
-            run.reason = reason.clone();
+            run.state = state;
+            run.reason = if paused_completion {
+                Some("user requested pause".into())
+            } else {
+                reason.clone()
+            };
             put_run(c, &run)?;
             emit(c, run.session_id, Event::RunChanged(run.clone()), now)?;
             Ok(CommandResult::Run(run))
@@ -299,6 +391,7 @@ pub(super) fn apply(c: &Connection, command: &Command, now: TimestampMs) -> Resu
             run.epoch = increment(run.epoch)?;
             run.state = RunState::Running;
             run.reason = None;
+            run.pause_requested = false;
             put_run(c, &run)?;
             emit(c, run.session_id, Event::RunChanged(run.clone()), now)?;
             Ok(CommandResult::Run(run))
@@ -312,6 +405,11 @@ pub(super) fn apply(c: &Connection, command: &Command, now: TimestampMs) -> Resu
             effect,
         } => {
             let run = executing_run(c, *lease, false)?;
+            if run.pause_requested {
+                return Err(StoreError::Conflict(
+                    "run has a pending user pause request".into(),
+                ));
+            }
             if call_id.is_empty() || call_id.len() > 1024 || name.is_empty() || name.len() > 1024 {
                 return Err(StoreError::Invalid(
                     "tool call ID and name must be nonempty and bounded".into(),
@@ -339,6 +437,7 @@ pub(super) fn apply(c: &Connection, command: &Command, now: TimestampMs) -> Resu
                 state: ToolState::Prepared,
                 process: None,
                 outcome: None,
+                result_node_id: None,
             };
             c.execute("INSERT INTO tools(id,run_id,session_id,call_id,state,record) VALUES (?1,?2,?3,?4,?5,?6)",
                 params![id.to_string(), run.id.to_string(), run.session_id.to_string(), call_id, tool_state(tool.state), json(&tool)?])?;
@@ -346,7 +445,11 @@ pub(super) fn apply(c: &Connection, command: &Command, now: TimestampMs) -> Resu
             Ok(CommandResult::Tool(tool))
         }
         Command::StartTool { lease, id } => {
-            executing_run(c, *lease, false)?;
+            if executing_run(c, *lease, false)?.pause_requested {
+                return Err(StoreError::Conflict(
+                    "run has a pending user pause request".into(),
+                ));
+            }
             let mut tool = own_tool(c, *lease, *id)?;
             if tool.state != ToolState::Prepared {
                 return Err(StoreError::Conflict(
@@ -359,11 +462,16 @@ pub(super) fn apply(c: &Connection, command: &Command, now: TimestampMs) -> Resu
             Ok(CommandResult::Tool(tool))
         }
         Command::BindToolProcess { lease, id, process } => {
-            executing_run(c, *lease, true)?;
+            let run = executing_run(c, *lease, true)?;
             let mut tool = own_tool(c, *lease, *id)?;
             if tool.state != ToolState::Started {
                 return Err(StoreError::Conflict(
                     "process identity can only bind to a started invocation".into(),
+                ));
+            }
+            if run.pause_requested && tool.process.is_none() {
+                return Err(StoreError::Conflict(
+                    "cannot bind a new process after a user pause request".into(),
                 ));
             }
             if process.pid == 0
@@ -406,6 +514,71 @@ pub(super) fn apply(c: &Connection, command: &Command, now: TimestampMs) -> Resu
             put_tool(c, &tool)?;
             emit(c, tool.session_id, Event::ToolChanged(tool.clone()), now)?;
             Ok(CommandResult::Tool(tool))
+        }
+        Command::SettleToolAndAppend {
+            lease,
+            id,
+            outcome,
+            expected_revision,
+            node_id,
+        } => {
+            let run = executing_run(c, *lease, true)?;
+            let invocation = own_tool(c, *lease, *id)?;
+            if invocation.result_node_id.is_some() {
+                return Err(StoreError::Conflict(
+                    "tool invocation already has a conversation result".into(),
+                ));
+            }
+            // Both transitions run under execute's one transaction. A stale
+            // context revision or receipt failure rolls back the settlement too.
+            let CommandResult::Tool(mut invocation) = apply(
+                c,
+                &Command::SettleTool {
+                    lease: *lease,
+                    id: *id,
+                    outcome: outcome.clone(),
+                },
+                now,
+            )?
+            else {
+                unreachable!("settle_tool returns an invocation")
+            };
+            let result = apply_with_waiting(
+                c,
+                &Command::AppendNode {
+                    session_id: run.session_id,
+                    branch_id: run.branch_id,
+                    expected_revision: *expected_revision,
+                    id: *node_id,
+                    payload: NodePayload::Message(outcome.message(invocation.call_id.clone())),
+                    lease: Some(*lease),
+                    consume_mail: None,
+                },
+                now,
+                true,
+            )?;
+            invocation.result_node_id = Some(*node_id);
+            put_tool(c, &invocation)?;
+            emit(c, run.session_id, Event::ToolChanged(invocation), now)?;
+            Ok(result)
+        }
+        Command::MarkToolUncertain { lease, id, reason } => {
+            executing_run(c, *lease, true)?;
+            let tool = own_tool(c, *lease, *id)?;
+            if tool.state != ToolState::Started {
+                return Err(StoreError::Conflict(
+                    "only a started tool can acquire an uncertain outcome".into(),
+                ));
+            }
+            apply(
+                c,
+                &Command::SetRunState {
+                    lease: *lease,
+                    state: RunState::Blocked,
+                    reason: Some(reason.clone()),
+                },
+                now,
+            )
         }
         Command::ReconcileTool { id, outcome } => {
             let mut tool = tool(c, *id)?;
@@ -580,6 +753,28 @@ fn insert_branch(c: &Connection, branch: &Branch) -> Result<()> {
 }
 fn validate_node(c: &Connection, branch: &Branch, payload: &NodePayload) -> Result<()> {
     match payload {
+        NodePayload::InterruptedAssistant {
+            run_id, content, ..
+        } => {
+            let run = run(c, *run_id)?;
+            if run.session_id != branch.session_id || run.branch_id != branch.id {
+                return Err(StoreError::Invalid(
+                    "interrupted response belongs to a different run branch".into(),
+                ));
+            }
+            if content.iter().any(|block| {
+                !matches!(
+                    block,
+                    ContentBlock::Text { .. }
+                        | ContentBlock::Thinking { .. }
+                        | ContentBlock::Resource { .. }
+                )
+            }) {
+                return Err(StoreError::Invalid(
+                    "interrupted response content must be non-executable diagnostics".into(),
+                ));
+            }
+        }
         NodePayload::ContextEdit { target, .. } => {
             if !is_ancestor(c, branch.session_id, branch.head, *target)? {
                 return Err(StoreError::Invalid(

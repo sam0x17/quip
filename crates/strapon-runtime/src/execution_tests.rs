@@ -1,0 +1,328 @@
+use super::*;
+use crate::{StateGuard, journal::Job};
+use std::{
+    ffi::OsString,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
+use strapon_store::Store;
+use tokio::{sync::OwnedSemaphorePermit, task::JoinHandle, time::timeout};
+
+struct Worker(JoinHandle<()>);
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct Fixture {
+    supervisor: Supervisor,
+    journal: JournalHandle,
+    drop_next_job: Arc<AtomicBool>,
+    _worker: Worker,
+    // Even a regression that accidentally starts an executor cannot contact a model.
+    _model_admission: OwnedSemaphorePermit,
+    directory: tempfile::TempDir,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::new(
+            directory.path().join("state"),
+            directory.path().join("config"),
+        )
+        .unwrap();
+        drop(StateGuard::acquire(&paths).unwrap());
+        let (sender, mut receiver) = mpsc::channel::<Job>(64);
+        let journal = JournalHandle(sender);
+        let drop_next_job = Arc::new(AtomicBool::new(false));
+        let discard = drop_next_job.clone();
+        let mut store = Store::in_memory().unwrap();
+        let worker = tokio::spawn(async move {
+            while let Some(job) = receiver.recv().await {
+                if discard.swap(false, Ordering::SeqCst) {
+                    // Lose this command before application, then continue serving
+                    // reads so finalization can inspect the authoritative epoch.
+                    drop(job);
+                } else {
+                    job(&mut store);
+                }
+            }
+        });
+        let config = ExecutionConfig::qwen(
+            "http://127.0.0.1:9/v1/chat/completions",
+            "supervisor-test",
+            std::env::current_exe().unwrap(),
+            8192,
+            1024,
+        )
+        .unwrap();
+        let supervisor = Supervisor::new(config, &paths, journal.clone()).unwrap();
+        let model_admission = supervisor.admission.clone().acquire_owned().await.unwrap();
+        Self {
+            supervisor,
+            journal,
+            drop_next_job,
+            _worker: Worker(worker),
+            _model_admission: model_admission,
+            directory,
+        }
+    }
+
+    async fn command(&self, command: Command) -> CommandResult {
+        self.journal
+            .execute_with_disposition(CommandRequest::new(command))
+            .await
+            .unwrap()
+            .outcome
+            .result
+    }
+
+    async fn begin(&self) -> Run {
+        let environment = self
+            .supervisor
+            .environments
+            .save([(OsString::from("SHELL"), OsString::from("/bin/sh"))])
+            .unwrap();
+        let CommandResult::Session(session) = self
+            .command(Command::CreateSession {
+                id: SessionId::new(),
+                branch_id: BranchId::new(),
+                parent_id: None,
+                cwd: self.directory.path().to_str().unwrap().into(),
+                name: "supervisor test".into(),
+                environment: Some(environment),
+            })
+            .await
+        else {
+            panic!("create_session did not return a session");
+        };
+        let CommandResult::Run(run) = self
+            .command(Command::BeginRun {
+                id: RunId::new(),
+                session_id: session.id,
+                branch_id: session.active_branch,
+            })
+            .await
+        else {
+            panic!("begin_run did not return a run");
+        };
+        run
+    }
+
+    async fn pause(&self, lease: RunLease) -> Run {
+        let CommandResult::Run(run) = self
+            .command(Command::SetRunState {
+                lease,
+                state: RunState::Paused,
+                reason: Some("test pause".into()),
+            })
+            .await
+        else {
+            panic!("set_run_state did not return a run");
+        };
+        run
+    }
+
+    fn install_waiting_actor(&mut self, lease: RunLease) {
+        let cancellation = Cancellation::new();
+        let token = cancellation.clone();
+        let journal = self.journal.clone();
+        let task = self.supervisor.tasks.spawn(async move {
+            token.cancelled().await;
+            journal
+                .execute_with_disposition(CommandRequest::new(Command::SetRunState {
+                    lease,
+                    state: RunState::Paused,
+                    reason: Some("test cleanup".into()),
+                }))
+                .await
+                .unwrap();
+            (lease, Ok(()))
+        });
+        self.supervisor.active.insert(
+            lease.run_id,
+            ActiveRun {
+                lease,
+                cancellation,
+                task: task.id(),
+            },
+        );
+    }
+
+    async fn stop(&mut self) {
+        for active in self.supervisor.active.values() {
+            active.cancellation.cancel();
+        }
+        while let Some(completion) = self.supervisor.next_completion().await {
+            self.supervisor.finished(completion).await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn resume_waits_for_the_previous_actor_to_return_and_be_reaped() {
+    timeout(Duration::from_secs(10), async {
+        let mut fixture = Fixture::new().await;
+        let run = fixture.begin().await;
+        let lease = run.lease();
+        let (paused_tx, paused_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let journal = fixture.journal.clone();
+        let task = fixture.supervisor.tasks.spawn(async move {
+            let outcome = journal
+                .execute_with_disposition(CommandRequest::new(Command::SetRunState {
+                    lease,
+                    state: RunState::Paused,
+                    reason: Some("paused before actor return".into()),
+                }))
+                .await
+                .unwrap();
+            let CommandResult::Run(paused) = outcome.outcome.result else {
+                panic!("pause did not return a run");
+            };
+            paused_tx.send(paused).unwrap();
+            release_rx.await.unwrap();
+            (lease, Ok(()))
+        });
+        fixture.supervisor.active.insert(
+            run.id,
+            ActiveRun {
+                lease,
+                cancellation: Cancellation::new(),
+                task: task.id(),
+            },
+        );
+
+        let paused = paused_rx.await.unwrap();
+        let request = CommandRequest::new(Command::ResumeRun {
+            run_id: run.id,
+            expected_epoch: paused.epoch,
+        });
+        let error = fixture
+            .supervisor
+            .start(request.clone(), true)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Busy);
+        assert_eq!(fixture.supervisor.active[&run.id].lease, lease);
+        assert_eq!(fixture.journal.get_run(run.id).await.unwrap(), paused);
+        let lookup = request.clone();
+        assert!(
+            fixture
+                .journal
+                .call(move |store| store.replay_command(&lookup))
+                .await
+                .unwrap()
+                .is_none(),
+            "a rejected resume must not consume its durable command ID"
+        );
+
+        release_tx.send(()).unwrap();
+        let completion = fixture.supervisor.next_completion().await.unwrap();
+        fixture.supervisor.finished(completion).await.unwrap();
+        assert!(!fixture.supervisor.active.contains_key(&run.id));
+
+        let ServerResult::Command(receipt) = fixture.supervisor.start(request, true).await.unwrap()
+        else {
+            panic!("resume did not return its receipt");
+        };
+        let CommandResult::Run(resumed) = receipt.result else {
+            panic!("resume receipt did not contain a run");
+        };
+        assert!(resumed.epoch > paused.epoch);
+        assert_eq!(fixture.supervisor.active[&run.id].lease, resumed.lease());
+        fixture.stop().await;
+    })
+    .await
+    .expect("resume/reap ownership regression must not hang");
+}
+
+#[tokio::test]
+async fn stale_success_and_failure_cannot_retire_or_fence_a_new_epoch() {
+    timeout(Duration::from_secs(10), async {
+        let mut fixture = Fixture::new().await;
+        let original = fixture.begin().await;
+        let paused = fixture.pause(original.lease()).await;
+        let CommandResult::Run(resumed) = fixture
+            .command(Command::ResumeRun {
+                run_id: original.id,
+                expected_epoch: paused.epoch,
+            })
+            .await
+        else {
+            panic!("resume did not return a run");
+        };
+        fixture.install_waiting_actor(resumed.lease());
+        let before = fixture
+            .journal
+            .call(|store| store.last_event_sequence())
+            .await
+            .unwrap();
+
+        for result in [Ok(()), Err("obsolete actor failed".into())] {
+            fixture
+                .supervisor
+                .finished(Ok((original.lease(), result)))
+                .await
+                .unwrap();
+            let active = &fixture.supervisor.active[&original.id];
+            assert_eq!(active.lease, resumed.lease());
+            assert!(!active.cancellation.is_cancelled());
+            assert_eq!(fixture.journal.get_run(original.id).await.unwrap(), resumed);
+            assert_eq!(
+                fixture
+                    .journal
+                    .call(|store| store.last_event_sequence())
+                    .await
+                    .unwrap(),
+                before,
+                "stale completion must not emit a fence for the current actor"
+            );
+        }
+        fixture.stop().await;
+    })
+    .await
+    .expect("stale-completion regression must not hang");
+}
+
+#[tokio::test]
+async fn failed_fallback_write_retains_ownership_until_a_fence_is_persisted() {
+    timeout(Duration::from_secs(10), async {
+        let mut fixture = Fixture::new().await;
+        let run = fixture.begin().await;
+        let lease = run.lease();
+        let task = fixture
+            .supervisor
+            .tasks
+            .spawn(async move { (lease, Err("synthetic actor failure".into())) });
+        fixture.supervisor.active.insert(
+            run.id,
+            ActiveRun {
+                lease,
+                cancellation: Cancellation::new(),
+                task: task.id(),
+            },
+        );
+        let completion = fixture.supervisor.next_completion().await.unwrap();
+        fixture.drop_next_job.store(true, Ordering::SeqCst);
+
+        assert!(fixture.supervisor.finished(completion).await.is_err());
+        assert_eq!(fixture.supervisor.active[&run.id].lease, lease);
+        assert_eq!(fixture.journal.get_run(run.id).await.unwrap(), run);
+
+        fixture
+            .supervisor
+            .finished(Ok((lease, Err("retry durable actor fence".into()))))
+            .await
+            .unwrap();
+        assert!(!fixture.supervisor.active.contains_key(&run.id));
+        let persisted = fixture.journal.get_run(run.id).await.unwrap();
+        assert_eq!(persisted.state, RunState::Interrupted);
+        assert!(persisted.epoch > lease.epoch);
+    })
+    .await
+    .expect("failed-finalization regression must not hang");
+}

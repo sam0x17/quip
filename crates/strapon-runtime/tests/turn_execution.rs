@@ -1,0 +1,694 @@
+#![cfg(all(feature = "client", feature = "server"))]
+
+use serde_json::{Value, json};
+use std::{
+    ffi::OsString,
+    fs,
+    future::Future,
+    io::ErrorKind,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    path::PathBuf,
+    time::Duration,
+};
+use strapon_runtime::{
+    Client, EnvironmentStore, ExecutionConfig, RuntimeError, RuntimePaths, serve_with_executor,
+};
+use strapon_types::*;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+    sync::oneshot,
+    task::JoinHandle,
+    time::{sleep, timeout},
+};
+
+async fn bounded<T>(future: impl Future<Output = T>) -> T {
+    timeout(Duration::from_secs(10), future)
+        .await
+        .expect("fixture operation must complete without an unbounded wait")
+}
+
+struct Fixture {
+    _directory: tempfile::TempDir,
+    paths: RuntimePaths,
+    cwd: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let directory = tempfile::Builder::new()
+            .prefix("strapon-turn-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let paths = RuntimePaths::new(
+            directory.path().join("state"),
+            directory.path().join("config"),
+        )
+        .unwrap();
+        let cwd = directory.path().join("project with spaces");
+        for path in [&paths.state, &paths.config, &cwd] {
+            fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+        }
+        Self {
+            _directory: directory,
+            paths,
+            cwd: fs::canonicalize(cwd).unwrap(),
+        }
+    }
+
+    async fn start(&self, endpoint: &str) -> (Daemon, Client) {
+        let mut config = ExecutionConfig::qwen(
+            endpoint,
+            "fixture-qwen",
+            // These fixtures use file tools only. The helper must exist, but
+            // must never be invoked by the fake model's supplied calls.
+            std::env::current_exe().unwrap(),
+            65_536,
+            4096,
+        )
+        .unwrap();
+        // A replay must succeed even while the original occupies this sole slot.
+        config.max_active_runs = 1;
+        let (shutdown, receiver) = oneshot::channel();
+        let task = tokio::spawn(serve_with_executor(self.paths.clone(), config, async {
+            let _ = receiver.await;
+        }));
+        let mut daemon = Daemon {
+            shutdown: Some(shutdown),
+            task: Some(task),
+        };
+        let client = bounded(async {
+            loop {
+                match Client::connect(&self.paths).await {
+                    Ok(client) => break client,
+                    Err(RuntimeError::Io(error))
+                        if matches!(
+                            error.kind(),
+                            ErrorKind::NotFound | ErrorKind::ConnectionRefused
+                        ) => {}
+                    Err(error) => panic!("could not connect to fixture daemon: {error}"),
+                }
+                if daemon.task.as_ref().unwrap().is_finished() {
+                    panic!(
+                        "fixture daemon exited before accepting clients: {:?}",
+                        daemon.task.take().unwrap().await
+                    );
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        (daemon, client)
+    }
+
+    async fn session(&self, client: &mut Client) -> Session {
+        let environment = EnvironmentStore::open(&self.paths.state)
+            .unwrap()
+            .save([
+                (OsString::from("SHELL"), OsString::from("/bin/sh")),
+                (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
+                (
+                    OsString::from("PRIVATE_TEST_VALUE"),
+                    OsString::from("never put this in model context"),
+                ),
+            ])
+            .unwrap();
+        let response = ask(
+            client,
+            ClientAction::Execute(Box::new(CommandRequest::new(Command::CreateSession {
+                id: SessionId::new(),
+                branch_id: BranchId::new(),
+                parent_id: None,
+                cwd: self.cwd.to_str().unwrap().into(),
+                name: "daemon turn fixture".into(),
+                environment: Some(environment),
+            }))),
+        )
+        .await;
+        let CommandResult::Session(session) = command(response).result else {
+            panic!("expected session");
+        };
+        session
+    }
+}
+
+struct Daemon {
+    shutdown: Option<oneshot::Sender<()>>,
+    task: Option<JoinHandle<strapon_runtime::Result<()>>>,
+}
+
+impl Daemon {
+    async fn stop(mut self) {
+        self.shutdown.take().unwrap().send(()).unwrap();
+        bounded(self.task.as_mut().unwrap()).await.unwrap().unwrap();
+        self.task.take();
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+    }
+}
+
+struct ProviderTask(Option<JoinHandle<Vec<Value>>>);
+
+impl ProviderTask {
+    async fn finish(mut self) -> Vec<Value> {
+        let requests = bounded(self.0.as_mut().unwrap()).await.unwrap();
+        self.0.take();
+        requests
+    }
+}
+
+impl Drop for ProviderTask {
+    fn drop(&mut self) {
+        if let Some(task) = &self.0 {
+            task.abort();
+        }
+    }
+}
+
+async fn ask(client: &mut Client, action: ClientAction) -> ServerResult {
+    bounded(client.request(action)).await.unwrap()
+}
+
+fn command(response: ServerResult) -> CommandOutcome {
+    let ServerResult::Command(outcome) = response else {
+        panic!("expected command receipt, got {response:?}");
+    };
+    *outcome
+}
+
+fn prompt(session: &Session, revision: Revision) -> CommandRequest {
+    CommandRequest::new(Command::BeginTurn {
+        id: RunId::new(),
+        session_id: session.id,
+        branch_id: session.active_branch,
+        expected_revision: revision,
+        user_node_id: NodeId::new(),
+        message: Message::text(
+            Role::User,
+            "Write output.txt, read it, and report the result.",
+        ),
+    })
+}
+
+async fn get_run(client: &mut Client, id: RunId) -> Run {
+    let ServerResult::Run(run) = ask(client, ClientAction::GetRun { run_id: id }).await else {
+        panic!("expected run");
+    };
+    run
+}
+
+async fn finished_run(client: &mut Client, id: RunId) -> Run {
+    bounded(async {
+        loop {
+            let run = get_run(client, id).await;
+            if !matches!(run.state, RunState::Running | RunState::Waiting) {
+                break run;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+}
+
+async fn history(client: &mut Client, branch_id: BranchId) -> Vec<ConversationNode> {
+    let ServerResult::Nodes(mut nodes) = ask(
+        client,
+        ClientAction::ReadBranch {
+            branch_id,
+            before: None,
+            limit: 100,
+        },
+    )
+    .await
+    else {
+        panic!("expected history");
+    };
+    nodes.reverse();
+    nodes
+}
+
+async fn invocations(client: &mut Client, run_id: RunId) -> Vec<ToolInvocation> {
+    let ServerResult::Tools(tools) = ask(
+        client,
+        ClientAction::ListRunTools {
+            run_id,
+            after: None,
+            limit: 100,
+        },
+    )
+    .await
+    else {
+        panic!("expected tools");
+    };
+    tools
+}
+
+async fn listener() -> (TcpListener, String) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    (listener, endpoint)
+}
+
+async fn request(listener: &TcpListener) -> (TcpStream, Value) {
+    let (stream, _) = bounded(listener.accept()).await.unwrap();
+    let mut stream = BufReader::new(stream);
+    let mut length = None;
+    let mut header_bytes = 0;
+    loop {
+        let mut line = String::new();
+        let size = bounded(stream.read_line(&mut line)).await.unwrap();
+        assert!(size > 0, "request headers ended early");
+        header_bytes += size;
+        assert!(header_bytes < 32 * 1024);
+        if line == "\r\n" {
+            break;
+        }
+        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            length = Some(value.trim().parse::<usize>().unwrap());
+        }
+    }
+    let length = length.expect("bounded JSON request must have content length");
+    assert!(length < 2 * 1024 * 1024);
+    let mut body = vec![0; length];
+    bounded(stream.read_exact(&mut body)).await.unwrap();
+    (stream.into_inner(), serde_json::from_slice(&body).unwrap())
+}
+
+fn delta(value: Value, finish: Value) -> String {
+    format!(
+        "data: {}\n\n",
+        json!({"choices":[{"index":0,"delta":value,"finish_reason":finish}]})
+    )
+}
+
+fn tool(id: &str, name: &str, arguments: Value) -> String {
+    delta(
+        json!({"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":name,"arguments":arguments.to_string()}}]}),
+        json!("tool_calls"),
+    ) + "data: [DONE]\n\n"
+}
+
+async fn reply(stream: &mut TcpStream, body: &str) {
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    bounded(stream.write_all(response.as_bytes()))
+        .await
+        .unwrap();
+    bounded(stream.shutdown()).await.unwrap();
+}
+
+fn receipt_run(receipt: &CommandOutcome) -> Run {
+    let CommandResult::Run(run) = &receipt.result else {
+        panic!("expected run receipt");
+    };
+    run.clone()
+}
+
+#[tokio::test]
+async fn detached_turn_executes_once_and_survives_daemon_restart() {
+    let (listener, endpoint) = listener().await;
+    let (seen, received) = oneshot::channel();
+    let (release, resume) = oneshot::channel();
+    let provider = ProviderTask(Some(tokio::spawn(async move {
+        let (mut stream, first) = request(&listener).await;
+        seen.send(()).unwrap();
+        bounded(resume).await.unwrap();
+        reply(
+            &mut stream,
+            &tool(
+                "write-once",
+                "write",
+                json!({"path":"output.txt","content":"written once\n"}),
+            ),
+        )
+        .await;
+        let (mut stream, second) = request(&listener).await;
+        let messages = second["messages"].as_array().unwrap();
+        let write_call = messages
+            .iter()
+            .find_map(|message| {
+                message["tool_calls"]
+                    .as_array()?
+                    .iter()
+                    .find(|call| call["function"]["name"] == "write")
+            })
+            .expect("assistant write call must be replayed with the result");
+        assert!(messages.iter().any(|message| {
+            message["role"] == "tool"
+                && message["tool_call_id"] == write_call["id"]
+                && message["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("output.txt"))
+        }));
+        reply(
+            &mut stream,
+            &tool("read-once", "read", json!({"path":"output.txt"})),
+        )
+        .await;
+        let (mut stream, third) = request(&listener).await;
+        assert!(third["messages"].as_array().unwrap().iter().any(|message| {
+            message["role"] == "tool"
+                && message["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("written once"))
+        }));
+        reply(
+            &mut stream,
+            &(delta(
+                json!({"content":"The saved file contains written once."}),
+                json!("stop"),
+            ) + "data: [DONE]\n\n"),
+        )
+        .await;
+        vec![first, second, third]
+    })));
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let start = prompt(&session, 0);
+    let accepted = command(
+        ask(
+            &mut client,
+            ClientAction::StartTurn(Box::new(start.clone())),
+        )
+        .await,
+    );
+    let run = receipt_run(&accepted);
+    bounded(received).await.unwrap();
+    let replay = command(
+        ask(
+            &mut client,
+            ClientAction::StartTurn(Box::new(start.clone())),
+        )
+        .await,
+    );
+    assert_eq!(
+        replay, accepted,
+        "replay must bypass occupied active-run capacity"
+    );
+    drop(client);
+    release.send(()).unwrap();
+
+    let mut observer = bounded(Client::connect(&fixture.paths)).await.unwrap();
+    let completed = finished_run(&mut observer, run.id).await;
+    assert_eq!(
+        completed.state,
+        RunState::Completed,
+        "{:?}",
+        completed.reason
+    );
+    let requests = provider.finish().await;
+    assert_eq!(requests.len(), 3);
+    assert!(
+        !serde_json::to_string(&requests)
+            .unwrap()
+            .contains("never put this in model context")
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.cwd.join("output.txt")).unwrap(),
+        "written once\n"
+    );
+    let tools = invocations(&mut observer, run.id).await;
+    assert_eq!(tools.len(), 2);
+    assert!(
+        tools
+            .iter()
+            .all(|tool| tool.state == ToolState::Settled && tool.result_node_id.is_some())
+    );
+    let before = history(&mut observer, session.active_branch).await;
+    assert_eq!(before.iter().filter(|node| matches!(&node.payload, NodePayload::Message(message) if message.role == Role::User)).count(), 1);
+    assert_eq!(before.iter().filter(|node| matches!(&node.payload, NodePayload::Message(message) if message.role == Role::Tool)).count(), 2);
+    assert_eq!(before.iter().filter(|node| matches!(&node.payload, NodePayload::Message(message)
+        if message.role == Role::Assistant && message.content.iter().any(|block|
+            matches!(block, ContentBlock::Text { text } if text == "The saved file contains written once.")))).count(), 1);
+
+    // Environment/path checks must not invalidate an already durable receipt.
+    fs::rename(&fixture.cwd, fixture.cwd.with_file_name("moved project")).unwrap();
+    assert_eq!(
+        command(
+            ask(
+                &mut observer,
+                ClientAction::StartTurn(Box::new(start.clone()))
+            )
+            .await
+        ),
+        accepted
+    );
+    drop(observer);
+    daemon.stop().await;
+    let (daemon, mut observer) = fixture.start(&endpoint).await;
+    assert_eq!(get_run(&mut observer, run.id).await, completed);
+    assert_eq!(history(&mut observer, session.active_branch).await, before);
+    assert_eq!(
+        command(ask(&mut observer, ClientAction::StartTurn(Box::new(start))).await),
+        accepted
+    );
+    assert_eq!(invocations(&mut observer, run.id).await, tools);
+    drop(observer);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn invalid_start_and_direct_actor_commands_leave_no_partial_prompt() {
+    let (_listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let stale = prompt(&session, 1);
+    let error = bounded(client.request(ClientAction::StartTurn(Box::new(stale))))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        RuntimeError::Remote(ProtocolError {
+            code: ErrorCode::Conflict,
+            ..
+        })
+    ));
+    for command in [
+        prompt(&session, 0),
+        CommandRequest::new(Command::BeginRun {
+            id: RunId::new(),
+            session_id: session.id,
+            branch_id: session.active_branch,
+        }),
+    ] {
+        let error = bounded(client.request(ClientAction::Execute(Box::new(command))))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            RuntimeError::Remote(ProtocolError {
+                code: ErrorCode::InvalidRequest,
+                ..
+            })
+        ));
+    }
+    assert!(history(&mut client, session.active_branch).await.is_empty());
+    let ServerResult::Runs(runs) = ask(
+        &mut client,
+        ClientAction::ListRuns {
+            session_id: Some(session.id),
+            after: None,
+            limit: 100,
+        },
+    )
+    .await
+    else {
+        panic!("expected runs");
+    };
+    assert!(
+        runs.is_empty(),
+        "rejected starts must not leave running records"
+    );
+    drop(client);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn cancelled_inference_stays_paused_after_restart_and_resumes_without_executing_tools() {
+    let (listener, endpoint) = listener().await;
+    let (sent, response_started) = oneshot::channel();
+    let (resumed_seen, resumed_received) = oneshot::channel();
+    let (release, proceed) = oneshot::channel();
+    let provider = ProviderTask(Some(tokio::spawn(async move {
+        let (mut stream, first) = request(&listener).await;
+        let body = delta(
+            json!({"content":"Preparing a write.","tool_calls":[{"index":0,"id":"never-write","type":"function","function":{"name":"write","arguments":"{\"path\":\"output.txt\","}}]}),
+            Value::Null,
+        );
+        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").await.unwrap();
+        stream
+            .write_all(format!("{:x}\r\n{body}\r\n", body.len()).as_bytes())
+            .await
+            .unwrap();
+        sent.send(()).unwrap();
+        let mut byte = [0];
+        match bounded(stream.read(&mut byte)).await {
+            Ok(0) => {}
+            Err(error) if error.kind() == ErrorKind::ConnectionReset => {}
+            result => panic!("cancel must close the inference stream: {result:?}"),
+        }
+        let (mut stream, second) = request(&listener).await;
+        assert!(
+            !serde_json::to_string(&second["messages"])
+                .unwrap()
+                .contains("never-write")
+        );
+        resumed_seen.send(()).unwrap();
+        bounded(proceed).await.unwrap();
+        reply(
+            &mut stream,
+            &(delta(
+                json!({"content":"Resumed without executing the interrupted write."}),
+                json!("stop"),
+            ) + "data: [DONE]\n\n"),
+        )
+        .await;
+        vec![first, second]
+    })));
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let accepted = command(
+        ask(
+            &mut client,
+            ClientAction::StartTurn(Box::new(prompt(&session, 0))),
+        )
+        .await,
+    );
+    let run = receipt_run(&accepted);
+    bounded(response_started).await.unwrap();
+    // Socket delivery does not prove a delta has been consumed. This tests
+    // cancellation of live inference; the truncation fixture below separately
+    // proves partial text and tool arguments are preserved without execution.
+    let cancel = CommandRequest::new(Command::RequestRunPause { lease: run.lease() });
+    let pause_receipt = command(
+        ask(
+            &mut client,
+            ClientAction::CancelTurn(Box::new(cancel.clone())),
+        )
+        .await,
+    );
+    let cancelled = finished_run(&mut client, run.id).await;
+    assert_eq!(cancelled.state, RunState::Paused, "{:?}", cancelled.reason);
+    assert!(invocations(&mut client, run.id).await.is_empty());
+    assert!(!fixture.cwd.join("output.txt").exists());
+    let nodes = history(&mut client, session.active_branch).await;
+    assert!(
+        nodes
+            .iter()
+            .any(|node| matches!(node.payload, NodePayload::InterruptedAssistant { .. }))
+    );
+    assert!(!nodes.iter().any(|node| matches!(&node.payload, NodePayload::Message(message) if message.content.iter().any(|block| matches!(block, ContentBlock::ToolCall { .. })))));
+    drop(client);
+    daemon.stop().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    assert_eq!(get_run(&mut client, run.id).await, cancelled);
+    let resume = CommandRequest::new(Command::ResumeRun {
+        run_id: run.id,
+        expected_epoch: cancelled.epoch,
+    });
+    let resumed = command(
+        ask(
+            &mut client,
+            ClientAction::ResumeTurn(Box::new(resume.clone())),
+        )
+        .await,
+    );
+    assert!(receipt_run(&resumed).epoch > cancelled.epoch);
+    bounded(resumed_received).await.unwrap();
+    assert_eq!(
+        command(ask(&mut client, ClientAction::CancelTurn(Box::new(cancel))).await),
+        pause_receipt
+    );
+    release.send(()).unwrap();
+    let completed = finished_run(&mut client, run.id).await;
+    assert_eq!(
+        completed.state,
+        RunState::Completed,
+        "{:?}",
+        completed.reason
+    );
+    assert_eq!(
+        command(ask(&mut client, ClientAction::ResumeTurn(Box::new(resume))).await),
+        resumed
+    );
+    assert!(invocations(&mut client, run.id).await.is_empty());
+    assert!(!fixture.cwd.join("output.txt").exists());
+    assert_eq!(provider.finish().await.len(), 2);
+    drop(client);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn truncated_response_preserves_partial_text_and_never_dispatches_tool() {
+    let (listener, endpoint) = listener().await;
+    let provider = ProviderTask(Some(tokio::spawn(async move {
+        let (mut stream, request) = request(&listener).await;
+        let body = delta(
+            json!({"content":"Visible interrupted progress.","tool_calls":[{"index":0,"id":"incomplete-write","type":"function","function":{"name":"write","arguments":"{\"path\":\"output.txt\","}}]}),
+            Value::Null,
+        );
+        reply(&mut stream, &body).await;
+        vec![request]
+    })));
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let accepted = command(
+        ask(
+            &mut client,
+            ClientAction::StartTurn(Box::new(prompt(&session, 0))),
+        )
+        .await,
+    );
+    let run = receipt_run(&accepted);
+    let stopped = finished_run(&mut client, run.id).await;
+    assert_eq!(stopped.state, RunState::Blocked, "{:?}", stopped.reason);
+    let nodes = history(&mut client, session.active_branch).await;
+    let interrupted: Vec<_> = nodes
+        .iter()
+        .filter_map(|node| match &node.payload {
+            NodePayload::InterruptedAssistant {
+                content,
+                partial_response,
+                ..
+            } => Some((content, partial_response)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(interrupted.len(), 1);
+    assert!(interrupted[0].0.iter().any(|block| matches!(block, ContentBlock::Text { text } if text == "Visible interrupted progress.")));
+    assert!(
+        !interrupted[0]
+            .0
+            .iter()
+            .any(|block| matches!(block, ContentBlock::ToolCall { .. }))
+    );
+    assert!(
+        serde_json::to_string(interrupted[0].1)
+            .unwrap()
+            .contains("incomplete-write")
+    );
+    assert!(invocations(&mut client, run.id).await.is_empty());
+    assert!(!fixture.cwd.join("output.txt").exists());
+    assert_eq!(provider.finish().await.len(), 1);
+    drop(client);
+    daemon.stop().await;
+}

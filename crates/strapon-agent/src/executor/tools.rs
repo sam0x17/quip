@@ -1,0 +1,399 @@
+use super::*;
+
+impl Executor {
+    pub(super) async fn execute_tool(
+        &self,
+        lease: RunLease,
+        branch: &mut Branch,
+        call: (String, String, serde_json::Value),
+        existing: Option<&ToolInvocation>,
+        cancellation: Cancellation,
+    ) -> Result<Option<TurnOutcome>, ExecutorError> {
+        let (call_id, name, arguments) = call;
+        let tool = match existing {
+            Some(tool) => tool.clone(),
+            None => {
+                let Some(execution) = self
+                    .dispatch_command(
+                        lease,
+                        Command::PrepareTool {
+                            lease,
+                            id: ToolInvocationId::new(),
+                            call_id,
+                            name: name.clone(),
+                            arguments: arguments.clone(),
+                            effect: effect(&name),
+                        },
+                    )
+                    .await?
+                else {
+                    return Ok(Some(TurnOutcome::Paused {
+                        reason: "user requested pause".into(),
+                    }));
+                };
+                match execution.outcome.result {
+                    CommandResult::Tool(tool) => tool,
+                    _ => {
+                        return Err(ExecutorError::Invariant(
+                            "PrepareTool returned no invocation".into(),
+                        ));
+                    }
+                }
+            }
+        };
+        if tool.name != name || tool.arguments != arguments {
+            return self
+                .block(
+                    lease,
+                    "stored tool invocation disagrees with the assistant call",
+                )
+                .await
+                .map(Some);
+        }
+        if tool.state == ToolState::Settled {
+            let outcome = tool
+                .outcome
+                .ok_or_else(|| ExecutorError::Invariant("settled tool has no outcome".into()))?;
+            self.settle(lease, branch, tool.id, outcome).await?;
+            return Ok(None);
+        }
+        if tool.state != ToolState::Prepared {
+            return self
+                .block(lease, "tool already started and requires reconciliation")
+                .await
+                .map(Some);
+        }
+        let Some(started) = self
+            .dispatch_command(lease, Command::StartTool { lease, id: tool.id })
+            .await?
+        else {
+            return Ok(Some(TurnOutcome::Paused {
+                reason: "user requested pause".into(),
+            }));
+        };
+        if started.disposition != CommandDisposition::Applied {
+            return self
+                .block(
+                    lease,
+                    "StartTool returned a replayed receipt; no tool was dispatched",
+                )
+                .await
+                .map(Some);
+        }
+        let mut context = self.tool_context.clone();
+        context.artifacts = Arc::new(StoredArtifacts(self.blobs.clone()));
+        context.process_observer = Arc::new(JournalObserver {
+            journal: self.journal.clone(),
+            lease,
+            tool: tool.id,
+        });
+        let owner = self.clone();
+        let mut worker_branch = branch.clone();
+        let worker_cancellation = cancellation.child_token();
+        let guard = ToolDropGuard(worker_cancellation.clone());
+        let handle = tokio::runtime::Handle::current();
+        // The worker owns the journal through effect cleanup AND settlement.
+        // Dropping its caller cancels the token; the worker still records its
+        // observed result (or finds that the runtime already fenced its lease).
+        let worker = tokio::task::spawn_blocking(move || {
+            handle.block_on(async move {
+                let result = owner
+                    .tools
+                    .execute(&name, arguments, &context, worker_cancellation)
+                    .await;
+                let outcome = owner
+                    .finish_tool(lease, &mut worker_branch, tool, result)
+                    .await;
+                (worker_branch, outcome)
+            })
+        });
+        let (updated, outcome) = worker
+            .await
+            .map_err(|error| ExecutorError::Worker(error.to_string()))?;
+        drop(guard);
+        *branch = updated;
+        outcome
+    }
+
+    async fn dispatch_command(
+        &self,
+        lease: RunLease,
+        command: Command,
+    ) -> Result<Option<CommandExecution>, ExecutorError> {
+        match self.command(command).await {
+            Ok(receipt) => Ok(Some(receipt)),
+            Err(error) => {
+                let run = self.journal.get_run(lease.run_id).await?;
+                if run.lease() == lease && run.state == RunState::Running && run.pause_requested {
+                    self.pause(lease, "user requested pause").await?;
+                    Ok(None)
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    pub(super) async fn finish_tool(
+        &self,
+        lease: RunLease,
+        branch: &mut Branch,
+        tool: ToolInvocation,
+        result: Result<ToolResult, ToolError>,
+    ) -> Result<Option<TurnOutcome>, ExecutorError> {
+        let outcome = match result {
+            Ok(result)
+                if result
+                    .structured_content
+                    .get("outcome_unknown")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true) =>
+            {
+                self.persist_uncertain(lease, branch, &tool, &result)
+                    .await?;
+                return self
+                    .uncertain(lease, tool.id, "tool reported an uncertain external effect")
+                    .await
+                    .map(Some);
+            }
+            Ok(result) => bridge::tool_outcome(result),
+            Err(error)
+                if matches!(error, ToolError::Uncertain(_))
+                    || tool.effect != EffectKind::ReadOnly =>
+            {
+                return self
+                    .uncertain(lease, tool.id, error.to_string())
+                    .await
+                    .map(Some);
+            }
+            Err(error) => ToolOutcome {
+                content: vec![ContentBlock::text(error.to_string())],
+                is_error: true,
+                structured_content: serde_json::Value::Null,
+            },
+        };
+        self.settle(lease, branch, tool.id, outcome).await?;
+        Ok(None)
+    }
+
+    pub(super) async fn settle(
+        &self,
+        lease: RunLease,
+        branch: &mut Branch,
+        id: ToolInvocationId,
+        mut outcome: ToolOutcome,
+    ) -> Result<(), ExecutorError> {
+        outcome.content = self.bound_content(outcome.content)?;
+        if serialized_size(&outcome.structured_content, 32 * 1024).is_none() {
+            let bytes = serde_json::to_vec(&outcome.structured_content)
+                .map_err(|error| ExecutorError::Invariant(error.to_string()))?;
+            let source =
+                self.blobs
+                    .put(bytes.as_slice(), "application/json", bytes.len() as u64)?;
+            outcome.structured_content = serde_json::json!({"details_blob": source});
+        }
+        let result = self
+            .command(Command::SettleToolAndAppend {
+                lease,
+                id,
+                outcome: outcome.clone(),
+                expected_revision: branch.context_revision,
+                node_id: NodeId::new(),
+            })
+            .await;
+        match result {
+            Ok(execution) => match execution.outcome.result {
+                CommandResult::Node {
+                    branch: updated, ..
+                } => {
+                    *branch = updated;
+                    Ok(())
+                }
+                _ => Err(ExecutorError::Invariant(
+                    "tool settlement returned no result node".into(),
+                )),
+            },
+            Err(error) => {
+                // Keep the observed outcome even if an unrelated context write
+                // raced the append. Resume can append it without redispatch.
+                self.command(Command::SettleTool { lease, id, outcome })
+                    .await?;
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) async fn persist_uncertain(
+        &self,
+        lease: RunLease,
+        branch: &mut Branch,
+        tool: &ToolInvocation,
+        result: &ToolResult,
+    ) -> Result<(), ExecutorError> {
+        let bytes = serde_json::to_vec(result)
+            .map_err(|error| ExecutorError::Invariant(error.to_string()))?;
+        let source = self
+            .blobs
+            .put(bytes.as_slice(), "application/json", bytes.len() as u64)?;
+        *branch = self.append(lease, branch, NodePayload::InterruptedAssistant {
+            run_id: lease.run_id,
+            model: None,
+            usage: None,
+            reason: "tool effect requires reconciliation".into(),
+            partial_response: serde_json::json!({"kind":"tool_uncertainty","tool_id":tool.id}),
+            content: vec![ContentBlock::text(format!("Tool {} ({}) requires reconciliation. Its observed output and process diagnostics are saved below.", tool.name, tool.id)),
+                ContentBlock::Resource { source, description: "Observed tool output; effect remains uncertain".into() }],
+        }).await?;
+        Ok(())
+    }
+
+    pub(super) async fn uncertain(
+        &self,
+        lease: RunLease,
+        id: ToolInvocationId,
+        reason: impl Into<String>,
+    ) -> Result<TurnOutcome, ExecutorError> {
+        let reason = reason.into();
+        self.command(Command::MarkToolUncertain {
+            lease,
+            id,
+            reason: reason.clone(),
+        })
+        .await?;
+        Ok(TurnOutcome::Blocked { reason })
+    }
+
+    pub(super) async fn inspect_tools(
+        &self,
+        run: RunId,
+        pending: &[(String, String, serde_json::Value)],
+    ) -> Result<(BTreeMap<String, ToolInvocation>, Option<String>), ExecutorError> {
+        let wanted = pending
+            .iter()
+            .map(|(id, _, _)| id.as_str())
+            .collect::<BTreeSet<_>>();
+        let mut result = BTreeMap::new();
+        let mut after = None;
+        loop {
+            let page = self
+                .journal
+                .list_run_tools(run, after, MAX_QUERY_ITEMS)
+                .await?;
+            if page.is_empty() {
+                break;
+            }
+            after = page.last().map(|tool| tool.id);
+            for tool in page {
+                if matches!(tool.state, ToolState::Started | ToolState::OutcomeUnknown) {
+                    return Ok((
+                        result,
+                        Some(
+                            "an earlier tool requires reconciliation before execution can continue"
+                                .into(),
+                        ),
+                    ));
+                }
+                if tool.state == ToolState::Prepared && !wanted.contains(tool.call_id.as_str()) {
+                    return Ok((
+                        result,
+                        Some("a prepared tool is absent from the current context".into()),
+                    ));
+                }
+                if wanted.contains(tool.call_id.as_str()) {
+                    result.insert(tool.call_id.clone(), tool);
+                }
+            }
+        }
+        Ok((result, None))
+    }
+}
+
+struct ToolDropGuard(Cancellation);
+impl Drop for ToolDropGuard {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+struct JournalObserver {
+    journal: Arc<dyn Journal>,
+    lease: RunLease,
+    tool: ToolInvocationId,
+}
+impl ProcessObserver for JournalObserver {
+    fn spawned(&self, process: ProcessIdentity) -> ObserverFuture<'_> {
+        Box::pin(async move {
+            let execution = self
+                .journal
+                .execute_with_disposition(CommandRequest::new(Command::BindToolProcess {
+                    lease: self.lease,
+                    id: self.tool,
+                    process,
+                }))
+                .await
+                .map_err(|error| ToolError::Uncertain(error.to_string()))?;
+            if execution.disposition != CommandDisposition::Applied {
+                return Err(ToolError::Uncertain(
+                    "process binding returned a replayed receipt".into(),
+                ));
+            }
+            Ok(())
+        })
+    }
+}
+
+pub(super) fn pending_calls(
+    projection: &NativeProjection,
+) -> Result<Vec<(String, String, serde_json::Value)>, &'static str> {
+    if projection
+        .issues
+        .iter()
+        .any(|issue| issue.kind != crate::context::IssueKind::IncompleteToolGroup)
+    {
+        return Err("context contains unresolved projection issues");
+    }
+    let mut incomplete = projection
+        .tool_groups
+        .iter()
+        .filter(|group| !group.complete);
+    let Some(group) = incomplete.next() else {
+        return Ok(Vec::new());
+    };
+    if incomplete.next().is_some() || group.end_exclusive != projection.messages.len() {
+        return Err("an incomplete tool group is followed by later conversation");
+    }
+    let messages = &projection.messages[group.start..group.end_exclusive];
+    let Some(assistant) = messages
+        .first()
+        .filter(|message| message.role == Role::Assistant)
+    else {
+        return Err("pending tools do not belong to an assistant response");
+    };
+    let results = messages
+        .iter()
+        .filter(|message| message.role == Role::Tool)
+        .filter_map(|message| message.tool_call_id.as_deref())
+        .collect::<BTreeSet<_>>();
+    Ok(assistant
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::ToolCall {
+                call_id,
+                name,
+                arguments,
+            } if !results.contains(call_id.as_str()) => {
+                Some((call_id.clone(), name.clone(), arguments.clone()))
+            }
+            _ => None,
+        })
+        .collect())
+}
+
+fn effect(name: &str) -> EffectKind {
+    match name {
+        "read" | "grep" | "find" | "ls" => EffectKind::ReadOnly,
+        "write" | "edit" => EffectKind::Mutating,
+        _ => EffectKind::Unknown,
+    }
+}

@@ -1,0 +1,460 @@
+//! Journal-backed turns. A successful StartTool receipt is the only authority
+//! to dispatch an effect; a historical receipt never launches it again.
+
+mod journal;
+mod model;
+mod output;
+mod tools;
+
+use model::{fixed_costs, has_partial, is_capacity};
+use tools::pending_calls;
+
+use crate::{
+    bridge::{self, OpenAiSummarizer, RequestOptions, StoredArtifacts},
+    compaction::{self, CompactionPolicy, CompactionReason, FixedContextCosts},
+    context::{NativeProjection, ProjectionBuilder},
+};
+use serde::Serialize;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    future::Future,
+    pin::Pin,
+    sync::Arc,
+};
+use strapon_models::{
+    AssistantResponse, CompletionRequest, ErrorKind, ModelError, OpenAiProvider, PartialResponse,
+};
+use strapon_store::{BlobStore, CommandDisposition, CommandExecution, StoreError};
+use strapon_tools::{
+    ToolError, ToolResult,
+    native::{Cancellation, NativeTools, ObserverFuture, ProcessObserver, ToolContext},
+};
+use strapon_types::*;
+use tokio::sync::Semaphore;
+
+pub type JournalFuture<'a, T> = Pin<Box<dyn Future<Output = strapon_store::Result<T>> + Send + 'a>>;
+
+/// Implemented by the daemon's journal worker; no SQLite guard crosses an await.
+pub trait Journal: Send + Sync {
+    fn execute_with_disposition(
+        &self,
+        request: CommandRequest,
+    ) -> JournalFuture<'_, CommandExecution>;
+    fn get_session(&self, id: SessionId) -> JournalFuture<'_, Session>;
+    fn get_branch(&self, id: BranchId) -> JournalFuture<'_, Branch>;
+    fn get_run(&self, id: RunId) -> JournalFuture<'_, Run>;
+    fn get_tool(&self, id: ToolInvocationId) -> JournalFuture<'_, ToolInvocation>;
+    fn read_branch(
+        &self,
+        id: BranchId,
+        before: Option<NodeId>,
+        limit: u32,
+    ) -> JournalFuture<'_, Vec<ConversationNode>>;
+    fn list_run_tools(
+        &self,
+        id: RunId,
+        after: Option<ToolInvocationId>,
+        limit: u32,
+    ) -> JournalFuture<'_, Vec<ToolInvocation>>;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TurnOutcome {
+    Completed,
+    Paused { reason: String },
+    Blocked { reason: String },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ExecutorError {
+    #[error(transparent)]
+    Journal(#[from] StoreError),
+    #[error("executor invariant: {0}")]
+    Invariant(String),
+    #[error("tool worker failed: {0}")]
+    Worker(String),
+}
+
+/// Assets are shared by all sessions. `tool_context.environment` is a captured
+/// environment snapshot, never the daemon's ambient environment at dispatch.
+#[derive(Clone)]
+pub struct Executor {
+    pub journal: Arc<dyn Journal>,
+    pub provider: OpenAiProvider,
+    pub tools: Arc<NativeTools>,
+    pub blobs: Arc<BlobStore>,
+    pub admission: Arc<Semaphore>,
+    pub tool_context: ToolContext,
+    pub policy: CompactionPolicy,
+    pub request_options: RequestOptions,
+    pub base_system_prompt: String,
+}
+
+struct LoadedContext {
+    branch: Branch,
+    projection: NativeProjection,
+    initialized: bool,
+}
+
+enum Generation {
+    Complete(AssistantResponse),
+    Interrupted {
+        partial: PartialResponse,
+        error: ModelError,
+    },
+}
+
+impl Executor {
+    pub async fn execute(
+        &self,
+        lease: RunLease,
+        cancellation: Cancellation,
+    ) -> Result<TurnOutcome, ExecutorError> {
+        let run = self.journal.get_run(lease.run_id).await?;
+        if run.lease() != lease || run.state != RunState::Running {
+            return Err(ExecutorError::Invariant(
+                "run is not running under this lease".into(),
+            ));
+        }
+        if run.pause_requested {
+            return self.pause(lease, "user requested pause").await;
+        }
+        let session = self.journal.get_session(run.session_id).await?;
+        if session.active_branch != run.branch_id
+            || self.tool_context.cwd != std::path::Path::new(&session.cwd)
+        {
+            return self
+                .block(
+                    lease,
+                    "session branch or captured working directory changed",
+                )
+                .await;
+        }
+        if let Err(error) = self.tool_context.validate() {
+            return self.block(lease, error.to_string()).await;
+        }
+        loop {
+            if cancellation.is_cancelled() {
+                return self.pause(lease, "turn cancelled").await;
+            }
+            let mut loaded = match self.load_context(run.branch_id).await {
+                Ok(context) => context,
+                Err(ExecutorError::Invariant(reason)) => return self.block(lease, reason).await,
+                Err(error) => return Err(error),
+            };
+            if !loaded.initialized {
+                self.append(
+                    lease,
+                    &loaded.branch,
+                    NodePayload::SystemPatch(SystemPatch {
+                        text: Some(self.base_system_prompt.clone()),
+                        tools_added: self.tools.definitions(),
+                        ..SystemPatch::default()
+                    }),
+                )
+                .await?;
+                continue;
+            }
+            let pending = match pending_calls(&loaded.projection) {
+                Ok(pending) => pending,
+                Err(reason) => return self.block(lease, reason).await,
+            };
+            let prior_tools = self.inspect_tools(run.id, &pending).await?;
+            if let Some(reason) = prior_tools.1 {
+                return self.block(lease, reason).await;
+            }
+            if !pending.is_empty() {
+                for (call_id, name, arguments) in pending {
+                    if cancellation.is_cancelled() {
+                        return self
+                            .pause(lease, "turn cancelled before tool dispatch")
+                            .await;
+                    }
+                    if let Some(outcome) = self
+                        .execute_tool(
+                            lease,
+                            &mut loaded.branch,
+                            (call_id.clone(), name, arguments),
+                            prior_tools.0.get(&call_id),
+                            cancellation.clone(),
+                        )
+                        .await?
+                    {
+                        return Ok(outcome);
+                    }
+                }
+                continue;
+            }
+            if !loaded.projection.issues.is_empty() {
+                return self
+                    .block(lease, "context contains unresolved projection issues")
+                    .await;
+            }
+            let permit = tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => return self.pause(lease, "turn cancelled while waiting for model admission").await,
+                permit = self.admission.acquire() => permit.map_err(|_| ExecutorError::Invariant("model admission closed".into()))?,
+            };
+            let mut recovered_capacity = false;
+            let generation = loop {
+                let mut policy = self.policy;
+                let fixed = fixed_costs(&loaded.projection);
+                let mut options = self.request_options.clone();
+                options.max_output_tokens =
+                    Some(u32::try_from(policy.output_tokens).unwrap_or(u32::MAX));
+                let request =
+                    match bridge::prepare_request(&loaded.projection, &self.blobs, &options) {
+                        Ok(request) => request,
+                        Err(error) => {
+                            if matches!(error, bridge::BridgeError::Limit(_)) && !recovered_capacity
+                            {
+                                recovered_capacity = true;
+                                match self
+                                    .compact(
+                                        lease,
+                                        &loaded,
+                                        policy,
+                                        fixed,
+                                        CompactionReason::CapacityRecovery,
+                                        &cancellation,
+                                    )
+                                    .await
+                                {
+                                    Ok(true) => {
+                                        loaded = self.load_context(run.branch_id).await?;
+                                        continue;
+                                    }
+                                    Ok(false) => {}
+                                    Err(error) => {
+                                        drop(permit);
+                                        return self
+                                            .compaction_failure(lease, error, &cancellation)
+                                            .await;
+                                    }
+                                }
+                            }
+                            drop(permit);
+                            return self.block(lease, error.to_string()).await;
+                        }
+                    };
+                let fallback = compaction::estimate_messages(&loaded.projection.messages)
+                    .tokens
+                    .saturating_add(fixed.total());
+                let mut input_tokens = fallback;
+                if self.provider.supports_token_counting() {
+                    let count = tokio::select! {
+                        biased;
+                        _ = cancellation.cancelled() => { drop(permit); return self.pause(lease, "turn cancelled during token counting").await; }
+                        count = self.provider.count_tokens(&request) => count,
+                    };
+                    match count {
+                        Ok(count) => {
+                            input_tokens = count.input_tokens;
+                            if let Some(capacity) = count
+                                .backend_max_model_len
+                                .filter(|limit| *limit < policy.context_window)
+                            {
+                                policy = match CompactionPolicy::for_capacity(
+                                    capacity,
+                                    policy.provider_max_output_tokens,
+                                ) {
+                                    Ok(policy) => policy,
+                                    Err(error) => {
+                                        drop(permit);
+                                        return self.block(lease, error.to_string()).await;
+                                    }
+                                };
+                            }
+                        }
+                        Err(error) if error.kind == ErrorKind::Unsupported => {}
+                        Err(error) if is_capacity(&error) && !recovered_capacity => {
+                            recovered_capacity = true;
+                            match self
+                                .compact(
+                                    lease,
+                                    &loaded,
+                                    policy,
+                                    fixed,
+                                    CompactionReason::CapacityRecovery,
+                                    &cancellation,
+                                )
+                                .await
+                            {
+                                Ok(true) => {
+                                    loaded = self.load_context(run.branch_id).await?;
+                                    continue;
+                                }
+                                Ok(false) => {}
+                                Err(error) => {
+                                    drop(permit);
+                                    return self
+                                        .compaction_failure(lease, error, &cancellation)
+                                        .await;
+                                }
+                            }
+                            drop(permit);
+                            return self.block(lease, error.to_string()).await;
+                        }
+                        Err(error) => {
+                            drop(permit);
+                            return self.block(lease, error.to_string()).await;
+                        }
+                    }
+                }
+                if input_tokens > policy.trigger_tokens() && !recovered_capacity {
+                    recovered_capacity = true;
+                    let reason = if fallback > policy.trigger_tokens() {
+                        CompactionReason::Threshold
+                    } else {
+                        CompactionReason::CapacityRecovery
+                    };
+                    match self
+                        .compact(lease, &loaded, policy, fixed, reason, &cancellation)
+                        .await
+                    {
+                        Ok(true) => {
+                            loaded = self.load_context(run.branch_id).await?;
+                            continue;
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            drop(permit);
+                            return self.compaction_failure(lease, error, &cancellation).await;
+                        }
+                    }
+                }
+                if input_tokens.saturating_add(policy.output_tokens) > policy.context_window {
+                    drop(permit);
+                    return self
+                        .block(
+                            lease,
+                            "context still exceeds model capacity after compaction",
+                        )
+                        .await;
+                }
+                let mut request = request;
+                request.max_output_tokens =
+                    Some(u32::try_from(policy.output_tokens).unwrap_or(u32::MAX));
+                let attempt = self.generate(request, &cancellation).await;
+                if let Generation::Interrupted { partial, error } = &attempt
+                    && is_capacity(error)
+                    && !recovered_capacity
+                {
+                    if has_partial(partial) {
+                        self.persist_partial(
+                            lease,
+                            &mut loaded.branch,
+                            partial,
+                            &error.to_string(),
+                        )
+                        .await?;
+                    }
+                    recovered_capacity = true;
+                    match self
+                        .compact(
+                            lease,
+                            &loaded,
+                            policy,
+                            fixed,
+                            CompactionReason::CapacityRecovery,
+                            &cancellation,
+                        )
+                        .await
+                    {
+                        Ok(true) => {
+                            loaded = self.load_context(run.branch_id).await?;
+                            continue;
+                        }
+                        Ok(false) => {
+                            drop(permit);
+                            return self.block(lease, error.to_string()).await;
+                        }
+                        Err(error) => {
+                            drop(permit);
+                            return self.compaction_failure(lease, error, &cancellation).await;
+                        }
+                    }
+                }
+                break attempt;
+            };
+            drop(permit);
+            match generation {
+                Generation::Complete(response) => {
+                    let has_tools = !response.tool_calls.is_empty();
+                    let mut message = match bridge::assistant_message(
+                        response,
+                        self.provider.profile().model.clone(),
+                    ) {
+                        Ok(message) => message,
+                        Err(error) => return self.block(lease, error.to_string()).await,
+                    };
+                    // Backend call IDs can repeat in later generations. Give
+                    // every accepted call a durable identity before execution.
+                    for block in &mut message.content {
+                        if let ContentBlock::ToolCall { call_id, .. } = block {
+                            *call_id = format!("call_{}", ToolInvocationId::new());
+                        }
+                    }
+                    if let Err(error) = self.bound_message(&mut message) {
+                        self.persist_rejected_message(
+                            lease,
+                            &mut loaded.branch,
+                            &message,
+                            &error.to_string(),
+                        )
+                        .await?;
+                        return self.block(lease, error.to_string()).await;
+                    }
+                    self.append(lease, &loaded.branch, NodePayload::Message(message))
+                        .await?;
+                    if !has_tools {
+                        let finished = self.transition(lease, RunState::Completed, None).await?;
+                        return match finished.state {
+                            RunState::Completed => Ok(TurnOutcome::Completed),
+                            RunState::Paused => Ok(TurnOutcome::Paused {
+                                reason: finished
+                                    .reason
+                                    .unwrap_or_else(|| "user requested pause".into()),
+                            }),
+                            _ => Err(ExecutorError::Invariant(
+                                "completion returned an unexpected run state".into(),
+                            )),
+                        };
+                    }
+                }
+                Generation::Interrupted { partial, error } => {
+                    self.persist_partial(lease, &mut loaded.branch, &partial, &error.to_string())
+                        .await?;
+                    return if error.kind == ErrorKind::Cancelled || cancellation.is_cancelled() {
+                        self.pause(lease, error.to_string()).await
+                    } else {
+                        self.block(lease, error.to_string()).await
+                    };
+                }
+            }
+        }
+    }
+}
+
+fn serialized_size(value: &impl Serialize, limit: usize) -> Option<usize> {
+    struct Count {
+        length: usize,
+        limit: usize,
+    }
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.length = self
+                .length
+                .checked_add(bytes.len())
+                .filter(|length| *length <= self.limit)
+                .ok_or_else(|| std::io::Error::other("record too large"))?;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Count { length: 0, limit };
+    serde_json::to_writer(&mut counter, value).ok()?;
+    Some(counter.length)
+}
