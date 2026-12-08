@@ -17,7 +17,7 @@ const INLINE_PROMPT_BYTES: usize = 1_000_000;
 const PAGE_SIZE: u32 = 128;
 
 pub enum SessionSelection {
-    New { cwd: PathBuf },
+    New { cwd: PathBuf, ephemeral: bool },
     Existing(SessionId),
     Continue { cwd: PathBuf },
 }
@@ -95,6 +95,11 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
         result = connect(&paths) => result?,
         _ = interrupts.recv() => return Err(before_turn_interrupt()),
     };
+    let (session, ephemeral) = tokio::select! {
+        result = select_session(&mut client, &paths, options.selection) => result?,
+        _ = interrupts.recv() => return Err(before_turn_interrupt()),
+    };
+    let private_scope = ephemeral.then_some(session.id);
     if upload {
         let base64 = base64::engine::general_purpose::STANDARD.encode(options.prompt.as_bytes());
         let response = tokio::select! {
@@ -117,10 +122,6 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
             kind: TextBlobKind::Text,
         }];
     }
-    let session = tokio::select! {
-        result = select_session(&mut client, &paths, options.selection) => result?,
-        _ = interrupts.recv() => return Err(before_turn_interrupt()),
-    };
     let response = tokio::select! {
         result = request(&mut client, ClientAction::GetBranch { branch_id: session.active_branch }) => result?,
         _ = interrupts.recv() => return Err(before_turn_interrupt()),
@@ -138,20 +139,25 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
         message,
     });
     let command_id = command.id;
+    let inspect = if ephemeral {
+        format!("quip resume {}", session.id)
+    } else {
+        format!("quip run show {run_id}")
+    };
     let response = tokio::select! {
         result = request(&mut client, ClientAction::StartTurn(Box::new(command))) => result?,
         _ = interrupts.recv() => {
             let lease = RunLease { run_id, epoch: 1 };
             let result = tokio::select! {
-                result = request_pause(&paths, lease) => result,
+                result = request_pause(&paths, lease, private_scope) => result,
                 _ = interrupts.recv() => {
-                    eprintln!("Turn acceptance and cancellation are unconfirmed for run {run_id} (command {command_id}); inspect `quip run show {run_id}`.");
+                    eprintln!("Turn acceptance and cancellation are unconfirmed for run {run_id} (command {command_id}); inspect `{inspect}`.");
                     return Err(before_turn_interrupt());
                 }
             };
             match result {
-                Ok(()) => eprintln!("Pause requested for possibly accepted run {run_id}; inspect `quip run show {run_id}` for cleanup status."),
-                Err(error) => eprintln!("Cancellation is unconfirmed for possibly accepted run {run_id} (command {command_id}): {error}. Inspect `quip run show {run_id}`."),
+                Ok(_) => eprintln!("Pause requested for possibly accepted run {run_id}; inspect `{inspect}` for cleanup status."),
+                Err(error) => eprintln!("Cancellation is unconfirmed for possibly accepted run {run_id} (command {command_id}): {error}. Inspect `{inspect}`."),
             }
             return Err(before_turn_interrupt());
         }
@@ -190,21 +196,20 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
                 // A cancelled exchange closes its socket. Use a new connection
                 // and the original lease, never the epoch of a later resume.
                 let pause = tokio::select! {
-                    result = request_pause(&paths, lease) => result,
+                    result = request_pause(&paths, lease, private_scope) => result,
                     _ = interrupts.recv() => {
-                        eprintln!("Pause acknowledgement is unconfirmed for run {}; inspect `quip run show {}`.", lease.run_id, lease.run_id);
+                        eprintln!("Pause acknowledgement is unconfirmed for run {run_id}; inspect `{inspect}`.");
                         return Err(Box::new(PrintExitError::from_run(&progress.run, true, true)));
                     }
                 };
-                if let Err(error) = pause {
-                    eprintln!("Pause acknowledgement is unconfirmed for run {}: {error}", lease.run_id);
-                    return Err(Box::new(PrintExitError::from_run(&progress.run, true, true)));
-                }
-                eprintln!("Pause requested for run {}; waiting for cleanup. Press Ctrl-C again to detach.", lease.run_id);
-                client = tokio::select! {
-                    result = connect(&paths) => result.map_err(|error| observation_error(error, true))?,
-                    _ = interrupts.recv() => return Err(Box::new(PrintExitError::from_run(&progress.run, true, true))),
+                client = match pause {
+                    Ok(bound) => bound,
+                    Err(error) => {
+                        eprintln!("Pause acknowledgement is unconfirmed for run {}: {error}", lease.run_id);
+                        return Err(Box::new(PrintExitError::from_run(&progress.run, true, true)));
+                    }
                 };
+                eprintln!("Pause requested for run {}; waiting for cleanup. Press Ctrl-C again to detach.", lease.run_id);
             }
             result = monitor(&mut client, &mut progress, &mut output, options.json) => {
                 result.map_err(|error| observation_error(error, user_interrupt))?;
@@ -274,43 +279,20 @@ async fn select_session(
     client: &mut Client,
     paths: &RuntimePaths,
     selection: SessionSelection,
-) -> Result<Session> {
+) -> Result<(Session, bool)> {
     match selection {
-        SessionSelection::New { cwd } => {
-            let cwd = std::fs::canonicalize(cwd)?;
-            let cwd = cwd
-                .to_str()
-                .ok_or("working directory must be UTF-8")?
-                .to_owned();
-            let environment = EnvironmentStore::open(&paths.state)?.capture_current()?;
-            let response = request(
-                client,
-                ClientAction::Execute(Box::new(CommandRequest::new(Command::CreateSession {
-                    id: SessionId::new(),
-                    branch_id: BranchId::new(),
-                    parent_id: None,
-                    cwd,
-                    name: String::new(),
-                    environment: Some(environment),
-                }))),
-            )
-            .await?;
+        SessionSelection::New { cwd, ephemeral } => {
+            let action = EnvironmentStore::create_session(&paths.state, &cwd, ephemeral)?;
+            let response = request(client, action).await?;
             let ServerResult::Command(receipt) = response else {
                 return Err("daemon returned the wrong session receipt".into());
             };
             let CommandResult::Session(session) = receipt.result else {
                 return Err("daemon returned the wrong session result".into());
             };
-            Ok(session)
+            Ok((session, ephemeral))
         }
-        SessionSelection::Existing(session_id) => {
-            let ServerResult::Session(session) =
-                request(client, ClientAction::GetSession { session_id }).await?
-            else {
-                return Err("daemon returned the wrong session response".into());
-            };
-            Ok(session)
-        }
+        SessionSelection::Existing(session_id) => bind(client, session_id).await,
         SessionSelection::Continue { cwd } => {
             let cwd = std::fs::canonicalize(cwd)?;
             let mut before = None;
@@ -332,7 +314,7 @@ async fn select_session(
                         && std::fs::canonicalize(&session.cwd)
                             .is_ok_and(|candidate| candidate == cwd)
                     {
-                        return Ok(session.clone());
+                        return Ok((session.clone(), false));
                     }
                 }
                 let Some(last) = sessions.last() else {
@@ -503,18 +485,44 @@ async fn monitor(
     }
 }
 
-async fn request_pause(paths: &RuntimePaths, lease: RunLease) -> Result<()> {
+async fn bind(client: &mut Client, session_id: SessionId) -> Result<(Session, bool)> {
+    match request(client, ClientAction::BindSession { session_id }).await? {
+        ServerResult::BoundSession { session, ephemeral } if session.id == session_id => {
+            Ok((session, ephemeral))
+        }
+        _ => Err("daemon returned the wrong session binding".into()),
+    }
+}
+
+async fn connect_for_pause(
+    paths: &RuntimePaths,
+    private_scope: Option<SessionId>,
+) -> Result<Client> {
+    let mut client = connect(paths).await?;
+    if let Some(id) = private_scope
+        && !bind(&mut client, id).await?.1
+    {
+        return Err("ephemeral session is unavailable".into());
+    }
+    Ok(client)
+}
+
+async fn request_pause(
+    paths: &RuntimePaths,
+    lease: RunLease,
+    private_scope: Option<SessionId>,
+) -> Result<Client> {
     let command = CommandRequest::new(Command::RequestRunPause { lease });
     let mut last_error = None;
     for _ in 0..3 {
-        match connect(paths).await {
+        match connect_for_pause(paths, private_scope).await {
             Ok(mut client) => match request(
                 &mut client,
                 ClientAction::CancelTurn(Box::new(command.clone())),
             )
             .await
             {
-                Ok(ServerResult::Command(_)) => return Ok(()),
+                Ok(ServerResult::Command(_)) => return Ok(client),
                 Ok(_) => return Err("daemon returned the wrong pause receipt".into()),
                 Err(error)
                     if error.downcast_ref::<RuntimeError>().is_some_and(|error| {
@@ -529,7 +537,7 @@ async fn request_pause(paths: &RuntimePaths, lease: RunLease) -> Result<()> {
                 {
                     // Completion, a prior pause, or a later resumed epoch wins
                     // this race. Never cancel a different executor epoch.
-                    return Ok(());
+                    return Ok(client);
                 }
                 Err(error) => last_error = Some(error),
             },

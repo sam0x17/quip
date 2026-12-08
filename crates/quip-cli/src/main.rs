@@ -47,6 +47,9 @@ struct Arguments {
     /// Emit versioned JSONL records in print mode.
     #[arg(long)]
     json: bool,
+    /// Start a chat whose transcript lives only in daemon memory.
+    #[arg(long, conflicts_with_all = ["resume", "continue_last", "session"])]
+    ephemeral: bool,
     /// Open the cross-project session picker (alias for `resume`).
     #[arg(long, conflicts_with_all = ["continue_last", "session"])]
     resume: bool,
@@ -149,8 +152,28 @@ enum Action {
     Path,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum EffectOutcome {
+    Succeeded,
+    Failed,
+}
+
 #[derive(Subcommand)]
 enum RunAction {
+    /// List unresolved external effects from interrupted ephemeral chats.
+    UncertainEffects {
+        #[arg(long)]
+        after: Option<ToolInvocationId>,
+        #[arg(long, default_value_t = 100)]
+        limit: u32,
+    },
+    /// Record a verified outcome for an uncertain ephemeral tool invocation.
+    ReconcileEffect {
+        run_id: RunId,
+        tool_id: ToolInvocationId,
+        #[arg(value_enum)]
+        outcome: EffectOutcome,
+    },
     Show {
         id: RunId,
     },
@@ -378,12 +401,15 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ChatTarget {
     New,
+    Ephemeral,
     Resume(Option<SessionId>),
     Continue,
 }
 
 fn chat_target(arguments: &Arguments) -> Result<Option<ChatTarget>, Box<dyn std::error::Error>> {
-    let alias = if arguments.resume {
+    let alias = if arguments.ephemeral {
+        Some(ChatTarget::Ephemeral)
+    } else if arguments.resume {
         Some(ChatTarget::Resume(None))
     } else if arguments.continue_last {
         Some(ChatTarget::Continue)
@@ -425,7 +451,8 @@ async fn run_chat(
         };
         let prompt = combine_prompt(explicit_prompt, input)?;
         let selection = match target {
-            ChatTarget::New => print::SessionSelection::New {
+            ChatTarget::New | ChatTarget::Ephemeral => print::SessionSelection::New {
+                ephemeral: target == ChatTarget::Ephemeral,
                 cwd: std::env::current_dir()?,
             },
             ChatTarget::Resume(Some(session)) => print::SessionSelection::Existing(session),
@@ -449,7 +476,8 @@ async fn run_chat(
         .await;
     }
     let launch = match target {
-        ChatTarget::New => quip_tui::LaunchMode::New {
+        ChatTarget::New | ChatTarget::Ephemeral => quip_tui::LaunchMode::New {
+            ephemeral: target == ChatTarget::Ephemeral,
             cwd: std::env::current_dir()?,
             initial_prompt: explicit_prompt,
         },
@@ -520,6 +548,18 @@ async fn run_action(
     client: &mut Client,
 ) -> Result<ClientAction, Box<dyn std::error::Error>> {
     Ok(match command {
+        RunAction::UncertainEffects { after, limit } => {
+            ClientAction::ListUncertainEphemeralEffects { after, limit }
+        }
+        RunAction::ReconcileEffect {
+            run_id,
+            tool_id,
+            outcome,
+        } => ClientAction::ReconcileEphemeralEffect {
+            run_id,
+            tool_id,
+            is_error: matches!(outcome, EffectOutcome::Failed),
+        },
         RunAction::Show { id } => ClientAction::GetRun { run_id: id },
         RunAction::List {
             session,
@@ -717,6 +757,7 @@ mod tests {
     fn chat_defaults_aliases_and_administrative_commands_are_unambiguous() {
         for (argv, expected) in [
             (vec!["quip"], Some(ChatTarget::New)),
+            (vec!["quip", "--ephemeral"], Some(ChatTarget::Ephemeral)),
             (vec!["quip", "fix the tests"], Some(ChatTarget::New)),
             (vec!["quip", "resume"], Some(ChatTarget::Resume(None))),
             (vec!["quip", "--resume"], Some(ChatTarget::Resume(None))),
@@ -745,6 +786,8 @@ mod tests {
         }
         for argv in [
             vec!["quip", "--print", "status"],
+            vec!["quip", "--ephemeral", "resume"],
+            vec!["quip", "--ephemeral", "status"],
             vec!["quip", "--resume", "status"],
             vec!["quip", "--continue", "resume"],
         ] {

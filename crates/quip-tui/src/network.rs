@@ -26,6 +26,7 @@ pub(crate) enum Action {
     },
     Attach(SessionId),
     Picker,
+    CheckEphemeral,
     ReadTree {
         session_id: SessionId,
         after: Option<NodeId>,
@@ -54,6 +55,7 @@ pub(crate) enum Action {
         text: String,
     },
     Rename {
+        ephemeral: bool,
         session: Session,
         name: String,
     },
@@ -91,7 +93,8 @@ pub(crate) enum SummaryUpdate {
 
 pub(crate) enum Update {
     Attached {
-        session: Session,
+        ephemeral: bool,
+        session: Box<Session>,
         branch: Branch,
         nodes: Vec<ConversationNode>,
         run: Option<Run>,
@@ -107,6 +110,7 @@ pub(crate) enum Update {
     Run(Option<Run>),
     Preview(TurnPreview),
     Picker(Vec<PickerRow>),
+    ActiveEphemeral(Vec<SessionId>),
     GoalCard {
         session_id: SessionId,
         goal: Option<GoalCard>,
@@ -155,7 +159,10 @@ enum After {
     Submit {
         draft: String,
     },
-    Rename,
+    Rename {
+        session_id: SessionId,
+        ephemeral: bool,
+    },
     Goal {
         draft: String,
         uncertain: bool,
@@ -215,6 +222,14 @@ pub(crate) async fn work(
 ) {
     let mut worker = Worker {
         paths,
+        ephemeral_launch: matches!(
+            mode,
+            LaunchMode::New {
+                ephemeral: true,
+                ..
+            }
+        ),
+        private_scope: None,
         client: None,
         updates,
         attached: None,
@@ -235,6 +250,7 @@ pub(crate) async fn work(
         LaunchMode::New {
             cwd,
             initial_prompt,
+            ..
         } => {
             worker
                 .handle(Action::New {
@@ -277,6 +293,8 @@ pub(crate) async fn work(
 
 struct Worker {
     paths: RuntimePaths,
+    ephemeral_launch: bool,
+    private_scope: Option<SessionId>,
     client: Option<Client>,
     updates: mpsc::Sender<Update>,
     attached: Option<Session>,
@@ -294,34 +312,48 @@ struct Worker {
     viewing_older: bool,
 }
 
+async fn connect(paths: &RuntimePaths) -> Result<Client, TuiError> {
+    Ok(
+        tokio::time::timeout(Duration::from_secs(2), Client::connect(paths))
+            .await
+            .map_err(|_| TuiError::Message("daemon connection timed out".into()))??,
+    )
+}
+
+async fn exchange(client: &mut Client, action: ClientAction) -> Result<ServerResult, TuiError> {
+    Ok(
+        tokio::time::timeout(Duration::from_secs(2), client.request(action))
+            .await
+            .map_err(|_| TuiError::Message("daemon response timed out; reconnecting".into()))??,
+    )
+}
+
 impl Worker {
     async fn ask(&mut self, action: ClientAction) -> Result<ServerResult, TuiError> {
+        let scope_change = matches!(
+            action,
+            ClientAction::OpenEphemeral { .. } | ClientAction::BindSession { .. }
+        );
         if self.client.is_none() {
-            self.client = Some(
-                tokio::time::timeout(Duration::from_secs(2), Client::connect(&self.paths))
-                    .await
-                    .map_err(|_| TuiError::Message("daemon connection timed out".into()))??,
-            );
-        }
-        let result = tokio::time::timeout(
-            Duration::from_secs(2),
-            self.client.as_mut().expect("connected").request(action),
-        )
-        .await;
-        match result {
-            Ok(Ok(response)) => Ok(response),
-            Ok(Err(error @ RuntimeError::Remote(_))) => Err(error.into()),
-            Ok(Err(error)) => {
-                self.client = None;
-                Err(error.into())
+            let mut client = connect(&self.paths).await?;
+            if let Some(session_id) = self.private_scope
+                && !scope_change
+            {
+                let bound = exchange(&mut client, ClientAction::BindSession { session_id }).await?;
+                if !matches!(bound, ServerResult::BoundSession { session, ephemeral: true } if session.id == session_id)
+                {
+                    return Err(TuiError::Message("ephemeral session is unavailable".into()));
+                }
             }
-            Err(_) => {
-                self.client = None;
-                Err(TuiError::Message(
-                    "daemon response timed out; reconnecting".into(),
-                ))
-            }
+            self.client = Some(client);
         }
+        let result = exchange(self.client.as_mut().expect("connected"), action).await;
+        if result.as_ref().is_err_and(|error| {
+            scope_change || !matches!(error, TuiError::Runtime(RuntimeError::Remote(_)))
+        }) {
+            self.client = None;
+        }
+        result
     }
 
     async fn emit(&self, update: Update) {
@@ -342,6 +374,7 @@ impl Worker {
         if self.pending.is_some() || self.pending_attach.is_some() || self.branch_summary.is_some()
         {
             let draft = match action {
+                Action::CheckEphemeral => return Ok(()),
                 Action::Submit { text, .. } => Some(text),
                 Action::Goal { draft, .. } | Action::AgentActivity { draft, .. } => Some(draft),
                 _ => None,
@@ -357,27 +390,24 @@ impl Worker {
         }
         match action {
             Action::New { cwd, prompt } => {
-                let cwd = std::fs::canonicalize(cwd)?;
-                let environment = EnvironmentStore::open(&self.paths.state)?.capture_current()?;
-                let request = CommandRequest::new(Command::CreateSession {
-                    id: SessionId::new(),
-                    branch_id: BranchId::new(),
-                    parent_id: None,
-                    cwd: cwd
-                        .to_str()
-                        .ok_or_else(|| TuiError::Message("project path must be UTF-8".into()))?
-                        .into(),
-                    name: String::new(),
-                    environment: Some(environment),
-                });
+                let ephemeral = self.ephemeral_launch || self.private_scope.is_some();
+                let action = EnvironmentStore::create_session(&self.paths.state, &cwd, ephemeral)?;
                 self.pending = Some(Pending {
-                    action: ClientAction::Execute(Box::new(request)),
+                    action,
                     after: After::Create { prompt },
                 });
                 self.finish_pending().await?;
             }
             Action::Attach(id) => self.attach(id).await?,
             Action::Picker => self.picker().await?,
+            Action::CheckEphemeral => {
+                let mut client = connect(&self.paths).await?;
+                let sessions = picker::list_ephemeral(&mut client).await?;
+                self.emit(Update::ActiveEphemeral(
+                    sessions.into_iter().map(|session| session.id).collect(),
+                ))
+                .await;
+            }
             Action::ReadTree { session_id, after } => {
                 let ServerResult::SessionTree(page) = self
                     .ask(ClientAction::ReadSessionTree {
@@ -465,7 +495,11 @@ impl Worker {
                     Err(error) => self.error(error, Some(text)).await,
                 }
             }
-            Action::Rename { session, name } => {
+            Action::Rename {
+                session,
+                name,
+                ephemeral,
+            } => {
                 self.pending = Some(Pending {
                     action: ClientAction::Execute(Box::new(CommandRequest::new(
                         Command::RenameSession {
@@ -474,7 +508,10 @@ impl Worker {
                             name,
                         },
                     ))),
-                    after: After::Rename,
+                    after: After::Rename {
+                        session_id: session.id,
+                        ephemeral,
+                    },
                 });
                 self.finish_pending().await?;
             }
@@ -551,11 +588,37 @@ impl Worker {
         Ok(())
     }
 
+    async fn send_pending(&mut self, pending: &Pending) -> Result<ServerResult, TuiError> {
+        if let After::Rename {
+            session_id,
+            ephemeral,
+        } = pending.after
+            && self
+                .attached
+                .as_ref()
+                .is_none_or(|current| current.id != session_id)
+        {
+            // A picker rename targets its row while the chat socket stays attached.
+            let mut client = connect(&self.paths).await?;
+            let bound = exchange(&mut client, ClientAction::BindSession { session_id }).await?;
+            if !matches!(bound, ServerResult::BoundSession { session, ephemeral: actual } if session.id == session_id && actual == ephemeral)
+            {
+                return Err(ProtocolError {
+                    code: ErrorCode::NotFound,
+                    message: "Selected session is unavailable.".into(),
+                }
+                .into());
+            }
+            return exchange(&mut client, pending.action.clone()).await;
+        }
+        self.ask(pending.action.clone()).await
+    }
+
     async fn finish_pending(&mut self) -> Result<(), TuiError> {
         let Some(mut pending) = self.pending.take() else {
             return Ok(());
         };
-        let reply = match self.ask(pending.action.clone()).await {
+        let reply = match self.send_pending(&pending).await {
             Ok(reply) => reply,
             Err(TuiError::Runtime(RuntimeError::Remote(error)))
                 if error.code != ErrorCode::Busy
@@ -677,10 +740,13 @@ impl Worker {
         };
         match (pending.after, receipt.result) {
             (After::Create { prompt }, CommandResult::Session(session)) => {
+                if matches!(pending.action, ClientAction::OpenEphemeral { .. }) {
+                    self.private_scope = Some(session.id);
+                }
                 self.deferred_prompt = prompt.map(|text| (session.id, text));
                 self.attach(session.id).await?;
             }
-            (After::Rename, CommandResult::Session(session)) => {
+            (After::Rename { .. }, CommandResult::Session(session)) => {
                 if self
                     .attached
                     .as_ref()
@@ -765,7 +831,32 @@ impl Worker {
 
     async fn attach(&mut self, id: SessionId) -> Result<(), TuiError> {
         self.pending_attach = Some(id);
-        let session = self.session(id).await?;
+        let response = self.ask(ClientAction::BindSession { session_id: id }).await;
+        let (session, ephemeral) = match response {
+            Ok(ServerResult::BoundSession { session, ephemeral }) if session.id == id => {
+                (session, ephemeral)
+            }
+            Ok(_) => {
+                self.client = None;
+                return Err(TuiError::Message("unexpected session binding".into()));
+            }
+            Err(
+                error @ TuiError::Runtime(RuntimeError::Remote(ProtocolError {
+                    code: ErrorCode::NotFound,
+                    ..
+                })),
+            ) => {
+                self.pending_attach = None;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
+        if self.private_scope == Some(id) && !ephemeral {
+            self.client = None;
+            self.pending_attach = None;
+            return Err(TuiError::Message("ephemeral session is unavailable".into()));
+        }
+        self.private_scope = ephemeral.then_some(id);
         let branch = self.branch(session.active_branch).await?;
         let nodes = self.history(branch.id, None).await?;
         self.attached = Some(session.clone());
@@ -778,7 +869,8 @@ impl Worker {
         self.refresh_runs().await?;
         self.pending_attach = None;
         self.emit(Update::Attached {
-            session: session.clone(),
+            ephemeral,
+            session: Box::new(session.clone()),
             branch,
             nodes,
             run: self.run.clone(),

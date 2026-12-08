@@ -98,6 +98,21 @@ impl Fixture {
         (stream, run, command_id)
     }
 
+    fn bind(&self, stream: &mut BufReader<UnixStream>) {
+        let request = read(stream);
+        assert!(
+            matches!(request.action, ClientAction::BindSession { session_id } if session_id == self.session.id)
+        );
+        reply(
+            stream,
+            &request,
+            ServerResult::BoundSession {
+                session: self.session.clone(),
+                ephemeral: false,
+            },
+        );
+    }
+
     fn prepare(
         &self,
         mut stream: BufReader<UnixStream>,
@@ -105,15 +120,7 @@ impl Fixture {
         get_session: bool,
     ) -> (BufReader<UnixStream>, Run, ClientRequest) {
         if get_session {
-            let request = read(&mut stream);
-            assert!(
-                matches!(request.action, ClientAction::GetSession { session_id } if session_id == self.session.id)
-            );
-            reply(
-                &mut stream,
-                &request,
-                ServerResult::Session(self.session.clone()),
-            );
+            self.bind(&mut stream);
         }
         let request = read(&mut stream);
         assert!(
@@ -576,7 +583,7 @@ fn ctrl_c_durably_pauses_the_original_lease_and_waits_for_cleanup() {
         let mut pending = run.clone();
         pending.pause_requested = true;
         reply(&mut control, &request, receipt(command.id, &pending));
-        let mut resumed = accept(&fixture.listener);
+        let mut resumed = control;
         let request = read(&mut resumed);
         assert_events(&request);
         reply(
@@ -709,7 +716,7 @@ fn daemon_failure_after_pause_acknowledgement_preserves_interrupt_status() {
         let mut pending = run.clone();
         pending.pause_requested = true;
         reply(&mut control, &request, receipt(command.id, &pending));
-        let mut resumed = accept(&fixture.listener);
+        let mut resumed = control;
         let request = read(&mut resumed);
         assert_events(&request);
         // Close this request without a reply, after the pause was acknowledged.
@@ -801,9 +808,10 @@ fn large_piped_prompt_uploads_before_submission_and_keeps_exact_utf8() {
     assert!(expected.len() > 1024 * 1024);
     let server = std::thread::spawn(move || {
         let mut stream = accept(&fixture.listener);
+        fixture.bind(&mut stream);
         let request = read(&mut stream);
         let ClientAction::StoreTextBlob { base64 } = &request.action else {
-            panic!("large prompt needs an upload before session selection");
+            panic!("large prompt needs an upload after session selection");
         };
         assert_eq!(
             base64::engine::general_purpose::STANDARD
@@ -831,7 +839,7 @@ fn large_piped_prompt_uploads_before_submission_and_keeps_exact_utf8() {
             preview: expected[..end].to_owned(),
             kind: TextBlobKind::Text,
         }];
-        let (mut stream, run, request) = fixture.prepare(stream, message, true);
+        let (mut stream, run, request) = fixture.prepare(stream, message, false);
         let ClientAction::StartTurn(command) = &request.action else {
             unreachable!()
         };
@@ -1109,7 +1117,7 @@ fn interruption_during_terminal_json_write_does_not_follow_a_resumed_run() {
         .unwrap();
         control.get_mut().write_all(b"\n").unwrap();
         control.get_mut().flush().unwrap();
-        let mut reconnected = accept(&fixture.listener);
+        let mut reconnected = control;
         pausing.send(()).unwrap();
         let mut unexpected = String::new();
         assert_eq!(
@@ -1150,3 +1158,6 @@ fn interruption_during_terminal_json_write_does_not_follow_a_resumed_run() {
     assert_eq!(records.last().unwrap()["run"]["epoch"], 2);
     assert_eq!(records.last().unwrap()["run"]["state"], "paused");
 }
+
+#[path = "print/ephemeral.rs"]
+mod ephemeral;

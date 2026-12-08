@@ -28,6 +28,10 @@ impl App {
                         self.pending = self.send(
                             actions,
                             Action::Rename {
+                                ephemeral: self
+                                    .rows
+                                    .iter()
+                                    .any(|row| row.session.id == session.id && row.ephemeral),
                                 session: session.clone(),
                                 name,
                             },
@@ -352,6 +356,7 @@ mod tests {
 
     fn row(id: SessionId, parent: Option<SessionId>, cwd: &str) -> PickerRow {
         PickerRow {
+            ephemeral: false,
             session: Session {
                 id,
                 root_id: parent.unwrap_or(id),
