@@ -122,6 +122,15 @@ pub struct AgentRecord {
     pub updated_at: TimestampMs,
 }
 
+/// A bounded preview for interactive session lists.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCard {
+    pub objective: String,
+    pub state: AgentState,
+    pub model: String,
+    pub updated_at: TimestampMs,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpawnAgent {
