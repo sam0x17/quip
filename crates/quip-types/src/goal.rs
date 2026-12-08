@@ -87,3 +87,73 @@ pub struct GoalWakeCursor {
     pub wake_at: TimestampMs,
     pub id: GoalId,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GoalSpec {
+    pub objective: String,
+    #[serde(default)]
+    pub criteria: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalTarget {
+    pub id: GoalId,
+    pub revision: Revision,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GoalRequest {
+    pub id: CommandId,
+    pub session_id: SessionId,
+    pub command: GoalUserCommand,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum GoalUserCommand {
+    Create {
+        spec: GoalSpec,
+    },
+    Queue {
+        spec: GoalSpec,
+    },
+    Replace {
+        target: GoalTarget,
+        spec: GoalSpec,
+    },
+    Edit {
+        target: GoalTarget,
+        spec: GoalSpec,
+    },
+    Pause {
+        target: GoalTarget,
+    },
+    Resume {
+        target: GoalTarget,
+        retry_item: Option<u64>,
+    },
+    Cancel {
+        target: GoalTarget,
+    },
+    Reopen {
+        target: GoalTarget,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalView {
+    pub record: GoalRecord,
+    pub spec: GoalSpec,
+    pub reason: Option<String>,
+    pub work_items: Vec<GoalWorkView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalWorkView {
+    pub id: u64,
+    pub label: String,
+    pub consecutive_unchanged: u8,
+    pub eligible_at: Option<TimestampMs>,
+}

@@ -52,6 +52,16 @@ pub enum ClientAction {
     ResumeTurn(Box<CommandRequest>),
     /// Runtime accepts exactly RequestRunPause, then signals cancellation.
     CancelTurn(Box<CommandRequest>),
+    GoalCommand(Box<GoalRequest>),
+    GetGoal {
+        session_id: SessionId,
+        goal_id: Option<GoalId>,
+    },
+    ListGoals {
+        session_id: SessionId,
+        after: Option<GoalId>,
+        limit: u32,
+    },
     ListSessions {
         limit: u32,
     },
@@ -134,6 +144,9 @@ pub enum ServerResult {
         daemon_pid: u32,
     },
     Command(Box<CommandOutcome>),
+    GoalCommand(GoalOperationOutcome),
+    Goal(Option<Box<GoalView>>),
+    Goals(Vec<GoalRecord>),
     Sessions(Vec<Session>),
     BlobChunk {
         reference: BlobRef,

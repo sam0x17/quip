@@ -24,6 +24,8 @@ use tokio::{
 
 #[path = "turn_execution/browser.rs"]
 mod browser;
+#[path = "turn_execution/goals.rs"]
+mod goals;
 #[path = "turn_execution/live.rs"]
 mod live;
 

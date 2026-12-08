@@ -126,6 +126,32 @@ impl GoalTransaction<'_> {
         run(self.connection, id)
     }
 
+    pub fn active_run(&self, id: SessionId) -> Result<Option<Run>> {
+        commands::live_run(self.connection, id)
+    }
+
+    pub fn goal_has_attempts(&self, id: GoalId) -> Result<bool> {
+        if !schema_available(self.connection)? {
+            return Ok(false);
+        }
+        Ok(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM goal_attempts WHERE goal_id = ?1)",
+            [id.to_string()],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn goal_owns_run(&self, goal: GoalId, id: RunId) -> Result<bool> {
+        if !schema_available(self.connection)? {
+            return Ok(false);
+        }
+        Ok(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM goal_attempts WHERE goal_id = ?1 AND run_id = ?2)",
+            params![goal.to_string(), id.to_string()],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn get_tool(&self, id: ToolInvocationId) -> Result<ToolInvocation> {
         tool(self.connection, id)
     }
@@ -320,12 +346,12 @@ impl GoalTransaction<'_> {
         )?;
         let slot = if reopen {
             if previous.slot != GoalSlot::History
-                || previous.checkpoint.status != GoalStatusKind::Complete
+                || !previous.checkpoint.status.is_terminal()
                 || checkpoint.status.is_terminal()
                 || checkpoint.attempt.is_some()
             {
                 return Err(StoreError::Invalid(
-                    "only a completed goal can be reopened".into(),
+                    "only a terminal goal can be reopened".into(),
                 ));
             }
             GoalSlot::Active

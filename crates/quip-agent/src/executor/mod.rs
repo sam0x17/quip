@@ -125,8 +125,20 @@ impl Executor {
         lease: RunLease,
         cancellation: Cancellation,
     ) -> Result<TurnOutcome, ExecutorError> {
+        self.execute_with_goal_prompt(lease, cancellation, None)
+            .await
+    }
+
+    pub async fn execute_with_goal_prompt(
+        &self,
+        lease: RunLease,
+        cancellation: Cancellation,
+        goal_prompt: Option<&str>,
+    ) -> Result<TurnOutcome, ExecutorError> {
         let mut progress = Progress::new(lease, self.observer.clone());
-        let result = self.execute_inner(lease, cancellation, &mut progress).await;
+        let result = self
+            .execute_inner(lease, cancellation, goal_prompt, &mut progress)
+            .await;
         progress.finish(&result);
         result
     }
@@ -135,6 +147,7 @@ impl Executor {
         &self,
         lease: RunLease,
         cancellation: Cancellation,
+        goal_prompt: Option<&str>,
         progress: &mut Progress,
     ) -> Result<TurnOutcome, ExecutorError> {
         let run = self.journal.get_run(lease.run_id).await?;
@@ -206,6 +219,18 @@ impl Executor {
                     }
                 };
                 self.custom_prompt_patch(&loaded.projection, &mut patch);
+                let previous_goal = loaded
+                    .projection
+                    .system
+                    .sections
+                    .iter()
+                    .find(|(name, _)| name == "active_goal")
+                    .map(|(_, value)| value.as_str());
+                if previous_goal != goal_prompt {
+                    patch
+                        .sections
+                        .push(("active_goal".into(), goal_prompt.map(str::to_owned)));
+                }
                 if let Err(error) = self.skill_index_patch(&loaded.projection, &mut patch) {
                     return self.block(lease, error.to_string()).await;
                 }
