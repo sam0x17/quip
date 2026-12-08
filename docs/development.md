@@ -369,9 +369,10 @@ Available commands are `/help`, `/settings`, `/rename NAME`, `/goal`, `/tree`,
 During an active turn, Enter submits a steering message after the current
 response and tool group. Alt+Enter queues a follow-up for when the turn would
 otherwise finish. Alt+Up moves pending input back to the editor, with steering
-messages first, follow-ups next, and the original draft last. Pending inputs
-stay with the chat when its terminal closes or the daemon restarts. Use
-`/run-resume` to continue a paused or interrupted turn.
+messages first, follow-ups next, and the original draft last. A persistent
+chat keeps pending input across terminal closure and daemon restart.
+An ephemeral chat keeps it in memory for the lifetime of the chat.
+Use `/run-resume` to continue a paused or interrupted turn.
 
 Use `--tui-mode=regular` to keep the chat on the main terminal screen.
 The resume picker opens on that screen
