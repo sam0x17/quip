@@ -97,6 +97,8 @@ The managed Mac setup passed an isolated launchd rehearsal for first install, id
 
 The real abliterated model loaded on the first Quip request in 20.74 seconds. With a 60-second idle timeout, the physical footprint fell from 58.5 GiB to about 600 MiB after 61.81 seconds. A detached goal caused the same backend process to reload the model, execute a shell verification, and complete. Stopping the Quip daemon stopped its owned backend.
 
-The managed endpoint tokenized 1,014,861 input tokens against its 1,048,576-token window. On this run its prefill guard estimated a peak of 85.87 GB against a dynamic limit of 85.21 GB and rejected the request before generation. Full-context qualification and real compaction recovery remain open.
+The managed endpoint tokenized 1,014,861 input tokens against its 1,048,576-token window. On this run its prefill guard estimated a peak of 85.87 GB against a dynamic limit of 85.21 GB and rejected the request before generation. Full-context qualification remains open.
+
+On an Apple M5 Max, a disposable Quip daemon used the local Qwen4 endpoint on oMLX 0.8.5 with `--context-tokens 16384 --output-tokens 2048`. The model read a random receipt code from a file, then the fixture deleted the file. Appending 12,000 repetitions of `x|` took the next request to 13,445 input tokens and triggered automatic compaction at the 12,288-token threshold. Three summary requests reduced the input to 1,558 tokens. After restarting the daemon and resuming the chat, the model returned the exact code from the summary with zero tool calls. The journal still held the original settled read receipt and the same checkpoint. The release binary's SHA-256 was `f46cf2eead2cc506e2acf857925000ff6e593c3e5df5c849f2dbef6c8a8bf7ce`.
 
 Coordinated subagents, remaining interface parity, a qwen-pi cutover rehearsal, and Linux inference qualification remain open.
