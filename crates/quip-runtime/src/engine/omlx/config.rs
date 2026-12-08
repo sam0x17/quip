@@ -74,26 +74,20 @@ impl OmlxConfig {
     /// The caller verifies the catalog revision's weights before staging. The
     /// instance directories point to those weights without modifying them.
     pub fn stage(&self, base: &Path, host_memory_bytes: u64) -> Result<PreparedOmlx, OmlxError> {
+        self.stage_with_cache(base, host_memory_bytes, None)
+    }
+
+    pub(super) fn stage_with_cache(
+        &self,
+        base: &Path,
+        host_memory_bytes: u64,
+        cache: Option<&Path>,
+    ) -> Result<PreparedOmlx, OmlxError> {
         let model = catalog_entry(&self.model_id).ok_or(OmlxError::Invalid(
             "unknown oMLX model from the Qwen catalog",
         ))?;
-        if self.idle_timeout_seconds != 0 && !(60..=31_536_000).contains(&self.idle_timeout_seconds)
-        {
-            return Err(OmlxError::Invalid(
-                "the oMLX idle timeout must be zero or 60 through 31536000 seconds",
-            ));
-        }
-        if self.instances.get() > MAX_INSTANCES {
-            return Err(OmlxError::Invalid(
-                "oMLX supports up to 16 configured instances",
-            ));
-        }
-        let required_gib = OS_RESERVE_GIB + INSTANCE_BUDGET_GIB * u64::from(self.instances.get());
-        if host_memory_bytes < required_gib.max(MINIMUM_MEMORY_GIB) * GIB {
-            return Err(OmlxError::Invalid(
-                "the oMLX configuration requires at least 96 GiB RAM, including a 16 GiB OS reserve and 64 GiB per instance",
-            ));
-        }
+        validate_preferences(self.instances, self.idle_timeout_seconds)?;
+        check_capacity(self.instances, host_memory_bytes)?;
 
         if !self.weights.is_absolute() || !base.is_absolute() {
             return Err(OmlxError::Invalid(
@@ -129,6 +123,15 @@ impl OmlxConfig {
         let model_path = model_directory.to_str().ok_or(OmlxError::Invalid(
             "the oMLX model discovery path must be valid UTF-8",
         ))?;
+        let cache = cache
+            .map(|path| {
+                path.to_str()
+                    .filter(|_| path.is_absolute())
+                    .ok_or(OmlxError::Invalid(
+                        "the oMLX cache needs an absolute UTF-8 path",
+                    ))
+            })
+            .transpose()?;
         let mut entropy = [0_u8; 32];
         File::open("/dev/urandom")?.read_exact(&mut entropy)?;
         let api_key: String = entropy.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -201,7 +204,7 @@ impl OmlxConfig {
                     "scheduler": {"max_concurrent_requests": profile.inference_slots, "prefill_priority": "context"},
                     "memory": {"prefill_memory_guard": true, "memory_guard_tier": "aggressive"},
                     "idle_timeout": {"idle_timeout_seconds": timeout},
-                    "cache": {"enabled": true, "hot_cache_max_size": "0", "ssd_cache_max_size": "64GB"},
+                    "cache": {"enabled": true, "hot_cache_max_size": "0", "ssd_cache_max_size": "64GB", "ssd_cache_dir": cache},
                     "auth": {"api_key": api_key, "skip_api_key_verification": false, "allow_unauthenticated_inference": false},
                     "huggingface": {"hf_cache_enabled": false},
                     "sampling": {"max_context_window": profile.context_tokens, "max_tokens": profile.max_output_tokens},
@@ -231,6 +234,43 @@ impl OmlxConfig {
             api_key,
         })
     }
+}
+
+pub(crate) fn validate_preferences(
+    instances: NonZeroU32,
+    idle_timeout_seconds: u32,
+) -> Result<(), OmlxError> {
+    if idle_timeout_seconds != 0 && !(60..=31_536_000).contains(&idle_timeout_seconds) {
+        return Err(OmlxError::Invalid(
+            "the oMLX idle timeout must be zero or 60 through 31536000 seconds",
+        ));
+    }
+    if instances.get() > MAX_INSTANCES {
+        return Err(OmlxError::Invalid(
+            "oMLX supports up to 16 configured instances",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn check_capacity(
+    instances: NonZeroU32,
+    host_memory_bytes: u64,
+) -> Result<(), OmlxError> {
+    if instances.get() > maximum_instances_for_memory(host_memory_bytes) {
+        return Err(OmlxError::Invalid(
+            "the oMLX configuration requires at least 96 GiB RAM, including a 16 GiB OS reserve and 64 GiB per instance",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn maximum_instances_for_memory(host_memory_bytes: u64) -> u32 {
+    let gib = host_memory_bytes / GIB;
+    if gib < MINIMUM_MEMORY_GIB {
+        return 0;
+    }
+    ((gib - OS_RESERVE_GIB) / INSTANCE_BUDGET_GIB).min(u64::from(MAX_INSTANCES)) as u32
 }
 
 fn write_json(parent: &File, name: &str, value: &Value) -> Result<(), OmlxError> {

@@ -3,10 +3,14 @@
 use quip_models::catalog::MODEL_CATALOG;
 use quip_runtime::{
     AppliedSettings, Client, CredentialMode, ExecutionSettings, RuntimePaths, Settings,
-    SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore, lifecycle_status,
+    SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore,
+    engine::omlx::maximum_instances,
+    lifecycle_status,
     service::{ServiceManager, ServiceSpec, SystemCommandRunner},
 };
-use quip_tui::settings::{Applied, Draft, ModelSummary, SaveFuture, Session, Snapshot, Source};
+use quip_tui::settings::{
+    Applied, Draft, ManagedOmlxDraft, ModelSummary, SaveFuture, Session, Snapshot, Source,
+};
 use quip_types::{ClientAction, DisplayProfile, LifecycleStatus, ServerResult};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
@@ -20,11 +24,21 @@ impl Source for SettingsSource {
             Err(SettingsError::Missing) => (None, Settings::default()),
             Err(error) => return Err(error.to_string()),
         };
+        let (model_alias, managed_omlx, max_instances) = match &original.execution {
+            ExecutionSettings::ExternalQwen(external) => (Some(external.model.clone()), None, None),
+            ExecutionSettings::ManagedOmlx(managed) => (
+                Some(managed.model.clone()),
+                Some(ManagedOmlxDraft {
+                    instances: managed.instances,
+                    idle_timeout_seconds: managed.idle_timeout_seconds,
+                }),
+                maximum_instances().ok(),
+            ),
+            ExecutionSettings::JournalOnly => (None, None, None),
+        };
         let draft = Draft {
-            model_alias: match &original.execution {
-                ExecutionSettings::ExternalQwen(external) => Some(external.model.clone()),
-                ExecutionSettings::JournalOnly => None,
-            },
+            model_alias,
+            managed_omlx,
             lightpanda: original
                 .lightpanda_executable
                 .as_ref()
@@ -45,11 +59,13 @@ impl Source for SettingsSource {
         Ok(Snapshot {
             draft,
             models,
+            max_instances,
             session: Arc::new(EditSession {
                 paths: paths.clone(),
                 store,
                 stamp,
                 original,
+                max_instances,
             }),
         })
     }
@@ -60,6 +76,7 @@ struct EditSession {
     store: SettingsStore,
     stamp: Option<SettingsStamp>,
     original: Settings,
+    max_instances: Option<u32>,
 }
 
 impl Session for EditSession {
@@ -112,12 +129,31 @@ impl Session for EditSession {
 impl EditSession {
     fn candidate(&self, draft: &Draft) -> Result<Settings, String> {
         let mut settings = self.original.clone();
-        match (&mut settings.execution, &draft.model_alias) {
-            (ExecutionSettings::ExternalQwen(external), Some(alias)) => {
+        match (
+            &mut settings.execution,
+            &draft.model_alias,
+            draft.managed_omlx,
+        ) {
+            (ExecutionSettings::ExternalQwen(external), Some(alias), None) => {
                 external.model.clone_from(alias);
             }
-            (ExecutionSettings::JournalOnly, None) => {}
-            _ => return Err("The model alias requires an external inference backend.".into()),
+            (ExecutionSettings::ManagedOmlx(managed), Some(model), Some(preferences)) => {
+                if preferences.instances != managed.instances {
+                    let limit = self
+                        .max_instances
+                        .ok_or("Could not determine the RAM limit for separate model instances.")?;
+                    if preferences.instances.get() > limit {
+                        return Err(format!(
+                            "This Mac supports at most {limit} separate model instances."
+                        ));
+                    }
+                }
+                managed.model.clone_from(model);
+                managed.instances = preferences.instances;
+                managed.idle_timeout_seconds = preferences.idle_timeout_seconds;
+            }
+            (ExecutionSettings::JournalOnly, None, None) => {}
+            _ => return Err("Model settings must match the configured inference backend.".into()),
         }
         if let Some(enabled) = draft.lightpanda {
             if settings.lightpanda_executable.is_none() {
@@ -154,19 +190,34 @@ impl EditSession {
     async fn activate(&self, snapshot: &SettingsSnapshot) -> Result<Activation, String> {
         let (mut client, status) = connect(&self.paths).await?;
         if !self.is_applied(&status, &snapshot.stamp)? {
-            if status.identity.service_id.is_none() {
+            let mode = if status.identity.service_id.is_some() {
+                CredentialMode::Service
+            } else {
+                CredentialMode::Foreground
+            };
+            if mode == CredentialMode::Service
+                || matches!(
+                    &snapshot.settings.execution,
+                    ExecutionSettings::ManagedOmlx(_)
+                )
+            {
+                crate::daemon_cli::prepare_execution(
+                    &self.paths,
+                    &snapshot.settings,
+                    status.identity.executable.clone(),
+                    mode,
+                )
+                .map_err(|error| error.to_string())?;
+            }
+            if mode == CredentialMode::Foreground {
                 return Ok(Activation::ForegroundRestartRequired);
             }
-            let executable = status.identity.executable;
-            snapshot
-                .settings
-                .execution_config(executable.clone(), CredentialMode::Service)
-                .map_err(|error| error.to_string())?;
             let home = std::env::var_os("HOME")
                 .map(PathBuf::from)
                 .ok_or_else(|| "HOME is unset.".to_owned())?;
-            let spec = ServiceSpec::for_current_user(self.paths.clone(), executable, home)
-                .map_err(|error| error.to_string())?;
+            let spec =
+                ServiceSpec::for_current_user(self.paths.clone(), status.identity.executable, home)
+                    .map_err(|error| error.to_string())?;
             ServiceManager::new(spec, Arc::new(SystemCommandRunner))
                 .map_err(|error| error.to_string())?
                 .restart(false)
@@ -219,7 +270,8 @@ async fn connect(paths: &RuntimePaths) -> Result<(Client, LifecycleStatus), Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use quip_runtime::{AuthReference, ExternalQwenSettings};
+    use quip_runtime::{AuthReference, ExternalQwenSettings, ManagedOmlxSettings, ServeOptions};
+    use std::num::NonZeroU32;
 
     #[tokio::test]
     async fn browser_only_edit_saves_without_service_restart() {
@@ -267,6 +319,8 @@ mod tests {
         let mut first = SettingsSource.open(&paths).unwrap();
         let stale = SettingsSource.open(&paths).unwrap();
         assert_eq!(first.models.len(), 2);
+        assert!(first.draft.managed_omlx.is_none());
+        assert!(first.max_instances.is_none());
         first.draft.system_prompt = "Preserve the formatter's output.".into();
         first.draft.codex_skills = false;
         first.session.save(Some(first.draft.clone())).await.unwrap();
@@ -278,5 +332,106 @@ mod tests {
         assert_eq!(stored.settings.execution, settings.execution);
         let error = stale.session.save(None).await.err().unwrap();
         assert_eq!(error, SettingsError::Conflict.to_string());
+    }
+
+    #[test]
+    fn managed_draft_validates_capacity_without_mutating_service_configuration() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let mut managed = ManagedOmlxSettings::new(root.path().join("python"));
+        managed.port = std::num::NonZeroU16::new(41721);
+        managed.max_active_runs = 7;
+        let original = Settings {
+            execution: ExecutionSettings::ManagedOmlx(managed.clone()),
+            ..Settings::default()
+        };
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let session = EditSession {
+            paths,
+            store,
+            original,
+            stamp: None,
+            max_instances: Some(2),
+        };
+        let mut draft = Draft {
+            model_alias: Some("qwen4-standard".into()),
+            managed_omlx: Some(ManagedOmlxDraft {
+                instances: NonZeroU32::new(3).unwrap(),
+                idle_timeout_seconds: 60,
+            }),
+            ..Draft::default()
+        };
+        assert!(session.validate(&draft).unwrap_err().contains("at most 2"));
+        let preferences = draft.managed_omlx.as_mut().unwrap();
+        preferences.instances = NonZeroU32::new(2).unwrap();
+        preferences.idle_timeout_seconds = 59;
+        assert!(session.validate(&draft).unwrap_err().contains("60"));
+        draft.managed_omlx.as_mut().unwrap().idle_timeout_seconds = 0;
+        let candidate = session.candidate(&draft).unwrap();
+        managed.instances = NonZeroU32::new(2).unwrap();
+        managed.model = "qwen4-standard".into();
+        managed.idle_timeout_seconds = 0;
+        assert_eq!(candidate.execution, ExecutionSettings::ManagedOmlx(managed));
+    }
+
+    #[tokio::test]
+    async fn unverified_model_switch_preserves_the_saved_draft_without_restart() {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let managed = ManagedOmlxSettings::new(std::env::current_exe().unwrap());
+        store
+            .initialize(Settings {
+                execution: ExecutionSettings::ManagedOmlx(managed),
+                ..Settings::default()
+            })
+            .unwrap();
+
+        let (ready, listening) = tokio::sync::oneshot::channel();
+        let (stop, shutdown) = tokio::sync::oneshot::channel();
+        let daemon = tokio::spawn(quip_runtime::serve_with_options(
+            paths.clone(),
+            ServeOptions {
+                on_ready: Some(Box::new(move |identity| {
+                    let _ = ready.send(identity.instance_id);
+                    Ok(())
+                })),
+                ..ServeOptions::default()
+            },
+            async move {
+                let _ = shutdown.await;
+            },
+        ));
+        let instance = tokio::time::timeout(Duration::from_secs(5), listening)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut edit = SettingsSource.open(&paths).unwrap();
+        assert!(edit.draft.managed_omlx.is_some());
+        edit.draft.model_alias = Some("qwen4-standard".into());
+        let outcome = edit.session.save(Some(edit.draft)).await.unwrap();
+        assert!(
+            outcome
+                .message
+                .starts_with("Settings saved. Application pending.")
+        );
+        assert!(outcome.profile.is_none());
+        let refreshed = SettingsSource.open(&paths).unwrap();
+        assert_eq!(
+            refreshed.draft.model_alias.as_deref(),
+            Some("qwen4-standard")
+        );
+        assert_eq!(
+            connect(&paths).await.unwrap().1.identity.instance_id,
+            instance
+        );
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), daemon)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 }

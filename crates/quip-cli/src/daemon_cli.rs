@@ -109,7 +109,12 @@ pub async fn run(paths: RuntimePaths, action: DaemonAction) -> Result<()> {
                 let settings = snapshot
                     .map(|snapshot| snapshot.settings)
                     .unwrap_or_default();
-                settings.execution_config(std::env::current_exe()?, CredentialMode::Service)?;
+                prepare_execution(
+                    &paths,
+                    &settings,
+                    std::env::current_exe()?,
+                    CredentialMode::Service,
+                )?;
             }
             let home = std::env::var_os("HOME")
                 .map(PathBuf::from)
@@ -145,6 +150,25 @@ fn load_settings(paths: &RuntimePaths) -> Result<(SettingsStore, Option<Settings
         Err(error) => return Err(error.into()),
     };
     Ok((store, snapshot))
+}
+
+pub(crate) fn prepare_execution(
+    paths: &RuntimePaths,
+    settings: &Settings,
+    executable: PathBuf,
+    mode: CredentialMode,
+) -> quip_runtime::settings::SettingsResult<ServeOptions> {
+    let managed_omlx = settings.managed_omlx_plan(&paths.config, executable.clone())?;
+    let execution = if managed_omlx.is_some() {
+        None
+    } else {
+        settings.execution_config(executable, mode)?
+    };
+    Ok(ServeOptions {
+        execution,
+        managed_omlx,
+        ..ServeOptions::default()
+    })
 }
 
 fn merge(settings: &Settings, options: DaemonRun) -> Result<Settings> {
@@ -207,7 +231,7 @@ async fn foreground(
     // Resolve credentials and validate the full profile before the daemon
     // acquires its state directory or starts accepting any work.
     let executable = std::env::current_exe()?;
-    let execution = effective.execution_config(executable.clone(), mode)?;
+    let options = prepare_execution(&paths, &effective, executable.clone(), mode)?;
     let state = paths.state.clone();
     let ready_paths = paths.clone();
     let ready_service_id = service_id.clone();
@@ -236,9 +260,9 @@ async fn foreground(
     quip_runtime::serve_with_options(
         paths,
         ServeOptions {
-            execution,
             service_id,
             on_ready: Some(on_ready),
+            ..options
         },
         async move {
             tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = terminate.recv() => {} }

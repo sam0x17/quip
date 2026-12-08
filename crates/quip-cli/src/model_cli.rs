@@ -51,6 +51,11 @@ pub(crate) async fn run(config: &Path, action: &ModelAction) -> Result<()> {
     };
     let destination = destination(&store, &config, model, args.destination.as_deref())?;
     crate::asset_download::run(&manifest, &destination, model.name).await?;
+    let receipt_destination = destination.clone();
+    tokio::task::spawn_blocking(move || {
+        quip_runtime::engine::omlx::record_verified_model(&config, model.id, &receipt_destination)
+    })
+    .await??;
     println!("Model files ready in {}", destination.display());
     Ok(())
 }

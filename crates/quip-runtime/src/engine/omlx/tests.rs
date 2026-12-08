@@ -36,7 +36,7 @@ fn fixture_command(prepared: &PreparedOmlx) -> Command {
     command
 }
 
-async fn start_mock(base: &Path) -> Result<OmlxEngine, OmlxError> {
+pub(crate) async fn start_mock(base: &Path) -> Result<OmlxEngine, OmlxError> {
     // Other parallel tests can claim the ephemeral port after we release it.
     for _ in 0..5 {
         let prepared = prepared(base, spare_port());

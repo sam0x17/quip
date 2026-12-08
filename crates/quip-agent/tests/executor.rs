@@ -3,7 +3,7 @@ use quip_agent::{
     compaction::CompactionPolicy,
     context::project_native,
     executor::{
-        Executor, Journal, JournalFuture, MAX_PREVIEW_TOOLS, PREVIEW_ARGUMENT_BYTES,
+        Executor, InferenceGate, Journal, JournalFuture, MAX_PREVIEW_TOOLS, PREVIEW_ARGUMENT_BYTES,
         PREVIEW_TEXT_BYTES, PREVIEW_THINKING_BYTES, TurnObserver, TurnOutcome,
     },
 };
@@ -229,6 +229,48 @@ impl TurnObserver for RecordingTurnObserver {
     }
 }
 
+#[derive(Default)]
+struct InferenceProbe {
+    acquired: Notify,
+    calls: AtomicUsize,
+    active: Arc<AtomicUsize>,
+    saw_tool: AtomicBool,
+    deny: bool,
+}
+
+struct ProbeLease(Arc<AtomicUsize>);
+
+impl Drop for ProbeLease {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl InferenceGate for InferenceProbe {
+    fn acquire(&self) -> Result<Box<dyn Send>, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.deny {
+            return Err("managed engine admission is closed".into());
+        }
+        self.active.fetch_add(1, Ordering::SeqCst);
+        self.acquired.notify_one();
+        Ok(Box::new(ProbeLease(self.active.clone())))
+    }
+}
+
+impl TurnObserver for InferenceProbe {
+    fn observe(&self, snapshot: &TurnPreview) {
+        if snapshot.phase == TurnPhase::ExecutingTool {
+            assert_eq!(
+                self.active.load(Ordering::SeqCst),
+                0,
+                "native tools must not retain engine admission"
+            );
+            self.saw_tool.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
 struct Fixture {
     root: tempfile::TempDir,
     journal: Arc<MemoryJournal>,
@@ -332,6 +374,7 @@ impl Fixture {
             tools,
             blobs: blobs.clone(),
             admission: Arc::new(Semaphore::new(1)),
+            inference_gate: None,
             tool_context: ToolContext {
                 cwd,
                 shell: "/bin/sh".into(),
@@ -559,7 +602,10 @@ async fn tool_round_trip_persists_file_effects_results_and_final_answer() {
         answer("The file contains saved λ."),
     ])
     .await;
-    let fixture = Fixture::new(server.endpoint.clone());
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let inference = Arc::new(InferenceProbe::default());
+    fixture.executor.inference_gate = Some(inference.clone());
+    fixture.executor.observer = Some(inference.clone());
     let outcome = tokio::time::timeout(
         Duration::from_secs(10),
         fixture
@@ -570,6 +616,9 @@ async fn tool_round_trip_persists_file_effects_results_and_final_answer() {
     .unwrap()
     .unwrap();
     assert!(matches!(outcome, TurnOutcome::Completed));
+    assert!(inference.saw_tool.load(Ordering::SeqCst));
+    assert_eq!(inference.calls.load(Ordering::SeqCst), 3);
+    assert_eq!(inference.active.load(Ordering::SeqCst), 0);
     assert_eq!(fixture.saved_run().state, RunState::Completed);
     assert_eq!(
         std::fs::read(fixture.root.path().join("result.txt")).unwrap(),
@@ -1201,7 +1250,10 @@ async fn tokenizer_and_generation_share_admission_and_honor_backend_capacity() {
         .unwrap()
         .with_tokenizer_endpoint(&format!("http://{address}/tokenize"))
         .unwrap();
-    let fixture = Fixture::new(endpoint);
+    let mut fixture = Fixture::new(endpoint);
+    let inference = Arc::new(InferenceProbe::default());
+    fixture.executor.inference_gate = Some(inference.clone());
+    let server_inference = inference.clone();
     let admission = fixture.executor.admission.clone();
     let server_admission = admission.clone();
     let server = tokio::spawn(async move {
@@ -1223,6 +1275,8 @@ async fn tokenizer_and_generation_share_admission_and_honor_backend_capacity() {
                 0,
                 "tokenization and generation must both own model admission"
             );
+            assert_eq!(server_inference.active.load(Ordering::SeqCst), 1);
+            assert_eq!(server_inference.calls.load(Ordering::SeqCst), 1);
             requests.push(request);
             stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len()).as_bytes()).await.unwrap();
             stream.write_all(&bytes).await.unwrap();
@@ -1240,6 +1294,7 @@ async fn tokenizer_and_generation_share_admission_and_honor_backend_capacity() {
     .unwrap();
     assert!(matches!(outcome, TurnOutcome::Completed));
     assert_eq!(admission.available_permits(), 1);
+    assert_eq!(inference.active.load(Ordering::SeqCst), 0);
     let requests = tokio::time::timeout(Duration::from_secs(5), server)
         .await
         .unwrap()
@@ -1264,13 +1319,17 @@ async fn cancellation_during_summary_preserves_the_original_history_without_chec
         },
     ])
     .await;
-    let fixture = Fixture::new(server.endpoint.clone());
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let inference = Arc::new(InferenceProbe::default());
+    fixture.executor.inference_gate = Some(inference.clone());
     let original = fixture.history();
     let cancellation = Cancellation::new();
     let cancel_summary = async {
         while server.sent_count.load(Ordering::SeqCst) < 2 {
             server.sent.notified().await;
         }
+        assert_eq!(inference.active.load(Ordering::SeqCst), 1);
+        assert_eq!(inference.calls.load(Ordering::SeqCst), 1);
         cancellation.cancel();
     };
     let (outcome, ()) = tokio::time::timeout(Duration::from_secs(5), async {
@@ -1292,10 +1351,65 @@ async fn cancellation_during_summary_preserves_the_original_history_without_chec
     );
     assert!(fixture.tools().is_empty());
     assert_eq!(fixture.executor.admission.available_permits(), 1);
+    assert_eq!(inference.active.load(Ordering::SeqCst), 0);
     let requests = server.finish().await;
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[1]["reasoning_effort"], "off");
     assert!(requests[1].get("tools").is_none());
+}
+
+#[tokio::test]
+async fn cancelling_a_queued_model_operation_releases_its_engine_lease() {
+    let mut fixture = Fixture::new(EndpointConfig::new("http://127.0.0.1:1").unwrap());
+    let slot = fixture.executor.admission.try_acquire().unwrap();
+    let inference = Arc::new(InferenceProbe::default());
+    fixture.executor.inference_gate = Some(inference.clone());
+    let cancellation = Cancellation::new();
+    let cancel_waiter = async {
+        inference.acquired.notified().await;
+        assert_eq!(inference.active.load(Ordering::SeqCst), 1);
+        cancellation.cancel();
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            fixture
+                .executor
+                .execute(fixture.run.lease(), cancellation.clone()),
+            cancel_waiter
+        )
+    })
+    .await
+    .expect("the engine must observe the queued run before a slot is available");
+    assert!(matches!(outcome.unwrap(), TurnOutcome::Paused { .. }));
+    assert_eq!(fixture.saved_run().state, RunState::Paused);
+    assert_eq!(inference.active.load(Ordering::SeqCst), 0);
+    drop(slot);
+}
+
+#[tokio::test]
+async fn closed_engine_admission_blocks_the_run_with_a_durable_reason() {
+    let mut fixture = Fixture::new(EndpointConfig::new("http://127.0.0.1:1").unwrap());
+    let inference = Arc::new(InferenceProbe {
+        deny: true,
+        ..InferenceProbe::default()
+    });
+    fixture.executor.inference_gate = Some(inference.clone());
+    let outcome = fixture
+        .executor
+        .execute(fixture.run.lease(), Cancellation::new())
+        .await
+        .unwrap();
+    let expected = "managed engine admission is closed";
+    assert_eq!(
+        outcome,
+        TurnOutcome::Blocked {
+            reason: expected.into()
+        }
+    );
+    assert_eq!(fixture.saved_run().state, RunState::Blocked);
+    assert_eq!(fixture.saved_run().reason.as_deref(), Some(expected));
+    assert_eq!(inference.active.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.executor.admission.available_permits(), 1);
 }
 
 #[tokio::test]

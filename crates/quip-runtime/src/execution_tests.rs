@@ -420,6 +420,7 @@ async fn forced_stop_persists_every_pause_before_signalling_any_executor() {
             },
             &fixture.journal,
             Some(&fixture.supervisor),
+            None,
         )
         .await;
     assert!(matches!(
@@ -491,6 +492,7 @@ async fn forced_stop_storage_failure_keeps_admission_closed_without_cancelling()
             },
             &fixture.journal,
             Some(&fixture.supervisor),
+            None,
         )
         .await;
     response.await.unwrap().unwrap();

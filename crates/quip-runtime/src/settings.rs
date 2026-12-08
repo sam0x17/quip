@@ -1,4 +1,4 @@
-//! Persisted, externally managed execution configuration. Changing this file
+//! Persisted execution configuration. Changing this file
 //! changes desired configuration; activation is recorded separately at startup.
 
 pub(crate) mod filesystem;
@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fmt,
+    num::{NonZeroU16, NonZeroU32},
     path::{Component, Path, PathBuf},
 };
 
@@ -41,6 +42,8 @@ pub enum SettingsError {
     Invalid(&'static str),
     #[error("model credential: {0}")]
     Credential(&'static str),
+    #[error(transparent)]
+    ManagedOmlx(#[from] crate::engine::omlx::OmlxError),
     #[error("settings filesystem operation failed: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -108,6 +111,78 @@ fn lightpanda_default_timeout(seconds: &u64) -> bool {
 pub enum ExecutionSettings {
     JournalOnly,
     ExternalQwen(ExternalQwenSettings),
+    ManagedOmlx(ManagedOmlxSettings),
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedOmlxSettings {
+    /// Path to the provisioned virtual environment's Python entry point.
+    pub python: PathBuf,
+    #[serde(default = "default_managed_model")]
+    pub model: String,
+    #[serde(default = "one_instance")]
+    pub instances: NonZeroU32,
+    #[serde(default = "default_idle_timeout")]
+    pub idle_timeout_seconds: u32,
+    /// If absent, use an available private loopback port selected at startup.
+    pub port: Option<NonZeroU16>,
+    #[serde(default = "default_active_runs")]
+    pub max_active_runs: usize,
+    #[serde(default = "default_replay_thinking")]
+    pub replay_thinking: bool,
+}
+
+impl ManagedOmlxSettings {
+    pub fn new(python: PathBuf) -> Self {
+        Self {
+            python,
+            model: default_managed_model(),
+            instances: one_instance(),
+            idle_timeout_seconds: default_idle_timeout(),
+            port: None,
+            max_active_runs: default_active_runs(),
+            replay_thinking: default_replay_thinking(),
+        }
+    }
+
+    fn validate(&self) -> SettingsResult<()> {
+        if !self.python.is_absolute() || self.python.as_os_str().len() > 4096 {
+            return Err(SettingsError::Invalid(
+                "managed oMLX requires an absolute Python executable path",
+            ));
+        }
+        if quip_models::catalog::catalog_entry(&self.model).is_none() {
+            return Err(SettingsError::Invalid("unknown model for managed oMLX"));
+        }
+        if !(1..=64).contains(&self.max_active_runs) {
+            return Err(SettingsError::Invalid(
+                "active-run limit must be between 1 and 64",
+            ));
+        }
+        crate::engine::omlx::validate_preferences(self.instances, self.idle_timeout_seconds)?;
+        Ok(())
+    }
+}
+
+fn default_managed_model() -> String {
+    quip_models::catalog::DEFAULT_MODEL_ID.to_owned()
+}
+
+fn one_instance() -> NonZeroU32 {
+    NonZeroU32::MIN
+}
+
+fn default_idle_timeout() -> u32 {
+    900
+}
+
+fn default_active_runs() -> usize {
+    64
+}
+
+fn default_replay_thinking() -> bool {
+    true
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -403,7 +478,23 @@ impl Settings {
                 auth.validate()?;
             }
         }
+        if let ExecutionSettings::ManagedOmlx(managed) = &self.execution {
+            managed.validate()?;
+        }
         Ok(())
+    }
+
+    /// Preflight the managed configuration before changing a service registration.
+    pub fn managed_omlx_plan(
+        &self,
+        config_dir: &Path,
+        exec_helper: PathBuf,
+    ) -> SettingsResult<Option<crate::engine::omlx::ManagedOmlxPlan>> {
+        self.validate()?;
+        let ExecutionSettings::ManagedOmlx(managed) = &self.execution else {
+            return Ok(None);
+        };
+        crate::engine::omlx::ManagedOmlxPlan::new(self, managed, config_dir, exec_helper).map(Some)
     }
 
     pub fn execution_config(
@@ -423,8 +514,14 @@ impl Settings {
         lookup: impl FnOnce(&str) -> Option<String>,
     ) -> SettingsResult<Option<ExecutionConfig>> {
         self.validate()?;
-        let ExecutionSettings::ExternalQwen(external) = &self.execution else {
-            return Ok(None);
+        let external = match &self.execution {
+            ExecutionSettings::ExternalQwen(external) => external,
+            ExecutionSettings::JournalOnly => return Ok(None),
+            ExecutionSettings::ManagedOmlx(_) => {
+                return Err(SettingsError::Invalid(
+                    "managed oMLX must be started by the daemon",
+                ));
+            }
         };
         let mut endpoint = external.endpoint_config()?;
         if let Some(auth) = &external.auth {
@@ -443,11 +540,20 @@ impl Settings {
             external.output_tokens,
         )
         .map_err(|_| SettingsError::Invalid("execution configuration could not be constructed"))?;
-        config.custom_system_prompt = self.system_prompt.clone();
         config.inference_slots = external.inference_slots;
         config.max_active_runs = external.max_active_runs;
-        config.request_options.replay_thinking = external.replay_thinking;
-        config.policy.replay_thinking = external.replay_thinking;
+        self.apply_execution_preferences(&mut config, external.replay_thinking);
+        Ok(Some(config))
+    }
+
+    pub(crate) fn apply_execution_preferences(
+        &self,
+        config: &mut ExecutionConfig,
+        replay_thinking: bool,
+    ) {
+        config.custom_system_prompt = self.system_prompt.clone();
+        config.request_options.replay_thinking = replay_thinking;
+        config.policy.replay_thinking = replay_thinking;
         config.skill_settings = quip_tools::skills::SkillSettings {
             enabled: self.skills.enabled,
             codex: self.skills.codex,
@@ -465,7 +571,6 @@ impl Settings {
                         self.lightpanda_idle_timeout_seconds,
                     ),
                 });
-        Ok(Some(config))
     }
 }
 
@@ -549,6 +654,7 @@ impl fmt::Debug for ExecutionSettings {
         f.write_str(match self {
             Self::JournalOnly => "JournalOnly",
             Self::ExternalQwen(_) => "ExternalQwen([redacted])",
+            Self::ManagedOmlx(_) => "ManagedOmlx([configured])",
         })
     }
 }

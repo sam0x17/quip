@@ -37,6 +37,7 @@ pub struct ExecutionConfig {
     pub skill_paths: Option<SkillPaths>,
     pub skill_limits: DiscoveryLimits,
     pub lightpanda: Option<LightpandaConfig>,
+    pub(crate) managed_inference: Option<crate::engine::omlx::ManagedInference>,
 }
 
 impl ExecutionConfig {
@@ -86,6 +87,7 @@ impl ExecutionConfig {
             skill_paths: None,
             skill_limits: DiscoveryLimits { max_index_bytes: 64 * 1024, ..DiscoveryLimits::default() },
             lightpanda: None,
+            managed_inference: None,
         })
     }
 
@@ -368,12 +370,31 @@ impl Supervisor {
                 ));
             };
             let lease = run.lease();
+            let (provider, admission, inference_gate, slot_assignment) =
+                match &self.config.managed_inference {
+                    Some(managed) => {
+                        let route = managed.route(session_id);
+                        (
+                            route.provider,
+                            route.permit,
+                            Some(route.gate),
+                            Some(route.assignment),
+                        )
+                    }
+                    None => (
+                        self.config.provider.clone(),
+                        self.admission.clone(),
+                        None,
+                        None,
+                    ),
+                };
             let mut executor = Executor {
                 journal: self.journal.shared(),
-                provider: self.config.provider.clone(),
+                provider,
                 tools: self.tools.clone(),
                 blobs: self.blobs.clone(),
-                admission: self.admission.clone(),
+                admission,
+                inference_gate,
                 tool_context,
                 policy: self.config.policy,
                 request_options: self.config.request_options.clone(),
@@ -392,6 +413,7 @@ impl Supervisor {
             let cancellation = Cancellation::new();
             let token = cancellation.clone();
             let task = self.tasks.spawn(async move {
+                let _slot_assignment = slot_assignment;
                 let result = async {
                     if let Some(paths) = skill_paths {
                         match crate::preparation::readonly(

@@ -1,5 +1,6 @@
 use crate::{
     ExecutionConfig,
+    engine::omlx::ManagedOmlxPlan,
     execution::{Control, Supervisor, protocol, store_error},
     journal::{Job, JournalHandle},
     lifecycle::{Admission, Lifecycle, LifecycleControl},
@@ -44,6 +45,7 @@ impl Drop for SocketFile {
 #[derive(Default)]
 pub struct ServeOptions {
     pub execution: Option<ExecutionConfig>,
+    pub managed_omlx: Option<ManagedOmlxPlan>,
     pub service_id: Option<String>,
     pub on_ready: Option<ReadyCallback>,
 }
@@ -95,6 +97,11 @@ async fn serve_inner(
     shutdown: impl Future<Output = ()>,
     worker_start: impl FnOnce() + Send + 'static,
 ) -> Result<()> {
+    if options.execution.is_some() && options.managed_omlx.is_some() {
+        return Err(RuntimeError::State(
+            "daemon must use either external execution or managed oMLX".into(),
+        ));
+    }
     let guard = Arc::new(StateGuard::acquire(&paths)?);
     let paths = guard.paths.clone();
     let socket_path = guard.paths.socket();
@@ -172,6 +179,15 @@ async fn serve_inner(
             .await
             .map_err(|_| RuntimeError::WorkerStopped)?
             .map_err(RuntimeError::State)?;
+        let mut engine = match options.managed_omlx.take() {
+            Some(plan) => {
+                let (execution, engine) = plan.start(&paths).await?;
+                options.execution = Some(execution);
+                Some(engine)
+            }
+            None => None,
+        };
+        let mut monitor_engine = engine.is_some();
         let display_profile = options.execution.as_ref().map(|config| {
             Arc::new(DisplayProfile {
                 model: config.provider.profile().model.clone(),
@@ -204,12 +220,16 @@ async fn serve_inner(
             tokio::select! {
                 () = &mut shutdown => break Ok(()),
                 Some(control) = lifecycle_controls.recv() => {
-                    if let Some(written) = lifecycle.handle(control, &journal, supervisor.as_ref()).await {
+                    if let Some(written) = lifecycle.handle(control, &journal, supervisor.as_ref(), engine.as_mut()).await {
                         // Receipt persistence already happened. A bounded response
                         // write barrier lets the controller observe Commit first.
                         let _ = tokio::time::timeout(Duration::from_secs(31), written).await;
                         break Ok(());
                     }
+                },
+                result = async { engine.as_mut().expect("configured oMLX engine").wait_for_exit().await }, if monitor_engine => {
+                    monitor_engine = false;
+                    if let Err(error) = result { break Err(RuntimeError::State(error.to_string())); }
                 },
                 () = admission.changed() => {},
                 Some(control) = controls.recv(), if supervisor.is_some() => {
@@ -244,6 +264,13 @@ async fn serve_inner(
         clients.abort_all();
         while clients.join_next().await.is_some() {}
         if let Some(supervisor) = &mut supervisor { supervisor.shutdown(&mut controls).await?; }
+        if let Some(engine) = &mut engine {
+            let result = match lifecycle.take_engine_shutdown() {
+                Some(permit) => engine.stop_prepared(permit).await,
+                None => engine.stop(true).await,
+            };
+            result.map_err(|error| RuntimeError::State(format!("managed oMLX shutdown: {error}")))?;
+        }
         loop_result
     }
     .await;

@@ -5,11 +5,17 @@
 
 mod config;
 mod http;
+mod managed;
+mod verified_model;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
+pub(crate) use config::validate_preferences;
 pub use config::{OmlxConfig, PreparedOmlx};
+pub(crate) use managed::ManagedInference;
+pub use managed::{ManagedOmlxPlan, maximum_instances};
+pub use verified_model::{record_verified_model, verified_model_path};
 
 use http::Control;
 use quip_models::EndpointConfig;
@@ -32,7 +38,7 @@ use std::{
 };
 use tokio::{
     process::{Child, Command},
-    sync::{OwnedRwLockReadGuard, RwLock},
+    sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock},
     time::{sleep, timeout},
 };
 
@@ -63,6 +69,8 @@ pub enum OmlxError {
     ListenerUnverified,
     #[error("the managed oMLX listen address is already in use")]
     AddressInUse,
+    #[error("a previously owned oMLX process still holds the engine lease")]
+    PreviousEngineAlive,
     #[error("the server does not report the pinned oMLX version")]
     VersionMismatch,
     #[error("oMLX did not report all configured model aliases")]
@@ -166,15 +174,30 @@ pub struct OmlxEngine {
     admission: OmlxAdmission,
 }
 
+pub(crate) struct OmlxShutdownPermit(OwnedRwLockWriteGuard<()>);
+
 impl PreparedOmlx {
     /// Start a dedicated patched oMLX from an explicitly provisioned virtualenv.
     /// The Python path is kept as supplied so a venv's executable symlink keeps
     /// its intended package environment.
     pub async fn launch(&self, python: &Path) -> Result<OmlxEngine, OmlxError> {
+        self.launch_with_lease(python, None).await
+    }
+
+    pub(super) async fn launch_with_lease(
+        &self,
+        python: &Path,
+        process_lease: Option<File>,
+    ) -> Result<OmlxEngine, OmlxError> {
         if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
             return Err(OmlxError::UnsupportedPlatform);
         }
-        let command = self.command(python)?;
+        let mut command = self.command(python)?;
+        if let Some(lease) = process_lease {
+            // Python sees EOF on the empty file. The inherited descriptor keeps
+            // the engine lease held if the parent dies before reaping the child.
+            command.stdin(Stdio::from(lease));
+        }
         OmlxEngine::start(self, command, STARTUP_TIMEOUT).await
     }
 
@@ -183,10 +206,7 @@ impl PreparedOmlx {
             .parent()
             .filter(|path| path.is_absolute())
             .ok_or(OmlxError::Invalid("oMLX Python needs an absolute path"))?;
-        let metadata = python.metadata()?;
-        if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
-            return Err(OmlxError::Invalid("oMLX Python is not an executable file"));
-        }
+        check_python(python)?;
         let path = std::env::join_paths([bin, Path::new("/usr/bin"), Path::new("/bin")])
             .map_err(|_| OmlxError::Invalid("unsupported oMLX Python directory"))?;
         let log = open_log(&self.base)?;
@@ -282,6 +302,13 @@ impl OmlxEngine {
         self.admission.clone()
     }
 
+    pub(crate) async fn wait_for_exit(&mut self) -> Result<(), OmlxError> {
+        let result = self.child.wait().await;
+        self.admission.0.open.store(false, Ordering::Release);
+        result?;
+        Ok(())
+    }
+
     /// Read status without issuing a model request or affecting idle unload.
     pub async fn status(&mut self) -> Result<Option<OmlxStatus>, OmlxError> {
         if !self.check_live()? {
@@ -292,16 +319,31 @@ impl OmlxEngine {
     }
 
     pub async fn stop(&mut self, force: bool) -> Result<(), OmlxError> {
-        let _barrier = if force {
-            None
+        if force {
+            self.terminate(true).await
         } else {
-            let gate = self.admission.0.transition.clone();
-            let guard = gate.try_write_owned().map_err(|_| OmlxError::Busy)?;
-            if self.status().await?.is_some_and(|status| !status.is_idle()) {
-                return Err(OmlxError::Busy);
-            }
-            Some(guard)
-        };
+            let permit = self.prepare_stop().await?;
+            self.stop_prepared(permit).await
+        }
+    }
+
+    pub(crate) async fn prepare_stop(&mut self) -> Result<OmlxShutdownPermit, OmlxError> {
+        let gate = self.admission.0.transition.clone();
+        let guard = gate.try_write_owned().map_err(|_| OmlxError::Busy)?;
+        if self.status().await?.is_some_and(|status| !status.is_idle()) {
+            return Err(OmlxError::Busy);
+        }
+        Ok(OmlxShutdownPermit(guard))
+    }
+
+    pub(crate) async fn stop_prepared(
+        &mut self,
+        OmlxShutdownPermit(_guard): OmlxShutdownPermit,
+    ) -> Result<(), OmlxError> {
+        self.terminate(false).await
+    }
+
+    async fn terminate(&mut self, force: bool) -> Result<(), OmlxError> {
         self.admission.0.open.store(false, Ordering::Release);
         if !self.check_live()? {
             return Ok(());
@@ -339,6 +381,17 @@ impl OmlxEngine {
         }
         Ok(running)
     }
+}
+
+fn check_python(path: &Path) -> Result<(), OmlxError> {
+    if !path.is_absolute() {
+        return Err(OmlxError::Invalid("oMLX Python needs an absolute path"));
+    }
+    let metadata = path.metadata()?;
+    if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+        return Err(OmlxError::Invalid("oMLX Python is not an executable file"));
+    }
+    Ok(())
 }
 
 impl Drop for OmlxEngine {
