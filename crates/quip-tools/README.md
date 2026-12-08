@@ -90,6 +90,25 @@ The structured result retains exit code, cancellation/timeout, output completene
 process-binding/cleanup failures, and uncertainty. Nonzero exit codes are error
 results with their captured output intact.
 
+## Coding child worktrees
+
+`NativeTools::git_definitions` exposes `git_worktree` and `git_integrate`
+for runtimes that authorize child workspace assignments. The caller supplies
+the assigned path, branch, and full base commit ID. Each mutation runs a Git
+executable from the chat's PATH through the same process gate as `bash`.
+
+Creation checks that the parent is clean at the recorded base commit. The
+destination must be a new directory outside the checkout, on a `quip/<child-id>`
+branch. Integration checks the assigned worktree and both recorded tips. It
+fast-forwards the parent branch without overwriting ignored files. Diverged
+histories return `diverged` before Git changes the parent. Resolve the histories
+in the child workspace, then retry with the new commit ID.
+
+Cleanup requires that the parent already contains the child commit. It refuses
+to remove worktrees containing changes, untracked or ignored files, or index
+flags that can hide local changes. Cleanup retains the child branch. The runtime
+must serialize mutations with other work in the affected checkouts.
+
 ## Lightpanda
 
 `browser::LightpandaSession` accepts an absolute path to a verified Lightpanda
