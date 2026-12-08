@@ -16,7 +16,7 @@ pub(crate) use config::validate_preferences;
 pub use config::{OmlxConfig, PreparedOmlx};
 pub(crate) use managed::ManagedInference;
 pub use managed::{ManagedOmlxPlan, maximum_instances};
-pub use verified_model::{record_verified_model, verified_model_path};
+pub use verified_model::{record_verified_model, verified_model_path, verify_model_for_setup};
 
 use http::Control;
 use quip_models::EndpointConfig;

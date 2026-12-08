@@ -203,6 +203,19 @@ impl Directory {
         self.write_with_sync(name, bytes, before_rename, File::sync_all)
     }
 
+    pub(crate) fn remove(
+        &self,
+        name: &str,
+        before_unlink: impl FnOnce() -> SettingsResult<()>,
+    ) -> SettingsResult<()> {
+        self.check()?;
+        check_name(name)?;
+        before_unlink()?;
+        rustix::fs::unlinkat(&self.file, name, AtFlags::empty()).map_err(io::Error::from)?;
+        self.file.sync_all()?;
+        Ok(())
+    }
+
     fn write_with_sync(
         &self,
         name: &str,

@@ -126,6 +126,7 @@ impl ServiceManager {
     pub async fn update(&self) -> ServiceResult<ServiceStatus> {
         let layout = ownership::paths(&self.spec, false)?;
         let _lock = ownership::lock(&layout)?;
+        setup::require_no_setup(&layout)?;
         let mut manifest = required(&layout)?;
         if manifest
             .shutdown_ticket

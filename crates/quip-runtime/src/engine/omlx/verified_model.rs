@@ -4,7 +4,7 @@ use super::OmlxError;
 use crate::settings::{SettingsError, filesystem::Directory};
 use quip_models::{
     catalog::{CatalogEntry, catalog_entry, mac_download_manifest},
-    download::{Artifact, ArtifactManifest},
+    download::{Artifact, ArtifactManifest, DownloadCancellation, DownloadProgress},
 };
 use rustix::fs::{Dir, Mode, OFlags};
 use serde::{Deserialize, Serialize};
@@ -105,8 +105,22 @@ struct ModelDirectory<'a> {
 /// Verify the pinned bytes and record the file identities in private config.
 /// Run this blocking operation outside the daemon's async worker pool.
 pub fn record_verified_model(config: &Path, model: &str, weights: &Path) -> Result<(), OmlxError> {
+    verify_model_for_setup(config, model, weights, &DownloadCancellation::new(), |_| {})?;
+    Ok(())
+}
+
+/// Fully verify the selected model and return its canonical, recorded location.
+pub fn verify_model_for_setup(
+    config: &Path,
+    model: &str,
+    weights: &Path,
+    cancellation: &DownloadCancellation,
+    mut progress: impl FnMut(DownloadProgress),
+) -> Result<PathBuf, OmlxError> {
     let (pin, manifest) = model_manifest(model)?;
-    ModelDirectory::open(weights, pin, &manifest)?.record(&config_directory(config)?)
+    let directory = ModelDirectory::open(weights, pin, &manifest)?;
+    directory.record_with_progress(&config_directory(config)?, cancellation, &mut progress)?;
+    Ok(directory.canonical)
 }
 
 /// Check that a previously verified directory still matches the current pin.
@@ -232,20 +246,41 @@ impl<'a> ModelDirectory<'a> {
     }
 
     fn snapshot(&self, verify_contents: bool) -> io::Result<Receipt> {
+        self.snapshot_with_progress(verify_contents, &DownloadCancellation::new(), &mut |_| {})
+    }
+
+    fn snapshot_with_progress(
+        &self,
+        verify_contents: bool,
+        cancel: &DownloadCancellation,
+        progress: &mut impl FnMut(DownloadProgress),
+    ) -> io::Result<Receipt> {
         let directory = self.check_directory()?;
         self.check_inventory()?;
         let mut artifacts = BTreeMap::new();
+        let mut sample = DownloadProgress {
+            total_bytes: self.manifest.total_bytes(),
+            available_bytes: 0,
+            verified_bytes: 0,
+            transferred_bytes: 0,
+            total_files: self.manifest.artifacts().len(),
+            verified_files: 0,
+            bytes_per_second: 0.0,
+            eta: None,
+        };
         let mut buffer = if verify_contents {
             vec![0; HASH_BUFFER_BYTES]
         } else {
             Vec::new()
         };
         for artifact in self.manifest.artifacts() {
+            check_cancelled(cancel)?;
             let (mut file, identity) = self.open_artifact(artifact)?;
             if verify_contents {
                 let mut hash = Sha256::new();
                 let mut remaining = artifact.size();
                 while remaining > 0 {
+                    check_cancelled(cancel)?;
                     let take = remaining.min(buffer.len() as u64) as usize;
                     file.read_exact(&mut buffer[..take])?;
                     hash.update(&buffer[..take]);
@@ -258,6 +293,10 @@ impl<'a> ModelDirectory<'a> {
                         "an oMLX file differs from its pinned content",
                     ));
                 }
+                sample.verified_files += 1;
+                sample.verified_bytes += artifact.size();
+                sample.available_bytes = sample.verified_bytes;
+                progress(sample);
             }
             artifacts.insert(
                 artifact.path().to_owned(),
@@ -305,13 +344,25 @@ impl<'a> ModelDirectory<'a> {
         Ok(())
     }
 
+    #[cfg(test)]
     fn record(&self, config: &Directory) -> Result<(), OmlxError> {
+        self.record_with_progress(config, &DownloadCancellation::new(), &mut |_| {})
+    }
+
+    fn record_with_progress(
+        &self,
+        config: &Directory,
+        cancel: &DownloadCancellation,
+        progress: &mut impl FnMut(DownloadProgress),
+    ) -> Result<(), OmlxError> {
+        check_cancelled(cancel)?;
         if self.check_receipt(config).is_ok() {
             return Ok(());
         }
         // Hash the same descriptors whose identities are recorded. The
         // downloader's completion alone does not bind this later path lookup.
-        let receipt = self.snapshot(true)?;
+        let receipt = self.snapshot_with_progress(true, cancel, progress)?;
+        check_cancelled(cancel)?;
         let bytes = serde_json::to_vec(&receipt)?;
         if bytes.len() > MAX_RECEIPT_BYTES {
             return Err(OmlxError::Invalid(
@@ -329,6 +380,17 @@ impl<'a> ModelDirectory<'a> {
                 }
             })
             .map_err(receipt_error)
+    }
+}
+
+fn check_cancelled(cancel: &DownloadCancellation) -> io::Result<()> {
+    if cancel.is_cancelled() {
+        Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "oMLX model verification cancelled",
+        ))
+    } else {
+        Ok(())
     }
 }
 

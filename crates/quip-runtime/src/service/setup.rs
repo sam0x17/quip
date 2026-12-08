@@ -1,0 +1,291 @@
+//! Apply a prepared settings snapshot together with the owned service.
+
+use super::*;
+use crate::settings::{
+    Settings, SettingsActivation, SettingsError, SettingsStamp, SettingsStore, SetupSettings,
+};
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PendingSetup {
+    version: u32,
+    before: Option<Manifest>,
+    daemon_before: Option<DaemonIdentity>,
+    executable: PathBuf,
+    settings: SetupSettings,
+    restoring: bool,
+}
+
+pub(super) fn require_no_setup(layout: &Layout) -> ServiceResult<()> {
+    if ownership::read_setup(layout)?.is_some() {
+        return Err(ServiceError::Degraded(
+            "rerun quip setup to recover a pending activation".into(),
+        ));
+    }
+    Ok(())
+}
+
+impl ServiceManager {
+    /// Recover an interrupted setup before selecting a new settings snapshot.
+    pub async fn recover_setup(&self) -> ServiceResult<()> {
+        let layout = ownership::paths(&self.spec, true)?;
+        let _operation = ownership::lock(&layout)?;
+        update::require_no_update(&layout)?;
+        let Some(mut pending) = ownership::read_setup(&layout)? else {
+            return Ok(());
+        };
+        let store = SettingsStore::open(&layout.identity.config).map_err(settings_error)?;
+        let settings = store.lock_activation().map_err(settings_error)?;
+        self.recover_setup_inner(&layout, &store, &settings, &mut pending)
+            .await
+    }
+
+    /// Switch the owned daemon and settings once the caller has staged and
+    /// verified the entire backend. This never forces an active turn to stop.
+    pub async fn activate_setup(
+        &self,
+        expected: Option<&SettingsStamp>,
+        desired: Settings,
+    ) -> ServiceResult<ServiceStatus> {
+        desired.validate().map_err(settings_error)?;
+        let layout = ownership::paths(&self.spec, true)?;
+        let _operation = ownership::lock(&layout)?;
+        update::require_no_update(&layout)?;
+        require_no_setup(&layout)?;
+        let store = SettingsStore::open(&layout.identity.config).map_err(settings_error)?;
+        let settings = store.lock_activation().map_err(settings_error)?;
+        let prepared = settings
+            .prepare(expected, desired)
+            .map_err(settings_error)?;
+        let before = ownership::read(&layout)?;
+        let baseline = if let Some(manifest) = &before {
+            if manifest.pending.is_some() {
+                return Err(ServiceError::Degraded(
+                    "finish the pending daemon operation before setup".into(),
+                ));
+            }
+            self.status_from(&layout, manifest).await?
+        } else {
+            empty_status(&layout)
+        };
+        let executable = ownership::stage_executable(&layout, &self.spec.executable)?;
+        let mut pending = PendingSetup {
+            version: 1,
+            before,
+            daemon_before: baseline.daemon.clone(),
+            executable,
+            settings: prepared,
+            restoring: false,
+        };
+        if target_is_ready(&layout, &baseline, &store, &settings, &pending)? {
+            return Ok(baseline);
+        }
+        ownership::save_setup(&layout, &pending)?;
+        let result = async {
+            if let Some(mut manifest) = ownership::read(&layout)? {
+                self.stop_setup_service(&layout, &mut manifest).await?;
+            }
+            settings.apply(&pending.settings).map_err(settings_error)?;
+            self.install_inner(&layout).await?;
+            let mut manifest = required(&layout)?;
+            let started = self.start_inner(&layout, &mut manifest).await?;
+            if !target_is_ready(&layout, &started, &store, &settings, &pending)? {
+                return Err(ServiceError::Lifecycle(
+                    "daemon did not apply the prepared settings snapshot".into(),
+                ));
+            }
+            Ok(started)
+        }
+        .await;
+
+        match result {
+            Ok(started) => {
+                ownership::remove_setup(&layout)?;
+                Ok(started)
+            }
+            Err(error) => match self.restore_setup(&layout, &settings, &mut pending).await {
+                Ok(()) => Err(error),
+                Err(recovery) => Err(ServiceError::Degraded(format!(
+                    "setup failed ({error}); rerun setup to continue recovery ({recovery})"
+                ))),
+            },
+        }
+    }
+
+    async fn recover_setup_inner(
+        &self,
+        layout: &Layout,
+        store: &SettingsStore,
+        settings: &SettingsActivation,
+        pending: &mut PendingSetup,
+    ) -> ServiceResult<()> {
+        let manifest = ownership::read(layout)?;
+        pending.validate(self, layout, manifest.as_ref())?;
+        if !pending.restoring
+            && let Some(manifest) = &manifest
+            && manifest.pending.is_none()
+            && let Ok(status) = self.status_from(layout, manifest).await
+            && target_is_ready(layout, &status, store, settings, pending)?
+        {
+            return ownership::remove_setup(layout);
+        }
+        self.restore_setup(layout, settings, pending).await
+    }
+
+    async fn restore_setup(
+        &self,
+        layout: &Layout,
+        settings: &SettingsActivation,
+        pending: &mut PendingSetup,
+    ) -> ServiceResult<()> {
+        let mut manifest = ownership::read(layout)?;
+        pending.validate(self, layout, manifest.as_ref())?;
+        settings
+            .verify_recoverable(&pending.settings)
+            .map_err(settings_error)?;
+        pending.restoring = true;
+        ownership::save_setup(layout, pending)?;
+
+        // A refused ordinary stop leaves admission and the original process
+        // intact. Do not stop that process a second time as part of rollback.
+        if let (Some(before), Some(current)) = (&pending.daemon_before, &manifest)
+            && current.pending.is_none()
+            && self
+                .live(layout, Some(current))
+                .await?
+                .is_some_and(|live| live.identity == *before && live.admission_open)
+        {
+            settings
+                .restore(&pending.settings)
+                .map_err(settings_error)?;
+            return ownership::remove_setup(layout);
+        }
+
+        if let Some(current) = &mut manifest
+            && !matches!(
+                current.pending.as_deref(),
+                Some("installing" | "rolling_back")
+            )
+        {
+            self.stop_setup_service(layout, current).await?;
+        }
+        settings
+            .restore(&pending.settings)
+            .map_err(settings_error)?;
+        if let Some(current) = &manifest {
+            self.restore_install(layout, current, pending.before.as_ref())
+                .await?;
+        }
+        if pending.daemon_before.is_some() {
+            let mut before = required(layout)?;
+            self.start_inner(layout, &mut before).await?;
+        }
+        ownership::remove_setup(layout)
+    }
+
+    async fn stop_setup_service(
+        &self,
+        layout: &Layout,
+        manifest: &mut Manifest,
+    ) -> ServiceResult<()> {
+        // Inhibiting a failed worker can leave launchd finishing a scheduled
+        // exit. Let that owned transition settle before trying to unload.
+        let until = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match self.stop_inner(layout, manifest, false).await {
+                Err(ServiceError::ManagerTransition(_)) if tokio::time::Instant::now() < until => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                result => return result.map(|_| ()),
+            }
+        }
+    }
+}
+
+impl PendingSetup {
+    fn validate(
+        &self,
+        manager: &ServiceManager,
+        layout: &Layout,
+        current: Option<&Manifest>,
+    ) -> ServiceResult<()> {
+        if self.version != 1 || (self.before.is_some() && current.is_none()) {
+            return Err(ServiceError::Ownership(
+                "setup record differs from the owned service".into(),
+            ));
+        }
+        if let Some(before) = &self.before {
+            ownership::validate(layout, before)?;
+        }
+        let digest = self
+            .executable
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| ServiceError::Ownership("setup executable digest is invalid".into()))?;
+        if ownership::verify_staged_executable(layout, digest)? != self.executable {
+            return Err(ServiceError::Ownership(
+                "setup executable is outside the owned generation".into(),
+            ));
+        }
+        if let Some(current) = current {
+            let same_original = self.before.as_ref().is_some_and(|before| {
+                before.generation == current.generation
+                    && before.current.digest == current.current.digest
+            });
+            let candidate_generation = self
+                .before
+                .as_ref()
+                .map_or(Some(1), |before| before.generation.checked_add(1));
+            let same_target = candidate_generation == Some(current.generation)
+                && current.current.executable == self.executable
+                && current.current.contents == manager.render(layout, &self.executable)?;
+            if !same_original && !same_target {
+                return Err(ServiceError::Ownership(
+                    "service changed since setup was staged".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn target_is_ready(
+    layout: &Layout,
+    service: &ServiceStatus,
+    store: &SettingsStore,
+    settings: &SettingsActivation,
+    pending: &PendingSetup,
+) -> ServiceResult<bool> {
+    let Some(daemon) = &service.daemon else {
+        return Ok(false);
+    };
+    if service.executable.as_ref() != Some(&pending.executable)
+        || service.inhibited
+        || !settings
+            .applied(&pending.settings)
+            .map_err(settings_error)?
+    {
+        return Ok(false);
+    }
+    let stamp = settings
+        .desired_stamp(&pending.settings)
+        .map_err(settings_error)?;
+    Ok(store
+        .load_applied(&layout.identity.state)
+        .map_err(settings_error)?
+        .is_some_and(|record| {
+            record.daemon == *daemon
+                && record.captured.as_ref() == Some(&stamp)
+                && !record.has_overrides
+        }))
+}
+
+fn settings_error(error: SettingsError) -> ServiceError {
+    match error {
+        SettingsError::Io(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            ServiceError::Busy("another operation holds the settings lock".into())
+        }
+        error => ServiceError::Invalid(error.to_string()),
+    }
+}

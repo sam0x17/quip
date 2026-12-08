@@ -280,6 +280,32 @@ pub(super) fn remove_update(layout: &Layout) -> ServiceResult<()> {
     Ok(())
 }
 
+pub(super) fn read_setup(layout: &Layout) -> ServiceResult<Option<setup::PendingSetup>> {
+    match read_private(&layout.directory.join("setup.json"), MAX_MANIFEST_BYTES) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(ServiceError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) fn save_setup(layout: &Layout, setup: &setup::PendingSetup) -> ServiceResult<()> {
+    let bytes = serde_json::to_vec(setup)?;
+    if bytes.len() > MAX_MANIFEST_BYTES {
+        return Err(ServiceError::Invalid(
+            "service setup record exceeds size limit".into(),
+        ));
+    }
+    atomic_write(&layout.directory.join("setup.json"), &bytes, false)
+}
+
+pub(super) fn remove_setup(layout: &Layout) -> ServiceResult<()> {
+    let path = layout.directory.join("setup.json");
+    private_if_present(&path)?;
+    fs::remove_file(path)?;
+    File::open(&layout.directory)?.sync_all()?;
+    Ok(())
+}
+
 /// Read only enough untrusted identity to derive the installation's layout.
 /// The caller must still validate it with `read` before using its authority.
 pub(super) fn candidate(paths: &RuntimePaths) -> ServiceResult<Manifest> {

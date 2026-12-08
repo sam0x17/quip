@@ -4,6 +4,7 @@
 pub(crate) mod filesystem;
 mod store;
 pub use store::SettingsStore;
+pub(crate) use store::{SettingsActivation, SetupSettings};
 
 use crate::ExecutionConfig;
 use quip_models::EndpointConfig;

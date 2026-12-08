@@ -16,6 +16,27 @@ pub(crate) async fn run(
     destination: &Path,
     label: &str,
 ) -> Result<(), DownloadError> {
+    let token = DownloadCancellation::new();
+    let operation = run_cancellable(manifest, destination, label, &token);
+    tokio::pin!(operation);
+    tokio::select! {
+        biased;
+        result = &mut operation => result,
+        signal = tokio::signal::ctrl_c() => {
+            token.cancel();
+            // Let workers checkpoint the partial file before exiting.
+            let _ = operation.await;
+            signal.map_err(DownloadError::from).and(Err(DownloadError::Cancelled))
+        }
+    }
+}
+
+pub(crate) async fn run_cancellable(
+    manifest: &ArtifactManifest,
+    destination: &Path,
+    label: &str,
+    token: &DownloadCancellation,
+) -> Result<(), DownloadError> {
     let downloader = Downloader::new(DownloadOptions::default())?;
     eprintln!(
         "Preparing {} ({}) in {}",
@@ -24,25 +45,16 @@ pub(crate) async fn run(
         destination.display(),
     );
 
-    let token = DownloadCancellation::new();
     let mut display = ProgressDisplay::new(manifest.total_bytes());
-    let result = {
-        let operation = downloader.download(manifest, destination, &token, |progress| {
+    let result = downloader
+        .download(manifest, destination, token, |progress| {
             display.update(progress);
-        });
-        tokio::pin!(operation);
-        tokio::select! {
-            biased;
-            result = &mut operation => result,
-            signal = tokio::signal::ctrl_c() => {
-                token.cancel();
-                // Let workers checkpoint the partial file before exiting.
-                let _ = operation.await;
-                signal.map_err(DownloadError::from).and(Err(DownloadError::Cancelled))
-            }
-        }
-    };
+        })
+        .await;
     display.finish(result.is_ok());
+    if token.is_cancelled() {
+        return Err(DownloadError::Cancelled);
+    }
     result.map(|_| ())
 }
 
@@ -75,14 +87,14 @@ pub(crate) fn prepare_destination(path: &Path) -> Result<PathBuf, DownloadError>
 
 const LOG_INTERVAL: Duration = Duration::from_secs(10);
 
-struct ProgressDisplay {
+pub(crate) struct ProgressDisplay {
     bar: Option<ProgressBar>,
     latest: Option<DownloadProgress>,
     last_line: Option<(Instant, usize)>,
 }
 
 impl ProgressDisplay {
-    fn new(total_bytes: u64) -> Self {
+    pub(crate) fn new(total_bytes: u64) -> Self {
         let target = ProgressDrawTarget::stderr_with_hz(8);
         let bar = (io::stderr().is_terminal() && !target.is_hidden()).then(|| {
             let style = ProgressStyle::with_template("{wide_bar:.cyan/blue} {percent:>3}% {msg}")
@@ -97,7 +109,7 @@ impl ProgressDisplay {
         }
     }
 
-    fn update(&mut self, progress: DownloadProgress) {
+    pub(crate) fn update(&mut self, progress: DownloadProgress) {
         self.latest = Some(progress);
         if let Some(bar) = &self.bar {
             bar.set_message(progress_status(progress));
@@ -114,7 +126,7 @@ impl ProgressDisplay {
         }
     }
 
-    fn finish(self, success: bool) {
+    pub(crate) fn finish(self, success: bool) {
         if let Some(bar) = self.bar {
             bar.finish_and_clear();
         } else if success

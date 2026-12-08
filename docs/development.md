@@ -161,6 +161,13 @@ disable Lightpanda can finish within its original deadline.
 
 ### Prepare model files
 
+On Apple Silicon with macOS 15 or newer and at least 96 GiB of unified memory,
+`quip setup` prepares the pinned oMLX environment and starts the owned Quip
+daemon. It installs Lightpanda when enabled. `quip setup --model qwen4-standard`
+chooses that model for activation. A rerun uses the saved model and verifies
+existing files. If the default model directory is absent, setup looks for the
+same pinned model in qwen-pi and can reuse it from its original location.
+
 On Apple Silicon, run `quip model download qwen4-standard` or
 `quip model download qwen4-abliterated`. With no model argument, Quip picks the
 abliterated variant. Each takes about 62 GB and goes into its own directory under

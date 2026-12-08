@@ -83,18 +83,7 @@ fn destination(
             Some(path) => path.clone(),
             None => settings.model_storage.destination(config, model.id)?,
         };
-        let selected_location = existing_location(&selected)?;
-        for other in MODEL_CATALOG.iter().filter(|entry| entry.id != model.id) {
-            let other_path = settings.model_storage.destination(config, other.id)?;
-            let other_path = existing_location(&other_path)?;
-            if selected_location.starts_with(&other_path)
-                || other_path.starts_with(&selected_location)
-            {
-                return Err(
-                    format!("model destination overlaps the location for {}", other.id).into(),
-                );
-            }
-        }
+        check_model_destination(&settings, config, model.id, &selected)?;
 
         let selected = crate::asset_download::prepare_destination(&selected)?;
         if override_path.is_none()
@@ -117,6 +106,23 @@ fn destination(
         }
     }
     Err(SettingsError::Conflict.into())
+}
+
+pub(crate) fn check_model_destination(
+    settings: &quip_runtime::settings::Settings,
+    config: &Path,
+    model: &str,
+    destination: &Path,
+) -> Result<()> {
+    let selected_location = existing_location(destination)?;
+    for other in MODEL_CATALOG.iter().filter(|entry| entry.id != model) {
+        let other_path = existing_location(&settings.model_storage.destination(config, other.id)?)?;
+        if selected_location.starts_with(&other_path) || other_path.starts_with(&selected_location)
+        {
+            return Err(format!("model destination overlaps the location for {}", other.id).into());
+        }
+    }
+    Ok(())
 }
 
 fn absolute(path: &Path) -> io::Result<PathBuf> {

@@ -282,6 +282,16 @@ impl QwenPiSource {
         Ok(report)
     }
 
+    /// Find the same model candidates as inventory without reading chat files.
+    pub fn model_candidates(&self) -> Result<Vec<ExistingModel>, InventoryError> {
+        let root = match fs::canonicalize(&self.runtime) {
+            Ok(root) => root,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return access(&self.runtime, Err(error)),
+        };
+        existing_models(&root)
+    }
+
     /// Re-open a reviewed source, pinning the root and directory descriptors.
     /// The returned parser contains the exact reviewed original bytes. A stale
     /// inventory entry cannot silently import a new revision.
