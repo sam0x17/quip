@@ -260,6 +260,60 @@ fn completion(assessment: &str, checks: &[&str]) -> String {
 }
 
 #[tokio::test]
+async fn session_card_prefers_the_active_goal_then_the_latest_finished_goal() {
+    async fn card(client: &mut Client, session_id: SessionId) -> Option<GoalCard> {
+        let ServerResult::SessionCard(card) =
+            ask(client, ClientAction::GetSessionCard { session_id }).await
+        else {
+            panic!("expected session card");
+        };
+        card.goal
+    }
+
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    assert_eq!(card(&mut client, session.id).await, None);
+
+    for (id, objective) in [
+        ("ffffffff-ffff-4fff-bfff-ffffffffffff", "猫".repeat(600)),
+        (
+            "00000000-0000-4000-8000-000000000001",
+            "Check again.".into(),
+        ),
+    ] {
+        let mut goal_request = create(session.id);
+        goal_request.id = id.parse().unwrap();
+        let GoalUserCommand::Create { spec } = &mut goal_request.command else {
+            unreachable!();
+        };
+        spec.objective.clone_from(&objective);
+        let goal_id = GoalId(goal_request.id.0);
+        let preview: String = objective.chars().take(512).collect();
+        submit(&mut client, &goal_request).await;
+        let (mut call, _) = request(&listener).await;
+        assert_eq!(
+            card(&mut client, session.id).await,
+            Some(GoalCard {
+                objective: preview.clone(),
+                status: GoalStatusKind::Running,
+            })
+        );
+        say(&mut call, &completion("Checked the fixture's result.", &[])).await;
+        await_status(&mut client, session.id, goal_id, GoalStatusKind::Complete).await;
+        assert_eq!(
+            card(&mut client, session.id).await,
+            Some(GoalCard {
+                objective: preview,
+                status: GoalStatusKind::Complete,
+            })
+        );
+    }
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn explicit_assessment_can_complete_a_goal_with_no_executable_check() {
     let fixture = Fixture::new();
     let (listener, endpoint) = listener().await;

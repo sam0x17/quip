@@ -40,6 +40,8 @@ fn worker(paths: RuntimePaths) -> Worker {
         attached: None,
         branch: None,
         run: None,
+        goal_card: None,
+        goal_refresh: None,
         preview: None,
         pending: None,
         pending_attach: None,
@@ -136,14 +138,185 @@ async fn reply(
     request: &ClientRequest,
     result: ServerResult,
 ) {
+    reply_result(stream, request, Ok(result)).await;
+}
+
+async fn reply_result(
+    stream: &mut BufReader<tokio::net::UnixStream>,
+    request: &ClientRequest,
+    result: Result<ServerResult, ProtocolError>,
+) {
     let response = ServerResponse {
         version: PROTOCOL_VERSION,
         request_id: request.request_id,
-        result: Ok(result),
+        result,
     };
     let mut bytes = serde_json::to_vec(&response).unwrap();
     bytes.push(b'\n');
     stream.get_mut().write_all(&bytes).await.unwrap();
+}
+
+#[tokio::test]
+async fn goal_edit_reuses_the_same_request_and_criteria_after_lost_receipt() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let session_id = session.id;
+        let goal_id = GoalId::new();
+        let revision = 7;
+        let target = GoalTarget { id: goal_id, revision };
+        let criteria = vec!["Tests pass.".to_owned()];
+        let spec = GoalSpec {
+            objective: "Revised objective λ".into(),
+            criteria: criteria.clone(),
+        };
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let query = read_request(&mut stream).await;
+            assert!(matches!(
+                query.action,
+                ClientAction::GetGoal { session_id: id, goal_id: None } if id == session_id
+            ));
+            reply(
+                &mut stream,
+                &query,
+                ServerResult::Goal(Some(Box::new(GoalView {
+                    record: GoalRecord {
+                        id: goal_id,
+                        session_id,
+                        revision,
+                        slot: GoalSlot::Active,
+                        queue_order: None,
+                        checkpoint: GoalCheckpoint {
+                            controller_revision: 3,
+                            status: GoalStatusKind::Paused,
+                            wake_at: None,
+                            attempt: None,
+                            state: BlobRef {
+                                sha256: "0".repeat(64),
+                                byte_length: 1,
+                                media_type: "application/json".into(),
+                            },
+                        },
+                    },
+                    spec: GoalSpec {
+                        objective: "Previous objective".into(),
+                        criteria,
+                    },
+                    reason: None,
+                    work_items: Vec::new(),
+                }))),
+            )
+            .await;
+            let first = read_request(&mut stream).await;
+            let ClientAction::GoalCommand(expected) = first.action else {
+                panic!("expected goal mutation");
+            };
+            assert_eq!(expected.command, GoalUserCommand::Edit { target, spec });
+            assert_eq!(expected.session_id, session_id);
+            drop(stream);
+
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let busy = read_request(&mut stream).await;
+            assert!(matches!(&busy.action, ClientAction::GoalCommand(command) if command == &expected));
+            reply_result(
+                &mut stream,
+                &busy,
+                Err(ProtocolError {
+                    code: ErrorCode::Busy,
+                    message: "execution queue is full".into(),
+                }),
+            )
+            .await;
+            let retry = read_request(&mut stream).await;
+            assert!(matches!(&retry.action, ClientAction::GoalCommand(command) if command == &expected));
+            reply(
+                &mut stream,
+                &retry,
+                ServerResult::GoalCommand(GoalOperationOutcome {
+                    command_id: expected.id,
+                    first_event: 20,
+                    last_event: 20,
+                }),
+            )
+            .await;
+        });
+
+        let (updates, mut received) = mpsc::channel(8);
+        let mut worker = worker(paths);
+        worker.attached = Some(session);
+        worker.updates = updates;
+        worker
+            .handle(Action::Goal {
+                session_id,
+                action: goal::Action::parse("edit Revised objective λ").unwrap(),
+                draft: "/goal edit Revised objective λ".into(),
+            })
+            .await
+            .unwrap();
+        assert!(worker.pending.is_some());
+        assert!(matches!(received.recv().await, Some(Update::Status(message)) if message.contains("receipt pending")));
+
+        worker.finish_pending().await.unwrap();
+        assert!(worker.pending.is_some());
+        assert!(
+            matches!(received.recv().await, Some(Update::Status(message)) if message.contains("execution queue is full"))
+        );
+        worker.finish_pending().await.unwrap();
+        assert!(worker.pending.is_none());
+        assert!(matches!(received.recv().await, Some(Update::GoalNotice(message)) if message.contains(&goal_id.to_string())));
+        server.await.unwrap();
+    })
+    .await
+    .expect("goal receipt retry must finish");
+}
+
+#[tokio::test]
+async fn goal_busy_rejection_returns_the_unchanged_draft() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let session_id = session.id;
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let request = read_request(&mut stream).await;
+            assert!(matches!(request.action, ClientAction::GoalCommand(_)));
+            reply_result(
+                &mut stream,
+                &request,
+                Err(ProtocolError {
+                    code: ErrorCode::Busy,
+                    message: "wait for the current turn".into(),
+                }),
+            )
+            .await;
+        });
+        let (updates, mut received) = mpsc::channel(8);
+        let mut worker = worker(paths);
+        worker.attached = Some(session);
+        worker.updates = updates;
+        let draft = "/goal Review the Unicode changes λ";
+        worker
+            .handle(Action::Goal {
+                session_id,
+                action: goal::Action::parse("Review the Unicode changes λ").unwrap(),
+                draft: draft.into(),
+            })
+            .await
+            .unwrap();
+        assert!(worker.pending.is_none());
+        assert!(matches!(
+            received.recv().await,
+            Some(Update::Error { message, draft: Some(restored) })
+                if message.contains("wait for the current turn") && restored == draft
+        ));
+        server.await.unwrap();
+    })
+    .await
+    .expect("busy goal rejection must reach the terminal");
 }
 
 #[tokio::test]

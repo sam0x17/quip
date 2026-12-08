@@ -228,6 +228,11 @@ The daemon keeps working when the client detaches and resumes eligible goals
 after restart. Use `quip goal SESSION_ID --help` for editing, queueing, and
 cancelling. A running attempt must settle before replacing its goal.
 
+Inside chat, enter `/goal <objective>` to start a goal or `/goal help` to list
+the controls. Add acceptance criteria on separate lines beginning with `- `.
+The footer shows the current goal status. `quip resume` can find a chat by its
+goal objective.
+
 The first successful goal creation advances the journal to schema 3 and saves
 a verified backup of the previous schema. Use a schema 3 binary when rolling
 back a daemon that has accepted a goal.
@@ -257,15 +262,15 @@ Ctrl-G uses `external_editor` from `~/.quip/settings.toml`, then `$VISUAL`,
 file to close, as in `external_editor = "code --wait"`. Saving and exiting
 returns the text to the draft for review before submission.
 
-Available commands are `/help`, `/settings`, `/rename NAME`, `/new`,
+Available commands are `/help`, `/settings`, `/rename NAME`, `/goal`, `/new`,
 `/resume [ID]`, `/pause`, `/run-resume`, `/session`, `/older`, `/latest`, and
 `/quit`. `/run-resume` retries an unfinished turn after its blockers are resolved.
 A new prompt cannot replace an unfinished turn. Use `--tui-mode=regular` to keep
 the chat on the main terminal screen. The resume picker opens on that screen
 before entering the default fullscreen chat. `quip resume` opens the All view
 when another project has a running or waiting chat. Use Tab to switch scopes.
-The `/goal` command, steering queues, model switching, and MCP integration are
-still in development.
+Steering queues, model switching, and general MCP server configuration are in
+development.
 
 ### Print, piped input, and JSONL
 

@@ -3,6 +3,7 @@
 mod app;
 mod editor;
 pub mod external_editor;
+mod goal;
 mod markdown;
 mod network;
 mod palette;

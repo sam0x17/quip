@@ -27,6 +27,9 @@ pub struct SessionCard {
     pub active_run: Option<Run>,
     pub first_prompt: Option<String>,
     pub message_count: u64,
+    /// The active goal, or the most recently updated historical goal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<GoalCard>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -42,6 +45,9 @@ pub enum ClientAction {
     Status,
     GetDisplayProfile,
     GetSessionCard {
+        session_id: SessionId,
+    },
+    GetGoalCard {
         session_id: SessionId,
     },
     Lifecycle(LifecycleCommand),
@@ -138,6 +144,7 @@ pub enum ServerResult {
     Lifecycle(LifecycleStatus),
     DisplayProfile(Option<DisplayProfile>),
     SessionCard(SessionCard),
+    GoalCard(Option<GoalCard>),
     Status {
         journal_version: u32,
         last_event: EventSequence,

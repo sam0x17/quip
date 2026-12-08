@@ -586,7 +586,12 @@ fn dispatch(
             ServerResult::ActiveRun(store.active_run(session_id)?)
         }
         ClientAction::GetSessionCard { session_id } => {
-            ServerResult::SessionCard(store.session_card(session_id)?)
+            let mut card = store.session_card(session_id)?;
+            card.goal = goals::session_card_goal(store, blobs, session_id)?;
+            ServerResult::SessionCard(card)
+        }
+        ClientAction::GetGoalCard { session_id } => {
+            ServerResult::GoalCard(goals::session_card_goal(store, blobs, session_id)?)
         }
         ClientAction::GetDisplayProfile => {
             return Err(quip_store::StoreError::Invalid(

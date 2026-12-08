@@ -7,7 +7,7 @@ mod settings;
 use crate::{
     LaunchMode, TerminalMode, TuiError,
     editor::{Editor, MAX_INPUT_BYTES},
-    external_editor,
+    external_editor, goal,
     network::{self, Action, PickerRow, Update},
     palette::{Probe, role},
     terminal::TerminalGuard,
@@ -236,6 +236,7 @@ struct App {
     session: Option<Session>,
     branch: Option<Branch>,
     run: Option<Run>,
+    goal: Option<GoalCard>,
     preview: Option<TurnPreview>,
     rows: Vec<PickerRow>,
     selected: usize,
@@ -276,6 +277,7 @@ impl Default for App {
             session: None,
             branch: None,
             run: None,
+            goal: None,
             preview: None,
             rows: Vec::new(),
             selected: 0,
@@ -443,6 +445,7 @@ impl App {
                 self.session = Some(session);
                 self.branch = Some(branch);
                 self.run = run;
+                self.goal = None;
                 self.transcript.replace(&nodes);
                 self.preview = None;
                 self.screen = Screen::Chat;
@@ -506,10 +509,7 @@ impl App {
                 self.input.menu.close();
                 self.picker_all = self.session.is_none()
                     && rows.iter().any(|row| {
-                        Path::new(&row.session.cwd) != self.launch_cwd
-                            && row.run.as_ref().is_some_and(|run| {
-                                matches!(run.state, RunState::Running | RunState::Waiting)
-                            })
+                        Path::new(&row.session.cwd) != self.launch_cwd && row.rank() <= 1
                     });
                 self.rows = rows;
                 self.selected = 0;
@@ -524,6 +524,28 @@ impl App {
             Update::Accepted => {
                 self.pending = false;
                 self.status.clear();
+            }
+            Update::GoalNotice(message) => {
+                self.pending = false;
+                self.status.clear();
+                self.scroll = 0;
+                self.notice(safe_text(&message));
+            }
+            Update::GoalCard { session_id, goal } => {
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.id == session_id)
+                {
+                    self.goal = goal.clone();
+                }
+                if let Some(row) = self
+                    .rows
+                    .iter_mut()
+                    .find(|row| row.session.id == session_id)
+                {
+                    row.goal = goal;
+                }
             }
             Update::Error { message, draft } => {
                 self.pending = false;
@@ -663,6 +685,10 @@ impl App {
     }
 
     fn pause(&mut self, actions: &mpsc::Sender<Action>) {
+        if self.pending {
+            self.status = "Waiting for the command receipt.".into();
+            return;
+        }
         if let Some(run) = &self.run
             && matches!(run.state, RunState::Running | RunState::Waiting)
         {
@@ -718,6 +744,37 @@ impl App {
             .map_or((text, ""), |(a, b)| (a, b.trim()));
         match command {
             "/quit" => return true,
+            "/goal" => {
+                let action = match goal::Action::parse(argument) {
+                    Ok(action) => action,
+                    Err(message) => {
+                        self.status = message.into();
+                        return false;
+                    }
+                };
+                if matches!(action, goal::Action::Help) {
+                    self.status.clear();
+                    self.scroll = 0;
+                    self.notice(goal::HELP.into());
+                } else {
+                    let Some(session_id) = self.session.as_ref().map(|session| session.id) else {
+                        self.status = "Open a chat before using /goal.".into();
+                        return false;
+                    };
+                    if !self.send(
+                        actions,
+                        Action::Goal {
+                            session_id,
+                            action,
+                            draft: text.into(),
+                        },
+                    ) {
+                        return false;
+                    }
+                    self.pending = true;
+                    self.status = "Contacting the goal controller...".into();
+                }
+            }
             "/settings" | "/qwen-settings" => self.open_settings(),
             "/help" | "/hotkeys" => {
                 self.status = "escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ctrl+t thinking · ctrl+o more".into();
@@ -907,6 +964,7 @@ mod tests {
         app.update(Update::Picker(vec![PickerRow {
             session: session.clone(),
             run: Some(other.clone()),
+            goal: None,
             first_prompt: None,
             message_count: 1,
         }]));
@@ -921,10 +979,33 @@ mod tests {
         app.update(Update::Picker(vec![PickerRow {
             session,
             run: Some(other),
+            goal: None,
             first_prompt: None,
             message_count: 1,
         }]));
         assert!(!app.picker_all);
+    }
+
+    #[test]
+    fn standalone_resume_exposes_and_searches_a_detached_goal_without_a_run() {
+        let session = attached().session.unwrap();
+        let mut app = App {
+            launch_cwd: "/different project".into(),
+            ..App::default()
+        };
+        app.update(Update::Picker(vec![PickerRow {
+            session: session.clone(),
+            run: None,
+            goal: Some(GoalCard {
+                objective: "Fix the λ parser".into(),
+                status: GoalStatusKind::Waiting,
+            }),
+            first_prompt: None,
+            message_count: 0,
+        }]));
+        assert!(app.picker_all);
+        app.editor.set_text("λ parser").unwrap();
+        assert_eq!(app.filtered_rows()[0].session.id, session.id);
     }
 
     #[test]

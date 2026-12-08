@@ -12,6 +12,19 @@ impl Store {
         active_goal(&self.connection, session_id)
     }
 
+    /// The historical goal with the newest revision event in this session.
+    pub fn latest_historical_goal(&self, session_id: SessionId) -> Result<Option<GoalRecord>> {
+        Ok(one_revision(
+            &self.connection,
+            &format!(
+                "{SELECT_HEAD} WHERE g.session_id = ?1 AND g.slot = 'history'
+                 ORDER BY r.event_sequence DESC LIMIT 1"
+            ),
+            [session_id.to_string()],
+        )?
+        .map(|revision| revision.goal))
+    }
+
     pub fn next_queued_goal(&self, session_id: SessionId) -> Result<Option<GoalRecord>> {
         next_queued_goal(&self.connection, session_id)
     }

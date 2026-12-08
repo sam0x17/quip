@@ -33,12 +33,12 @@ The executor discovers Codex, Claude, and enabled Claude plugin skills from expl
 | 0: evidence and decisions | [Pinned Pi projection fixtures](baseline-parity.md), [Linux candidate research](linux-feasibility.md), compiler/dependency choices, initial schemas | Real Linux inference/tool/image/reasoning qualification; profile and memory measurements; performance baselines |
 | 1: persistent runtime | Typed protocol, SQLite journal, actor fences, private environments, launchd and systemd, shutdown receipts, offline Pi import and schema migration rehearsal | Full qwen-pi setup and cutover rehearsal |
 | 2: first useful agent | Provider streaming, native tools, context projection/compaction, skills, TUI/print clients, real Mac coding and skill turns, service-managed tool and environment smoke tests | Ephemeral sessions and remaining overflow fixtures |
-| 3: goals and children | Durable run/tool/mail records, goal transitions, acceptance evidence validation, transactional goal records and run claims | Daemon executor and scheduler, two-way agent tools, worktrees/integration, resume dashboard |
-| 4: interface and settings | Pi fixtures, streaming TUI, editor and resume picker, rename, print/JSONL, global prompt, skills and Lightpanda toggle, normal daemon browser dispatch, regular and fullscreen modes | Managed model settings, automatic settings application after a drain, session tree/fork/clone, steering/queues, external editor, attachments, themes/templates, generic MCP, extensions |
+| 3: goals and children | Durable goal scheduling and verified completion, CLI and `/goal` controls, goal search and status in the resume picker | Coordinated execution, two-way agent tools, worktree dispatch and integration, child activity in the picker |
+| 4: interface and settings | Pi fixtures, streaming TUI, editor and resume picker, Ctrl-G external editor, rename, print/JSONL, global prompt, skills and Lightpanda toggle, normal daemon browser dispatch, regular and fullscreen modes | Managed model settings, automatic settings application after a drain, session tree/fork/clone, steering/queues, attachments, themes/templates, generic MCP, extensions |
 | 5: installation and migration | Resumable artifact downloader, pinned artifact candidate metadata, daemon service installer, verified local updates | Setup using qualified assets, backend management, Pi importer, qwen-pi cutover and rollback rehearsals |
 | 6: qualification | CI configuration for macOS ARM64 and Linux x86_64 | Full parity evidence, hardware/context tests, failure matrix, performance measurements, packaged-artifact builds |
 
-Linux research currently favors a pinned llama.cpp candidate. Its Qwen4 rendering and tool behavior require tests before selection. Build artifacts are staged. Backend assembly stopped when the host's available memory dropped below the training reserve, and the GPU remains in use.
+The pinned llama.cpp candidate passed CUDA toolchain assembly and CMake configuration for the RTX 4090. The CPU-only build reached 17% before its supervisor stopped it at the host memory reserve. The shared GPU remains in use. Linux Lightpanda passed checksum verification, discovered all 13 MCP tools, and read a loopback page in x86_64 emulation.
 
 ## Verification
 
@@ -91,4 +91,6 @@ Lightpanda runs through the daemon with a private browser per chat. Tests agains
 
 The daemon now runs goal continuations and accepts goal controls through `quip goal`. An isolated restart preserved a paused goal and a queued successor. A shell fixture confirmed that a passing check can complete a goal and a failing check cannot. The combined goal and browser build passed 643 tests, strict Clippy, and a Rust 1.89 workspace check.
 
-The next work adds `/goal` in chat, coordinated subagents, and the remaining interface parity. The release also requires managed installation and qualification of both inference backends.
+Real terminal fixtures exercised the `/goal` controls, cross-project resume by goal objective, and double Ctrl-C detach with a goal running. Ctrl-G successfully handed stdin to a foreground editor in fullscreen and regular mode. Failed edits preserved the draft, and successful multiline Unicode edits returned to the composer.
+
+Coordinated subagents, the remaining interface parity, managed installation, and qualification of both inference backends remain open.

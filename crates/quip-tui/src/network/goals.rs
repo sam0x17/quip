@@ -1,0 +1,185 @@
+use super::{After, GOAL_REFRESH_INTERVAL, Pending, Update, Worker};
+use crate::{TuiError, goal};
+use quip_runtime::RuntimeError;
+use quip_types::{
+    ClientAction, CommandId, ErrorCode, GoalId, GoalRequest, GoalTarget, GoalUserCommand, GoalView,
+    ServerResult, SessionId,
+};
+use std::time::Instant;
+
+const LIST_LIMIT: u32 = 12;
+const NO_ACTIVE: &str = "No active goal. Use /goal list or /goal <objective>.";
+
+impl Worker {
+    pub(super) async fn refresh_goal_card(&mut self, session_id: SessionId) {
+        self.goal_refresh = Some(Instant::now() + GOAL_REFRESH_INTERVAL);
+        match self.ask(ClientAction::GetGoalCard { session_id }).await {
+            Ok(ServerResult::GoalCard(goal)) => {
+                if self.goal_card != goal {
+                    self.goal_card = goal.clone();
+                    self.emit(Update::GoalCard { session_id, goal }).await;
+                }
+            }
+            Ok(_) => self.goal_refresh = None,
+            Err(TuiError::Runtime(RuntimeError::Remote(error)))
+                if matches!(
+                    error.code,
+                    ErrorCode::InvalidRequest | ErrorCode::VersionMismatch
+                ) =>
+            {
+                self.goal_refresh = None;
+            }
+            Err(_) => {}
+        }
+    }
+
+    pub(super) async fn goal_action(
+        &mut self,
+        session_id: SessionId,
+        action: goal::Action,
+        draft: String,
+    ) -> Result<(), TuiError> {
+        if self.attached.as_ref().is_none_or(|s| s.id != session_id) {
+            self.error(
+                TuiError::Message("The chat changed before the goal command was submitted.".into()),
+                Some(draft),
+            )
+            .await;
+            return Ok(());
+        }
+        match self.resolve_goal_action(session_id, action).await {
+            Ok(GoalEffect::Show(message)) => self.emit(Update::GoalNotice(message)).await,
+            Ok(GoalEffect::Mutate(command)) => {
+                self.pending = Some(Pending {
+                    action: ClientAction::GoalCommand(Box::new(GoalRequest {
+                        id: CommandId::new(),
+                        session_id,
+                        command,
+                    })),
+                    after: After::Goal {
+                        draft,
+                        uncertain: false,
+                    },
+                });
+                self.finish_pending().await?;
+            }
+            Err(error) => self.error(error, Some(draft)).await,
+        }
+        Ok(())
+    }
+
+    async fn resolve_goal_action(
+        &mut self,
+        session_id: SessionId,
+        action: goal::Action,
+    ) -> Result<GoalEffect, TuiError> {
+        let command = match action {
+            goal::Action::Help => return Ok(GoalEffect::Show(goal::HELP.into())),
+            goal::Action::Status(id) => {
+                let view = self.get_goal(session_id, id).await?;
+                let message = view
+                    .as_deref()
+                    .map_or_else(|| NO_ACTIVE.into(), goal::details);
+                return Ok(GoalEffect::Show(message));
+            }
+            goal::Action::List(after) => {
+                let ServerResult::Goals(records) = self
+                    .ask(ClientAction::ListGoals {
+                        session_id,
+                        after,
+                        limit: LIST_LIMIT,
+                    })
+                    .await?
+                else {
+                    return Err(TuiError::Message("Unexpected goal list response.".into()));
+                };
+                if records.is_empty() {
+                    return Ok(GoalEffect::Show("No goals on this page.".into()));
+                }
+                let mut lines: Vec<_> = records
+                    .iter()
+                    .map(|record| format!("{}  {}", record.id, goal::record_status(record)))
+                    .collect();
+                if let Some(last) = records
+                    .last()
+                    .filter(|_| records.len() == LIST_LIMIT as usize)
+                {
+                    lines.push(format!("Next page: /goal list {}", last.id));
+                }
+                return Ok(GoalEffect::Show(lines.join("\n")));
+            }
+            goal::Action::Create(spec) => GoalUserCommand::Create { spec },
+            goal::Action::Queue(spec) => GoalUserCommand::Queue { spec },
+            goal::Action::Change(id, change) => {
+                let view = self
+                    .get_goal(session_id, id)
+                    .await?
+                    .ok_or_else(|| TuiError::Message(NO_ACTIVE.into()))?;
+                let target = GoalTarget {
+                    id: view.record.id,
+                    revision: view.record.revision,
+                };
+                match change {
+                    goal::Change::Edit(mut spec) => {
+                        if spec.criteria.is_empty() {
+                            spec.criteria = view.spec.criteria;
+                        }
+                        GoalUserCommand::Edit { target, spec }
+                    }
+                    goal::Change::Replace(spec) => GoalUserCommand::Replace { target, spec },
+                    goal::Change::Pause => GoalUserCommand::Pause { target },
+                    goal::Change::Resume(retry_item) => {
+                        GoalUserCommand::Resume { target, retry_item }
+                    }
+                    goal::Change::Cancel => GoalUserCommand::Cancel { target },
+                    goal::Change::Reopen => GoalUserCommand::Reopen { target },
+                }
+            }
+        };
+        Ok(GoalEffect::Mutate(command))
+    }
+
+    async fn get_goal(
+        &mut self,
+        session_id: SessionId,
+        goal_id: Option<GoalId>,
+    ) -> Result<Option<Box<GoalView>>, TuiError> {
+        match self
+            .ask(ClientAction::GetGoal {
+                session_id,
+                goal_id,
+            })
+            .await?
+        {
+            ServerResult::Goal(view)
+                if view.as_ref().is_none_or(|view| {
+                    view.record.session_id == session_id
+                        && goal_id.is_none_or(|id| view.record.id == id)
+                }) =>
+            {
+                Ok(view)
+            }
+            _ => Err(TuiError::Message("Unexpected goal status response.".into())),
+        }
+    }
+}
+
+enum GoalEffect {
+    Show(String),
+    Mutate(GoalUserCommand),
+}
+
+pub(super) fn goal_receipt(request: &GoalRequest) -> String {
+    let new_goal_id = GoalId(request.id.0);
+    let (verb, id) = match &request.command {
+        GoalUserCommand::Create { .. } => ("started", new_goal_id),
+        GoalUserCommand::Queue { .. } => ("added to the queue", new_goal_id),
+        GoalUserCommand::Replace { .. } => ("replaced", new_goal_id),
+        GoalUserCommand::Edit { target, .. } => ("updated", target.id),
+        GoalUserCommand::Pause { target } => ("paused", target.id),
+        GoalUserCommand::Resume { target, .. } => ("resumed", target.id),
+        GoalUserCommand::Cancel { target } => ("cancelled", target.id),
+        GoalUserCommand::Reopen { target } => ("reopened", target.id),
+    };
+    format!("Goal {verb} ({id}).")
+}

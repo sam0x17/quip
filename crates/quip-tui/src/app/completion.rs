@@ -59,6 +59,7 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
         "Shared Qwen model, memory, browser, prompt, and skill settings",
     ),
     ("pi-settings", "Pi appearance and session preferences"),
+    ("goal", "Start, inspect, or control a persistent goal"),
 ];
 
 #[derive(Default)]
@@ -256,11 +257,11 @@ mod tests {
                 "  tree           Navigate session tree (switch branches)",
                 "  thinking       <level> — Set thinking level",
                 "  scoped-models  Enable/disable models for Ctrl+P cycling",
-                "  (1/27)",
+                "  (1/28)",
             ]
         );
         menu.move_selection(false, false);
-        assert_eq!(menu.take_selection(), Some((0, "pi-settings")));
+        assert_eq!(menu.take_selection(), Some((0, "goal")));
 
         menu.refresh("  /res");
         assert_eq!(
