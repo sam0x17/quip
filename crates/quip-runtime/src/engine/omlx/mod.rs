@@ -6,6 +6,7 @@
 mod config;
 mod http;
 mod managed;
+pub mod provision;
 mod verified_model;
 
 #[cfg(test)]
