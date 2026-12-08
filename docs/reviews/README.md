@@ -26,6 +26,6 @@ Round 2 found no substantive blocker. The next revision addresses its non-blocki
 - Separated whole-runtime controls from engine-only controls and defined deliberate shutdown behavior.
 - Isolated the extension SDK behind a minimal Cargo feature and added snapshot cleanup rules.
 
-New user input after the second review supplied a shared Linux qualification host. The plan records its hardware, requires yielding to existing training jobs, and keeps connection details outside Git. The Linux quantization/context preference remains a pending question before selecting the release preset.
+New user input after the second review supplied a shared Linux qualification host. The plan records its hardware, requires yielding to existing training jobs, and keeps connection details outside Git. During round 3, the user chose the already-described option of a smaller Linux quantization/context profile while preserving both Qwen variants and the Mac profile. The final document records that choice; round 3's frozen input still listed the choice as pending.
 
 The review approves an implementation plan only. Linux backend feasibility, runtime behavior, performance, and migration still require the planned implementation gates.
