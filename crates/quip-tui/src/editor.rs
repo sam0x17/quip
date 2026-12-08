@@ -509,6 +509,10 @@ impl Editor {
             return;
         }
         self.leave_history();
+        if let Some(index) = self.history.iter().position(|entry| entry == &text) {
+            self.history.remove(index);
+            self.history_bytes -= text.len();
+        }
         // Control-heavy input can normalize to a tiny entry. Do not retain the
         // raw paste's allocation for every history slot.
         text.shrink_to_fit();
@@ -535,7 +539,7 @@ impl Editor {
         self.reset_undo();
         self.text.clone_from(&self.history[index]);
         self.layout.get_mut().clear();
-        self.cursor = self.text.len();
+        self.cursor = 0;
         self.history_index = Some(index);
         self.preferred_column = None;
     }
@@ -1040,6 +1044,11 @@ mod tests {
         assert_eq!(editor.cursor(), 0);
         editor.navigate_up(5);
         assert_eq!(editor.text(), "older prompt");
+        assert_eq!(editor.cursor(), 0);
+        editor.navigate_down(5);
+        assert_eq!(editor.text(), "older prompt");
+        assert!(editor.cursor() > 0);
+        editor.navigate_down(5);
         editor.navigate_down(5);
         assert_eq!(editor.text(), "123456789");
         assert_eq!(editor.cursor(), 0);
@@ -1134,20 +1143,26 @@ mod tests {
     #[test]
     fn history_restores_draft_cursor_and_editing_recalled_text_starts_a_new_draft() {
         let mut editor = Editor::new();
+        editor.record_history("second");
         editor.record_history("first");
         editor.record_history("second");
         editor.record_history("second");
+        assert_eq!(editor.history_bytes, "firstsecond".len());
         editor.set_text("current").unwrap();
         editor.left();
         editor.history_previous();
         assert_eq!(editor.text(), "second");
         editor.history_previous();
         assert_eq!(editor.text(), "first");
+        assert_eq!(editor.cursor(), 0);
         editor.history_next();
+        assert_eq!(editor.cursor(), "second".len());
         editor.history_next();
         assert_eq!(editor.text(), "current");
         assert_eq!(editor.cursor(), 6);
         editor.history_previous();
+        assert_eq!(editor.cursor(), 0);
+        editor.end();
         editor.insert(" edited").unwrap();
         editor.history_next();
         assert_eq!(editor.text(), "second edited");
