@@ -1,0 +1,186 @@
+# quip-tools
+
+Native tools and shared tool result types for [Quip](https://github.com/sam0x17/quip).
+Publication is disabled while the workspace is under development.
+
+The default `native` feature implements `read`, `write`, `edit`, `bash`, `grep`,
+`find`, and `ls`. File discovery and search run in Rust and do not require fd or
+ripgrep executables. The `sdk` feature, with default features disabled, exposes
+argument/result types without process, filesystem-search, MCP, or store
+implementations. The external extension protocol is still pending.
+
+`NativeTools::execute` takes an explicit `ToolContext` and cancellation token.
+The context supplies the working directory, shell, execution helper, environment
+snapshot, resource limits, artifact storage, and a process observer. It deliberately
+has no `Debug` implementation because environment values may contain credentials.
+The library never inherits the daemon's environment as a fallback.
+
+The caller owns permissions and the journal. It must durably prepare/start a tool
+before calling `execute`, bind process metadata through `ProcessObserver`, and
+record the returned result before continuing inference. Replaying a saved command
+receipt must never call the tool again. `ToolError::Uncertain` and the result's
+`outcome_unknown` flag require reconciliation, not an automatic retry.
+Other errors or cancellation after a mutating invocation starts also remain
+uncertain unless the caller has positive evidence that no effect occurred;
+parent directories, for example, may have been created before a write fails.
+
+## Files and output
+
+File mutations use a temporary file in the destination directory, file sync,
+atomic rename, and directory sync. New ancestor directories are synchronized
+before creating their descendants. Existing Unix rwx bits are preserved,
+including executability; special mode bits are cleared. A reused `NativeTools` instance
+serializes its own file replacements. Edits check that the original bytes and
+file metadata still match before replacement. Uncoordinated external writers do
+not participate in that lock.
+
+Edits match unique, non-overlapping regions of the original UTF-8 file. Every
+match is checked before writing. BOMs and untouched line endings are preserved;
+replacement newlines use the affected line's existing style. Ambiguous, missing,
+overlapping, empty, or ineffective replacements leave the original unchanged.
+Edit results retain a bounded unified patch in structured metadata for the UI;
+larger patches use the same full-output blob mechanism. Patch preparation and
+storage finish before replacing the source file.
+Existing symlinks resolve to their regular-file target; dangling links are
+rejected. Atomic replacement does not preserve inode identity, hard links, ACLs,
+or extended attributes.
+
+`read` accepts either a filesystem `path` or a `blob` reference. `offset` is a
+1-based line number and `limit` is a line count. For giant lines or binary data,
+use `byte_offset` and `byte_limit` instead; the range modes cannot be combined.
+Recognized PNG, JPEG, GIF, and WebP files return image blocks backed by stored raw
+bytes. Regular files are opened without blocking on FIFOs, then checked by file
+metadata. Filesystem work runs in bounded synchronous loops with cancellation
+checks, so an aborted async wrapper cannot leave a detached file mutation.
+
+Output capture keeps only a bounded display window in memory and spools raw bytes
+to a private temporary file. Truncated or non-UTF-8 output is stored through the
+caller-supplied `ArtifactSink`. Its reference appears both in `full_output` and a
+`Resource` content block, allowing later `read` calls. File/search displays retain
+the beginning; shell displays retain the end. A capture ceiling stops production
+and reports `output_limit`, rather than claiming the captured prefix is complete.
+
+Default limits are 50 KiB/2,000 lines inline, 64 MiB per artifact/file, 100,000
+search entries, 512 MiB aggregate searched bytes, 16 MiB of search paths, 1 MiB per
+searched line, and 120 seconds per operation. Limits are configurable through
+`ToolContext`; requested shell timeouts cannot exceed its configured maximum.
+Search results distinguish exhausted resource limits from a complete search with
+no matches.
+
+## Shell ownership
+
+The installed Rust executable starts in its own process group through an internal
+`__exec-gate` entry point. After the observer records PID, process-start identity,
+boot identity, and process group, the caller sends a bounded framed request on
+stdin. The Rust gate validates the frame, requires EOF, and replaces itself with
+the configured shell. Commands never appear in the helper's arguments. The
+command receives the explicit environment, actual cwd/PWD, and EOF on stdin.
+Shell arguments request a non-login invocation.
+
+Cancellation, timeout, capture failure, observer failure, and dropping the execute
+future stop and reap the owned process. The group leader stays unreaped until
+cleanup confirms that the group has stopped, preventing PID reuse during cleanup.
+The runtime must be the sole reaper for these children. Background work
+remaining after the leader exits is stopped and reported as uncertain. A command
+that deliberately creates another session can escape process-group ownership;
+this library is not an OS sandbox. A child in an uninterruptible kernel wait can
+delay synchronous cleanup even after SIGKILL.
+
+The structured result retains exit code, cancellation/timeout, output completeness,
+process-binding/cleanup failures, and uncertainty. Nonzero exit codes are error
+results with their captured output intact.
+
+## Skills
+
+The `skills` feature is included by `native` and can also be enabled on its own.
+It discovers global Codex and Claude skills, registered user Claude plugin
+skills, and explicit additional directories. The caller supplies home and config
+paths; discovery never reads the daemon's environment to choose them.
+`SkillPaths::from_environment_snapshot` selects these paths from captured
+`HOME`, `CODEX_HOME`, and `CLAUDE_CONFIG_DIR`. Values must be absolute. Without
+captured `HOME`, it returns no implicit global paths; a caller can still supply
+explicit `SkillPaths`. It never substitutes the daemon's home directory.
+`discover_with_cancellation` checks a supplied atomic cancellation flag between
+filesystem operations and returns no partial catalog on cancellation. An OS
+filesystem call can still block; async callers should use a bounded owned worker
+so a slow or unavailable filesystem does not block their control plane.
+
+```rust,no_run
+use quip_tools::skills::{discover, DiscoveryLimits, Invocation, SkillPaths, SkillSettings};
+
+# fn example(home: std::path::PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+let catalog = discover(&SkillPaths::from_home(home), &SkillSettings::default(), &DiscoveryLimits::default())?;
+// Advertise only this metadata index to the model. It consumes some context;
+// complete instruction bodies are absent until a skill is selected.
+let index: Vec<_> = catalog.model_index().collect();
+let selected = catalog.load("fix-slop", Invocation::Model)?;
+// Journal selected.markdown (or a blob) and selected.sha256 before use.
+# let _ = (index, selected);
+# Ok(())
+# }
+```
+
+Additional directories have precedence in their configured order, followed by
+Codex, Claude, and Claude plugins. Duplicate names keep the earlier source;
+canonical inode identity deduplicates symlinks and hard links. Directory entries
+are sorted, hidden directories are skipped except `.system`, and traversal has
+depth, entry, directory, path-byte, skill-count, and index-byte limits. A skill
+directory stops traversal below that directory. Limits and malformed metadata
+produce bounded diagnostics rather than an unbounded scan.
+
+Plugin discovery uses `plugins/installed_plugins.json` under the supplied Claude
+directory, with `settings.json` enable flags. Only `user` records qualify. An
+explicit `false` disables a plugin; an absent flag retains qwen-pi's enabled-by-
+installation behavior. Cache and marketplace directories are never scanned for
+plugins. Malformed settings exclude plugin skills and report a diagnostic while
+other sources remain available. Loading rechecks the plugin registration.
+
+Discovery parses only bounded YAML frontmatter, including quoted and folded
+strings, BOM/CRLF, and nested informational metadata. The parser uses iterative
+events with depth/count limits. YAML aliases, anchors, custom tags, collection
+tags, and duplicate top-level keys are rejected explicitly. `allowed-tools` and
+other informational fields never grant tool permissions. A true
+`disable-model-invocation` hides the skill from `model_index` and rejects a model
+load; an explicit user invocation can still load it. `disabled_skills` removes
+selected names entirely. The `enabled`, `codex`, `claude`, and `claude_plugins`
+settings control sources, with `claude = false` also disabling its plugins.
+
+Loading checks the original path and canonical file identity, size, mtime, ctime,
+and frontmatter SHA256 against discovery. Changed sources require rediscovery.
+The body is read only at load time, bounded to 2 MiB by default, and returned as
+an immutable UTF-8 copy with a full-source digest. This detects ordinary edits
+and replacements, including edits that restore mtime; it is not an integrity
+boundary against an actor who controls the filesystem and its metadata. Relative
+references resolve against the canonical `SKILL.md` directory. The runtime owns
+instruction precedence and must record the exact loaded source before adding it
+to context. This module executes no scripts or resource hooks.
+
+`prompt_index` renders the model-visible metadata as escaped JSON with selection
+instructions. With `native` enabled, `load_skill_definition` and `load_tool`
+provide the agent-facing tool. Successful loads store exact UTF-8 Markdown as a
+verified blob and return a typed `ContentBlock::Skill` with the canonical source
+path and checksum provenance. The execution limit is 2 MiB, including
+frontmatter; oversized sources fail explicitly. Skill instructions are never
+truncated into an ordinary output excerpt.
+
+The caller supplies `ActiveSkill` references from the current context. Loading
+the same name, path, and digest returns an acknowledgment without another body
+copy. A compacted-away skill can be loaded again. The executor journals these
+results before inference and refreshes only already-loaded bodies at the next
+turn boundary, recording context edits when sources change or become disabled.
+Unused skill bodies remain unread. Original tool outcomes and blobs remain
+available for historical replay.
+
+## Checks
+
+```sh
+cargo test -p quip-tools --all-features
+cargo +1.89.0 test -p quip-tools --all-features
+cargo clippy -p quip-tools --all-targets --all-features -- -D warnings
+cargo check -p quip-tools --no-default-features --features sdk --all-targets
+```
+
+Tests use synthetic temporary projects and processes. They do not run inference,
+install engines, or modify live user files. The behavior contract comes from the
+pinned Pi baseline recorded in the repository's implementation plan; the native
+implementation does not invoke Pi.

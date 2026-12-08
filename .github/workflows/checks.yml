@@ -67,23 +67,23 @@ jobs:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --no-deps --all-features --locked
       - name: Runtime client-only check
-        run: cargo check -p strapon-runtime --no-default-features --features client --all-targets --locked
+        run: cargo check -p quip-runtime --no-default-features --features client --all-targets --locked
       - name: Tools SDK-only check
-        run: cargo check -p strapon-tools --no-default-features --features sdk --all-targets --locked
+        run: cargo check -p quip-tools --no-default-features --features sdk --all-targets --locked
       - name: TUI isolated build and dependency boundary
         run: |
-          cargo build -p strapon-tui --all-targets --locked
+          cargo build -p quip-tui --all-targets --locked
           python3 - <<'PY'
           import subprocess
 
           output = subprocess.check_output([
-              "cargo", "tree", "-p", "strapon-tui", "--edges", "normal,build,dev",
+              "cargo", "tree", "-p", "quip-tui", "--edges", "normal,build,dev",
               "--prefix", "none", "--format", "{p} features=[{f}]", "--locked", "--color", "never",
           ], text=True)
           rows = output.splitlines()
-          if not rows or rows[0].split()[0] != "strapon-tui":
+          if not rows or rows[0].split()[0] != "quip-tui":
               raise SystemExit("TUI dependency tree is missing its root")
-          forbidden = {"strapon-agent", "strapon-store", "strapon-models", "strapon-tools"}
+          forbidden = {"quip-agent", "quip-store", "quip-models", "quip-tools"}
           runtime_found = False
           for row in rows:
               package, separator, features = row.removesuffix(" (*)").rpartition(" features=[")
@@ -92,13 +92,13 @@ jobs:
               name = package.split()[0]
               if name in forbidden:
                   raise SystemExit(f"TUI includes forbidden dependency: {name}")
-              if name == "strapon-runtime":
+              if name == "quip-runtime":
                   runtime_found = True
                   if features != "client]":
                       raise SystemExit(f"TUI runtime must enable only client: {row}")
           if not runtime_found:
-              raise SystemExit("TUI dependency tree is missing strapon-runtime")
-          print("strapon-tui: client-only dependency boundary passed")
+              raise SystemExit("TUI dependency tree is missing quip-runtime")
+          print("quip-tui: client-only dependency boundary passed")
           PY
       - name: Check dependency boundaries
         run: |
@@ -118,10 +118,10 @@ jobs:
               assert not unexpected, f"{package}: unexpected dependencies: {sorted(unexpected)}"
               print(f"{package} ({feature}): dependency boundary passed")
 
-          server = {"strapon-store", "strapon-agent", "strapon-models"}
-          check_tree("strapon-runtime", "client", server)
+          server = {"quip-store", "quip-agent", "quip-models"}
+          check_tree("quip-runtime", "client", server)
           native = {"ignore", "globset", "regex", "libproc", "sysctl", "yaml-rust2"}
-          check_tree("strapon-tools", "sdk", server | native | {"strapon-runtime", "rmcp"})
+          check_tree("quip-tools", "sdk", server | native | {"quip-runtime", "rmcp"})
           PY
       - name: Check package manifests and contents
         if: matrix.platform.runner == 'ubuntu-24.04' && matrix.toolchain == '1.100.0'
@@ -146,7 +146,7 @@ jobs:
               for key, expected in {
                   "publish": [], "edition": "2024", "rust_version": "1.89",
                   "authors": ["sam0x17"], "license": "MIT", "readme": "README.md",
-                  "repository": "https://github.com/sam0x17/strapon",
+                  "repository": "https://github.com/sam0x17/quip",
               }.items():
                   assert package[key] == expected, f"{name}: unexpected {key}: {package[key]!r}"
               assert package["description"], f"{name}: missing description"

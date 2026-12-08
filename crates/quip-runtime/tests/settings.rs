@@ -1,0 +1,854 @@
+#![cfg(feature = "server")]
+
+use quip_runtime::{
+    AuthReference, CredentialMode, ExecutionSettings, ExternalQwenSettings, MAX_SETTINGS_BYTES,
+    MAX_SYSTEM_PROMPT_BYTES, Settings, SettingsError, SettingsStore,
+};
+use quip_types::{CommandId, DaemonIdentity};
+use std::{
+    fs::{self, OpenOptions},
+    io::{Read, Write},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, symlink},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{Arc, Barrier},
+    time::{Duration, Instant},
+};
+use tempfile::TempDir;
+
+struct Fixture {
+    root: TempDir,
+    directory: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("configuration with spaces");
+        Self { root, directory }
+    }
+
+    fn store(&self) -> SettingsStore {
+        SettingsStore::open(&self.directory).unwrap()
+    }
+
+    fn settings(&self) -> PathBuf {
+        self.directory.join("settings.toml")
+    }
+
+    fn lock(&self) -> PathBuf {
+        self.directory.join("settings.lock")
+    }
+}
+
+fn private_file(path: &Path, bytes: &[u8]) {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .unwrap();
+    file.write_all(bytes).unwrap();
+}
+
+fn permissions(path: &Path) -> u32 {
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+fn external(auth: Option<AuthReference>) -> Settings {
+    Settings {
+        execution: ExecutionSettings::ExternalQwen(ExternalQwenSettings {
+            auth,
+            ..ExternalQwenSettings::default()
+        }),
+        ..Settings::default()
+    }
+}
+
+fn private_directory(path: &Path) -> PathBuf {
+    fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+    fs::canonicalize(path).unwrap()
+}
+
+fn identity(state: &Path, config: &Path) -> DaemonIdentity {
+    DaemonIdentity {
+        instance_id: CommandId::new(),
+        pid: std::process::id(),
+        state_dir: fs::canonicalize(state).unwrap(),
+        config_dir: fs::canonicalize(config).unwrap(),
+        executable: std::env::current_exe().unwrap(),
+        service_id: Some("settings-test-service".into()),
+    }
+}
+
+fn assert_credential_rejected(settings: &Settings, marker: &str) {
+    let error = match settings
+        .execution_config(std::env::current_exe().unwrap(), CredentialMode::Service)
+    {
+        Err(error) => error,
+        Ok(_) => panic!("invalid credential was accepted"),
+    };
+    for rendered in [error.to_string(), format!("{error:?}")] {
+        assert!(!rendered.contains(marker), "credential leaked in an error");
+    }
+}
+
+#[test]
+fn reading_a_missing_store_does_not_create_configuration_or_locks() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    assert!(matches!(store.load(), Err(SettingsError::Missing)));
+    assert!(!fixture.directory.exists());
+    assert_eq!(fs::read_dir(fixture.root.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn initialization_is_private_and_never_replaces_existing_settings() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let initial = store.initialize(Settings::default()).unwrap();
+    assert_eq!(initial.settings.schema_version, 1);
+    assert_eq!(initial.settings.revision, 0);
+    assert_eq!(initial.stamp.revision, 0);
+    assert!(!initial.stamp.digest.is_empty());
+    assert!(matches!(
+        initial.settings.execution,
+        ExecutionSettings::JournalOnly
+    ));
+    assert!(initial.settings.system_prompt.is_empty());
+    assert_eq!(permissions(&fixture.directory), 0o700);
+    assert_eq!(permissions(&fixture.settings()), 0o600);
+    assert_eq!(permissions(&fixture.lock()), 0o600);
+    let before = fs::read(fixture.settings()).unwrap();
+    let replacement = Settings {
+        system_prompt: "must not replace the first writer".into(),
+        ..Settings::default()
+    };
+    assert!(matches!(
+        store.initialize(replacement),
+        Err(SettingsError::AlreadyExists)
+    ));
+    assert_eq!(fs::read(fixture.settings()).unwrap(), before);
+    assert_eq!(store.load().unwrap().toml.as_bytes(), before);
+}
+
+#[test]
+fn loading_existing_settings_does_not_create_a_missing_lock() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    store.initialize(Settings::default()).unwrap();
+    fs::remove_file(fixture.lock()).unwrap();
+    assert!(store.load().is_ok());
+    assert!(!fixture.lock().exists());
+}
+
+#[test]
+fn stale_revision_and_manual_edits_cannot_be_overwritten() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let initial = store.initialize(Settings::default()).unwrap();
+    let mut changed = initial.settings.clone();
+    changed.system_prompt = "first committed edit".into();
+    let first = store.update(&initial.stamp, changed).unwrap();
+    assert_eq!(first.stamp.revision, initial.stamp.revision + 1);
+    assert!(matches!(
+        store.update(&initial.stamp, initial.settings),
+        Err(SettingsError::Conflict)
+    ));
+    assert!(matches!(
+        store.update_document(&initial.stamp, &initial.toml),
+        Err(SettingsError::Conflict)
+    ));
+
+    let manual = format!("# Edited outside quip; retain this note.\n{}", first.toml);
+    fs::write(fixture.settings(), &manual).unwrap();
+    let reread = store.load().unwrap();
+    assert_eq!(reread.stamp.revision, first.stamp.revision);
+    assert_ne!(reread.stamp.digest, first.stamp.digest);
+    assert!(matches!(
+        store.update(&first.stamp, first.settings),
+        Err(SettingsError::Conflict)
+    ));
+    assert!(matches!(
+        store.update_document(&first.stamp, &first.toml),
+        Err(SettingsError::Conflict)
+    ));
+    assert_eq!(fs::read_to_string(fixture.settings()).unwrap(), manual);
+
+    let mut accepted = reread.settings;
+    accepted.system_prompt = "edit based on the current document".into();
+    let saved = store.update(&reread.stamp, accepted).unwrap();
+    assert_eq!(saved.stamp.revision, first.stamp.revision + 1);
+    assert!(
+        saved
+            .toml
+            .contains("# Edited outside quip; retain this note.")
+    );
+    assert_eq!(permissions(&fixture.settings()), 0o600);
+}
+
+#[test]
+fn concurrent_updates_have_exactly_one_winner() {
+    let fixture = Fixture::new();
+    let initial = fixture.store().initialize(Settings::default()).unwrap();
+    let barrier = Arc::new(Barrier::new(2));
+    let threads: Vec<_> = ["first writer", "second writer"]
+        .into_iter()
+        .map(|prompt| {
+            let directory = fixture.directory.clone();
+            let stamp = initial.stamp.clone();
+            let mut settings = initial.settings.clone();
+            settings.system_prompt = prompt.into();
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                let store = SettingsStore::open(directory).unwrap();
+                barrier.wait();
+                (prompt, store.update(&stamp, settings))
+            })
+        })
+        .collect();
+    let results: Vec<_> = threads
+        .into_iter()
+        .map(|thread| thread.join().unwrap())
+        .collect();
+    assert_eq!(
+        results.iter().filter(|(_, result)| result.is_ok()).count(),
+        1
+    );
+    assert_eq!(
+        results
+            .iter()
+            .filter(|(_, result)| matches!(result, Err(SettingsError::Conflict)))
+            .count(),
+        1
+    );
+    let winner = results.iter().find(|(_, result)| result.is_ok()).unwrap().0;
+    let saved = fixture.store().load().unwrap();
+    assert_eq!(saved.settings.system_prompt, winner);
+    assert_eq!(saved.stamp.revision, initial.stamp.revision + 1);
+}
+
+struct WriterProcess(Child);
+
+impl Drop for WriterProcess {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn settings_lock_excludes_writers_in_another_process() {
+    let fixture = Fixture::new();
+    let initial = fixture.store().initialize(Settings::default()).unwrap();
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(fixture.lock())
+        .unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    let ready = fixture.root.path().join("writer ready");
+    let mut writer = WriterProcess(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "settings_writer_process"])
+            .env("STRAPON_SETTINGS_TEST_DIRECTORY", &fixture.directory)
+            .env("STRAPON_SETTINGS_TEST_READY", &ready)
+            .env(
+                "STRAPON_SETTINGS_TEST_STAMP",
+                serde_json::to_string(&initial.stamp).unwrap(),
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    writer.0.stdin.take().unwrap().write_all(b"x").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ready.exists() {
+        assert!(
+            writer.0.try_wait().unwrap().is_none(),
+            "writer exited early"
+        );
+        assert!(Instant::now() < deadline, "writer did not reach its update");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        writer.0.try_wait().unwrap().is_none(),
+        "writer ignored the other process's settings lock"
+    );
+    assert_eq!(fixture.store().load().unwrap().stamp, initial.stamp);
+    drop(lock);
+
+    let status = loop {
+        if let Some(status) = writer.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "writer remained blocked after unlock"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(status.success(), "writer failed: {status}");
+    let saved = fixture.store().load().unwrap();
+    assert_eq!(saved.settings.system_prompt, "cross-process writer");
+    assert_eq!(saved.stamp.revision, initial.stamp.revision + 1);
+}
+
+#[test]
+#[ignore = "launched by settings_lock_excludes_writers_in_another_process"]
+fn settings_writer_process() {
+    let directory = std::env::var_os("STRAPON_SETTINGS_TEST_DIRECTORY").unwrap();
+    let ready = PathBuf::from(std::env::var_os("STRAPON_SETTINGS_TEST_READY").unwrap());
+    let stamp =
+        serde_json::from_str(&std::env::var("STRAPON_SETTINGS_TEST_STAMP").unwrap()).unwrap();
+    let store = SettingsStore::open(directory).unwrap();
+    let mut settings = store.load().unwrap().settings;
+    settings.system_prompt = "cross-process writer".into();
+    let mut gate = [0];
+    std::io::stdin().read_exact(&mut gate).unwrap();
+    private_file(&ready, b"ready");
+    store.update(&stamp, settings).unwrap();
+}
+
+#[test]
+fn document_comments_survive_typed_updates() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let initial = store.initialize(Settings::default()).unwrap();
+    let mut document = String::from("# Local policy for this machine.\n");
+    for line in initial.toml.lines() {
+        document.push_str(line);
+        if line.starts_with("system_prompt =") {
+            document.push_str(" # Keep prompt policy here.");
+        }
+        document.push('\n');
+    }
+    document.push_str("\n# End of local settings.\n");
+    let edited = store.update_document(&initial.stamp, &document).unwrap();
+    let mut settings = edited.settings;
+    settings.system_prompt = "Use café names.\nQuote \"literal\" values and \\ paths.".into();
+    let updated = store.update(&edited.stamp, settings).unwrap();
+    for comment in [
+        "# Local policy for this machine.",
+        "# Keep prompt policy here.",
+        "# End of local settings.",
+    ] {
+        assert!(updated.toml.contains(comment), "lost comment: {comment}");
+    }
+    assert_eq!(
+        store.load().unwrap().settings.system_prompt,
+        "Use café names.\nQuote \"literal\" values and \\ paths."
+    );
+}
+
+#[test]
+fn malformed_or_unsupported_documents_leave_the_previous_file_unchanged() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let initial = store.initialize(Settings::default()).unwrap();
+    let before = fs::read(fixture.settings()).unwrap();
+    assert!(
+        store
+            .update_document(&initial.stamp, "[unfinished")
+            .is_err()
+    );
+    assert_eq!(fs::read(fixture.settings()).unwrap(), before);
+    let unsupported = initial
+        .toml
+        .replace("schema_version = 1", "schema_version = 900");
+    assert_ne!(unsupported, initial.toml);
+    assert!(matches!(
+        store.update_document(&initial.stamp, &unsupported),
+        Err(SettingsError::UnsupportedVersion(900))
+    ));
+    assert_eq!(fs::read(fixture.settings()).unwrap(), before);
+
+    fs::write(fixture.settings(), &unsupported).unwrap();
+    assert!(matches!(
+        store.load(),
+        Err(SettingsError::UnsupportedVersion(900))
+    ));
+    assert_eq!(fs::read_to_string(fixture.settings()).unwrap(), unsupported);
+}
+
+#[test]
+fn byte_limits_reject_oversized_updates_without_losing_the_previous_document() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let initial = store.initialize(Settings::default()).unwrap();
+    let mut settings = initial.settings;
+    settings.system_prompt = "é".repeat(MAX_SYSTEM_PROMPT_BYTES / 2);
+    let maximum = store.update(&initial.stamp, settings.clone()).unwrap();
+    assert_eq!(
+        maximum.settings.system_prompt.len(),
+        MAX_SYSTEM_PROMPT_BYTES
+    );
+    settings.system_prompt.push('x');
+    assert!(matches!(
+        store.update(&maximum.stamp, settings),
+        Err(SettingsError::Invalid(_))
+    ));
+    let oversized_document = format!("{}\n#{}", maximum.toml, "x".repeat(MAX_SETTINGS_BYTES));
+    assert!(matches!(
+        store.update_document(&maximum.stamp, &oversized_document),
+        Err(SettingsError::Invalid(_))
+    ));
+    assert_eq!(
+        fs::read_to_string(fixture.settings()).unwrap(),
+        maximum.toml
+    );
+}
+
+#[test]
+fn parsing_errors_do_not_disclose_the_input_document() {
+    let secret = "private-prompt-or-token-should-not-appear";
+    for document in [
+        format!("schema_version = 1\nrevision = \"{secret}\"\n"),
+        format!("schema_version = 1\nrevision = 0\nsystem_prompt = \"{secret}"),
+        format!(
+            "{}\nunknown_field = \"{secret}\"\n",
+            Settings::default().to_toml().unwrap()
+        ),
+    ] {
+        let error = Settings::from_toml(&document).unwrap_err();
+        assert!(!error.to_string().contains(secret));
+        assert!(!format!("{error:?}").contains(secret));
+    }
+}
+
+#[test]
+fn unsafe_directory_permissions_are_rejected_without_chmod() {
+    let fixture = Fixture::new();
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&fixture.directory)
+        .unwrap();
+    fs::set_permissions(&fixture.directory, fs::Permissions::from_mode(0o755)).unwrap();
+    let result = SettingsStore::open(&fixture.directory)
+        .and_then(|store| store.initialize(Settings::default()));
+    assert!(result.is_err());
+    assert_eq!(permissions(&fixture.directory), 0o755);
+    assert_eq!(fs::read_dir(&fixture.directory).unwrap().count(), 0);
+}
+
+#[test]
+fn settings_symlink_is_rejected_without_changing_the_target() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let initial = store.initialize(Settings::default()).unwrap();
+    let target = fixture.root.path().join("unrelated settings.toml");
+    private_file(&target, initial.toml.as_bytes());
+    fs::remove_file(fixture.settings()).unwrap();
+    symlink(&target, fixture.settings()).unwrap();
+    assert!(store.load().is_err());
+    assert!(store.update(&initial.stamp, initial.settings).is_err());
+    assert_eq!(fs::read_to_string(&target).unwrap(), initial.toml);
+    assert_eq!(fs::read_link(fixture.settings()).unwrap(), target);
+}
+
+#[test]
+fn public_settings_are_rejected_without_repairing_permissions() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let initial = store.initialize(Settings::default()).unwrap();
+    fs::set_permissions(fixture.settings(), fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(store.load().is_err());
+    assert!(store.update(&initial.stamp, initial.settings).is_err());
+    assert_eq!(permissions(&fixture.settings()), 0o644);
+    assert_eq!(
+        fs::read_to_string(fixture.settings()).unwrap(),
+        initial.toml
+    );
+}
+
+#[test]
+fn lock_symlink_is_rejected_without_modifying_settings_or_its_target() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let initial = store.initialize(Settings::default()).unwrap();
+    let target = fixture.root.path().join("unrelated lock target");
+    private_file(&target, b"unrelated data must survive");
+    fs::remove_file(fixture.lock()).unwrap();
+    symlink(&target, fixture.lock()).unwrap();
+    assert!(store.update(&initial.stamp, initial.settings).is_err());
+    assert_eq!(fs::read(&target).unwrap(), b"unrelated data must survive");
+    assert_eq!(fs::read_link(fixture.lock()).unwrap(), target);
+    assert_eq!(
+        fs::read_to_string(fixture.settings()).unwrap(),
+        initial.toml
+    );
+}
+
+#[test]
+fn public_locks_are_rejected_without_repairing_permissions() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let initial = store.initialize(Settings::default()).unwrap();
+    fs::set_permissions(fixture.lock(), fs::Permissions::from_mode(0o666)).unwrap();
+    assert!(store.update(&initial.stamp, initial.settings).is_err());
+    assert_eq!(permissions(&fixture.lock()), 0o666);
+    assert_eq!(
+        fs::read_to_string(fixture.settings()).unwrap(),
+        initial.toml
+    );
+}
+
+#[test]
+fn directories_cannot_be_used_as_settings_or_lock_files() {
+    for lock in [false, true] {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        let initial = store.initialize(Settings::default()).unwrap();
+        let path = if lock {
+            fixture.lock()
+        } else {
+            fixture.settings()
+        };
+        fs::remove_file(&path).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        if !lock {
+            assert!(store.load().is_err());
+        }
+        assert!(store.update(&initial.stamp, initial.settings).is_err());
+        assert!(path.is_dir());
+    }
+}
+
+#[test]
+fn journal_only_configuration_does_not_resolve_an_execution_helper() {
+    assert!(
+        Settings::default()
+            .execution_config(
+                PathBuf::from("/missing-helper-for-journal-only"),
+                CredentialMode::Service,
+            )
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn persisted_execution_and_skill_preferences_reach_the_executor() {
+    let mut settings = Settings {
+        execution: ExecutionSettings::ExternalQwen(ExternalQwenSettings {
+            model: "configured-qwen".into(),
+            context_tokens: 65_536,
+            output_tokens: 8_192,
+            inference_slots: 2,
+            max_active_runs: 7,
+            replay_thinking: false,
+            ..ExternalQwenSettings::default()
+        }),
+        system_prompt: "Keep this custom instruction separate from the base policy.".into(),
+        ..Settings::default()
+    };
+    settings.skills.enabled = false;
+    settings.skills.codex = false;
+    settings.skills.claude = false;
+    settings.skills.claude_plugins = false;
+    settings.skills.additional_dirs = vec![PathBuf::from("~/custom skills")];
+    settings.skills.disabled_skills = vec!["disabled-skill".into()];
+    let roundtrip = Settings::from_toml(&settings.to_toml().unwrap()).unwrap();
+    assert_eq!(roundtrip, settings);
+    let execution = roundtrip
+        .execution_config(std::env::current_exe().unwrap(), CredentialMode::Service)
+        .unwrap()
+        .unwrap();
+    assert_eq!(execution.provider.profile().model, "configured-qwen");
+    assert_eq!(execution.provider.profile().max_output_tokens, 8_192);
+    assert_eq!(execution.policy.context_window, 65_536);
+    assert_eq!(execution.request_options.max_output_tokens, Some(8_192));
+    assert_eq!(execution.inference_slots, 2);
+    assert_eq!(execution.max_active_runs, 7);
+    assert!(!execution.policy.replay_thinking);
+    assert!(!execution.request_options.replay_thinking);
+    assert_eq!(execution.custom_system_prompt, settings.system_prompt);
+    assert!(
+        !execution
+            .base_system_prompt
+            .contains(&settings.system_prompt)
+    );
+    assert!(!execution.skill_settings.enabled);
+    assert!(!execution.skill_settings.codex);
+    assert!(!execution.skill_settings.claude);
+    assert!(!execution.skill_settings.claude_plugins);
+    assert_eq!(
+        execution.skill_settings.additional_dirs,
+        settings.skills.additional_dirs
+    );
+    assert_eq!(
+        execution.skill_settings.disabled_skills,
+        settings.skills.disabled_skills
+    );
+}
+
+#[test]
+fn a_private_credential_file_builds_execution_without_serializing_its_secret() {
+    let fixture = Fixture::new();
+    let path = fixture.root.path().join("api token");
+    let secret = "settings-test-private-token-89b5";
+    private_file(&path, secret.as_bytes());
+    let mut settings = external(Some(AuthReference::File { path }));
+    settings.system_prompt = "Follow the local style guide.".into();
+    for mode in [CredentialMode::Foreground, CredentialMode::Service] {
+        let execution = settings
+            .execution_config(std::env::current_exe().unwrap(), mode)
+            .unwrap()
+            .unwrap();
+        assert_eq!(execution.custom_system_prompt, settings.system_prompt);
+    }
+    assert!(!settings.to_toml().unwrap().contains(secret));
+    assert!(!format!("{settings:?}").contains(secret));
+}
+
+#[test]
+fn service_execution_rejects_environment_credentials() {
+    let name = "STRAPON_SETTINGS_TEST_SERVICE_SECRET";
+    let settings = external(Some(AuthReference::Environment { name: name.into() }));
+    let attempted_lookup = std::cell::Cell::new(false);
+    let rejected = settings.execution_config_with_environment(
+        std::env::current_exe().unwrap(),
+        CredentialMode::Service,
+        |_| {
+            attempted_lookup.set(true);
+            Some("valid-token-that-service-must-not-read".into())
+        },
+    );
+    assert!(matches!(rejected, Err(SettingsError::Credential(_))));
+    assert!(!attempted_lookup.get());
+    assert_credential_rejected(&settings, name);
+    assert!(
+        settings
+            .execution_config_with_environment(
+                std::env::current_exe().unwrap(),
+                CredentialMode::Foreground,
+                |requested| {
+                    assert_eq!(requested, name);
+                    attempted_lookup.set(true);
+                    Some("valid-foreground-token".into())
+                },
+            )
+            .unwrap()
+            .is_some()
+    );
+    assert!(attempted_lookup.get());
+}
+
+#[test]
+fn malformed_credential_contents_fail_without_disclosing_the_token() {
+    let fixture = Fixture::new();
+    let marker = "do-not-disclose-settings-token";
+    for (index, bytes) in [
+        Vec::new(),
+        format!("{marker}\nheader: injected").into_bytes(),
+        format!("{marker}{}", "x".repeat(8193)).into_bytes(),
+        [marker.as_bytes(), &[0xff]].concat(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = fixture.root.path().join(format!("credential-{index}"));
+        private_file(&path, &bytes);
+        assert_credential_rejected(&external(Some(AuthReference::File { path })), marker);
+    }
+}
+
+#[test]
+fn insecure_or_nonregular_credential_files_are_rejected() {
+    let fixture = Fixture::new();
+    let marker = "do-not-disclose-settings-token";
+    let private = fixture.root.path().join("private");
+    private_file(&private, marker.as_bytes());
+    let public = fixture.root.path().join("public");
+    private_file(&public, marker.as_bytes());
+    fs::set_permissions(&public, fs::Permissions::from_mode(0o644)).unwrap();
+    let link = fixture.root.path().join("linked");
+    symlink(&private, &link).unwrap();
+    for path in [
+        public,
+        link,
+        fixture.root.path().to_path_buf(),
+        fixture.root.path().join("missing"),
+        PathBuf::from("relative-token-file"),
+    ] {
+        assert_credential_rejected(&external(Some(AuthReference::File { path })), marker);
+    }
+    assert_eq!(fs::read(private).unwrap(), marker.as_bytes());
+}
+
+#[test]
+fn applied_settings_record_the_startup_snapshot_even_after_a_desired_edit() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let startup = store
+        .initialize(Settings {
+            system_prompt: "private startup prompt".into(),
+            ..Settings::default()
+        })
+        .unwrap();
+    let state = private_directory(&fixture.root.path().join("state"));
+    let daemon = identity(&state, &fixture.directory);
+    let mut edited = startup.settings.clone();
+    edited.system_prompt = "future daemon prompt".into();
+    let desired = store.update(&startup.stamp, edited).unwrap();
+
+    let applied = store
+        .record_applied(&state, Some(&startup), &startup.settings, &daemon, 123)
+        .unwrap();
+    assert_eq!(applied.captured, Some(startup.stamp.clone()));
+    assert_eq!(applied.daemon, daemon);
+    assert_eq!(applied.applied_at_ms, 123);
+    assert!(!applied.has_overrides);
+    assert_eq!(store.load_applied(&state).unwrap(), Some(applied));
+    assert_eq!(store.load().unwrap().stamp, desired.stamp);
+    assert_eq!(permissions(&state.join("applied-settings.json")), 0o600);
+    let saved = fs::read_to_string(state.join("applied-settings.json")).unwrap();
+    assert!(!saved.contains("private startup prompt"));
+    assert!(!saved.contains("future daemon prompt"));
+}
+
+#[test]
+fn applied_records_are_independent_for_separate_state_directories() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let startup = store.initialize(Settings::default()).unwrap();
+    let first = private_directory(&fixture.root.path().join("first state"));
+    let second = private_directory(&fixture.root.path().join("second state"));
+    let first_applied = store
+        .record_applied(
+            &first,
+            Some(&startup),
+            &startup.settings,
+            &identity(&first, &fixture.directory),
+            10,
+        )
+        .unwrap();
+    let mut changed = startup.settings.clone();
+    changed.system_prompt = "second daemon's configuration".into();
+    let updated = store.update(&startup.stamp, changed).unwrap();
+    let second_applied = store
+        .record_applied(
+            &second,
+            Some(&updated),
+            &updated.settings,
+            &identity(&second, &fixture.directory),
+            20,
+        )
+        .unwrap();
+    assert_ne!(
+        first_applied.daemon.instance_id,
+        second_applied.daemon.instance_id
+    );
+    assert_eq!(store.load_applied(&first).unwrap(), Some(first_applied));
+    assert_eq!(store.load_applied(&second).unwrap(), Some(second_applied));
+}
+
+#[test]
+fn effective_overrides_have_their_own_digest_and_keep_the_captured_stamp() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let startup = store.initialize(Settings::default()).unwrap();
+    let state = private_directory(&fixture.root.path().join("state"));
+    let daemon = identity(&state, &fixture.directory);
+    let baseline = store
+        .record_applied(&state, Some(&startup), &startup.settings, &daemon, 1)
+        .unwrap();
+    let mut effective = startup.settings.clone();
+    effective.system_prompt = "one-launch override".into();
+    let overridden = store
+        .record_applied(&state, Some(&startup), &effective, &daemon, 2)
+        .unwrap();
+    assert!(overridden.has_overrides);
+    assert_eq!(overridden.captured, Some(startup.stamp.clone()));
+    assert_ne!(overridden.effective_digest, baseline.effective_digest);
+    assert_eq!(store.load().unwrap().settings, startup.settings);
+
+    let explicit = store
+        .record_applied(&state, None, &startup.settings, &daemon, 3)
+        .unwrap();
+    assert!(explicit.has_overrides);
+    assert!(explicit.captured.is_none());
+    assert_eq!(explicit.effective_digest, baseline.effective_digest);
+}
+
+#[test]
+fn reading_missing_applied_records_creates_neither_state_nor_config() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let missing_state = fixture.root.path().join("missing state");
+    assert!(store.load_applied(&missing_state).unwrap().is_none());
+    assert!(!missing_state.exists());
+    assert!(!fixture.directory.exists());
+    let empty_state = private_directory(&fixture.root.path().join("empty state"));
+    assert!(store.load_applied(&empty_state).unwrap().is_none());
+    assert!(!fixture.directory.exists());
+    assert_eq!(fs::read_dir(empty_state).unwrap().count(), 0);
+}
+
+#[test]
+fn foreign_applied_records_are_rejected_and_preserved() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let startup = store.initialize(Settings::default()).unwrap();
+    let state = private_directory(&fixture.root.path().join("state"));
+    let daemon = identity(&state, &fixture.directory);
+    let applied = store
+        .record_applied(&state, Some(&startup), &startup.settings, &daemon, 1)
+        .unwrap();
+    let path = state.join("applied-settings.json");
+    for (nested, key) in [
+        (false, "application"),
+        (false, "state_dir"),
+        (false, "config_dir"),
+        (true, "state_dir"),
+        (true, "config_dir"),
+    ] {
+        let mut foreign = serde_json::to_value(&applied).unwrap();
+        let record = if nested {
+            &mut foreign["daemon"]
+        } else {
+            &mut foreign
+        };
+        record[key] = serde_json::Value::String("/foreign-owner".into());
+        let bytes = serde_json::to_vec(&foreign).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        assert!(store.load_applied(&state).is_err());
+        assert!(
+            store
+                .record_applied(&state, Some(&startup), &startup.settings, &daemon, 2)
+                .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn forged_or_foreign_startup_snapshots_cannot_be_recorded_as_applied() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let startup = store.initialize(Settings::default()).unwrap();
+    let state = private_directory(&fixture.root.path().join("state"));
+    let daemon = identity(&state, &fixture.directory);
+    let mut changed_settings = startup.clone();
+    changed_settings.settings.system_prompt = "not in captured document".into();
+    let mut changed_stamp = startup.clone();
+    changed_stamp.stamp.digest = "0".repeat(64);
+    let mut changed_document = startup.clone();
+    changed_document
+        .toml
+        .push_str("\n# not in the captured digest\n");
+    let other = Fixture::new();
+    let foreign = other.store().initialize(Settings::default()).unwrap();
+    for invalid in [changed_settings, changed_stamp, changed_document, foreign] {
+        assert!(
+            store
+                .record_applied(&state, Some(&invalid), &startup.settings, &daemon, 1)
+                .is_err()
+        );
+    }
+    assert!(store.load_applied(&state).unwrap().is_none());
+    assert_eq!(fs::read_dir(state).unwrap().count(), 0);
+}

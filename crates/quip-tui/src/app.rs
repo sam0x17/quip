@@ -1,0 +1,798 @@
+mod completion;
+mod input;
+mod picker;
+pub(crate) mod render;
+
+use crate::{
+    LaunchMode, TuiError,
+    editor::Editor,
+    network::{self, Action, PickerRow, Update},
+    terminal::TerminalGuard,
+    transcript::{Transcript, safe_text},
+};
+use crossterm::event::{Event, EventStream, KeyEventKind, MouseEventKind};
+use futures_util::StreamExt;
+use quip_runtime::RuntimePaths;
+use quip_types::*;
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+use tokio::sync::mpsc;
+
+pub(crate) async fn run(paths: RuntimePaths, mode: LaunchMode) -> Result<(), TuiError> {
+    let mut client = tokio::time::timeout(
+        Duration::from_secs(2),
+        quip_runtime::Client::connect(&paths),
+    )
+    .await
+    .map_err(|_| {
+        TuiError::Message(
+            "daemon connection timed out; start quip daemon run --endpoint URL in another terminal"
+                .into(),
+        )
+    })?
+    .map_err(|error| {
+        TuiError::Message(format!(
+            "{error}; start quip daemon run --endpoint URL in another terminal"
+        ))
+    })?;
+    let profile = match tokio::time::timeout(
+        Duration::from_millis(250),
+        client.request(ClientAction::GetDisplayProfile),
+    )
+    .await
+    {
+        Ok(Ok(ServerResult::DisplayProfile(profile))) => profile,
+        _ => None,
+    };
+    drop(client);
+    let mut terminal = TerminalGuard::enter()?;
+    let (actions, action_rx) = mpsc::channel(16);
+    let (updates, mut update_rx) = mpsc::channel(8);
+    let standalone_picker = matches!(mode, LaunchMode::Resume { session: None });
+    let worker = tokio::spawn(network::work(paths, mode, action_rx, updates));
+    struct Worker(tokio::task::JoinHandle<()>);
+    impl Drop for Worker {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let _worker = Worker(worker);
+    let mut app = App {
+        profile,
+        screen: if standalone_picker {
+            Screen::Picker
+        } else {
+            Screen::Chat
+        },
+        ..App::default()
+    };
+    let mut events = EventStream::new();
+    let mut draw = tokio::time::interval(Duration::from_millis(33));
+    draw.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut dirty = true;
+    loop {
+        tokio::select! {
+            event = events.next() => match event {
+                Some(Ok(Event::Key(key))) if key.kind != KeyEventKind::Release => {
+                    if app.key(key, &actions) { break; }
+                    dirty = true;
+                }
+                Some(Ok(Event::Paste(text))) => { app.insert(&text); dirty = true; }
+                Some(Ok(Event::Mouse(mouse))) => { match mouse.kind { MouseEventKind::ScrollUp => app.scroll = app.scroll.saturating_add(3), MouseEventKind::ScrollDown => app.scroll = app.scroll.saturating_sub(3), _ => {} }; dirty = true; }
+                Some(Ok(Event::Resize(_, _))) => dirty = true,
+                Some(Err(error)) => return Err(error.into()),
+                None => break,
+                _ => {},
+            },
+            update = update_rx.recv() => match update { Some(update) => { app.update(update); dirty = true; }, None => return Err(TuiError::Message("terminal client worker stopped".into())) },
+            _ = draw.tick(), if dirty || app.is_working() => {
+                terminal.terminal.draw(|frame| app.draw(frame))?;
+                dirty = false;
+            },
+        }
+    }
+    let size = terminal.terminal.size()?;
+    terminal.finish(size.width, app.exit_document(size.width, size.height))
+}
+
+#[derive(Default, PartialEq)]
+enum Screen {
+    #[default]
+    Chat,
+    Picker,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum PickerSort {
+    #[default]
+    Threaded,
+    Recent,
+    Fuzzy,
+}
+
+impl PickerSort {
+    fn next(self) -> Self {
+        match self {
+            Self::Threaded => Self::Recent,
+            Self::Recent => Self::Fuzzy,
+            Self::Fuzzy => Self::Threaded,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Threaded => "Threaded",
+            Self::Recent => "Recent",
+            Self::Fuzzy => "Fuzzy",
+        }
+    }
+}
+
+struct App {
+    input: input::Input,
+    editor: Editor,
+    transcript: Transcript,
+    session: Option<Session>,
+    branch: Option<Branch>,
+    run: Option<Run>,
+    preview: Option<TurnPreview>,
+    rows: Vec<PickerRow>,
+    selected: usize,
+    screen: Screen,
+    status: String,
+    pending: bool,
+    scroll: usize,
+    thinking: bool,
+    tools: bool,
+    older: bool,
+    drafts: HashMap<SessionId, String>,
+    switching: bool,
+    model: Option<String>,
+    usage: Option<TokenUsage>,
+    totals: TokenUsage,
+    counted_messages: HashSet<NodeId>,
+    profile: Option<DisplayProfile>,
+    git_branch: Option<String>,
+    picker_all: bool,
+    picker_named: bool,
+    picker_paths: bool,
+    picker_sort: PickerSort,
+    launch_cwd: PathBuf,
+    picker_rename: Option<(Session, String)>,
+    started: Instant,
+}
+
+impl Default for App {
+    fn default() -> Self {
+        Self {
+            input: input::Input::default(),
+            editor: Editor::new(),
+            transcript: Transcript::new(),
+            session: None,
+            branch: None,
+            run: None,
+            preview: None,
+            rows: Vec::new(),
+            selected: 0,
+            screen: Screen::Chat,
+            status: "Connecting to daemon...".into(),
+            pending: false,
+            scroll: 0,
+            thinking: true,
+            tools: false,
+            older: false,
+            drafts: HashMap::new(),
+            switching: false,
+            model: None,
+            usage: None,
+            totals: TokenUsage::default(),
+            counted_messages: HashSet::new(),
+            profile: None,
+            git_branch: None,
+            picker_all: false,
+            picker_named: false,
+            picker_paths: false,
+            picker_sort: PickerSort::default(),
+            launch_cwd: std::env::current_dir()
+                .map(|cwd| cwd.canonicalize().unwrap_or(cwd))
+                .unwrap_or_default(),
+            picker_rename: None,
+            started: Instant::now(),
+        }
+    }
+}
+
+impl App {
+    fn is_working(&self) -> bool {
+        self.run
+            .as_ref()
+            .is_some_and(|run| matches!(run.state, RunState::Running | RunState::Waiting))
+    }
+
+    fn update(&mut self, update: Update) {
+        match update {
+            Update::Attached {
+                session,
+                branch,
+                nodes,
+                run,
+            } => {
+                self.input.menu.close();
+                self.model = None;
+                self.usage = None;
+                self.totals = TokenUsage::default();
+                self.counted_messages.clear();
+                self.git_branch = git_branch(Path::new(&session.cwd));
+                self.observe_messages(&nodes);
+                let draft = self.drafts.remove(&session.id).unwrap_or_default();
+                let _ = self.editor.set_text(&draft);
+                self.session = Some(session);
+                self.branch = Some(branch);
+                self.run = run;
+                self.transcript.replace(&nodes);
+                self.preview = None;
+                self.screen = Screen::Chat;
+                self.scroll = 0;
+                self.older = false;
+                self.pending = false;
+                self.status = "Attached. /quit detaches; Esc pauses active work.".into();
+                self.switching = false;
+            }
+            Update::History {
+                branch,
+                nodes,
+                older,
+            } => {
+                if !older {
+                    self.observe_messages(&nodes);
+                }
+                self.branch = Some(branch);
+                self.transcript.replace(&nodes);
+                self.older = older;
+                self.scroll = 0;
+                if older {
+                    self.status = "Older history page. /older continues backward; /latest returns to the live tail.".into();
+                }
+            }
+            Update::Session(session) => self.update_session_metadata(session),
+            Update::Renamed(session) => {
+                self.status = format!("Chat renamed to {}", safe_text(&session.name));
+                self.update_session_metadata(session);
+                self.finish_picker_rename();
+            }
+            Update::Branch(branch) => self.branch = Some(branch),
+            Update::Run(run) => {
+                if run
+                    .as_ref()
+                    .is_none_or(|run| !matches!(run.state, RunState::Running | RunState::Waiting))
+                {
+                    self.preview = None;
+                }
+                self.run = run;
+            }
+            Update::Preview(preview) => {
+                if self.run.as_ref().is_some_and(|run| {
+                    run.lease() == preview.lease
+                        && matches!(run.state, RunState::Running | RunState::Waiting)
+                }) {
+                    self.preview = Some(preview);
+                }
+            }
+            Update::Picker(rows) => {
+                self.input.menu.close();
+                self.rows = rows;
+                self.selected = 0;
+                self.screen = Screen::Picker;
+                self.editor.set_text("").expect("empty input");
+                self.picker_rename = None;
+                self.picker_all = false;
+                self.status =
+                    "Search chats. Enter attaches without starting a turn; Esc returns.".into();
+                self.pending = false;
+                self.switching = false;
+            }
+            Update::Accepted => {
+                self.pending = false;
+                if !self.status.starts_with("Chat renamed to ") {
+                    self.status.clear();
+                }
+            }
+            Update::Error { message, draft } => {
+                self.pending = false;
+                self.switching = false;
+                self.status = safe_text(&message);
+                if let Some(text) = draft {
+                    if self.editor.is_empty() {
+                        let _ = self.editor.set_text(&text);
+                    } else {
+                        self.editor.record_history(&text);
+                        self.status
+                            .push_str(" Previous prompt kept in input history (Alt-Up).");
+                    }
+                }
+            }
+            Update::Status(status) => self.status = safe_text(&status),
+        }
+    }
+
+    fn update_session_metadata(&mut self, session: Session) {
+        if let Some(row) = self
+            .rows
+            .iter_mut()
+            .find(|row| row.session.id == session.id)
+        {
+            row.session = session.clone();
+        }
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|current| current.id == session.id)
+        {
+            self.session = Some(session);
+        }
+    }
+
+    fn observe_messages(&mut self, nodes: &[ConversationNode]) {
+        for node in nodes {
+            if let NodePayload::Message(message) = &node.payload
+                && message.role == Role::Assistant
+                && let Some(usage) = &message.usage
+                && self.counted_messages.insert(node.id)
+            {
+                self.totals.input = self.totals.input.saturating_add(usage.input);
+                self.totals.output = self.totals.output.saturating_add(usage.output);
+                self.totals.cache_read = self.totals.cache_read.saturating_add(usage.cache_read);
+                self.totals.cache_write = self.totals.cache_write.saturating_add(usage.cache_write);
+            }
+        }
+        for node in nodes.iter().rev() {
+            if let NodePayload::Message(message) = &node.payload
+                && message.role == Role::Assistant
+            {
+                self.model = message.model.clone();
+                self.usage = message.usage.clone();
+                break;
+            }
+        }
+    }
+
+    fn save_draft(&mut self) -> bool {
+        if let Some(session) = &self.session {
+            let text = self.editor.text();
+            if text.is_empty() || text.starts_with("/new") || text.starts_with("/resume") {
+                self.drafts.remove(&session.id);
+                return true;
+            }
+            let other_bytes: usize = self
+                .drafts
+                .iter()
+                .filter(|(id, _)| **id != session.id)
+                .map(|(_, text)| text.len())
+                .sum();
+            if other_bytes.saturating_add(text.len()) > 8 * 1024 * 1024
+                || (self.drafts.len() >= 32 && !self.drafts.contains_key(&session.id))
+            {
+                self.status = "Draft cache is full (8 MiB/32 chats); save or clear this draft before switching.".into();
+                return false;
+            }
+            self.drafts.insert(session.id, text.to_owned());
+        }
+        true
+    }
+
+    fn insert(&mut self, text: &str) {
+        if self.switching {
+            self.status = "Opening chat; input was not inserted.".into();
+            return;
+        }
+        if self.screen == Screen::Picker
+            && self.editor.text().len().saturating_add(text.len()) > 1024
+        {
+            self.status = "Search query exceeds 1024 bytes; paste was not inserted.".into();
+            return;
+        }
+        self.input.menu.close();
+        if let Err(error) = self.editor.insert(text) {
+            self.status = error.to_string();
+        }
+        if self.screen == Screen::Picker && self.picker_rename.is_none() {
+            self.selected = 0;
+        }
+    }
+
+    fn send(&mut self, actions: &mpsc::Sender<Action>, action: Action) -> bool {
+        let switching = matches!(
+            action,
+            Action::New { .. } | Action::Attach(_) | Action::Picker
+        );
+        if switching && self.screen == Screen::Chat && !self.save_draft() {
+            return false;
+        }
+        match actions.try_send(action) {
+            Ok(()) => {
+                self.switching |= switching;
+                true
+            }
+            Err(_) => {
+                self.status = "Client queue is busy; try again shortly.".into();
+                false
+            }
+        }
+    }
+
+    fn pause(&mut self, actions: &mpsc::Sender<Action>) {
+        if let Some(run) = &self.run
+            && matches!(run.state, RunState::Running | RunState::Waiting)
+        {
+            self.send(actions, Action::Pause(run.lease()));
+            self.status = "Requesting pause; waiting for tool cleanup.".into();
+            return;
+        }
+        self.status = "No active turn to pause. /quit detaches.".into();
+    }
+
+    fn submit(&mut self, actions: &mpsc::Sender<Action>) -> bool {
+        if self.pending {
+            self.status = "Waiting for the command receipt; your draft is preserved.".into();
+            return false;
+        }
+        let text = self.editor.text().to_owned();
+        if text.trim().is_empty() {
+            return false;
+        }
+        if text.trim_start().starts_with('/') {
+            return self.command(text.trim_start(), actions);
+        }
+        if self
+            .run
+            .as_ref()
+            .is_some_and(|run| !run.state.is_terminal())
+        {
+            self.status = "This chat owns an unfinished turn. Wait for completion, or use /pause and /run-resume. Your draft is preserved.".into();
+            return false;
+        }
+        let (Some(session), Some(branch)) = (self.session.clone(), self.branch.clone()) else {
+            self.status = "Attach or create a chat before sending a prompt.".into();
+            return false;
+        };
+        if self.send(
+            actions,
+            Action::Submit {
+                session,
+                branch,
+                text: text.clone(),
+            },
+        ) {
+            self.editor.record_history(&text);
+            self.editor.take();
+            self.pending = true;
+            self.scroll = 0;
+            self.status = "Submitting prompt...".into();
+        }
+        false
+    }
+
+    fn command(&mut self, text: &str, actions: &mpsc::Sender<Action>) -> bool {
+        let (command, argument) = text
+            .split_once(char::is_whitespace)
+            .map_or((text, ""), |(a, b)| (a, b.trim()));
+        match command {
+            "/quit" => return true,
+            "/help" | "/hotkeys" => {
+                self.status = "escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ctrl+t thinking · ctrl+o more".into();
+            }
+            "/name" | "/rename" => {
+                if argument.is_empty() {
+                    self.status = self
+                        .session
+                        .as_ref()
+                        .filter(|session| !session.name.is_empty())
+                        .map_or_else(
+                            || format!("Usage: {command} <name>"),
+                            |session| format!("Session name: {}", session.name),
+                        );
+                    self.editor.take();
+                    return false;
+                }
+                if let Some(session) = self.session.clone() {
+                    self.pending = self.send(
+                        actions,
+                        Action::Rename {
+                            session,
+                            name: argument.into(),
+                        },
+                    );
+                }
+            }
+            "/new" => {
+                let cwd = match self.session.as_ref() {
+                    Some(session) => PathBuf::from(&session.cwd),
+                    None => match std::env::current_dir() {
+                        Ok(cwd) => cwd,
+                        Err(error) => {
+                            self.status =
+                                format!("Current project directory is unavailable: {error}");
+                            return false;
+                        }
+                    },
+                };
+                self.pending = self.send(actions, Action::New { cwd, prompt: None });
+            }
+            "/resume" if argument.is_empty() => {
+                self.send(actions, Action::Picker);
+            }
+            "/resume" => match argument.parse() {
+                Ok(id) => {
+                    self.send(actions, Action::Attach(id));
+                }
+                Err(_) => {
+                    self.status = "Expected a session ID. /resume opens the picker.".into();
+                    return false;
+                }
+            },
+            "/pause" => self.pause(actions),
+            "/run-resume" => {
+                if let Some(run) = self.run.clone().filter(|run| {
+                    matches!(
+                        run.state,
+                        RunState::Paused | RunState::Blocked | RunState::Interrupted
+                    )
+                }) {
+                    self.pending = self.send(actions, Action::Resume(run));
+                } else {
+                    self.status = "No paused, blocked, or interrupted run to resume.".into();
+                }
+            }
+            "/session" => {
+                self.status = self
+                    .session
+                    .as_ref()
+                    .map(|session| format!("{} | {}", session.id, safe_text(&session.cwd)))
+                    .unwrap_or_else(|| "No chat attached.".into());
+            }
+            "/older" => {
+                if let Some(id) = self.transcript.oldest_id() {
+                    self.send(actions, Action::Older(id));
+                }
+            }
+            "/latest" => {
+                self.send(actions, Action::Latest);
+            }
+            _ if completion::COMMANDS
+                .iter()
+                .any(|(name, _)| command.strip_prefix('/') == Some(*name)) =>
+            {
+                self.status = format!("{command} is unavailable in this build.");
+            }
+            _ => {
+                self.status = format!("Unknown command {command}. Type / for commands.");
+                return false;
+            }
+        }
+        self.editor.record_history(text);
+        self.editor.take();
+        false
+    }
+}
+
+fn git_branch(cwd: &Path) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .current_dir(cwd)
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::{Terminal, backend::TestBackend};
+
+    fn attached() -> App {
+        let session_id = SessionId::new();
+        let branch_id = BranchId::new();
+        let mut app = App::default();
+        app.update(Update::Attached {
+            session: Session {
+                id: session_id,
+                root_id: session_id,
+                parent_id: None,
+                cwd: "/project with spaces".into(),
+                name: "A chat".into(),
+                environment: None,
+                active_branch: branch_id,
+                metadata_revision: 3,
+                created_at: 1,
+                updated_at: 2,
+                archived: false,
+            },
+            branch: Branch {
+                id: branch_id,
+                session_id,
+                head: None,
+                context_revision: 8,
+            },
+            nodes: Vec::new(),
+            run: None,
+        });
+        app
+    }
+    fn running(app: &App) -> Run {
+        Run {
+            id: RunId::new(),
+            session_id: app.session.as_ref().unwrap().id,
+            branch_id: app.branch.as_ref().unwrap().id,
+            epoch: 4,
+            state: RunState::Running,
+            reason: None,
+            pause_requested: false,
+            pause_reason: None,
+        }
+    }
+    fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
+    }
+
+    #[test]
+    fn submitting_preserves_exact_multiline_input_and_current_revision() {
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(2);
+        app.editor.set_text("  λ task\nline two\n").unwrap();
+        assert!(!app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx));
+        let Action::Submit {
+            session,
+            branch,
+            text,
+        } = rx.try_recv().unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(text, "  λ task\nline two\n");
+        assert_eq!(session.metadata_revision, 3);
+        assert_eq!(branch.context_revision, 8);
+        assert!(app.editor.is_empty());
+        assert!(app.pending);
+        app.editor.set_text("another draft").unwrap();
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(app.editor.text(), "another draft");
+        app.update(Update::Error {
+            message: "conflict".into(),
+            draft: Some(text.clone()),
+        });
+        assert_eq!(app.editor.text(), "another draft");
+        app.editor.history_previous();
+        assert_eq!(app.editor.text(), text);
+    }
+
+    #[test]
+    fn detach_never_pauses_but_abort_targets_the_observed_epoch() {
+        let mut app = attached();
+        let run = running(&app);
+        app.run = Some(run.clone());
+        let (tx, mut rx) = mpsc::channel(4);
+        assert!(app.key(key(KeyCode::Char('d'), KeyModifiers::CONTROL), &tx));
+        assert!(rx.try_recv().is_err());
+        assert!(!app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx));
+        let Action::Pause(lease) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(lease, run.lease());
+        app.editor.set_text("still needed").unwrap();
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(app.editor.text(), "still needed");
+    }
+
+    #[test]
+    fn slash_tab_inserts_and_enter_runs_the_selected_command() {
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(2);
+        for ch in "/res".chars() {
+            app.key(key(KeyCode::Char(ch), KeyModifiers::NONE), &tx);
+        }
+        let rows = app.completion_rows(
+            100,
+            ratatui::style::Color::Magenta,
+            ratatui::style::Color::Reset,
+        );
+        assert_eq!(rows[0].to_string(), "→ resume      Resume another session");
+        app.key(key(KeyCode::Tab, KeyModifiers::NONE), &tx);
+        assert_eq!(app.editor.text(), "/resume ");
+        assert!(!app.input.menu.open());
+        assert!(rx.try_recv().is_err());
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(matches!(rx.try_recv().unwrap(), Action::Picker));
+
+        app.update(Update::Picker(Vec::new()));
+        app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+        for ch in "/res".chars() {
+            app.key(key(KeyCode::Char(ch), KeyModifiers::NONE), &tx);
+        }
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(matches!(rx.try_recv().unwrap(), Action::Picker));
+    }
+
+    #[test]
+    fn ctrl_c_clears_then_detaches_without_interrupting_the_run() {
+        let mut app = attached();
+        app.run = Some(running(&app));
+        app.editor.set_text("discard draft").unwrap();
+        let (tx, mut rx) = mpsc::channel(2);
+        let ctrl_c = key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(!app.key(ctrl_c, &tx));
+        assert!(app.editor.is_empty());
+        assert!(app.key(ctrl_c, &tx));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn rename_only_emits_metadata_command_and_picker_preserves_draft() {
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(4);
+        app.editor.set_text("/rename λ renamed").unwrap();
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        let Action::Rename { session, name } = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(name, "λ renamed");
+        assert_eq!(session.metadata_revision, 3);
+        app.update(Update::Accepted);
+        app.editor.set_text("unfinished\nλ draft").unwrap();
+        app.send(&tx, Action::Picker);
+        assert!(matches!(rx.try_recv().unwrap(), Action::Picker));
+        app.update(Update::Picker(Vec::new()));
+        app.insert("search");
+        app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+        assert_eq!(app.editor.text(), "unfinished\nλ draft");
+    }
+
+    #[test]
+    fn renders_untrusted_labels_and_small_terminals_without_control_sequences() {
+        let mut app = attached();
+        app.session.as_mut().unwrap().name = "evil\x1b]52;c;secret\x07 title".into();
+        app.status = "oops\x1b[2J cleaned".into();
+        for (width, height) in [(4, 3), (40, 12), (100, 35)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal.draw(|frame| app.draw(frame)).unwrap();
+            let contents = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>();
+            assert!(!contents.contains('\x1b'));
+            assert!(!contents.contains('\x07'));
+            assert!(!contents.contains("secret"));
+        }
+    }
+
+    #[test]
+    fn completed_run_rejects_stale_transient_preview() {
+        let mut app = attached();
+        let mut run = running(&app);
+        run.state = RunState::Completed;
+        app.run = Some(run.clone());
+        app.update(Update::Preview(TurnPreview {
+            lease: run.lease(),
+            stream_id: "old".into(),
+            revision: 2,
+            phase: TurnPhase::Generating,
+            text: "stale".into(),
+            thinking: String::new(),
+            tools: Vec::new(),
+            usage: TokenUsage::default(),
+            truncated: false,
+        }));
+        assert!(app.preview.is_none());
+    }
+}

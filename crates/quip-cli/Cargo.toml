@@ -1,0 +1,35 @@
+[package]
+name = "quip-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Local coding agent with persistent goals and coordinated subagents"
+readme = "README.md"
+include = ["src/**", "tests/**", "Cargo.toml", "README.md", "LICENSE"]
+
+[[bin]]
+name = "quip"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+quip-types.workspace = true
+quip-runtime = { workspace = true, features = ["client", "server"] }
+quip-tools = { workspace = true, features = ["native"] }
+quip-models.workspace = true
+quip-tui.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["process", "fs"] }
+clap.workspace = true
+base64 = "0.22.1"
+shell-words = "1.1.1"
+tempfile.workspace = true
+
+[dev-dependencies]
+rustix.workspace = true

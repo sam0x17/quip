@@ -1,0 +1,371 @@
+//! Foreground execution and per-user service commands.
+
+use clap::{Args, Subcommand};
+use quip_runtime::{
+    RuntimePaths, ServeOptions,
+    service::{ServiceManager, ServiceSpec, SystemCommandRunner, verify_managed_start},
+    settings::{
+        AuthReference, CredentialMode, ExecutionSettings, ExternalQwenSettings, Settings,
+        SettingsError, SettingsSnapshot, SettingsStore,
+    },
+};
+use std::{path::PathBuf, sync::Arc};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+#[derive(Subcommand)]
+pub enum DaemonAction {
+    /// Run the daemon in this terminal, using saved settings plus explicit overrides.
+    Run(DaemonRun),
+    /// Install the owned per-user service registration.
+    Install,
+    /// Enable and start the installed service.
+    Start,
+    /// Stop the owned service; active work requires --force.
+    Stop {
+        #[arg(long)]
+        force: bool,
+    },
+    /// Restart the owned service; active work requires --force.
+    Restart {
+        #[arg(long)]
+        force: bool,
+    },
+    /// Inspect the owned service registration and daemon lifecycle.
+    Status,
+    /// Restore the prior owned registration, or remove the first installation; stop it first.
+    Rollback,
+    /// Internal entry used by a verified per-user service registration.
+    #[command(hide = true)]
+    ServeManaged {
+        #[arg(long)]
+        service_id: String,
+    },
+}
+
+#[derive(Args, Default)]
+pub struct DaemonRun {
+    /// Override the full chat-completions URL from settings.
+    #[arg(long)]
+    pub endpoint: Option<String>,
+    /// Override the full tokenizer URL using the generation model's template.
+    #[arg(long)]
+    pub tokenizer_endpoint: Option<String>,
+    /// Read model authentication from this foreground process's environment.
+    #[arg(long, conflicts_with = "auth_file")]
+    pub auth_env: Option<String>,
+    /// Read model authentication from an owner-only credential file.
+    #[arg(long, conflicts_with = "auth_env")]
+    pub auth_file: Option<PathBuf>,
+    /// Override the wire model name served by the configured endpoint.
+    #[arg(long)]
+    pub model: Option<String>,
+    /// Override the context capacity supported by this endpoint and hardware.
+    #[arg(long)]
+    pub context_tokens: Option<u64>,
+    /// Override maximum output tokens, including reasoning.
+    #[arg(long)]
+    pub output_tokens: Option<u32>,
+}
+
+impl DaemonRun {
+    fn has_overrides(&self) -> bool {
+        self.endpoint.is_some()
+            || self.tokenizer_endpoint.is_some()
+            || self.auth_env.is_some()
+            || self.auth_file.is_some()
+            || self.model.is_some()
+            || self.context_tokens.is_some()
+            || self.output_tokens.is_some()
+    }
+}
+
+pub async fn run(paths: RuntimePaths, action: DaemonAction) -> Result<()> {
+    match action {
+        DaemonAction::Run(options) => {
+            foreground(paths, options, CredentialMode::Foreground, None).await
+        }
+        DaemonAction::ServeManaged { service_id } => {
+            let executable = std::env::current_exe()?;
+            if !verify_managed_start(&paths, &service_id, &executable)? {
+                return Ok(());
+            }
+            foreground(
+                paths,
+                DaemonRun::default(),
+                CredentialMode::Service,
+                Some(service_id),
+            )
+            .await
+        }
+        action => {
+            // Validate persisted configuration and service-safe authentication
+            // before install/start can change the service manager's state.
+            if matches!(
+                action,
+                DaemonAction::Install | DaemonAction::Start | DaemonAction::Restart { .. }
+            ) {
+                let (_, snapshot) = load_settings(&paths)?;
+                let settings = snapshot
+                    .map(|snapshot| snapshot.settings)
+                    .unwrap_or_default();
+                settings.execution_config(std::env::current_exe()?, CredentialMode::Service)?;
+            }
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .ok_or("HOME is unset; per-user service commands need the user's home directory")?;
+            let spec = ServiceSpec::for_current_user(paths, std::env::current_exe()?, home)?;
+            let manager = ServiceManager::new(spec, Arc::new(SystemCommandRunner))?;
+            service_action(&manager, action).await
+        }
+    }
+}
+
+pub(crate) async fn service_action(manager: &ServiceManager, action: DaemonAction) -> Result<()> {
+    let status = match action {
+        DaemonAction::Install => manager.install().await?,
+        DaemonAction::Start => manager.start().await?,
+        DaemonAction::Stop { force } => manager.stop(force).await?,
+        DaemonAction::Restart { force } => manager.restart(force).await?,
+        DaemonAction::Status => manager.status().await?,
+        DaemonAction::Rollback => manager.rollback().await?,
+        DaemonAction::Run(_) | DaemonAction::ServeManaged { .. } => {
+            return Err("foreground entries are not service-control operations".into());
+        }
+    };
+    println!("{}", serde_json::to_string_pretty(&status)?);
+    Ok(())
+}
+
+fn load_settings(paths: &RuntimePaths) -> Result<(SettingsStore, Option<SettingsSnapshot>)> {
+    let store = SettingsStore::open(&paths.config)?;
+    let snapshot = match store.load() {
+        Ok(snapshot) => Some(snapshot),
+        Err(SettingsError::Missing) => None,
+        Err(error) => return Err(error.into()),
+    };
+    Ok((store, snapshot))
+}
+
+fn merge(settings: &Settings, options: DaemonRun) -> Result<Settings> {
+    let mut settings = settings.clone();
+    if !options.has_overrides() {
+        return Ok(settings);
+    }
+    if matches!(settings.execution, ExecutionSettings::JournalOnly) {
+        if options.endpoint.is_none() {
+            return Err("model overrides require a saved external endpoint or --endpoint".into());
+        }
+        settings.execution = ExecutionSettings::ExternalQwen(ExternalQwenSettings::default());
+    }
+    let ExecutionSettings::ExternalQwen(external) = &mut settings.execution else {
+        return Err("model overrides require an external endpoint".into());
+    };
+    if let Some(endpoint) = options.endpoint {
+        external.endpoint = endpoint;
+    }
+    if let Some(endpoint) = options.tokenizer_endpoint {
+        external.tokenizer_endpoint = Some(endpoint);
+    }
+    if let Some(model) = options.model {
+        external.model = model;
+    }
+    if let Some(context) = options.context_tokens {
+        external.context_tokens = context;
+    }
+    if let Some(output) = options.output_tokens {
+        external.output_tokens = output;
+    }
+    if let Some(name) = options.auth_env {
+        external.auth = Some(AuthReference::Environment { name });
+    }
+    if let Some(path) = options.auth_file {
+        // Preserve symlinks for the strict credential reader to reject. Merely
+        // resolving this path against cwd must not canonicalize away a link.
+        let path = if path.is_absolute() {
+            path
+        } else {
+            std::env::current_dir()?.join(path)
+        };
+        external.auth = Some(AuthReference::File { path });
+    }
+    Ok(settings)
+}
+
+async fn foreground(
+    paths: RuntimePaths,
+    options: DaemonRun,
+    mode: CredentialMode,
+    service_id: Option<String>,
+) -> Result<()> {
+    let (store, snapshot) = load_settings(&paths)?;
+    let original = snapshot
+        .as_ref()
+        .map(|snapshot| snapshot.settings.clone())
+        .unwrap_or_default();
+    let effective = merge(&original, options)?;
+    // Resolve credentials and validate the full profile before the daemon
+    // acquires its state directory or starts accepting any work.
+    let executable = std::env::current_exe()?;
+    let execution = effective.execution_config(executable.clone(), mode)?;
+    let state = paths.state.clone();
+    let ready_paths = paths.clone();
+    let ready_service_id = service_id.clone();
+    let on_ready = Box::new(move |identity: &quip_types::DaemonIdentity| {
+        if let Some(service_id) = &ready_service_id {
+            let allowed = verify_managed_start(&ready_paths, service_id, &executable)
+                .map_err(|error| quip_runtime::RuntimeError::State(error.to_string()))?;
+            if !allowed {
+                return Err(quip_runtime::RuntimeError::State(
+                    "service startup was inhibited before readiness".into(),
+                ));
+            }
+        }
+        store
+            .record_applied(
+                &state,
+                snapshot.as_ref(),
+                &effective,
+                identity,
+                quip_runtime::now_ms(),
+            )
+            .map(|_| ())
+            .map_err(|error| quip_runtime::RuntimeError::State(error.to_string()))
+    });
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    quip_runtime::serve_with_options(
+        paths,
+        ServeOptions {
+            execution,
+            service_id,
+            on_ready: Some(on_ready),
+        },
+        async move {
+            tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = terminate.recv() => {} }
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Arguments {
+        #[command(subcommand)]
+        command: DaemonAction,
+    }
+
+    #[test]
+    fn absent_flags_do_not_override_persisted_profile() {
+        let Arguments {
+            command: DaemonAction::Run(options),
+        } = Arguments::try_parse_from(["daemon", "run"]).unwrap()
+        else {
+            panic!("expected run");
+        };
+        assert!(!options.has_overrides());
+        let external = ExternalQwenSettings {
+            endpoint: "http://127.0.0.1:8421/v1/chat/completions".into(),
+            model: "saved-model".into(),
+            context_tokens: 65_536,
+            output_tokens: 8_192,
+            ..ExternalQwenSettings::default()
+        };
+        let settings = Settings {
+            execution: ExecutionSettings::ExternalQwen(external),
+            ..Settings::default()
+        };
+        let effective = merge(&settings, options).unwrap();
+        let ExecutionSettings::ExternalQwen(external) = effective.execution else {
+            panic!("saved backend lost");
+        };
+        assert_eq!(external.model, "saved-model");
+        assert_eq!(external.context_tokens, 65_536);
+        assert_eq!(external.output_tokens, 8_192);
+    }
+
+    #[test]
+    fn only_explicit_fields_override_saved_settings() {
+        let Arguments {
+            command: DaemonAction::Run(options),
+        } = Arguments::try_parse_from([
+            "daemon",
+            "run",
+            "--model",
+            "override",
+            "--output-tokens",
+            "1024",
+        ])
+        .unwrap()
+        else {
+            panic!("expected run");
+        };
+        let external = ExternalQwenSettings {
+            endpoint: "http://127.0.0.1:8421/v1/chat/completions".into(),
+            context_tokens: 16_384,
+            ..ExternalQwenSettings::default()
+        };
+        let settings = Settings {
+            execution: ExecutionSettings::ExternalQwen(external),
+            ..Settings::default()
+        };
+        let effective = merge(&settings, options).unwrap();
+        let ExecutionSettings::ExternalQwen(external) = effective.execution else {
+            panic!("saved backend lost");
+        };
+        assert_eq!(external.model, "override");
+        assert_eq!(external.context_tokens, 16_384);
+        assert_eq!(external.output_tokens, 1024);
+    }
+
+    #[test]
+    fn journal_only_requires_endpoint_before_accepting_model_overrides() {
+        let Arguments {
+            command: DaemonAction::Run(options),
+        } = Arguments::try_parse_from(["daemon", "run", "--model", "override"]).unwrap()
+        else {
+            panic!("expected run");
+        };
+        assert!(merge(&Settings::default(), options).is_err());
+        let effective = merge(&Settings::default(), DaemonRun::default()).unwrap();
+        assert!(matches!(
+            effective.execution,
+            ExecutionSettings::JournalOnly
+        ));
+        let Arguments {
+            command: DaemonAction::Run(options),
+        } = Arguments::try_parse_from([
+            "daemon",
+            "run",
+            "--endpoint",
+            "http://127.0.0.1:8421/v1/chat/completions",
+        ])
+        .unwrap()
+        else {
+            panic!("expected run");
+        };
+        assert!(matches!(
+            merge(&Settings::default(), options).unwrap().execution,
+            ExecutionSettings::ExternalQwen(_)
+        ));
+    }
+
+    #[test]
+    fn authentication_overrides_are_mutually_exclusive() {
+        assert!(
+            Arguments::try_parse_from([
+                "daemon",
+                "run",
+                "--auth-env",
+                "TOKEN",
+                "--auth-file",
+                "/tmp/token"
+            ])
+            .is_err()
+        );
+    }
+}

@@ -31,7 +31,7 @@ and this document.
 
 ## Development chats
 
-From the repository root, build the CLI with `cargo build -p strapon --locked`.
+From the repository root, build the CLI with `cargo build -p quip-cli --locked`.
 The foreground daemon can
 use an existing Qwen-compatible endpoint without installing or controlling its
 backend. The following example uses an existing local endpoint; adjust its URL
@@ -39,11 +39,11 @@ and model name to match your backend. Create sibling state and config directorie
 under a temporary development root:
 
 ```sh
-export STRAPON_DEV_BIN="$PWD/target/debug/strapon"
-export STRAPON_DEV_ROOT="$(mktemp -d /tmp/strapon-dev.XXXXXX)"
-export STRAPON_HOME="$STRAPON_DEV_ROOT/state"
-export STRAPON_CONFIG_HOME="$STRAPON_DEV_ROOT/config"
-"$STRAPON_DEV_BIN" daemon run \
+export QUIP_DEV_BIN="$PWD/target/debug/quip"
+export QUIP_DEV_ROOT="$(mktemp -d /tmp/quip-dev.XXXXXX)"
+export STRAPON_HOME="$QUIP_DEV_ROOT/state"
+export STRAPON_CONFIG_HOME="$QUIP_DEV_ROOT/config"
+"$QUIP_DEV_BIN" daemon run \
   --endpoint http://127.0.0.1:8000/v1/chat/completions \
   --tokenizer-endpoint http://127.0.0.1:8000/v1/tokenize
 ```
@@ -61,16 +61,16 @@ The CLI defaults to model `local-qwen4`, a 1,048,576-token context, and a
 Use `--model`, `--context-tokens`, and `--output-tokens` for another supported
 endpoint profile; the defaults do not establish what fits on other hardware.
 
-In a second terminal, set `STRAPON_DEV_BIN`, `STRAPON_HOME`, and
+In a second terminal, set `QUIP_DEV_BIN`, `STRAPON_HOME`, and
 `STRAPON_CONFIG_HOME` to the same values, then change into a project directory:
 
 ```sh
 cd /absolute/project/path
-"$STRAPON_DEV_BIN"
-"$STRAPON_DEV_BIN" 'Inspect the failing tests'
-"$STRAPON_DEV_BIN" resume
-"$STRAPON_DEV_BIN" resume SESSION_ID
-"$STRAPON_DEV_BIN" continue
+"$QUIP_DEV_BIN"
+"$QUIP_DEV_BIN" 'Inspect the failing tests'
+"$QUIP_DEV_BIN" resume
+"$QUIP_DEV_BIN" resume SESSION_ID
+"$QUIP_DEV_BIN" continue
 ```
 
 Each line is a separate way to open a chat. `resume` opens the cross-project
@@ -79,10 +79,10 @@ nonarchived root chat for the current directory. `--resume`, `--continue`, and
 `--session SESSION_ID` provide equivalent top-level aliases. Attaching to an
 existing chat does not generate a turn. Enter a prompt after attaching.
 
-Without directory overrides, state lives in `~/.local/share/strapon` and the
-configuration directory is `~/.strapon`. `--state-dir` and `--config-dir`
-override those paths for an invocation. Saved settings live in
-`~/.strapon/settings.toml` by default.
+New installations store state in `~/.local/share/quip` and settings in
+`~/.quip/settings.toml`. An existing Strapon preview keeps its original state
+and config binding until the Quip directories have been initialized. Use
+`--state-dir` and `--config-dir` to override the paths for an invocation.
 
 ### Saved settings and user services
 
@@ -90,7 +90,7 @@ Use the following in the same isolated directories as the foreground example.
 Adjust the endpoint and context limits to the server and machine you are using.
 
 ```sh
-"$STRAPON_DEV_BIN" settings init --stdin <<'TOML'
+"$QUIP_DEV_BIN" settings init --stdin <<'TOML'
 schema_version = 1
 revision = 0
 
@@ -102,15 +102,15 @@ context_tokens = 1048576
 output_tokens = 32768
 TOML
 
-"$STRAPON_DEV_BIN" daemon install
-"$STRAPON_DEV_BIN" daemon start
-"$STRAPON_DEV_BIN" daemon status
+"$QUIP_DEV_BIN" daemon install
+"$QUIP_DEV_BIN" daemon start
+"$QUIP_DEV_BIN" daemon status
 ```
 
 Stop the foreground daemon before starting the user service. The service uses
 launchd in the macOS GUI login session or the systemd user manager on Linux.
 Linux logout behavior depends on whether the user manager stays active. The
-service starts the Strapon daemon and connects to the configured endpoint.
+service starts the Quip daemon and connects to the configured endpoint.
 Engine installation and ownership are separate milestones.
 
 For an authenticated service, add `[execution.auth]` with `kind = "file"`
@@ -130,17 +130,17 @@ to record a pause and wait for owned work to wind down. Restart preserves those
 paused runs for explicit resume. `daemon rollback` restores the previous
 registration after stop, or removes the registration after a first install.
 
-On a development installation, `strapon update --from-binary PATH --sha256 DIGEST
+On a development installation, `quip update --from-binary PATH --sha256 DIGEST
 --wait` stages an approved build and applies it when the service is idle. It
 switches the executable on PATH after the replacement daemon starts. If you
-interrupt the wait, run `strapon update --wait` to continue the queued update.
+interrupt the wait, run `quip update --wait` to continue the queued update.
 Use `--install-path` for a development installation outside
-`~/.local/bin/strapon`.
+`~/.local/bin/quip`.
 
 ### qwen-pi migration inventory
 
-Run `strapon migration inventory` to see which chats, settings files, and model
-directories Strapon found. The command reports source paths, digests, session
+Run `quip migration inventory` to see which chats, settings files, and model
+directories Quip found. The command reports source paths, digests, session
 sizes, and compatibility findings. It reads the existing installation and can
 run without a daemon or destination state directory. Use `--source-runtime`
 and `--source-config` for a nondefault installation.
@@ -160,8 +160,9 @@ reference. Full text remains stored for model replay and print output.
 | Tab | Complete a slash command |
 | Ctrl-T / Ctrl-O | Toggle reasoning / tool display |
 | Page Up / Page Down | Scroll the transcript |
-| Esc or Ctrl-C | Request a pause of the active turn; Esc returns from the picker to an attached chat |
-| Ctrl-Q or `/quit` | Detach the client while accepted work continues |
+| Esc | Interrupt an active turn or return from the picker to an attached chat |
+| Ctrl-C | Clear the draft |
+| Ctrl-C twice, Ctrl-D on an empty draft, or `/quit` | Detach the client while accepted work continues |
 
 Available commands are `/help`, `/rename NAME`, `/new`, `/resume [ID]`, `/pause`,
 `/run-resume`, `/session`, `/older`, `/latest`, and `/quit`. `/run-resume` retries
@@ -176,10 +177,10 @@ to stdout. Reasoning and tool commentary stay out of plain output. A stopped
 turn can return its partial assistant text with a nonzero exit status.
 
 ```sh
-"$STRAPON_DEV_BIN" --print 'Explain this project'
-"$STRAPON_DEV_BIN" --print --session SESSION_ID 'Check the latest change'
-"$STRAPON_DEV_BIN" --json 'Explain this project'
-printf 'A failing test log\n' | "$STRAPON_DEV_BIN" 'Find the cause'
+"$QUIP_DEV_BIN" --print 'Explain this project'
+"$QUIP_DEV_BIN" --print --session SESSION_ID 'Check the latest change'
+"$QUIP_DEV_BIN" --json 'Explain this project'
+printf 'A failing test log\n' | "$QUIP_DEV_BIN" 'Find the cause'
 ```
 
 Redirected stdin or stdout selects print mode automatically. Piped input must be
@@ -249,26 +250,26 @@ unification can enable the runtime server through the CLI and hide an unwanted
 dependency in the client configuration.
 
 ```sh
-cargo check -p strapon-runtime --no-default-features --features client --all-targets --locked
-cargo check -p strapon-tools --no-default-features --features sdk --all-targets --locked
-cargo build -p strapon-tui --all-targets --locked
-cargo tree -p strapon-runtime --no-default-features --features client --edges normal --prefix none --format '{p} features=[{f}]' --locked
-cargo tree -p strapon-tools --no-default-features --features sdk --edges normal --prefix none --format '{p} features=[{f}]' --locked
-cargo tree -p strapon-tui --edges normal,build,dev --prefix none --format '{p} features=[{f}]' --locked
+cargo check -p quip-runtime --no-default-features --features client --all-targets --locked
+cargo check -p quip-tools --no-default-features --features sdk --all-targets --locked
+cargo build -p quip-tui --all-targets --locked
+cargo tree -p quip-runtime --no-default-features --features client --edges normal --prefix none --format '{p} features=[{f}]' --locked
+cargo tree -p quip-tools --no-default-features --features sdk --edges normal --prefix none --format '{p} features=[{f}]' --locked
+cargo tree -p quip-tui --edges normal,build,dev --prefix none --format '{p} features=[{f}]' --locked
 ```
 
 Repeat the checks and isolated TUI build with `cargo +1.89.0` when changing
 features or dependencies.
-The runtime's normal client dependency tree must exclude `strapon-store`,
-`strapon-agent`, and `strapon-models`. The SDK must also exclude
-`strapon-runtime`, the MCP client, and native search/process libraries. CI verifies
+The runtime's normal client dependency tree must exclude `quip-store`,
+`quip-agent`, and `quip-models`. The SDK must also exclude
+`quip-runtime`, the MCP client, and native search/process libraries. CI verifies
 these trees and checks that only the requested root feature is enabled. Keep the
 dependency exclusions current as native tools and MCP gain dependencies; the SDK
 must stay usable without either implementation.
 
 The TUI's normal, build, and development dependency trees must exclude
-`strapon-agent`, `strapon-store`, `strapon-models`, and `strapon-tools`. Its
-`strapon-runtime` dependency must enable exactly the `client` feature. CI builds
+`quip-agent`, `quip-store`, `quip-models`, and `quip-tools`. Its
+`quip-runtime` dependency must enable exactly the `client` feature. CI builds
 the TUI separately and checks all three dependency kinds so test helpers cannot
 silently pull execution back into the terminal client.
 

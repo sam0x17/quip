@@ -1342,6 +1342,143 @@ dependencies = [
 ]
 
 [[package]]
+name = "quip-agent"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "base64 0.22.1",
+ "serde",
+ "serde_json",
+ "sha2",
+ "quip-models",
+ "quip-store",
+ "quip-tools",
+ "quip-types",
+ "tempfile",
+ "thiserror",
+ "time",
+ "tokio",
+]
+
+[[package]]
+name = "quip-cli"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "base64 0.22.1",
+ "clap",
+ "rustix",
+ "serde_json",
+ "shell-words",
+ "quip-models",
+ "quip-runtime",
+ "quip-tools",
+ "quip-tui",
+ "quip-types",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "quip-models"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "quip-types",
+ "tokio",
+]
+
+[[package]]
+name = "quip-runtime"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "base64 0.22.1",
+ "fs2",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "quip-agent",
+ "quip-models",
+ "quip-store",
+ "quip-tools",
+ "quip-types",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "toml_edit",
+]
+
+[[package]]
+name = "quip-store"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "quip-types",
+ "tempfile",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
+name = "quip-tools"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "globset",
+ "ignore",
+ "libproc",
+ "regex",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "similar",
+ "quip-types",
+ "sysctl",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "yaml-rust2",
+]
+
+[[package]]
+name = "quip-tui"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "base64 0.22.1",
+ "crossterm",
+ "futures-util",
+ "pulldown-cmark",
+ "ratatui",
+ "regex",
+ "serde_json",
+ "quip-runtime",
+ "quip-types",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "unicode-segmentation",
+ "unicode-width",
+]
+
+[[package]]
+name = "quip-types"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1810,143 +1947,6 @@ name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
-
-[[package]]
-name = "strapon"
-version = "0.1.0-alpha.1"
-dependencies = [
- "base64 0.22.1",
- "clap",
- "rustix",
- "serde_json",
- "shell-words",
- "strapon-models",
- "strapon-runtime",
- "strapon-tools",
- "strapon-tui",
- "strapon-types",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "strapon-agent"
-version = "0.1.0-alpha.1"
-dependencies = [
- "base64 0.22.1",
- "serde",
- "serde_json",
- "sha2",
- "strapon-models",
- "strapon-store",
- "strapon-tools",
- "strapon-types",
- "tempfile",
- "thiserror",
- "time",
- "tokio",
-]
-
-[[package]]
-name = "strapon-models"
-version = "0.1.0-alpha.1"
-dependencies = [
- "base64 0.22.1",
- "bytes",
- "reqwest",
- "serde",
- "serde_json",
- "strapon-types",
- "tokio",
-]
-
-[[package]]
-name = "strapon-runtime"
-version = "0.1.0-alpha.1"
-dependencies = [
- "base64 0.22.1",
- "fs2",
- "rustix",
- "serde",
- "serde_json",
- "sha2",
- "strapon-agent",
- "strapon-models",
- "strapon-store",
- "strapon-tools",
- "strapon-types",
- "tempfile",
- "thiserror",
- "tokio",
- "toml_edit",
-]
-
-[[package]]
-name = "strapon-store"
-version = "0.1.0-alpha.1"
-dependencies = [
- "rusqlite",
- "rustix",
- "serde",
- "serde_json",
- "sha2",
- "strapon-types",
- "tempfile",
- "thiserror",
- "uuid",
-]
-
-[[package]]
-name = "strapon-tools"
-version = "0.1.0-alpha.1"
-dependencies = [
- "globset",
- "ignore",
- "libproc",
- "regex",
- "rustix",
- "serde",
- "serde_json",
- "sha2",
- "similar",
- "strapon-types",
- "sysctl",
- "tempfile",
- "thiserror",
- "tokio",
- "tokio-util",
- "yaml-rust2",
-]
-
-[[package]]
-name = "strapon-tui"
-version = "0.1.0-alpha.1"
-dependencies = [
- "base64 0.22.1",
- "crossterm",
- "futures-util",
- "pulldown-cmark",
- "ratatui",
- "regex",
- "serde_json",
- "strapon-runtime",
- "strapon-types",
- "tempfile",
- "thiserror",
- "tokio",
- "unicode-segmentation",
- "unicode-width",
-]
-
-[[package]]
-name = "strapon-types"
-version = "0.1.0-alpha.1"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror",
- "uuid",
-]
 
 [[package]]
 name = "strsim"

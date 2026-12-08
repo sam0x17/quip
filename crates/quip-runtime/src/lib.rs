@@ -1,0 +1,81 @@
+//! Per-user daemon and bounded local IPC transport.
+
+#[cfg(not(unix))]
+compile_error!("quip-runtime currently supports macOS and Linux");
+
+mod environment;
+#[cfg(any(feature = "client", test))]
+mod framing;
+mod lifecycle;
+mod paths;
+
+#[cfg(feature = "client")]
+mod client;
+#[cfg(feature = "server")]
+mod execution;
+#[cfg(feature = "server")]
+mod journal;
+#[cfg(feature = "server")]
+mod live;
+#[cfg(feature = "server")]
+pub mod migration;
+#[cfg(feature = "server")]
+mod preparation;
+#[cfg(feature = "server")]
+mod server;
+#[cfg(feature = "server")]
+pub mod service;
+#[cfg(feature = "server")]
+pub mod settings;
+#[cfg(feature = "server")]
+mod state;
+#[cfg(feature = "server")]
+pub mod update_queue;
+
+#[cfg(feature = "client")]
+pub use client::{Client, proxy_rpc};
+pub use environment::EnvironmentStore;
+#[cfg(feature = "server")]
+pub use execution::ExecutionConfig;
+pub use lifecycle::read_shutdown_receipt;
+#[cfg(feature = "client")]
+pub use lifecycle::{abort_shutdown, commit_shutdown, lifecycle_status, prepare_shutdown};
+pub use paths::RuntimePaths;
+#[cfg(feature = "server")]
+pub use server::{ReadyCallback, ServeOptions, serve, serve_with_executor, serve_with_options};
+#[cfg(feature = "server")]
+pub use settings::{
+    AppliedSettings, AuthReference, CredentialMode, ExecutionSettings, ExternalQwenSettings,
+    MAX_SETTINGS_BYTES, MAX_SYSTEM_PROMPT_BYTES, Settings, SettingsError, SettingsResult,
+    SettingsSnapshot, SettingsStamp, SettingsStore, SkillPreferences,
+};
+#[cfg(feature = "server")]
+pub use state::StateGuard;
+
+#[derive(Debug, thiserror::Error)]
+pub enum RuntimeError {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error("invalid local protocol data: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("local protocol frame exceeds the size limit")]
+    FrameTooLarge,
+    #[error("local peer belongs to another user")]
+    ForeignPeer,
+    #[error("{0}")]
+    State(String),
+    #[error(transparent)]
+    Remote(#[from] quip_types::ProtocolError),
+    #[error("daemon worker stopped")]
+    WorkerStopped,
+}
+
+pub type Result<T> = std::result::Result<T, RuntimeError>;
+
+pub fn now_ms() -> quip_types::TimestampMs {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64
+}

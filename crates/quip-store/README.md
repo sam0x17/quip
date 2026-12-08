@@ -1,0 +1,123 @@
+# quip-store
+
+The SQLite journal for [Quip](https://github.com/sam0x17/quip). It stores
+sessions, immutable conversation trees, run ownership, tool outcomes, and mail
+between sessions. Publication is disabled while the workspace is under development.
+
+`Store` is synchronous. The runtime owns it on a blocking worker and acquires the
+daemon directory lock before opening the database or recovering interrupted runs.
+The store does not launch models, tools, or background agents.
+
+Every successful command commits its projections, audit events, and receipt in
+one `BEGIN IMMEDIATE` transaction. Repeating a command ID with the same body
+returns its saved result before checking current revisions or leases. Reusing that
+ID with a different body fails. JSON object key order does not affect this check;
+array order does. Failed commands roll back and leave no receipt.
+
+A saved receipt acknowledges past work. It does not authorize a runtime to launch
+a tool again. `execute_with_disposition` returns `Applied` or `Replayed`, decided
+within the same transaction; tool dispatch requires `Applied`. The `execute`
+wrapper returns only the original command outcome for protocol compatibility.
+Publish wake notifications only after a successful commit.
+
+`replay_command` reads the same validated historical receipt before runtime
+admission checks. It does not claim an executor or authorize new effects.
+`BeginTurn` appends the user message and creates its selected-branch run in one
+transaction. `SettleToolAndAppend` commits a tool outcome with its derived
+conversation message and records `result_node_id`; retrying with a different
+command ID cannot append another result. An identical standalone settled outcome
+can acquire its missing result node without dispatching the tool again.
+`MarkToolUncertain` blocks and fences the run while marking its started tools
+unknown. Interrupted assistant nodes retain visible partial text and opaque
+diagnostics, require their run lease, and cannot contain executable tool calls.
+
+`RequestRunPause` durably records pause intent without changing the current epoch,
+so an executor can finish recording cleanup. Further tool preparation, dispatch,
+or first process binding is rejected. A racing completion becomes `Paused`, and
+restart recovery preserves that state even when tool effects need reconciliation.
+`ResumeRun` acquires a new epoch and clears the pause request.
+
+The store enforces these boundaries:
+
+- Session metadata revisions, branch context revisions, audit event sequences,
+  and recipient mail sequences advance independently.
+- Conversation nodes and audit events are append-only. Branch selection and forks
+  preserve existing paths. Context edits must target conversational nodes on the
+  current path; compaction records require the expected context revision.
+- Each session has at most one nonterminal run, including paused and blocked runs.
+  Actor writes require its current epoch and selected branch. Interrupting or
+  resuming a run fences old workers by changing the epoch.
+- Tool dispatch is recorded as `Started` before launching a process. Recovery
+  marks these invocations `OutcomeUnknown`, including invocations with no process
+  identity yet. `Prepared` invocations remain prepared. Unknown outcomes prevent
+  a session from resuming or starting a replacement run until reconciled.
+- Mail stays within one root session tree. Acceptance, delivery, and consumption
+  use separate cursors. A node append can consume an explicit captured prefix
+  atomically, leaving later arrivals unread. Duplicate mail IDs preserve the
+  accepted sequence when their contents match.
+
+The caller must restrict tool reconciliation to explicit recovery decisions.
+Pausing a run interrupts execution and marks started tools unknown; a future goal
+pause that lets a tool group finish must use separate goal state.
+
+On disk, schema version 1 uses WAL, `synchronous=FULL`, foreign keys, and format
+markers. Existing nonempty files are checked read-only before configuration
+changes. Foreign and unsupported schema versions are rejected. On Unix, database
+files use mode `0600`, newly created directories use `0700`, and database symlinks
+or files owned by another user are rejected. Existing parent directories remain
+the runtime's responsibility.
+
+Queries accept at most `MAX_QUERY_ITEMS` items. Serialized records are limited to
+1 MiB and returned pages to approximately 2 MiB of serialized payload. A byte
+limit can shorten a page. Continue branch history from the last returned node
+(newest first, exclusive cursor), and events or mail from the last returned
+sequence. `list_sessions` currently returns a bounded recent window without a
+pagination cursor.
+
+`list_runs` and `list_run_tools` page in ascending ID order with exclusive cursors.
+Their indexes avoid sorting record payloads before the byte limit is applied.
+IDs do not establish chronology, and pages are not a snapshot: a concurrent insert
+below an already returned cursor can be omitted. Recovery enumeration requires
+the runtime to stop admitting new work. `validate_record_size` can check complete
+encoded records without allocating their JSON; callers checking only a payload
+must reserve room for the surrounding event, receipt, or invocation.
+
+`BlobStore::open(blob_directory)` creates an owner-only directory beneath an
+existing private parent. `put(reader, media_type, max_bytes)` streams raw bytes
+through a bounded buffer and computes SHA256 itself. A same-directory temporary
+file is synced, renamed without replacing an existing digest, and followed by a
+directory sync before returning `BlobRef`. Reuse verifies the existing file's
+length and complete digest. A corrupt existing file is left untouched and causes
+an error. Invalid UTF-8 is preserved byte for byte.
+
+`put_with_cancel` checks a callback between reads and before activation; callers
+must interrupt a blocking reader themselves. Read errors, limit overflow, and
+cancellation remove the temporary file without publishing a new blob. Abrupt
+process death can leave an inactive `.partial-` file. Blob publication and journal
+commits are separate, so a later failed journal transaction can leave an
+unreferenced blob. No automatic deletion or garbage collection runs yet.
+
+`open_reader` verifies the complete file using bounded memory, then returns a
+read-only file at offset zero. `read_range` returns at most 1 MiB and verifies the
+whole blob first. Reuse a reader and seek when making repeated range reads. Files
+are immutable by convention; verification cannot prevent another process running
+as the same user from changing a returned file later. Digests must be exactly 64
+lowercase hexadecimal characters. Storage uses pinned directory descriptors and
+rejects symlink entries, foreign owners, hardlinked blob files, and permissions
+that grant group or other access.
+
+Importing existing chats, projecting model context, and managing goal state remain
+outside this crate's current scope.
+
+Run the focused checks with:
+
+```sh
+cargo test -p quip-store
+cargo clippy -p quip-store --all-targets -- -D warnings
+```
+
+The integration tests cover transactional rollback after injected failure, CAS
+races between connections, receipt replay, branch history, lease fencing, recovery
+of uncertain tool outcomes, mail consumption, query size limits, and refusal to
+modify foreign or newer databases. Blob tests cover interrupted writes, byte
+preservation, deduplication, corruption, range bounds, and private file handling.

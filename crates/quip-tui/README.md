@@ -1,0 +1,53 @@
+# quip-tui
+
+The terminal interface follows Pi 1.8.0. The pinned upstream license is retained in [src/PI-LICENSE](src/PI-LICENSE).
+
+Pi-inspired terminal client for Quip. Model and tool execution stays in the
+daemon; closing this interface detaches without stopping an accepted turn.
+
+`run(paths, LaunchMode)` opens a new chat, attaches a specific session, opens the
+cross-project resume picker, or continues the newest root chat in a project. New
+chats capture the client's environment. Attaching preserves the original project
+and environment and never starts an extra turn.
+
+The terminal shows saved transcript pages and bounded live snapshots, with
+reasoning and tool bodies independently collapsible. The multiline editor handles
+Unicode graphemes, bracketed paste, history, and slash completion. Prompts up to
+4 MiB use exact blob uploads when needed; the editor rejects larger input without
+changing the draft. Input history and saved drafts each have an 8 MiB aggregate
+limit. Sparse layout checkpoints keep large-input redraws bounded after their
+initial layout.
+
+| Control | Behavior |
+| --- | --- |
+| Enter | Submit the current draft |
+| Alt-Enter, Shift-Enter, Ctrl-J | Insert a newline |
+| Alt-Up / Alt-Down | Navigate input history |
+| Page Up / Page Down, mouse wheel | Scroll the visible transcript page |
+| Ctrl-T / Ctrl-O | Toggle reasoning / tool bodies |
+| Ctrl-R | Open the chat picker |
+| Escape / Ctrl-C | Request a durable pause of active work |
+| Ctrl-Q, empty Ctrl-D, `/quit` | Detach |
+
+Commands currently include `/rename`, `/new`, `/resume [session]`, `/pause`,
+`/run-resume`, `/session`, `/older`, `/latest`, `/help`, and `/quit`. `/resume`
+without an ID opens a searchable picker; selecting a paused chat leaves it paused.
+Only `/run-resume` resumes execution. Normal prompts wait for the current turn to
+finish; steering/follow-up queues remain part of the later interface milestone.
+
+The client retries uncertain command acknowledgments with the original command
+ID. Definite rejections restore the draft, and an initial prompt survives a
+disconnect between session creation and attachment. Metadata renames never enter
+the model conversation. Terminal controls in model/tool text and labels are
+removed before display. Terminal state is restored on ordinary return, errors,
+future cancellation, and panic unwind.
+
+The transcript window fetches at most 100 raw nodes per page and retains bounded
+display excerpts. `/older` fetches another page; `/latest` returns to live output.
+The picker currently holds up to 4096 recent chats; `/resume ID` can attach older
+sessions directly. Full saved messages and blob bodies remain in the daemon.
+Branch editing, settings panels, external editing, path completion, image
+attachments, and the rest of the parity contract remain later work.
+
+Part of the [Quip workspace](https://github.com/sam0x17/quip). Publication is
+disabled while implementation is in progress.

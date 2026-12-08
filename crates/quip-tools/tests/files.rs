@@ -1,0 +1,519 @@
+#![cfg(feature = "native")]
+
+mod common;
+use common::*;
+use quip_tools::{Cancellation, ToolError};
+use quip_types::ContentBlock;
+use serde_json::json;
+use std::{
+    fs,
+    os::unix::fs::{PermissionsExt, symlink},
+};
+
+#[tokio::test]
+async fn all_seven_tools_are_discoverable_and_unknown_input_is_rejected() {
+    let fixture = Fixture::new();
+    let definitions = fixture.tools.definitions();
+    let names: Vec<_> = definitions.iter().map(|tool| tool.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["read", "write", "edit", "bash", "grep", "find", "ls"]
+    );
+    assert!(definitions.iter().all(
+        |tool| !tool.description.is_empty() && tool.parameters["additionalProperties"] == false
+    ));
+    assert!(fixture.call("unknown", json!({})).await.is_err());
+    assert!(fixture.call("read", json!({})).await.is_err());
+    assert!(
+        fixture
+            .call(
+                "write",
+                json!({"path":"unexpected","content":"text","typo":1})
+            )
+            .await
+            .is_err()
+    );
+    assert!(!fixture.root.path().join("unexpected").exists());
+}
+
+#[tokio::test]
+async fn unicode_spaced_paths_and_line_ranges_preserve_bytes() {
+    let fixture = Fixture::new();
+    let name = "nested folder/café notes.txt";
+    let original = "first line\nπ and café NEEDLE_417\nlast line\n";
+    fixture
+        .call("write", json!({"path":name,"content":original}))
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read(fixture.root.path().join(name)).unwrap(),
+        original.as_bytes()
+    );
+    let read = fixture.call("read", json!({"path":name})).await.unwrap();
+    assert_eq!(text(&read), original);
+    assert!(read.full_output.is_none());
+    let ranged = fixture
+        .call("read", json!({"path":name,"offset":2,"limit":1}))
+        .await
+        .unwrap();
+    assert_eq!(text(&ranged), "π and café NEEDLE_417\n");
+    fixture
+        .call(
+            "edit",
+            json!({"path":name,"edits":[{"oldText":"NEEDLE_417","newText":"EDITED_829"}]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(fixture.root.path().join(name)).unwrap(),
+        original.replace("NEEDLE_417", "EDITED_829")
+    );
+}
+
+#[tokio::test]
+async fn batch_edits_match_the_original_and_preserve_executable_mode() {
+    let fixture = Fixture::new();
+    let path = fixture.root.path().join("script");
+    fs::write(&path, "alpha beta gamma\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o751)).unwrap();
+    fixture.call("edit", json!({"path":"script","edits":[{"oldText":"alpha","newText":"beta"},{"oldText":"beta","newText":"alpha"}]})).await.unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "beta alpha gamma\n");
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o751
+    );
+    assert!(fs::read_dir(fixture.root.path()).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".strapon-write-")
+    }));
+}
+
+#[tokio::test]
+async fn every_invalid_edit_leaves_the_original_unchanged() {
+    let fixture = Fixture::new();
+    let original = "alpha beta alpha\n";
+    let path = fixture.root.path().join("unchanged");
+    fs::write(&path, original).unwrap();
+    for edits in [
+        json!([]),
+        json!([{"oldText":"missing","newText":"changed"}]),
+        json!([{"oldText":"alpha","newText":"changed"}]),
+        json!([{"oldText":"alpha beta","newText":"changed"},{"oldText":"beta alpha","newText":"other"}]),
+        json!([{"oldText":"","newText":"changed"}]),
+        json!([{"oldText":"beta","newText":"beta"}]),
+        json!([{"oldText":"beta","newText":"changed"},{"oldText":"missing","newText":"other"}]),
+    ] {
+        assert!(
+            fixture
+                .call("edit", json!({"path":"unchanged","edits":edits}))
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+    fs::write(&path, "aaa").unwrap();
+    assert!(
+        fixture
+            .call(
+                "edit",
+                json!({"path":"unchanged","edits":[{"oldText":"aa","newText":"b"}]})
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"aaa");
+}
+
+#[tokio::test]
+async fn bom_and_untouched_mixed_line_endings_survive_edit() {
+    let fixture = Fixture::new();
+    let path = fixture.root.path().join("mixed");
+    fs::write(&path, "\u{feff}one\r\ntwo\r\nkeep\nlast\r").unwrap();
+    fixture
+        .call(
+            "edit",
+            json!({"path":"mixed","edits":[{"oldText":"one\ntwo","newText":"first\nsecond"}]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "\u{feff}first\r\nsecond\r\nkeep\nlast\r"
+    );
+}
+
+#[tokio::test]
+async fn truncated_output_is_durable_and_retrievable_by_line_or_byte() {
+    let mut fixture = Fixture::new();
+    fixture.context.limits.max_inline_bytes = 128;
+    fixture.context.limits.max_inline_lines = 2;
+    let original = (1..=100)
+        .map(|line| format!("line {line:03}\n"))
+        .collect::<String>();
+    fs::write(fixture.root.path().join("long"), &original).unwrap();
+    let result = fixture.call("read", json!({"path":"long"})).await.unwrap();
+    assert_eq!(text(&result), "line 001\nline 002\n");
+    assert_eq!(result.structured_content["next_offset"], 3);
+    let reference = result.full_output.as_ref().unwrap();
+    assert_eq!(fixture.artifacts.bytes(reference), original.as_bytes());
+    assert!(result.content.iter().any(
+        |block| matches!(block, ContentBlock::Resource { source, .. } if source == reference)
+    ));
+    let continued = fixture
+        .call("read", json!({"blob":reference,"offset":3,"limit":1}))
+        .await
+        .unwrap();
+    assert_eq!(text(&continued), "line 003\n");
+    let bytes = fixture
+        .call(
+            "read",
+            json!({"blob":reference,"byte_offset":9,"byte_limit":8}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(text(&bytes), "line 002");
+}
+
+#[tokio::test]
+async fn long_single_line_uses_byte_ranges_without_losing_raw_data() {
+    let mut fixture = Fixture::new();
+    fixture.context.limits.max_inline_bytes = 128;
+    let original = "abcdefgh".repeat(3000);
+    fs::write(fixture.root.path().join("giant"), &original).unwrap();
+    let result = fixture.call("read", json!({"path":"giant"})).await.unwrap();
+    assert_eq!(text(&result), original[..128]);
+    assert_eq!(result.structured_content["next_offset"], 1);
+    let reference = result.full_output.unwrap();
+    assert_eq!(fixture.artifacts.bytes(&reference), original.as_bytes());
+    let continued = fixture
+        .call(
+            "read",
+            json!({"blob":reference,"byte_offset":131,"byte_limit":64}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(text(&continued), original[131..195]);
+}
+
+#[tokio::test]
+async fn valid_utf8_window_and_stream_boundaries_do_not_invent_invalid_bytes() {
+    let mut fixture = Fixture::new();
+    fixture.context.limits.max_inline_bytes = 128;
+    let original = format!("{}終tail", "a".repeat(127));
+    fs::write(fixture.root.path().join("head"), &original).unwrap();
+    let result = fixture.call("read", json!({"path":"head"})).await.unwrap();
+    assert_eq!(text(&result), "a".repeat(127));
+    assert_eq!(result.structured_content["invalid_utf8"], false);
+    assert_eq!(
+        fixture
+            .artifacts
+            .bytes(result.full_output.as_ref().unwrap()),
+        original.as_bytes()
+    );
+
+    fixture.context.limits.max_inline_bytes = 20_000;
+    let original = format!("{}終tail", "a".repeat(16_383));
+    fs::write(fixture.root.path().join("chunks"), &original).unwrap();
+    let result = fixture
+        .call("read", json!({"path":"chunks"}))
+        .await
+        .unwrap();
+    assert_eq!(text(&result), original);
+    assert_eq!(result.structured_content["invalid_utf8"], false);
+    assert!(result.full_output.is_none());
+}
+
+#[tokio::test]
+async fn binary_raw_bytes_and_image_content_are_preserved() {
+    let fixture = Fixture::new();
+    let binary = b"a\0\xffb\n";
+    fs::write(fixture.root.path().join("binary"), binary).unwrap();
+    let result = fixture
+        .call("read", json!({"path":"binary"}))
+        .await
+        .unwrap();
+    assert_eq!(result.structured_content["invalid_utf8"], true);
+    assert_eq!(
+        fixture
+            .artifacts
+            .bytes(result.full_output.as_ref().unwrap()),
+        binary
+    );
+    assert!(
+        fixture
+            .call(
+                "edit",
+                json!({"path":"binary","edits":[{"oldText":"a","newText":"c"}]})
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        fs::read(fixture.root.path().join("binary")).unwrap(),
+        binary
+    );
+
+    let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x02\0\0\0\x02\x08\x02\0\0\0\xfd\xd4\x9a\x73\0\0\0\x12IDAT\x78\x9c\x63\x64\x68\x78\xc0\xc0\xc0\xc0\xc4\0\x06\0\x11\x6a\x01\x84\x27\xa1\x05\xc2\0\0\0\0IEND\xae\x42\x60\x82";
+    fs::write(fixture.root.path().join("pixel.png"), png).unwrap();
+    let result = fixture
+        .call("read", json!({"path":"pixel.png"}))
+        .await
+        .unwrap();
+    let ContentBlock::Image { source } = &result.content[0] else {
+        panic!("expected image")
+    };
+    assert_eq!(source.media_type, "image/png");
+    assert_eq!(fixture.artifacts.bytes(source), png);
+}
+
+#[tokio::test]
+async fn cancellation_missing_paths_and_invalid_ranges_do_not_modify_files() {
+    let fixture = Fixture::new();
+    let cancellation = Cancellation::new();
+    cancellation.cancel();
+    let result = fixture
+        .tools
+        .execute(
+            "write",
+            json!({"path":"absent","content":"must not appear"}),
+            &fixture.context,
+            cancellation,
+        )
+        .await;
+    assert!(matches!(result, Err(ToolError::Cancelled)));
+    assert!(!fixture.root.path().join("absent").exists());
+    assert!(
+        fixture
+            .call("read", json!({"path":"missing"}))
+            .await
+            .is_err()
+    );
+    assert!(fixture.call("read", json!({"path":"."})).await.is_err());
+    fs::write(fixture.root.path().join("short"), "one\ntwo\n").unwrap();
+    for arguments in [
+        json!({"path":"short","offset":0}),
+        json!({"path":"short","limit":0}),
+        json!({"path":"short","offset":8}),
+        json!({"path":"short","byte_offset":100}),
+        json!({"path":"short","offset":1,"byte_offset":0}),
+    ] {
+        assert!(fixture.call("read", arguments).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn writing_through_existing_symlink_preserves_link_and_target_permissions() {
+    let fixture = Fixture::new();
+    let target = fixture.root.path().join("target");
+    let link = fixture.root.path().join("link");
+    fs::write(&target, "old").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+    symlink(&target, &link).unwrap();
+    fixture
+        .call("write", json!({"path":"link","content":"new"}))
+        .await
+        .unwrap();
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+    assert_eq!(
+        fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    let dangling = fixture.root.path().join("dangling");
+    symlink(fixture.root.path().join("does-not-exist"), &dangling).unwrap();
+    assert!(
+        fixture
+            .call("write", json!({"path":"dangling","content":"new"}))
+            .await
+            .is_err()
+    );
+    assert!(
+        fs::symlink_metadata(dangling)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
+
+#[tokio::test]
+async fn fifo_and_symlink_to_fifo_are_rejected_without_blocking_or_replacement() {
+    use std::os::unix::fs::FileTypeExt;
+    let fixture = Fixture::new();
+    let target = fixture.root.path().join("fifo");
+    let link = fixture.root.path().join("fifo-link");
+    assert!(
+        std::process::Command::new("/usr/bin/mkfifo")
+            .arg(&target)
+            .status()
+            .unwrap()
+            .success()
+    );
+    symlink(&target, &link).unwrap();
+    for path in ["fifo", "fifo-link"] {
+        assert!(fixture.call("read", json!({"path":path})).await.is_err());
+        assert!(
+            fixture
+                .call("write", json!({"path":path,"content":"must not replace"}))
+                .await
+                .is_err()
+        );
+        assert!(
+            fixture
+                .call(
+                    "edit",
+                    json!({"path":path,"edits":[{"oldText":"old","newText":"new"}]})
+                )
+                .await
+                .is_err()
+        );
+    }
+    assert!(fs::symlink_metadata(&target).unwrap().file_type().is_fifo());
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
+
+#[tokio::test]
+async fn expired_mutation_deadline_prevents_file_or_directory_changes() {
+    let mut fixture = Fixture::new();
+    fixture.context.limits.max_execution_time = std::time::Duration::from_nanos(1);
+    assert!(
+        fixture
+            .call(
+                "write",
+                json!({"path":"new/tree/file","content":"must not appear"})
+            )
+            .await
+            .is_err()
+    );
+    assert!(!fixture.root.path().join("new").exists());
+    let path = fixture.root.path().join("unchanged");
+    fs::write(&path, "before").unwrap();
+    assert!(
+        fixture
+            .call(
+                "edit",
+                json!({"path":"unchanged","edits":[{"oldText":"before","newText":"after"}]})
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), "before");
+}
+
+#[tokio::test]
+async fn growing_image_still_obeys_the_smaller_artifact_limit() {
+    use quip_tools::ArtifactSink;
+    use quip_types::BlobRef;
+    use std::{
+        io::{Read, Write},
+        path::PathBuf,
+        sync::Arc,
+    };
+    struct GrowingSink {
+        path: PathBuf,
+        inner: Arc<MemoryArtifacts>,
+    }
+    impl ArtifactSink for GrowingSink {
+        fn store(
+            &self,
+            media_type: &str,
+            reader: &mut dyn Read,
+            max_bytes: u64,
+        ) -> Result<BlobRef, ToolError> {
+            fs::OpenOptions::new()
+                .append(true)
+                .open(&self.path)?
+                .write_all(&[1; 256])?;
+            self.inner.store(media_type, reader, max_bytes)
+        }
+        fn open(&self, reference: &BlobRef) -> Result<Box<dyn Read + Send>, ToolError> {
+            self.inner.open(reference)
+        }
+    }
+    let mut fixture = Fixture::new();
+    fixture.context.limits.max_inline_bytes = 128;
+    fixture.context.limits.max_artifact_bytes = 128;
+    fixture.context.limits.max_file_bytes = 1024;
+    let path = fixture.root.path().join("growing.png");
+    fs::write(&path, b"\x89PNG\r\n\x1a\ninitial bytes").unwrap();
+    fixture.context.artifacts = Arc::new(GrowingSink {
+        path,
+        inner: fixture.artifacts.clone(),
+    });
+    assert!(
+        fixture
+            .call("read", json!({"path":"growing.png"}))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn edit_retains_a_usable_patch_without_putting_it_in_the_model_text() {
+    let fixture = Fixture::new();
+    let path = fixture.root.path().join("example.txt");
+    fs::write(&path, "first\nbefore\nlast\n").unwrap();
+    let result = fixture
+        .call(
+            "edit",
+            json!({"path":"example.txt","edits":[{"oldText":"before","newText":"after"}]}),
+        )
+        .await
+        .unwrap();
+    let patch = result.structured_content["patch"].as_str().unwrap();
+    assert!(patch.contains("-before\n+after\n"));
+    assert_eq!(result.structured_content["first_changed_line"], 2);
+    assert!(!text(&result).contains("-before"));
+    let patch_path = fixture.root.path().join("change.patch");
+    fs::write(&patch_path, patch).unwrap();
+    let check = std::process::Command::new("git")
+        .args(["apply", "--check", "--reverse"])
+        .arg(&patch_path)
+        .current_dir(fixture.root.path())
+        .output()
+        .unwrap();
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+}
+
+#[tokio::test]
+async fn oversized_edit_patch_fails_before_replacing_the_source() {
+    let mut fixture = Fixture::new();
+    fixture.context.limits.max_inline_bytes = 128;
+    fixture.context.limits.max_artifact_bytes = 128;
+    let path = fixture.root.path().join("source");
+    let original = "old line\n".repeat(100);
+    fs::write(&path, &original).unwrap();
+    assert!(fixture.call("edit", json!({"path":"source","edits":[{"oldText":original,"newText":"new line\n".repeat(100)}]})).await.is_err());
+    assert_eq!(fs::read_to_string(path).unwrap(), original);
+}
+
+#[tokio::test]
+async fn legacy_and_string_encoded_edit_arguments_preserve_baseline_workflows() {
+    let fixture = Fixture::new();
+    let path = fixture.root.path().join("compat");
+    for arguments in [
+        json!({"path":"compat","oldText":"before","newText":"after"}),
+        json!({"path":"compat","edits":{"oldText":"before","newText":"after"}}),
+        json!({"path":"compat","edits":"[{\"oldText\":\"before\",\"newText\":\"after\"}]"}),
+    ] {
+        fs::write(&path, "before").unwrap();
+        fixture.call("edit", arguments).await.unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "after");
+    }
+}

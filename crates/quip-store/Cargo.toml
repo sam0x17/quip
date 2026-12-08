@@ -1,0 +1,26 @@
+[package]
+name = "quip-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Durable session journal and projections for Quip"
+readme = "README.md"
+include = ["src/**", "tests/**", "Cargo.toml", "README.md", "LICENSE"]
+
+[lints]
+workspace = true
+
+[dependencies]
+quip-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rusqlite = { workspace = true, features = ["backup", "limits"] }
+sha2.workspace = true
+thiserror.workspace = true
+rustix = { workspace = true, features = ["fs"] }
+uuid.workspace = true
+tempfile.workspace = true

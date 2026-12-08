@@ -8,17 +8,17 @@ edition = "2024"
 rust-version = "1.89"
 authors = ["sam0x17"]
 license = "MIT"
-repository = "https://github.com/sam0x17/strapon"
+repository = "https://github.com/sam0x17/quip"
 publish = false
 
 [workspace.dependencies]
-strapon-types = { path = "crates/strapon-types", version = "0.1.0-alpha.1" }
-strapon-store = { path = "crates/strapon-store", version = "0.1.0-alpha.1" }
-strapon-models = { path = "crates/strapon-models", version = "0.1.0-alpha.1" }
-strapon-tools = { path = "crates/strapon-tools", version = "0.1.0-alpha.1", default-features = false }
-strapon-agent = { path = "crates/strapon-agent", version = "0.1.0-alpha.1" }
-strapon-tui = { path = "crates/strapon-tui", version = "0.1.0-alpha.1" }
-strapon-runtime = { path = "crates/strapon-runtime", version = "0.1.0-alpha.1", default-features = false }
+quip-types = { path = "crates/quip-types", version = "0.1.0-alpha.1" }
+quip-store = { path = "crates/quip-store", version = "0.1.0-alpha.1" }
+quip-models = { path = "crates/quip-models", version = "0.1.0-alpha.1" }
+quip-tools = { path = "crates/quip-tools", version = "0.1.0-alpha.1", default-features = false }
+quip-agent = { path = "crates/quip-agent", version = "0.1.0-alpha.1" }
+quip-tui = { path = "crates/quip-tui", version = "0.1.0-alpha.1" }
+quip-runtime = { path = "crates/quip-runtime", version = "0.1.0-alpha.1", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 thiserror = "2.0.21"

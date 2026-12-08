@@ -1,0 +1,672 @@
+//! Read-only inventory and recapture of qwen-pi migration sources.
+
+mod source_fs;
+
+use quip_agent::context::{
+    IssueKind, ProjectionError,
+    pi::{PiImportLimits, PiSession},
+};
+use quip_models::catalog::MODEL_CATALOG;
+use rustix::fs::FileType;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    env,
+    ffi::OsStr,
+    fs, io,
+    os::{fd::OwnedFd, unix::ffi::OsStrExt},
+    path::{Component, Path, PathBuf},
+};
+
+/// Location hints. Inventory follows a source root alias once, then opens
+/// each session directory and file relative to that pinned root.
+#[derive(Clone, Debug)]
+pub struct QwenPiSource {
+    pub runtime: PathBuf,
+    pub config: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct InventoryLimits {
+    pub max_directory_entries: usize,
+    pub max_total_bytes: usize,
+    pub pi: PiImportLimits,
+}
+
+impl Default for InventoryLimits {
+    fn default() -> Self {
+        Self {
+            max_directory_entries: 32_768,
+            max_total_bytes: 1024 * 1024 * 1024,
+            pi: PiImportLimits::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ImportInventory {
+    #[serde(serialize_with = "serialize_path")]
+    pub runtime: PathBuf,
+    /// Relative paths are rooted at `runtime/pi/sessions`.
+    pub sessions: Vec<SessionSource>,
+    pub rejected_sessions: Vec<RejectedSession>,
+    /// Equal digests are aliases. A collision with distinct digests needs an
+    /// explicit source choice before applying any of those revisions.
+    pub conflicting_sessions: Vec<SourceConflict>,
+    pub settings: Vec<SettingsSource>,
+    /// These are candidate directories. Inventory does not qualify artifacts.
+    pub models: Vec<ExistingModel>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SessionSource {
+    #[serde(serialize_with = "serialize_path")]
+    pub path: PathBuf,
+    #[serde(serialize_with = "serialize_paths")]
+    pub aliases: Vec<PathBuf>,
+    pub source_identity: String,
+    pub pi_session_id: String,
+    pub format_version: u32,
+    pub sha256: String,
+    pub bytes: usize,
+    pub entries: usize,
+    pub empty: bool,
+    pub cwd_requires_override: bool,
+    /// Parser findings. Conversion must still validate each projected branch.
+    pub issue_counts: BTreeMap<IssueKind, usize>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SourceConflict {
+    pub source_identity: String,
+    #[serde(serialize_with = "serialize_paths")]
+    pub paths: Vec<PathBuf>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RejectedSession {
+    #[serde(serialize_with = "serialize_path")]
+    pub path: PathBuf,
+    pub problem: SourceProblem,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SettingsSource {
+    #[serde(serialize_with = "serialize_path")]
+    pub path: PathBuf,
+    pub kind: SettingsSourceKind,
+    pub snapshot: Result<SourceDigest, SourceProblem>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsSourceKind {
+    QwenPi,
+    Pi,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SourceDigest {
+    pub bytes: usize,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ExistingModel {
+    pub id: &'static str,
+    #[serde(serialize_with = "serialize_path")]
+    pub canonical_directory: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, thiserror::Error)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SourceProblem {
+    #[error("source file changed or disappeared")]
+    Changed,
+    #[error("source file cannot be read")]
+    Unreadable,
+    #[error("source is not a regular file")]
+    NotRegular,
+    #[error("source file exceeds its byte limit")]
+    ByteLimit,
+    #[error("migration inventory exceeds its aggregate byte limit")]
+    TotalByteLimit,
+    #[error("source file is not UTF-8")]
+    InvalidUtf8,
+    #[error("source file is not a supported Pi session")]
+    InvalidPi { line: Option<usize> },
+    #[error("source session ID is invalid")]
+    InvalidIdentity,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum InventoryError {
+    #[error("could not access migration source {path:?}: {error}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        error: io::Error,
+    },
+    #[error("invalid relative Pi session path {0:?}")]
+    InvalidSessionPath(PathBuf),
+    #[error("could not capture migration source {path:?}: {problem}")]
+    Source {
+        path: PathBuf,
+        #[source]
+        problem: SourceProblem,
+    },
+}
+
+impl QwenPiSource {
+    /// Read the same location overrides as the qwen-pi launcher. Explicit
+    /// arguments take precedence over environment overrides.
+    pub fn from_environment(runtime: Option<&Path>, config: Option<&Path>) -> io::Result<Self> {
+        let home = env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute());
+        let runtime = runtime.map(Path::to_owned).or_else(|| {
+            ["QWEN_PI_HOME", "QWEN4_HARNESS_HOME", "HARNESS_RUNTIME_DIR"]
+                .into_iter()
+                .filter_map(env::var_os)
+                .find(|value| !value.is_empty())
+                .map(PathBuf::from)
+        });
+        let config = config.map(Path::to_owned).or_else(|| {
+            env::var_os("QWEN_PI_CONFIG_HOME")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        });
+        Ok(Self {
+            runtime: resolve_hint(runtime, home.as_deref(), ".local/share/qwen-pi")?,
+            config: resolve_hint(config, home.as_deref(), ".qwen-pi")?,
+        })
+    }
+
+    pub fn inventory(&self, limits: InventoryLimits) -> Result<ImportInventory, InventoryError> {
+        let runtime = canonicalize(&self.runtime)?;
+        let root = access(&runtime, source_fs::open_root(&runtime))?;
+        let mut remaining_names = limits.max_directory_entries;
+        let mut remaining_bytes = limits.max_total_bytes;
+        let mut report = ImportInventory {
+            runtime,
+            sessions: Vec::new(),
+            rejected_sessions: Vec::new(),
+            conflicting_sessions: Vec::new(),
+            settings: Vec::new(),
+            models: Vec::new(),
+        };
+        if let Some(pi) = optional_directory(&root, "pi", &report.runtime)? {
+            let pi_path = report.runtime.join("pi");
+            if let Some(sessions) = optional_directory(&pi, "sessions", &pi_path)? {
+                let sessions_path = pi_path.join("sessions");
+                for (name, kind) in access(
+                    &sessions_path,
+                    source_fs::names(&sessions, &mut remaining_names),
+                )? {
+                    match kind {
+                        FileType::Directory => {
+                            let directory_path = sessions_path.join(&name);
+                            let directory = access(
+                                &directory_path,
+                                source_fs::open_directory(&sessions, &name),
+                            )?;
+                            for (file, kind) in access(
+                                &directory_path,
+                                source_fs::names(&directory, &mut remaining_names),
+                            )? {
+                                if session_filename(&file) {
+                                    report_session(
+                                        &mut report,
+                                        &directory,
+                                        Path::new(&name).join(file),
+                                        kind,
+                                        limits.pi,
+                                        &mut remaining_bytes,
+                                    )?;
+                                }
+                            }
+                        }
+                        _ if session_filename(&name) => report_session(
+                            &mut report,
+                            &sessions,
+                            PathBuf::from(name),
+                            kind,
+                            limits.pi,
+                            &mut remaining_bytes,
+                        )?,
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(settings) = inventory_settings(
+                &pi,
+                &pi_path,
+                "settings.json",
+                SettingsSourceKind::Pi,
+                &mut remaining_bytes,
+            )? {
+                report.settings.push(settings);
+            }
+        }
+        match fs::canonicalize(&self.config) {
+            Ok(config) => {
+                let directory = access(&config, source_fs::open_root(&config))?;
+                if let Some(settings) = inventory_settings(
+                    &directory,
+                    &config,
+                    "settings.toml",
+                    SettingsSourceKind::QwenPi,
+                    &mut remaining_bytes,
+                )? {
+                    report.settings.push(settings);
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return access(&self.config, Err(error)),
+        }
+        report.models = existing_models(&report.runtime)?;
+        report
+            .sessions
+            .sort_unstable_by(|left, right| left.path.cmp(&right.path));
+        report
+            .rejected_sessions
+            .sort_unstable_by(|left, right| left.path.cmp(&right.path));
+        coalesce_sessions(&mut report);
+        Ok(report)
+    }
+
+    /// Re-open a reviewed source, pinning the root and directory descriptors.
+    /// The returned parser contains the exact reviewed original bytes. A stale
+    /// inventory entry cannot silently import a new revision.
+    pub fn capture_session(
+        &self,
+        expected: &SessionSource,
+        limits: PiImportLimits,
+    ) -> Result<PiSession, InventoryError> {
+        let path = &expected.path;
+        let mut parts = path.components();
+        let (child, file) = match (parts.next(), parts.next(), parts.next()) {
+            (Some(Component::Normal(file)), None, None) if session_filename(file) => (None, file),
+            (Some(Component::Normal(child)), Some(Component::Normal(file)), None)
+                if session_filename(file) =>
+            {
+                (Some(child), file)
+            }
+            _ => return Err(InventoryError::InvalidSessionPath(path.clone())),
+        };
+        let runtime = canonicalize(&self.runtime)?;
+        let root = access(&runtime, source_fs::open_root(&runtime))?;
+        let pi = access(
+            &runtime.join("pi"),
+            source_fs::open_directory(&root, OsStr::new("pi")),
+        )?;
+        let sessions_path = runtime.join("pi/sessions");
+        let mut directory = access(
+            &sessions_path,
+            source_fs::open_directory(&pi, OsStr::new("sessions")),
+        )?;
+        if let Some(child) = child {
+            directory = access(
+                &sessions_path.join(child),
+                source_fs::open_directory(&directory, child),
+            )?;
+        }
+        let mut remaining = limits.max_source_bytes;
+        let captured =
+            source_fs::snapshot(&directory, file, limits.max_source_bytes, &mut remaining)
+                .map_err(|problem| InventoryError::Source {
+                    path: path.clone(),
+                    problem,
+                })?;
+        let digest = SourceDigest::of(&captured);
+        if digest.bytes != expected.bytes || digest.sha256 != expected.sha256 {
+            return Err(InventoryError::Source {
+                path: path.clone(),
+                problem: SourceProblem::Changed,
+            });
+        }
+        let capture = parse_capture(
+            &runtime,
+            path,
+            &captured,
+            digest,
+            limits,
+            &expected.source_identity,
+        )
+        .map_err(|problem| InventoryError::Source {
+            path: path.clone(),
+            problem,
+        })?;
+        let actual = &capture.source;
+        if actual.source_identity != expected.source_identity
+            || actual.format_version != expected.format_version
+        {
+            return Err(InventoryError::Source {
+                path: path.clone(),
+                problem: SourceProblem::Changed,
+            });
+        }
+        Ok(capture.session)
+    }
+}
+
+fn access<T>(path: &Path, result: io::Result<T>) -> Result<T, InventoryError> {
+    result.map_err(|error| InventoryError::Io {
+        path: path.to_owned(),
+        error,
+    })
+}
+
+fn canonicalize(path: &Path) -> Result<PathBuf, InventoryError> {
+    access(path, fs::canonicalize(path))
+}
+
+fn resolve_hint(hint: Option<PathBuf>, home: Option<&Path>, default: &str) -> io::Result<PathBuf> {
+    let require_home = || {
+        home.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "source path needs an absolute HOME",
+            )
+        })
+    };
+    let mut path = match hint {
+        None => require_home()?.join(default),
+        Some(path) => {
+            if let Ok(relative) = path.strip_prefix("~") {
+                require_home()?.join(relative)
+            } else {
+                path
+            }
+        }
+    };
+    if path.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "migration source path is empty",
+        ));
+    }
+    if path.is_relative() {
+        path = env::current_dir()?.join(path);
+    }
+    Ok(path)
+}
+
+fn optional_directory(
+    directory: &OwnedFd,
+    name: &str,
+    parent: &Path,
+) -> Result<Option<OwnedFd>, InventoryError> {
+    match source_fs::open_directory(directory, OsStr::new(name)) {
+        Ok(directory) => Ok(Some(directory)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => access(&parent.join(name), Err(error)),
+    }
+}
+
+fn session_filename(name: &OsStr) -> bool {
+    Path::new(name).extension() == Some(OsStr::new("jsonl"))
+}
+
+fn report_session(
+    report: &mut ImportInventory,
+    directory: &OwnedFd,
+    path: PathBuf,
+    kind: FileType,
+    limits: PiImportLimits,
+    remaining: &mut usize,
+) -> Result<(), InventoryError> {
+    let captured = if kind != FileType::RegularFile {
+        Err(SourceProblem::NotRegular)
+    } else {
+        source_fs::snapshot(
+            directory,
+            path.file_name().expect("directory entry has a name"),
+            limits.max_source_bytes,
+            remaining,
+        )
+        .and_then(|bytes| {
+            parse_capture(
+                &report.runtime,
+                &path,
+                &bytes,
+                SourceDigest::of(&bytes),
+                limits,
+                "inventory",
+            )
+        })
+    };
+    match captured {
+        Ok(capture) => report.sessions.push(capture.source),
+        Err(problem @ SourceProblem::TotalByteLimit) => {
+            return Err(InventoryError::Source { path, problem });
+        }
+        Err(problem) => report
+            .rejected_sessions
+            .push(RejectedSession { path, problem }),
+    }
+    Ok(())
+}
+
+struct CapturedSession {
+    source: SessionSource,
+    session: PiSession,
+}
+
+fn parse_capture(
+    root: &Path,
+    path: &Path,
+    bytes: &[u8],
+    digest: SourceDigest,
+    limits: PiImportLimits,
+    parser_identity: &str,
+) -> Result<CapturedSession, SourceProblem> {
+    let input = std::str::from_utf8(bytes).map_err(|_| SourceProblem::InvalidUtf8)?;
+    let session =
+        PiSession::parse_with_limits(parser_identity, input, limits).map_err(|error| {
+            // Parser failures can include source text. The inventory exposes only
+            // the location and error category.
+            let line = match error {
+                ProjectionError::InvalidImport { line, .. } => Some(line),
+                _ => None,
+            };
+            SourceProblem::InvalidPi { line }
+        })?;
+    let id = session.header()["id"]
+        .as_str()
+        .expect("Pi parser requires a string ID");
+    if id.len() > 256 || id.chars().any(char::is_control) {
+        return Err(SourceProblem::InvalidIdentity);
+    }
+    let mut identity = Sha256::new();
+    identity.update(b"strapon:qwen-pi-source:v1\0");
+    identity.update(root.as_os_str().as_bytes());
+    identity.update(b"\0");
+    identity.update(id.as_bytes());
+    let mut issue_counts = BTreeMap::new();
+    for issue in session.import_issues() {
+        *issue_counts.entry(issue.kind).or_insert(0) += 1;
+    }
+    let cwd_requires_override = session.header()["cwd"]
+        .as_str()
+        .is_none_or(|cwd| !Path::new(cwd).is_absolute() || !Path::new(cwd).is_dir());
+    Ok(CapturedSession {
+        source: SessionSource {
+            path: path.to_owned(),
+            aliases: Vec::new(),
+            source_identity: format!("qwen-pi:{}", digest_hex(&identity.finalize())),
+            pi_session_id: id.into(),
+            format_version: session.provenance().format_version,
+            sha256: digest.sha256,
+            bytes: digest.bytes,
+            entries: session.entries().len(),
+            empty: session.entries().is_empty(),
+            cwd_requires_override,
+            issue_counts,
+        },
+        session,
+    })
+}
+
+fn coalesce_sessions(report: &mut ImportInventory) {
+    let mut first_by_digest = BTreeMap::<(String, String), usize>::new();
+    let mut accepted: Vec<SessionSource> = Vec::new();
+    for session in report.sessions.drain(..) {
+        let key = (session.source_identity.clone(), session.sha256.clone());
+        if let Some(&first) = first_by_digest.get(&key) {
+            accepted[first].aliases.push(session.path);
+        } else {
+            first_by_digest.insert(key, accepted.len());
+            accepted.push(session);
+        }
+    }
+    let mut by_identity = BTreeMap::<String, Vec<PathBuf>>::new();
+    for session in &accepted {
+        by_identity
+            .entry(session.source_identity.clone())
+            .or_default()
+            .push(session.path.clone());
+    }
+    report.conflicting_sessions = by_identity
+        .into_iter()
+        .filter(|(_, paths)| paths.len() > 1)
+        .map(|(source_identity, paths)| SourceConflict {
+            source_identity,
+            paths,
+        })
+        .collect();
+    report.sessions = accepted;
+}
+
+fn inventory_settings(
+    directory: &OwnedFd,
+    parent: &Path,
+    name: &str,
+    kind: SettingsSourceKind,
+    remaining_bytes: &mut usize,
+) -> Result<Option<SettingsSource>, InventoryError> {
+    const MAX_SETTINGS_FILE: usize = 8 * 1024 * 1024;
+    let path = parent.join(name);
+    let Some(file_kind) = access(&path, source_fs::file_kind(directory, OsStr::new(name)))? else {
+        return Ok(None);
+    };
+    let snapshot = if file_kind == FileType::RegularFile {
+        source_fs::snapshot(
+            directory,
+            OsStr::new(name),
+            MAX_SETTINGS_FILE,
+            remaining_bytes,
+        )
+        .map(|bytes| SourceDigest::of(&bytes))
+    } else {
+        Err(SourceProblem::NotRegular)
+    };
+    if matches!(snapshot, Err(SourceProblem::TotalByteLimit)) {
+        return Err(InventoryError::Source {
+            path,
+            problem: SourceProblem::TotalByteLimit,
+        });
+    }
+    Ok(Some(SettingsSource {
+        path,
+        kind,
+        snapshot,
+    }))
+}
+
+impl SourceDigest {
+    fn of(bytes: &[u8]) -> Self {
+        Self {
+            bytes: bytes.len(),
+            sha256: digest_hex(&Sha256::digest(bytes)),
+        }
+    }
+}
+
+fn digest_hex(digest: &[u8]) -> String {
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// JSON strings for ordinary paths, with a lossless byte representation for
+/// paths that cannot be represented as UTF-8.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ReportPath<'a> {
+    Text(&'a str),
+    Bytes { unix_path_hex: String },
+}
+
+impl<'a> From<&'a Path> for ReportPath<'a> {
+    fn from(path: &'a Path) -> Self {
+        match path.to_str() {
+            Some(path) => Self::Text(path),
+            None => Self::Bytes {
+                unix_path_hex: digest_hex(path.as_os_str().as_bytes()),
+            },
+        }
+    }
+}
+
+fn serialize_path<S: serde::Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+    ReportPath::from(path).serialize(serializer)
+}
+
+fn serialize_paths<S: serde::Serializer>(
+    paths: &[PathBuf],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(paths.iter().map(|path| ReportPath::from(path.as_path())))
+}
+
+fn existing_models(root: &Path) -> Result<Vec<ExistingModel>, InventoryError> {
+    let mut models = Vec::new();
+    for entry in &MODEL_CATALOG {
+        let Some(directory) = entry.mac_artifact.directory else {
+            continue;
+        };
+        let path = root.join("models").join(directory);
+        match fs::canonicalize(&path) {
+            Ok(canonical_directory) if canonical_directory.is_dir() => {
+                models.push(ExistingModel {
+                    id: entry.id,
+                    canonical_directory,
+                });
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return access(&path, Err(error)),
+        }
+    }
+    Ok(models)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_lookup_uses_the_same_pinned_directory_as_the_snapshot() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("config");
+        fs::create_dir(&config).unwrap();
+        fs::write(config.join("settings.toml"), "original").unwrap();
+        let pinned = source_fs::open_root(&config).unwrap();
+        fs::rename(&config, root.path().join("moved")).unwrap();
+        fs::create_dir(&config).unwrap();
+
+        let mut limit = 32;
+        let found = inventory_settings(
+            &pinned,
+            &config,
+            "settings.toml",
+            SettingsSourceKind::QwenPi,
+            &mut limit,
+        )
+        .unwrap()
+        .unwrap()
+        .snapshot
+        .unwrap();
+        assert_eq!(found.sha256, SourceDigest::of(b"original").sha256);
+    }
+}

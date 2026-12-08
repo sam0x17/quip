@@ -1,0 +1,687 @@
+#![cfg(all(feature = "client", feature = "server"))]
+
+use quip_runtime::{Client, EnvironmentStore, RuntimeError, RuntimePaths, serve};
+use quip_types::*;
+use std::{
+    ffi::OsString,
+    fs,
+    future::Future,
+    io::ErrorKind,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    time::Duration,
+};
+use tempfile::TempDir;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{UnixListener, UnixStream},
+    sync::oneshot,
+    task::JoinHandle,
+    time::{sleep, timeout},
+};
+
+async fn bounded<T>(future: impl Future<Output = T>) -> T {
+    timeout(Duration::from_secs(5), future)
+        .await
+        .expect("local daemon operation must finish within five seconds")
+}
+
+struct Fixture {
+    directory: TempDir,
+    paths: RuntimePaths,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        // A short explicit root also fits macOS's Unix socket path limit.
+        let directory = tempfile::Builder::new()
+            .prefix("quip-journal-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let state = directory.path().join("state");
+        let config = directory.path().join("config");
+        for path in [&state, &config] {
+            fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+        }
+        let paths = RuntimePaths::new(state, config).unwrap();
+        Self { directory, paths }
+    }
+
+    fn create(&self, environment: Option<EnvironmentId>) -> CommandRequest {
+        CommandRequest::new(Command::CreateSession {
+            id: SessionId::new(),
+            branch_id: BranchId::new(),
+            parent_id: None,
+            cwd: self.directory.path().to_str().unwrap().into(),
+            name: "initial chat".into(),
+            environment,
+        })
+    }
+
+    async fn start(&self) -> (Daemon, Client) {
+        let (shutdown, receiver) = oneshot::channel();
+        let task = tokio::spawn(serve(self.paths.clone(), async {
+            let _ = receiver.await;
+        }));
+        let mut daemon = Daemon {
+            shutdown: Some(shutdown),
+            task: Some(task),
+        };
+        let client = bounded(async {
+            loop {
+                match Client::connect(&self.paths).await {
+                    Ok(client) => break client,
+                    Err(RuntimeError::Io(error))
+                        if matches!(
+                            error.kind(),
+                            ErrorKind::NotFound | ErrorKind::ConnectionRefused
+                        ) => {}
+                    Err(error) => panic!("cannot connect to test daemon: {error}"),
+                }
+                if daemon.task.as_ref().unwrap().is_finished() {
+                    let result = daemon.task.take().unwrap().await;
+                    panic!("test daemon exited before accepting clients: {result:?}");
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        (daemon, client)
+    }
+}
+
+struct Daemon {
+    shutdown: Option<oneshot::Sender<()>>,
+    task: Option<JoinHandle<quip_runtime::Result<()>>>,
+}
+
+impl Daemon {
+    async fn stop(mut self) {
+        self.shutdown.take().unwrap().send(()).unwrap();
+        bounded(self.task.take().unwrap()).await.unwrap().unwrap();
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+    }
+}
+
+async fn ask(client: &mut Client, action: ClientAction) -> ServerResult {
+    bounded(client.request(action)).await.unwrap()
+}
+
+async fn raw_reply(paths: &RuntimePaths, action: ClientAction) -> String {
+    let mut stream = bounded(UnixStream::connect(paths.socket())).await.unwrap();
+    let request = ClientRequest {
+        version: PROTOCOL_VERSION,
+        request_id: CommandId::new(),
+        action,
+    };
+    let mut bytes = serde_json::to_vec(&request).unwrap();
+    bytes.push(b'\n');
+    bounded(stream.write_all(&bytes)).await.unwrap();
+    let mut reader = BufReader::new(stream).take(MAX_FRAME_BYTES as u64);
+    let mut reply = Vec::new();
+    bounded(reader.read_until(b'\n', &mut reply)).await.unwrap();
+    assert_eq!(reply.last(), Some(&b'\n'));
+    let response: ServerResponse = serde_json::from_slice(&reply).unwrap();
+    assert_eq!(response.version, PROTOCOL_VERSION);
+    assert_eq!(response.request_id, request.request_id);
+    assert!(response.result.is_ok());
+    String::from_utf8(reply).unwrap()
+}
+
+async fn execute(client: &mut Client, request: &CommandRequest) -> CommandOutcome {
+    match ask(client, ClientAction::Execute(Box::new(request.clone()))).await {
+        ServerResult::Command(outcome) => *outcome,
+        other => panic!("expected command receipt, got {other:?}"),
+    }
+}
+
+async fn conflict(client: &mut Client, command: CommandRequest) {
+    let error = bounded(client.request(ClientAction::Execute(Box::new(command))))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        RuntimeError::Remote(ProtocolError {
+            code: ErrorCode::Conflict,
+            ..
+        })
+    ));
+}
+
+fn session(outcome: &CommandOutcome) -> Session {
+    match &outcome.result {
+        CommandResult::Session(session) => session.clone(),
+        other => panic!("expected session receipt, got {other:?}"),
+    }
+}
+
+fn run(outcome: &CommandOutcome) -> Run {
+    match &outcome.result {
+        CommandResult::Run(run) => run.clone(),
+        other => panic!("expected run receipt, got {other:?}"),
+    }
+}
+
+fn append(session: &Session, revision: Revision, text: &str) -> CommandRequest {
+    CommandRequest::new(Command::AppendNode {
+        session_id: session.id,
+        branch_id: session.active_branch,
+        expected_revision: revision,
+        id: NodeId::new(),
+        payload: NodePayload::Message(Message::text(Role::User, text)),
+        lease: None,
+        consume_mail: None,
+    })
+}
+
+async fn branch(client: &mut Client, branch_id: BranchId) -> Branch {
+    match ask(client, ClientAction::GetBranch { branch_id }).await {
+        ServerResult::Branch(branch) => branch,
+        other => panic!("expected branch, got {other:?}"),
+    }
+}
+
+async fn events(client: &mut Client, after: EventSequence) -> Vec<JournalEvent> {
+    match ask(client, ClientAction::ReadEvents { after, limit: 100 }).await {
+        ServerResult::Events(events) => events,
+        other => panic!("expected events, got {other:?}"),
+    }
+}
+
+async fn last_event(client: &mut Client) -> EventSequence {
+    match ask(client, ClientAction::Status).await {
+        ServerResult::Status {
+            journal_version,
+            last_event,
+            ..
+        } => {
+            assert_eq!(journal_version, JOURNAL_VERSION);
+            last_event
+        }
+        other => panic!("expected status, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn reconnect_and_restart_replay_receipts_without_reverting_later_revisions() {
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start().await;
+    let create = fixture.create(None);
+    let created = execute(&mut client, &create).await;
+    let initial = session(&created);
+    let first_append = append(&initial, 0, "first line\nλ\u{2028}終\u{2029}");
+    let first_appended = execute(&mut client, &first_append).await;
+
+    // Appending context must not invalidate a metadata edit at revision zero.
+    let rename = CommandRequest::new(Command::RenameSession {
+        session_id: initial.id,
+        expected_revision: 0,
+        name: "renamed chat".into(),
+    });
+    let renamed = execute(&mut client, &rename).await;
+    assert_eq!(session(&renamed).metadata_revision, 1);
+    assert_eq!(
+        branch(&mut client, initial.active_branch)
+            .await
+            .context_revision,
+        1
+    );
+
+    // Renaming must likewise leave the independent context revision intact.
+    let second_append = append(&initial, 1, "second message");
+    let second_appended = execute(&mut client, &second_append).await;
+    let final_rename = CommandRequest::new(Command::RenameSession {
+        session_id: initial.id,
+        expected_revision: 1,
+        name: "latest title".into(),
+    });
+    let latest = execute(&mut client, &final_rename).await;
+    let expected_session = session(&latest);
+    assert_eq!(expected_session.name, "latest title");
+    assert_eq!(expected_session.metadata_revision, 2);
+    assert_eq!(
+        branch(&mut client, initial.active_branch)
+            .await
+            .context_revision,
+        2
+    );
+
+    let expected_events = events(&mut client, 0).await;
+    let watermark = last_event(&mut client).await;
+    assert_eq!(expected_events.last().unwrap().sequence, watermark);
+    assert!(
+        expected_events
+            .windows(2)
+            .all(|pair| pair[1].sequence == pair[0].sequence + 1)
+    );
+    drop(client);
+    let mut client = bounded(Client::connect(&fixture.paths)).await.unwrap();
+    for (request, receipt) in [
+        (&create, &created),
+        (&first_append, &first_appended),
+        (&rename, &renamed),
+        (&second_append, &second_appended),
+    ] {
+        assert_eq!(&execute(&mut client, request).await, receipt);
+    }
+    assert_eq!(last_event(&mut client).await, watermark);
+
+    let mut conflicting_reuse = rename.clone();
+    if let Command::RenameSession { name, .. } = &mut conflicting_reuse.command {
+        *name = "different payload with the same command ID".into();
+    }
+    conflict(&mut client, conflicting_reuse).await;
+    conflict(&mut client, append(&initial, 0, "stale append")).await;
+    conflict(
+        &mut client,
+        CommandRequest::new(Command::RenameSession {
+            session_id: initial.id,
+            expected_revision: 0,
+            name: "stale title".into(),
+        }),
+    )
+    .await;
+    assert_eq!(events(&mut client, 0).await, expected_events);
+    drop(client);
+    daemon.stop().await;
+
+    let (daemon, mut client) = fixture.start().await;
+    assert_eq!(execute(&mut client, &rename).await, renamed);
+    match ask(
+        &mut client,
+        ClientAction::GetSession {
+            session_id: initial.id,
+        },
+    )
+    .await
+    {
+        ServerResult::Session(actual) => assert_eq!(actual, expected_session),
+        other => panic!("expected saved session, got {other:?}"),
+    }
+    let newest = match ask(
+        &mut client,
+        ClientAction::ReadBranch {
+            branch_id: initial.active_branch,
+            before: None,
+            limit: 1,
+        },
+    )
+    .await
+    {
+        ServerResult::Nodes(nodes) => nodes,
+        other => panic!("expected branch page, got {other:?}"),
+    };
+    let CommandResult::Node {
+        node: expected_newest,
+        ..
+    } = second_appended.result
+    else {
+        panic!("append did not return its node");
+    };
+    assert_eq!(newest, [expected_newest]);
+    let older = match ask(
+        &mut client,
+        ClientAction::ReadBranch {
+            branch_id: initial.active_branch,
+            before: Some(newest[0].id),
+            limit: 1,
+        },
+    )
+    .await
+    {
+        ServerResult::Nodes(nodes) => nodes,
+        other => panic!("expected older branch page, got {other:?}"),
+    };
+    let CommandResult::Node {
+        node: expected_older,
+        ..
+    } = first_appended.result
+    else {
+        panic!("append did not return its node");
+    };
+    assert_eq!(older, [expected_older]);
+    assert_eq!(
+        older[0].payload,
+        NodePayload::Message(Message::text(Role::User, "first line\nλ\u{2028}終\u{2029}"))
+    );
+    assert_eq!(
+        newest[0].payload,
+        NodePayload::Message(Message::text(Role::User, "second message"))
+    );
+    assert_eq!(newest[0].parent, Some(older[0].id));
+    assert_eq!(events(&mut client, 0).await, expected_events);
+    assert!(events(&mut client, watermark).await.is_empty());
+    drop(client);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn restart_recovers_started_tools_and_fences_the_previous_executor() {
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start().await;
+    let initial = session(&execute(&mut client, &fixture.create(None)).await);
+    let started_run = run(&execute(
+        &mut client,
+        &CommandRequest::new(Command::BeginRun {
+            id: RunId::new(),
+            session_id: initial.id,
+            branch_id: initial.active_branch,
+        }),
+    )
+    .await);
+    let lease = started_run.lease();
+    let started_id = ToolInvocationId::new();
+    let prepared_id = ToolInvocationId::new();
+    for (id, name, effect) in [
+        (started_id, "synthetic_write", EffectKind::Mutating),
+        (prepared_id, "synthetic_read", EffectKind::ReadOnly),
+    ] {
+        execute(
+            &mut client,
+            &CommandRequest::new(Command::PrepareTool {
+                lease,
+                id,
+                call_id: id.to_string(),
+                name: name.into(),
+                arguments: serde_json::json!({"fixture": true}),
+                effect,
+            }),
+        )
+        .await;
+    }
+    // This journals dispatch only; no tool or operating-system process is launched.
+    let start = CommandRequest::new(Command::StartTool {
+        lease,
+        id: started_id,
+    });
+    let started_receipt = execute(&mut client, &start).await;
+    let before_restart = last_event(&mut client).await;
+    drop(client);
+    daemon.stop().await;
+
+    let (daemon, mut client) = fixture.start().await;
+    let recovered = events(&mut client, before_restart).await;
+    let recovered_run = recovered
+        .iter()
+        .find_map(|event| match &event.event {
+            Event::RunChanged(run) if run.id == started_run.id => Some(run.clone()),
+            _ => None,
+        })
+        .expect("restart must journal the recovered run");
+    assert_eq!(recovered_run.state, RunState::Blocked);
+    assert_eq!(
+        recovered_run.reason.as_deref(),
+        Some("tool_outcome_unknown")
+    );
+    assert!(recovered_run.epoch > lease.epoch);
+    assert!(recovered.iter().any(|event| matches!(
+        &event.event,
+        Event::ToolChanged(tool) if tool.id == started_id
+            && tool.state == ToolState::OutcomeUnknown && tool.outcome.is_none()
+    )));
+    assert!(!recovered.iter().any(|event| matches!(
+        &event.event, Event::ToolChanged(tool) if tool.id == prepared_id
+    )));
+    let after_recovery = last_event(&mut client).await;
+    assert_eq!(execute(&mut client, &start).await, started_receipt);
+    assert_eq!(last_event(&mut client).await, after_recovery);
+
+    let outcome = ToolOutcome {
+        structured_content: serde_json::Value::Null,
+        content: vec![ContentBlock::text("confirmed by fixture")],
+        is_error: false,
+    };
+    conflict(
+        &mut client,
+        CommandRequest::new(Command::SettleTool {
+            lease,
+            id: started_id,
+            outcome: outcome.clone(),
+        }),
+    )
+    .await;
+    conflict(
+        &mut client,
+        CommandRequest::new(Command::StartTool {
+            lease,
+            id: prepared_id,
+        }),
+    )
+    .await;
+    conflict(
+        &mut client,
+        CommandRequest::new(Command::ResumeRun {
+            run_id: started_run.id,
+            expected_epoch: recovered_run.epoch,
+        }),
+    )
+    .await;
+    assert_eq!(last_event(&mut client).await, after_recovery);
+
+    execute(
+        &mut client,
+        &CommandRequest::new(Command::ReconcileTool {
+            id: started_id,
+            outcome,
+        }),
+    )
+    .await;
+    let resumed = run(&execute(
+        &mut client,
+        &CommandRequest::new(Command::ResumeRun {
+            run_id: started_run.id,
+            expected_epoch: recovered_run.epoch,
+        }),
+    )
+    .await);
+    assert_eq!(resumed.state, RunState::Running);
+    assert!(resumed.epoch > recovered_run.epoch);
+    let prepared_started = execute(
+        &mut client,
+        &CommandRequest::new(Command::StartTool {
+            lease: resumed.lease(),
+            id: prepared_id,
+        }),
+    )
+    .await;
+    assert!(
+        matches!(prepared_started.result, CommandResult::Tool(tool) if tool.state == ToolState::Started)
+    );
+    drop(client);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn unsupported_protocol_is_correlated_and_does_not_execute_the_command() {
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start().await;
+    let create = fixture.create(None);
+    let request_id = CommandId::new();
+    let response = bounded(client.exchange(ClientRequest {
+        version: PROTOCOL_VERSION + 1,
+        request_id,
+        action: ClientAction::Execute(Box::new(create.clone())),
+    }))
+    .await
+    .unwrap();
+    assert_eq!(response.version, PROTOCOL_VERSION);
+    assert_eq!(response.request_id, request_id);
+    assert_eq!(
+        response.result.unwrap_err().code,
+        ErrorCode::VersionMismatch
+    );
+    assert_eq!(last_event(&mut client).await, 0);
+    match ask(&mut client, ClientAction::ListSessions { limit: 10 }).await {
+        ServerResult::Sessions(sessions) => assert!(sessions.is_empty()),
+        other => panic!("expected empty session list, got {other:?}"),
+    }
+
+    let request_id = CommandId::new();
+    assert_ne!(request_id, create.id);
+    let response = bounded(client.exchange(ClientRequest {
+        version: PROTOCOL_VERSION,
+        request_id,
+        action: ClientAction::Execute(Box::new(create.clone())),
+    }))
+    .await
+    .unwrap();
+    assert_eq!(response.request_id, request_id);
+    let ServerResult::Command(receipt) = response.result.unwrap() else {
+        panic!("compatible request did not return a receipt");
+    };
+    assert_eq!(receipt.command_id, create.id);
+    assert_eq!(execute(&mut client, &create).await, *receipt);
+    drop(client);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn client_rejects_incompatible_or_uncorrelated_replies() {
+    for wrong_version in [false, true] {
+        let fixture = Fixture::new();
+        let listener = UnixListener::bind(fixture.paths.socket()).unwrap();
+        let responder = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut frame = Vec::new();
+            stream.read_until(b'\n', &mut frame).await.unwrap();
+            let request: ClientRequest = serde_json::from_slice(&frame).unwrap();
+            let response = ServerResponse {
+                version: if wrong_version {
+                    PROTOCOL_VERSION + 1
+                } else {
+                    PROTOCOL_VERSION
+                },
+                request_id: if wrong_version {
+                    request.request_id
+                } else {
+                    CommandId::new()
+                },
+                result: Ok(ServerResult::Status {
+                    journal_version: JOURNAL_VERSION,
+                    last_event: 0,
+                    daemon_pid: std::process::id(),
+                }),
+            };
+            let mut bytes = serde_json::to_vec(&response).unwrap();
+            bytes.push(b'\n');
+            stream.get_mut().write_all(&bytes).await.unwrap();
+        });
+        let mut client = bounded(Client::connect(&fixture.paths)).await.unwrap();
+        let error = bounded(client.request(ClientAction::Status))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, RuntimeError::State(_)));
+        bounded(responder).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn environment_values_survive_restart_without_entering_journal_or_ipc() {
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start().await;
+    let key = "SYNTHETIC_PRIVATE_TOKEN";
+    let value = "fixture-secret-never-in-journal-8a5e2b";
+    let variables = vec![(OsString::from(key), OsString::from(value))];
+    let environment = EnvironmentStore::open(&fixture.paths.state).unwrap();
+    let id = environment.save(variables.clone()).unwrap();
+    let create = fixture.create(Some(id));
+    let created = execute(&mut client, &create).await;
+    let initial = session(&created);
+    execute(&mut client, &append(&initial, 0, "public test message")).await;
+
+    for action in [
+        ClientAction::Execute(Box::new(create)),
+        ClientAction::Status,
+        ClientAction::GetSession {
+            session_id: initial.id,
+        },
+        ClientAction::ListSessions { limit: 10 },
+        ClientAction::ReadBranch {
+            branch_id: initial.active_branch,
+            before: None,
+            limit: 10,
+        },
+        ClientAction::ReadEvents {
+            after: 0,
+            limit: 100,
+        },
+    ] {
+        // Inspect actual wire bytes, including unknown fields a typed client might discard.
+        let serialized = raw_reply(&fixture.paths, action).await;
+        assert!(!serialized.contains(key));
+        assert!(!serialized.contains(value));
+    }
+    let receipt = serde_json::to_string(&created).unwrap();
+    assert!(receipt.contains(&id.to_string()));
+    assert!(!receipt.contains(key));
+    assert!(!receipt.contains(value));
+
+    // Check persisted database and any live WAL, not just the query projection.
+    let database = fixture.paths.database();
+    let metadata = fs::metadata(&database).unwrap();
+    assert!(metadata.is_file() && metadata.len() > 0);
+    let database_name = database.file_name().unwrap().to_str().unwrap();
+    let mut scanned_files = 0;
+    for entry in fs::read_dir(&fixture.paths.state).unwrap() {
+        let entry = entry.unwrap();
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(database_name)
+        {
+            scanned_files += 1;
+            let bytes = fs::read(entry.path()).unwrap();
+            for marker in [key, value] {
+                assert!(
+                    !bytes
+                        .windows(marker.len())
+                        .any(|window| window == marker.as_bytes())
+                );
+            }
+        }
+    }
+    assert!(scanned_files > 0);
+    drop(client);
+    daemon.stop().await;
+    drop(environment);
+
+    let (daemon, mut client) = fixture.start().await;
+    let ServerResult::Session(restored) = ask(
+        &mut client,
+        ClientAction::GetSession {
+            session_id: initial.id,
+        },
+    )
+    .await
+    else {
+        panic!("session disappeared on restart");
+    };
+    assert_eq!(restored.environment, Some(id));
+    assert_eq!(
+        EnvironmentStore::open(&fixture.paths.state)
+            .unwrap()
+            .load(id)
+            .unwrap(),
+        variables
+    );
+    let serialized = raw_reply(
+        &fixture.paths,
+        ClientAction::ReadEvents {
+            after: 0,
+            limit: 100,
+        },
+    )
+    .await;
+    assert!(!serialized.contains(key));
+    assert!(!serialized.contains(value));
+    drop(client);
+    daemon.stop().await;
+}

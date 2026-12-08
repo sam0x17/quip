@@ -1,0 +1,284 @@
+use super::{Cancellation, ToolContext, ToolLimits};
+use crate::{ToolError, ToolResult};
+use quip_types::ContentBlock;
+use serde_json::Value;
+use std::{
+    collections::VecDeque,
+    fs::File,
+    io::{Seek, Write},
+    path::{Path, PathBuf},
+};
+
+pub(crate) fn check_cancelled(cancellation: &Cancellation) -> Result<(), ToolError> {
+    if cancellation.is_cancelled() {
+        Err(ToolError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) fn resolve_path(context: &ToolContext, path: &str) -> Result<PathBuf, ToolError> {
+    let path = path.strip_prefix('@').unwrap_or(path);
+    if path.is_empty() || path.contains('\0') {
+        return Err(ToolError::Invalid(
+            "path must be nonempty and contain no NUL".into(),
+        ));
+    }
+    if path == "~" || path.starts_with("~/") {
+        let home = context
+            .environment
+            .iter()
+            .find(|(key, _)| key == "HOME")
+            .map(|(_, value)| PathBuf::from(value))
+            .ok_or_else(|| {
+                ToolError::Invalid("HOME is missing from this chat's environment".into())
+            })?;
+        let home = if home.is_absolute() {
+            home
+        } else {
+            context.cwd.join(home)
+        };
+        return Ok(if path == "~" {
+            home
+        } else {
+            home.join(&path[2..])
+        });
+    }
+    let path = Path::new(path);
+    Ok(if path.is_absolute() {
+        path.into()
+    } else {
+        context.cwd.join(path)
+    })
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum DisplayMode {
+    Head,
+    Tail,
+}
+
+/// Raw output is spooled to a private file; only a bounded display window is retained in RAM.
+pub(crate) struct OutputCapture {
+    file: File,
+    display: VecDeque<u8>,
+    mode: DisplayMode,
+    limits: ToolLimits,
+    bytes: u64,
+    limited: bool,
+    utf8: Utf8Validation,
+}
+
+impl OutputCapture {
+    pub(crate) fn new(limits: &ToolLimits, mode: DisplayMode) -> Result<Self, ToolError> {
+        Ok(Self {
+            file: tempfile::tempfile()?,
+            display: VecDeque::new(),
+            mode,
+            limits: limits.clone(),
+            bytes: 0,
+            limited: false,
+            utf8: Utf8Validation::default(),
+        })
+    }
+
+    /// Returns false once the full capture limit is reached. The caller must stop producing output.
+    pub(crate) fn push(&mut self, bytes: &[u8]) -> Result<bool, ToolError> {
+        let remaining = self.limits.max_artifact_bytes.saturating_sub(self.bytes);
+        let count = bytes
+            .len()
+            .min(usize::try_from(remaining).unwrap_or(usize::MAX));
+        let kept = &bytes[..count];
+        self.file.write_all(kept)?;
+        self.utf8.push(kept);
+        self.bytes += count as u64;
+        match self.mode {
+            DisplayMode::Head => {
+                let remaining = self
+                    .limits
+                    .max_inline_bytes
+                    .saturating_sub(self.display.len());
+                self.display.extend(kept.iter().take(remaining).copied());
+            }
+            DisplayMode::Tail => {
+                if kept.len() >= self.limits.max_inline_bytes {
+                    self.display.clear();
+                    self.display.extend(
+                        kept[kept.len() - self.limits.max_inline_bytes..]
+                            .iter()
+                            .copied(),
+                    );
+                } else {
+                    let remove = self
+                        .display
+                        .len()
+                        .saturating_add(kept.len())
+                        .saturating_sub(self.limits.max_inline_bytes);
+                    self.display.drain(..remove);
+                    self.display.extend(kept.iter().copied());
+                }
+            }
+        }
+        self.limited |= count < bytes.len();
+        Ok(!self.limited)
+    }
+
+    pub(crate) fn captured_bytes(&self) -> u64 {
+        self.bytes
+    }
+    pub(crate) fn is_limited(&self) -> bool {
+        self.limited
+    }
+
+    pub(crate) fn finish(
+        mut self,
+        context: &ToolContext,
+        mut structured_content: Value,
+        is_error: bool,
+    ) -> Result<ToolResult, ToolError> {
+        let display: Vec<u8> = self.display.into_iter().collect();
+        let invalid_utf8 = self.utf8.invalid || !self.utf8.pending.is_empty();
+        let mut visible = display.as_slice();
+        if !invalid_utf8 {
+            match self.mode {
+                DisplayMode::Head => {
+                    if let Err(error) = std::str::from_utf8(visible) {
+                        visible = &visible[..error.valid_up_to()];
+                    }
+                }
+                DisplayMode::Tail => {
+                    while visible.first().is_some_and(|byte| byte & 0xc0 == 0x80) {
+                        visible = &visible[1..];
+                    }
+                }
+            }
+        }
+        let mut text = String::from_utf8_lossy(visible).into_owned();
+        let line_count = text.lines().count();
+        if line_count > self.limits.max_inline_lines {
+            match self.mode {
+                DisplayMode::Head => {
+                    if let Some((boundary, _)) = text
+                        .match_indices('\n')
+                        .nth(self.limits.max_inline_lines - 1)
+                    {
+                        text.truncate(boundary + 1);
+                    }
+                }
+                DisplayMode::Tail => {
+                    let skip = line_count - self.limits.max_inline_lines;
+                    if let Some((boundary, _)) = text.match_indices('\n').nth(skip - 1) {
+                        text = text[boundary + 1..].to_owned();
+                    }
+                }
+            }
+        }
+        let shortened_bytes = text.len() > self.limits.max_inline_bytes;
+        if shortened_bytes {
+            match self.mode {
+                DisplayMode::Head => {
+                    let mut boundary = self.limits.max_inline_bytes;
+                    while !text.is_char_boundary(boundary) {
+                        boundary -= 1;
+                    }
+                    text.truncate(boundary);
+                }
+                DisplayMode::Tail => {
+                    let mut start = text.len() - self.limits.max_inline_bytes;
+                    while !text.is_char_boundary(start) {
+                        start += 1;
+                    }
+                    text = text[start..].to_owned();
+                }
+            }
+        }
+        let truncated = self.bytes > display.len() as u64
+            || line_count > self.limits.max_inline_lines
+            || shortened_bytes
+            || self.limited;
+        let full_output = if truncated || invalid_utf8 {
+            self.file.rewind()?;
+            Some(context.artifacts.store(
+                "application/octet-stream",
+                &mut self.file,
+                self.limits.max_artifact_bytes,
+            )?)
+        } else {
+            None
+        };
+        let display_bytes = text.len();
+        let display_lines = text.lines().count();
+        let complete_lines = if truncated {
+            text.bytes().filter(|&byte| byte == b'\n').count()
+        } else {
+            display_lines
+        };
+        let mut content = vec![ContentBlock::text(text)];
+        if let Some(reference) = &full_output {
+            content.push(ContentBlock::Resource {
+                source: reference.clone(),
+                description: "Full captured raw output; use read with this blob reference and offset/limit for additional text lines.".into(),
+            });
+        }
+        if !structured_content.is_object() {
+            structured_content = serde_json::json!({});
+        }
+        structured_content["captured_bytes"] = self.bytes.into();
+        structured_content["display_truncated"] = truncated.into();
+        structured_content["output_limit"] = self.limited.into();
+        structured_content["invalid_utf8"] = invalid_utf8.into();
+        structured_content["display_bytes"] = display_bytes.into();
+        structured_content["display_lines"] = display_lines.into();
+        structured_content["display_complete_lines"] = complete_lines.into();
+        Ok(ToolResult {
+            content,
+            is_error: is_error || self.limited,
+            full_output,
+            structured_content,
+        })
+    }
+}
+
+#[derive(Default)]
+struct Utf8Validation {
+    pending: Vec<u8>,
+    invalid: bool,
+}
+
+impl Utf8Validation {
+    fn push(&mut self, mut bytes: &[u8]) {
+        if self.invalid {
+            return;
+        }
+        if !self.pending.is_empty() {
+            let width = match self.pending[0] {
+                0xc2..=0xdf => 2,
+                0xe0..=0xef => 3,
+                0xf0..=0xf4 => 4,
+                _ => {
+                    self.invalid = true;
+                    return;
+                }
+            };
+            let count = (width - self.pending.len()).min(bytes.len());
+            self.pending.extend_from_slice(&bytes[..count]);
+            bytes = &bytes[count..];
+            if self.pending.len() < width {
+                return;
+            }
+            if std::str::from_utf8(&self.pending).is_err() {
+                self.invalid = true;
+                return;
+            }
+            self.pending.clear();
+        }
+        if let Err(error) = std::str::from_utf8(bytes) {
+            if error.error_len().is_some() {
+                self.invalid = true;
+            } else {
+                self.pending
+                    .extend_from_slice(&bytes[error.valid_up_to()..]);
+            }
+        }
+    }
+}

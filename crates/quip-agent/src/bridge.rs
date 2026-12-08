@@ -1,0 +1,607 @@
+//! Adapters between persisted context, provider requests, and tool artifacts.
+//!
+//! No model call or tool dispatch occurs here. Projection issues are execution
+//! blockers; a caller must resolve them before constructing a provider request.
+
+use crate::{
+    compaction::{SummaryFailure, SummaryFinish, SummaryProvider, SummaryRequest, SummaryResponse},
+    context::NativeProjection,
+};
+use quip_models::{
+    AssistantResponse, CompletionRequest, ErrorKind, FinishReason, ImageSource, ModelError,
+    OpenAiProvider, RequestMessage, ToolCall, UserContent, catalog::ReasoningLevel,
+};
+use quip_store::BlobStore;
+use quip_tools::{ToolError, ToolResult, native::ArtifactSink};
+use quip_types::{
+    BlobRef, ContentBlock, MAX_SKILL_BODY_BYTES, MAX_TEXT_BLOB_PREVIEW_BYTES, Message, Role,
+    TextBlobKind, ToolOutcome,
+};
+use std::{io::Read, sync::Arc};
+
+#[derive(Debug, thiserror::Error)]
+pub enum BridgeError {
+    #[error("context has {0} unresolved projection issues")]
+    UnresolvedContext(usize),
+    #[error("context is not valid for this request: {0}")]
+    Invalid(&'static str),
+    #[error("request exceeds the {0} limit")]
+    Limit(&'static str),
+    #[error(transparent)]
+    Blob(#[from] quip_store::StoreError),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+/// Request construction has a separate memory bound from the model's token
+/// window. The provider applies its own encoded-wire limits afterward.
+#[derive(Clone, Debug)]
+pub struct RequestOptions {
+    pub reasoning: Option<ReasoningLevel>,
+    pub max_output_tokens: Option<u32>,
+    /// Generic endpoints can explicitly exclude reasoning history while the
+    /// complete historical message remains in storage.
+    pub replay_thinking: bool,
+    pub max_messages: usize,
+    pub max_text_bytes: usize,
+    pub max_image_bytes: usize,
+    pub max_total_image_bytes: usize,
+    pub max_images: usize,
+}
+
+impl Default for RequestOptions {
+    fn default() -> Self {
+        Self {
+            reasoning: Some(ReasoningLevel::High),
+            max_output_tokens: Some(32_768),
+            replay_thinking: true,
+            max_messages: 100_000,
+            max_text_bytes: 32 * 1024 * 1024,
+            max_image_bytes: 16 * 1024 * 1024,
+            max_total_image_bytes: 32 * 1024 * 1024,
+            max_images: 16,
+        }
+    }
+}
+
+pub fn prepare_request(
+    projection: &NativeProjection,
+    blobs: &BlobStore,
+    options: &RequestOptions,
+) -> Result<CompletionRequest, BridgeError> {
+    if !projection.issues.is_empty() {
+        return Err(BridgeError::UnresolvedContext(projection.issues.len()));
+    }
+    if projection.messages.len() >= options.max_messages {
+        return Err(BridgeError::Limit("message count"));
+    }
+    let mut budget = Budget {
+        text: options.max_text_bytes,
+        images: options.max_images,
+        image_bytes: options.max_total_image_bytes,
+    };
+    // Charge each existing string before allocating the combined prompt.
+    budget.text(projection.system.content.len())?;
+    for (_, text) in &projection.system.sections {
+        budget.text(text.len().saturating_add(2))?;
+    }
+    let prompt = projection.system.render_prompt();
+    budget.text(
+        projection
+            .messages
+            .len()
+            .saturating_add(1)
+            .saturating_mul(128),
+    )?;
+    let mut messages = Vec::with_capacity(projection.messages.len() + 1);
+    if !prompt.is_empty() {
+        messages.push(RequestMessage::system(prompt));
+    }
+    for message in &projection.messages {
+        let mut text = String::new();
+        let mut thinking = String::new();
+        let mut tool_text_seen = false;
+        let mut thinking_seen = false;
+        let mut calls = Vec::new();
+        let mut images = Vec::new();
+        let mut user_content = Vec::new();
+        for block in &message.content {
+            budget.text(64)?;
+            match block {
+                ContentBlock::Text { text: value } => {
+                    budget.text(value.len())?;
+                    if message.role == Role::User {
+                        user_content.push(UserContent::Text(value.clone()));
+                    } else {
+                        if message.role == Role::Tool {
+                            join_boundary(&mut text, &mut tool_text_seen, &mut budget)?;
+                        }
+                        text.push_str(value);
+                    }
+                }
+                ContentBlock::Thinking { text: value } => {
+                    if message.role != Role::Assistant {
+                        return Err(BridgeError::Invalid("reasoning requires an assistant role"));
+                    }
+                    if options.replay_thinking {
+                        budget.text(value.len())?;
+                        join_boundary(&mut thinking, &mut thinking_seen, &mut budget)?;
+                        thinking.push_str(value);
+                    }
+                }
+                ContentBlock::TextBlob {
+                    source,
+                    preview,
+                    kind,
+                } => {
+                    if preview.len() > MAX_TEXT_BLOB_PREVIEW_BYTES {
+                        return Err(BridgeError::Limit("text blob preview byte"));
+                    }
+                    if *kind == TextBlobKind::Thinking {
+                        if message.role != Role::Assistant {
+                            return Err(BridgeError::Invalid(
+                                "reasoning requires an assistant role",
+                            ));
+                        }
+                        if !options.replay_thinking {
+                            continue;
+                        }
+                    }
+                    let body = load_text(source, "text/plain", None, blobs, &mut budget)?;
+                    if *kind == TextBlobKind::Thinking {
+                        join_boundary(&mut thinking, &mut thinking_seen, &mut budget)?;
+                        thinking.push_str(&body);
+                    } else if message.role == Role::User {
+                        user_content.push(UserContent::Text(body));
+                    } else {
+                        if message.role == Role::Tool {
+                            join_boundary(&mut text, &mut tool_text_seen, &mut budget)?;
+                        }
+                        text.push_str(&body);
+                    }
+                }
+                ContentBlock::Skill {
+                    name,
+                    source_path,
+                    source,
+                } => {
+                    if message.role != Role::Tool {
+                        return Err(BridgeError::Invalid(
+                            "loaded skills require a tool result role",
+                        ));
+                    }
+                    budget.text(
+                        name.len()
+                            .saturating_add(source_path.len())
+                            .saturating_add(source.sha256.len())
+                            .saturating_add(64),
+                    )?;
+                    let body = load_text(
+                        source,
+                        "text/markdown",
+                        Some(MAX_SKILL_BODY_BYTES),
+                        blobs,
+                        &mut budget,
+                    )?;
+                    join_boundary(&mut text, &mut tool_text_seen, &mut budget)?;
+                    text.push_str(&format!(
+                        "Loaded skill: {name}\nSource: {source_path}\nRevision: {}\n\n",
+                        source.sha256
+                    ));
+                    text.push_str(&body);
+                }
+                ContentBlock::ToolCall {
+                    call_id,
+                    name,
+                    arguments,
+                } => {
+                    if message.role != Role::Assistant || !arguments.is_object() {
+                        return Err(BridgeError::Invalid(
+                            "tool calls require assistant role and object arguments",
+                        ));
+                    }
+                    // Bound before cloning the caller's JSON value.
+                    charge_json(arguments, &mut budget)?;
+                    budget.text(call_id.len().saturating_add(name.len()))?;
+                    calls.push(ToolCall {
+                        id: call_id.clone(),
+                        name: name.clone(),
+                        arguments: arguments.clone(),
+                    });
+                }
+                ContentBlock::Image { source } => {
+                    if !matches!(message.role, Role::User | Role::Tool) {
+                        return Err(BridgeError::Invalid("images require user or tool role"));
+                    }
+                    let image = load_image(source, blobs, options, &mut budget)?;
+                    if message.role == Role::User {
+                        user_content.push(UserContent::Image(image));
+                    } else {
+                        images.push(image);
+                    }
+                }
+                ContentBlock::Resource {
+                    source,
+                    description,
+                } => {
+                    let reference = resource_text(source, description, &mut budget)?;
+                    if message.role == Role::User {
+                        user_content.push(UserContent::Text(reference));
+                    } else {
+                        if message.role == Role::Tool {
+                            join_boundary(&mut text, &mut tool_text_seen, &mut budget)?;
+                        }
+                        text.push_str(&reference);
+                    }
+                }
+            }
+        }
+        messages.push(match message.role {
+            Role::System => {
+                return Err(BridgeError::Invalid(
+                    "system messages must be projected into system state",
+                ));
+            }
+            Role::User => RequestMessage::User {
+                content: user_content,
+            },
+            Role::Assistant => RequestMessage::Assistant {
+                text,
+                thinking: (!thinking.is_empty()).then_some(thinking),
+                tool_calls: calls,
+            },
+            Role::Tool => {
+                let call_id = message
+                    .tool_call_id
+                    .as_ref()
+                    .filter(|value| !value.is_empty())
+                    .ok_or(BridgeError::Invalid(
+                        "tool result needs its original call ID",
+                    ))?;
+                budget.text(call_id.len())?;
+                RequestMessage::Tool {
+                    call_id: call_id.clone(),
+                    content: text,
+                    images,
+                }
+            }
+        });
+    }
+    for definition in &projection.system.tools {
+        budget.text(96)?;
+        budget.text(
+            definition
+                .name
+                .len()
+                .saturating_add(definition.description.len()),
+        )?;
+        charge_json(&definition.parameters, &mut budget)?;
+    }
+    Ok(CompletionRequest {
+        messages,
+        tools: projection.system.tools.clone(),
+        reasoning: options.reasoning,
+        sampling: None,
+        max_output_tokens: options.max_output_tokens,
+    })
+}
+
+/// Only complete provider output can become an executable assistant message.
+pub fn assistant_message(
+    response: AssistantResponse,
+    model: String,
+) -> Result<Message, BridgeError> {
+    if !matches!(
+        response.finish_reason,
+        FinishReason::Stop | FinishReason::ToolCalls
+    ) {
+        return Err(BridgeError::Invalid(
+            "provider response did not finish successfully",
+        ));
+    }
+    if (response.finish_reason == FinishReason::ToolCalls) != !response.tool_calls.is_empty() {
+        return Err(BridgeError::Invalid(
+            "provider finish reason disagrees with its tool calls",
+        ));
+    }
+    if response.text.is_empty() && response.tool_calls.is_empty() {
+        return Err(BridgeError::Invalid(
+            "provider returned no answer or tool calls",
+        ));
+    }
+    let mut call_ids = std::collections::BTreeSet::new();
+    let mut content = Vec::new();
+    if !response.thinking.is_empty() {
+        content.push(ContentBlock::Thinking {
+            text: response.thinking,
+        });
+    }
+    if !response.text.is_empty() {
+        content.push(ContentBlock::text(response.text));
+    }
+    for call in response.tool_calls {
+        if call.id.is_empty()
+            || call.name.is_empty()
+            || !call.arguments.is_object()
+            || !call_ids.insert(call.id.clone())
+        {
+            return Err(BridgeError::Invalid("provider tool call is incomplete"));
+        }
+        content.push(ContentBlock::ToolCall {
+            call_id: call.id,
+            name: call.name,
+            arguments: call.arguments,
+        });
+    }
+    Ok(Message {
+        role: Role::Assistant,
+        content,
+        tool_call_id: None,
+        model: Some(model),
+        usage: Some(response.usage),
+    })
+}
+
+/// Runtime metadata remains separate from the model-visible outcome. Any full
+/// output reference must survive even if an extension omitted its Resource block.
+pub fn tool_outcome(mut result: ToolResult) -> ToolOutcome {
+    if let Some(reference) = result.full_output
+        && !result.content.iter().any(
+            |block| matches!(block, ContentBlock::Resource { source, .. } if source == &reference),
+        )
+    {
+        result.content.push(ContentBlock::Resource {
+            source: reference,
+            description: "Full tool output".into(),
+        });
+    }
+    ToolOutcome {
+        content: result.content,
+        is_error: result.is_error,
+        structured_content: result.structured_content,
+    }
+}
+
+pub fn tool_message(call_id: String, outcome: &ToolOutcome) -> Message {
+    let mut content = Vec::new();
+    if outcome.is_error {
+        content.push(ContentBlock::text("Tool reported an error:"));
+    }
+    content.extend(outcome.content.clone());
+    Message {
+        role: Role::Tool,
+        content,
+        tool_call_id: Some(call_id),
+        model: None,
+        usage: None,
+    }
+}
+
+pub struct StoredArtifacts(pub Arc<BlobStore>);
+
+/// Compaction uses the same transport as normal inference. Admission remains
+/// the runtime caller's responsibility; dropping preparation drops this stream.
+pub struct OpenAiSummarizer<'a>(pub &'a OpenAiProvider);
+
+impl SummaryProvider for OpenAiSummarizer<'_> {
+    async fn summarize(
+        &mut self,
+        request: SummaryRequest<'_>,
+    ) -> Result<SummaryResponse, SummaryFailure> {
+        if !request.tools.is_empty() {
+            return Err(SummaryFailure::InvalidRequest(
+                "summaries cannot declare tools".into(),
+            ));
+        }
+        let max_output_tokens = u32::try_from(request.max_output_tokens).map_err(|_| {
+            SummaryFailure::InvalidRequest("summary output exceeds provider range".into())
+        })?;
+        let request = CompletionRequest {
+            messages: vec![
+                RequestMessage::system(request.system_prompt),
+                RequestMessage::user(format!("Previous summary:\n{}", request.previous_summary)),
+                RequestMessage::user(format!(
+                    "Transcript segment:\n{}",
+                    request.transcript_segment
+                )),
+            ],
+            tools: Vec::new(),
+            reasoning: self
+                .0
+                .profile()
+                .qwen_reasoning
+                .then_some(ReasoningLevel::Off),
+            sampling: None,
+            max_output_tokens: Some(max_output_tokens),
+        };
+        let mut stream = self.0.stream(request).await.map_err(summary_failure)?;
+        loop {
+            match stream.next_event().await {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(error) => {
+                    if !stream.partial().tool_calls.is_empty() {
+                        return Err(SummaryFailure::InvalidRequest(
+                            "summary attempted a tool call".into(),
+                        ));
+                    }
+                    if error.kind == ErrorKind::Truncated
+                        && stream.partial().finish_reason == Some(FinishReason::Length)
+                    {
+                        return Ok(SummaryResponse {
+                            finish: SummaryFinish::Length,
+                            content: Vec::new(),
+                        });
+                    }
+                    return Err(summary_failure(error));
+                }
+            }
+        }
+        let response = stream.into_result().map_err(summary_failure)?;
+        if !response.tool_calls.is_empty() {
+            return Err(SummaryFailure::InvalidRequest(
+                "summary attempted a tool call".into(),
+            ));
+        }
+        Ok(SummaryResponse::text(response.text))
+    }
+}
+
+fn summary_failure(error: ModelError) -> SummaryFailure {
+    match error.kind {
+        ErrorKind::ContextOverflow | ErrorKind::MemoryAdmission => {
+            SummaryFailure::Capacity(error.message)
+        }
+        ErrorKind::Transport | ErrorKind::RateLimited => SummaryFailure::Transport(error.message),
+        ErrorKind::Authentication => SummaryFailure::Authentication(error.message),
+        ErrorKind::InvalidRequest | ErrorKind::LimitExceeded => {
+            SummaryFailure::InvalidRequest(error.message)
+        }
+        ErrorKind::Cancelled => SummaryFailure::Cancelled,
+        _ => SummaryFailure::Backend(error.message),
+    }
+}
+
+impl ArtifactSink for StoredArtifacts {
+    fn store(
+        &self,
+        media_type: &str,
+        reader: &mut dyn Read,
+        max_bytes: u64,
+    ) -> Result<BlobRef, ToolError> {
+        self.0
+            .put(reader, media_type, max_bytes)
+            .map_err(|error| ToolError::Artifact(error.to_string()))
+    }
+    fn open(&self, reference: &BlobRef) -> Result<Box<dyn Read + Send>, ToolError> {
+        self.0
+            .open_reader(reference)
+            .map(|reader| Box::new(reader) as Box<dyn Read + Send>)
+            .map_err(|error| ToolError::Artifact(error.to_string()))
+    }
+}
+
+struct Budget {
+    text: usize,
+    images: usize,
+    image_bytes: usize,
+}
+
+fn join_boundary(
+    text: &mut String,
+    seen: &mut bool,
+    budget: &mut Budget,
+) -> Result<(), BridgeError> {
+    if *seen {
+        budget.text(1)?;
+        text.push('\n');
+    }
+    *seen = true;
+    Ok(())
+}
+impl Budget {
+    fn text(&mut self, length: usize) -> Result<(), BridgeError> {
+        self.text = self
+            .text
+            .checked_sub(length)
+            .ok_or(BridgeError::Limit("text byte"))?;
+        Ok(())
+    }
+}
+
+fn charge_json(value: &impl serde::Serialize, budget: &mut Budget) -> Result<(), BridgeError> {
+    struct Counter<'a>(&'a mut Budget);
+    impl std::io::Write for Counter<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.text(bytes.len()).map_err(std::io::Error::other)?;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    serde_json::to_writer(Counter(budget), value).map_err(|_| BridgeError::Limit("text byte"))
+}
+
+fn resource_text(
+    source: &BlobRef,
+    description: &str,
+    budget: &mut Budget,
+) -> Result<String, BridgeError> {
+    budget.text(description.len().saturating_add(80))?;
+    charge_json(source, budget)?;
+    let reference = serde_json::to_string(source)
+        .map_err(|_| BridgeError::Invalid("invalid blob reference"))?;
+    Ok(format!(
+        "\nStored content: {description}\nRetrieve with the read tool using blob={reference}\n"
+    ))
+}
+
+fn load_text(
+    source: &BlobRef,
+    media_type: &str,
+    maximum: Option<usize>,
+    blobs: &BlobStore,
+    budget: &mut Budget,
+) -> Result<String, BridgeError> {
+    if source.media_type != media_type {
+        return Err(BridgeError::Invalid("text blob media type is unsupported"));
+    }
+    let length =
+        usize::try_from(source.byte_length).map_err(|_| BridgeError::Limit("text byte"))?;
+    if maximum.is_some_and(|maximum| length > maximum) {
+        return Err(BridgeError::Limit("skill body byte"));
+    }
+    // Charge the complete body before verification or allocation. The display
+    // preview is never a substitute for missing or oversized context.
+    budget.text(length)?;
+    let mut reader = blobs.open_reader(source)?;
+    let mut bytes = vec![0; length];
+    reader.read_exact(&mut bytes)?;
+    let mut extra = [0; 1];
+    if reader.read(&mut extra)? != 0 {
+        return Err(BridgeError::Invalid(
+            "text blob size changed after verification",
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| BridgeError::Invalid("text blob is not valid UTF-8"))
+}
+
+fn load_image(
+    source: &BlobRef,
+    blobs: &BlobStore,
+    options: &RequestOptions,
+    budget: &mut Budget,
+) -> Result<ImageSource, BridgeError> {
+    if !matches!(
+        source.media_type.as_str(),
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+    ) || source.byte_length == 0
+    {
+        return Err(BridgeError::Invalid("image type or length is unsupported"));
+    }
+    let length =
+        usize::try_from(source.byte_length).map_err(|_| BridgeError::Limit("image byte"))?;
+    if length > options.max_image_bytes || budget.images == 0 {
+        return Err(BridgeError::Limit("image byte/count"));
+    }
+    budget.image_bytes = budget
+        .image_bytes
+        .checked_sub(length)
+        .ok_or(BridgeError::Limit("total image byte"))?;
+    budget.images -= 1;
+    let mut reader = blobs
+        .open_reader(source)?
+        .take(source.byte_length.saturating_add(1));
+    let mut bytes = Vec::with_capacity(length);
+    reader.read_to_end(&mut bytes)?;
+    if bytes.len() != length {
+        return Err(BridgeError::Invalid(
+            "image size changed after verification",
+        ));
+    }
+    Ok(ImageSource::Inline {
+        media_type: source.media_type.clone(),
+        bytes,
+    })
+}

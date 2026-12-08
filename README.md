@@ -1,4 +1,4 @@
-# strapon
+# Quip
 
 A local coding agent written in Rust, with a Pi-inspired terminal interface and daemon-owned sessions.
 
@@ -9,12 +9,12 @@ The development build connects to an existing Qwen-compatible endpoint. Run the 
 With the development daemon already running:
 
 ```sh
-strapon                         # New interactive chat in this directory
-strapon resume                  # Cross-project session picker
-strapon resume SESSION_ID       # Attach to a saved or running chat
-strapon continue                # Most recent root chat in this directory
-strapon --print 'Inspect the failing tests'
-strapon --json 'Inspect the failing tests'
+quip                         # New interactive chat in this directory
+quip resume                  # Cross-project session picker
+quip resume SESSION_ID       # Attach to a saved or running chat
+quip continue                # Most recent root chat in this directory
+quip --print 'Inspect the failing tests'
+quip --json 'Inspect the failing tests'
 ```
 
 Use the built binary's path if it is not on `PATH`. See the development instructions for building, configuring settings, installing the user service, and using terminal and print modes. [Development instructions](docs/development.md)

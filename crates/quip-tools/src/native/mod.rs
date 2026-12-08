@@ -1,0 +1,259 @@
+mod common;
+mod files;
+mod gate;
+mod search;
+mod shell;
+
+pub(crate) use common::*;
+pub(crate) use gate::encode_exec_gate;
+pub use gate::{MAX_EXEC_GATE_BYTES, exec_shell_gate};
+
+use crate::{ToolError, ToolResult};
+use quip_types::{BlobRef, ProcessIdentity, ToolDefinition};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use std::{
+    ffi::OsString,
+    future::Future,
+    io::Read,
+    path::PathBuf,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+pub use tokio_util::sync::CancellationToken as Cancellation;
+
+/// Storage is supplied by the runtime; native tools never own a session journal.
+pub trait ArtifactSink: Send + Sync {
+    fn store(
+        &self,
+        media_type: &str,
+        reader: &mut dyn Read,
+        max_bytes: u64,
+    ) -> Result<BlobRef, ToolError>;
+
+    /// Verify the reference's length/digest before returning its bytes.
+    fn open(&self, reference: &BlobRef) -> Result<Box<dyn Read + Send>, ToolError>;
+}
+
+pub type ObserverFuture<'a> = Pin<Box<dyn Future<Output = Result<(), ToolError>> + Send + 'a>>;
+
+/// Called after spawn, while the execution still owns and can stop its process.
+/// The caller must durably record StartTool before invoking NativeTools::execute.
+pub trait ProcessObserver: Send + Sync {
+    fn spawned(&self, process: ProcessIdentity) -> ObserverFuture<'_>;
+}
+
+#[derive(Clone, Debug)]
+pub struct ToolLimits {
+    pub max_inline_bytes: usize,
+    pub max_inline_lines: usize,
+    pub max_artifact_bytes: u64,
+    pub max_file_bytes: u64,
+    pub max_search_entries: usize,
+    pub max_search_bytes: u64,
+    pub max_search_path_bytes: usize,
+    pub max_line_bytes: usize,
+    pub max_execution_time: Duration,
+}
+
+impl Default for ToolLimits {
+    fn default() -> Self {
+        Self {
+            max_inline_bytes: 50 * 1024,
+            max_inline_lines: 2000,
+            max_artifact_bytes: 64 * 1024 * 1024,
+            max_file_bytes: 64 * 1024 * 1024,
+            max_search_entries: 100_000,
+            max_search_bytes: 512 * 1024 * 1024,
+            max_search_path_bytes: 16 * 1024 * 1024,
+            max_line_bytes: 1024 * 1024,
+            max_execution_time: Duration::from_secs(120),
+        }
+    }
+}
+
+impl ToolLimits {
+    pub fn validate(&self) -> Result<(), ToolError> {
+        if !(128..=128 * 1024).contains(&self.max_inline_bytes)
+            || !(1..=10_000).contains(&self.max_inline_lines)
+            || self.max_artifact_bytes < self.max_inline_bytes as u64
+            || self.max_file_bytes == 0
+            || self.max_search_entries == 0
+            || self.max_search_bytes == 0
+            || self.max_search_path_bytes == 0
+            || self.max_line_bytes == 0
+            || self.max_execution_time.is_zero()
+        {
+            return Err(ToolError::Invalid("invalid tool resource limits".into()));
+        }
+        Ok(())
+    }
+}
+
+/// Environment values may contain credentials, so this type deliberately has no Debug.
+#[derive(Clone)]
+pub struct ToolContext {
+    pub cwd: PathBuf,
+    pub shell: PathBuf,
+    /// The installed quip executable or a helper implementing `__exec-gate`.
+    pub exec_helper: PathBuf,
+    pub environment: Vec<(OsString, OsString)>,
+    pub limits: ToolLimits,
+    pub artifacts: Arc<dyn ArtifactSink>,
+    pub process_observer: Arc<dyn ProcessObserver>,
+}
+
+impl ToolContext {
+    pub fn validate(&self) -> Result<(), ToolError> {
+        self.limits.validate()?;
+        if !self.cwd.is_absolute() || !self.cwd.is_dir() {
+            return Err(ToolError::Invalid(
+                "working directory must be an existing absolute directory".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Reuse one instance across sessions to serialize native file replacements.
+#[derive(Default)]
+pub struct NativeTools {
+    file_mutations: Mutex<()>,
+}
+
+impl NativeTools {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn definitions(&self) -> Vec<ToolDefinition> {
+        definitions()
+    }
+
+    /// No implicit retries or journal writes occur here. A caller cancelling this
+    /// future must preserve its already-recorded invocation until reconciled.
+    pub async fn execute(
+        &self,
+        name: &str,
+        arguments: Value,
+        context: &ToolContext,
+        cancellation: Cancellation,
+    ) -> Result<ToolResult, ToolError> {
+        context.validate()?;
+        check_cancelled(&cancellation)?;
+        match name {
+            "read" => files::read(parse(arguments)?, context, &cancellation),
+            "write" | "edit" => {
+                let _guard = self.file_mutations.lock().map_err(|_| {
+                    ToolError::Uncertain("native file mutation lock was poisoned".into())
+                })?;
+                check_cancelled(&cancellation)?;
+                if name == "write" {
+                    files::write(parse(arguments)?, context, &cancellation)
+                } else {
+                    files::edit(
+                        parse(normalize_edit_arguments(arguments))?,
+                        context,
+                        &cancellation,
+                    )
+                }
+            }
+            "bash" => shell::bash(parse(arguments)?, context, cancellation).await,
+            "grep" => search::grep(parse(arguments)?, context, &cancellation),
+            "find" => search::find(parse(arguments)?, context, &cancellation),
+            "ls" => search::ls(parse(arguments)?, context, &cancellation),
+            _ => Err(ToolError::Invalid(format!("unknown native tool: {name}"))),
+        }
+    }
+}
+
+fn parse<T: DeserializeOwned>(value: Value) -> Result<T, ToolError> {
+    serde_json::from_value(value)
+        .map_err(|_| ToolError::Invalid("arguments do not match the tool schema".into()))
+}
+
+fn normalize_edit_arguments(mut arguments: Value) -> Value {
+    let Some(object) = arguments.as_object_mut() else {
+        return arguments;
+    };
+    if let Some(Value::String(encoded)) = object.get("edits")
+        && let Ok(parsed) = serde_json::from_str::<Value>(encoded)
+        && (parsed.is_array() || parsed.is_object())
+    {
+        object.insert("edits".into(), parsed);
+    }
+    if object.get("edits").is_some_and(Value::is_object) {
+        let edit = object.remove("edits").expect("existing edit");
+        object.insert("edits".into(), Value::Array(vec![edit]));
+    }
+    if object.get("oldText").is_some_and(Value::is_string)
+        && object.get("newText").is_some_and(Value::is_string)
+    {
+        let old = object.remove("oldText").expect("existing old text");
+        let new = object.remove("newText").expect("existing new text");
+        let edits = object
+            .entry("edits")
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Some(edits) = edits.as_array_mut() {
+            edits.push(serde_json::json!({"oldText":old,"newText":new}));
+        }
+    }
+    arguments
+}
+
+fn definitions() -> Vec<ToolDefinition> {
+    use serde_json::json;
+    let blob = json!({"type":"object","properties":{"sha256":{"type":"string"},"byte_length":{"type":"integer","minimum":0},"media_type":{"type":"string"}},"required":["sha256","byte_length","media_type"],"additionalProperties":false});
+    let definitions = [
+        (
+            "read",
+            "Read a file or a full-output blob. Text offset is a 1-based line number. Images are returned as image content. Use offset/limit to continue lines, or byte_offset/byte_limit for giant lines and binary output; the two range modes cannot be combined.",
+            json!({"path":{"type":"string"},"blob":blob,"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1},"byte_offset":{"type":"integer","minimum":0},"byte_limit":{"type":"integer","minimum":1}}),
+            vec![],
+        ),
+        (
+            "write",
+            "Write UTF-8 text to a file, creating parent directories as needed. Existing content is replaced atomically.",
+            json!({"path":{"type":"string"},"content":{"type":"string"}}),
+            vec!["path", "content"],
+        ),
+        (
+            "edit",
+            "Apply exact, unique, non-overlapping replacements to the original file. Batch disjoint changes in edits; a failed match leaves the file unchanged.",
+            json!({"path":{"type":"string"},"edits":{"type":"array","minItems":1,"items":{"type":"object","properties":{"oldText":{"type":"string","minLength":1},"newText":{"type":"string"}},"required":["oldText","newText"],"additionalProperties":false}}}),
+            vec!["path", "edits"],
+        ),
+        (
+            "bash",
+            "Run a shell command with this chat's environment and working directory. Output is bounded; full captured output is available by blob reference. Timeout is in seconds.",
+            json!({"command":{"type":"string"},"timeout":{"type":"number","exclusiveMinimum":0}}),
+            vec!["command"],
+        ),
+        (
+            "grep",
+            "Search file contents with a regex or literal pattern, respecting ignore files. Returns paths and line numbers; hidden files are included and Git metadata is excluded.",
+            json!({"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"},"ignoreCase":{"type":"boolean"},"literal":{"type":"boolean"},"context":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1}}),
+            vec!["pattern"],
+        ),
+        (
+            "find",
+            "Find files by glob relative to a directory, respecting ignore files. A pattern without a slash matches basenames at any depth.",
+            json!({"pattern":{"type":"string"},"path":{"type":"string"},"limit":{"type":"integer","minimum":1}}),
+            vec!["pattern"],
+        ),
+        (
+            "ls",
+            "List directory entries including dotfiles, sorted by name. Directories have a trailing slash.",
+            json!({"path":{"type":"string"},"limit":{"type":"integer","minimum":1}}),
+            vec![],
+        ),
+    ];
+    definitions.into_iter().map(|(name, description, properties, required)| {
+        let mut parameters = json!({"type":"object","properties":properties,"required":required,"additionalProperties":false});
+        if name == "read" {
+            parameters["oneOf"] = json!([{"required":["path"],"not":{"required":["blob"]}},{"required":["blob"],"not":{"required":["path"]}}]);
+        }
+        ToolDefinition { name: name.into(), description: description.into(), parameters }
+    }).collect()
+}

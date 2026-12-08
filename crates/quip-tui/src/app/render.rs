@@ -1,0 +1,719 @@
+//! Fullscreen chat layout. The transcript scrolls independently of the editor.
+
+use super::{App, Screen};
+use crate::transcript::{safe_text, wrap_preview};
+use quip_types::{RunState, TurnPhase};
+use ratatui::{
+    Frame,
+    layout::Rect,
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+};
+use std::path::Path;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+const DIM: Style = Style::new().add_modifier(Modifier::DIM);
+const ACCENT: Style = Style::new().fg(Color::Magenta);
+const BORDER: Style = Style::new().fg(Color::Magenta);
+
+struct Surface {
+    document: Vec<Line<'static>>,
+    dock: Vec<Line<'static>>,
+    cursor: Option<(u16, u16)>,
+}
+
+impl App {
+    pub(super) fn draw(&mut self, frame: &mut Frame) {
+        let area = frame.area();
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let mut surface = self.surface(area.width, area.height);
+        let from = surface.dock.len().saturating_sub(usize::from(area.height));
+        let dock_height = (surface.dock.len() - from) as u16;
+        let standalone_picker = self.screen == Screen::Picker && self.session.is_none();
+        let document_height = if standalone_picker {
+            0
+        } else {
+            area.height - dock_height
+        };
+
+        let document = if document_height == 0 {
+            Vec::new()
+        } else {
+            self.visible_document(&mut surface.document, area.width, document_height)
+        };
+        render_rows(frame, area, 0, document);
+        if dock_height > 0 {
+            let dock_y = area.y + document_height;
+            render_rows(frame, area, document_height, surface.dock.split_off(from));
+            if let Some((column, row)) = surface.cursor
+                && usize::from(row) >= from
+            {
+                let column = area.x + column.min(area.width - 1);
+                let row = dock_y + row - from as u16;
+                if let Some(cell) = frame.buffer_mut().cell_mut((column, row)) {
+                    cell.modifier.insert(Modifier::REVERSED);
+                }
+            }
+        }
+    }
+
+    fn visible_document(
+        &mut self,
+        document: &mut Vec<Line<'static>>,
+        width: u16,
+        height: u16,
+    ) -> Vec<Line<'static>> {
+        if document.len() <= usize::from(height) {
+            self.scroll = 0;
+            return std::mem::take(document);
+        }
+        let height = usize::from(height);
+        self.scroll = self.scroll.min(document.len() - height);
+        let start = document.len() - height - self.scroll;
+        let thumb_height = (height * height / document.len()).max(1);
+        let thumb_top = start * (height - thumb_height) / (document.len() - height);
+        document
+            .drain(start..start + height)
+            .enumerate()
+            .map(|(index, line)| {
+                let width = usize::from(width);
+                let style = line.style;
+                let mut spans = clip_line(line, width.saturating_sub(1)).spans;
+                let occupied: usize = spans.iter().map(Span::width).sum();
+                spans.push(Span::raw(" ".repeat(width.saturating_sub(occupied + 1))));
+                let thumb = (thumb_top..thumb_top + thumb_height).contains(&index);
+                spans.push(Span::styled(
+                    if thumb { "▐" } else { "│" },
+                    Style::default().fg(if thumb { Color::Gray } else { Color::DarkGray }),
+                ));
+                Line::from(spans).style(style)
+            })
+            .collect()
+    }
+
+    fn surface(&mut self, width: u16, height: u16) -> Surface {
+        let document = self.document(width);
+        if self.screen == Screen::Picker {
+            let (dock, cursor) = self.picker(width, height);
+            return Surface {
+                document,
+                dock,
+                cursor: Some(cursor),
+            };
+        }
+
+        let max_visible_lines = (height.saturating_mul(3) / 10)
+            .max(5)
+            .min(height.saturating_sub(5).max(1));
+        let view = self
+            .editor
+            .display(width.saturating_sub(1).max(1), max_visible_lines);
+        let working = self
+            .run
+            .as_ref()
+            .is_some_and(|run| matches!(run.state, RunState::Running | RunState::Waiting));
+        let top = if working {
+            self.working_border(width)
+        } else {
+            rule(width)
+        };
+        let mut dock = vec![Line::raw(""), top];
+        dock.extend(view.lines.into_iter().map(Line::raw));
+        dock.push(rule(width));
+        dock.extend(self.completion_rows(width, Color::Magenta, Color::Reset));
+
+        let cursor = Some((view.cursor.0, view.cursor.1 + 2));
+        dock.extend(self.footer(width));
+        Surface {
+            document,
+            dock,
+            cursor,
+        }
+    }
+
+    fn document(&mut self, width: u16) -> Vec<Line<'static>> {
+        let mut lines = header(width, self.tools);
+        lines.extend_from_slice(self.transcript.rows(width));
+        if !self.older {
+            lines.extend(self.preview_rows(width));
+        }
+        if visible_status(&self.status) {
+            lines.push(Line::raw(""));
+            lines.extend(
+                wrap_preview(&self.status, width.saturating_sub(1))
+                    .into_iter()
+                    .map(|line| pad_line(line, DIM)),
+            );
+        }
+        lines
+    }
+
+    pub(super) fn exit_document(&mut self, width: u16, height: u16) -> Vec<Line<'static>> {
+        if self.session.is_none() {
+            return Vec::new();
+        }
+        let surface = self.surface(width, height);
+        let mut lines: Vec<_> = surface.document.into_iter().chain(surface.dock).collect();
+        if let Some(session) = &self.session
+            && self
+                .branch
+                .as_ref()
+                .is_some_and(|branch| branch.head.is_some())
+        {
+            lines.push(Line::styled("To resume this session:", DIM));
+            lines.push(Line::raw(format!("quip resume {}", session.id)));
+        }
+        lines
+    }
+
+    fn footer(&self, width: u16) -> [Line<'static>; 2] {
+        let width = usize::from(width);
+        let mut cwd = self
+            .session
+            .as_ref()
+            .map(|session| short_path(&session.cwd))
+            .or_else(|| {
+                std::env::current_dir()
+                    .ok()
+                    .map(|cwd| short_path(&cwd.to_string_lossy()))
+            })
+            .unwrap_or_default();
+        if let Some(branch) = &self.git_branch {
+            cwd.push_str(&format!(" ({branch})"));
+        }
+        if let Some(session) = &self.session
+            && !session.name.is_empty()
+        {
+            cwd.push_str(&format!(" • {}", session.name));
+        }
+
+        let mut parts = Vec::new();
+        if self.totals.input > 0 {
+            parts.push(format!("↑{}", format_tokens(self.totals.input)));
+        }
+        if self.totals.output > 0 {
+            parts.push(format!("↓{}", format_tokens(self.totals.output)));
+        }
+        for (prefix, count) in [
+            ("R", self.totals.cache_read),
+            ("W", self.totals.cache_write),
+        ] {
+            if count > 0 {
+                parts.push(format!("{prefix}{}", format_tokens(count)));
+            }
+        }
+        let latest = self
+            .preview
+            .as_ref()
+            .filter(|preview| preview.usage.input > 0)
+            .map(|preview| &preview.usage)
+            .or(self.usage.as_ref());
+        if (self.totals.cache_read > 0 || self.totals.cache_write > 0)
+            && let Some(usage) = latest
+        {
+            let prompt = prompt_tokens(usage);
+            if prompt > 0 {
+                parts.push(format!(
+                    "CH{:.1}%",
+                    usage.cache_read as f64 / prompt as f64 * 100.0
+                ));
+            }
+        }
+        let (context, auto) = self.profile.as_ref().map_or((0, false), |profile| {
+            (profile.context_tokens, profile.automatic_compaction)
+        });
+        let used = latest.map_or(0, |usage| prompt_tokens(usage) + usage.output);
+        let context_stat = if context == 0 {
+            "?/0".to_owned()
+        } else {
+            let auto = if auto { " (auto)" } else { "" };
+            format!(
+                "{:.1}%/{}{auto}",
+                used as f64 / context as f64 * 100.0,
+                format_tokens(context)
+            )
+        };
+        parts.push(context_stat);
+
+        let model = self
+            .profile
+            .as_ref()
+            .map(|profile| {
+                let thinking = if profile.thinking == "off" {
+                    "thinking off"
+                } else {
+                    &profile.thinking
+                };
+                format!("{} • {thinking}", profile.model)
+            })
+            .or_else(|| self.model.clone())
+            .unwrap_or_else(|| "no-model".into());
+
+        [
+            Line::styled(truncate(&safe_text(&cwd), width, "..."), DIM),
+            pair(
+                Line::styled(parts.join(" "), DIM),
+                Line::styled(safe_text(&model), DIM),
+                width,
+            ),
+        ]
+    }
+
+    fn working_border(&self, width: u16) -> Line<'static> {
+        let spinner = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+        let frame = (self.started.elapsed().as_millis() / 80) as usize % spinner.len();
+        let message = match self.preview.as_ref().map(|preview| preview.phase) {
+            Some(TurnPhase::Compacting) => "Compacting",
+            _ => "Working",
+        };
+        let title = truncate(
+            &format!("── {} {message} ", spinner[frame]),
+            usize::from(width),
+            "",
+        );
+        let rest = "─".repeat(usize::from(width).saturating_sub(title.width()));
+        Line::styled(title + &rest, BORDER)
+    }
+
+    fn preview_rows(&self, width: u16) -> Vec<Line<'static>> {
+        let Some(preview) = &self.preview else {
+            return Vec::new();
+        };
+        let mut lines = Vec::new();
+        if preview.truncated {
+            lines.push(Line::styled(
+                " [Earlier stream content omitted from preview; saved output follows when complete.]",
+                DIM,
+            ));
+        }
+        if !preview.thinking.trim().is_empty() {
+            lines.push(Line::raw(""));
+            let thinking = if self.thinking {
+                preview.thinking.trim()
+            } else {
+                "Thinking..."
+            };
+            lines.extend(
+                wrap_preview(thinking, width.saturating_sub(1))
+                    .into_iter()
+                    .map(|line| pad_line(line, DIM.add_modifier(Modifier::ITALIC))),
+            );
+        }
+        if !preview.text.trim().is_empty() {
+            lines.push(Line::raw(""));
+            lines.extend(
+                wrap_preview(preview.text.trim(), width.saturating_sub(1))
+                    .into_iter()
+                    .map(|line| pad_line(line, Style::default())),
+            );
+        }
+        for tool in &preview.tools {
+            let args = serde_json::from_str::<serde_json::Value>(&tool.arguments).ok();
+            let path = args
+                .as_ref()
+                .and_then(|args| args["path"].as_str().or_else(|| args["command"].as_str()));
+            lines.push(Line::raw(""));
+            lines.push(Line::from(vec![
+                Span::raw(" "),
+                Span::styled(
+                    safe_text(&tool.name),
+                    Style::new().add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    path.map(|path| format!(" {}", safe_text(path)))
+                        .unwrap_or_default(),
+                    ACCENT,
+                ),
+            ]));
+        }
+        lines
+    }
+
+    fn picker(&mut self, width: u16, height: u16) -> (Vec<Line<'static>>, (u16, u16)) {
+        let view = self.editor.display(width.saturating_sub(2).max(1), 1);
+        let query = view.lines.first().cloned().unwrap_or_default();
+        let input = Line::from(vec![Span::styled("> ", ACCENT), Span::raw(query)]);
+        if self.picker_rename.is_some() {
+            let mut lines = vec![
+                Line::raw(""),
+                rule(width),
+                Line::raw(""),
+                Line::styled(" Rename Session", Style::new().add_modifier(Modifier::BOLD)),
+                Line::raw(""),
+                input,
+                Line::raw(""),
+                Line::styled(" enter to save · esc to cancel", DIM),
+            ];
+            if visible_status(&self.status) {
+                lines.push(Line::styled(safe_text(&self.status), DIM));
+            }
+            lines.extend([Line::raw(""), rule(width)]);
+            lines.extend(self.footer(width));
+            return (lines, (view.cursor.0 + 2, 5));
+        }
+        let rows = self.filtered_rows();
+        let footer_height = if self.session.is_some() { 2 } else { 0 };
+        let available = usize::from(height)
+            .saturating_sub(10 + footer_height)
+            .clamp(1, 10);
+        let start = self
+            .selected
+            .saturating_sub(available / 2)
+            .min(rows.len().saturating_sub(available));
+        let cwd_scope = !self.picker_all;
+        let title = if cwd_scope {
+            "Resume Session (Current Folder)"
+        } else {
+            "Resume Session (All)"
+        };
+        let right = Line::from(vec![
+            Span::styled(
+                if cwd_scope {
+                    "◉ Current Folder"
+                } else {
+                    "○ Current Folder"
+                },
+                if cwd_scope { ACCENT } else { DIM },
+            ),
+            Span::styled(" | ", DIM),
+            Span::styled(
+                if cwd_scope { "○ All" } else { "◉ All" },
+                if cwd_scope { DIM } else { ACCENT },
+            ),
+            Span::styled("  Name: ", DIM),
+            Span::styled(if self.picker_named { "Named" } else { "All" }, ACCENT),
+            Span::styled("  Sort: ", DIM),
+            Span::styled(self.picker_sort.label(), ACCENT),
+        ]);
+        let mut lines = vec![
+            Line::raw(""),
+            rule(width),
+            Line::raw(""),
+            pair(
+                Line::styled(title, Style::new().add_modifier(Modifier::BOLD)),
+                right,
+                usize::from(width),
+            ),
+            Line::styled("tab scope · re:<pattern> regex · \"phrase\" exact", DIM),
+            Line::styled(
+                format!(
+                    "ctrl+s sort · ctrl+n named · ctrl+d delete · ctrl+p path ({}){}",
+                    if self.picker_paths { "on" } else { "off" },
+                    if self.session.is_some() {
+                        " · ctrl+r rename"
+                    } else {
+                        ""
+                    },
+                ),
+                DIM,
+            ),
+            Line::raw(""),
+            input,
+            Line::raw(""),
+        ];
+        if rows.is_empty() {
+            let empty = match (self.picker_named, cwd_scope) {
+                (true, true) => {
+                    "  No named sessions in current folder. Press ctrl+n to show all, or tab to view all."
+                }
+                (true, false) => "  No named sessions found. Press ctrl+n to show all.",
+                (false, true) => "  No sessions in current folder. Press tab to view all.",
+                (false, false) => "  No sessions found",
+            };
+            lines.push(Line::styled(empty, DIM));
+        }
+        for (index, row) in rows.iter().enumerate().skip(start).take(available) {
+            let selected = index == self.selected;
+            let cwd = short_path(&row.session.cwd);
+            let name = if row.session.name.is_empty() {
+                row.first_prompt.as_deref().unwrap_or("(empty session)")
+            } else {
+                &row.session.name
+            };
+            let mut name_style = if row.session.name.is_empty() {
+                Style::default()
+            } else {
+                Style::default().fg(Color::Yellow)
+            };
+            if self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.id == row.session.id)
+            {
+                name_style = ACCENT;
+            }
+            if selected {
+                name_style = name_style.add_modifier(Modifier::BOLD);
+            }
+            let name = safe_text(name)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let state = match row.run.as_ref().map(|run| run.state) {
+                Some(RunState::Running) => " running",
+                Some(RunState::Waiting) => " waiting",
+                Some(RunState::Paused) => " paused",
+                Some(RunState::Blocked) => " blocked",
+                Some(RunState::Interrupted) => " interrupted",
+                _ => "",
+            };
+            let marker = if row.session.parent_id.is_some()
+                && self.picker_sort == super::PickerSort::Threaded
+                && self.editor.is_empty()
+            {
+                "└─ "
+            } else {
+                ""
+            };
+            let cursor = if selected { "› " } else { "  " };
+            let age = format_age(row.session.updated_at, quip_runtime::now_ms());
+            let right = if self.picker_paths {
+                format!("{} {} {} {age}", cwd, row.session.id, row.message_count)
+            } else if !cwd_scope {
+                format!("{cwd} {} {age}", row.message_count)
+            } else {
+                format!("{} {age}", row.message_count)
+            };
+            let right = format!("{right}{state}");
+            let name_width = usize::from(width)
+                .saturating_sub(cursor.width() + marker.width() + right.width() + 2)
+                .max(10);
+            let left = Line::from(vec![
+                Span::styled(cursor, ACCENT),
+                Span::styled(marker, DIM),
+                Span::styled(truncate(&name, name_width, "…"), name_style),
+            ]);
+            let left_width = left.width();
+            let mut spans = left.spans;
+            spans.push(Span::raw(
+                " ".repeat(
+                    usize::from(width)
+                        .saturating_sub(left_width + right.width())
+                        .max(1),
+                ),
+            ));
+            spans.push(Span::styled(safe_text(&right), DIM));
+            let row = clip_line(Line::from(spans), usize::from(width));
+            lines.push(row);
+        }
+        if start != 0 || start + available < rows.len() {
+            lines.push(Line::styled(
+                format!("  ({}/{})", self.selected + 1, rows.len()),
+                DIM,
+            ));
+        }
+        if visible_status(&self.status) {
+            lines.push(Line::styled(safe_text(&self.status), DIM));
+        }
+        lines.extend([Line::raw(""), rule(width)]);
+        if self.session.is_some() {
+            lines.extend(self.footer(width));
+        }
+        (lines, (view.cursor.0 + 2, 7))
+    }
+}
+
+fn render_rows(frame: &mut Frame, area: Rect, offset: u16, lines: Vec<Line<'static>>) {
+    for (row, line) in lines.into_iter().enumerate() {
+        frame.render_widget(
+            line,
+            Rect::new(area.x, area.y + offset + row as u16, area.width, 1),
+        );
+    }
+}
+
+fn visible_status(status: &str) -> bool {
+    !matches!(
+        status,
+        "" | "Connecting to daemon..."
+            | "Attached. /quit detaches; Esc pauses active work."
+            | "Command accepted."
+            | "Submitting prompt..."
+            | "Search chats. Enter attaches without starting a turn; Esc returns."
+    )
+}
+
+fn rule(width: u16) -> Line<'static> {
+    Line::styled("─".repeat(usize::from(width)), BORDER)
+}
+
+fn header(width: u16, expanded: bool) -> Vec<Line<'static>> {
+    let version = format!(" v{}", env!("CARGO_PKG_VERSION"));
+    let intro =
+        "Quip can explain its own features and look up its docs. Ask it how to use or extend Quip.";
+    let hints = [
+        ("escape", "to interrupt"),
+        ("ctrl+c", "to clear"),
+        ("ctrl+c twice", "to exit"),
+        ("ctrl+d", "to exit (empty)"),
+        ("ctrl+z", "to suspend"),
+        ("ctrl+k", "to delete to end"),
+        ("shift+tab", "to cycle thinking level"),
+        ("ctrl+p/shift+ctrl+p", "to cycle models"),
+        ("ctrl+l", "to select model"),
+        ("ctrl+o", "to expand tools"),
+        ("ctrl+t", "to expand thinking"),
+        ("ctrl+g", "for external editor"),
+        ("/", "for commands"),
+        ("!", "to run bash"),
+        ("!!", "to run bash (no context)"),
+        ("option+enter", "to queue follow-up"),
+        ("option+up", "to edit all queued messages"),
+        ("ctrl+v", "to paste files on macOS, images, or text"),
+        ("drop files", "to attach"),
+    ];
+    let mut lines = vec![
+        Line::raw(""),
+        Line::from(vec![
+            Span::styled(" /--\\ ", Style::new().fg(Color::Rgb(228, 138, 122))),
+            Span::styled(version, DIM),
+        ]),
+    ];
+    let mut first = vec![Span::styled(
+        r" \__/\",
+        Style::new().fg(Color::Rgb(79, 142, 179)),
+    )];
+    if expanded {
+        first.push(Span::styled("escape", DIM));
+        first.push(Span::raw(" to interrupt"));
+        lines.push(Line::from(first));
+        for (key, text) in hints.into_iter().skip(1) {
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {key}"), DIM),
+                Span::raw(format!(" {text}")),
+            ]));
+        }
+    } else {
+        for (index, (key, text)) in [
+            ("escape", "interrupt"),
+            ("ctrl+c/ctrl+d", "clear/exit"),
+            ("/", "commands"),
+            ("!", "bash"),
+            ("ctrl+o", "more"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if index != 0 {
+                first.push(Span::styled(" · ", DIM));
+            }
+            first.push(Span::styled(key, DIM));
+            first.push(Span::raw(format!(" {text}")));
+        }
+        lines.push(Line::from(first));
+        lines.push(Line::styled(
+            " Press ctrl+o to show full startup help and loaded resources.",
+            DIM,
+        ));
+    }
+    lines.push(Line::raw(""));
+    lines.extend(
+        wrap_preview(intro, width.saturating_sub(1))
+            .into_iter()
+            .map(|line| pad_line(line, DIM)),
+    );
+    lines.push(Line::raw(""));
+    lines
+}
+
+fn pair(left: Line<'static>, right: Line<'static>, width: usize) -> Line<'static> {
+    let right = clip_line(right, width);
+    let right_width = right.width();
+    let left = clip_line(left, width.saturating_sub(right_width + 1));
+    let spacing = width.saturating_sub(left.width() + right_width);
+    let mut spans = left.spans;
+    spans.push(Span::raw(" ".repeat(spacing)));
+    spans.extend(right.spans);
+    Line::from(spans)
+}
+
+fn clip_line(line: Line<'static>, width: usize) -> Line<'static> {
+    let mut remaining = width;
+    let mut spans = Vec::new();
+    for span in line.spans {
+        if remaining == 0 {
+            break;
+        }
+        let text = truncate(&span.content, remaining, "");
+        remaining -= text.width();
+        spans.push(Span::styled(text, line.style.patch(span.style)));
+    }
+    Line::from(spans)
+}
+
+fn pad_line(mut line: Line<'static>, style: Style) -> Line<'static> {
+    line.spans.insert(0, Span::raw(" "));
+    line.style(style)
+}
+
+pub(crate) fn truncate(text: &str, width: usize, ellipsis: &str) -> String {
+    if text.width() <= width {
+        return text.to_owned();
+    }
+    let ellipsis = if ellipsis.width() <= width {
+        ellipsis
+    } else {
+        ""
+    };
+    let max = width.saturating_sub(ellipsis.width());
+    let mut occupied = 0;
+    let mut clipped = String::new();
+    for grapheme in text.graphemes(true) {
+        let columns = grapheme.width();
+        if occupied + columns > max {
+            break;
+        }
+        occupied += columns;
+        clipped.push_str(grapheme);
+    }
+    clipped.push_str(ellipsis);
+    clipped
+}
+
+fn short_path(path: &str) -> String {
+    let home = std::env::var_os("HOME");
+    let Some(relative) = home
+        .as_ref()
+        .and_then(|home| Path::new(path).strip_prefix(home).ok())
+    else {
+        return path.to_owned();
+    };
+    if relative.as_os_str().is_empty() {
+        "~".into()
+    } else {
+        format!("~/{}", relative.display())
+    }
+}
+
+fn format_tokens(count: u64) -> String {
+    match count {
+        0..=999 => count.to_string(),
+        1000..=9999 => format!("{:.1}k", count as f64 / 1000.0),
+        10_000..=999_999 => format!("{}k", (count + 500) / 1000),
+        1_000_000..=9_999_999 => format!("{:.1}M", count as f64 / 1_000_000.0),
+        _ => format!("{}M", count.saturating_add(500_000) / 1_000_000),
+    }
+}
+
+fn format_age(timestamp: u64, now: u64) -> String {
+    let seconds = now.saturating_sub(timestamp) / 1000;
+    match seconds {
+        0..=59 => "now".into(),
+        60..=3599 => format!("{}m", seconds / 60),
+        3600..=86399 => format!("{}h", seconds / 3600),
+        86400..=604799 => format!("{}d", seconds / 86400),
+        604800..=2591999 => format!("{}w", seconds / 604800),
+        2592000..=31535999 => format!("{}mo", seconds / 2592000),
+        _ => format!("{}y", seconds / 31536000),
+    }
+}
+
+fn prompt_tokens(usage: &quip_types::TokenUsage) -> u64 {
+    usage
+        .input
+        .saturating_add(usage.cache_read)
+        .saturating_add(usage.cache_write)
+}

@@ -1,0 +1,582 @@
+//! Owned user-service registration and lifecycle control. External inference
+//! endpoints are never stopped or adopted by these adapters.
+
+mod format;
+mod lifecycle;
+mod manager;
+mod ownership;
+mod runner;
+#[cfg(test)]
+mod tests;
+mod update;
+
+pub use lifecycle::{LifecycleControl, LifecycleFuture};
+pub use runner::{
+    CommandFuture, CommandOutput, CommandRunner, ManagerCommand, SystemCommandRunner,
+};
+
+use crate::RuntimePaths;
+use ownership::{Layout, Manifest, Registration, RegistrationFile};
+use quip_types::*;
+use serde::{Deserialize, Serialize};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+#[derive(Debug, thiserror::Error)]
+pub enum ServiceError {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error("invalid service manifest: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("invalid service configuration: {0}")]
+    Invalid(String),
+    #[error("service ownership check failed: {0}")]
+    Ownership(String),
+    #[error("service is busy: {0}")]
+    Busy(String),
+    #[error("service manager request timed out; its outcome must be inspected")]
+    ManagerTimeout,
+    #[error("service manager output exceeded its limit")]
+    ManagerOutputLimit,
+    #[error("service manager is transitioning: {0}")]
+    ManagerTransition(String),
+    #[error("service manager {operation} failed with exit status {code:?}")]
+    ManagerCommand {
+        operation: &'static str,
+        code: Option<i32>,
+    },
+    #[error("service lifecycle request failed: {0}")]
+    Lifecycle(String),
+    #[error("service operation requires recovery: {0}")]
+    Degraded(String),
+}
+
+pub type ServiceResult<T> = Result<T, ServiceError>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServicePlatform {
+    Launchd,
+    Systemd,
+}
+
+#[derive(Clone)]
+pub struct ServiceSpec {
+    pub platform: ServicePlatform,
+    pub executable: PathBuf,
+    pub home: PathBuf,
+    pub paths: RuntimePaths,
+    pub uid: u32,
+}
+
+impl ServiceSpec {
+    pub fn for_current_user(
+        paths: RuntimePaths,
+        executable: PathBuf,
+        home: PathBuf,
+    ) -> ServiceResult<Self> {
+        #[cfg(target_os = "macos")]
+        let platform = ServicePlatform::Launchd;
+        #[cfg(not(target_os = "macos"))]
+        let platform = ServicePlatform::Systemd;
+        Ok(Self {
+            platform,
+            executable: ownership::executable(&executable)?,
+            home,
+            paths,
+            uid: rustix::process::geteuid().as_raw(),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagerState {
+    Unloaded,
+    Stopped,
+    Running,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ServiceStatus {
+    pub service_id: String,
+    pub platform: ServicePlatform,
+    pub registration: PathBuf,
+    pub installed: bool,
+    pub executable: Option<PathBuf>,
+    pub previous_executable: Option<PathBuf>,
+    pub enabled: bool,
+    pub inhibited: bool,
+    pub manager_state: ManagerState,
+    pub generation: u64,
+    pub pending: Option<String>,
+    pub daemon: Option<DaemonIdentity>,
+}
+
+pub struct ServiceManager {
+    spec: ServiceSpec,
+    runner: Arc<dyn CommandRunner>,
+    lifecycle: Option<Arc<dyn LifecycleControl>>,
+}
+
+impl ServiceManager {
+    pub fn new(mut spec: ServiceSpec, runner: Arc<dyn CommandRunner>) -> ServiceResult<Self> {
+        spec.executable = ownership::executable(&spec.executable)?;
+        if !spec.home.is_absolute()
+            || !spec.paths.state.is_absolute()
+            || !spec.paths.config.is_absolute()
+        {
+            return Err(ServiceError::Invalid(
+                "service paths must be absolute".into(),
+            ));
+        }
+        #[cfg(feature = "client")]
+        let lifecycle: Option<Arc<dyn LifecycleControl>> = Some(Arc::new(
+            lifecycle::SocketLifecycle::new(spec.paths.clone()),
+        ));
+        #[cfg(not(feature = "client"))]
+        let lifecycle = None;
+        Ok(Self {
+            spec,
+            runner,
+            lifecycle,
+        })
+    }
+
+    /// Inject lifecycle transport for isolated manager and crash-recovery tests.
+    pub fn with_lifecycle(mut self, lifecycle: Arc<dyn LifecycleControl>) -> Self {
+        self.lifecycle = Some(lifecycle);
+        self
+    }
+
+    /// Install an owned registration, disabled and inhibited until explicit start.
+    pub async fn install(&self) -> ServiceResult<ServiceStatus> {
+        let layout = ownership::paths(&self.spec, true)?;
+        let _lock = ownership::lock(&layout)?;
+        update::require_no_update(&layout)?;
+        let old = ownership::read(&layout)?;
+        if let Some(old) = &old {
+            ownership::check_registration(&layout, old)?;
+            if old.pending.is_some() {
+                return Err(ServiceError::Degraded(
+                    "finish or roll back the pending service operation before installing".into(),
+                ));
+            }
+        } else if layout.identity.registration.is_symlink()
+            || layout.identity.registration.try_exists()?
+        {
+            return Err(ServiceError::Ownership(
+                "registration exists without this installation's manifest".into(),
+            ));
+        }
+        let manager = self.inspect_manager(&layout, old.as_ref()).await?;
+        if manager.state != ManagerState::Unloaded && old.is_none() {
+            return Err(ServiceError::Ownership(
+                "service label is already registered without this installation's manifest".into(),
+            ));
+        }
+        if manager.state == ManagerState::Running
+            || self.live(&layout, old.as_ref()).await?.is_some()
+        {
+            return Err(ServiceError::Busy(
+                "stop the installed daemon before replacing its registration".into(),
+            ));
+        }
+        let _offline = crate::StateGuard::acquire(&self.spec.paths)
+            .map_err(|error| ServiceError::Busy(error.to_string()))?;
+        ownership::prepare_logs(&layout)?;
+        let executable = ownership::stage_executable(&layout, &self.spec.executable)?;
+        let contents = self.render(&layout, &executable)?;
+        let current = Registration {
+            executable,
+            digest: ownership::hash(contents.as_bytes()),
+            contents,
+            installed: true,
+            enabled: false,
+            inhibited: true,
+        };
+        if old
+            .as_ref()
+            .is_some_and(|old| old.current.contents == current.contents)
+        {
+            return self
+                .status_from(&layout, old.as_ref().expect("existing manifest"))
+                .await;
+        }
+        let mut manifest = Manifest {
+            application: "strapon".into(),
+            version: 1,
+            identity: layout.identity.clone(),
+            generation: old
+                .as_ref()
+                .map_or(Some(1), |old| old.generation.checked_add(1))
+                .ok_or_else(|| ServiceError::Invalid("service generation exhausted".into()))?,
+            previous: old.as_ref().map(|old| old.current.clone()),
+            current,
+            pending: Some("installing".into()),
+            shutdown_ticket: None,
+            operation_before: None,
+        };
+        ownership::save(&layout, &manifest)?;
+        let result = async {
+            // An unloaded registration cannot continue executing stale contents.
+            if manager.state == ManagerState::Stopped {
+                self.unload_manager(&layout, old.as_ref().expect("owned loaded service"))
+                    .await?;
+            }
+            ownership::activate_file(&layout, &manifest.current, old.is_none())?;
+            self.reload_manager(&layout).await?;
+            self.disable_manager(&layout).await?;
+            manifest.pending = None;
+            ownership::save(&layout, &manifest)?;
+            self.status_from(&layout, &manifest).await
+        }
+        .await;
+        match result {
+            Ok(status) => Ok(status),
+            Err(error) => {
+                if let Err(rollback) = self.restore_install(&layout, &manifest, old.as_ref()).await
+                {
+                    return Err(ServiceError::Degraded(format!(
+                        "installation failed ({error}); rollback failed ({rollback})"
+                    )));
+                }
+                Err(error)
+            }
+        }
+    }
+
+    pub async fn start(&self) -> ServiceResult<ServiceStatus> {
+        let layout = ownership::paths(&self.spec, false)?;
+        let _lock = ownership::lock(&layout)?;
+        update::require_no_update(&layout)?;
+        let mut manifest = required(&layout)?;
+        self.start_inner(&layout, &mut manifest).await
+    }
+
+    pub async fn stop(&self, force: bool) -> ServiceResult<ServiceStatus> {
+        let layout = ownership::paths(&self.spec, false)?;
+        let _lock = ownership::lock(&layout)?;
+        update::require_no_update(&layout)?;
+        let mut manifest = required(&layout)?;
+        self.stop_inner(&layout, &mut manifest, force).await
+    }
+
+    pub async fn restart(&self, force: bool) -> ServiceResult<ServiceStatus> {
+        let layout = ownership::paths(&self.spec, false)?;
+        let _lock = ownership::lock(&layout)?;
+        update::require_no_update(&layout)?;
+        let mut manifest = required(&layout)?;
+        self.stop_inner(&layout, &mut manifest, force).await?;
+        self.start_inner(&layout, &mut manifest).await
+    }
+
+    /// Disable and unload only after the same lifecycle checks as ordinary stop.
+    pub async fn disable(&self) -> ServiceResult<ServiceStatus> {
+        self.stop(false).await
+    }
+    pub async fn unload(&self) -> ServiceResult<ServiceStatus> {
+        self.stop(false).await
+    }
+
+    pub async fn status(&self) -> ServiceResult<ServiceStatus> {
+        let layout = ownership::paths(&self.spec, false)?;
+        let mut status = match ownership::read(&layout)? {
+            Some(manifest) => self.status_from(&layout, &manifest).await,
+            None => Ok(empty_status(&layout)),
+        }?;
+        if status.pending.is_none() && ownership::read_update(&layout)?.is_some() {
+            status.pending = Some("updating".into());
+        }
+        Ok(status)
+    }
+
+    /// Restore the prior owned registration, or remove a fresh installation.
+    /// Session, configuration, and log data are never removed. Stop first.
+    pub async fn rollback(&self) -> ServiceResult<ServiceStatus> {
+        let layout = ownership::paths(&self.spec, false)?;
+        let _lock = ownership::lock(&layout)?;
+        update::require_no_update(&layout)?;
+        let manifest = required(&layout)?;
+        // The attempted installation may have stopped after saving its manifest
+        // and before publishing its registration. Both recorded bytes are owned.
+        let interrupted = matches!(
+            manifest.pending.as_deref(),
+            Some("installing" | "rolling_back")
+        );
+        if !interrupted {
+            ownership::check_registration(&layout, &manifest)?;
+        }
+        let previous = manifest.previous.clone().map(|current| Manifest {
+            current,
+            previous: None,
+            pending: None,
+            shutdown_ticket: None,
+            operation_before: None,
+            ..manifest.clone()
+        });
+        recovery_registration(&layout, &manifest, previous.as_ref())?;
+        if self.inspect_manager(&layout, Some(&manifest)).await?.state == ManagerState::Running
+            || self.live(&layout, Some(&manifest)).await?.is_some()
+        {
+            return Err(ServiceError::Busy(
+                "stop the daemon before rolling back its registration".into(),
+            ));
+        }
+        let _offline = crate::StateGuard::acquire(&self.spec.paths)
+            .map_err(|error| ServiceError::Busy(error.to_string()))?;
+        self.restore_install(&layout, &manifest, previous.as_ref())
+            .await?;
+        match previous {
+            Some(previous) => self.status_from(&layout, &previous).await,
+            None => Ok(empty_status(&layout)),
+        }
+    }
+
+    fn render(&self, layout: &Layout, executable: &Path) -> ServiceResult<String> {
+        let spec = format::RenderSpec {
+            executable: executable.to_owned(),
+            arguments: vec![
+                "--state-dir".into(),
+                layout.identity.state.clone().into_os_string(),
+                "--config-dir".into(),
+                layout.identity.config.clone().into_os_string(),
+                "daemon".into(),
+                "serve-managed".into(),
+                "--service-id".into(),
+                layout.identity.service_id.clone().into(),
+            ],
+            working_directory: layout.identity.home.clone(),
+            stdout: layout.stdout.clone(),
+            stderr: layout.stderr.clone(),
+            environment: [
+                ("HOME".into(), path_text(&layout.identity.home)?.into()),
+                ("PATH".into(), "/usr/bin:/bin:/usr/sbin:/sbin".into()),
+            ]
+            .into(),
+            label: layout.identity.service_id.clone(),
+        };
+        match self.spec.platform {
+            ServicePlatform::Launchd => format::launchd(&spec),
+            ServicePlatform::Systemd => format::systemd(&spec),
+        }
+        .map_err(|error| ServiceError::Invalid(error.to_string()))
+    }
+
+    async fn status_from(
+        &self,
+        layout: &Layout,
+        manifest: &Manifest,
+    ) -> ServiceResult<ServiceStatus> {
+        let executable = if matches!(
+            manifest.pending.as_deref(),
+            Some("installing" | "rolling_back")
+        ) {
+            match ownership::registration_file(
+                layout,
+                &manifest.current,
+                manifest.previous.as_ref(),
+            )? {
+                RegistrationFile::Current => Some(manifest.current.executable.clone()),
+                RegistrationFile::Previous => manifest
+                    .previous
+                    .as_ref()
+                    .map(|prior| prior.executable.clone()),
+                RegistrationFile::Missing => None,
+            }
+        } else {
+            ownership::check_registration(layout, manifest)?;
+            manifest
+                .current
+                .installed
+                .then(|| manifest.current.executable.clone())
+        };
+        let manager = self.inspect_manager(layout, Some(manifest)).await?;
+        let daemon = self
+            .live(layout, Some(manifest))
+            .await?
+            .map(|status| status.identity);
+        if let Some(identity) = &daemon {
+            require_manager_pid(&manager, identity)?;
+        }
+        if manager.state == ManagerState::Running && daemon.is_none() {
+            return Err(ServiceError::Degraded(
+                "manager reports a running service but its owned daemon is unavailable".into(),
+            ));
+        }
+        Ok(ServiceStatus {
+            service_id: layout.identity.service_id.clone(),
+            platform: self.spec.platform,
+            registration: layout.identity.registration.clone(),
+            installed: executable.is_some(),
+            executable,
+            previous_executable: manifest
+                .previous
+                .as_ref()
+                .map(|prior| prior.executable.clone()),
+            enabled: manager.enabled.unwrap_or(manifest.current.enabled),
+            inhibited: manifest.current.inhibited,
+            manager_state: manager.state,
+            generation: manifest.generation,
+            pending: manifest.pending.clone(),
+            daemon,
+        })
+    }
+
+    async fn live(
+        &self,
+        layout: &Layout,
+        manifest: Option<&Manifest>,
+    ) -> ServiceResult<Option<LifecycleStatus>> {
+        let Some(control) = &self.lifecycle else {
+            return Ok(None);
+        };
+        let Some(status) = control.inspect().await? else {
+            return Ok(None);
+        };
+        let expected_executable = manifest.map_or(&self.spec.executable, |manifest| {
+            &manifest.current.executable
+        });
+        let identity = &status.identity;
+        if identity.service_id.as_deref() != Some(&layout.identity.service_id)
+            || identity.state_dir != layout.identity.state
+            || identity.config_dir != layout.identity.config
+            || identity.executable != *expected_executable
+        {
+            return Err(ServiceError::Ownership(
+                "live daemon identity differs from the owned service".into(),
+            ));
+        }
+        Ok(Some(status))
+    }
+
+    async fn restore_install(
+        &self,
+        layout: &Layout,
+        attempted: &Manifest,
+        previous: Option<&Manifest>,
+    ) -> ServiceResult<()> {
+        let file = recovery_registration(layout, attempted, previous)?;
+        let mut rollback = attempted.clone();
+        rollback.current.enabled = false;
+        rollback.current.inhibited = true;
+        rollback.pending = Some("rolling_back".into());
+        let manager = self.inspect_manager(layout, Some(&rollback)).await?;
+        if manager.state == ManagerState::Running {
+            return Err(ServiceError::Busy(
+                "cannot restore registration while a daemon is running".into(),
+            ));
+        }
+        ownership::save(layout, &rollback)?;
+        // A first installation interrupted before publication has no unit to
+        // disable. Some systemd versions return an error for a missing file.
+        if file != RegistrationFile::Missing || manager.state != ManagerState::Unloaded {
+            self.disable_manager(layout).await?;
+            self.unload_manager(layout, &rollback).await?;
+        }
+        if let Some(previous) = previous {
+            recovery_registration(layout, &rollback, Some(previous))?;
+            ownership::activate_file(layout, &previous.current, false)?;
+            self.reload_manager(layout).await?;
+            if previous.current.enabled {
+                self.enable_manager(layout, previous).await?;
+            }
+            ownership::save(layout, previous)?;
+        } else {
+            ownership::remove_registration(layout, &rollback)?;
+            self.reload_manager(layout).await?;
+            ownership::remove_manifest(layout)?;
+        }
+        Ok(())
+    }
+}
+
+fn require_manager_pid(
+    manager: &manager::ManagerView,
+    identity: &DaemonIdentity,
+) -> ServiceResult<()> {
+    if manager.state == ManagerState::Running && manager.pid == Some(identity.pid) {
+        return Ok(());
+    }
+    Err(ServiceError::Ownership(
+        "daemon process differs from the service manager's process".into(),
+    ))
+}
+
+pub fn verify_managed_start(
+    paths: &RuntimePaths,
+    service_id: &str,
+    current_exe: &Path,
+) -> ServiceResult<bool> {
+    let candidate = ownership::candidate(paths)?;
+    let spec = ServiceSpec {
+        platform: candidate.identity.platform,
+        executable: current_exe.to_owned(),
+        home: candidate.identity.home.clone(),
+        paths: paths.clone(),
+        uid: rustix::process::geteuid().as_raw(),
+    };
+    let layout = ownership::paths(&spec, false)?;
+    let manifest = required(&layout)?;
+    ownership::check_registration(&layout, &manifest)?;
+    if service_id != manifest.identity.service_id
+        || ownership::executable(current_exe)? != manifest.current.executable
+    {
+        return Err(ServiceError::Ownership(
+            "managed startup identity differs from registration".into(),
+        ));
+    }
+    Ok(manifest.current.installed
+        && manifest.current.enabled
+        && !manifest.current.inhibited
+        && matches!(manifest.pending.as_deref(), None | Some("starting")))
+}
+
+fn recovery_registration(
+    layout: &Layout,
+    attempted: &Manifest,
+    previous: Option<&Manifest>,
+) -> ServiceResult<RegistrationFile> {
+    let file = ownership::registration_file(
+        layout,
+        &attempted.current,
+        previous.map(|manifest| &manifest.current),
+    )?;
+    if file == RegistrationFile::Missing && previous.is_some() {
+        return Err(ServiceError::Ownership(
+            "both owned service registrations are missing".into(),
+        ));
+    }
+    Ok(file)
+}
+
+fn required(layout: &Layout) -> ServiceResult<Manifest> {
+    ownership::read(layout)?.ok_or_else(|| {
+        ServiceError::Ownership("this state directory has no owned service installation".into())
+    })
+}
+
+fn empty_status(layout: &Layout) -> ServiceStatus {
+    ServiceStatus {
+        service_id: layout.identity.service_id.clone(),
+        platform: layout.identity.platform,
+        registration: layout.identity.registration.clone(),
+        installed: false,
+        executable: None,
+        previous_executable: None,
+        enabled: false,
+        inhibited: true,
+        manager_state: ManagerState::Unloaded,
+        generation: 0,
+        pending: None,
+        daemon: None,
+    }
+}
+
+fn path_text(path: &Path) -> ServiceResult<&str> {
+    path.to_str()
+        .ok_or_else(|| ServiceError::Invalid("service paths must be UTF-8".into()))
+}
