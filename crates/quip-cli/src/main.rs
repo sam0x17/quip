@@ -6,6 +6,7 @@ use std::{io::IsTerminal, path::PathBuf, sync::Arc};
 mod asset_download;
 mod daemon_cli;
 mod goal_cli;
+mod mcp_cli;
 mod migration_cli;
 mod model_cli;
 mod print;
@@ -92,6 +93,11 @@ enum Action {
     Settings {
         #[command(subcommand)]
         command: SettingsAction,
+    },
+    /// Inspect and manage configured MCP servers.
+    Mcp {
+        #[command(subcommand)]
+        command: mcp_cli::McpAction,
     },
     /// Apply a verified local CLI and daemon update.
     Update(update_cli::UpdateArgs),
@@ -283,6 +289,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         Action::Daemon { command } => daemon_cli::run(paths, command).await?,
         Action::Setup(args) => setup_cli::run(paths, args).await?,
         Action::Settings { command } => settings_cli::run(paths, command).await?,
+        Action::Mcp { command } => mcp_cli::run(paths, command).await?,
         Action::Update(options) => update_cli::run(paths, options).await?,
         Action::Goal(options) => goal_cli::run(paths, options).await?,
         Action::Migration { command } => migration_cli::run(paths, command)?,
@@ -309,6 +316,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 Action::Daemon { .. }
                 | Action::Setup(_)
                 | Action::Settings { .. }
+                | Action::Mcp { .. }
                 | Action::Update(_)
                 | Action::Goal(_)
                 | Action::Migration { .. }
