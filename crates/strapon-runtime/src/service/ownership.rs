@@ -212,6 +212,11 @@ pub(super) fn read(layout: &Layout) -> ServiceResult<Option<Manifest>> {
         Err(error) => return Err(error),
     };
     let manifest: Manifest = serde_json::from_slice(&bytes)?;
+    validate(layout, &manifest)?;
+    Ok(Some(manifest))
+}
+
+pub(super) fn validate(layout: &Layout, manifest: &Manifest) -> ServiceResult<()> {
     if manifest.application != "strapon"
         || manifest.version != 1
         || manifest.identity != layout.identity
@@ -231,7 +236,35 @@ pub(super) fn read(layout: &Layout) -> ServiceResult<Option<Manifest>> {
             "service manifest identity or registration digest differs".into(),
         ));
     }
-    Ok(Some(manifest))
+    Ok(())
+}
+
+pub(super) fn read_update(layout: &Layout) -> ServiceResult<Option<update::PendingUpdate>> {
+    let path = layout.directory.join("update.json");
+    let bytes = match read_private(&path, MAX_MANIFEST_BYTES) {
+        Ok(bytes) => bytes,
+        Err(ServiceError::Io(error)) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    Ok(Some(serde_json::from_slice(&bytes)?))
+}
+
+pub(super) fn save_update(layout: &Layout, update: &update::PendingUpdate) -> ServiceResult<()> {
+    let bytes = serde_json::to_vec(update)?;
+    if bytes.len() > MAX_MANIFEST_BYTES {
+        return Err(ServiceError::Invalid(
+            "service update record exceeds size limit".into(),
+        ));
+    }
+    atomic_write(&layout.directory.join("update.json"), &bytes, false)
+}
+
+pub(super) fn remove_update(layout: &Layout) -> ServiceResult<()> {
+    let path = layout.directory.join("update.json");
+    private_if_present(&path)?;
+    fs::remove_file(path)?;
+    File::open(&layout.directory)?.sync_all()?;
+    Ok(())
 }
 
 /// Read only enough untrusted identity to derive the installation's layout.
@@ -365,6 +398,17 @@ pub(super) fn executable(path: &Path) -> ServiceResult<PathBuf> {
 /// Keep the service executable independent of a build tree or later CLI update.
 /// A generation is addressed by its bytes and retained for registration rollback.
 pub(super) fn stage_executable(layout: &Layout, source: &Path) -> ServiceResult<PathBuf> {
+    stage_executable_with_digest(layout, source, None)
+}
+
+pub(super) fn stage_executable_with_digest(
+    layout: &Layout,
+    source: &Path,
+    expected_digest: Option<&str>,
+) -> ServiceResult<PathBuf> {
+    if let Some(digest) = expected_digest {
+        validate_digest(digest)?;
+    }
     let source = executable(source)?;
     let mut source =
         File::from(rustix::fs::open(&source, READ_FLAGS, Mode::empty()).map_err(io::Error::from)?);
@@ -399,6 +443,11 @@ pub(super) fn stage_executable(layout: &Layout, source: &Path) -> ServiceResult<
         if length != before.len() || !same_contents(&before, &source.metadata()?) {
             return Err(ServiceError::Invalid(
                 "service executable changed while it was being copied".into(),
+            ));
+        }
+        if expected_digest.is_some_and(|expected| expected != digest) {
+            return Err(ServiceError::Invalid(
+                "service executable SHA-256 differs from the approved candidate".into(),
             ));
         }
         target.set_permissions(fs::Permissions::from_mode(0o700))?;
@@ -450,6 +499,43 @@ pub(super) fn stage_executable(layout: &Layout, source: &Path) -> ServiceResult<
         let _ = rustix::fs::unlinkat(&directory, temporary.as_str(), AtFlags::empty());
     }
     result
+}
+
+pub(super) fn verify_staged_executable(layout: &Layout, digest: &str) -> ServiceResult<PathBuf> {
+    validate_digest(digest)?;
+    let bin = layout.directory.join("bin");
+    owned_directory(&bin, true)?;
+    let generation = bin.join(digest);
+    owned_directory(&generation, true)?;
+    let path = generation.join("strapon");
+    let mut file = open_private(&path)?;
+    let before = file.metadata()?;
+    if before.mode() & 0o777 != 0o700 || before.len() == 0 {
+        return Err(ServiceError::Ownership(
+            "staged service executable permissions or size differ".into(),
+        ));
+    }
+    let (actual, length) = copy_and_hash(&mut file, &mut io::sink())?;
+    if actual != digest || length != before.len() || !same_contents(&before, &file.metadata()?) {
+        return Err(ServiceError::Ownership(
+            "staged service executable contents differ".into(),
+        ));
+    }
+    Ok(path)
+}
+
+fn validate_digest(digest: &str) -> ServiceResult<()> {
+    if digest.len() == 64
+        && digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        Ok(())
+    } else {
+        Err(ServiceError::Invalid(
+            "expected a lowercase SHA-256 digest".into(),
+        ))
+    }
 }
 
 fn copy_and_hash(reader: &mut impl Read, writer: &mut impl Write) -> ServiceResult<(String, u64)> {

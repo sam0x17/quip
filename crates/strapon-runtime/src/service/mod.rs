@@ -8,6 +8,7 @@ mod ownership;
 mod runner;
 #[cfg(test)]
 mod tests;
+mod update;
 
 pub use lifecycle::{LifecycleControl, LifecycleFuture};
 pub use runner::{
@@ -105,6 +106,7 @@ pub struct ServiceStatus {
     pub platform: ServicePlatform,
     pub registration: PathBuf,
     pub installed: bool,
+    pub executable: Option<PathBuf>,
     pub enabled: bool,
     pub inhibited: bool,
     pub manager_state: ManagerState,
@@ -153,6 +155,7 @@ impl ServiceManager {
     pub async fn install(&self) -> ServiceResult<ServiceStatus> {
         let layout = ownership::paths(&self.spec, true)?;
         let _lock = ownership::lock(&layout)?;
+        update::require_no_update(&layout)?;
         let old = ownership::read(&layout)?;
         if let Some(old) = &old {
             ownership::check_registration(&layout, old)?;
@@ -248,6 +251,7 @@ impl ServiceManager {
     pub async fn start(&self) -> ServiceResult<ServiceStatus> {
         let layout = ownership::paths(&self.spec, false)?;
         let _lock = ownership::lock(&layout)?;
+        update::require_no_update(&layout)?;
         let mut manifest = required(&layout)?;
         self.start_inner(&layout, &mut manifest).await
     }
@@ -255,6 +259,7 @@ impl ServiceManager {
     pub async fn stop(&self, force: bool) -> ServiceResult<ServiceStatus> {
         let layout = ownership::paths(&self.spec, false)?;
         let _lock = ownership::lock(&layout)?;
+        update::require_no_update(&layout)?;
         let mut manifest = required(&layout)?;
         self.stop_inner(&layout, &mut manifest, force).await
     }
@@ -262,6 +267,7 @@ impl ServiceManager {
     pub async fn restart(&self, force: bool) -> ServiceResult<ServiceStatus> {
         let layout = ownership::paths(&self.spec, false)?;
         let _lock = ownership::lock(&layout)?;
+        update::require_no_update(&layout)?;
         let mut manifest = required(&layout)?;
         self.stop_inner(&layout, &mut manifest, force).await?;
         self.start_inner(&layout, &mut manifest).await
@@ -277,10 +283,14 @@ impl ServiceManager {
 
     pub async fn status(&self) -> ServiceResult<ServiceStatus> {
         let layout = ownership::paths(&self.spec, false)?;
-        match ownership::read(&layout)? {
+        let mut status = match ownership::read(&layout)? {
             Some(manifest) => self.status_from(&layout, &manifest).await,
             None => Ok(empty_status(&layout)),
+        }?;
+        if status.pending.is_none() && ownership::read_update(&layout)?.is_some() {
+            status.pending = Some("updating".into());
         }
+        Ok(status)
     }
 
     /// Restore the prior owned registration, or remove a fresh installation.
@@ -288,6 +298,7 @@ impl ServiceManager {
     pub async fn rollback(&self) -> ServiceResult<ServiceStatus> {
         let layout = ownership::paths(&self.spec, false)?;
         let _lock = ownership::lock(&layout)?;
+        update::require_no_update(&layout)?;
         let manifest = required(&layout)?;
         // The attempted installation may have stopped after saving its manifest
         // and before publishing its registration. Both recorded bytes are owned.
@@ -359,15 +370,28 @@ impl ServiceManager {
         layout: &Layout,
         manifest: &Manifest,
     ) -> ServiceResult<ServiceStatus> {
-        let installed = if matches!(
+        let executable = if matches!(
             manifest.pending.as_deref(),
             Some("installing" | "rolling_back")
         ) {
-            ownership::registration_file(layout, &manifest.current, manifest.previous.as_ref())?
-                != RegistrationFile::Missing
+            match ownership::registration_file(
+                layout,
+                &manifest.current,
+                manifest.previous.as_ref(),
+            )? {
+                RegistrationFile::Current => Some(manifest.current.executable.clone()),
+                RegistrationFile::Previous => manifest
+                    .previous
+                    .as_ref()
+                    .map(|prior| prior.executable.clone()),
+                RegistrationFile::Missing => None,
+            }
         } else {
             ownership::check_registration(layout, manifest)?;
-            manifest.current.installed
+            manifest
+                .current
+                .installed
+                .then(|| manifest.current.executable.clone())
         };
         let manager = self.inspect_manager(layout, Some(manifest)).await?;
         let daemon = self
@@ -386,7 +410,8 @@ impl ServiceManager {
             service_id: layout.identity.service_id.clone(),
             platform: self.spec.platform,
             registration: layout.identity.registration.clone(),
-            installed,
+            installed: executable.is_some(),
+            executable,
             enabled: manager.enabled.unwrap_or(manifest.current.enabled),
             inhibited: manifest.current.inhibited,
             manager_state: manager.state,
@@ -535,6 +560,7 @@ fn empty_status(layout: &Layout) -> ServiceStatus {
         platform: layout.identity.platform,
         registration: layout.identity.registration.clone(),
         installed: false,
+        executable: None,
         enabled: false,
         inhibited: true,
         manager_state: ManagerState::Unloaded,

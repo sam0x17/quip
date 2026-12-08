@@ -400,15 +400,19 @@ impl ServiceManager {
             let before = manifest.operation_before.clone().ok_or_else(|| {
                 ServiceError::Degraded("missing pre-shutdown service flags".into())
             })?;
+            let restore_manager = manifest.pending.as_deref() == Some("restoring_stop")
+                || manifest.current.enabled != before.enabled;
             manifest.current = before;
-            // If restoring the manager flags fails or the controller exits,
-            // another stop invocation uses this same abort and flags.
-            manifest.pending = Some("restoring_stop".into());
-            ownership::save(layout, manifest)?;
-            if manifest.current.enabled {
-                self.enable_manager(layout, manifest).await?;
-            } else {
-                self.disable_manager(layout).await?;
+            if restore_manager {
+                // If restoring the manager flags fails or the controller exits,
+                // another stop invocation uses this same abort and flags.
+                manifest.pending = Some("restoring_stop".into());
+                ownership::save(layout, manifest)?;
+                if manifest.current.enabled {
+                    self.enable_manager(layout, manifest).await?;
+                } else {
+                    self.disable_manager(layout).await?;
+                }
             }
             manifest.shutdown_ticket = None;
             manifest.pending = None;
