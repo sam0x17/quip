@@ -23,6 +23,32 @@ pub(super) struct Registration {
     pub(super) path: PathBuf,
     pub(super) program: PathBuf,
     pub(super) digest: String,
+    arguments: Vec<String>,
+    working_directory: PathBuf,
+}
+
+impl Registration {
+    pub(super) fn verify_loaded(&self, output: &str) -> ServiceResult<()> {
+        let mut arguments = output
+            .lines()
+            .skip_while(|line| *line != "\targuments = {")
+            .skip(1);
+        for argument in &self.arguments {
+            if arguments.next().and_then(|line| line.strip_prefix("\t\t")) != Some(argument) {
+                return Err(ownership("differs from the arguments loaded by launchd"));
+            }
+        }
+        if arguments.next() != Some("\t}")
+            || output
+                .lines()
+                .find_map(|line| line.strip_prefix("\tworking directory = "))
+                .map(Path::new)
+                != Some(self.working_directory.as_path())
+        {
+            return Err(ownership("differs from the command loaded by launchd"));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -125,6 +151,8 @@ pub(super) fn inspect(
         path: path.to_owned(),
         program,
         digest: hash(&bytes),
+        arguments: agent.program_arguments,
+        working_directory: agent.working_directory,
     }))
 }
 
@@ -222,7 +250,7 @@ fn canonical_directory(path: &Path) -> ServiceResult<PathBuf> {
     Ok(canonical)
 }
 
-fn owned_directory(path: &Path, uid: u32) -> ServiceResult<PathBuf> {
+pub(super) fn owned_directory(path: &Path, uid: u32) -> ServiceResult<PathBuf> {
     let path = canonical_directory(path)?;
     let metadata = fs::symlink_metadata(&path)?;
     if metadata.uid() != uid || metadata.mode() & 0o022 != 0 {
@@ -233,7 +261,7 @@ fn owned_directory(path: &Path, uid: u32) -> ServiceResult<PathBuf> {
     Ok(path)
 }
 
-fn read_owned_file(path: &Path, uid: u32, limit: u64) -> ServiceResult<Option<Vec<u8>>> {
+pub(super) fn read_owned_file(path: &Path, uid: u32, limit: u64) -> ServiceResult<Option<Vec<u8>>> {
     let named = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -436,6 +464,32 @@ if __name__ == "__main__":
         fixture.plist["ProgramArguments"][6] = json!(fixture.runtime);
         fixture.write();
         assert!(matches!(fixture.inspect(), Err(ServiceError::Ownership(_))));
+    }
+
+    #[test]
+    fn loaded_arguments_must_match_the_reviewed_property_list() {
+        let fixture = Fixture::new(false);
+        fixture.write();
+        let registration = fixture.inspect().unwrap().unwrap();
+        let mut output = String::from("\targuments = {\n");
+        for argument in &registration.arguments {
+            output.push_str(&format!("\t\t{argument}\n"));
+        }
+        output.push_str(&format!(
+            "\t}}\n\tworking directory = {}\n",
+            registration.working_directory.display()
+        ));
+        registration.verify_loaded(&output).unwrap();
+        assert!(
+            registration
+                .verify_loaded(&output.replace("--model-dir", "--ignored"))
+                .is_err()
+        );
+        assert!(
+            registration
+                .verify_loaded(&output.replace("working directory = ", "other = "))
+                .is_err()
+        );
     }
 
     #[test]

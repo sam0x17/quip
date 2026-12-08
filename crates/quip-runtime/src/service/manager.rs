@@ -5,7 +5,7 @@ pub(super) struct ManagerView {
     pub state: ManagerState,
     pub enabled: Option<bool>,
     pub pid: Option<u32>,
-    program: Option<PathBuf>,
+    pub(super) program: Option<PathBuf>,
     needs_reload: bool,
 }
 
@@ -44,7 +44,7 @@ impl ServiceManager {
             .await
     }
 
-    async fn checked(
+    pub(super) async fn checked(
         &self,
         layout: &Layout,
         operation: &'static str,
@@ -60,6 +60,61 @@ impl ServiceManager {
         Ok(())
     }
 
+    pub(super) async fn launchd_service(
+        &self,
+        layout: &Layout,
+        label: &str,
+    ) -> ServiceResult<(bool, Option<CommandOutput>)> {
+        let domain = format!("gui/{}", layout.identity.uid);
+        // A failed lookup alone does not establish absence.
+        let disabled = self
+            .command(layout, vec!["print-disabled".into(), domain.clone().into()])
+            .await?;
+        if disabled.code != Some(0) {
+            return Err(ServiceError::ManagerCommand {
+                operation: "inspect disabled state",
+                code: disabled.code,
+            });
+        }
+        let disabled = utf8(&disabled.stdout)?;
+        if !disabled.contains("disabled services = {") {
+            return Err(ServiceError::Degraded(
+                "unrecognized launchd disabled-state response".into(),
+            ));
+        }
+        let prefix = format!("\"{label}\" => ");
+        let enabled = disabled
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(&prefix))
+            .map(|value| match value {
+                "enabled" => Ok(true),
+                "disabled" => Ok(false),
+                _ => Err(ServiceError::Degraded(
+                    "unrecognized launchd enablement".into(),
+                )),
+            })
+            .transpose()?
+            .unwrap_or(true);
+        let output = self
+            .command(
+                layout,
+                vec!["print".into(), format!("{domain}/{label}").into()],
+            )
+            .await?;
+        if output.code == Some(113)
+            && utf8(&output.stderr)?.contains(&format!("Could not find service \"{label}\""))
+        {
+            return Ok((enabled, None));
+        }
+        if output.code != Some(0) {
+            return Err(ServiceError::ManagerCommand {
+                operation: "inspect",
+                code: output.code,
+            });
+        }
+        Ok((enabled, Some(output)))
+    }
+
     pub(super) async fn inspect_manager(
         &self,
         layout: &Layout,
@@ -67,61 +122,13 @@ impl ServiceManager {
     ) -> ServiceResult<ManagerView> {
         match self.spec.platform {
             ServicePlatform::Launchd => {
-                let domain = format!("gui/{}", layout.identity.uid);
-                // A failed lookup alone does not establish absence: prove the
-                // user's manager domain is responsive first.
-                let disabled = self
-                    .command(layout, vec!["print-disabled".into(), domain.into()])
+                let (enabled, output) = self
+                    .launchd_service(layout, &layout.identity.service_id)
                     .await?;
-                if disabled.code != Some(0) {
-                    return Err(ServiceError::ManagerCommand {
-                        operation: "inspect disabled state",
-                        code: disabled.code,
-                    });
+                match output {
+                    Some(output) => launchd_view(utf8(&output.stdout)?, layout, manifest, enabled),
+                    None => Ok(ManagerView::unloaded_launchd(enabled)),
                 }
-                let disabled = utf8(&disabled.stdout)?;
-                if !disabled.contains("disabled services = {") {
-                    return Err(ServiceError::Degraded(
-                        "unrecognized launchd disabled-state response".into(),
-                    ));
-                }
-                let prefix = format!("\"{}\" => ", layout.identity.service_id);
-                let enabled = disabled
-                    .lines()
-                    .find_map(|line| line.trim().strip_prefix(&prefix))
-                    .map(|value| match value {
-                        "enabled" => Ok(true),
-                        "disabled" => Ok(false),
-                        _ => Err(ServiceError::Degraded(
-                            "unrecognized launchd enablement".into(),
-                        )),
-                    })
-                    .transpose()?
-                    .unwrap_or(true);
-                let output = self
-                    .command(layout, vec!["print".into(), target(layout).into()])
-                    .await?;
-                if output.code == Some(113)
-                    && utf8(&output.stderr)?.contains(&format!(
-                        "Could not find service \"{}\"",
-                        layout.identity.service_id
-                    ))
-                {
-                    return Ok(ManagerView {
-                        state: ManagerState::Unloaded,
-                        enabled: Some(enabled),
-                        pid: None,
-                        program: None,
-                        needs_reload: false,
-                    });
-                }
-                if output.code != Some(0) {
-                    return Err(ServiceError::ManagerCommand {
-                        operation: "inspect",
-                        code: output.code,
-                    });
-                }
-                launchd_view(utf8(&output.stdout)?, layout, manifest, enabled)
             }
             ServicePlatform::Systemd => {
                 let output = self
@@ -286,6 +293,16 @@ impl ServiceManager {
 }
 
 impl ManagerView {
+    fn unloaded_launchd(enabled: bool) -> Self {
+        Self {
+            state: ManagerState::Unloaded,
+            enabled: Some(enabled),
+            pid: None,
+            program: None,
+            needs_reload: false,
+        }
+    }
+
     pub(super) fn check_activation(
         &self,
         platform: ServicePlatform,
@@ -320,6 +337,33 @@ fn launchd_view(
     manifest: Option<&Manifest>,
     enabled: bool,
 ) -> ServiceResult<ManagerView> {
+    let view = parse_launchd_view(output, &layout.identity.registration, enabled)?;
+    if let Some(program) = &view.program
+        && let Some(manifest) = manifest
+    {
+        let recovering = matches!(
+            manifest.pending.as_deref(),
+            Some("installing" | "rolling_back")
+        );
+        let previous = recovering
+            && manifest
+                .previous
+                .as_ref()
+                .is_some_and(|prior| prior.executable == *program);
+        if manifest.current.executable != *program && !previous {
+            return Err(ServiceError::Ownership(
+                "launchd program differs from the owned executable generation".into(),
+            ));
+        }
+    }
+    Ok(view)
+}
+
+pub(super) fn parse_launchd_view(
+    output: &str,
+    registered_path: &Path,
+    enabled: bool,
+) -> ServiceResult<ManagerView> {
     // Top-level fields use one tab; service dependencies have nested states.
     let field = |prefix: &str| {
         output
@@ -329,7 +373,7 @@ fn launchd_view(
     let registered = field("path = ").ok_or_else(|| {
         ServiceError::Ownership("launchd did not identify its registered file".into())
     })?;
-    if Path::new(registered) != layout.identity.registration {
+    if Path::new(registered) != registered_path {
         return Err(ServiceError::Ownership(
             "launchd service refers to a different registration".into(),
         ));
@@ -338,22 +382,6 @@ fn launchd_view(
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .ok_or_else(|| ServiceError::Ownership("launchd did not identify its program".into()))?;
-    if let Some(manifest) = manifest {
-        let recovering = matches!(
-            manifest.pending.as_deref(),
-            Some("installing" | "rolling_back")
-        );
-        let previous = recovering
-            && manifest
-                .previous
-                .as_ref()
-                .is_some_and(|prior| prior.executable == program);
-        if manifest.current.executable != program && !previous {
-            return Err(ServiceError::Ownership(
-                "launchd program differs from the owned executable generation".into(),
-            ));
-        }
-    }
     let pid = field("pid = ")
         .map(|value| manager_pid(value, "launchd"))
         .transpose()?
@@ -472,7 +500,7 @@ fn manager_pid(value: &str, manager: &str) -> ServiceResult<u32> {
         .map_err(|_| ServiceError::Degraded(format!("invalid {manager} process identity")))
 }
 
-fn utf8(bytes: &[u8]) -> ServiceResult<&str> {
+pub(super) fn utf8(bytes: &[u8]) -> ServiceResult<&str> {
     std::str::from_utf8(bytes)
         .map_err(|_| ServiceError::Degraded("service manager returned non-UTF-8 output".into()))
 }
