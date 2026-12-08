@@ -60,6 +60,7 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
     ),
     ("pi-settings", "Pi appearance and session preferences"),
     ("goal", "Start, inspect, or control a persistent goal"),
+    ("agents", "Inspect coordinated agents and their mail"),
 ];
 
 #[derive(Default)]
@@ -257,11 +258,11 @@ mod tests {
                 "  tree           Navigate session tree (switch branches)",
                 "  thinking       <level> — Set thinking level",
                 "  scoped-models  Enable/disable models for Ctrl+P cycling",
-                "  (1/28)",
+                "  (1/29)",
             ]
         );
         menu.move_selection(false, false);
-        assert_eq!(menu.take_selection(), Some((0, "goal")));
+        assert_eq!(menu.take_selection(), Some((0, "agents")));
 
         menu.refresh("  /res");
         assert_eq!(

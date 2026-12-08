@@ -5,7 +5,7 @@ pub(crate) mod render;
 mod settings;
 
 use crate::{
-    LaunchMode, TerminalMode, TuiError,
+    LaunchMode, TerminalMode, TuiError, agents,
     editor::{Editor, MAX_INPUT_BYTES},
     external_editor, goal,
     network::{self, Action, PickerRow, Update},
@@ -237,6 +237,7 @@ struct App {
     branch: Option<Branch>,
     run: Option<Run>,
     goal: Option<GoalCard>,
+    agent: Option<AgentCard>,
     preview: Option<TurnPreview>,
     rows: Vec<PickerRow>,
     selected: usize,
@@ -279,6 +280,7 @@ impl Default for App {
             branch: None,
             run: None,
             goal: None,
+            agent: None,
             preview: None,
             rows: Vec::new(),
             selected: 0,
@@ -448,6 +450,7 @@ impl App {
                 self.branch = Some(branch);
                 self.run = run;
                 self.goal = None;
+                self.agent = None;
                 self.transcript.replace(&nodes);
                 self.preview = None;
                 self.screen = Screen::Chat;
@@ -526,7 +529,7 @@ impl App {
                 self.pending = false;
                 self.status.clear();
             }
-            Update::GoalNotice(message) => {
+            Update::GoalNotice(message) | Update::AgentNotice(message) => {
                 self.pending = false;
                 self.status.clear();
                 self.scroll = 0;
@@ -546,6 +549,15 @@ impl App {
                     .find(|row| row.session.id == session_id)
                 {
                     row.goal = goal;
+                }
+            }
+            Update::AgentCard { session_id, agent } => {
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.id == session_id)
+                {
+                    self.agent = agent;
                 }
             }
             Update::Error { message, draft } => {
@@ -710,10 +722,11 @@ impl App {
         if text.trim_start().starts_with('/') {
             return self.command(text.trim_start(), actions);
         }
-        if self
-            .run
-            .as_ref()
-            .is_some_and(|run| !run.state.is_terminal())
+        if self.agent.is_none()
+            && self
+                .run
+                .as_ref()
+                .is_some_and(|run| !run.state.is_terminal())
         {
             self.status = "This chat owns an unfinished turn. Wait for completion, or use /pause and /run-resume. Your draft is preserved.".into();
             return false;
@@ -734,7 +747,12 @@ impl App {
             self.editor.take();
             self.pending = true;
             self.scroll = 0;
-            self.status = "Submitting prompt...".into();
+            self.status = if self.agent.is_some() {
+                "Sending agent guidance..."
+            } else {
+                "Submitting prompt..."
+            }
+            .into();
         }
         false
     }
@@ -745,6 +763,31 @@ impl App {
             .map_or((text, ""), |(a, b)| (a, b.trim()));
         match command {
             "/quit" => return true,
+            "/agents" => {
+                let action = match agents::Action::parse(argument) {
+                    Ok(action) => action,
+                    Err(message) => {
+                        self.status = message.into();
+                        return false;
+                    }
+                };
+                let Some(session) = self.session.clone() else {
+                    self.status = "Open a chat before using /agents.".into();
+                    return false;
+                };
+                if !self.send(
+                    actions,
+                    Action::AgentActivity {
+                        session,
+                        action,
+                        draft: text.into(),
+                    },
+                ) {
+                    return false;
+                }
+                self.pending = true;
+                self.status = "Loading agent activity...".into();
+            }
             "/goal" => {
                 let action = match goal::Action::parse(argument) {
                     Ok(action) => action,

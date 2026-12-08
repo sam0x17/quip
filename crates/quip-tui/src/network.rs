@@ -1,5 +1,6 @@
 //! The UI owns this client worker; accepted inference remains in the daemon.
 
+mod agents;
 mod goals;
 mod picker;
 
@@ -38,6 +39,11 @@ pub(crate) enum Action {
         action: goal::Action,
         draft: String,
     },
+    AgentActivity {
+        session: Session,
+        action: crate::agents::Action,
+        draft: String,
+    },
     Pause(RunLease),
     Resume(Run),
     Older(NodeId),
@@ -67,6 +73,11 @@ pub(crate) enum Update {
         goal: Option<GoalCard>,
     },
     GoalNotice(String),
+    AgentCard {
+        session_id: SessionId,
+        agent: Option<AgentCard>,
+    },
+    AgentNotice(String),
     Accepted,
     Error {
         message: String,
@@ -89,6 +100,10 @@ enum After {
     },
     Rename,
     Goal {
+        draft: String,
+        uncertain: bool,
+    },
+    Agent {
         draft: String,
         uncertain: bool,
     },
@@ -144,6 +159,7 @@ pub(crate) async fn work(
         branch: None,
         run: None,
         goal_card: None,
+        agent_card: None,
         goal_refresh: None,
         preview: None,
         pending: None,
@@ -197,6 +213,7 @@ struct Worker {
     branch: Option<Branch>,
     run: Option<Run>,
     goal_card: Option<GoalCard>,
+    agent_card: Option<AgentCard>,
     goal_refresh: Option<Instant>,
     preview: Option<PreviewCursor>,
     pending: Option<Pending>,
@@ -250,7 +267,7 @@ impl Worker {
         if self.pending.is_some() || self.pending_attach.is_some() {
             let draft = match action {
                 Action::Submit { text, .. } => Some(text),
-                Action::Goal { draft, .. } => Some(draft),
+                Action::Goal { draft, .. } | Action::AgentActivity { draft, .. } => Some(draft),
                 _ => None,
             };
             self.emit(Update::Error {
@@ -290,8 +307,24 @@ impl Worker {
                 branch,
                 text,
             } => {
-                self.pending = Some(prompt_pending(session, branch, text));
-                self.finish_pending().await?;
+                let assignment = if self.agent_card.is_some()
+                    && self
+                        .attached
+                        .as_ref()
+                        .is_some_and(|attached| attached.id == session.id)
+                {
+                    Ok(self.agent_card.clone())
+                } else {
+                    self.own_agent(&session).await
+                };
+                match assignment {
+                    Ok(Some(_)) => self.attach_agent_guidance(&session, text).await?,
+                    Ok(None) => {
+                        self.pending = Some(prompt_pending(session, branch, text));
+                        self.finish_pending().await?;
+                    }
+                    Err(error) => self.error(error, Some(text)).await,
+                }
             }
             Action::Rename { session, name } => {
                 self.pending = Some(Pending {
@@ -311,6 +344,27 @@ impl Worker {
                 action,
                 draft,
             } => self.goal_action(session_id, action, draft).await?,
+            Action::AgentActivity {
+                session,
+                action,
+                draft,
+            } => {
+                if self
+                    .attached
+                    .as_ref()
+                    .is_none_or(|attached| attached.id != session.id)
+                {
+                    self.error(
+                        TuiError::Message(
+                            "The chat changed before the agent command was submitted.".into(),
+                        ),
+                        Some(draft),
+                    )
+                    .await;
+                } else if let Err(error) = self.agent_activity(session, action, &draft).await {
+                    self.error(error, Some(draft)).await;
+                }
+            }
             Action::Pause(lease) => {
                 self.pending = Some(Pending {
                     action: ClientAction::CancelTurn(Box::new(CommandRequest::new(
@@ -371,13 +425,17 @@ impl Worker {
                         After::Goal {
                             uncertain: false,
                             ..
+                        } | After::Agent {
+                            uncertain: false,
+                            ..
                         }
                     ) =>
             {
                 let draft = match pending.after {
                     After::Submit { draft }
                     | After::Upload { draft, .. }
-                    | After::Goal { draft, .. } => Some(draft),
+                    | After::Goal { draft, .. }
+                    | After::Agent { draft, .. } => Some(draft),
                     After::Create { prompt } => prompt,
                     _ => None,
                 };
@@ -385,7 +443,9 @@ impl Worker {
                 return Ok(());
             }
             Err(error) => {
-                if let After::Goal { uncertain, .. } = &mut pending.after {
+                if let After::Goal { uncertain, .. } | After::Agent { uncertain, .. } =
+                    &mut pending.after
+                {
                     *uncertain = true;
                 }
                 self.pending = Some(pending);
@@ -414,6 +474,33 @@ impl Worker {
                         .into(),
                 ))
                 .await;
+            }
+            return Ok(());
+        }
+        if let ClientAction::AgentCommand(request) = &pending.action {
+            if let ServerResult::AgentCommand(receipt) = reply
+                && let AgentCommandResult::Mail(mail) = receipt.result
+                && receipt.command_id == request.id
+                && mail.context.id == MailId(request.id.0)
+            {
+                let label = match mail.item.mail.kind {
+                    MailKind::Redirect => "Guidance",
+                    MailKind::Answer => "Answer",
+                    _ => "Mail",
+                };
+                self.emit(Update::AgentNotice(format!(
+                    "{label} delivered to {}.",
+                    mail.item.mail.to
+                )))
+                .await;
+                self.goal_refresh = Some(Instant::now());
+            } else {
+                self.client = None;
+                if let After::Agent { uncertain, .. } = &mut pending.after {
+                    *uncertain = true;
+                }
+                self.pending = Some(pending);
+                self.emit(Update::Status("Agent receipt did not match the request. Reconnecting to retry the same command.".into())).await;
             }
             return Ok(());
         }
@@ -534,17 +621,19 @@ impl Worker {
         self.branch = Some(branch.clone());
         self.run = None;
         self.goal_card = None;
+        self.agent_card = None;
         self.preview = None;
         self.viewing_older = false;
         self.refresh_runs().await?;
         self.pending_attach = None;
         self.emit(Update::Attached {
-            session,
+            session: session.clone(),
             branch,
             nodes,
             run: self.run.clone(),
         })
         .await;
+        self.refresh_agent_card(&session).await;
         self.goal_refresh = Some(Instant::now());
         if self
             .deferred_prompt
@@ -641,6 +730,7 @@ impl Worker {
         }
         if self.goal_refresh.is_some_and(|at| Instant::now() >= at) {
             self.refresh_goal_card(session.id).await;
+            self.refresh_agent_card(&session).await;
         }
         Ok(())
     }

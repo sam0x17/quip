@@ -2,6 +2,7 @@
 
 use super::{App, Screen};
 use crate::{
+    agents,
     goal::status_label,
     palette::{editor_border, role},
     transcript::{safe_text, wrap_preview},
@@ -229,6 +230,9 @@ impl App {
         }
         if let Some(goal) = &self.goal {
             cwd.push_str(&format!(" • goal {}", status_label(goal.status)));
+        }
+        if let Some(agent) = &self.agent {
+            cwd.push_str(&format!(" • agent {}", agents::state_label(agent.state)));
         }
 
         let mut parts = Vec::new();

@@ -1,5 +1,6 @@
 //! Pi-inspired terminal client. Execution always belongs to the daemon.
 
+mod agents;
 mod app;
 mod editor;
 pub mod external_editor;
