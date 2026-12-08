@@ -192,3 +192,20 @@ async fn real_offline_generation() {
     )
     .unwrap();
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[tokio::test]
+async fn host_linker_checks_both_the_server_and_cuda_module() {
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().canonicalize().unwrap();
+    let executable = std::env::current_exe().unwrap();
+    let environment = LinuxEnvironment {
+        directory: app.clone(),
+        app: app.clone(),
+        executable: executable.clone(),
+    };
+    let error = environment.check_host_libraries().await.unwrap_err();
+    assert!(error.to_string().contains("libggml-cuda.so"));
+    symlink(executable, app.join("libggml-cuda.so")).unwrap();
+    environment.check_host_libraries().await.unwrap();
+}

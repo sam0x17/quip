@@ -6,7 +6,10 @@ mod pins;
 #[cfg(test)]
 mod tests;
 
-use crate::settings::{SettingsError, filesystem::Directory};
+use crate::{
+    service::{CommandRunner, ManagerCommand, SystemCommandRunner},
+    settings::{SettingsError, filesystem::Directory},
+};
 use pins::Pins;
 use quip_models::download::{
     DownloadCancellation, DownloadError, DownloadOptions, DownloadProgress, Downloader,
@@ -69,6 +72,34 @@ impl LinuxEnvironment {
     pub fn executable(&self) -> &Path {
         &self.executable
     }
+    /// Check the app and CUDA module against the host linker before fetching weights.
+    /// The glibc loader's --list operation does not execute model code or open a GPU.
+    pub async fn check_host_libraries(&self) -> io::Result<()> {
+        for path in [self.executable.clone(), self.app.join("libggml-cuda.so")] {
+            let output = SystemCommandRunner
+                .run(ManagerCommand {
+                    program: "/lib64/ld-linux-x86-64.so.2".into(),
+                    arguments: vec!["--list".into(), path.into_os_string()],
+                    environment: vec![
+                        ("LD_LIBRARY_PATH".into(), self.app.as_os_str().into()),
+                        ("LC_ALL".into(), "C".into()),
+                    ],
+                    working_directory: self.app.clone(),
+                    timeout: Duration::from_secs(8),
+                    max_output_bytes: 32 * 1024,
+                })
+                .await
+                .map_err(io::Error::other)?;
+            if output.code != Some(0) {
+                return Err(io::Error::other(format!(
+                    "CUDA server host-library check failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Put only this directory on the child process's LD_LIBRARY_PATH.
     pub fn library_directory(&self) -> &Path {
         &self.app

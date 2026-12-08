@@ -97,7 +97,7 @@ The host probe found Ubuntu 26.04.1 LTS, NVIDIA driver `595.91.07`, Python 3.14.
 
 ## Managed candidate
 
-Setup checks for x86_64 Linux, at least 60 GiB of visible system RAM, and an RTX 4090 with compute capability 8.9, at least 24,000 MiB of VRAM and driver 570.124.06 or newer. It provisions the pinned server and CUDA libraries without changing the host driver. It verifies the Q3_K_M weights and F16 projector before activating the user service. `quip model download qwen4-standard` prepares the other variant. Both use the configured model directory and per-model overrides. The default directory is `~/.quip/models/<model>`.
+Setup checks for x86_64 Linux, at least 60 GiB of visible system RAM, and an RTX 4090 with compute capability 8.9, at least 24,000 MiB of VRAM and driver 570.124.06 or newer. It provisions the pinned server and CUDA libraries, then checks their dependencies with the host glibc loader before fetching weights. It verifies the Q3_K_M weights and F16 projector before activating the user service. `quip model download qwen4-standard` prepares the other variant. Both use the configured model directory and per-model overrides. The default directory is `~/.quip/models/<model>`.
 
 The daemon starts an authenticated loopback router with a single inference slot. The first request loads the model. The initial profile uses an 8,192-token context, 1,024 output tokens, lazy PLE and a 900-second idle timeout. Zero disables idle sleep. At dispatch Quip checks the selected GPU for other compute processes and requires at least 16 GiB of available system RAM. Other applications can acquire the GPU after this check.
 
