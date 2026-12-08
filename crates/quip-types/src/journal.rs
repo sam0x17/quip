@@ -222,6 +222,31 @@ pub struct QueuedInput {
     pub id: NodeId,
     pub kind: QueuedInputKind,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<InputAttachment>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputAttachment {
+    /// The visible editor text identifying this attachment.
+    pub label: String,
+    pub source: BlobRef,
+}
+
+impl InputAttachment {
+    pub fn block(&self) -> ContentBlock {
+        if self.source.media_type == "text/plain" {
+            ContentBlock::TextBlob {
+                source: self.source.clone(),
+                preview: self.label.clone(),
+                kind: TextBlobKind::Text,
+            }
+        } else {
+            ContentBlock::Image {
+                source: self.source.clone(),
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

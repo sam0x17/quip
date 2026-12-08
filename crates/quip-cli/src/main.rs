@@ -38,9 +38,9 @@ struct Arguments {
     /// Choose how chat uses the terminal screen.
     #[arg(long, global = true, value_enum, default_value = "fullscreen")]
     tui_mode: TuiMode,
-    /// Initial prompt for a new chat, or the prompt to submit in print mode.
-    #[arg(value_name = "PROMPT")]
-    prompt: Option<String>,
+    /// Initial prompt and any @file attachments. Quote paths or prompts containing spaces.
+    #[arg(value_name = "PROMPT_OR_@FILE")]
+    prompt: Vec<String>,
     /// Submit one prompt, print the final assistant answer, and exit.
     #[arg(short = 'p', long)]
     print: bool,
@@ -425,7 +425,7 @@ fn chat_target(arguments: &Arguments) -> Result<Option<ChatTarget>, Box<dyn std:
         }
         Some(Action::Continue) if alias.is_none() => Ok(Some(ChatTarget::Continue)),
         Some(_) if alias.is_some() => Err("choose a chat alias or a subcommand, not both".into()),
-        Some(_) if arguments.print || arguments.json || arguments.prompt.is_some() => {
+        Some(_) if arguments.print || arguments.json || !arguments.prompt.is_empty() => {
             Err("prompt, --print, and --json apply to chat commands only".into())
         }
         Some(_) => Ok(None),
@@ -435,11 +435,35 @@ fn chat_target(arguments: &Arguments) -> Result<Option<ChatTarget>, Box<dyn std:
 async fn run_chat(
     paths: RuntimePaths,
     target: ChatTarget,
-    explicit_prompt: Option<String>,
+    arguments: Vec<String>,
     print_requested: bool,
     json: bool,
     terminal_mode: quip_tui::TerminalMode,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let mut paths_to_read = Vec::new();
+    let mut explicit = None;
+    for argument in arguments {
+        if let Some(path) = argument.strip_prefix('@').filter(|path| !path.is_empty()) {
+            paths_to_read.push(PathBuf::from(path));
+        } else if explicit.replace(argument).is_some() {
+            return Err(
+                "quote the initial prompt as one argument; list each @file separately".into(),
+            );
+        }
+    }
+    // Capture attachments before creating a session. Paths are never opened by the daemon.
+    let cwd = std::env::current_dir()?;
+    let mut content = tokio::task::spawn_blocking(move || {
+        quip_runtime::prompt::UserPrompt::with_files(&paths_to_read, &cwd)
+    })
+    .await??;
+    if let Some(text) = explicit {
+        content.text.push_str(&text);
+    }
+    if content.text.len() > MAX_INPUT_BYTES {
+        return Err("combined prompt exceeds 4 MiB; supply a file for the agent to read".into());
+    }
+    let explicit_prompt = (!content.text.is_empty()).then_some(content);
     let stdin_is_terminal = std::io::stdin().is_terminal();
     let print_mode =
         print_requested || json || !stdin_is_terminal || !std::io::stdout().is_terminal();
@@ -449,7 +473,8 @@ async fn run_chat(
         } else {
             read_input(tokio::io::stdin()).await?
         };
-        let prompt = combine_prompt(explicit_prompt, input)?;
+        let mut prompt = explicit_prompt.unwrap_or_default();
+        prompt.text = combine_prompt(Some(prompt.text), input)?;
         let selection = match target {
             ChatTarget::New | ChatTarget::Ephemeral => print::SessionSelection::New {
                 ephemeral: target == ChatTarget::Ephemeral,

@@ -1,4 +1,5 @@
 use super::*;
+use base64::Engine;
 use std::os::unix::fs::PermissionsExt;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -203,7 +204,8 @@ async fn disconnected_mutation_reuses_the_exact_durable_command() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let (_directory, paths, listener) = fixture();
         let (session, branch) = session();
-        let pending = prompt_pending(session.clone(), branch.clone(), "preserve λ input".into());
+        let pending =
+            prompt_pending(session.clone(), branch.clone(), "preserve λ input".into()).unwrap();
         let ClientAction::StartTurn(request) = &pending.action else {
             panic!()
         };
@@ -650,12 +652,8 @@ async fn large_prompt_upload_preserves_all_bytes_and_references_the_blob() {
         let (session, branch) = session();
         let text = format!("{}\nlast line", "λ🙂".repeat(100_000));
         let expected = text.clone();
-        let length = text.len() as u64;
-        let source = BlobRef {
-            sha256: "a".repeat(64),
-            byte_length: length,
-            media_type: "text/plain".into(),
-        };
+        let (_, uploads) = UserPrompt::from(text.clone()).prepare().unwrap();
+        let source = uploads[0].reference.clone();
         let returned = source.clone();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
@@ -682,7 +680,7 @@ async fn large_prompt_upload_preserves_all_bytes_and_references_the_blob() {
             stream.get_mut().write_all(&bytes).await.unwrap();
         });
         let mut worker = worker(paths);
-        worker.pending = Some(prompt_pending(session, branch, text.clone()));
+        worker.pending = Some(prompt_pending(session, branch, text.clone().into()).unwrap());
         worker.finish_pending().await.unwrap();
         let pending = worker.pending.as_ref().unwrap();
         let ClientAction::StartTurn(request) = &pending.action else {

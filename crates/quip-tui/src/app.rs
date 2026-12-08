@@ -1,3 +1,4 @@
+mod attachments;
 mod completion;
 mod input;
 mod picker;
@@ -163,6 +164,10 @@ pub(crate) async fn run(
                 }
             },
         }
+        if let Some(paste) = app.attachments.paste.take() {
+            app.finish_paste(paste).await;
+            dirty = true;
+        }
         if std::mem::take(&mut app.input.edit_external) {
             match app.prepare_external_editor() {
                 Ok(edit) => {
@@ -243,6 +248,7 @@ impl PickerSort {
 }
 
 struct App {
+    attachments: attachments::Attachments,
     ephemeral: bool,
     input: input::Input,
     paths: Option<RuntimePaths>,
@@ -290,6 +296,7 @@ struct App {
 impl Default for App {
     fn default() -> Self {
         Self {
+            attachments: Default::default(),
             ephemeral: false,
             input: input::Input::default(),
             paths: None,
@@ -471,6 +478,12 @@ impl App {
                     && tree.summary_progress().is_none()
                 {
                     tree.paste(&text);
+                } else if self.screen == Screen::Chat
+                    && self.session.is_some()
+                    && !self.switching
+                    && let Some(paths) = attachments::dropped_paths(&text)
+                {
+                    self.attachments.paste = Some(attachments::Paste::Drop { text, paths });
                 } else {
                     self.insert(&text);
                 }
@@ -674,6 +687,13 @@ impl App {
             Update::TreeLabelSaved { node, branch } => self.tree_label_saved(*node, branch),
             Update::BranchSummary { id, state } => self.update_branch_summary(id, state),
             Update::Accepted => {
+                if let Some(session) = &self.session {
+                    let keep = self.attachments.selected(session.id, self.editor.text());
+                    self.attachments.forget(session.id);
+                    if !keep.is_empty() {
+                        self.attachments.restore(session.id, keep);
+                    }
+                }
                 self.pending = false;
                 self.status.clear();
             }
@@ -681,6 +701,16 @@ impl App {
                 self.input_queue = Some((branch_id, items));
             }
             Update::RestoredInputs(items) => {
+                if let Some(session) = &self.session {
+                    self.attachments.restore(
+                        session.id,
+                        items
+                            .iter()
+                            .flat_map(|i| i.attachments.iter().cloned())
+                            .map(quip_runtime::prompt::Attachment::stored)
+                            .collect(),
+                    );
+                }
                 self.pending = false;
                 self.restoring_inputs = false;
                 if items.is_empty() {
@@ -893,13 +923,26 @@ impl App {
         if text.trim().is_empty() {
             return false;
         }
-        if text.trim_start().starts_with('/') {
+        if text.trim_start().starts_with('/')
+            && !self.session.as_ref().is_some_and(|session| {
+                self.attachments
+                    .selected(session.id, &text)
+                    .iter()
+                    .any(|file| text.trim_start().starts_with(&file.item.label))
+            })
+        {
             return self.command(text.trim_start(), actions);
         }
         let (Some(session), Some(branch)) = (self.session.clone(), self.branch.clone()) else {
             self.status = "Attach or create a chat before sending a prompt.".into();
             return false;
         };
+        let files = self.attachments.selected(session.id, &text);
+        if self.agent.is_some() && !files.is_empty() {
+            self.status =
+                "Send attachments to the root chat; direct child guidance accepts text.".into();
+            return false;
+        }
         let action = if let Some(run) = &self.run
             && self.agent.is_none()
             && !run.state.is_terminal()
@@ -916,12 +959,14 @@ impl App {
                 lease: run.lease(),
                 kind,
                 text: text.clone(),
+                attachments: files,
             }
         } else {
             Action::Submit {
                 session,
                 branch,
                 text: text.clone(),
+                attachments: files,
             }
         };
         let queueing = matches!(action, Action::QueueInput { .. });
@@ -1298,6 +1343,7 @@ mod tests {
             session,
             branch,
             text,
+            ..
         } = rx.try_recv().unwrap()
         else {
             panic!()

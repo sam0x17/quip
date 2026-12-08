@@ -6,6 +6,10 @@ pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_QUERY_ITEMS: u32 = 1000;
 pub const MAX_BLOB_CHUNK_BYTES: u32 = 64 * 1024;
 pub const MAX_STORED_TEXT_BYTES: usize = 4 * 1024 * 1024;
+/// Per-image upload bound leaves room for base64 and the IPC envelope.
+pub const MAX_UPLOAD_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_PROMPT_IMAGES: usize = 16;
+pub const MAX_PROMPT_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_TREE_LABEL_BYTES: usize = 1024;
 pub const MAX_BRANCH_SUMMARY_INSTRUCTIONS_BYTES: usize = 8192;
 
@@ -212,6 +216,9 @@ pub enum ClientAction {
         length: u32,
     },
     StoreTextBlob {
+        base64: String,
+    },
+    StoreImageBlob {
         base64: String,
     },
     GetSession {

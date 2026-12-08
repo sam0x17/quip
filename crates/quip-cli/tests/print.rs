@@ -819,11 +819,10 @@ fn large_piped_prompt_uploads_before_submission_and_keeps_exact_utf8() {
                 .unwrap(),
             expected.as_bytes()
         );
-        let source = BlobRef {
-            sha256: "d".repeat(64),
-            byte_length: expected.len() as u64,
-            media_type: "text/plain".into(),
-        };
+        let (_, uploads) = quip_runtime::prompt::UserPrompt::from(expected.clone())
+            .prepare()
+            .unwrap();
+        let source = uploads[0].reference.clone();
         reply(
             &mut stream,
             &request,

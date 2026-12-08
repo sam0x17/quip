@@ -58,6 +58,10 @@ impl Store {
         };
         let outcome = if let Some(input) = queued {
             let branch = branch(&tx, run.branch_id)?;
+            let mut message = Message::text(Role::User, input.text);
+            message
+                .content
+                .extend(input.attachments.iter().map(InputAttachment::block));
             commands::apply(
                 &tx,
                 &Command::AppendNode {
@@ -65,7 +69,7 @@ impl Store {
                     branch_id: run.branch_id,
                     expected_revision: branch.context_revision,
                     id: input.id,
-                    payload: NodePayload::Message(Message::text(Role::User, input.text)),
+                    payload: NodePayload::Message(message),
                     lease: Some(lease),
                     consume_mail: None,
                 },
@@ -123,6 +127,30 @@ pub(super) fn enqueue(
     }
     if input.text.trim().is_empty() || input.text.contains('\0') {
         return Err(StoreError::Invalid("queued input must contain text".into()));
+    }
+    if input.attachments.len() > MAX_PROMPT_IMAGES
+        || input.attachments.iter().any(|item| {
+            item.label.is_empty()
+                || item.label.len() > 4096
+                || item.label.chars().any(char::is_control)
+                || !input.text.contains(&item.label)
+                || !matches!(
+                    item.source.media_type.as_str(),
+                    "text/plain" | "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+                )
+                || item.source.sha256.len() != 64
+                || !item.source.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+                || item.source.byte_length > MAX_UPLOAD_IMAGE_BYTES as u64
+                || item.source.byte_length == 0
+        })
+        || input
+            .attachments
+            .iter()
+            .map(|item| item.source.byte_length)
+            .sum::<u64>()
+            > MAX_PROMPT_IMAGE_BYTES as u64
+    {
+        return Err(StoreError::Invalid("invalid queued attachment".into()));
     }
     commands::unused(c, "nodes", &input.id.to_string())?;
     commands::unused(c, "queued_inputs", &input.id.to_string())?;
@@ -269,6 +297,7 @@ mod tests {
                 branch_id,
                 lease,
                 input: QueuedInput {
+                    attachments: Vec::new(),
                     id: NodeId::new(),
                     kind,
                     text: text.into(),

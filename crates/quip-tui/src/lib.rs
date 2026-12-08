@@ -2,6 +2,7 @@
 
 mod agents;
 mod app;
+mod clipboard;
 mod editor;
 pub mod external_editor;
 mod goal;
@@ -21,7 +22,7 @@ pub enum LaunchMode {
     New {
         ephemeral: bool,
         cwd: PathBuf,
-        initial_prompt: Option<String>,
+        initial_prompt: Option<quip_runtime::prompt::UserPrompt>,
     },
     Resume {
         session: Option<SessionId>,

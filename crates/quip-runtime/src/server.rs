@@ -372,6 +372,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 | ClientAction::ResumeTurn(_)
                 | ClientAction::GoalCommand(_)
                 | ClientAction::AgentCommand(_)
+                | ClientAction::StoreImageBlob { .. }
                 | ClientAction::StoreTextBlob { .. }
         ) || matches!(&request.action, ClientAction::BranchSummary(action)
             if matches!(action.as_ref(), BranchSummaryAction::Start(_)))
@@ -507,11 +508,19 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 .await
                 .map_err(|_| RuntimeError::WorkerStopped)?
             }
-        } else if let ClientAction::StoreTextBlob { base64 } = &request.action {
-            if base64.len() > MAX_STORED_TEXT_BYTES.div_ceil(3) * 4 {
+        } else if let ClientAction::StoreTextBlob { base64 }
+        | ClientAction::StoreImageBlob { base64 } = &request.action
+        {
+            let image = matches!(request.action, ClientAction::StoreImageBlob { .. });
+            let limit = if image {
+                MAX_UPLOAD_IMAGE_BYTES
+            } else {
+                MAX_STORED_TEXT_BYTES
+            };
+            if base64.len() > limit.div_ceil(3) * 4 {
                 Err(protocol(
                     ErrorCode::InvalidRequest,
-                    "text upload exceeds 4 MiB",
+                    "blob upload exceeds 4 MiB",
                 ))
             } else {
                 let encoded = base64.clone();
@@ -530,17 +539,30 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                         .map_err(|_| {
                             protocol(
                                 ErrorCode::InvalidRequest,
-                                "text upload must use standard base64",
+                                "blob upload must use standard base64",
                             )
                         })?;
-                    if bytes.len() > MAX_STORED_TEXT_BYTES || std::str::from_utf8(&bytes).is_err() {
+                    if bytes.len() > limit {
                         return Err(protocol(
                             ErrorCode::InvalidRequest,
-                            "text upload must be UTF-8 and no larger than 4 MiB",
+                            "blob upload exceeds 4 MiB",
                         ));
                     }
+                    let media_type = if image {
+                        image_media_type(&bytes).ok_or_else(|| {
+                            protocol(
+                                ErrorCode::InvalidRequest,
+                                "expected a PNG, JPEG, GIF or WebP image",
+                            )
+                        })?
+                    } else {
+                        std::str::from_utf8(&bytes).map_err(|_| {
+                            protocol(ErrorCode::InvalidRequest, "text upload must be UTF-8")
+                        })?;
+                        "text/plain"
+                    };
                     let reference = blobs
-                        .put(bytes.as_slice(), "text/plain", MAX_STORED_TEXT_BYTES as u64)
+                        .put(bytes.as_slice(), media_type, limit as u64)
                         .map_err(store_error)?;
                     Ok(ServerResult::StoredBlob(reference))
                 })
@@ -826,6 +848,7 @@ fn dispatch(
         }
         ClientAction::GetTurnPreview { .. }
         | ClientAction::ReadBlob { .. }
+        | ClientAction::StoreImageBlob { .. }
         | ClientAction::StoreTextBlob { .. } => {
             return Err(quip_store::StoreError::Invalid(
                 "ephemeral and blob queries must bypass the journal worker".into(),

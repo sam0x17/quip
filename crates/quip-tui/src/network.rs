@@ -8,9 +8,10 @@ mod tree;
 pub(crate) use picker::PickerRow;
 
 use crate::{LaunchMode, TuiError, goal};
-use base64::Engine;
+use quip_runtime::prompt::{Attachment, PromptUpload, UserPrompt};
 use quip_runtime::{Client, EnvironmentStore, RuntimeError, RuntimePaths};
 use quip_types::*;
+use std::collections::VecDeque;
 use std::{
     path::PathBuf,
     time::{Duration, Instant},
@@ -22,7 +23,7 @@ const GOAL_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 pub(crate) enum Action {
     New {
         cwd: PathBuf,
-        prompt: Option<String>,
+        prompt: Option<UserPrompt>,
     },
     Attach(SessionId),
     Picker,
@@ -54,6 +55,7 @@ pub(crate) enum Action {
         session: Session,
         branch: Branch,
         text: String,
+        attachments: Vec<Attachment>,
     },
     QueueInput {
         session_id: SessionId,
@@ -61,6 +63,7 @@ pub(crate) enum Action {
         lease: RunLease,
         kind: QueuedInputKind,
         text: String,
+        attachments: Vec<Attachment>,
     },
     TakeQueuedInputs {
         session_id: SessionId,
@@ -172,7 +175,7 @@ struct Pending {
 
 enum After {
     Create {
-        prompt: Option<String>,
+        prompt: Option<UserPrompt>,
     },
     Submit {
         draft: String,
@@ -201,26 +204,47 @@ enum After {
     },
     TreeLabel,
     Upload {
-        session: Box<Session>,
-        branch: Branch,
-        draft: String,
+        expected: BlobRef,
+        remaining: VecDeque<PromptUpload>,
+        submit: Box<Pending>,
     },
 }
 
-fn prompt_pending(session: Session, branch: Branch, text: String) -> Pending {
-    if text.len() > 256 * 1024 {
-        return Pending {
-            action: ClientAction::StoreTextBlob {
-                base64: base64::engine::general_purpose::STANDARD.encode(text.as_bytes()),
-            },
-            after: After::Upload {
-                session: Box::new(session),
-                branch,
-                draft: text,
-            },
+impl Pending {
+    fn with_uploads(self, mut remaining: VecDeque<PromptUpload>) -> Self {
+        let Some(upload) = remaining.pop_front() else {
+            return self;
         };
+        Pending {
+            action: upload.action(),
+            after: After::Upload {
+                expected: upload.reference,
+                remaining,
+                submit: Box::new(self),
+            },
+        }
     }
-    start_pending(session, branch, Message::text(Role::User, &text), text)
+
+    fn rejected_draft(self) -> Option<String> {
+        match self.after {
+            After::Submit { draft }
+            | After::QueueInput { draft, .. }
+            | After::Goal { draft, .. }
+            | After::Agent { draft, .. } => Some(draft),
+            After::Create { prompt } => prompt.map(|prompt| prompt.text),
+            After::Upload { submit, .. } => submit.rejected_draft(),
+            _ => None,
+        }
+    }
+}
+
+fn prompt_pending(
+    session: Session,
+    branch: Branch,
+    prompt: UserPrompt,
+) -> Result<Pending, TuiError> {
+    let (message, uploads) = prompt.prepare()?;
+    Ok(start_pending(session, branch, message, prompt.text).with_uploads(uploads.into()))
 }
 
 fn start_pending(session: Session, branch: Branch, message: Message, draft: String) -> Pending {
@@ -331,7 +355,7 @@ struct Worker {
     input_queue: Option<(BranchId, Vec<QueuedInputPreview>)>,
     pending: Option<Pending>,
     pending_attach: Option<SessionId>,
-    deferred_prompt: Option<(SessionId, String)>,
+    deferred_prompt: Option<(SessionId, UserPrompt)>,
     deferred_tree: Option<(SessionId, TreeMutation, Option<String>)>,
     branch_summary: Option<tree::SummaryJob>,
     viewing_older: bool,
@@ -512,6 +536,7 @@ impl Worker {
                 session,
                 branch,
                 text,
+                attachments,
             } => {
                 let assignment = if self.agent_card.is_some()
                     && self
@@ -524,9 +549,10 @@ impl Worker {
                     self.own_agent(&session).await
                 };
                 match assignment {
-                    Ok(Some(_)) => self.attach_agent_guidance(&session, text).await?,
+                    Ok(Some(_)) if attachments.is_empty() => self.attach_agent_guidance(&session, text).await?,
+                    Ok(Some(_)) => self.error(TuiError::Message("Direct child guidance accepts text; send attachments to the root chat.".into()), Some(text)).await,
                     Ok(None) => {
-                        self.pending = Some(prompt_pending(session, branch, text));
+                        self.pending = Some(prompt_pending(session, branch, UserPrompt { text, attachments })?);
                         self.finish_pending().await?;
                     }
                     Err(error) => self.error(error, Some(text)).await,
@@ -538,25 +564,39 @@ impl Worker {
                 lease,
                 kind,
                 text,
+                attachments,
             } => {
-                self.pending = Some(Pending {
-                    action: ClientAction::Execute(Box::new(CommandRequest::new(
-                        Command::QueueInput {
-                            session_id,
-                            branch_id,
-                            lease,
-                            input: QueuedInput {
-                                id: NodeId::new(),
-                                kind,
-                                text: text.clone(),
+                let files = UserPrompt {
+                    text: String::new(),
+                    attachments,
+                };
+                let (_, uploads) = files.prepare()?;
+                self.pending = Some(
+                    Pending {
+                        action: ClientAction::Execute(Box::new(CommandRequest::new(
+                            Command::QueueInput {
+                                session_id,
+                                branch_id,
+                                lease,
+                                input: QueuedInput {
+                                    id: NodeId::new(),
+                                    kind,
+                                    text: text.clone(),
+                                    attachments: files
+                                        .attachments
+                                        .into_iter()
+                                        .map(|file| file.item)
+                                        .collect(),
+                                },
                             },
+                        ))),
+                        after: After::QueueInput {
+                            draft: text,
+                            uncertain: false,
                         },
-                    ))),
-                    after: After::QueueInput {
-                        draft: text,
-                        uncertain: false,
-                    },
-                });
+                    }
+                    .with_uploads(uploads.into()),
+                );
                 self.finish_pending().await?;
             }
             Action::TakeQueuedInputs {
@@ -717,15 +757,7 @@ impl Worker {
                         }
                     ) =>
             {
-                let draft = match pending.after {
-                    After::Submit { draft }
-                    | After::QueueInput { draft, .. }
-                    | After::Upload { draft, .. }
-                    | After::Goal { draft, .. }
-                    | After::Agent { draft, .. } => Some(draft),
-                    After::Create { prompt } => prompt,
-                    _ => None,
-                };
+                let draft = pending.rejected_draft();
                 self.error(error.into(), draft).await;
                 return Ok(());
             }
@@ -793,30 +825,20 @@ impl Worker {
             return Ok(());
         }
         if let After::Upload {
-            session,
-            branch,
-            draft,
+            expected,
+            remaining,
+            submit,
         } = pending.after
         {
-            let ServerResult::StoredBlob(source) = reply else {
+            if matches!(reply, ServerResult::StoredBlob(actual) if actual == expected) {
+                self.pending = Some(submit.with_uploads(remaining));
+            } else {
                 self.error(
-                    TuiError::Message("daemon returned an unexpected text upload receipt".into()),
-                    Some(draft),
+                    TuiError::Message("daemon returned an incorrect attachment receipt".into()),
+                    submit.rejected_draft(),
                 )
                 .await;
-                return Ok(());
-            };
-            let mut end = draft.len().min(16 * 1024);
-            while !draft.is_char_boundary(end) {
-                end -= 1;
             }
-            let mut message = Message::text(Role::User, "");
-            message.content = vec![ContentBlock::TextBlob {
-                source,
-                preview: draft[..end].to_owned(),
-                kind: TextBlobKind::Text,
-            }];
-            self.pending = Some(start_pending(*session, branch, message, draft));
             return Ok(());
         }
         let ServerResult::Command(receipt) = reply else {
@@ -998,7 +1020,7 @@ impl Worker {
                 self.attached.clone().expect("attached session"),
                 self.branch.clone().expect("attached branch"),
                 text,
-            ));
+            )?);
         }
         Ok(())
     }

@@ -6,6 +6,21 @@ use serde_json::Value;
 pub const MAX_SKILL_BODY_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_TEXT_BLOB_PREVIEW_BYTES: usize = 16 * 1024;
 
+/// Recognize the four inline image formats accepted by Quip's model providers.
+pub fn image_media_type(header: &[u8]) -> Option<&'static str> {
+    if header.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if header.starts_with(b"\xff\xd8\xff") {
+        Some("image/jpeg")
+    } else if header.starts_with(b"GIF87a") || header.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if header.starts_with(b"RIFF") && header.get(8..12) == Some(b"WEBP") {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TextBlobKind {
