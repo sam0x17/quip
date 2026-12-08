@@ -52,8 +52,8 @@ pub use server::{ReadyCallback, ServeOptions, serve, serve_with_executor, serve_
 #[cfg(feature = "server")]
 pub use settings::{
     AppliedSettings, AuthReference, CredentialMode, ExecutionSettings, ExternalQwenSettings,
-    MAX_SETTINGS_BYTES, MAX_SYSTEM_PROMPT_BYTES, Settings, SettingsError, SettingsResult,
-    SettingsSnapshot, SettingsStamp, SettingsStore, SkillPreferences,
+    MAX_SETTINGS_BYTES, MAX_SYSTEM_PROMPT_BYTES, ManagedOmlxSettings, Settings, SettingsError,
+    SettingsResult, SettingsSnapshot, SettingsStamp, SettingsStore, SkillPreferences,
 };
 #[cfg(feature = "server")]
 pub use state::StateGuard;

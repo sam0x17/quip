@@ -11,6 +11,7 @@ mod model_cli;
 mod print;
 mod settings_cli;
 mod settings_tui;
+mod setup_cli;
 mod update_cli;
 
 use daemon_cli::DaemonAction;
@@ -85,6 +86,8 @@ enum Action {
         #[command(subcommand)]
         command: DaemonAction,
     },
+    /// Install and start the managed local Quip runtime on Apple Silicon.
+    Setup(setup_cli::SetupArgs),
     /// Inspect and update global settings.
     Settings {
         #[command(subcommand)]
@@ -236,6 +239,9 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
 
 async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
     let chat = chat_target(&arguments)?;
+    if matches!(&arguments.command, Some(Action::Setup(_))) {
+        setup_cli::preflight()?;
+    }
     if let Some(Action::Migration {
         command: migration_cli::MigrationAction::Inventory(source),
     }) = &arguments.command
@@ -275,6 +281,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         Action::Resume { .. } | Action::Continue => unreachable!("chat handled above"),
         Action::ExecGate => unreachable!("exec gate is handled before runtime startup"),
         Action::Daemon { command } => daemon_cli::run(paths, command).await?,
+        Action::Setup(args) => setup_cli::run(paths, args).await?,
         Action::Settings { command } => settings_cli::run(paths, command).await?,
         Action::Update(options) => update_cli::run(paths, options).await?,
         Action::Goal(options) => goal_cli::run(paths, options).await?,
@@ -300,6 +307,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                     return Ok(());
                 }
                 Action::Daemon { .. }
+                | Action::Setup(_)
                 | Action::Settings { .. }
                 | Action::Update(_)
                 | Action::Goal(_)

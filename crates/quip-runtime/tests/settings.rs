@@ -852,3 +852,52 @@ fn forged_or_foreign_startup_snapshots_cannot_be_recorded_as_applied() {
     assert!(store.load_applied(&state).unwrap().is_none());
     assert_eq!(fs::read_dir(state).unwrap().count(), 0);
 }
+
+#[test]
+fn managed_omlx_settings_have_catalog_defaults_and_round_trip() {
+    let settings = Settings::from_toml(
+        r#"schema_version = 1
+revision = 0
+[execution]
+mode = 'managed_omlx'
+python = '/private/runtime with spaces/venv/bin/python'
+"#,
+    )
+    .unwrap();
+    let ExecutionSettings::ManagedOmlx(managed) = &settings.execution else {
+        panic!("managed fixture parsed as a different engine");
+    };
+    assert_eq!(managed.model, "qwen4-abliterated");
+    assert_eq!(managed.instances.get(), 1);
+    assert_eq!(managed.idle_timeout_seconds, 900);
+    assert_eq!(managed.port, None);
+    assert!(managed.replay_thinking);
+    assert_eq!(
+        Settings::from_toml(&settings.to_toml().unwrap()).unwrap(),
+        settings
+    );
+    assert!(
+        settings
+            .execution_config(std::env::current_exe().unwrap(), CredentialMode::Service)
+            .is_err()
+    );
+}
+
+#[test]
+fn managed_omlx_settings_reject_invalid_models_paths_and_bounds() {
+    let base = "schema_version = 1\nrevision = 0\n[execution]\nmode = 'managed_omlx'\n";
+    for invalid in [
+        "python = 'python'\n",
+        "python = '/python'\nmodel = 'not-in-catalog'\n",
+        "python = '/python'\ninstances = 0\n",
+        "python = '/python'\ninstances = 17\n",
+        "python = '/python'\nidle_timeout_seconds = 30\n",
+        "python = '/python'\nport = 0\n",
+        "python = '/python'\nmax_active_runs = 0\n",
+    ] {
+        assert!(
+            Settings::from_toml(&format!("{base}{invalid}")).is_err(),
+            "accepted {invalid}"
+        );
+    }
+}

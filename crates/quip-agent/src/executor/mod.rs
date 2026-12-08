@@ -67,6 +67,12 @@ pub trait Journal: Send + Sync {
     ) -> JournalFuture<'_, Vec<ToolInvocation>>;
 }
 
+/// Lets the engine track work from the moment an executor enters its inference
+/// queue until the current model operation settles. Rejections are journaled.
+pub trait InferenceGate: Send + Sync {
+    fn acquire(&self) -> Result<Box<dyn Send>, String>;
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TurnOutcome {
     Completed,
@@ -93,6 +99,7 @@ pub struct Executor {
     pub tools: Arc<NativeTools>,
     pub blobs: Arc<BlobStore>,
     pub admission: Arc<Semaphore>,
+    pub inference_gate: Option<Arc<dyn InferenceGate>>,
     pub tool_context: ToolContext,
     pub policy: CompactionPolicy,
     pub request_options: RequestOptions,
@@ -291,11 +298,29 @@ impl Executor {
                 continue;
             }
             progress.phase(TurnPhase::WaitingForModel);
-            let permit = tokio::select! {
+            let inference_lease = match self
+                .inference_gate
+                .as_ref()
+                .map(|gate| gate.acquire())
+                .transpose()
+            {
+                Ok(lease) => lease,
+                Err(_) if cancellation.is_cancelled() => {
+                    return self
+                        .pause(lease, "turn cancelled while waiting for model admission")
+                        .await;
+                }
+                Err(reason) => return self.block(lease, reason).await,
+            };
+            let slot = tokio::select! {
                 biased;
-                _ = cancellation.cancelled() => return self.pause(lease, "turn cancelled while waiting for model admission").await,
+                _ = cancellation.cancelled() => {
+                    drop(inference_lease);
+                    return self.pause(lease, "turn cancelled while waiting for model admission").await;
+                }
                 permit = self.admission.acquire() => permit.map_err(|_| ExecutorError::Invariant("model admission closed".into()))?,
             };
+            let permit = (slot, inference_lease);
             let mut recovered_capacity = false;
             let generation = loop {
                 let mut policy = self.policy;

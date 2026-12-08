@@ -10,7 +10,7 @@ use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
 };
-use std::{collections::HashSet, path::PathBuf, sync::Arc};
+use std::{collections::HashSet, num::NonZeroU32, path::PathBuf, sync::Arc};
 use tokio::sync::oneshot;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -25,7 +25,10 @@ const EDIT_HINT: &[(&str, &str)] = &[
     ("shift+enter", "newline"),
     ("escape/ctrl+c", "cancel"),
 ];
+const INPUT_HINT: &[(&str, &str)] = &[("enter", "submit"), ("escape/ctrl+c", "cancel")];
 const MODEL_TITLE: &str = "Model for all Quip agents";
+const INSTANCE_TITLE: &str = "Separate model copies in RAM; each copy needs its own memory budget";
+const IDLE_TITLE: &str = "Idle seconds before unloading (0 keeps models loaded)";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Effect {
@@ -44,6 +47,7 @@ pub(super) struct Modal {
     path: PathBuf,
     session: Arc<dyn Session>,
     models: Vec<ModelSummary>,
+    max_instances: Option<u32>,
     original: Draft,
     draft: Draft,
     selected: usize,
@@ -56,6 +60,7 @@ pub(super) struct Modal {
 enum Mode {
     Main,
     Model,
+    Instances,
     Unavailable(&'static str, &'static str),
     Toggle(BooleanSetting),
     Edit(Box<Edit>),
@@ -73,6 +78,7 @@ enum Field {
     Prompt,
     Directories,
     ModelAlias,
+    IdleTimeout,
 }
 
 struct Edit {
@@ -89,7 +95,12 @@ impl Field {
             }
             Self::Directories => "Additional skill directories, one absolute path per line",
             Self::ModelAlias => "Model alias served by the external inference backend",
+            Self::IdleTimeout => IDLE_TITLE,
         }
+    }
+
+    fn single_line(self) -> bool {
+        matches!(self, Self::ModelAlias | Self::IdleTimeout)
     }
 }
 
@@ -102,6 +113,7 @@ impl Modal {
         let Snapshot {
             draft,
             models,
+            max_instances,
             session,
         } = source.open(paths)?;
         Ok(Self {
@@ -109,6 +121,7 @@ impl Modal {
             original: draft.clone(),
             draft,
             models,
+            max_instances,
             session,
             selected: 0,
             mode: Mode::Main,
@@ -171,28 +184,31 @@ impl Modal {
         };
         let size = match self.mode {
             Mode::Main => 11,
-            Mode::Model => self.models.len() + usize::from(self.draft.model_alias.is_some()),
+            Mode::Model => self.model_choice_count(),
+            Mode::Instances => self.max_instances.unwrap_or_default() as usize,
             Mode::Toggle(_) => 2,
             Mode::Unavailable(..) => 1,
             Mode::Edit(_) => unreachable!(),
         };
-        self.selected = self.selected.saturating_add_signed(step).min(size - 1);
+        self.selected = self
+            .selected
+            .saturating_add_signed(step)
+            .min(size.saturating_sub(1));
         if !choose {
             return Effect::Stay;
         }
 
         match self.mode {
             Mode::Main => match self.selected {
-                0 if self.models.is_empty() && self.draft.model_alias.is_none() => self.show(
-                    Mode::Unavailable(MODEL_TITLE, "No inference model is available."),
-                ),
-                0 => self.show(Mode::Model),
-                1 => self.show(Mode::Unavailable(
-                    "Separate model copies in RAM; each copy needs its own memory budget",
-                    "Separate model copies are controlled by the external inference backend.",
+                0 if self.model_choice_count() == 0 => self.show(Mode::Unavailable(
+                    MODEL_TITLE,
+                    "No inference model is available.",
                 )),
+                0 => self.show(Mode::Model),
+                1 => self.open_instance_picker(),
+                2 if self.draft.managed_omlx.is_some() => self.edit(Field::IdleTimeout),
                 2 => self.show(Mode::Unavailable(
-                    "Idle seconds before unloading (0 keeps models loaded)",
+                    IDLE_TITLE,
                     "Idle unloading is controlled by the external inference backend.",
                 )),
                 3 if self.draft.lightpanda.is_some() => {
@@ -211,10 +227,23 @@ impl Modal {
                 10 => return Effect::Close,
                 _ => unreachable!(),
             },
-            Mode::Model if self.selected == self.models.len() => self.edit(Field::ModelAlias),
+            Mode::Model if self.draft.managed_omlx.is_some() => {
+                let mut candidate = self.draft.clone();
+                candidate.model_alias = Some(self.models[self.selected].id.into());
+                self.accept_edit(candidate);
+            }
+            Mode::Model if self.edit_external_alias() && self.selected == self.models.len() => {
+                self.edit(Field::ModelAlias);
+            }
             Mode::Model => {
                 self.error =
                     Some("Selecting catalog weights requires a managed inference backend.".into());
+            }
+            Mode::Instances => {
+                let mut candidate = self.draft.clone();
+                candidate.managed_omlx.as_mut().unwrap().instances =
+                    NonZeroU32::new(self.selected as u32 + 1).unwrap();
+                self.accept_edit(candidate);
             }
             Mode::Toggle(setting) => {
                 let enabled = self.selected == 0;
@@ -233,8 +262,11 @@ impl Modal {
 
     pub(super) fn paste(&mut self, text: &str) {
         if let Mode::Edit(edit) = &mut self.mode {
-            if matches!(edit.field, Field::ModelAlias) && text.contains(['\r', '\n']) {
-                self.error = Some("Enter a single model alias.".into());
+            if edit.field.single_line() && text.contains(['\r', '\n']) {
+                self.error = Some(match edit.field {
+                    Field::IdleTimeout => "Enter idle seconds on one line.".into(),
+                    _ => "Enter a single model alias.".into(),
+                });
             } else if let Err(error) = edit.editor.insert(text) {
                 self.error = Some(error.to_string());
             } else {
@@ -248,6 +280,25 @@ impl Modal {
         self.selected = 0;
     }
 
+    fn open_instance_picker(&mut self) {
+        let mode = match (self.draft.managed_omlx.is_some(), self.max_instances) {
+            (false, _) => Mode::Unavailable(
+                INSTANCE_TITLE,
+                "Separate model copies are controlled by the external inference backend.",
+            ),
+            (true, None) => Mode::Unavailable(
+                INSTANCE_TITLE,
+                "Could not determine the RAM limit for separate model instances.",
+            ),
+            (true, Some(0)) => Mode::Unavailable(
+                INSTANCE_TITLE,
+                "The managed oMLX profile requires at least 96 GiB of RAM.",
+            ),
+            (true, Some(_)) => Mode::Instances,
+        };
+        self.show(mode);
+    }
+
     fn edit(&mut self, field: Field) {
         let value = match field {
             Field::Prompt => self.draft.system_prompt.clone(),
@@ -259,6 +310,7 @@ impl Modal {
                 .collect::<Vec<_>>()
                 .join("\n"),
             Field::ModelAlias => self.model_alias().unwrap_or_default().to_owned(),
+            Field::IdleTimeout => String::new(),
         };
         let mut editor = Editor::new();
         if let Err(error) = editor.set_text(&value) {
@@ -277,7 +329,7 @@ impl Modal {
             return;
         };
         let value = edit.editor.text();
-        if value == edit.initial {
+        if value == edit.initial && !matches!(edit.field, Field::IdleTimeout) {
             self.show(Mode::Main);
             return;
         }
@@ -296,7 +348,27 @@ impl Modal {
             Field::ModelAlias => {
                 candidate.model_alias = Some(value.trim().to_owned());
             }
+            Field::IdleTimeout => {
+                let value = value.trim();
+                let Some(seconds) = value
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|_| value.bytes().all(|byte| byte.is_ascii_digit()))
+                else {
+                    self.error = Some("Enter idle seconds as a whole number.".into());
+                    return;
+                };
+                candidate
+                    .managed_omlx
+                    .as_mut()
+                    .unwrap()
+                    .idle_timeout_seconds = seconds;
+            }
         }
+        self.accept_edit(candidate);
+    }
+
+    fn accept_edit(&mut self, candidate: Draft) {
         if let Err(error) = self.session.validate(&candidate) {
             self.error = Some(error);
             return;
@@ -312,8 +384,20 @@ impl Modal {
             .or(self.external_alias.as_deref())
     }
 
+    fn edit_external_alias(&self) -> bool {
+        self.draft.managed_omlx.is_none() && self.draft.model_alias.is_some()
+    }
+
+    fn model_choice_count(&self) -> usize {
+        self.models.len() + usize::from(self.edit_external_alias())
+    }
+
     fn model_options(&self) -> Vec<String> {
-        let model = self.model_alias();
+        let model = if self.draft.managed_omlx.is_some() {
+            self.original.model_alias.as_deref()
+        } else {
+            self.model_alias()
+        };
         let mut options: Vec<_> = self
             .models
             .iter()
@@ -326,7 +410,7 @@ impl Modal {
                 format!("{}{current}", entry.name)
             })
             .collect();
-        if self.draft.model_alias.is_some() {
+        if self.edit_external_alias() {
             options.push("Edit external model alias".into());
         }
         options
@@ -353,10 +437,24 @@ impl Modal {
                 "disabled"
             }
         };
+        let (instances, idle) = match self.draft.managed_omlx {
+            Some(managed) => {
+                let limit = self
+                    .max_instances
+                    .map_or_else(|| "unknown".into(), |count| count.to_string());
+                let idle = if managed.idle_timeout_seconds == 0 {
+                    "never".into()
+                } else {
+                    format!("{} seconds", managed.idle_timeout_seconds)
+                };
+                (format!("{} (RAM limit {limit})", managed.instances), idle)
+            }
+            None => ("external backend".into(), "external backend".into()),
+        };
         vec![
             format!("Model: {display_model}"),
-            "Separate model instances: external backend".into(),
-            "Unload after idle: external backend".into(),
+            format!("Separate model instances: {instances}"),
+            format!("Unload after idle: {idle}"),
             self.draft.lightpanda.map_or_else(
                 || "Lightpanda: not configured".into(),
                 |value| format!("Lightpanda: {}", if value { "enabled" } else { "disabled" }),
@@ -403,7 +501,7 @@ impl Modal {
             );
         } else {
             match &self.mode {
-                Mode::Main | Mode::Model | Mode::Toggle(_) => {
+                Mode::Main | Mode::Model | Mode::Instances | Mode::Toggle(_) => {
                     let options = match &self.mode {
                         Mode::Main => {
                             let title = if self.original == self.draft {
@@ -436,6 +534,18 @@ impl Modal {
                                 accent.add_modifier(Modifier::BOLD),
                             );
                             self.model_options()
+                        }
+                        Mode::Instances => {
+                            push_text(
+                                &mut rows,
+                                INSTANCE_TITLE,
+                                " ",
+                                width,
+                                accent.add_modifier(Modifier::BOLD),
+                            );
+                            (1..=self.max_instances.unwrap_or_default())
+                                .map(|count| count.to_string())
+                                .collect()
                         }
                         Mode::Toggle(setting) => {
                             let title = match setting {
@@ -496,7 +606,7 @@ impl Modal {
                     push_text(&mut rows, edit.field.title(), " ", width, accent);
                     rows.push(Line::raw(""));
                     let max_rows = height.saturating_sub(rows.len() as u16 + 6).clamp(1, 8);
-                    let single = matches!(edit.field, Field::ModelAlias);
+                    let single = edit.field.single_line();
                     let width = width.saturating_sub(if single { 3 } else { 1 }).max(1);
                     let edit_view = edit
                         .editor
@@ -510,7 +620,12 @@ impl Modal {
                         start + edit_view.cursor.1,
                     ));
                     rows.push(Line::raw(""));
-                    rows.push(hint(EDIT_HINT, muted));
+                    let keys = if matches!(edit.field, Field::IdleTimeout) {
+                        INPUT_HINT
+                    } else {
+                        EDIT_HINT
+                    };
+                    rows.push(hint(keys, muted));
                 }
             }
         }
@@ -549,8 +664,8 @@ impl Edit {
     fn key(&mut self, key: KeyEvent) -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
-        let insert_line = !matches!(self.field, Field::ModelAlias)
-            && (key.modifiers.contains(KeyModifiers::SHIFT) || alt);
+        let insert_line =
+            !self.field.single_line() && (key.modifiers.contains(KeyModifiers::SHIFT) || alt);
         let width = self.editor.layout_width();
         match key.code {
             KeyCode::Enter if insert_line => {
@@ -630,11 +745,12 @@ fn padded_text(text: String, style: Style) -> Line<'static> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::{Applied, SaveFuture};
+    use crate::settings::{Applied, ManagedOmlxDraft, SaveFuture};
     use std::sync::Mutex;
 
     struct Host {
         initial: Draft,
+        max_instances: Option<u32>,
         session: Arc<HostSession>,
     }
 
@@ -657,6 +773,7 @@ mod tests {
                         name: "Qwen4 35B A3B Standard (8-bit)",
                     },
                 ],
+                max_instances: self.max_instances,
                 session: self.session.clone(),
             })
         }
@@ -699,6 +816,7 @@ mod tests {
                 claude_skills: true,
                 ..Draft::default()
             },
+            max_instances: None,
             session: Arc::new(HostSession {
                 saved: Mutex::new(Vec::new()),
                 fail,
@@ -742,6 +860,57 @@ mod tests {
         assert!(modal.error.is_some());
         assert_eq!(modal.key(key(KeyCode::Esc)), Effect::Stay);
         assert_eq!(modal.key(key(KeyCode::Esc)), Effect::Close);
+    }
+
+    #[test]
+    fn managed_picker_edits_the_catalog_ram_slots_and_idle_input() {
+        let (mut host, _) = fixture(false);
+        host.initial.model_alias = Some("qwen4-abliterated".into());
+        host.initial.managed_omlx = Some(ManagedOmlxDraft {
+            instances: NonZeroU32::MIN,
+            idle_timeout_seconds: 900,
+        });
+        host.max_instances = Some(3);
+        let paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
+        let mut modal = Modal::open(&host, &paths, None).unwrap();
+        assert_eq!(
+            modal.main_options()[1],
+            "Separate model instances: 1 (RAM limit 3)"
+        );
+        assert_eq!(modal.main_options()[2], "Unload after idle: 900 seconds");
+
+        select(&mut modal, 0);
+        assert_eq!(modal.model_options().len(), 2);
+        assert!(modal.model_options()[0].ends_with(" (current)"));
+        select(&mut modal, 1);
+        assert_eq!(modal.draft.model_alias.as_deref(), Some("qwen4-standard"));
+        assert!(modal.model_options()[0].ends_with(" (current)"));
+
+        select(&mut modal, 1);
+        let (rows, _) = modal.rows(100, 32, Style::default(), Style::default());
+        let labels: Vec<_> = rows.into_iter().map(|line| line.to_string()).collect();
+        assert_eq!(&labels[3..6], [" → 1", "   2", "   3"]);
+        select(&mut modal, 8);
+        assert_eq!(modal.draft.managed_omlx.unwrap().instances.get(), 3);
+
+        select(&mut modal, 2);
+        let (rows, cursor) = modal.rows(100, 32, Style::default(), Style::default());
+        assert_eq!(rows[3].to_string(), "> ");
+        assert_eq!(cursor, Some((2, 3)));
+        assert_eq!(rows[5].to_string(), " enter submit  escape/ctrl+c cancel");
+        modal.paste("+60");
+        modal.key(key(KeyCode::Enter));
+        assert!(matches!(modal.mode, Mode::Edit(_)));
+        assert!(modal.error.is_some());
+        modal.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert_eq!(modal.draft.managed_omlx.unwrap().idle_timeout_seconds, 900);
+
+        select(&mut modal, 2);
+        modal.paste("0");
+        modal.key(key(KeyCode::Enter));
+        assert_eq!(modal.draft.managed_omlx.unwrap().idle_timeout_seconds, 0);
+        assert_eq!(modal.main_options()[2], "Unload after idle: never");
+        assert!(host.session.saved.lock().unwrap().is_empty());
     }
 
     #[test]

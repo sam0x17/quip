@@ -3,6 +3,7 @@ use super::{
     SettingsResult, SettingsSnapshot, SettingsStamp, digest, filesystem::Directory, valid_digest,
 };
 use quip_types::DaemonIdentity;
+use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
     path::{Path, PathBuf},
@@ -15,9 +16,9 @@ const SETTINGS_LOCK: &str = "settings.lock";
 const APPLIED_FILE: &str = "applied-settings.json";
 const APPLIED_LOCK: &str = "applied-settings.lock";
 
-struct ModelDownloadLock(File);
+struct SettingsLock(File);
 
-impl Drop for ModelDownloadLock {
+impl Drop for SettingsLock {
     fn drop(&mut self) {
         let _ = fs2::FileExt::unlock(&self.0);
     }
@@ -76,7 +77,23 @@ impl SettingsStore {
         }
         self.directory(true)?
             .try_lock(&format!("model-{model}.lock"))
-            .map(ModelDownloadLock)
+            .map(SettingsLock)
+    }
+
+    /// Serialize setup commands while they prepare model and backend assets.
+    pub fn lock_setup(&self) -> SettingsResult<impl Drop> {
+        self.directory(true)?
+            .try_lock("setup.lock")
+            .map(SettingsLock)
+    }
+
+    pub(crate) fn lock_activation(&self) -> SettingsResult<SettingsActivation> {
+        let directory = self.directory(false)?;
+        let lock = SettingsLock(directory.try_lock(SETTINGS_LOCK)?);
+        Ok(SettingsActivation {
+            directory,
+            _lock: lock,
+        })
     }
 
     /// Updates only changed leaves in the original document, retaining comments
@@ -91,13 +108,7 @@ impl SettingsStore {
         let _lock = directory.lock(SETTINGS_LOCK)?;
         let current = snapshot(&directory)?;
         require_stamp(&current.stamp, expected)?;
-        let mut settings = settings;
-        settings.revision = next_revision(current.settings.revision)?;
-        let before = parse_document(&current.settings.to_toml()?)?;
-        let after = parse_document(&settings.to_toml()?)?;
-        let mut document = parse_document(&current.toml)?;
-        merge_changes(document.as_item_mut(), before.as_item(), after.as_item());
-        self.persist_update(&directory, expected, document.to_string())
+        self.persist_update(&directory, expected, merge_settings(&current, settings)?)
     }
 
     /// Editor updates retain the supplied TOML document and advance its revision.
@@ -222,6 +233,137 @@ impl SettingsStore {
         *pinned = Some(Arc::clone(&directory));
         Ok(directory)
     }
+}
+
+pub(crate) struct SettingsActivation {
+    directory: Arc<Directory>,
+    _lock: SettingsLock,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SetupSettings {
+    before: Option<String>,
+    desired: String,
+}
+
+impl SettingsActivation {
+    pub(crate) fn prepare(
+        &self,
+        expected: Option<&SettingsStamp>,
+        mut settings: Settings,
+    ) -> SettingsResult<SetupSettings> {
+        let before = self.current()?;
+        let current = before
+            .as_ref()
+            .map(|before| snapshot_from_document(self.directory.path(), before.clone()))
+            .transpose()?;
+        if current.as_ref().map(|snapshot| &snapshot.stamp) != expected {
+            return Err(SettingsError::Conflict);
+        }
+        let desired = match &current {
+            Some(current) if current.settings == settings => current.toml.clone(),
+            Some(current) => merge_settings(current, settings)?,
+            None => {
+                settings.revision = 0;
+                settings.to_toml()?
+            }
+        };
+        let prepared = SetupSettings { before, desired };
+        // Verify the rollback revision can be stored before disturbing service.
+        prepared.restored()?;
+        Ok(prepared)
+    }
+
+    pub(crate) fn current(&self) -> SettingsResult<Option<String>> {
+        self.directory
+            .read(SETTINGS_FILE, MAX_SETTINGS_BYTES)?
+            .map(|bytes| {
+                String::from_utf8(bytes)
+                    .map_err(|_| SettingsError::Invalid("settings document must be UTF-8"))
+            })
+            .transpose()
+    }
+
+    pub(crate) fn desired_stamp(&self, setup: &SetupSettings) -> SettingsResult<SettingsStamp> {
+        snapshot_from_document(self.directory.path(), setup.desired.clone())
+            .map(|snapshot| snapshot.stamp)
+    }
+
+    pub(crate) fn applied(&self, setup: &SetupSettings) -> SettingsResult<bool> {
+        Ok(self.current()?.as_deref() == Some(setup.desired.as_str()))
+    }
+
+    pub(crate) fn apply(&self, setup: &SetupSettings) -> SettingsResult<()> {
+        self.desired_stamp(setup)?;
+        if setup.before.as_deref() == Some(setup.desired.as_str()) && self.applied(setup)? {
+            return Ok(());
+        }
+        self.replace(setup.before.as_deref(), Some(&setup.desired))
+    }
+
+    pub(crate) fn verify_recoverable(&self, setup: &SetupSettings) -> SettingsResult<()> {
+        let current = self.current()?;
+        if current != setup.before
+            && current.as_deref() != Some(&setup.desired)
+            && current != setup.restored()?
+        {
+            return Err(SettingsError::Conflict);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn restore(&self, setup: &SetupSettings) -> SettingsResult<()> {
+        let current = self.current()?;
+        if current == setup.before {
+            return Ok(());
+        }
+        let restored = setup.restored()?;
+        if current == restored {
+            return Ok(());
+        }
+        self.replace(Some(&setup.desired), restored.as_deref())
+    }
+
+    fn replace(&self, expected: Option<&str>, next: Option<&str>) -> SettingsResult<()> {
+        let enforce = || {
+            if self.current()?.as_deref() != expected {
+                return Err(SettingsError::Conflict);
+            }
+            Ok(())
+        };
+        enforce()?;
+        match next {
+            Some(next) => self
+                .directory
+                .write(SETTINGS_FILE, next.as_bytes(), enforce),
+            None => self.directory.remove(SETTINGS_FILE, enforce),
+        }
+    }
+}
+
+impl SetupSettings {
+    fn restored(&self) -> SettingsResult<Option<String>> {
+        let Some(before) = self.before.as_deref() else {
+            return Ok(None);
+        };
+        if before == self.desired {
+            return Ok(Some(before.to_owned()));
+        }
+        let revision = next_revision(Settings::from_toml(&self.desired)?.revision)?;
+        let mut restored = parse_document(before)?;
+        replace_item(&mut restored["revision"], toml_edit::value(revision as i64));
+        Ok(Some(restored.to_string()))
+    }
+}
+
+fn merge_settings(current: &SettingsSnapshot, mut settings: Settings) -> SettingsResult<String> {
+    settings.revision = next_revision(current.settings.revision)?;
+    let before = parse_document(&current.settings.to_toml()?)?;
+    let after = parse_document(&settings.to_toml()?)?;
+    let mut document = parse_document(&current.toml)?;
+    merge_changes(document.as_item_mut(), before.as_item(), after.as_item());
+    Ok(document.to_string())
 }
 
 fn absolute(path: &Path) -> SettingsResult<PathBuf> {
@@ -362,4 +504,54 @@ fn validate_applied(record: &AppliedSettings, state: &Path, config: &Path) -> Se
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod setup_tests {
+    use super::*;
+
+    #[test]
+    fn rollback_restores_the_original_document_at_a_new_revision() {
+        let root = tempfile::tempdir().unwrap();
+        let store = SettingsStore::open(root.path().join("config")).unwrap();
+        let created = store.initialize(Settings::default()).unwrap();
+        let baseline = store
+            .update_document(
+                &created.stamp,
+                &format!("# keep this comment\n{}", created.toml),
+            )
+            .unwrap();
+        let activation = store.lock_activation().unwrap();
+        let mut desired = baseline.settings.clone();
+        desired.system_prompt = "temporary setup settings".into();
+        let prepared = activation
+            .prepare(Some(&baseline.stamp), desired.clone())
+            .unwrap();
+        activation.apply(&prepared).unwrap();
+        assert_eq!(
+            store.load().unwrap().settings.system_prompt,
+            desired.system_prompt
+        );
+        activation.restore(&prepared).unwrap();
+        activation.restore(&prepared).unwrap();
+        let restored = store.load().unwrap();
+        assert_eq!(
+            restored.settings.system_prompt,
+            baseline.settings.system_prompt
+        );
+        assert!(restored.toml.starts_with("# keep this comment\n"));
+        assert_eq!(restored.settings.revision, baseline.settings.revision + 2);
+    }
+
+    #[test]
+    fn fresh_rollback_removes_only_the_prepared_settings_file() {
+        let root = tempfile::tempdir().unwrap();
+        let store = SettingsStore::open(root.path().join("config")).unwrap();
+        let _setup = store.lock_setup().unwrap();
+        let activation = store.lock_activation().unwrap();
+        let prepared = activation.prepare(None, Settings::default()).unwrap();
+        activation.apply(&prepared).unwrap();
+        activation.restore(&prepared).unwrap();
+        assert!(matches!(store.load(), Err(SettingsError::Missing)));
+    }
 }

@@ -40,7 +40,7 @@ async fn ordinary_stop_refuses_an_admitted_request_before_it_creates_a_run() {
     let original = lifecycle.admission.enter().unwrap();
     let ticket = ShutdownTicket::new(&lifecycle.status(), false);
     let refused = lifecycle
-        .command(LifecycleCommand::Prepare { ticket }, &journal, None)
+        .command(LifecycleCommand::Prepare { ticket }, &journal, None, None)
         .await
         .unwrap();
     assert_eq!(refused.operation.unwrap().phase, ShutdownPhase::Refused);
@@ -50,7 +50,7 @@ async fn ordinary_stop_refuses_an_admitted_request_before_it_creates_a_run() {
     drop(original);
     let ticket = ShutdownTicket::new(&lifecycle.status(), false);
     let prepared = lifecycle
-        .command(LifecycleCommand::Prepare { ticket }, &journal, None)
+        .command(LifecycleCommand::Prepare { ticket }, &journal, None, None)
         .await
         .unwrap();
     assert_eq!(prepared.operation.unwrap().phase, ShutdownPhase::Prepared);
@@ -69,6 +69,7 @@ async fn uncertain_commit_cannot_abort_and_exact_commit_retry_recovers() {
             },
             &journal,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -79,6 +80,7 @@ async fn uncertain_commit_cannot_abort_and_exact_commit_retry_recovers() {
                 ticket: ticket.clone(),
             },
             &journal,
+            None,
             None,
         )
         .await
@@ -104,6 +106,7 @@ async fn uncertain_commit_cannot_abort_and_exact_commit_retry_recovers() {
                     ticket: ticket.clone()
                 },
                 &journal,
+                None,
                 None
             )
             .await
@@ -111,7 +114,7 @@ async fn uncertain_commit_cannot_abort_and_exact_commit_retry_recovers() {
     );
     lifecycle.receipt_writer = persist_receipt;
     let status = lifecycle
-        .command(LifecycleCommand::Commit { ticket }, &journal, None)
+        .command(LifecycleCommand::Commit { ticket }, &journal, None, None)
         .await
         .unwrap();
     assert_eq!(status.operation.unwrap().phase, ShutdownPhase::Committed);
@@ -130,6 +133,7 @@ async fn failed_preparation_can_be_explicitly_aborted() {
             },
             &journal,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -137,9 +141,89 @@ async fn failed_preparation_can_be_explicitly_aborted() {
     assert!(!lifecycle.admission.is_open());
     lifecycle.receipt_writer = persist_receipt;
     let status = lifecycle
-        .command(LifecycleCommand::Abort { ticket }, &journal, None)
+        .command(LifecycleCommand::Abort { ticket }, &journal, None, None)
         .await
         .unwrap();
     assert_eq!(status.operation.unwrap().phase, ShutdownPhase::Aborted);
     assert!(lifecycle.admission.is_open());
+}
+
+#[tokio::test]
+async fn ordinary_managed_stop_gates_backend_admission_until_aborted_or_committed() {
+    use crate::engine::omlx::{OmlxError, tests::start_mock};
+    let (directory, mut lifecycle, journal) = fixture();
+    let mut engine = start_mock(directory.path()).await.unwrap();
+    let admission = engine.admission();
+
+    std::fs::write(directory.path().join("fixture-mode"), "waiting").unwrap();
+    let ticket = ShutdownTicket::new(&lifecycle.status(), false);
+    let refusal = lifecycle
+        .command(
+            LifecycleCommand::Prepare { ticket },
+            &journal,
+            None,
+            Some(&mut engine),
+        )
+        .await
+        .unwrap();
+    assert_eq!(refusal.operation.unwrap().phase, ShutdownPhase::Refused);
+    assert!(refusal.admission_open);
+    assert!(admission.try_acquire(0).is_ok());
+    std::fs::remove_file(directory.path().join("fixture-mode")).unwrap();
+
+    let ticket = ShutdownTicket::new(&lifecycle.status(), false);
+    let prepared = lifecycle
+        .command(
+            LifecycleCommand::Prepare {
+                ticket: ticket.clone(),
+            },
+            &journal,
+            None,
+            Some(&mut engine),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prepared.operation.unwrap().phase, ShutdownPhase::Prepared);
+    assert!(matches!(
+        admission.try_acquire(0),
+        Err(OmlxError::AdmissionClosed)
+    ));
+    lifecycle
+        .command(
+            LifecycleCommand::Abort { ticket },
+            &journal,
+            None,
+            Some(&mut engine),
+        )
+        .await
+        .unwrap();
+    assert!(admission.try_acquire(0).is_ok());
+
+    let ticket = ShutdownTicket::new(&lifecycle.status(), false);
+    lifecycle
+        .command(
+            LifecycleCommand::Prepare {
+                ticket: ticket.clone(),
+            },
+            &journal,
+            None,
+            Some(&mut engine),
+        )
+        .await
+        .unwrap();
+    let committed = lifecycle
+        .command(
+            LifecycleCommand::Commit { ticket },
+            &journal,
+            None,
+            Some(&mut engine),
+        )
+        .await
+        .unwrap();
+    assert_eq!(committed.operation.unwrap().phase, ShutdownPhase::Committed);
+    let permit = lifecycle
+        .take_engine_shutdown()
+        .expect("backend drain guard");
+    engine.stop_prepared(permit).await.unwrap();
+    assert!(engine.status().await.unwrap().is_none());
 }

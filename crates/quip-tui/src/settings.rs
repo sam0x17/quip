@@ -5,17 +5,24 @@
 
 use quip_runtime::RuntimePaths;
 use quip_types::DisplayProfile;
-use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc};
+use std::{future::Future, num::NonZeroU32, path::PathBuf, pin::Pin, sync::Arc};
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Draft {
     pub model_alias: Option<String>,
     pub lightpanda: Option<bool>,
+    pub managed_omlx: Option<ManagedOmlxDraft>,
     pub system_prompt: String,
     pub skills_enabled: bool,
     pub codex_skills: bool,
     pub claude_skills: bool,
     pub additional_skill_dirs: Vec<PathBuf>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ManagedOmlxDraft {
+    pub instances: NonZeroU32,
+    pub idle_timeout_seconds: u32,
 }
 
 pub struct ModelSummary {
@@ -34,6 +41,7 @@ pub trait Source: Send + Sync {
 pub struct Snapshot {
     pub draft: Draft,
     pub models: Vec<ModelSummary>,
+    pub max_instances: Option<u32>,
     pub session: Arc<dyn Session>,
 }
 

@@ -1,6 +1,7 @@
 use super::persist_receipt;
 use crate::{
     Result, RuntimeError,
+    engine::omlx::{OmlxEngine, OmlxShutdownPermit},
     execution::{Supervisor, protocol},
     journal::JournalHandle,
 };
@@ -71,6 +72,7 @@ pub(crate) struct Lifecycle {
     pub admission: Admission,
     pauses_recorded: bool,
     commit_attempted: bool,
+    engine_shutdown: Option<OmlxShutdownPermit>,
     #[cfg(test)]
     receipt_writer: fn(&DaemonIdentity, &ShutdownOperation) -> Result<()>,
 }
@@ -87,6 +89,7 @@ impl Lifecycle {
             admission: Admission::new(),
             pauses_recorded: false,
             commit_attempted: false,
+            engine_shutdown: None,
             #[cfg(test)]
             receipt_writer: persist_receipt,
         }
@@ -138,9 +141,12 @@ impl Lifecycle {
         control: LifecycleControl,
         journal: &JournalHandle,
         supervisor: Option<&Supervisor>,
+        engine: Option<&mut OmlxEngine>,
     ) -> Option<oneshot::Receiver<()>> {
         let commit = matches!(&control.command, LifecycleCommand::Commit { .. });
-        let response = self.command(control.command, journal, supervisor).await;
+        let response = self
+            .command(control.command, journal, supervisor, engine)
+            .await;
         let committed = commit
             && response.as_ref().is_ok_and(|status| {
                 status
@@ -157,6 +163,7 @@ impl Lifecycle {
         command: LifecycleCommand,
         journal: &JournalHandle,
         supervisor: Option<&Supervisor>,
+        engine: Option<&mut OmlxEngine>,
     ) -> std::result::Result<LifecycleStatus, ProtocolError> {
         let ticket = match &command {
             LifecycleCommand::Inspect => return Ok(self.status()),
@@ -206,7 +213,29 @@ impl Lifecycle {
                                 self.admission.set_open(true);
                             }
                         }
-                        Ok(_) => { let _ = self.transition(ShutdownPhase::Prepared, None); }
+                        Ok(_) => {
+                            let engine_result = match engine {
+                                Some(engine) => tokio::time::timeout(
+                                    std::time::Duration::from_secs(2),
+                                    engine.prepare_stop(),
+                                )
+                                .await
+                                .map_err(|_| "could not establish idle oMLX activity in time".to_owned())
+                                .and_then(|result| result.map(Some).map_err(|error| error.to_string())),
+                                None => Ok(None),
+                            };
+                            match engine_result {
+                                Ok(permit) => {
+                                    self.engine_shutdown = permit;
+                                    let _ = self.transition(ShutdownPhase::Prepared, None);
+                                }
+                                Err(reason) => {
+                                    if self.transition(ShutdownPhase::Refused, Some(reason)).is_ok() {
+                                        self.admission.set_open(true);
+                                    }
+                                }
+                            }
+                        }
                         Err(error) => { let _ = self.transition(ShutdownPhase::Failed, Some(error.to_string())); }
                     }
                 }
@@ -264,11 +293,16 @@ impl Lifecycle {
                     ));
                 }
                 if self.transition(ShutdownPhase::Aborted, None).is_ok() {
+                    self.engine_shutdown = None;
                     self.admission.set_open(true);
                 }
             }
         }
         Ok(self.status())
+    }
+
+    pub fn take_engine_shutdown(&mut self) -> Option<OmlxShutdownPermit> {
+        self.engine_shutdown.take()
     }
 
     pub async fn advance(&mut self, journal: &JournalHandle, supervisor: Option<&Supervisor>) {

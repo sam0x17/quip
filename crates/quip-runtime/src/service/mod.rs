@@ -6,6 +6,7 @@ mod lifecycle;
 mod manager;
 mod ownership;
 mod runner;
+mod setup;
 #[cfg(test)]
 mod tests;
 mod update;
@@ -157,9 +158,14 @@ impl ServiceManager {
         let layout = ownership::paths(&self.spec, true)?;
         let _lock = ownership::lock(&layout)?;
         update::require_no_update(&layout)?;
-        let old = ownership::read(&layout)?;
+        setup::require_no_setup(&layout)?;
+        self.install_inner(&layout).await
+    }
+
+    async fn install_inner(&self, layout: &Layout) -> ServiceResult<ServiceStatus> {
+        let old = ownership::read(layout)?;
         if let Some(old) = &old {
-            ownership::check_registration(&layout, old)?;
+            ownership::check_registration(layout, old)?;
             if old.pending.is_some() {
                 return Err(ServiceError::Degraded(
                     "finish or roll back the pending service operation before installing".into(),
@@ -172,14 +178,14 @@ impl ServiceManager {
                 "registration exists without this installation's manifest".into(),
             ));
         }
-        let manager = self.inspect_manager(&layout, old.as_ref()).await?;
+        let manager = self.inspect_manager(layout, old.as_ref()).await?;
         if manager.state != ManagerState::Unloaded && old.is_none() {
             return Err(ServiceError::Ownership(
                 "service label is already registered without this installation's manifest".into(),
             ));
         }
         if manager.state == ManagerState::Running
-            || self.live(&layout, old.as_ref()).await?.is_some()
+            || self.live(layout, old.as_ref()).await?.is_some()
         {
             return Err(ServiceError::Busy(
                 "stop the installed daemon before replacing its registration".into(),
@@ -187,9 +193,9 @@ impl ServiceManager {
         }
         let _offline = crate::StateGuard::acquire(&self.spec.paths)
             .map_err(|error| ServiceError::Busy(error.to_string()))?;
-        ownership::prepare_logs(&layout)?;
-        let executable = ownership::stage_executable(&layout, &self.spec.executable)?;
-        let contents = self.render(&layout, &executable)?;
+        ownership::prepare_logs(layout)?;
+        let executable = ownership::stage_executable(layout, &self.spec.executable)?;
+        let contents = self.render(layout, &executable)?;
         let current = Registration {
             executable,
             digest: ownership::hash(contents.as_bytes()),
@@ -203,7 +209,7 @@ impl ServiceManager {
             .is_some_and(|old| old.current.contents == current.contents)
         {
             return self
-                .status_from(&layout, old.as_ref().expect("existing manifest"))
+                .status_from(layout, old.as_ref().expect("existing manifest"))
                 .await;
         }
         let mut manifest = Manifest {
@@ -220,26 +226,25 @@ impl ServiceManager {
             shutdown_ticket: None,
             operation_before: None,
         };
-        ownership::save(&layout, &manifest)?;
+        ownership::save(layout, &manifest)?;
         let result = async {
             // An unloaded registration cannot continue executing stale contents.
             if manager.state == ManagerState::Stopped {
-                self.unload_manager(&layout, old.as_ref().expect("owned loaded service"))
+                self.unload_manager(layout, old.as_ref().expect("owned loaded service"))
                     .await?;
             }
-            ownership::activate_file(&layout, &manifest.current, old.is_none())?;
-            self.reload_manager(&layout).await?;
-            self.disable_manager(&layout).await?;
+            ownership::activate_file(layout, &manifest.current, old.is_none())?;
+            self.reload_manager(layout).await?;
+            self.disable_manager(layout).await?;
             manifest.pending = None;
-            ownership::save(&layout, &manifest)?;
-            self.status_from(&layout, &manifest).await
+            ownership::save(layout, &manifest)?;
+            self.status_from(layout, &manifest).await
         }
         .await;
         match result {
             Ok(status) => Ok(status),
             Err(error) => {
-                if let Err(rollback) = self.restore_install(&layout, &manifest, old.as_ref()).await
-                {
+                if let Err(rollback) = self.restore_install(layout, &manifest, old.as_ref()).await {
                     return Err(ServiceError::Degraded(format!(
                         "installation failed ({error}); rollback failed ({rollback})"
                     )));
@@ -253,6 +258,7 @@ impl ServiceManager {
         let layout = ownership::paths(&self.spec, false)?;
         let _lock = ownership::lock(&layout)?;
         update::require_no_update(&layout)?;
+        setup::require_no_setup(&layout)?;
         let mut manifest = required(&layout)?;
         self.start_inner(&layout, &mut manifest).await
     }
@@ -261,6 +267,7 @@ impl ServiceManager {
         let layout = ownership::paths(&self.spec, false)?;
         let _lock = ownership::lock(&layout)?;
         update::require_no_update(&layout)?;
+        setup::require_no_setup(&layout)?;
         let mut manifest = required(&layout)?;
         self.stop_inner(&layout, &mut manifest, force).await
     }
@@ -269,6 +276,7 @@ impl ServiceManager {
         let layout = ownership::paths(&self.spec, false)?;
         let _lock = ownership::lock(&layout)?;
         update::require_no_update(&layout)?;
+        setup::require_no_setup(&layout)?;
         let mut manifest = required(&layout)?;
         self.stop_inner(&layout, &mut manifest, force).await?;
         self.start_inner(&layout, &mut manifest).await
@@ -291,6 +299,9 @@ impl ServiceManager {
         if status.pending.is_none() && ownership::read_update(&layout)?.is_some() {
             status.pending = Some("updating".into());
         }
+        if status.pending.is_none() && ownership::read_setup(&layout)?.is_some() {
+            status.pending = Some("setting_up".into());
+        }
         Ok(status)
     }
 
@@ -300,6 +311,7 @@ impl ServiceManager {
         let layout = ownership::paths(&self.spec, false)?;
         let _lock = ownership::lock(&layout)?;
         update::require_no_update(&layout)?;
+        setup::require_no_setup(&layout)?;
         let manifest = required(&layout)?;
         // The attempted installation may have stopped after saving its manifest
         // and before publishing its registration. Both recorded bytes are owned.
