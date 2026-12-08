@@ -1,4 +1,4 @@
-# Quip
+# <img src="assets/quip-textmark.svg" alt="Quip" width="160">
 
 A local coding agent written in Rust, with a Pi-inspired terminal interface and daemon-owned sessions.
 
@@ -21,13 +21,14 @@ quip                         # New interactive chat in this directory
 quip resume                  # Cross-project session picker
 quip resume SESSION_ID       # Attach to a saved or running chat
 quip continue                # Most recent root chat in this directory
+quip --ephemeral             # Keep this chat in daemon memory
 quip --print 'Inspect the failing tests'
 quip --json 'Inspect the failing tests'
 ```
 
-Inside a chat, use `/rename`, `/tree`, `/fork`, and `/clone` to manage its history. Use `/goal` to start or inspect ongoing work and `/agents` to see delegated tasks or send a reply. Coding agents use separate Git worktrees by default. Double Ctrl-C detaches the terminal.
+Inside a chat, use `/rename`, `/tree`, `/fork`, and `/clone` to manage its history. Use `/goal` to start or inspect ongoing work and `/agents` to see delegated tasks or send a reply. Coding agents use separate Git worktrees by default. While a turn runs, Enter steers after its current tool group, Alt+Enter queues a follow-up, and Alt+Up brings queued text back into the editor. Use `/copy` to copy the last assistant reply. Double Ctrl-C detaches the terminal.
 
-The development daemon also runs on x86_64 Linux with an existing Qwen-compatible endpoint. Managed NVIDIA inference, the remaining Pi interface controls, and qwen-pi service cutover are under development. [Development guide](docs/development.md) · [Implementation progress](docs/progress.md) · [Reviewed plan](docs/implementation-plan.md)
+The development daemon also runs on x86_64 Linux with an existing Qwen-compatible endpoint. The macOS migration command supports explicit qwen-pi service cutover and rollback. Managed NVIDIA inference and the remaining Pi interface controls are under development. [Development guide](docs/development.md) · [Implementation progress](docs/progress.md) · [Reviewed plan](docs/implementation-plan.md)
 
 Quip uses oMLX and Lightpanda as external engines. Its pinned oMLX patch fixes a Qwen4 prefill cache leak.
 
