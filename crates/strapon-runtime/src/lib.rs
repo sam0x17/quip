@@ -14,6 +14,10 @@ mod execution;
 #[cfg(feature = "server")]
 mod journal;
 #[cfg(feature = "server")]
+mod live;
+#[cfg(feature = "server")]
+mod preparation;
+#[cfg(feature = "server")]
 mod server;
 #[cfg(feature = "server")]
 mod state;

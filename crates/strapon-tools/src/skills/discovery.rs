@@ -7,6 +7,7 @@ use std::{
     fs,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
+    sync::atomic::AtomicBool,
 };
 
 /// Extra paths take precedence, then Codex, Claude, and installed Claude plugins.
@@ -17,6 +18,19 @@ pub fn discover(
     settings: &SkillSettings,
     limits: &DiscoveryLimits,
 ) -> Result<SkillCatalog, SkillError> {
+    discover_with_cancellation(paths, settings, limits, &AtomicBool::new(false))
+}
+
+/// Cancellation is observed between filesystem operations. An OS filesystem
+/// call itself may block; callers that need a responsive async control plane
+/// should run discovery in a bounded owned worker and cancel when detached.
+pub fn discover_with_cancellation(
+    paths: &SkillPaths,
+    settings: &SkillSettings,
+    limits: &DiscoveryLimits,
+    cancellation: &AtomicBool,
+) -> Result<SkillCatalog, SkillError> {
+    super::check_cancelled(cancellation)?;
     limits.validate()?;
     if !paths.home.is_absolute() || !paths.codex.is_absolute() || !paths.claude.is_absolute() {
         return Err(SkillError::Configuration(
@@ -51,9 +65,11 @@ pub fn discover(
         path_bytes: 0,
         index_bytes: 2, // JSON array brackets, even for an empty catalog.
         exhausted: false,
+        cancellation,
     };
     let mut roots: Vec<(PathBuf, SkillSource, Option<PathBuf>)> = Vec::new();
     for path in &settings.additional_dirs {
+        super::check_cancelled(cancellation)?;
         let path = if path == Path::new("~") {
             paths.home.clone()
         } else if let Ok(relative) = path.strip_prefix("~") {
@@ -75,7 +91,7 @@ pub fn discover(
         roots.push((paths.claude.join("skills"), SkillSource::Claude, None));
     }
     if settings.claude && settings.claude_plugins {
-        match plugins::plugin_roots(paths, limits) {
+        match plugins::plugin_roots_with_cancellation(paths, limits, cancellation) {
             Ok(plugins) => {
                 for plugin in plugins {
                     roots.push((
@@ -87,6 +103,7 @@ pub fn discover(
                     ));
                 }
             }
+            Err(SkillError::Cancelled) => return Err(SkillError::Cancelled),
             Err(error) => walker.warn(&paths.claude.join("plugins"), error.to_string()),
         }
     }
@@ -94,11 +111,13 @@ pub fn discover(
         return Err(SkillError::Configuration("too many total skill roots"));
     }
     for (path, source, plugin_root) in roots {
+        super::check_cancelled(cancellation)?;
         if walker.exhausted {
             break;
         }
         walker.visit(&path, &source, plugin_root.as_deref(), 0);
     }
+    super::check_cancelled(cancellation)?;
     Ok(walker.catalog)
 }
 
@@ -113,6 +132,7 @@ struct Walker<'a> {
     path_bytes: usize,
     index_bytes: usize,
     exhausted: bool,
+    cancellation: &'a AtomicBool,
 }
 
 impl Walker<'_> {
@@ -149,7 +169,7 @@ impl Walker<'_> {
         plugin_root: Option<&Path>,
         depth: usize,
     ) {
-        if self.exhausted {
+        if self.exhausted || super::check_cancelled(self.cancellation).is_err() {
             return;
         }
         let meta = match fs::metadata(path) {
@@ -160,6 +180,9 @@ impl Walker<'_> {
                 return;
             }
         };
+        if super::check_cancelled(self.cancellation).is_err() {
+            return;
+        }
         if meta.is_file() {
             if path.file_name().is_some_and(|name| name == "SKILL.md") {
                 self.add(path, source, plugin_root);
@@ -210,6 +233,9 @@ impl Walker<'_> {
         };
         let mut paths = Vec::new();
         for entry in children {
+            if super::check_cancelled(self.cancellation).is_err() {
+                return;
+            }
             if self.entries >= self.limits.max_entries {
                 // Discard this directory's partial unsorted listing. Processing
                 // it would make truncation depend on filesystem enumeration order.
@@ -230,7 +256,7 @@ impl Walker<'_> {
         }
         paths.sort();
         for path in paths {
-            if self.exhausted {
+            if self.exhausted || super::check_cancelled(self.cancellation).is_err() {
                 break;
             }
             let name = path.file_name().unwrap_or_default().as_bytes();
@@ -244,12 +270,16 @@ impl Walker<'_> {
     }
 
     fn add(&mut self, origin: &Path, source: &SkillSource, plugin_root: Option<&Path>) {
+        if super::check_cancelled(self.cancellation).is_err() {
+            return;
+        }
         if self.catalog.skills.len() >= self.limits.max_skills {
             self.exhaust(origin, "skill count limit reached");
             return;
         }
         match self.read(origin, source, plugin_root) {
             Ok(()) => {}
+            Err(SkillError::Cancelled) => {}
             Err(error) => self.warn(origin, error.to_string()),
         }
     }
@@ -260,6 +290,7 @@ impl Walker<'_> {
         source: &SkillSource,
         plugin_root: Option<&Path>,
     ) -> Result<(), SkillError> {
+        super::check_cancelled(self.cancellation)?;
         let path = fs::canonicalize(origin)?;
         if !self.charge_path(&path) {
             return Ok(());
@@ -278,6 +309,7 @@ impl Walker<'_> {
         }
         let (metadata, fingerprint, header_digest) =
             files::inspect(&path, self.limits.max_frontmatter_bytes)?;
+        super::check_cancelled(self.cancellation)?;
         if fs::canonicalize(origin)? != path
             || files::Fingerprint::new(&fs::metadata(&path)?) != fingerprint
         {

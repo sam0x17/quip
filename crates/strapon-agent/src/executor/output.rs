@@ -10,24 +10,23 @@ impl Executor {
             let thinking = matches!(&block, ContentBlock::Thinking { .. });
             match block {
                 ContentBlock::Text { text } | ContentBlock::Thinking { text }
-                    if text.len() > 16 * 1024 =>
+                    if text.len() > MAX_TEXT_BLOB_PREVIEW_BYTES =>
                 {
                     let source =
                         self.blobs
                             .put(text.as_bytes(), "text/plain", text.len() as u64)?;
-                    let mut end = 16 * 1024;
+                    let mut end = MAX_TEXT_BLOB_PREVIEW_BYTES;
                     while !text.is_char_boundary(end) {
                         end -= 1;
                     }
-                    let excerpt = format!("{}\n[Full output stored separately]", &text[..end]);
-                    result.push(if thinking {
-                        ContentBlock::Thinking { text: excerpt }
-                    } else {
-                        ContentBlock::text(excerpt)
-                    });
-                    result.push(ContentBlock::Resource {
+                    result.push(ContentBlock::TextBlob {
                         source,
-                        description: "Full assistant output".into(),
+                        preview: text[..end].to_owned(),
+                        kind: if thinking {
+                            TextBlobKind::Thinking
+                        } else {
+                            TextBlobKind::Text
+                        },
                     });
                 }
                 block => result.push(block),

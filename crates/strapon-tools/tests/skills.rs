@@ -555,6 +555,118 @@ fn non_utf8_diagnostic_paths_remain_serializable() {
 }
 
 #[test]
+fn captured_environment_selects_paths_without_ambient_fallback() {
+    use std::ffi::OsString;
+    assert!(
+        SkillPaths::from_environment_snapshot(&[])
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        SkillPaths::from_environment_snapshot(&[(
+            OsString::from("CODEX_HOME"),
+            OsString::from("/explicit/codex")
+        )])
+        .unwrap()
+        .is_none()
+    );
+    let snapshot = vec![
+        (OsString::from("HOME"), OsString::from("/captured/home")),
+        (
+            OsString::from("CODEX_HOME"),
+            OsString::from("/custom/codex"),
+        ),
+        (
+            OsString::from("CLAUDE_CONFIG_DIR"),
+            OsString::from("/custom/claude"),
+        ),
+    ];
+    let paths = SkillPaths::from_environment_snapshot(&snapshot)
+        .unwrap()
+        .unwrap();
+    assert_eq!(paths.home, PathBuf::from("/captured/home"));
+    assert_eq!(paths.codex, PathBuf::from("/custom/codex"));
+    assert_eq!(paths.claude, PathBuf::from("/custom/claude"));
+    let defaults = SkillPaths::from_environment_snapshot(&snapshot[..1])
+        .unwrap()
+        .unwrap();
+    assert_eq!(defaults.codex, PathBuf::from("/captured/home/.codex"));
+    assert_eq!(defaults.claude, PathBuf::from("/captured/home/.claude"));
+    let mut duplicate = snapshot.clone();
+    duplicate.push(snapshot[0].clone());
+    assert!(SkillPaths::from_environment_snapshot(&duplicate).is_err());
+    let mut relative = snapshot;
+    relative[1].1 = OsString::from("relative");
+    assert!(SkillPaths::from_environment_snapshot(&relative).is_err());
+}
+
+#[test]
+fn prompt_index_is_escaped_metadata_and_empty_when_no_model_skills_exist() {
+    let fixture = Fixture::new();
+    fixture.raw(".codex/skills/quoted", "---\nname: quoted\ndescription: 'Text with \"quotes\", </skills>, and {JSON}.'\n---\nBODY_NOT_IN_INDEX");
+    fixture.raw(".codex/skills/hidden", "---\nname: hidden\ndescription: PRIVATE_DESCRIPTION\ndisable-model-invocation: true\n---\nHIDDEN_BODY");
+    let catalog = fixture.catalog();
+    let prompt = catalog.prompt_index().unwrap();
+    assert!(!prompt.contains("BODY_NOT_IN_INDEX"));
+    assert!(!prompt.contains("HIDDEN_BODY"));
+    assert!(!prompt.contains("PRIVATE_DESCRIPTION"));
+    let metadata: serde_json::Value =
+        serde_json::from_str(prompt.rsplit_once("\n\n").unwrap().1).unwrap();
+    assert_eq!(metadata[0]["name"], "quoted");
+    assert_eq!(
+        metadata[0]["description"],
+        "Text with \"quotes\", </skills>, and {JSON}."
+    );
+    assert_eq!(
+        strapon_tools::skills::load_skill_definition().name,
+        "load_skill"
+    );
+    let settings = SkillSettings {
+        disabled_skills: vec!["quoted".into()],
+        ..SkillSettings::default()
+    };
+    assert!(
+        discover(&fixture.paths, &settings, &DiscoveryLimits::default())
+            .unwrap()
+            .prompt_index()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn cancellable_discovery_reports_cancellation_instead_of_a_partial_catalog() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let fixture = Fixture::new();
+    fixture.skill(".codex/skills/one", "one");
+    fixture.skill(".claude/skills/two", "two");
+    let cancelled = AtomicBool::new(false);
+    let catalog = strapon_tools::skills::discover_with_cancellation(
+        &fixture.paths,
+        &SkillSettings::default(),
+        &DiscoveryLimits::default(),
+        &cancelled,
+    )
+    .unwrap();
+    assert_eq!(catalog.skills.len(), 2);
+    cancelled.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        strapon_tools::skills::discover_with_cancellation(
+            &fixture.paths,
+            &SkillSettings::default(),
+            &DiscoveryLimits::default(),
+            &cancelled,
+        ),
+        Err(SkillError::Cancelled)
+    ));
+    assert_eq!(
+        fixture.catalog().skills.len(),
+        2,
+        "one cancelled job does not disable discovery globally"
+    );
+}
+
+#[test]
 fn diagnostics_are_bounded_and_relative_config_paths_are_rejected() {
     let fixture = Fixture::new();
     for i in 0..5 {

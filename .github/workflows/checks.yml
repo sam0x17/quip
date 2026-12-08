@@ -70,6 +70,36 @@ jobs:
         run: cargo check -p strapon-runtime --no-default-features --features client --all-targets --locked
       - name: Tools SDK-only check
         run: cargo check -p strapon-tools --no-default-features --features sdk --all-targets --locked
+      - name: TUI isolated build and dependency boundary
+        run: |
+          cargo build -p strapon-tui --all-targets --locked
+          python3 - <<'PY'
+          import subprocess
+
+          output = subprocess.check_output([
+              "cargo", "tree", "-p", "strapon-tui", "--edges", "normal,build,dev",
+              "--prefix", "none", "--format", "{p} features=[{f}]", "--locked", "--color", "never",
+          ], text=True)
+          rows = output.splitlines()
+          if not rows or rows[0].split()[0] != "strapon-tui":
+              raise SystemExit("TUI dependency tree is missing its root")
+          forbidden = {"strapon-agent", "strapon-store", "strapon-models", "strapon-tools"}
+          runtime_found = False
+          for row in rows:
+              package, separator, features = row.removesuffix(" (*)").rpartition(" features=[")
+              if not separator or not features.endswith("]") or not package.split():
+                  raise SystemExit(f"Unrecognized dependency row: {row!r}")
+              name = package.split()[0]
+              if name in forbidden:
+                  raise SystemExit(f"TUI includes forbidden dependency: {name}")
+              if name == "strapon-runtime":
+                  runtime_found = True
+                  if features != "client]":
+                      raise SystemExit(f"TUI runtime must enable only client: {row}")
+          if not runtime_found:
+              raise SystemExit("TUI dependency tree is missing strapon-runtime")
+          print("strapon-tui: client-only dependency boundary passed")
+          PY
       - name: Check dependency boundaries
         run: |
           python3 - <<'PY'

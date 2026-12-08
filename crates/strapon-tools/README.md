@@ -96,6 +96,14 @@ The `skills` feature is included by `native` and can also be enabled on its own.
 It discovers global Codex and Claude skills, registered user Claude plugin
 skills, and explicit additional directories. The caller supplies home and config
 paths; discovery never reads the daemon's environment to choose them.
+`SkillPaths::from_environment_snapshot` selects these paths from captured
+`HOME`, `CODEX_HOME`, and `CLAUDE_CONFIG_DIR`. Values must be absolute. Without
+captured `HOME`, it returns no implicit global paths; a caller can still supply
+explicit `SkillPaths`. It never substitutes the daemon's home directory.
+`discover_with_cancellation` checks a supplied atomic cancellation flag between
+filesystem operations and returns no partial catalog on cancellation. An OS
+filesystem call can still block; async callers should use a bounded owned worker
+so a slow or unavailable filesystem does not block their control plane.
 
 ```rust,no_run
 use strapon_tools::skills::{discover, DiscoveryLimits, Invocation, SkillPaths, SkillSettings};
@@ -146,6 +154,22 @@ boundary against an actor who controls the filesystem and its metadata. Relative
 references resolve against the canonical `SKILL.md` directory. The runtime owns
 instruction precedence and must record the exact loaded source before adding it
 to context. This module executes no scripts or resource hooks.
+
+`prompt_index` renders the model-visible metadata as escaped JSON with selection
+instructions. With `native` enabled, `load_skill_definition` and `load_tool`
+provide the agent-facing tool. Successful loads store exact UTF-8 Markdown as a
+verified blob and return a typed `ContentBlock::Skill` with the canonical source
+path and checksum provenance. The execution limit is 2 MiB, including
+frontmatter; oversized sources fail explicitly. Skill instructions are never
+truncated into an ordinary output excerpt.
+
+The caller supplies `ActiveSkill` references from the current context. Loading
+the same name, path, and digest returns an acknowledgment without another body
+copy. A compacted-away skill can be loaded again. The executor journals these
+results before inference and refreshes only already-loaded bodies at the next
+turn boundary, recording context edits when sources change or become disabled.
+Unused skill bodies remain unread. Original tool outcomes and blobs remain
+available for historical replay.
 
 ## Checks
 

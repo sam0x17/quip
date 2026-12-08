@@ -4,6 +4,14 @@ use serde::{Deserialize, Serialize};
 /// Includes the terminating newline. Large tool output belongs in blob storage.
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_QUERY_ITEMS: u32 = 1000;
+pub const MAX_BLOB_CHUNK_BYTES: u32 = 64 * 1024;
+pub const MAX_STORED_TEXT_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCursor {
+    pub updated_at: TimestampMs,
+    pub id: SessionId,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClientRequest {
@@ -26,6 +34,18 @@ pub enum ClientAction {
     ListSessions {
         limit: u32,
     },
+    ListSessionPage {
+        before: Option<SessionCursor>,
+        limit: u32,
+    },
+    ReadBlob {
+        reference: BlobRef,
+        offset: u64,
+        length: u32,
+    },
+    StoreTextBlob {
+        base64: String,
+    },
     GetSession {
         session_id: SessionId,
     },
@@ -34,6 +54,13 @@ pub enum ClientAction {
     },
     GetRun {
         run_id: RunId,
+    },
+    GetActiveRun {
+        session_id: SessionId,
+    },
+    GetTurnPreview {
+        run_id: RunId,
+        after: Option<PreviewCursor>,
     },
     ListRuns {
         session_id: Option<SessionId>,
@@ -84,9 +111,18 @@ pub enum ServerResult {
     },
     Command(Box<CommandOutcome>),
     Sessions(Vec<Session>),
+    BlobChunk {
+        reference: BlobRef,
+        offset: u64,
+        bytes: Vec<u8>,
+    },
+    StoredBlob(BlobRef),
     Session(Session),
     Branch(Branch),
     Run(Run),
+    ActiveRun(Option<Run>),
+    /// None means unchanged or unavailable; durable run state takes precedence.
+    TurnPreview(Option<TurnPreview>),
     Runs(Vec<Run>),
     Tool(ToolInvocation),
     Tools(Vec<ToolInvocation>),

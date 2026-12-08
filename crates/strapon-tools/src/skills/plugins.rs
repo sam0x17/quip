@@ -1,6 +1,6 @@
 use super::{DiscoveryLimits, SkillError, SkillPaths, files};
 use serde::Deserialize;
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{collections::BTreeMap, path::PathBuf, sync::atomic::AtomicBool};
 
 pub(super) struct PluginRoot {
     pub plugin: String,
@@ -26,6 +26,15 @@ pub(super) fn plugin_roots(
     paths: &SkillPaths,
     limits: &DiscoveryLimits,
 ) -> Result<Vec<PluginRoot>, SkillError> {
+    plugin_roots_with_cancellation(paths, limits, &AtomicBool::new(false))
+}
+
+pub(super) fn plugin_roots_with_cancellation(
+    paths: &SkillPaths,
+    limits: &DiscoveryLimits,
+    cancellation: &AtomicBool,
+) -> Result<Vec<PluginRoot>, SkillError> {
+    super::check_cancelled(cancellation)?;
     let manifest_path = paths.claude.join("plugins/installed_plugins.json");
     let manifest = match files::bounded_read(&manifest_path, limits.max_config_bytes) {
         Ok(bytes) => bytes,
@@ -34,6 +43,7 @@ pub(super) fn plugin_roots(
     };
     let manifest: Manifest = serde_json::from_slice(&manifest)
         .map_err(|_| SkillError::Invalid("invalid Claude plugin registry"))?;
+    super::check_cancelled(cancellation)?;
     if !matches!(manifest.version, None | Some(2)) {
         return Err(SkillError::Invalid(
             "unsupported Claude plugin registry version",
@@ -48,10 +58,12 @@ pub(super) fn plugin_roots(
         };
     let mut roots = Vec::new();
     for (plugin, entries) in manifest.plugins {
+        super::check_cancelled(cancellation)?;
         if preferences.enabled.get(&plugin) == Some(&false) {
             continue;
         }
         for entry in entries {
+            super::check_cancelled(cancellation)?;
             if entry.get("scope").and_then(|value| value.as_str()) != Some("user") {
                 continue;
             }

@@ -8,14 +8,18 @@ use crate::context::{NativeProjection, SystemState, compaction_message};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::borrow::Cow;
+use std::fs::File;
 use std::future::{Future, poll_fn};
+use std::os::unix::fs::FileExt;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::task::{Poll, Waker};
+use strapon_store::BlobStore;
 use strapon_types::{
-    ContentBlock, Message, NodeId, NodePayload, Revision, SystemPatch, ToolDefinition,
+    BlobRef, ContentBlock, MAX_SKILL_BODY_BYTES, Message, NodeId, NodePayload, Revision,
+    SystemPatch, TextBlobKind, ToolDefinition,
 };
 
 pub const MAX_CHUNK_BYTES: usize = 262_144;
@@ -86,7 +90,7 @@ impl FixedContextCosts {
                     + tool.description.len() as u64
                     + 64
                     + Fragments::json(&tool.parameters)
-                        .map(|piece| piece.len() as u64)
+                        .map(|piece| piece.byte_length())
                         .sum::<u64>();
                 byte_tokens(bytes)
             })
@@ -102,6 +106,7 @@ impl FixedContextCosts {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CompactionPolicy {
+    pub replay_thinking: bool,
     pub context_window: u64,
     pub provider_max_output_tokens: u64,
     pub reserve_tokens: u64,
@@ -132,6 +137,7 @@ impl CompactionPolicy {
             .min(context_window - 1);
         let summary_ceiling = provider_max_output_tokens.min((context_window / 4).max(1));
         Ok(Self {
+            replay_thinking: true,
             context_window,
             provider_max_output_tokens,
             reserve_tokens: reserve,
@@ -195,6 +201,12 @@ pub enum CompactionError {
     NoSummaryCapacity,
     #[error("a complete UTF-8 character cannot fit in this transcript chunk")]
     ChunkTooSmall,
+    #[error("compaction requires blob storage to read deferred text or a loaded skill")]
+    MissingBlobStore,
+    #[error("invalid deferred compaction content: {0}")]
+    InvalidBlobContent(&'static str),
+    #[error("compaction could not read verified blob content: {0}")]
+    Blob(String),
     #[error("compaction cancelled")]
     Cancelled,
     #[error("summary provider failed: {0}")]
@@ -363,6 +375,7 @@ pub struct CompactionPlan<'a> {
     messages: &'a [Message],
     previous_summary: &'a str,
     system_checkpoint: SystemPatch,
+    blob_store: Option<&'a BlobStore>,
 }
 
 impl<'a> CompactionPlan<'a> {
@@ -371,6 +384,12 @@ impl<'a> CompactionPlan<'a> {
     }
     pub fn previous_summary(&self) -> &'a str {
         self.previous_summary
+    }
+    /// Deferred bodies are verified only when their source is reached. Retained
+    /// messages and later chunks are not opened while constructing the plan.
+    pub fn with_blob_store(mut self, blobs: &'a BlobStore) -> Self {
+        self.blob_store = Some(blobs);
+        self
     }
 }
 
@@ -401,12 +420,17 @@ impl PreparedCheckpoint {
 }
 
 pub fn estimate_messages(messages: &[Message]) -> TokenEstimate {
+    estimate_messages_for_context(messages, true)
+}
+
+pub fn estimate_messages_for_context(messages: &[Message], replay_thinking: bool) -> TokenEstimate {
     TokenEstimate::new(
         messages
             .iter()
             .map(|message| {
                 let bytes = Fragments::messages(std::slice::from_ref(message))
-                    .map(|piece| piece.len() as u64)
+                    .with_replay_thinking(replay_thinking)
+                    .map(|piece| piece.byte_length())
                     .fold(0_u64, u64::saturating_add);
                 byte_tokens(bytes)
             })
@@ -462,7 +486,7 @@ pub fn plan_compaction<'a>(
         ));
     }
     let estimated = TokenEstimate::new(
-        estimate_messages(&projection.messages)
+        estimate_messages_for_context(&projection.messages, policy.replay_thinking)
             .tokens
             .saturating_add(fixed.total()),
     );
@@ -511,9 +535,12 @@ pub fn plan_compaction<'a>(
         if boundary < start {
             break;
         }
-        let candidate = estimate_messages(&projection.messages[boundary..keep])
-            .tokens
-            .saturating_add(retained);
+        let candidate = estimate_messages_for_context(
+            &projection.messages[boundary..keep],
+            policy.replay_thinking,
+        )
+        .tokens
+        .saturating_add(retained);
         if candidate > recent_target {
             break;
         }
@@ -527,7 +554,9 @@ pub fn plan_compaction<'a>(
             .rev()
             .find(|&&boundary| boundary >= start && boundary < count)
     {
-        let candidate = estimate_messages(&projection.messages[last..]).tokens;
+        let candidate =
+            estimate_messages_for_context(&projection.messages[last..], policy.replay_thinking)
+                .tokens;
         if candidate <= retain_capacity {
             keep = last;
             retained = candidate;
@@ -557,6 +586,7 @@ pub fn plan_compaction<'a>(
         messages: &projection.messages[start..keep],
         previous_summary,
         system_checkpoint: projection.system.checkpoint(),
+        blob_store: None,
     }))
 }
 
@@ -653,7 +683,11 @@ pub async fn prepare_checkpoint_with_progress<P: SummaryProvider>(
     cancellation: &Cancellation,
     mut progress: impl FnMut(CompactionProgress),
 ) -> Result<PreparedCheckpoint, CompactionError> {
-    let mut cursor = TranscriptCursor::new(plan.messages);
+    let mut cursor = match plan.blob_store {
+        Some(blobs) => TranscriptCursor::with_blobs(plan.messages, blobs),
+        None => TranscriptCursor::new(plan.messages),
+    }
+    .with_replay_thinking(plan.policy.replay_thinking);
     let mut summary = plan.previous_summary.to_owned();
     let mut completed = 0;
     let mut consumed = 0_u64;
@@ -777,7 +811,69 @@ pub async fn prepare_checkpoint_with_progress<P: SummaryProvider>(
 #[derive(Clone)]
 pub struct TranscriptCursor<'a> {
     fragments: Fragments<'a>,
-    pending: Option<(Cow<'a, str>, usize)>,
+    pending: Option<(CursorText<'a>, usize)>,
+    blobs: Option<&'a BlobStore>,
+    active_blob: Option<BlobCursor<'a>>,
+    // A first-chunk capacity retry clones the cursor before it has reached the
+    // blob. Share only the last verified reader to avoid rescanning that body.
+    reader_cache: Arc<Mutex<Option<CachedReader>>>,
+}
+
+struct CachedReader {
+    reference: BlobRef,
+    file: Arc<File>,
+}
+
+#[derive(Clone)]
+enum CursorText<'a> {
+    Borrowed(&'a str),
+    Owned(Arc<String>),
+}
+
+impl<'a> From<Cow<'a, str>> for CursorText<'a> {
+    fn from(value: Cow<'a, str>) -> Self {
+        match value {
+            Cow::Borrowed(value) => Self::Borrowed(value),
+            Cow::Owned(value) => Self::Owned(Arc::new(value)),
+        }
+    }
+}
+
+impl CursorText<'_> {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Borrowed(value) => value,
+            Self::Owned(value) => value.as_str(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct BlobCursor<'a> {
+    source: &'a BlobRef,
+    file: Arc<File>,
+    offset: u64,
+}
+
+#[derive(Clone, Copy)]
+struct DeferredBody<'a> {
+    source: &'a BlobRef,
+    media_type: &'static str,
+    maximum_bytes: Option<u64>,
+}
+
+enum Fragment<'a> {
+    Text(Cow<'a, str>),
+    Body(DeferredBody<'a>),
+}
+
+impl Fragment<'_> {
+    fn byte_length(&self) -> u64 {
+        match self {
+            Self::Text(value) => value.len() as u64,
+            Self::Body(body) => body.source.byte_length,
+        }
+    }
 }
 
 impl<'a> TranscriptCursor<'a> {
@@ -785,6 +881,125 @@ impl<'a> TranscriptCursor<'a> {
         Self {
             fragments: Fragments::messages(messages),
             pending: None,
+            blobs: None,
+            active_blob: None,
+            reader_cache: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn with_blobs(messages: &'a [Message], blobs: &'a BlobStore) -> Self {
+        Self {
+            blobs: Some(blobs),
+            ..Self::new(messages)
+        }
+    }
+
+    pub fn with_replay_thinking(mut self, replay_thinking: bool) -> Self {
+        self.fragments.replay_thinking = replay_thinking;
+        self
+    }
+
+    fn open_body(&mut self, body: DeferredBody<'a>) -> Result<(), CompactionError> {
+        if body.source.media_type != body.media_type {
+            return Err(CompactionError::InvalidBlobContent(
+                "unexpected text media type",
+            ));
+        }
+        if body
+            .maximum_bytes
+            .is_some_and(|limit| body.source.byte_length > limit)
+        {
+            return Err(CompactionError::InvalidBlobContent(
+                "loaded skill exceeds its body limit",
+            ));
+        }
+        let blobs = self.blobs.ok_or(CompactionError::MissingBlobStore)?;
+        let cached = self
+            .reader_cache
+            .lock()
+            .map_err(|_| CompactionError::InvalidBlobContent("verified reader cache was poisoned"))?
+            .as_ref()
+            .filter(|entry| entry.reference == *body.source)
+            .map(|entry| entry.file.clone());
+        let file = match cached {
+            Some(file) => file,
+            None => {
+                let file = Arc::new(
+                    blobs
+                        .open_reader(body.source)
+                        .map_err(|error| CompactionError::Blob(error.to_string()))?,
+                );
+                *self.reader_cache.lock().map_err(|_| {
+                    CompactionError::InvalidBlobContent("verified reader cache was poisoned")
+                })? = Some(CachedReader {
+                    reference: body.source.clone(),
+                    file: file.clone(),
+                });
+                file
+            }
+        };
+        self.active_blob = Some(BlobCursor {
+            source: body.source,
+            file,
+            offset: 0,
+        });
+        Ok(())
+    }
+
+    fn next_piece(
+        &mut self,
+        body_seen: &mut bool,
+    ) -> Result<Option<CursorText<'a>>, CompactionError> {
+        loop {
+            if let Some(blob) = self.active_blob.as_mut() {
+                let remaining = blob.source.byte_length - blob.offset;
+                if remaining == 0 {
+                    self.active_blob = None;
+                    continue;
+                }
+                let length = remaining.min(MAX_CHUNK_BYTES as u64) as usize;
+                let mut bytes = vec![0; length];
+                blob.file
+                    .read_exact_at(&mut bytes, blob.offset)
+                    .map_err(|error| CompactionError::Blob(error.to_string()))?;
+                let valid = match std::str::from_utf8(&bytes) {
+                    Ok(_) => length,
+                    Err(error) if error.error_len().is_none() && remaining > length as u64 => {
+                        error.valid_up_to()
+                    }
+                    Err(_) => {
+                        return Err(CompactionError::InvalidBlobContent(
+                            "deferred text is not valid UTF-8",
+                        ));
+                    }
+                };
+                if valid == 0 {
+                    return Err(CompactionError::InvalidBlobContent(
+                        "deferred text is not valid UTF-8",
+                    ));
+                }
+                bytes.truncate(valid);
+                blob.offset += valid as u64;
+                return Ok(Some(CursorText::Owned(Arc::new(
+                    String::from_utf8(bytes).expect("blob text was validated above"),
+                ))));
+            }
+            match self.fragments.next() {
+                Some(Fragment::Text(value)) => return Ok(Some(value.into())),
+                Some(Fragment::Body(body)) => {
+                    if *body_seen {
+                        // A retry starts from the original cursor. Do not evict
+                        // its verified reader by opening another body in the
+                        // same preview. Every body has a preceding text header,
+                        // so this boundary cannot produce an empty chunk.
+                        self.fragments.stack.push(FragmentAction::Body(body));
+                        return Ok(None);
+                    }
+                    *body_seen = true;
+                    self.open_body(body)?;
+                }
+                None => return Ok(None),
+            }
         }
     }
 
@@ -794,16 +1009,17 @@ impl<'a> TranscriptCursor<'a> {
             return Err(CompactionError::ChunkTooSmall);
         }
         let mut next = self.clone();
+        let mut body_seen = next.active_blob.is_some();
         let mut output = String::with_capacity(limit);
         while output.len() < limit {
-            let Some((piece, offset)) = next
-                .pending
-                .take()
-                .or_else(|| next.fragments.next().map(|piece| (piece, 0)))
-            else {
+            let pending = match next.pending.take() {
+                Some(pending) => Some(pending),
+                None => next.next_piece(&mut body_seen)?.map(|piece| (piece, 0)),
+            };
+            let Some((piece, offset)) = pending else {
                 break;
             };
-            let remaining = &piece[offset..];
+            let remaining = &piece.as_str()[offset..];
             let mut take = remaining.len().min(limit - output.len());
             while !remaining.is_char_boundary(take) {
                 take -= 1;
@@ -827,6 +1043,7 @@ impl<'a> TranscriptCursor<'a> {
 #[derive(Clone)]
 enum FragmentAction<'a> {
     Text(Cow<'a, str>),
+    Body(DeferredBody<'a>),
     Messages(&'a [Message]),
     Blocks(&'a [ContentBlock]),
     Json(&'a Value),
@@ -838,18 +1055,25 @@ enum FragmentAction<'a> {
 #[derive(Clone)]
 struct Fragments<'a> {
     stack: Vec<FragmentAction<'a>>,
+    replay_thinking: bool,
 }
 
 impl<'a> Fragments<'a> {
     fn messages(messages: &'a [Message]) -> Self {
         Self {
             stack: vec![FragmentAction::Messages(messages)],
+            replay_thinking: true,
         }
     }
     fn json(value: &'a Value) -> Self {
         Self {
             stack: vec![FragmentAction::Json(value)],
+            replay_thinking: true,
         }
+    }
+    fn with_replay_thinking(mut self, replay_thinking: bool) -> Self {
+        self.replay_thinking = replay_thinking;
+        self
     }
     fn push(&mut self, actions: impl IntoIterator<Item = FragmentAction<'a>>) {
         let actions = actions.into_iter().collect::<Vec<_>>();
@@ -865,7 +1089,7 @@ fn owned(value: String) -> FragmentAction<'static> {
 }
 
 impl<'a> Iterator for Fragments<'a> {
-    type Item = Cow<'a, str>;
+    type Item = Fragment<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
         use FragmentAction as A;
@@ -873,9 +1097,10 @@ impl<'a> Iterator for Fragments<'a> {
             match action {
                 A::Text(value) => {
                     if !value.is_empty() {
-                        return Some(value);
+                        return Some(Fragment::Text(value));
                     }
                 }
+                A::Body(body) => return Some(Fragment::Body(body)),
                 A::Messages(messages) => {
                     if let Some((message, rest)) = messages.split_first() {
                         self.push([
@@ -891,6 +1116,18 @@ impl<'a> Iterator for Fragments<'a> {
                 A::Blocks(blocks) => {
                     if let Some((block, rest)) = blocks.split_first() {
                         self.stack.push(A::Blocks(rest));
+                        if !self.replay_thinking
+                            && matches!(
+                                block,
+                                ContentBlock::Thinking { .. }
+                                    | ContentBlock::TextBlob {
+                                        kind: TextBlobKind::Thinking,
+                                        ..
+                                    }
+                            )
+                        {
+                            continue;
+                        }
                         match block {
                             ContentBlock::Text { text: value } => {
                                 self.push([text("[Text]\n"), text(value), text("\n")])
@@ -898,6 +1135,37 @@ impl<'a> Iterator for Fragments<'a> {
                             ContentBlock::Thinking { text: value } => {
                                 self.push([text("[Thinking]\n"), text(value), text("\n")])
                             }
+                            ContentBlock::TextBlob { source, kind, .. } => self.push([
+                                text(match kind {
+                                    TextBlobKind::Text => "[Text]\n",
+                                    TextBlobKind::Thinking => "[Thinking]\n",
+                                }),
+                                A::Body(DeferredBody {
+                                    source,
+                                    media_type: "text/plain",
+                                    maximum_bytes: None,
+                                }),
+                                text("\n"),
+                            ]),
+                            ContentBlock::Skill {
+                                name,
+                                source_path,
+                                source,
+                            } => self.push([
+                                text("[Skill]\nname: "),
+                                text(name),
+                                text("\nsource: "),
+                                text(source_path),
+                                text("\nsha256: "),
+                                text(&source.sha256),
+                                text("\n[Body]\n"),
+                                A::Body(DeferredBody {
+                                    source,
+                                    media_type: "text/markdown",
+                                    maximum_bytes: Some(MAX_SKILL_BODY_BYTES as u64),
+                                }),
+                                text("\n"),
+                            ]),
                             ContentBlock::ToolCall {
                                 call_id,
                                 name,
@@ -984,7 +1252,7 @@ impl<'a> Iterator for Fragments<'a> {
                     }
                     if end != start {
                         self.stack.push(A::JsonString(value, end));
-                        return Some(Cow::Borrowed(&value[start..end]));
+                        return Some(Fragment::Text(Cow::Borrowed(&value[start..end])));
                     }
                     let character = value[start..]
                         .chars()
@@ -1002,7 +1270,7 @@ impl<'a> Iterator for Fragments<'a> {
                         '\u{c}' => "\\f".to_owned(),
                         other => format!("\\u{:04x}", u32::from(other)),
                     };
-                    return Some(Cow::Owned(escaped));
+                    return Some(Fragment::Text(Cow::Owned(escaped)));
                 }
             }
         }

@@ -5,7 +5,9 @@ impl Executor {
         &self,
         request: CompletionRequest,
         cancellation: &Cancellation,
+        progress: &mut Progress,
     ) -> Generation {
+        progress.generation();
         let result = tokio::select! {
             biased;
             _ = cancellation.cancelled() => return interrupted_cancel(PartialResponse::default()),
@@ -24,10 +26,11 @@ impl Executor {
             let event = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => return interrupted_cancel(stream.partial().clone()),
+                _ = progress.wait_for_flush() => { progress.flush(); continue; }
                 event = stream.next_event() => event,
             };
             match event {
-                Ok(Some(_)) => {}
+                Ok(Some(event)) => progress.event(&event),
                 Ok(None) => break,
                 Err(error) => {
                     return Generation::Interrupted {
@@ -38,6 +41,7 @@ impl Executor {
             }
         }
         let partial = stream.partial().clone();
+        progress.flush();
         match stream.into_result() {
             Ok(response) => Generation::Complete(response),
             Err(error) => Generation::Interrupted { partial, error },
@@ -64,6 +68,7 @@ impl Executor {
         let Some(plan) = plan else {
             return Ok(false);
         };
+        let plan = plan.with_blob_store(&self.blobs);
         let summary_cancellation = compaction::Cancellation::default();
         let mut provider = OpenAiSummarizer(&self.provider);
         let preparation =

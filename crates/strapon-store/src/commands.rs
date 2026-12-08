@@ -234,6 +234,10 @@ fn apply_with_waiting(
                     !matches!(
                         block,
                         ContentBlock::Text { .. }
+                            | ContentBlock::TextBlob {
+                                kind: TextBlobKind::Text,
+                                ..
+                            }
                             | ContentBlock::Image { .. }
                             | ContentBlock::Resource { .. }
                     )
@@ -752,6 +756,37 @@ fn insert_branch(c: &Connection, branch: &Branch) -> Result<()> {
     Ok(())
 }
 fn validate_node(c: &Connection, branch: &Branch, payload: &NodePayload) -> Result<()> {
+    let content = match payload {
+        NodePayload::Message(message) => Some(message.content.as_slice()),
+        NodePayload::InterruptedAssistant { content, .. }
+        | NodePayload::CustomMessage { content, .. } => Some(content.as_slice()),
+        NodePayload::ContextEdit { replacement, .. } => replacement.as_deref(),
+        _ => None,
+    };
+    if let Some(content) = content {
+        for block in content {
+            match block {
+                ContentBlock::TextBlob {
+                    source, preview, ..
+                } if source.media_type != "text/plain"
+                    || preview.len() > MAX_TEXT_BLOB_PREVIEW_BYTES =>
+                {
+                    return Err(StoreError::Invalid(
+                        "text blob requires text/plain and a bounded display preview".into(),
+                    ));
+                }
+                ContentBlock::Skill { source, .. }
+                    if source.media_type != "text/markdown"
+                        || source.byte_length > MAX_SKILL_BODY_BYTES as u64 =>
+                {
+                    return Err(StoreError::Invalid(
+                        "loaded skill requires text/markdown and at most 2MiB".into(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
     match payload {
         NodePayload::InterruptedAssistant {
             run_id, content, ..
@@ -767,6 +802,7 @@ fn validate_node(c: &Connection, branch: &Branch, payload: &NodePayload) -> Resu
                     block,
                     ContentBlock::Text { .. }
                         | ContentBlock::Thinking { .. }
+                        | ContentBlock::TextBlob { .. }
                         | ContentBlock::Resource { .. }
                 )
             }) {
@@ -815,7 +851,7 @@ fn validate_node(c: &Connection, branch: &Branch, payload: &NodePayload) -> Resu
     }
     Ok(())
 }
-fn live_run(c: &Connection, id: SessionId) -> Result<Option<Run>> {
+pub(super) fn live_run(c: &Connection, id: SessionId) -> Result<Option<Run>> {
     let record: Option<String> = c.query_row("SELECT record FROM runs WHERE session_id = ?1 AND state NOT IN ('completed','cancelled')", [id.to_string()], |r| r.get(0)).optional()?;
     record
         .map(|value| Ok(serde_json::from_str(&value)?))

@@ -2,6 +2,17 @@ use crate::{NodeId, Revision};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Largest complete executable skill body. Journal entries retain its blob reference.
+pub const MAX_SKILL_BODY_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_TEXT_BLOB_PREVIEW_BYTES: usize = 16 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextBlobKind {
+    Text,
+    Thinking,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlobRef {
     pub sha256: String,
@@ -14,6 +25,12 @@ pub struct BlobRef {
 pub enum ContentBlock {
     Text {
         text: String,
+    },
+    /// The preview is for display only; context uses the complete verified body.
+    TextBlob {
+        source: BlobRef,
+        preview: String,
+        kind: TextBlobKind,
     },
     Thinking {
         text: String,
@@ -29,6 +46,12 @@ pub enum ContentBlock {
     Resource {
         source: BlobRef,
         description: String,
+    },
+    /// A deliberately loaded skill body, verified and expanded only for context.
+    Skill {
+        name: String,
+        source_path: String,
+        source: BlobRef,
     },
 }
 

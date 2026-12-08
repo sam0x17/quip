@@ -236,6 +236,26 @@ fn validate_native_message(message: &Message, id: NodeId, issues: &mut Vec<Proje
                     && arguments.is_object()
             }
             ContentBlock::Thinking { .. } => message.role == Role::Assistant,
+            ContentBlock::TextBlob {
+                source,
+                preview,
+                kind,
+            } => {
+                preview.len() <= MAX_TEXT_BLOB_PREVIEW_BYTES
+                    && source.media_type == "text/plain"
+                    && (*kind == TextBlobKind::Text || message.role == Role::Assistant)
+            }
+            ContentBlock::Skill {
+                name,
+                source_path,
+                source,
+            } => {
+                message.role == Role::Tool
+                    && !name.is_empty()
+                    && !source_path.is_empty()
+                    && source.media_type == "text/markdown"
+                    && source.byte_length <= MAX_SKILL_BODY_BYTES as u64
+            }
             _ => true,
         };
         if !valid {

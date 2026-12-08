@@ -26,11 +26,12 @@ fs2 = { workspace = true, optional = true }
 strapon-agent = { workspace = true, optional = true }
 strapon-models = { workspace = true, optional = true }
 strapon-tools = { workspace = true, features = ["native"], optional = true }
+base64 = { version = "0.22.1", optional = true }
 
 [features]
 default = ["client"]
 client = []
-server = ["dep:strapon-store", "dep:fs2", "dep:strapon-agent", "dep:strapon-models", "dep:strapon-tools"]
+server = ["dep:strapon-store", "dep:fs2", "dep:strapon-agent", "dep:strapon-models", "dep:strapon-tools", "dep:base64"]
 
 [dev-dependencies]
 tempfile.workspace = true

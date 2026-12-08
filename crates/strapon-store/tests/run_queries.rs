@@ -85,6 +85,48 @@ fn prepare(store: &mut Store, run: &Run, value: u32, arguments: Value) -> ToolIn
 }
 
 #[test]
+fn active_run_finds_each_nonterminal_state_after_higher_uuid_terminal_runs() {
+    let mut store = Store::in_memory().unwrap();
+    for (index, state) in [
+        RunState::Running,
+        RunState::Waiting,
+        RunState::Paused,
+        RunState::Blocked,
+        RunState::Interrupted,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let session = create(&mut store);
+        let old = begin(&mut store, &session, 100 + index as u32);
+        set_state(&mut store, &old, RunState::Completed);
+        assert_eq!(store.active_run(session.id).unwrap(), None);
+
+        let current = begin(&mut store, &session, 1 + index as u32);
+        let current = set_state(&mut store, &current, state);
+        assert!(current.id < old.id);
+        assert_eq!(store.active_run(session.id).unwrap(), Some(current));
+    }
+}
+
+#[test]
+fn active_run_distinguishes_missing_sessions_from_sessions_without_live_runs() {
+    let mut store = Store::in_memory().unwrap();
+    assert!(matches!(
+        store.active_run(SessionId::new()),
+        Err(StoreError::NotFound {
+            kind: "session",
+            ..
+        })
+    ));
+    let session = create(&mut store);
+    assert_eq!(store.active_run(session.id).unwrap(), None);
+    let run = begin(&mut store, &session, 1);
+    set_state(&mut store, &run, RunState::Cancelled);
+    assert_eq!(store.active_run(session.id).unwrap(), None);
+}
+
+#[test]
 fn runs_paginate_by_id_across_sessions_and_all_states() {
     let mut store = Store::in_memory().unwrap();
     let first_session = create(&mut store);

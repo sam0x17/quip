@@ -1,0 +1,1144 @@
+use base64::Engine as _;
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    os::unix::{
+        fs::PermissionsExt,
+        net::{UnixListener, UnixStream},
+    },
+    process::{Child, Command as ProcessCommand, Stdio},
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+use strapon_types::*;
+
+struct Fixture {
+    directory: tempfile::TempDir,
+    listener: UnixListener,
+    session: Session,
+    branch: Branch,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let directory = tempfile::Builder::new()
+            .prefix("strapon-print-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let listener = UnixListener::bind(directory.path().join("daemon.sock")).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let id = SessionId::new();
+        let branch = Branch {
+            id: BranchId::new(),
+            session_id: id,
+            head: None,
+            context_revision: 7,
+        };
+        let session = Session {
+            id,
+            root_id: id,
+            parent_id: None,
+            cwd: "/tmp".into(),
+            name: "print".into(),
+            environment: None,
+            active_branch: branch.id,
+            metadata_revision: 0,
+            created_at: 0,
+            updated_at: 0,
+            archived: false,
+        };
+        Self {
+            directory,
+            listener,
+            session,
+            branch,
+        }
+    }
+
+    fn base_command(&self) -> ProcessCommand {
+        let mut command = ProcessCommand::new(env!("CARGO_BIN_EXE_strapon"));
+        command
+            .env_remove("HOME")
+            .stdin(Stdio::null())
+            .env(
+                "STRAPON_PRIVATE_PRINT_TEST",
+                "never-echo-this-environment-value",
+            )
+            .arg("--state-dir")
+            .arg(self.directory.path())
+            .arg("--config-dir")
+            .arg(self.directory.path().join("config"));
+        command
+    }
+
+    fn command(&self, json: bool) -> ProcessCommand {
+        let mut command = self.base_command();
+        command
+            .arg(if json { "--json" } else { "--print" })
+            .arg("--session")
+            .arg(self.session.id.to_string())
+            .arg("test input");
+        command
+    }
+
+    fn handshake(&self) -> (BufReader<UnixStream>, Run, CommandId) {
+        let (mut stream, run, request) = self.prepare(
+            accept(&self.listener),
+            Message::text(Role::User, "test input"),
+            true,
+        );
+        let ClientAction::StartTurn(command) = &request.action else {
+            unreachable!()
+        };
+        let command_id = command.id;
+        reply(&mut stream, &request, receipt(command_id, &run));
+        (stream, run, command_id)
+    }
+
+    fn prepare(
+        &self,
+        mut stream: BufReader<UnixStream>,
+        expected: Message,
+        get_session: bool,
+    ) -> (BufReader<UnixStream>, Run, ClientRequest) {
+        if get_session {
+            let request = read(&mut stream);
+            assert!(
+                matches!(request.action, ClientAction::GetSession { session_id } if session_id == self.session.id)
+            );
+            reply(
+                &mut stream,
+                &request,
+                ServerResult::Session(self.session.clone()),
+            );
+        }
+        let request = read(&mut stream);
+        assert!(
+            matches!(request.action, ClientAction::GetBranch { branch_id } if branch_id == self.branch.id)
+        );
+        reply(
+            &mut stream,
+            &request,
+            ServerResult::Branch(self.branch.clone()),
+        );
+        let request = read(&mut stream);
+        let ClientAction::StartTurn(command) = &request.action else {
+            panic!("expected supervised turn");
+        };
+        let Command::BeginTurn {
+            id,
+            session_id,
+            branch_id,
+            expected_revision,
+            message,
+            ..
+        } = &command.command
+        else {
+            panic!("expected BeginTurn");
+        };
+        assert_eq!(*session_id, self.session.id);
+        assert_eq!(*branch_id, self.branch.id);
+        assert_eq!(*expected_revision, 7);
+        assert_eq!(*message, expected);
+        let run = Run {
+            id: *id,
+            session_id: *session_id,
+            branch_id: *branch_id,
+            epoch: 1,
+            state: RunState::Running,
+            reason: None,
+            pause_requested: false,
+        };
+        (stream, run, request)
+    }
+}
+
+fn receipt(command_id: CommandId, run: &Run) -> ServerResult {
+    ServerResult::Command(Box::new(CommandOutcome {
+        command_id,
+        first_event: 10,
+        last_event: 11,
+        result: CommandResult::Run(run.clone()),
+    }))
+}
+
+fn accept(listener: &UnixListener) -> BufReader<UnixStream> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                return BufReader::new(stream);
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10))
+            }
+            result => panic!("expected client connection: {result:?}"),
+        }
+    }
+}
+
+fn read(stream: &mut BufReader<UnixStream>) -> ClientRequest {
+    let mut line = String::new();
+    assert!(stream.read_line(&mut line).unwrap() > 0);
+    serde_json::from_str(&line).unwrap()
+}
+
+fn reply(stream: &mut BufReader<UnixStream>, request: &ClientRequest, result: ServerResult) {
+    serde_json::to_writer(
+        stream.get_mut(),
+        &ServerResponse {
+            version: PROTOCOL_VERSION,
+            request_id: request.request_id,
+            result: Ok(result),
+        },
+    )
+    .unwrap();
+    stream.get_mut().write_all(b"\n").unwrap();
+    stream.get_mut().flush().unwrap();
+}
+
+fn node(run: &Run, sequence: u64, payload: NodePayload) -> JournalEvent {
+    JournalEvent {
+        version: JOURNAL_VERSION,
+        sequence,
+        recorded_at: 0,
+        session_id: run.session_id,
+        event: Event::NodeAppended {
+            node: ConversationNode {
+                id: NodeId::new(),
+                session_id: run.session_id,
+                branch_id: run.branch_id,
+                parent: None,
+                payload,
+                created_at: 0,
+            },
+            context_revision: sequence,
+        },
+    }
+}
+
+fn ended(run: &Run, sequence: u64, state: RunState) -> JournalEvent {
+    let mut run = run.clone();
+    run.epoch += 1;
+    run.state = state;
+    run.reason = (state != RunState::Completed).then(|| "test outcome".into());
+    JournalEvent {
+        version: JOURNAL_VERSION,
+        sequence,
+        recorded_at: 0,
+        session_id: run.session_id,
+        event: Event::RunChanged(run),
+    }
+}
+
+fn assert_events(request: &ClientRequest) {
+    assert!(matches!(request.action, ClientAction::ReadEvents { .. }));
+}
+
+#[test]
+fn plain_print_emits_only_the_final_text_and_fetches_full_blob_bytes() {
+    let fixture = Fixture::new();
+    let mut command = fixture.command(false);
+    let full_text = "café✓".repeat(24_000);
+    let expected = format!("{full_text}\n");
+    let server = std::thread::spawn(move || {
+        let (mut stream, run, _) = fixture.handshake();
+        let request = read(&mut stream);
+        assert_events(&request);
+        let source = BlobRef {
+            sha256: "a".repeat(64),
+            byte_length: full_text.len() as u64,
+            media_type: "text/plain".into(),
+        };
+        let mut commentary = Message::text(Role::Assistant, "intermediate tool commentary");
+        commentary.content.push(ContentBlock::ToolCall {
+            call_id: "call".into(),
+            name: "ls".into(),
+            arguments: serde_json::json!({}),
+        });
+        let mut answer = Message::text(Role::Assistant, "");
+        answer.content = vec![
+            ContentBlock::Thinking {
+                text: "private reasoning".into(),
+            },
+            ContentBlock::TextBlob {
+                source: BlobRef {
+                    sha256: "b".repeat(64),
+                    byte_length: 10,
+                    media_type: "text/plain".into(),
+                },
+                preview: "thoughts".into(),
+                kind: TextBlobKind::Thinking,
+            },
+            ContentBlock::TextBlob {
+                source: source.clone(),
+                preview: "truncated preview".into(),
+                kind: TextBlobKind::Text,
+            },
+        ];
+        reply(
+            &mut stream,
+            &request,
+            ServerResult::Events(vec![
+                node(&run, 12, NodePayload::Message(commentary)),
+                node(&run, 13, NodePayload::Message(answer)),
+                ended(&run, 14, RunState::Completed),
+            ]),
+        );
+        let mut expected_offset = 0;
+        while expected_offset < full_text.len() {
+            let request = read(&mut stream);
+            let ClientAction::ReadBlob {
+                reference,
+                offset,
+                length,
+            } = &request.action
+            else {
+                panic!("expected full text blob read");
+            };
+            assert_eq!(reference, &source);
+            assert_eq!(*offset, expected_offset as u64);
+            assert!(*length <= MAX_BLOB_CHUNK_BYTES);
+            let end = (expected_offset + *length as usize).min(full_text.len());
+            reply(
+                &mut stream,
+                &request,
+                ServerResult::BlobChunk {
+                    reference: source.clone(),
+                    offset: *offset,
+                    bytes: full_text.as_bytes()[expected_offset..end].to_vec(),
+                },
+            );
+            expected_offset = end;
+        }
+    });
+    let output = command.output().unwrap();
+    server.join().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn json_stream_separates_preview_snapshots_and_durable_events() {
+    let fixture = Fixture::new();
+    let mut command = fixture.command(true);
+    let server = std::thread::spawn(move || {
+        let (mut stream, run, _) = fixture.handshake();
+        let request = read(&mut stream);
+        assert_events(&request);
+        reply(&mut stream, &request, ServerResult::Events(Vec::new()));
+        let request = read(&mut stream);
+        assert!(matches!(request.action, ClientAction::GetRun { .. }));
+        reply(&mut stream, &request, ServerResult::Run(run.clone()));
+        let request = read(&mut stream);
+        assert!(matches!(
+            request.action,
+            ClientAction::GetTurnPreview { after: None, .. }
+        ));
+        reply(
+            &mut stream,
+            &request,
+            ServerResult::TurnPreview(Some(TurnPreview {
+                lease: run.lease(),
+                stream_id: "stream".into(),
+                revision: 3,
+                phase: TurnPhase::Generating,
+                text: "draft".into(),
+                thinking: "thinking".into(),
+                tools: Vec::new(),
+                usage: TokenUsage::default(),
+                truncated: false,
+            })),
+        );
+        let request = read(&mut stream);
+        assert_events(&request);
+        reply(
+            &mut stream,
+            &request,
+            ServerResult::Events(vec![
+                node(
+                    &run,
+                    12,
+                    NodePayload::Message(Message::text(Role::Assistant, "final")),
+                ),
+                ended(&run, 13, RunState::Completed),
+            ]),
+        );
+    });
+    let output = command.output().unwrap();
+    server.join().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    let records: Vec<serde_json::Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        records
+            .iter()
+            .map(|record| record["type"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["session_start", "preview", "event", "event", "run_end"]
+    );
+    assert!(records.iter().all(|record| record["version"] == 1));
+    assert_eq!(records.last().unwrap()["run"]["state"], "completed");
+    assert!(!text.contains("never-echo-this-environment-value"));
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn stopped_runs_print_partial_text_and_return_distinct_statuses() {
+    for (state, code) in [
+        (RunState::Paused, 2),
+        (RunState::Blocked, 3),
+        (RunState::Interrupted, 4),
+        (RunState::Cancelled, 5),
+    ] {
+        let fixture = Fixture::new();
+        let mut command = fixture.command(false);
+        let server = std::thread::spawn(move || {
+            let (mut stream, run, _) = fixture.handshake();
+            let request = read(&mut stream);
+            assert_events(&request);
+            reply(
+                &mut stream,
+                &request,
+                ServerResult::Events(vec![
+                    node(
+                        &run,
+                        12,
+                        NodePayload::InterruptedAssistant {
+                            run_id: run.id,
+                            content: vec![
+                                ContentBlock::Thinking {
+                                    text: "hidden".into(),
+                                },
+                                ContentBlock::text("partial text"),
+                            ],
+                            model: None,
+                            usage: None,
+                            reason: "truncated".into(),
+                            partial_response: serde_json::Value::Null,
+                        },
+                    ),
+                    ended(&run, 13, state),
+                ]),
+            );
+        });
+        let output = command.output().unwrap();
+        server.join().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"partial text\n");
+        assert!(
+            String::from_utf8(output.stderr)
+                .unwrap()
+                .contains(&format!("{state:?}"))
+        );
+    }
+}
+
+#[test]
+fn broken_stdout_detaches_without_sending_a_pause() {
+    let fixture = Fixture::new();
+    let mut command = fixture.command(true);
+    let (closed, wait_closed) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut stream, run, request) = fixture.prepare(
+            accept(&fixture.listener),
+            Message::text(Role::User, "test input"),
+            true,
+        );
+        wait_closed.recv_timeout(Duration::from_secs(10)).unwrap();
+        let ClientAction::StartTurn(command) = &request.action else {
+            unreachable!()
+        };
+        reply(&mut stream, &request, receipt(command.id, &run));
+        let mut line = String::new();
+        assert_eq!(
+            stream.read_line(&mut line).unwrap(),
+            0,
+            "a broken pipe must not cancel a daemon-owned run"
+        );
+        assert!(
+            matches!(fixture.listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+        );
+    });
+    let mut child = ChildGuard(Some(
+        command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    ));
+    drop(child.stdout.take());
+    closed.send(()).unwrap();
+    wait_exit(&mut child);
+    let output = child.wait_with_output().unwrap();
+    server.join().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+}
+
+fn signal(child: &Child) {
+    rustix::process::kill_process(
+        rustix::process::Pid::from_raw(child.id() as i32).unwrap(),
+        rustix::process::Signal::INT,
+    )
+    .unwrap();
+}
+
+struct ChildGuard(Option<Child>);
+impl ChildGuard {
+    fn wait_with_output(mut self) -> std::io::Result<std::process::Output> {
+        self.0.take().unwrap().wait_with_output()
+    }
+}
+impl std::ops::Deref for ChildGuard {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        self.0.as_ref().unwrap()
+    }
+}
+impl std::ops::DerefMut for ChildGuard {
+    fn deref_mut(&mut self) -> &mut Child {
+        self.0.as_mut().unwrap()
+    }
+}
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn wait_exit(child: &mut Child) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("print client did not exit within its test deadline");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn ctrl_c_durably_pauses_the_original_lease_and_waits_for_cleanup() {
+    let fixture = Fixture::new();
+    let mut command = fixture.command(false);
+    let (ready, observed) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut stream, run, _) = fixture.handshake();
+        let request = read(&mut stream);
+        assert_events(&request);
+        ready.send(()).unwrap();
+        let mut control = accept(&fixture.listener);
+        let request = read(&mut control);
+        let ClientAction::CancelTurn(command) = &request.action else {
+            panic!("expected durable pause");
+        };
+        assert!(
+            matches!(command.command, Command::RequestRunPause { lease } if lease == run.lease())
+        );
+        let mut pending = run.clone();
+        pending.pause_requested = true;
+        reply(&mut control, &request, receipt(command.id, &pending));
+        let mut resumed = accept(&fixture.listener);
+        let request = read(&mut resumed);
+        assert_events(&request);
+        reply(
+            &mut resumed,
+            &request,
+            ServerResult::Events(vec![ended(&run, 12, RunState::Paused)]),
+        );
+    });
+    let mut child = ChildGuard(Some(
+        command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    ));
+    observed.recv_timeout(Duration::from_secs(10)).unwrap();
+    signal(&child);
+    wait_exit(&mut child);
+    let output = child.wait_with_output().unwrap();
+    server.join().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(130),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn second_ctrl_c_detaches_while_pause_acknowledgement_is_delayed() {
+    let fixture = Fixture::new();
+    let mut command = fixture.command(false);
+    let (ready, observed) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _, _) = fixture.handshake();
+        let request = read(&mut stream);
+        assert_events(&request);
+        ready.send(()).unwrap();
+        let mut control = accept(&fixture.listener);
+        let request = read(&mut control);
+        assert!(matches!(request.action, ClientAction::CancelTurn(_)));
+        ready.send(()).unwrap();
+        let mut rest = String::new();
+        assert_eq!(control.read_line(&mut rest).unwrap(), 0);
+    });
+    let mut child = ChildGuard(Some(
+        command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    ));
+    observed.recv_timeout(Duration::from_secs(10)).unwrap();
+    signal(&child);
+    observed.recv_timeout(Duration::from_secs(10)).unwrap();
+    signal(&child);
+    wait_exit(&mut child);
+    let output = child.wait_with_output().unwrap();
+    server.join().unwrap();
+    assert_eq!(output.status.code(), Some(130));
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("unconfirmed")
+    );
+}
+
+#[test]
+fn ctrl_c_during_turn_acceptance_requests_pause_without_resubmitting() {
+    let fixture = Fixture::new();
+    let mut command = fixture.command(false);
+    let (ready, observed) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut original, run, _) = fixture.prepare(
+            accept(&fixture.listener),
+            Message::text(Role::User, "test input"),
+            true,
+        );
+        ready.send(()).unwrap();
+        let mut control = accept(&fixture.listener);
+        let request = read(&mut control);
+        let ClientAction::CancelTurn(command) = &request.action else {
+            panic!("accepted identity must be cancelled, never resubmitted");
+        };
+        assert!(
+            matches!(command.command, Command::RequestRunPause { lease } if lease == run.lease())
+        );
+        let mut pending = run.clone();
+        pending.pause_requested = true;
+        reply(&mut control, &request, receipt(command.id, &pending));
+        let mut rest = String::new();
+        assert_eq!(original.read_line(&mut rest).unwrap(), 0);
+    });
+    let mut child = ChildGuard(Some(
+        command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    ));
+    observed.recv_timeout(Duration::from_secs(10)).unwrap();
+    signal(&child);
+    wait_exit(&mut child);
+    let output = child.wait_with_output().unwrap();
+    server.join().unwrap();
+    assert_eq!(output.status.code(), Some(130));
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("possibly accepted"));
+    assert!(
+        !error.contains("run ended"),
+        "must not claim unobserved termination: {error}"
+    );
+}
+
+#[test]
+fn daemon_failure_after_pause_acknowledgement_preserves_interrupt_status() {
+    let fixture = Fixture::new();
+    let mut command = fixture.command(false);
+    let (ready, observed) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut original, run, _) = fixture.handshake();
+        let request = read(&mut original);
+        assert_events(&request);
+        ready.send(()).unwrap();
+        let mut control = accept(&fixture.listener);
+        let request = read(&mut control);
+        let ClientAction::CancelTurn(command) = &request.action else {
+            panic!("expected pause");
+        };
+        let mut pending = run.clone();
+        pending.pause_requested = true;
+        reply(&mut control, &request, receipt(command.id, &pending));
+        let mut resumed = accept(&fixture.listener);
+        let request = read(&mut resumed);
+        assert_events(&request);
+        // Close this request without a reply, after the pause was acknowledged.
+    });
+    let mut child = ChildGuard(Some(
+        command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    ));
+    observed.recv_timeout(Duration::from_secs(10)).unwrap();
+    signal(&child);
+    wait_exit(&mut child);
+    let output = child.wait_with_output().unwrap();
+    server.join().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(130),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn piped_input_automatically_selects_print_and_precedes_the_prompt() {
+    let fixture = Fixture::new();
+    let mut command = fixture.base_command();
+    command
+        .arg("--session")
+        .arg(fixture.session.id.to_string())
+        .arg("explicit prompt")
+        .stdin(Stdio::piped());
+    let server = std::thread::spawn(move || {
+        let (mut stream, run, request) = fixture.prepare(
+            accept(&fixture.listener),
+            Message::text(Role::User, "piped input\nexplicit prompt"),
+            true,
+        );
+        let ClientAction::StartTurn(command) = &request.action else {
+            unreachable!()
+        };
+        reply(&mut stream, &request, receipt(command.id, &run));
+        let request = read(&mut stream);
+        assert_events(&request);
+        reply(
+            &mut stream,
+            &request,
+            ServerResult::Events(vec![
+                node(
+                    &run,
+                    12,
+                    NodePayload::Message(Message::text(Role::Assistant, "answer")),
+                ),
+                ended(&run, 13, RunState::Completed),
+            ]),
+        );
+    });
+    let mut child = ChildGuard(Some(
+        command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    ));
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"piped input\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    server.join().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"answer\n");
+}
+
+#[test]
+fn large_piped_prompt_uploads_before_submission_and_keeps_exact_utf8() {
+    let fixture = Fixture::new();
+    let mut command = fixture.command(false);
+    command.stdin(Stdio::piped());
+    let input = "αβ café\n".repeat(110_000);
+    let expected = format!("{input}test input");
+    assert!(expected.len() > 1024 * 1024);
+    let server = std::thread::spawn(move || {
+        let mut stream = accept(&fixture.listener);
+        let request = read(&mut stream);
+        let ClientAction::StoreTextBlob { base64 } = &request.action else {
+            panic!("large prompt needs an upload before session selection");
+        };
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(base64)
+                .unwrap(),
+            expected.as_bytes()
+        );
+        let source = BlobRef {
+            sha256: "d".repeat(64),
+            byte_length: expected.len() as u64,
+            media_type: "text/plain".into(),
+        };
+        reply(
+            &mut stream,
+            &request,
+            ServerResult::StoredBlob(source.clone()),
+        );
+        let mut end = MAX_TEXT_BLOB_PREVIEW_BYTES;
+        while !expected.is_char_boundary(end) {
+            end -= 1;
+        }
+        let mut message = Message::text(Role::User, "");
+        message.content = vec![ContentBlock::TextBlob {
+            source,
+            preview: expected[..end].to_owned(),
+            kind: TextBlobKind::Text,
+        }];
+        let (mut stream, run, request) = fixture.prepare(stream, message, true);
+        let ClientAction::StartTurn(command) = &request.action else {
+            unreachable!()
+        };
+        reply(&mut stream, &request, receipt(command.id, &run));
+        let request = read(&mut stream);
+        assert_events(&request);
+        reply(
+            &mut stream,
+            &request,
+            ServerResult::Events(vec![
+                node(
+                    &run,
+                    12,
+                    NodePayload::Message(Message::text(Role::Assistant, "uploaded")),
+                ),
+                ended(&run, 13, RunState::Completed),
+            ]),
+        );
+    });
+    let mut child = ChildGuard(Some(
+        command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    ));
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    server.join().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"uploaded\n");
+}
+
+#[test]
+fn continue_pages_past_children_and_other_projects() {
+    let mut fixture = Fixture::new();
+    fixture.session.cwd = std::fs::canonicalize(fixture.directory.path())
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .into();
+    let mut command = fixture.base_command();
+    command
+        .current_dir(fixture.directory.path())
+        .args(["--print", "--continue", "test input"]);
+    let server = std::thread::spawn(move || {
+        let mut stream = accept(&fixture.listener);
+        let request = read(&mut stream);
+        assert!(matches!(
+            request.action,
+            ClientAction::ListSessionPage { before: None, .. }
+        ));
+        let mut child = fixture.session.clone();
+        child.id = SessionId::new();
+        child.parent_id = Some(fixture.session.id);
+        child.updated_at = 4;
+        let mut other = fixture.session.clone();
+        other.id = SessionId::new();
+        other.cwd = "/missing-other-project".into();
+        other.updated_at = 3;
+        reply(
+            &mut stream,
+            &request,
+            ServerResult::Sessions(vec![child, other.clone()]),
+        );
+        let request = read(&mut stream);
+        assert!(
+            matches!(request.action, ClientAction::ListSessionPage { before: Some(SessionCursor { id, updated_at: 3 }), .. } if id == other.id)
+        );
+        reply(
+            &mut stream,
+            &request,
+            ServerResult::Sessions(vec![fixture.session.clone()]),
+        );
+        let (mut stream, run, request) =
+            fixture.prepare(stream, Message::text(Role::User, "test input"), false);
+        let ClientAction::StartTurn(command) = &request.action else {
+            unreachable!()
+        };
+        reply(&mut stream, &request, receipt(command.id, &run));
+        let request = read(&mut stream);
+        assert_events(&request);
+        reply(
+            &mut stream,
+            &request,
+            ServerResult::Events(vec![ended(&run, 12, RunState::Completed)]),
+        );
+    });
+    let output = command.output().unwrap();
+    server.join().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn missing_daemon_reports_how_to_start_without_creating_directories() {
+    let directory = tempfile::tempdir().unwrap();
+    let state = directory.path().join("missing-state");
+    let config = directory.path().join("missing-config");
+    let output = ProcessCommand::new(env!("CARGO_BIN_EXE_strapon"))
+        .env_remove("HOME")
+        .stdin(Stdio::null())
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("--config-dir")
+        .arg(&config)
+        .args(["--print", "task"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("strapon daemon run")
+    );
+    assert!(!state.exists());
+    assert!(!config.exists());
+}
+
+#[test]
+fn observed_completion_drains_pending_history_before_printing() {
+    let fixture = Fixture::new();
+    let mut command = fixture.command(false);
+    let server = std::thread::spawn(move || {
+        let (mut stream, run, _) = fixture.handshake();
+        let request = read(&mut stream);
+        assert_events(&request);
+        reply(&mut stream, &request, ServerResult::Events(Vec::new()));
+        let request = read(&mut stream);
+        assert!(matches!(request.action, ClientAction::GetRun { .. }));
+        let Event::RunChanged(completed) = ended(&run, 13, RunState::Completed).event else {
+            unreachable!()
+        };
+        reply(&mut stream, &request, ServerResult::Run(completed));
+        let request = read(&mut stream);
+        assert!(matches!(request.action, ClientAction::Status));
+        reply(
+            &mut stream,
+            &request,
+            ServerResult::Status {
+                journal_version: JOURNAL_VERSION,
+                last_event: 13,
+                daemon_pid: 1,
+            },
+        );
+        let request = read(&mut stream);
+        assert_events(&request);
+        reply(
+            &mut stream,
+            &request,
+            ServerResult::Events(vec![node(
+                &run,
+                12,
+                NodePayload::Message(Message::text(Role::Assistant, "final from next page")),
+            )]),
+        );
+        let request = read(&mut stream);
+        assert_events(&request);
+        reply(
+            &mut stream,
+            &request,
+            ServerResult::Events(vec![ended(&run, 13, RunState::Completed)]),
+        );
+    });
+    let output = command.output().unwrap();
+    server.join().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"final from next page\n");
+}
+
+#[test]
+fn newer_executor_preview_does_not_enter_the_requested_turn_stream() {
+    let fixture = Fixture::new();
+    let mut command = fixture.command(true);
+    let server = std::thread::spawn(move || {
+        let (mut stream, run, _) = fixture.handshake();
+        let request = read(&mut stream);
+        assert_events(&request);
+        reply(&mut stream, &request, ServerResult::Events(Vec::new()));
+        let request = read(&mut stream);
+        let mut resumed = run.clone();
+        resumed.epoch = 3;
+        reply(&mut stream, &request, ServerResult::Run(resumed.clone()));
+        let request = read(&mut stream);
+        assert!(matches!(
+            request.action,
+            ClientAction::GetTurnPreview { .. }
+        ));
+        reply(
+            &mut stream,
+            &request,
+            ServerResult::TurnPreview(Some(TurnPreview {
+                lease: resumed.lease(),
+                stream_id: "newer-attempt".into(),
+                revision: 1,
+                phase: TurnPhase::Generating,
+                text: "must-not-leak-newer-attempt".into(),
+                thinking: String::new(),
+                tools: Vec::new(),
+                usage: TokenUsage::default(),
+                truncated: false,
+            })),
+        );
+        let request = read(&mut stream);
+        assert_events(&request);
+        reply(
+            &mut stream,
+            &request,
+            ServerResult::Events(vec![ended(&run, 12, RunState::Paused)]),
+        );
+    });
+    let output = command.output().unwrap();
+    server.join().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(!text.contains("must-not-leak"));
+    let records: Vec<serde_json::Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.last().unwrap()["run"]["epoch"], 2);
+}
+
+#[test]
+fn interruption_during_terminal_json_write_does_not_follow_a_resumed_run() {
+    let fixture = Fixture::new();
+    let mut command = fixture.command(true);
+    let (pausing, paused) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut stream, run, _) = fixture.handshake();
+        let request = read(&mut stream);
+        assert_events(&request);
+        let mut terminal = ended(&run, 12, RunState::Paused);
+        let Event::RunChanged(stopped) = &mut terminal.event else {
+            unreachable!()
+        };
+        stopped.reason = Some("large paused reason ".repeat(20_000));
+        reply(&mut stream, &request, ServerResult::Events(vec![terminal]));
+        let mut control = accept(&fixture.listener);
+        let request = read(&mut control);
+        let ClientAction::CancelTurn(command) = &request.action else {
+            panic!("expected pause");
+        };
+        assert!(
+            matches!(command.command, Command::RequestRunPause { lease } if lease == run.lease())
+        );
+        serde_json::to_writer(
+            control.get_mut(),
+            &ServerResponse {
+                version: PROTOCOL_VERSION,
+                request_id: request.request_id,
+                result: Err(ProtocolError {
+                    code: ErrorCode::Conflict,
+                    message: "original epoch already ended".into(),
+                }),
+            },
+        )
+        .unwrap();
+        control.get_mut().write_all(b"\n").unwrap();
+        control.get_mut().flush().unwrap();
+        let mut reconnected = accept(&fixture.listener);
+        pausing.send(()).unwrap();
+        let mut unexpected = String::new();
+        assert_eq!(
+            reconnected.read_line(&mut unexpected).unwrap(),
+            0,
+            "the settled attempt must not query and follow a later resumed epoch: {unexpected}"
+        );
+    });
+    let mut child = ChildGuard(Some(
+        command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    ));
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut prefix = Vec::new();
+    stdout.read_until(b'\n', &mut prefix).unwrap();
+    let mut first_event_byte = [0];
+    stdout.read_exact(&mut first_event_byte).unwrap();
+    prefix.extend(first_event_byte);
+    signal(&child);
+    paused.recv_timeout(Duration::from_secs(10)).unwrap();
+    let drain = std::thread::spawn(move || {
+        stdout.read_to_end(&mut prefix).unwrap();
+        prefix
+    });
+    let output = child.wait_with_output().unwrap();
+    server.join().unwrap();
+    assert_eq!(output.status.code(), Some(130));
+    let bytes = drain.join().unwrap();
+    let text = String::from_utf8(bytes).unwrap();
+    let records: Vec<serde_json::Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.last().unwrap()["type"], "run_end");
+    assert_eq!(records.last().unwrap()["run"]["epoch"], 2);
+    assert_eq!(records.last().unwrap()["run"]["state"], "paused");
+}

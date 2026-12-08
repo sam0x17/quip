@@ -2,7 +2,7 @@ use super::*;
 use crate::{StateGuard, journal::Job};
 use std::{
     ffi::OsString,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
 use strapon_store::Store;
@@ -19,7 +19,8 @@ impl Drop for Worker {
 struct Fixture {
     supervisor: Supervisor,
     journal: JournalHandle,
-    drop_next_job: Arc<AtomicBool>,
+    drop_job_after: Arc<AtomicUsize>,
+    completed_jobs: Arc<AtomicUsize>,
     _worker: Worker,
     // Even a regression that accidentally starts an executor cannot contact a model.
     _model_admission: OwnedSemaphorePermit,
@@ -37,16 +38,36 @@ impl Fixture {
         drop(StateGuard::acquire(&paths).unwrap());
         let (sender, mut receiver) = mpsc::channel::<Job>(64);
         let journal = JournalHandle(sender);
-        let drop_next_job = Arc::new(AtomicBool::new(false));
-        let discard = drop_next_job.clone();
+        let drop_job_after = Arc::new(AtomicUsize::new(0));
+        let discard = drop_job_after.clone();
+        let completed_jobs = Arc::new(AtomicUsize::new(0));
+        let completed = completed_jobs.clone();
         let mut store = Store::in_memory().unwrap();
         let worker = tokio::spawn(async move {
             while let Some(job) = receiver.recv().await {
-                if discard.swap(false, Ordering::SeqCst) {
+                let drop_job = loop {
+                    let remaining = discard.load(Ordering::SeqCst);
+                    if remaining == 0 {
+                        break false;
+                    }
+                    if discard
+                        .compare_exchange(
+                            remaining,
+                            remaining - 1,
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        )
+                        .is_ok()
+                    {
+                        break remaining == 1;
+                    }
+                };
+                if drop_job {
                     // Lose this command before application, then continue serving
                     // reads so finalization can inspect the authoritative epoch.
                     drop(job);
                 } else {
+                    completed.fetch_add(1, Ordering::SeqCst);
                     job(&mut store);
                 }
             }
@@ -64,7 +85,8 @@ impl Fixture {
         Self {
             supervisor,
             journal,
-            drop_next_job,
+            drop_job_after,
+            completed_jobs,
             _worker: Worker(worker),
             _model_admission: model_admission,
             directory,
@@ -307,9 +329,18 @@ async fn failed_fallback_write_retains_ownership_until_a_fence_is_persisted() {
             },
         );
         let completion = fixture.supervisor.next_completion().await.unwrap();
-        fixture.drop_next_job.store(true, Ordering::SeqCst);
+        let completed_before = fixture.completed_jobs.load(Ordering::SeqCst);
+        // Finalization reads the current pause intent, attempts its fence, and
+        // rereads the epoch after a failed write. Drop only that middle job.
+        fixture.drop_job_after.store(2, Ordering::SeqCst);
 
         assert!(fixture.supervisor.finished(completion).await.is_err());
+        assert_eq!(fixture.drop_job_after.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            fixture.completed_jobs.load(Ordering::SeqCst) - completed_before,
+            2,
+            "both authoritative reads must succeed around the lost fence write"
+        );
         assert_eq!(fixture.supervisor.active[&run.id].lease, lease);
         assert_eq!(fixture.journal.get_run(run.id).await.unwrap(), run);
 

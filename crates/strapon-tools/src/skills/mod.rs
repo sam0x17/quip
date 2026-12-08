@@ -8,8 +8,15 @@ mod discovery;
 mod files;
 mod metadata;
 mod plugins;
+mod prompt;
+#[cfg(feature = "native")]
+mod tool;
 
-pub use discovery::discover;
+pub use prompt::load_skill_definition;
+#[cfg(feature = "native")]
+pub use tool::ActiveSkill;
+
+pub use discovery::{discover, discover_with_cancellation};
 use files::Fingerprint;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -55,6 +62,43 @@ impl SkillPaths {
             claude: home.join(".claude"),
             home,
         }
+    }
+
+    /// Select global sources from the session's captured environment, never the
+    /// daemon's environment. Without HOME there are no implicit global sources;
+    /// callers can still supply explicit `SkillPaths` directly to `discover`.
+    pub fn from_environment_snapshot(
+        environment: &[(std::ffi::OsString, std::ffi::OsString)],
+    ) -> Result<Option<Self>, SkillError> {
+        fn variable(
+            environment: &[(std::ffi::OsString, std::ffi::OsString)],
+            name: &str,
+        ) -> Result<Option<PathBuf>, SkillError> {
+            let mut values = environment.iter().filter(|(key, _)| key == name);
+            let value = values.next().map(|(_, value)| PathBuf::from(value));
+            if values.next().is_some() {
+                return Err(SkillError::Configuration(
+                    "duplicate skill path variable in environment snapshot",
+                ));
+            }
+            if value.as_ref().is_some_and(|value| !value.is_absolute()) {
+                return Err(SkillError::Configuration(
+                    "captured skill path variables must be absolute",
+                ));
+            }
+            Ok(value)
+        }
+        let Some(home) = variable(environment, "HOME")? else {
+            return Ok(None);
+        };
+        let mut paths = Self::from_home(home);
+        if let Some(codex) = variable(environment, "CODEX_HOME")? {
+            paths.codex = codex;
+        }
+        if let Some(claude) = variable(environment, "CLAUDE_CONFIG_DIR")? {
+            paths.claude = claude;
+        }
+        Ok(Some(paths))
     }
 }
 
@@ -185,6 +229,8 @@ pub struct LoadedSkill {
 
 #[derive(Debug, thiserror::Error)]
 pub enum SkillError {
+    #[error("skill discovery was cancelled")]
+    Cancelled,
     #[error("{0}")]
     Configuration(&'static str),
     #[error("skill is not present in this catalog")]
@@ -199,6 +245,16 @@ pub enum SkillError {
     Limit(&'static str),
     #[error("skill filesystem operation failed ({0})")]
     Io(std::io::ErrorKind),
+}
+
+pub(super) fn check_cancelled(
+    cancellation: &std::sync::atomic::AtomicBool,
+) -> Result<(), SkillError> {
+    if cancellation.load(std::sync::atomic::Ordering::Relaxed) {
+        Err(SkillError::Cancelled)
+    } else {
+        Ok(())
+    }
 }
 
 impl From<std::io::Error> for SkillError {

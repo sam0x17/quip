@@ -6,12 +6,14 @@
 mod command;
 mod ids;
 mod journal;
+mod live;
 mod message;
 mod protocol;
 
 pub use command::*;
 pub use ids::*;
 pub use journal::*;
+pub use live::*;
 pub use message::*;
 pub use protocol::*;
 

@@ -11,7 +11,10 @@ use strapon_agent::{
     bridge::{RequestOptions, StoredArtifacts},
     compaction::CompactionPolicy,
     context::project_native,
-    executor::{Executor, Journal, JournalFuture, TurnOutcome},
+    executor::{
+        Executor, Journal, JournalFuture, MAX_PREVIEW_TOOLS, PREVIEW_ARGUMENT_BYTES,
+        PREVIEW_TEXT_BYTES, PREVIEW_THINKING_BYTES, TurnObserver, TurnOutcome,
+    },
 };
 use strapon_models::{EndpointConfig, OpenAiProvider, ProviderProfile, StreamLimits};
 use strapon_store::{BlobStore, CommandExecution, Store};
@@ -25,6 +28,9 @@ use tokio::{
     sync::{Notify, Semaphore},
     task::JoinHandle,
 };
+
+#[path = "executor_skills/mod.rs"]
+mod skill_execution;
 
 struct MemoryJournal {
     store: Mutex<Store>,
@@ -147,6 +153,56 @@ impl ProcessObserver for NoProcesses {
     }
 }
 
+struct ObservedPreview {
+    snapshot: TurnPreview,
+    durable_state: Option<RunState>,
+}
+
+struct RecordingTurnObserver {
+    journal: Arc<MemoryJournal>,
+    previews: Mutex<Vec<ObservedPreview>>,
+    changed: Notify,
+}
+
+impl RecordingTurnObserver {
+    fn new(journal: Arc<MemoryJournal>) -> Self {
+        Self {
+            journal,
+            previews: Mutex::new(Vec::new()),
+            changed: Notify::new(),
+        }
+    }
+
+    fn assert_ordered(&self, lease: RunLease) {
+        let previews = self.previews.lock().unwrap();
+        assert!(!previews.is_empty());
+        assert!(previews.iter().all(|item| item.snapshot.lease == lease));
+        assert!(
+            previews
+                .windows(2)
+                .all(|pair| pair[0].snapshot.revision < pair[1].snapshot.revision),
+            "preview revisions must increase across the entire executor attempt"
+        );
+    }
+}
+
+impl TurnObserver for RecordingTurnObserver {
+    fn observe(&self, snapshot: &TurnPreview) {
+        let durable_state = self
+            .journal
+            .store
+            .try_lock()
+            .ok()
+            .and_then(|store| store.get_run(snapshot.lease.run_id).ok())
+            .map(|run| run.state);
+        self.previews.lock().unwrap().push(ObservedPreview {
+            snapshot: snapshot.clone(),
+            durable_state,
+        });
+        self.changed.notify_one();
+    }
+}
+
 struct Fixture {
     root: tempfile::TempDir,
     journal: Arc<MemoryJournal>,
@@ -254,6 +310,8 @@ impl Fixture {
             policy: CompactionPolicy::mac_qwen(),
             request_options: RequestOptions::default(),
             base_system_prompt: "Use the supplied tools to complete the request.".into(),
+            observer: None,
+            skill_catalog: None,
         };
         Self {
             root,
@@ -1320,5 +1378,288 @@ async fn pause_committed_before_completion_is_returned_as_paused() {
     assert_eq!(Some(reason), run.reason);
     assert!(fixture.history().iter().any(|node| matches!(&node.payload, NodePayload::Message(message) if message.role == Role::Assistant && message.content.iter().any(|block| matches!(block, ContentBlock::Text { text } if text == "The final answer remains saved.")))));
     assert!(fixture.tools().is_empty());
+    assert_eq!(server.finish().await.len(), 1);
+}
+
+#[tokio::test]
+async fn observer_receives_bounded_utf8_snapshots_before_partial_tools_can_execute() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = EndpointConfig::new(&format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let mut fixture = Fixture::new(endpoint);
+    let observer = Arc::new(RecordingTurnObserver::new(fixture.journal.clone()));
+    fixture.executor.observer = Some(observer.clone());
+    let text = "🦊λ".repeat(PREVIEW_TEXT_BYTES / 2);
+    let thinking = "思🙂".repeat(PREVIEW_THINKING_BYTES / 2);
+    let arguments = format!(
+        "{{\"path\":\"forbidden.txt\",\"content\":\"{}",
+        "🦊".repeat(PREVIEW_ARGUMENT_BYTES)
+    );
+    let calls = (0..MAX_PREVIEW_TOOLS + 3)
+        .map(|index| {
+            json!({
+                "index":index,"id":format!("preview-{index}"),"type":"function",
+                "function":{"name":"write","arguments":arguments}
+            })
+        })
+        .collect::<Vec<_>>();
+    let initial = delta(
+        json!({"content":text,"reasoning_content":thinking,"tool_calls":calls}),
+        Value::Null,
+    );
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (mut stream, request) = read_request(stream).await;
+        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").await.unwrap();
+        let frame = [
+            format!("{:x}\r\n", initial.len()).into_bytes(),
+            initial,
+            b"\r\n".to_vec(),
+        ]
+        .concat();
+        stream.write_all(&frame).await.unwrap();
+        // No later model event arrives to drive a flush. The producer timer
+        // must publish the complete dirty snapshot before cancellation.
+        let mut byte = [0; 1];
+        let _ = stream.read(&mut byte).await;
+        request
+    });
+    let cancellation = Cancellation::new();
+    let inspect = async {
+        loop {
+            let complete_snapshot = {
+                let previews = observer.previews.lock().unwrap();
+                previews
+                    .iter()
+                    .find(|item| {
+                        item.snapshot.phase == TurnPhase::Generating
+                            && item.snapshot.text.ends_with("🦊λ")
+                            && !item.snapshot.thinking.is_empty()
+                            && item.snapshot.tools.len() == MAX_PREVIEW_TOOLS
+                    })
+                    .map(|item| item.snapshot.clone())
+            };
+            if let Some(snapshot) = complete_snapshot {
+                assert_eq!(fixture.saved_run().state, RunState::Running);
+                assert!(
+                    fixture.tools().is_empty(),
+                    "preview fragments never authorize dispatch"
+                );
+                assert!(!fixture.root.path().join("forbidden.txt").exists());
+                assert!(snapshot.truncated);
+                assert!(snapshot.text.len() <= PREVIEW_TEXT_BYTES);
+                assert!(snapshot.thinking.len() <= PREVIEW_THINKING_BYTES);
+                assert!(text.ends_with(&snapshot.text));
+                assert!(thinking.ends_with(&snapshot.thinking));
+                assert!(!snapshot.text.contains('\u{fffd}'));
+                assert!(!snapshot.thinking.contains('\u{fffd}'));
+                for tool in &snapshot.tools {
+                    assert_eq!(tool.name, "write");
+                    assert!(tool.arguments.len() <= PREVIEW_ARGUMENT_BYTES);
+                    assert!(arguments.ends_with(&tool.arguments));
+                    assert!(!tool.arguments.contains('\u{fffd}'));
+                    assert!(serde_json::from_str::<Value>(&tool.arguments).is_err());
+                }
+                cancellation.cancel();
+                break;
+            }
+            observer.changed.notified().await;
+        }
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            fixture
+                .executor
+                .execute(fixture.run.lease(), cancellation.clone()),
+            inspect
+        )
+    })
+    .await
+    .unwrap();
+    assert!(matches!(outcome.unwrap(), TurnOutcome::Paused { .. }));
+    observer.assert_ordered(fixture.run.lease());
+    {
+        let previews = observer.previews.lock().unwrap();
+        let terminal = previews.last().unwrap();
+        assert_eq!(terminal.snapshot.phase, TurnPhase::Paused);
+        assert_eq!(terminal.durable_state, Some(RunState::Paused));
+        assert!(
+            previews
+                .iter()
+                .all(|item| item.snapshot.tools.len() <= MAX_PREVIEW_TOOLS)
+        );
+    }
+    assert!(fixture.tools().is_empty());
+    assert!(!fixture.root.path().join("forbidden.txt").exists());
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn observer_revisions_increase_across_capacity_recovery_and_terminal_state_is_durable() {
+    let server = FakeServer::start(vec![
+        capacity_error(),
+        answer("Saved objective."),
+        answer("Completed after recovery."),
+    ])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let observer = Arc::new(RecordingTurnObserver::new(fixture.journal.clone()));
+    fixture.executor.observer = Some(observer.clone());
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(outcome, TurnOutcome::Completed));
+    observer.assert_ordered(fixture.run.lease());
+    {
+        let previews = observer.previews.lock().unwrap();
+        assert!(
+            previews
+                .iter()
+                .any(|item| item.snapshot.phase == TurnPhase::Compacting)
+        );
+        let generation_ids = previews
+            .iter()
+            .filter(|item| item.snapshot.phase == TurnPhase::Generating)
+            .map(|item| item.snapshot.stream_id.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            generation_ids.len(),
+            2,
+            "retry must replace the generation stream identity"
+        );
+        let terminal = previews.last().unwrap();
+        assert_eq!(terminal.snapshot.phase, TurnPhase::Completed);
+        assert_eq!(terminal.durable_state, Some(RunState::Completed));
+        assert_eq!(terminal.snapshot.text, "Completed after recovery.");
+    }
+    assert_eq!(server.finish().await.len(), 3);
+}
+
+#[tokio::test]
+async fn failed_observer_is_disabled_without_interrupting_native_effect_ownership() {
+    struct FailingObserver(AtomicUsize);
+    impl TurnObserver for FailingObserver {
+        fn observe(&self, _preview: &TurnPreview) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            panic!("injected observer failure");
+        }
+    }
+    let server = FakeServer::start(vec![
+        tool_reply(
+            "write-1",
+            "write",
+            json!({"path":"result.txt","content":"one completed effect"}),
+        ),
+        answer("Completed despite unavailable previews."),
+    ])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let observer = Arc::new(FailingObserver(AtomicUsize::new(0)));
+    fixture.executor.observer = Some(observer.clone());
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(outcome, TurnOutcome::Completed));
+    assert_eq!(observer.0.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        std::fs::read_to_string(fixture.root.path().join("result.txt")).unwrap(),
+        "one completed effect"
+    );
+    assert_eq!(fixture.tools().len(), 1);
+    assert_eq!(fixture.tools()[0].state, ToolState::Settled);
+    assert_eq!(server.finish().await.len(), 2);
+}
+
+#[tokio::test]
+async fn large_assistant_text_and_thinking_keep_distinct_exact_blob_bodies() {
+    let text = "Complete answer 🦊\n".repeat(2_000);
+    let thinking = "Private reasoning marker λ\n".repeat(2_000);
+    let server = FakeServer::start(vec![Reply {
+        bytes: [
+            delta(
+                json!({"content":text,"reasoning_content":thinking}),
+                json!("stop"),
+            ),
+            b"data: [DONE]\n\n".to_vec(),
+        ]
+        .concat(),
+        hold_open: false,
+        status: 200,
+    }])
+    .await;
+    let fixture = Fixture::new(server.endpoint.clone());
+    assert_eq!(
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new())
+            .await
+            .unwrap(),
+        TurnOutcome::Completed
+    );
+    let history = fixture.history();
+    let assistant = history
+        .iter()
+        .find_map(|node| match &node.payload {
+            NodePayload::Message(message) if message.role == Role::Assistant => Some(message),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(assistant.content.len(), 2);
+    for block in &assistant.content {
+        let ContentBlock::TextBlob {
+            source,
+            preview,
+            kind,
+        } = block
+        else {
+            panic!("large output must preserve its explicit text kind");
+        };
+        let expected = match kind {
+            TextBlobKind::Text => &text,
+            TextBlobKind::Thinking => &thinking,
+        };
+        assert!(expected.starts_with(preview));
+        assert!(preview.len() <= MAX_TEXT_BLOB_PREVIEW_BYTES);
+        let mut reader = fixture.executor.blobs.open_reader(source).unwrap();
+        let mut body = String::new();
+        std::io::Read::read_to_string(&mut reader, &mut body).unwrap();
+        assert_eq!(&body, expected);
+    }
+    let projection = project_native(&history).unwrap();
+    let request = strapon_agent::bridge::prepare_request(
+        &projection,
+        &fixture.executor.blobs,
+        &RequestOptions::default(),
+    )
+    .unwrap();
+    assert!(request.messages.iter().any(|message| matches!(message, strapon_models::RequestMessage::Assistant { text: replayed, thinking: Some(reasoning), .. } if replayed == &text && reasoning == &thinking)));
+    let request = strapon_agent::bridge::prepare_request(
+        &projection,
+        &fixture.executor.blobs,
+        &RequestOptions {
+            replay_thinking: false,
+            ..RequestOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(request.messages.iter().any(|message| matches!(message, strapon_models::RequestMessage::Assistant { text: replayed, thinking: None, .. } if replayed == &text)));
     assert_eq!(server.finish().await.len(), 1);
 }

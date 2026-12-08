@@ -174,17 +174,51 @@ impl Store {
     pub fn get_run(&self, id: RunId) -> Result<Run> {
         run(&self.connection, id)
     }
+    /// Returns the session's unique nonterminal run, including a paused,
+    /// blocked, or interrupted run. UUID order carries no lifecycle meaning.
+    pub fn active_run(&self, session_id: SessionId) -> Result<Option<Run>> {
+        session(&self.connection, session_id)?;
+        commands::live_run(&self.connection, session_id)
+    }
     pub fn get_tool(&self, id: ToolInvocationId) -> Result<ToolInvocation> {
         tool(&self.connection, id)
     }
 
     pub fn list_sessions(&self, limit: u32) -> Result<Vec<Session>> {
+        self.list_sessions_page(None, limit)
+    }
+
+    /// Lists unarchived sessions by descending `(updated_at, id)`, continuing
+    /// strictly below an optional cursor. The cursor describes a position; its
+    /// session need not still exist, be unarchived, or have the same timestamp.
+    ///
+    /// Continue from the last returned session even when a byte boundary makes
+    /// the page shorter than `limit`. An empty page ends the traversal.
+    /// Pages are not a snapshot: new sessions and updates can move rows across
+    /// the cursor. Clients building a current inventory should deduplicate IDs
+    /// and rescan from the beginning after intervening changes.
+    pub fn list_sessions_page(
+        &self,
+        before: Option<SessionCursor>,
+        limit: u32,
+    ) -> Result<Vec<Session>> {
         query_limit(limit)?;
-        page_records(
-            &self.connection,
-            "SELECT record FROM sessions WHERE archived = 0 ORDER BY updated_at DESC, id DESC LIMIT ?1",
-            [limit],
-        )
+        match before {
+            Some(cursor) => page_records(
+                &self.connection,
+                "SELECT record FROM sessions INDEXED BY sessions_recent WHERE archived = 0 AND (updated_at, id) < (?1, ?2) ORDER BY updated_at DESC, id DESC LIMIT ?3",
+                params![
+                    sql_integer(cursor.updated_at)?,
+                    cursor.id.to_string(),
+                    limit
+                ],
+            ),
+            None => page_records(
+                &self.connection,
+                "SELECT record FROM sessions INDEXED BY sessions_recent WHERE archived = 0 ORDER BY updated_at DESC, id DESC LIMIT ?1",
+                [limit],
+            ),
+        }
     }
 
     /// Lists all run states in ascending UUID order, optionally within a session.

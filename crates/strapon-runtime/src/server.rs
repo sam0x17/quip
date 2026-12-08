@@ -2,15 +2,18 @@ use crate::{
     ExecutionConfig,
     execution::{Control, Supervisor, protocol, store_error},
     journal::{Job, JournalHandle},
+    live::LivePreviews,
 };
 use crate::{Result, RuntimeError, RuntimePaths, StateGuard, framing, now_ms};
+use base64::Engine;
 use std::{
     future::Future,
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     path::PathBuf,
+    sync::Arc,
     time::Duration,
 };
-use strapon_store::Store;
+use strapon_store::{BlobStore, Store};
 use strapon_types::*;
 use tokio::{
     io::BufReader,
@@ -132,6 +135,8 @@ async fn serve_inner(
             .map_err(|_| RuntimeError::WorkerStopped)?
             .map_err(RuntimeError::State)?;
         let mut supervisor = execution.map(|config| Supervisor::new(config, &paths, journal.clone())).transpose()?;
+        let blobs = Arc::new(BlobStore::open(paths.state.join("blobs")).map_err(|error| RuntimeError::State(error.to_string()))?);
+        let blob_admission = Arc::new(tokio::sync::Semaphore::new(4));
         let (control_sender, mut controls) = mpsc::channel::<Control>(64);
         let listener = UnixListener::bind(&socket_path)?;
         std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
@@ -158,7 +163,10 @@ async fn serve_inner(
                     let (stream, _) = match accepted { Ok(accepted) => accepted, Err(error) => break Err(error.into()) };
                     let journal = journal.clone();
                     let control = supervisor.as_ref().map(|_| control_sender.clone());
-                    clients.spawn(async move { let _ = connection(stream, journal, control).await; });
+                    let previews = supervisor.as_ref().map(|supervisor| supervisor.previews.clone());
+                    let blobs = blobs.clone();
+                    let blob_admission = blob_admission.clone();
+                    clients.spawn(async move { let _ = connection(stream, journal, control, previews, blobs, blob_admission).await; });
                 }
             }
         };
@@ -180,6 +188,9 @@ async fn connection(
     stream: UnixStream,
     journal: JournalHandle,
     control: Option<mpsc::Sender<Control>>,
+    previews: Option<LivePreviews>,
+    blobs: Arc<BlobStore>,
+    blob_admission: Arc<tokio::sync::Semaphore>,
 ) -> Result<()> {
     if stream.peer_cred()?.uid() != rustix::process::geteuid().as_raw() {
         return Err(RuntimeError::ForeignPeer);
@@ -201,6 +212,83 @@ async fn connection(
                     request.version, PROTOCOL_VERSION
                 ),
             })
+        } else if let ClientAction::GetTurnPreview { run_id, after } = &request.action {
+            Ok(ServerResult::TurnPreview(previews.as_ref().and_then(
+                |previews| previews.get(*run_id, after.as_ref()),
+            )))
+        } else if let ClientAction::ReadBlob {
+            reference,
+            offset,
+            length,
+        } = &request.action
+        {
+            if *length > MAX_BLOB_CHUNK_BYTES || *length == 0 {
+                Err(protocol(
+                    ErrorCode::InvalidRequest,
+                    "blob reads require a length between 1 and 65536 bytes",
+                ))
+            } else {
+                let reference = reference.clone();
+                let (offset, length) = (*offset, *length as usize);
+                let blobs = blobs.clone();
+                let permit = blob_admission
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| RuntimeError::WorkerStopped)?;
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    let bytes = blobs
+                        .read_range(&reference, offset, length)
+                        .map_err(store_error)?;
+                    Ok(ServerResult::BlobChunk {
+                        reference,
+                        offset,
+                        bytes,
+                    })
+                })
+                .await
+                .map_err(|_| RuntimeError::WorkerStopped)?
+            }
+        } else if let ClientAction::StoreTextBlob { base64 } = &request.action {
+            if base64.len() > MAX_STORED_TEXT_BYTES.div_ceil(3) * 4 {
+                Err(protocol(
+                    ErrorCode::InvalidRequest,
+                    "text upload exceeds 4 MiB",
+                ))
+            } else {
+                let encoded = base64.clone();
+                let blobs = blobs.clone();
+                let owner = journal.clone();
+                let permit = blob_admission
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| RuntimeError::WorkerStopped)?;
+                tokio::task::spawn_blocking(move || {
+                    let (_permit, _owner) = (permit, owner);
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(encoded)
+                        .map_err(|_| {
+                            protocol(
+                                ErrorCode::InvalidRequest,
+                                "text upload must use standard base64",
+                            )
+                        })?;
+                    if bytes.len() > MAX_STORED_TEXT_BYTES || std::str::from_utf8(&bytes).is_err() {
+                        return Err(protocol(
+                            ErrorCode::InvalidRequest,
+                            "text upload must be UTF-8 and no larger than 4 MiB",
+                        ));
+                    }
+                    let reference = blobs
+                        .put(bytes.as_slice(), "text/plain", MAX_STORED_TEXT_BYTES as u64)
+                        .map_err(store_error)?;
+                    Ok(ServerResult::StoredBlob(reference))
+                })
+                .await
+                .map_err(|_| RuntimeError::WorkerStopped)?
+            }
         } else {
             let (reply, response) = oneshot::channel();
             if matches!(
@@ -313,6 +401,9 @@ fn dispatch(
             ));
         }
         ClientAction::GetRun { run_id } => ServerResult::Run(store.get_run(run_id)?),
+        ClientAction::GetActiveRun { session_id } => {
+            ServerResult::ActiveRun(store.active_run(session_id)?)
+        }
         ClientAction::ListRuns {
             session_id,
             after,
@@ -325,6 +416,16 @@ fn dispatch(
             limit,
         } => ServerResult::Tools(store.list_run_tools(run_id, after, limit)?),
         ClientAction::ListSessions { limit } => ServerResult::Sessions(store.list_sessions(limit)?),
+        ClientAction::ListSessionPage { before, limit } => {
+            ServerResult::Sessions(store.list_sessions_page(before, limit)?)
+        }
+        ClientAction::GetTurnPreview { .. }
+        | ClientAction::ReadBlob { .. }
+        | ClientAction::StoreTextBlob { .. } => {
+            return Err(strapon_store::StoreError::Invalid(
+                "ephemeral and blob queries must bypass the journal worker".into(),
+            ));
+        }
         ClientAction::GetSession { session_id } => {
             ServerResult::Session(store.get_session(session_id)?)
         }

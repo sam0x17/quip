@@ -22,6 +22,9 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+#[path = "turn_execution/live.rs"]
+mod live;
+
 async fn bounded<T>(future: impl Future<Output = T>) -> T {
     timeout(Duration::from_secs(10), future)
         .await
@@ -70,10 +73,21 @@ impl Fixture {
         .unwrap();
         // A replay must succeed even while the original occupies this sole slot.
         config.max_active_runs = 1;
+        self.start_config(Some(config)).await
+    }
+
+    async fn start_config(&self, config: Option<ExecutionConfig>) -> (Daemon, Client) {
         let (shutdown, receiver) = oneshot::channel();
-        let task = tokio::spawn(serve_with_executor(self.paths.clone(), config, async {
-            let _ = receiver.await;
-        }));
+        let paths = self.paths.clone();
+        let task = tokio::spawn(async move {
+            let shutdown = async {
+                let _ = receiver.await;
+            };
+            match config {
+                Some(config) => serve_with_executor(paths, config, shutdown).await,
+                None => strapon_runtime::serve(paths, shutdown).await,
+            }
+        });
         let mut daemon = Daemon {
             shutdown: Some(shutdown),
             task: Some(task),
@@ -103,16 +117,28 @@ impl Fixture {
     }
 
     async fn session(&self, client: &mut Client) -> Session {
-        let environment = EnvironmentStore::open(&self.paths.state)
-            .unwrap()
-            .save([
+        self.session_with_environment(
+            client,
+            vec![
                 (OsString::from("SHELL"), OsString::from("/bin/sh")),
                 (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
                 (
                     OsString::from("PRIVATE_TEST_VALUE"),
                     OsString::from("never put this in model context"),
                 ),
-            ])
+            ],
+        )
+        .await
+    }
+
+    async fn session_with_environment(
+        &self,
+        client: &mut Client,
+        variables: Vec<(OsString, OsString)>,
+    ) -> Session {
+        let environment = EnvironmentStore::open(&self.paths.state)
+            .unwrap()
+            .save(variables)
             .unwrap();
         let response = ask(
             client,

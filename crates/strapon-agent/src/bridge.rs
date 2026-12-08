@@ -14,7 +14,10 @@ use strapon_models::{
 };
 use strapon_store::BlobStore;
 use strapon_tools::{ToolError, ToolResult, native::ArtifactSink};
-use strapon_types::{BlobRef, ContentBlock, Message, Role, ToolOutcome};
+use strapon_types::{
+    BlobRef, ContentBlock, MAX_SKILL_BODY_BYTES, MAX_TEXT_BLOB_PREVIEW_BYTES, Message, Role,
+    TextBlobKind, ToolOutcome,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum BridgeError {
@@ -125,6 +128,67 @@ pub fn prepare_request(
                         join_boundary(&mut thinking, &mut thinking_seen, &mut budget)?;
                         thinking.push_str(value);
                     }
+                }
+                ContentBlock::TextBlob {
+                    source,
+                    preview,
+                    kind,
+                } => {
+                    if preview.len() > MAX_TEXT_BLOB_PREVIEW_BYTES {
+                        return Err(BridgeError::Limit("text blob preview byte"));
+                    }
+                    if *kind == TextBlobKind::Thinking {
+                        if message.role != Role::Assistant {
+                            return Err(BridgeError::Invalid(
+                                "reasoning requires an assistant role",
+                            ));
+                        }
+                        if !options.replay_thinking {
+                            continue;
+                        }
+                    }
+                    let body = load_text(source, "text/plain", None, blobs, &mut budget)?;
+                    if *kind == TextBlobKind::Thinking {
+                        join_boundary(&mut thinking, &mut thinking_seen, &mut budget)?;
+                        thinking.push_str(&body);
+                    } else if message.role == Role::User {
+                        user_content.push(UserContent::Text(body));
+                    } else {
+                        if message.role == Role::Tool {
+                            join_boundary(&mut text, &mut tool_text_seen, &mut budget)?;
+                        }
+                        text.push_str(&body);
+                    }
+                }
+                ContentBlock::Skill {
+                    name,
+                    source_path,
+                    source,
+                } => {
+                    if message.role != Role::Tool {
+                        return Err(BridgeError::Invalid(
+                            "loaded skills require a tool result role",
+                        ));
+                    }
+                    budget.text(
+                        name.len()
+                            .saturating_add(source_path.len())
+                            .saturating_add(source.sha256.len())
+                            .saturating_add(64),
+                    )?;
+                    let body = load_text(
+                        source,
+                        "text/markdown",
+                        Some(MAX_SKILL_BODY_BYTES),
+                        blobs,
+                        &mut budget,
+                    )?;
+                    join_boundary(&mut text, &mut tool_text_seen, &mut budget)?;
+                    text.push_str(&format!(
+                        "Loaded skill: {name}\nSource: {source_path}\nRevision: {}\n\n",
+                        source.sha256
+                    ));
+                    text.push_str(&body);
                 }
                 ContentBlock::ToolCall {
                     call_id,
@@ -471,6 +535,36 @@ fn resource_text(
     Ok(format!(
         "\nStored content: {description}\nRetrieve with the read tool using blob={reference}\n"
     ))
+}
+
+fn load_text(
+    source: &BlobRef,
+    media_type: &str,
+    maximum: Option<usize>,
+    blobs: &BlobStore,
+    budget: &mut Budget,
+) -> Result<String, BridgeError> {
+    if source.media_type != media_type {
+        return Err(BridgeError::Invalid("text blob media type is unsupported"));
+    }
+    let length =
+        usize::try_from(source.byte_length).map_err(|_| BridgeError::Limit("text byte"))?;
+    if maximum.is_some_and(|maximum| length > maximum) {
+        return Err(BridgeError::Limit("skill body byte"));
+    }
+    // Charge the complete body before verification or allocation. The display
+    // preview is never a substitute for missing or oversized context.
+    budget.text(length)?;
+    let mut reader = blobs.open_reader(source)?;
+    let mut bytes = vec![0; length];
+    reader.read_exact(&mut bytes)?;
+    let mut extra = [0; 1];
+    if reader.read(&mut extra)? != 0 {
+        return Err(BridgeError::Invalid(
+            "text blob size changed after verification",
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| BridgeError::Invalid("text blob is not valid UTF-8"))
 }
 
 fn load_image(

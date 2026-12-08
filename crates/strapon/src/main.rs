@@ -1,25 +1,52 @@
-use clap::{Args, CommandFactory, Parser, Subcommand};
-use std::path::PathBuf;
+use clap::{Args, Parser, Subcommand};
+use std::{io::IsTerminal, path::PathBuf};
 use strapon_runtime::{Client, EnvironmentStore, RuntimePaths};
 use strapon_types::*;
+
+mod print;
 
 #[derive(Parser)]
 #[command(
     version,
     about = "Local agent runtime (development build)",
-    long_about = "Development build of strapon's durable runtime. A daemon with an explicit model endpoint can execute session prompts after the client disconnects. The interactive terminal interface and managed inference installation are still in development."
+    long_about = "Local coding agent with a persistent daemon. Open a terminal chat, resume an existing session, or use --print for a single response. The daemon must already be running; managed inference installation is still in development.",
+    subcommand_precedence_over_arg = true
 )]
 struct Arguments {
+    /// Override the persistent daemon and session state directory.
     #[arg(long, global = true)]
     state_dir: Option<PathBuf>,
+    /// Override the global configuration directory.
     #[arg(long, global = true)]
     config_dir: Option<PathBuf>,
+    /// Initial prompt for a new chat, or the prompt to submit in print mode.
+    #[arg(value_name = "PROMPT")]
+    prompt: Option<String>,
+    /// Submit one prompt, print the final assistant answer, and exit.
+    #[arg(short = 'p', long)]
+    print: bool,
+    /// Emit versioned JSONL records in print mode.
+    #[arg(long)]
+    json: bool,
+    /// Open the cross-project session picker (alias for `resume`).
+    #[arg(long, conflicts_with_all = ["continue_last", "session"])]
+    resume: bool,
+    /// Continue the most recent chat in the current directory.
+    #[arg(long = "continue", conflicts_with_all = ["resume", "session"])]
+    continue_last: bool,
+    /// Attach to this session (alias for `resume ID`).
+    #[arg(long, conflicts_with_all = ["resume", "continue_last"])]
+    session: Option<SessionId>,
     #[command(subcommand)]
     command: Option<Action>,
 }
 
 #[derive(Subcommand)]
 enum Action {
+    /// Open the cross-project picker, or attach directly to a session.
+    Resume { session: Option<SessionId> },
+    /// Attach to the most recent chat in the current directory.
+    Continue,
     /// Internal process handoff used after a durable tool start and PID binding.
     #[command(name = "__exec-gate", hide = true)]
     ExecGate,
@@ -30,12 +57,12 @@ enum Action {
     },
     /// Show the running daemon and its durable event cursor.
     Status,
-    /// Inspect and exercise persistent sessions.
+    /// Manage persistent sessions.
     Session {
         #[command(subcommand)]
         command: SessionAction,
     },
-    /// Inspect or cancel daemon-owned turns.
+    /// Inspect or control daemon-owned turns.
     Run {
         #[command(subcommand)]
         command: RunAction,
@@ -150,7 +177,10 @@ enum SessionAction {
 fn main() {
     if let Err(error) = launch() {
         eprintln!("strapon: {error}");
-        std::process::exit(1);
+        let code = error
+            .downcast_ref::<print::PrintExitError>()
+            .map_or(1, |error| i32::from(error.exit_code()));
+        std::process::exit(code);
     }
 }
 
@@ -169,11 +199,7 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
-    let Some(action) = arguments.command else {
-        Arguments::command().print_help()?;
-        println!();
-        return Ok(());
-    };
+    let chat = chat_target(&arguments)?;
     let paths = match (arguments.state_dir, arguments.config_dir) {
         (Some(state), Some(config)) => RuntimePaths::new(state, config)?,
         (state, config) => {
@@ -184,7 +210,19 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             )?
         }
     };
+    if let Some(chat) = chat {
+        return run_chat(
+            paths,
+            chat,
+            arguments.prompt,
+            arguments.print,
+            arguments.json,
+        )
+        .await;
+    }
+    let action = arguments.command.expect("administrative subcommand");
     match action {
+        Action::Resume { .. } | Action::Continue => unreachable!("chat handled above"),
         Action::ExecGate => unreachable!("exec gate is handled before runtime startup"),
         Action::Daemon {
             command: DaemonAction::Run(options),
@@ -240,7 +278,11 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                     .await?;
                     return Ok(());
                 }
-                Action::Daemon { .. } | Action::Path | Action::ExecGate => unreachable!(),
+                Action::Daemon { .. }
+                | Action::Path
+                | Action::ExecGate
+                | Action::Resume { .. }
+                | Action::Continue => unreachable!(),
             };
             println!(
                 "{}",
@@ -249,6 +291,139 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChatTarget {
+    New,
+    Resume(Option<SessionId>),
+    Continue,
+}
+
+fn chat_target(arguments: &Arguments) -> Result<Option<ChatTarget>, Box<dyn std::error::Error>> {
+    let alias = if arguments.resume {
+        Some(ChatTarget::Resume(None))
+    } else if arguments.continue_last {
+        Some(ChatTarget::Continue)
+    } else {
+        arguments
+            .session
+            .map(|session| ChatTarget::Resume(Some(session)))
+    };
+    match &arguments.command {
+        None => Ok(Some(alias.unwrap_or(ChatTarget::New))),
+        Some(Action::Resume { session }) if alias.is_none() => {
+            Ok(Some(ChatTarget::Resume(*session)))
+        }
+        Some(Action::Continue) if alias.is_none() => Ok(Some(ChatTarget::Continue)),
+        Some(_) if alias.is_some() => Err("choose a chat alias or a subcommand, not both".into()),
+        Some(_) if arguments.print || arguments.json || arguments.prompt.is_some() => {
+            Err("prompt, --print, and --json apply to chat commands only".into())
+        }
+        Some(_) => Ok(None),
+    }
+}
+
+async fn run_chat(
+    paths: RuntimePaths,
+    target: ChatTarget,
+    explicit_prompt: Option<String>,
+    print_requested: bool,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let stdin_is_terminal = std::io::stdin().is_terminal();
+    let print_mode =
+        print_requested || json || !stdin_is_terminal || !std::io::stdout().is_terminal();
+    if print_mode {
+        let input = if stdin_is_terminal {
+            String::new()
+        } else {
+            read_input(tokio::io::stdin()).await?
+        };
+        let prompt = combine_prompt(explicit_prompt, input)?;
+        let selection = match target {
+            ChatTarget::New => print::SessionSelection::New {
+                cwd: std::env::current_dir()?,
+            },
+            ChatTarget::Resume(Some(session)) => print::SessionSelection::Existing(session),
+            ChatTarget::Resume(None) => {
+                return Err(
+                    "the session picker needs a terminal; use --session ID for print mode".into(),
+                );
+            }
+            ChatTarget::Continue => print::SessionSelection::Continue {
+                cwd: std::env::current_dir()?,
+            },
+        };
+        return print::run(
+            paths,
+            print::PrintOptions {
+                selection,
+                prompt,
+                json,
+            },
+        )
+        .await;
+    }
+    let launch = match target {
+        ChatTarget::New => strapon_tui::LaunchMode::New {
+            cwd: std::env::current_dir()?,
+            initial_prompt: explicit_prompt,
+        },
+        ChatTarget::Resume(session) => {
+            if explicit_prompt.is_some() {
+                return Err("enter a prompt after attaching, or use --print with --session".into());
+            }
+            strapon_tui::LaunchMode::Resume { session }
+        }
+        ChatTarget::Continue => {
+            if explicit_prompt.is_some() {
+                return Err("enter a prompt after attaching, or use --print --continue".into());
+            }
+            strapon_tui::LaunchMode::Continue {
+                cwd: std::env::current_dir()?,
+            }
+        }
+    };
+    strapon_tui::run(paths, launch).await?;
+    Ok(())
+}
+
+const MAX_INPUT_BYTES: usize = MAX_STORED_TEXT_BYTES;
+
+async fn read_input(
+    reader: impl tokio::io::AsyncRead + Unpin,
+) -> Result<String, Box<dyn std::error::Error>> {
+    use tokio::io::AsyncReadExt;
+    let mut bytes = Vec::new();
+    reader
+        .take((MAX_INPUT_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .await?;
+    if bytes.len() > MAX_INPUT_BYTES {
+        return Err("piped input exceeds 4 MiB; supply a file for the agent to read".into());
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| "piped input must be UTF-8; supply a file for binary content".into())
+}
+
+fn combine_prompt(
+    explicit: Option<String>,
+    input: String,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let prompt = match (explicit, input.is_empty()) {
+        // Pi prepends piped input without inserting an extra separator.
+        (Some(prompt), false) => format!("{input}{prompt}"),
+        (Some(prompt), true) => prompt,
+        (None, _) => input,
+    };
+    if prompt.trim().is_empty() {
+        return Err("print mode needs a prompt argument or UTF-8 input on stdin".into());
+    }
+    if prompt.len() > MAX_INPUT_BYTES {
+        return Err("combined prompt exceeds 4 MiB; supply a file for the agent to read".into());
+    }
+    Ok(prompt)
 }
 
 async fn run_action(
@@ -386,6 +561,68 @@ async fn session_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_defaults_aliases_and_administrative_commands_are_unambiguous() {
+        for (argv, expected) in [
+            (vec!["strapon"], Some(ChatTarget::New)),
+            (vec!["strapon", "fix the tests"], Some(ChatTarget::New)),
+            (vec!["strapon", "resume"], Some(ChatTarget::Resume(None))),
+            (vec!["strapon", "--resume"], Some(ChatTarget::Resume(None))),
+            (vec!["strapon", "continue"], Some(ChatTarget::Continue)),
+            (vec!["strapon", "--continue"], Some(ChatTarget::Continue)),
+            (vec!["strapon", "status"], None),
+            (vec!["strapon", "__exec-gate"], None),
+            (
+                vec!["strapon", "--print", "--", "status"],
+                Some(ChatTarget::New),
+            ),
+        ] {
+            let arguments = Arguments::try_parse_from(argv).unwrap();
+            assert_eq!(chat_target(&arguments).unwrap(), expected);
+        }
+        let session = SessionId::new();
+        for argv in [
+            vec!["strapon".to_owned(), "resume".into(), session.to_string()],
+            vec![
+                "strapon".to_owned(),
+                "--session".into(),
+                session.to_string(),
+            ],
+        ] {
+            let arguments = Arguments::try_parse_from(argv).unwrap();
+            assert_eq!(
+                chat_target(&arguments).unwrap(),
+                Some(ChatTarget::Resume(Some(session)))
+            );
+        }
+        for argv in [
+            vec!["strapon", "--print", "status"],
+            vec!["strapon", "--resume", "status"],
+            vec!["strapon", "--continue", "resume"],
+        ] {
+            let arguments = Arguments::try_parse_from(argv).unwrap();
+            assert!(chat_target(&arguments).is_err());
+        }
+        assert!(Arguments::try_parse_from(["strapon", "--resume", "--continue"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn piped_input_preserves_order_and_rejects_invalid_or_oversized_bytes() {
+        let input = read_input("data\n".as_bytes()).await.unwrap();
+        assert_eq!(
+            combine_prompt(Some("analyze this".into()), input).unwrap(),
+            "data\nanalyze this"
+        );
+        assert_eq!(
+            combine_prompt(None, "standalone".into()).unwrap(),
+            "standalone"
+        );
+        assert!(combine_prompt(None, " \n".into()).is_err());
+        assert!(read_input([0xff].as_slice()).await.is_err());
+        let oversized = vec![b'x'; MAX_INPUT_BYTES + 1];
+        assert!(read_input(oversized.as_slice()).await.is_err());
+    }
 
     #[test]
     fn daemon_requires_an_explicit_endpoint_before_enabling_inference() {

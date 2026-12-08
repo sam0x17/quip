@@ -4,9 +4,16 @@
 mod journal;
 mod model;
 mod output;
+mod preview;
+mod skills;
 mod tools;
 
 use model::{fixed_costs, has_partial, is_capacity};
+use preview::Progress;
+pub use preview::{
+    MAX_PREVIEW_TOOLS, PREVIEW_ARGUMENT_BYTES, PREVIEW_TEXT_BYTES, PREVIEW_THINKING_BYTES,
+    TurnObserver,
+};
 use tools::pending_calls;
 
 use crate::{
@@ -88,6 +95,8 @@ pub struct Executor {
     pub policy: CompactionPolicy,
     pub request_options: RequestOptions,
     pub base_system_prompt: String,
+    pub observer: Option<Arc<dyn TurnObserver>>,
+    pub skill_catalog: Option<Arc<strapon_tools::skills::SkillCatalog>>,
 }
 
 struct LoadedContext {
@@ -109,6 +118,18 @@ impl Executor {
         &self,
         lease: RunLease,
         cancellation: Cancellation,
+    ) -> Result<TurnOutcome, ExecutorError> {
+        let mut progress = Progress::new(lease, self.observer.clone());
+        let result = self.execute_inner(lease, cancellation, &mut progress).await;
+        progress.finish(&result);
+        result
+    }
+
+    async fn execute_inner(
+        &self,
+        lease: RunLease,
+        cancellation: Cancellation,
+        progress: &mut Progress,
     ) -> Result<TurnOutcome, ExecutorError> {
         let run = self.journal.get_run(lease.run_id).await?;
         if run.lease() != lease || run.state != RunState::Running {
@@ -133,6 +154,8 @@ impl Executor {
         if let Err(error) = self.tool_context.validate() {
             return self.block(lease, error.to_string()).await;
         }
+        let mut skills_initialized = false;
+        let mut skills_refreshed = false;
         loop {
             if cancellation.is_cancelled() {
                 return self.pause(lease, "turn cancelled").await;
@@ -142,18 +165,49 @@ impl Executor {
                 Err(ExecutorError::Invariant(reason)) => return self.block(lease, reason).await,
                 Err(error) => return Err(error),
             };
-            if !loaded.initialized {
-                self.append(
-                    lease,
-                    &loaded.branch,
-                    NodePayload::SystemPatch(SystemPatch {
+            if !skills_refreshed {
+                skills_refreshed = true;
+                match self
+                    .refresh_loaded_skills(
+                        lease,
+                        &mut loaded.branch,
+                        &loaded.projection,
+                        &cancellation,
+                    )
+                    .await
+                {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(ExecutorError::Invariant(reason)) => {
+                        return self.block(lease, reason).await;
+                    }
+                    Err(error) => return Err(error),
+                }
+                if cancellation.is_cancelled() {
+                    return self
+                        .pause(lease, "turn cancelled while refreshing skills")
+                        .await;
+                }
+            }
+            if !skills_initialized {
+                let mut patch = if loaded.initialized {
+                    SystemPatch::default()
+                } else {
+                    SystemPatch {
                         text: Some(self.base_system_prompt.clone()),
                         tools_added: self.tools.definitions(),
                         ..SystemPatch::default()
-                    }),
-                )
-                .await?;
-                continue;
+                    }
+                };
+                if let Err(error) = self.skill_index_patch(&loaded.projection, &mut patch) {
+                    return self.block(lease, error.to_string()).await;
+                }
+                skills_initialized = true;
+                if patch != SystemPatch::default() {
+                    self.append(lease, &loaded.branch, NodePayload::SystemPatch(patch))
+                        .await?;
+                    continue;
+                }
             }
             let pending = match pending_calls(&loaded.projection) {
                 Ok(pending) => pending,
@@ -177,6 +231,7 @@ impl Executor {
                             (call_id.clone(), name, arguments),
                             prior_tools.0.get(&call_id),
                             cancellation.clone(),
+                            progress,
                         )
                         .await?
                     {
@@ -190,6 +245,7 @@ impl Executor {
                     .block(lease, "context contains unresolved projection issues")
                     .await;
             }
+            progress.phase(TurnPhase::WaitingForModel);
             let permit = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => return self.pause(lease, "turn cancelled while waiting for model admission").await,
@@ -198,6 +254,7 @@ impl Executor {
             let mut recovered_capacity = false;
             let generation = loop {
                 let mut policy = self.policy;
+                policy.replay_thinking = self.request_options.replay_thinking;
                 let fixed = fixed_costs(&loaded.projection);
                 let mut options = self.request_options.clone();
                 options.max_output_tokens =
@@ -209,6 +266,7 @@ impl Executor {
                             if matches!(error, bridge::BridgeError::Limit(_)) && !recovered_capacity
                             {
                                 recovered_capacity = true;
+                                progress.phase(TurnPhase::Compacting);
                                 match self
                                     .compact(
                                         lease,
@@ -237,11 +295,15 @@ impl Executor {
                             return self.block(lease, error.to_string()).await;
                         }
                     };
-                let fallback = compaction::estimate_messages(&loaded.projection.messages)
-                    .tokens
-                    .saturating_add(fixed.total());
+                let fallback = compaction::estimate_messages_for_context(
+                    &loaded.projection.messages,
+                    policy.replay_thinking,
+                )
+                .tokens
+                .saturating_add(fixed.total());
                 let mut input_tokens = fallback;
                 if self.provider.supports_token_counting() {
+                    progress.phase(TurnPhase::CountingTokens);
                     let count = tokio::select! {
                         biased;
                         _ = cancellation.cancelled() => { drop(permit); return self.pause(lease, "turn cancelled during token counting").await; }
@@ -264,11 +326,13 @@ impl Executor {
                                         return self.block(lease, error.to_string()).await;
                                     }
                                 };
+                                policy.replay_thinking = self.request_options.replay_thinking;
                             }
                         }
                         Err(error) if error.kind == ErrorKind::Unsupported => {}
                         Err(error) if is_capacity(&error) && !recovered_capacity => {
                             recovered_capacity = true;
+                            progress.phase(TurnPhase::Compacting);
                             match self
                                 .compact(
                                     lease,
@@ -308,6 +372,7 @@ impl Executor {
                     } else {
                         CompactionReason::CapacityRecovery
                     };
+                    progress.phase(TurnPhase::Compacting);
                     match self
                         .compact(lease, &loaded, policy, fixed, reason, &cancellation)
                         .await
@@ -335,7 +400,7 @@ impl Executor {
                 let mut request = request;
                 request.max_output_tokens =
                     Some(u32::try_from(policy.output_tokens).unwrap_or(u32::MAX));
-                let attempt = self.generate(request, &cancellation).await;
+                let attempt = self.generate(request, &cancellation, progress).await;
                 if let Generation::Interrupted { partial, error } = &attempt
                     && is_capacity(error)
                     && !recovered_capacity
@@ -350,6 +415,7 @@ impl Executor {
                         .await?;
                     }
                     recovered_capacity = true;
+                    progress.phase(TurnPhase::Compacting);
                     match self
                         .compact(
                             lease,

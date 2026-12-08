@@ -8,8 +8,14 @@ impl Executor {
         call: (String, String, serde_json::Value),
         existing: Option<&ToolInvocation>,
         cancellation: Cancellation,
+        progress: &mut Progress,
     ) -> Result<Option<TurnOutcome>, ExecutorError> {
         let (call_id, name, arguments) = call;
+        let active_skills = if name == "load_skill" {
+            self.active_skills(branch.id).await?
+        } else {
+            Vec::new()
+        };
         let tool = match existing {
             Some(tool) => tool.clone(),
             None => {
@@ -80,6 +86,7 @@ impl Executor {
                 .await
                 .map(Some);
         }
+        progress.tool(&tool.call_id, &name, &arguments);
         let mut context = self.tool_context.clone();
         context.artifacts = Arc::new(StoredArtifacts(self.blobs.clone()));
         context.process_observer = Arc::new(JournalObserver {
@@ -97,10 +104,23 @@ impl Executor {
         // observed result (or finds that the runtime already fenced its lease).
         let worker = tokio::task::spawn_blocking(move || {
             handle.block_on(async move {
-                let result = owner
-                    .tools
-                    .execute(&name, arguments, &context, worker_cancellation)
-                    .await;
+                let result = if name == "load_skill" {
+                    match &owner.skill_catalog {
+                        Some(catalog) => catalog.load_tool(
+                            arguments,
+                            strapon_tools::skills::Invocation::Model,
+                            &active_skills,
+                            &*context.artifacts,
+                            &worker_cancellation,
+                        ),
+                        None => Err(ToolError::Invalid("skill loading is disabled".into())),
+                    }
+                } else {
+                    owner
+                        .tools
+                        .execute(&name, arguments, &context, worker_cancellation)
+                        .await
+                };
                 let outcome = owner
                     .finish_tool(lease, &mut worker_branch, tool, result)
                     .await;
@@ -392,7 +412,7 @@ pub(super) fn pending_calls(
 
 fn effect(name: &str) -> EffectKind {
     match name {
-        "read" | "grep" | "find" | "ls" => EffectKind::ReadOnly,
+        "read" | "grep" | "find" | "ls" | "load_skill" => EffectKind::ReadOnly,
         "write" | "edit" => EffectKind::Mutating,
         _ => EffectKind::Unknown,
     }
