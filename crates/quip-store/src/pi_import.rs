@@ -249,7 +249,7 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut chat = session(&tx, id)?;
-        if import_restriction(&tx, id)?.is_none() {
+        if !is_imported_session(&tx, id)? {
             return Err(invalid("environment binding requires an imported session"));
         }
         if chat.metadata_revision != expected_revision {
@@ -282,41 +282,56 @@ impl Store {
     }
 }
 
-pub(super) fn require_executable(connection: &Connection, chat: &Session) -> Result<bool> {
-    if let Some(read_only) = import_restriction(connection, chat.id)? {
-        if read_only {
-            return Err(StoreError::Conflict(
-                "imported session has unresolved read-only history".into(),
-            ));
-        }
-        if chat.environment.is_none() || !valid_cwd(&chat.cwd) {
-            return Err(StoreError::Conflict(
-                "bind a working directory and environment before running imported history".into(),
-            ));
-        }
-        return Ok(true);
+pub(super) fn require_executable(
+    connection: &Connection,
+    chat: &Session,
+    branch: &Branch,
+) -> Result<bool> {
+    if !is_imported_session(connection, chat.id)? {
+        return Ok(false);
     }
-    Ok(false)
+    require_editable(connection, branch)?;
+    if chat.environment.is_none() || !valid_cwd(&chat.cwd) {
+        return Err(StoreError::Conflict(
+            "bind a working directory and environment before running imported history".into(),
+        ));
+    }
+    Ok(true)
 }
 
-pub(super) fn require_editable(connection: &Connection, id: SessionId) -> Result<()> {
-    if import_restriction(connection, id)? == Some(true) {
+pub(super) fn require_editable(connection: &Connection, branch: &Branch) -> Result<()> {
+    // An imported branch keeps the verdict of its source revision. A native
+    // fork at an imported node may proceed only if some compatible revision
+    // contains that exact node and its immutable ancestry.
+    let read_only: bool = connection.query_row(
+        "SELECT COALESCE(
+            (SELECT r.read_only
+             FROM pi_import_branches b
+             JOIN pi_import_revisions r USING (identity, revision)
+             WHERE b.branch_id = ?1),
+            (SELECT MIN(r.read_only)
+             FROM pi_import_entries e
+             JOIN pi_import_revisions r USING (identity, revision)
+             WHERE e.node_id = ?2),
+            0
+        )",
+        params![branch.id.to_string(), branch.head.map(|id| id.to_string())],
+        |row| row.get(0),
+    )?;
+    if read_only {
         return Err(StoreError::Conflict(
-            "imported session has unresolved read-only history".into(),
+            "branch contains unresolved read-only Pi history".into(),
         ));
     }
     Ok(())
 }
 
-/// Compatibility restrictions remain until each incompatible immutable history
-/// is explicitly resolved. An unrelated revision cannot bless old branches.
-fn import_restriction(connection: &Connection, id: SessionId) -> Result<Option<bool>> {
+fn is_imported_session(connection: &Connection, id: SessionId) -> Result<bool> {
     Ok(connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pi_import_revisions r WHERE r.identity = s.identity AND r.read_only = 1)
-         FROM pi_import_sources s WHERE s.session_id = ?1",
+        "SELECT EXISTS(SELECT 1 FROM pi_import_sources WHERE session_id = ?1)",
         [id.to_string()],
         |row| row.get(0),
-    ).optional()?)
+    )?)
 }
 
 fn get_revision(

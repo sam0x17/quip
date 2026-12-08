@@ -312,7 +312,7 @@ fn conflict_after_writing_a_node_rolls_back_entire_revision_and_receipt() {
 }
 
 #[test]
-fn import_requires_environment_and_read_only_revision_blocks_resume() {
+fn imported_run_needs_environment_and_can_resume_after_an_unrelated_read_only_revision() {
     let mut store = Store::in_memory().unwrap();
     let first = store
         .import_pi(&request(None), prepared("aa", vec![], None, vec![]), 70)
@@ -388,10 +388,117 @@ fn import_requires_environment_and_read_only_revision_blocks_resume() {
         run_id,
         expected_epoch: paused.epoch,
     });
-    assert!(
-        matches!(store.execute(&resume, 81), Err(StoreError::Conflict(message)) if message.contains("read-only"))
+    store.execute(&resume, 81).unwrap();
+    let resumed = store.get_run(run_id).unwrap();
+    assert_eq!(resumed.state, RunState::Running);
+    assert_eq!(resumed.branch_id, first.reopened_branch);
+    assert_eq!(resumed.epoch, paused.epoch + 1);
+}
+
+#[test]
+fn incompatible_revision_and_forks_from_unvetted_nodes_are_read_only() {
+    let mut store = Store::in_memory().unwrap();
+    let shared = NodeId::new();
+    let first = store
+        .import_pi(
+            &request(None),
+            prepared(
+                "aa",
+                vec![entry(shared, "shared", 2, None)],
+                Some(shared),
+                vec![shared],
+            ),
+            70,
+        )
+        .unwrap()
+        .revision;
+    let chat = store
+        .bind_imported_environment(first.session_id, 0, "/tmp", EnvironmentId::new(), 71)
+        .unwrap();
+
+    // An issue can make a Pi revision read-only without producing an opaque
+    // node. A fork must keep that verdict until its exact node is verified.
+    let unvetted = NodeId::new();
+    let mut reused = entry(shared, "shared", 2, None);
+    reused.source_line = 3;
+    let mut unsupported = prepared(
+        "bb",
+        vec![
+            reused,
+            entry(unvetted, "unvetted", 2, Some(("shared", shared))),
+        ],
+        Some(shared),
+        vec![unvetted],
     );
-    assert_eq!(store.get_run(run_id).unwrap(), paused);
+    unsupported.read_only = true;
+    unsupported
+        .issue_counts
+        .insert("invalid_reference".into(), 1);
+    let second = store
+        .import_pi(&request(Some(1)), unsupported, 72)
+        .unwrap()
+        .revision;
+    assert_eq!(second.reopened_head, Some(shared));
+
+    let fork = |store: &mut Store, from| {
+        let id = BranchId::new();
+        store
+            .execute(
+                &CommandRequest::new(Command::ForkBranch {
+                    session_id: chat.id,
+                    id,
+                    from: Some(from),
+                }),
+                73,
+            )
+            .unwrap();
+        id
+    };
+    let unvetted_fork = fork(&mut store, unvetted);
+    let compatible_fork = fork(&mut store, shared);
+    let append = |branch_id, expected_revision| {
+        CommandRequest::new(Command::AppendNode {
+            session_id: chat.id,
+            branch_id,
+            expected_revision,
+            id: NodeId::new(),
+            payload: NodePayload::Message(Message::text(Role::User, "native work")),
+            lease: None,
+            consume_mail: None,
+        })
+    };
+    let branches = [(second.reopened_branch, 1), (unvetted_fork, 0)];
+    for (metadata_revision, (id, revision)) in (chat.metadata_revision..).zip(branches) {
+        assert!(
+            matches!(store.execute(&append(id, revision), 74), Err(StoreError::Conflict(message)) if message.contains("read-only"))
+        );
+        store
+            .execute(
+                &CommandRequest::new(Command::SelectBranch {
+                    session_id: chat.id,
+                    expected_revision: metadata_revision,
+                    branch_id: id,
+                }),
+                75,
+            )
+            .unwrap();
+        let begin = CommandRequest::new(Command::BeginTurn {
+            id: RunId::new(),
+            session_id: chat.id,
+            branch_id: id,
+            expected_revision: revision,
+            user_node_id: NodeId::new(),
+            message: Message::text(Role::User, "new user turn"),
+        });
+        assert!(
+            matches!(store.execute(&begin, 76), Err(StoreError::Conflict(message)) if message.contains("read-only"))
+        );
+    }
+    assert!(store.active_run(chat.id).unwrap().is_none());
+    store
+        .execute(&append(first.reopened_branch, 1), 77)
+        .unwrap();
+    store.execute(&append(compatible_fork, 0), 78).unwrap();
 }
 
 #[test]
