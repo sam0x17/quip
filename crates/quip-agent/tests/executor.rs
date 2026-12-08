@@ -35,6 +35,12 @@ mod skill_execution;
 #[path = "executor_prompts/mod.rs"]
 mod prompt_execution;
 
+#[path = "executor_mail/mod.rs"]
+mod mail_execution;
+
+#[path = "executor_coordinated/mod.rs"]
+mod coordinated_execution;
+
 struct MemoryJournal {
     store: Mutex<Store>,
     replay_next_start: AtomicBool,
@@ -169,6 +175,14 @@ impl Journal for MemoryJournal {
         limit: u32,
     ) -> JournalFuture<'_, Vec<ToolInvocation>> {
         Box::pin(async move { self.store.lock().unwrap().list_run_tools(id, after, limit) })
+    }
+
+    fn pending_agent_context(
+        &self,
+        id: SessionId,
+        limit: u32,
+    ) -> JournalFuture<'_, (MailboxCursor, Vec<AgentInboxItem>)> {
+        Box::pin(async move { self.store.lock().unwrap().pending_agent_context(id, limit) })
     }
 }
 
@@ -393,6 +407,8 @@ impl Fixture {
             skill_catalog: None,
             browser: None,
             mcp: None,
+            permissions: None,
+            coordinated: None,
         };
         Self {
             root,

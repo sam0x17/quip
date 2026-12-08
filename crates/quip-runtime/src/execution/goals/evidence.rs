@@ -100,6 +100,15 @@ pub(super) fn settle(
             None,
         ));
     }
+    if let Some(wait) = tx.agent_wait(run.session_id)? {
+        let reason = match wait {
+            AgentWait::Child { agent_id } => WaitReason::Child { session: agent_id },
+            AgentWait::Answer { correlation_id } => WaitReason::UserAnswer {
+                question: DependencyId(correlation_id.0.as_u128() as u64),
+            },
+        };
+        return Ok((progress, AttemptDirective::Wait(reason), None));
+    }
     if run.state == RunState::Completed
         && let Some(node) = tx.completed_goal_message(goal.id(), attempt.lease)?
         && let Some(report) = report(blobs, &node)?
@@ -109,7 +118,21 @@ pub(super) fn settle(
                 .tool_observations
                 .iter()
                 .any(|item| matches!(item, ToolObservation::Effect(_)));
-        let (directive, audit) = evaluate(goal, observed, node.id, report, requires_checks);
+        let (directive, audit) = evaluate(
+            goal,
+            observed,
+            node.id,
+            report,
+            requires_checks,
+            tx.unresolved_goal_children(goal.id())?,
+        );
+        if let Some(&child) = audit.observations.unresolved_required_children.first() {
+            return Ok((
+                progress,
+                AttemptDirective::Wait(WaitReason::Child { session: child }),
+                Some(audit),
+            ));
+        }
         return Ok((progress, directive, Some(audit)));
     }
     Ok((progress, AttemptDirective::Continue, None))
@@ -226,11 +249,13 @@ fn evaluate(
     node: NodeId,
     report: Report,
     requires_checks: bool,
+    unresolved_children: Vec<AgentId>,
 ) -> (AttemptDirective, Audit) {
     let mut audit = Audit {
         node,
         observations: CompletionContext {
             unsettled_effects: observed.unknown,
+            unresolved_required_children: unresolved_children.into_iter().collect(),
             ..CompletionContext::default()
         },
         files: BTreeMap::new(),
@@ -394,6 +419,13 @@ fn report(blobs: &BlobStore, node: &ConversationNode) -> StoreResult<Option<Repo
     let NodePayload::Message(message) = &node.payload else {
         return Ok(None);
     };
+    if message
+        .content
+        .iter()
+        .any(|block| matches!(block, ContentBlock::ToolCall { .. }))
+    {
+        return Ok(None);
+    }
     let text = message
         .content
         .iter()

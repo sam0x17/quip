@@ -74,6 +74,11 @@ impl Supervisor {
                 return self.refresh_goal_wake().await.map_err(runtime_error);
             }
         };
+        if self.workspace_busy(&prepared) {
+            // A completing owner refreshes the deadline after shared writes.
+            self.goal_wake_at = None;
+            return Ok(());
+        }
         let blobs = self.blobs.clone();
         let lookup = record.clone();
         let claimed = self
@@ -81,8 +86,16 @@ impl Supervisor {
             .call(move |store| claim(store, &blobs, &lookup))
             .await;
         match claimed {
-            Ok(Some((run, prompt))) => {
-                self.spawn_execution(&run, prepared, Some((record.id, prompt)));
+            Ok(Some((run, prompt, trigger))) => {
+                let wake = match trigger {
+                    Some(trigger) => self
+                        .coordination
+                        .wake_prompt(&trigger)
+                        .await
+                        .map_err(runtime_error)?,
+                    None => None,
+                };
+                self.spawn_run(&run, prepared, Some((record.id, prompt)), wake, false);
             }
             Ok(None) => {}
             Err(
@@ -149,7 +162,18 @@ impl Supervisor {
         let blobs = self.blobs.clone();
         let (outcome, cancel) = self
             .journal
-            .call(move |store| control::apply(store, &blobs, &request))
+            .call(move |store| {
+                match store.get_agent(request.session_id) {
+                    Ok(_) => {
+                        return Err(StoreError::Invalid(
+                            "the parent assigns work to coordinated child chats".into(),
+                        ));
+                    }
+                    Err(StoreError::NotFound { .. }) => {}
+                    Err(error) => return Err(error),
+                }
+                control::apply(store, &blobs, &request)
+            })
             .await
             .map_err(store_error)?;
         if let Some(lease) = cancel
@@ -161,6 +185,7 @@ impl Supervisor {
             active.cancellation.cancel();
         }
         self.refresh_goal_wake().await.map_err(store_error)?;
+        self.notify_agent_scheduler();
         Ok(ServerResult::GoalCommand(outcome))
     }
 
@@ -173,9 +198,82 @@ impl Supervisor {
         self.refresh_goal_wake().await.map_err(runtime_error)
     }
 
-    async fn refresh_goal_wake(&mut self) -> StoreResult<()> {
+    pub(super) async fn refresh_goal_wake(&mut self) -> StoreResult<()> {
         self.goal_wake_at = self.journal.call(|store| store.next_goal_wake()).await?;
         Ok(())
+    }
+
+    pub(super) async fn wake_agent_goal(&mut self, session: SessionId) -> Result<bool> {
+        let blobs = self.blobs.clone();
+        let result = self
+            .journal
+            .call(move |store| {
+                let Some(record) = store.active_goal(session)? else {
+                    return Ok((false, false));
+                };
+                if record.checkpoint.attempt.is_some()
+                    || !matches!(
+                        record.checkpoint.status,
+                        GoalStatusKind::Waiting | GoalStatusKind::Running
+                    )
+                {
+                    return Ok((true, false));
+                }
+                let mut goal = read_goal(&blobs, &record)?;
+                let mail_ready = store.agent_wake_pending(session)?;
+                let children = store.goal_child_states(record.id)?;
+                let waiting = goal
+                    .work()
+                    .values()
+                    .find(|item| match item.availability {
+                        WorkAvailability::Waiting {
+                            reason: WaitReason::Child { session },
+                        } => {
+                            mail_ready
+                                || children
+                                    .iter()
+                                    .any(|&(id, state)| id == session && state.is_terminal())
+                        }
+                        WorkAvailability::Waiting {
+                            reason: WaitReason::UserAnswer { .. },
+                        } => mail_ready,
+                        _ => false,
+                    })
+                    .map(|item| (item.id, item.progress.clone()));
+                let Some((item, progress)) = waiting else {
+                    return Ok((true, false));
+                };
+                let now = crate::now_ms();
+                store.execute_goal_operation(
+                    &blobs,
+                    CommandId::new(),
+                    &(record.id, record.revision, "coordinated_wake"),
+                    now,
+                    |tx| {
+                        mutate(
+                            tx,
+                            &blobs,
+                            &record,
+                            &mut goal,
+                            Authority::Controller,
+                            GoalCommand::Observe {
+                                item,
+                                progress,
+                                availability: WorkAvailability::Ready,
+                            },
+                            now,
+                        )?;
+                        Ok(())
+                    },
+                )?;
+                Ok((true, true))
+            })
+            .await
+            .map_err(runtime_error)?;
+        if result.1 {
+            self.refresh_goal_wake().await.map_err(runtime_error)?;
+        }
+        Ok(result.0)
     }
 }
 
@@ -258,11 +356,13 @@ pub(crate) fn session_card_goal(
         .transpose()
 }
 
+type GoalClaim = (Run, String, Option<quip_store::AgentTurnTrigger>);
+
 fn claim(
     store: &mut Store,
     blobs: &BlobStore,
     previous: &GoalRecord,
-) -> StoreResult<Option<(Run, String)>> {
+) -> StoreResult<Option<GoalClaim>> {
     let id = previous.id;
     let now = crate::now_ms();
     let mut spawn = None;
@@ -283,6 +383,7 @@ fn claim(
                 .next_runnable(now)
                 .ok_or_else(|| StoreError::Conflict("goal is no longer runnable".into()))?;
             let session = tx.get_session(record.session_id)?;
+            let trigger = tx.take_agent_wake(session.id)?;
             let command = if let Some(run) = tx.active_run(session.id)? {
                 if !tx.goal_owns_run(record.id, run.id)? {
                     return Err(StoreError::Busy(
@@ -329,7 +430,18 @@ fn claim(
                 },
                 now,
             )?;
-            spawn = Some((run, prompt(&goal)));
+            let mut instruction = prompt(&goal);
+            let children = tx.goal_child_states(id)?;
+            if !children.is_empty() {
+                instruction.push_str("\n\nCurrent delegated work:");
+                for (child, state) in children {
+                    use std::fmt::Write;
+                    let _ = write!(instruction, "\n{child}: {state:?}");
+                }
+                instruction
+                    .push_str("\nInspect recorded child results with agent_result as needed.");
+            }
+            spawn = Some((run, instruction, trigger));
             Ok(())
         },
     )?;
@@ -465,6 +577,11 @@ fn publish(
         record.slot
     };
     let checkpoint = checkpoint(blobs, goal, slot, now)?;
+    if checkpoint.status == GoalStatusKind::Cancelled
+        && record.checkpoint.status != GoalStatusKind::Cancelled
+    {
+        tx.cancel_goal_children(record.id)?;
+    }
     let detail = write_json(blobs, GOAL_EVENT_MEDIA_TYPE, event)?;
     if reopen {
         tx.reopen_goal(record.id, record.revision, checkpoint, detail)

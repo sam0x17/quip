@@ -8,7 +8,7 @@ pub use mcp::{McpServerSettings, McpSettings};
 pub use store::SettingsStore;
 pub(crate) use store::{SettingsActivation, SetupSettings};
 
-use crate::ExecutionConfig;
+use crate::{AgentSettings, ExecutionConfig};
 use quip_models::EndpointConfig;
 use quip_types::{DaemonIdentity, TimestampMs};
 use serde::{Deserialize, Serialize};
@@ -63,6 +63,8 @@ pub struct Settings {
     pub external_editor: Option<String>,
     #[serde(default)]
     pub skills: SkillPreferences,
+    #[serde(default, skip_serializing_if = "AgentSettings::is_default")]
+    pub agents: AgentSettings,
     #[serde(default, skip_serializing_if = "ModelStorage::is_default")]
     pub model_storage: ModelStorage,
     #[serde(default, skip_serializing_if = "McpSettings::is_empty")]
@@ -90,6 +92,7 @@ impl Default for Settings {
             system_prompt: String::new(),
             external_editor: None,
             skills: SkillPreferences::default(),
+            agents: AgentSettings::default(),
             model_storage: ModelStorage::default(),
             mcp: McpSettings::default(),
             lightpanda: lightpanda_enabled_by_default(),
@@ -425,6 +428,11 @@ impl Settings {
         }
         self.model_storage.validate()?;
         self.mcp.validate()?;
+        if !self.agents.valid() {
+            return Err(SettingsError::Invalid(
+                "agent limits or permissions are inconsistent",
+            ));
+        }
         if let Some(path) = &self.lightpanda_executable
             && (!path.is_absolute()
                 || path.as_os_str().len() > 4096
@@ -569,6 +577,7 @@ impl Settings {
         replay_thinking: bool,
     ) {
         config.custom_system_prompt = self.system_prompt.clone();
+        config.agents = self.agents;
         config.request_options.replay_thinking = replay_thinking;
         config.policy.replay_thinking = replay_thinking;
         config.skill_settings = quip_tools::skills::SkillSettings {

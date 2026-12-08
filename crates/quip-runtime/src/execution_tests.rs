@@ -148,7 +148,8 @@ impl Fixture {
         run
     }
 
-    fn install_waiting_actor(&mut self, lease: RunLease) {
+    fn install_waiting_actor(&mut self, run: &Run) {
+        let lease = run.lease();
         let cancellation = Cancellation::new();
         let token = cancellation.clone();
         let journal = self.journal.clone();
@@ -168,6 +169,11 @@ impl Fixture {
             lease.run_id,
             ActiveRun {
                 goal: None,
+                session_id: run.session_id,
+                branch_id: run.branch_id,
+                directory: PathBuf::new(),
+                shared_writer: false,
+                coordinated_turn: false,
                 lease,
                 cancellation,
                 task: task.id(),
@@ -214,6 +220,11 @@ async fn resume_waits_for_the_previous_actor_to_return_and_be_reaped() {
             run.id,
             ActiveRun {
                 goal: None,
+                session_id: run.session_id,
+                branch_id: run.branch_id,
+                directory: PathBuf::new(),
+                shared_writer: false,
+                coordinated_turn: false,
                 lease,
                 cancellation: Cancellation::new(),
                 task: task.id(),
@@ -279,7 +290,7 @@ async fn stale_success_and_failure_cannot_retire_or_fence_a_new_epoch() {
         else {
             panic!("resume did not return a run");
         };
-        fixture.install_waiting_actor(resumed.lease());
+        fixture.install_waiting_actor(&resumed);
         let before = fixture
             .journal
             .call(|store| store.last_event_sequence())
@@ -326,6 +337,11 @@ async fn failed_fallback_write_retains_ownership_until_a_fence_is_persisted() {
             run.id,
             ActiveRun {
                 goal: None,
+                session_id: run.session_id,
+                branch_id: run.branch_id,
+                directory: PathBuf::new(),
+                shared_writer: false,
+                coordinated_turn: false,
                 lease,
                 cancellation: Cancellation::new(),
                 task: task.id(),
@@ -397,6 +413,11 @@ async fn forced_stop_persists_every_pause_before_signalling_any_executor() {
             lease.run_id,
             ActiveRun {
                 goal: None,
+                session_id: run.session_id,
+                branch_id: run.branch_id,
+                directory: PathBuf::new(),
+                shared_writer: false,
+                coordinated_turn: false,
                 lease,
                 cancellation,
                 task: task.id(),
@@ -475,7 +496,7 @@ async fn forced_stop_storage_failure_keeps_admission_closed_without_cancelling()
     use crate::lifecycle::{Lifecycle, LifecycleControl};
     let mut fixture = Fixture::new().await;
     let run = fixture.begin().await;
-    fixture.install_waiting_actor(run.lease());
+    fixture.install_waiting_actor(&run);
     let mut lifecycle = Lifecycle::new(DaemonIdentity {
         instance_id: CommandId::new(),
         pid: std::process::id(),

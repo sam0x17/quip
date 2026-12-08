@@ -2,6 +2,7 @@ pub mod browser;
 mod common;
 mod files;
 mod gate;
+mod git;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 mod search;
@@ -10,6 +11,7 @@ mod shell;
 pub(crate) use common::*;
 pub(crate) use gate::encode_exec_gate;
 pub use gate::{MAX_EXEC_GATE_BYTES, exec_shell_gate};
+pub use git::{GitIntegrateArgs, GitWorktree, GitWorktreeArgs, GitWorktreeResult};
 
 use crate::{ToolError, ToolResult};
 use quip_types::{BlobRef, ProcessIdentity, ToolDefinition};
@@ -123,6 +125,7 @@ impl ToolContext {
 #[derive(Default)]
 pub struct NativeTools {
     file_mutations: Mutex<()>,
+    git_mutations: tokio::sync::Mutex<()>,
 }
 
 impl NativeTools {

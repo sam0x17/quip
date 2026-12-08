@@ -2,7 +2,9 @@
 //! to dispatch an effect; a historical receipt never launches it again.
 
 mod browser;
+mod coordinated;
 mod journal;
+mod mail;
 mod model;
 mod output;
 mod preview;
@@ -12,6 +14,10 @@ mod tools;
 pub use browser::{
     ExternalToolFuture, ExternalToolFuture as BrowserFuture, ExternalTools,
     ExternalTools as BrowserTools,
+};
+pub use coordinated::{
+    AgentFollowUpArgs, AgentListArgs, AgentTargetArgs, CoordinatedCall, CoordinatedFuture,
+    CoordinatedResult, CoordinatedTools,
 };
 use model::{fixed_costs, has_partial, is_capacity};
 use preview::Progress;
@@ -68,6 +74,13 @@ pub trait Journal: Send + Sync {
         after: Option<ToolInvocationId>,
         limit: u32,
     ) -> JournalFuture<'_, Vec<ToolInvocation>>;
+    fn pending_agent_context(
+        &self,
+        _id: SessionId,
+        _limit: u32,
+    ) -> JournalFuture<'_, (MailboxCursor, Vec<AgentInboxItem>)> {
+        Box::pin(async { Ok((MailboxCursor::default(), Vec::new())) })
+    }
 }
 
 /// Lets the engine track work from the moment an executor enters its inference
@@ -114,6 +127,8 @@ pub struct Executor {
     pub skill_catalog: Option<Arc<quip_tools::skills::SkillCatalog>>,
     pub browser: Option<Arc<dyn BrowserTools>>,
     pub mcp: Option<Arc<dyn ExternalTools>>,
+    pub permissions: Option<AgentPermissions>,
+    pub coordinated: Option<Arc<dyn CoordinatedTools>>,
 }
 
 struct LoadedContext {
@@ -186,6 +201,7 @@ impl Executor {
         }
         let mut system_initialized = false;
         let mut skills_refreshed = false;
+        let mut mail_staged = false;
         loop {
             if cancellation.is_cancelled() {
                 return self.pause(lease, "turn cancelled").await;
@@ -245,6 +261,7 @@ impl Executor {
                 if let Err(error) = self.skill_index_patch(&loaded.projection, &mut patch) {
                     return self.block(lease, error.to_string()).await;
                 }
+                self.tool_scope_patch(&loaded.projection, &mut patch);
                 system_initialized = true;
                 if patch != SystemPatch::default() {
                     self.append(lease, &loaded.branch, NodePayload::SystemPatch(patch))
@@ -257,7 +274,7 @@ impl Executor {
                 Err(reason) => return self.block(lease, reason).await,
             };
             let prior_tools = self.inspect_tools(run.id, &pending).await?;
-            if let Some(reason) = prior_tools.1 {
+            if let Some(reason) = prior_tools.blocker {
                 return self.block(lease, reason).await;
             }
             if !pending.is_empty() {
@@ -272,7 +289,7 @@ impl Executor {
                             lease,
                             &mut loaded.branch,
                             (call_id.clone(), name, arguments),
-                            prior_tools.0.get(&call_id),
+                            prior_tools.pending.get(&call_id),
                             cancellation.clone(),
                             progress,
                         )
@@ -282,6 +299,9 @@ impl Executor {
                     }
                 }
                 continue;
+            }
+            if prior_tools.waiting {
+                return self.complete(lease).await;
             }
             if !loaded.projection.issues.is_empty() {
                 return self
@@ -300,6 +320,12 @@ impl Executor {
                 self.append(lease, &loaded.branch, NodePayload::SystemPatch(patch))
                     .await?;
                 continue;
+            }
+            if !mail_staged {
+                mail_staged = true;
+                if self.stage_pending_mail(lease, &loaded.branch).await? {
+                    continue;
+                }
             }
             progress.phase(TurnPhase::WaitingForModel);
             let inference_lease = match self
@@ -547,19 +573,9 @@ impl Executor {
                     }
                     self.append(lease, &loaded.branch, NodePayload::Message(message))
                         .await?;
+                    mail_staged = false;
                     if !has_tools {
-                        let finished = self.transition(lease, RunState::Completed, None).await?;
-                        return match finished.state {
-                            RunState::Completed => Ok(TurnOutcome::Completed),
-                            RunState::Paused => Ok(TurnOutcome::Paused {
-                                reason: finished
-                                    .reason
-                                    .unwrap_or_else(|| "user requested pause".into()),
-                            }),
-                            _ => Err(ExecutorError::Invariant(
-                                "completion returned an unexpected run state".into(),
-                            )),
-                        };
+                        return self.complete(lease).await;
                     }
                 }
                 Generation::Interrupted { partial, error } => {
@@ -572,6 +588,21 @@ impl Executor {
                     };
                 }
             }
+        }
+    }
+
+    async fn complete(&self, lease: RunLease) -> Result<TurnOutcome, ExecutorError> {
+        let finished = self.transition(lease, RunState::Completed, None).await?;
+        match finished.state {
+            RunState::Completed => Ok(TurnOutcome::Completed),
+            RunState::Paused => Ok(TurnOutcome::Paused {
+                reason: finished
+                    .reason
+                    .unwrap_or_else(|| "user requested pause".into()),
+            }),
+            _ => Err(ExecutorError::Invariant(
+                "completion returned an unexpected run state".into(),
+            )),
         }
     }
 

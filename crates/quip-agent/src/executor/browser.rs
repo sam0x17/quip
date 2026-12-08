@@ -38,7 +38,9 @@ impl Executor {
         cancellation: &Cancellation,
     ) -> Option<SystemPatch> {
         let mut definitions = Vec::new();
-        if let Some(browser) = &self.browser {
+        if let Some(browser) = &self.browser
+            && self.tool_permitted(LIGHTPANDA_TOOL_PREFIX)
+        {
             definitions.extend(browser.definitions(cancellation).await);
         }
         if let Some(mcp) = &self.mcp {

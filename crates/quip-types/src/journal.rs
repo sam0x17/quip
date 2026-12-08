@@ -222,6 +222,8 @@ pub struct JournalEvent {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Event {
+    AgentChanged(Box<AgentRecord>),
+    AgentMailLinked(AgentMailContext),
     GoalChanged(GoalRevision),
     SessionCreated(Session),
     SessionRenamed {

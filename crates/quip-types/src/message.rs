@@ -181,6 +181,10 @@ pub enum NodePayload {
         content: Vec<ContentBlock>,
         display: bool,
     },
+    /// One delivered mailbox prefix captured by its recipient's turn.
+    AgentMail {
+        items: Vec<crate::AgentInboxItem>,
+    },
     ImportedMetadata(ImportedMetadata),
     /// Unknown imported entries are preserved; the importer decides if execution is safe.
     ImportedOpaque {

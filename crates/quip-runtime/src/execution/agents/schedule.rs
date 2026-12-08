@@ -1,0 +1,428 @@
+//! Child admission, terminal settlement, and executor recovery.
+
+use super::*;
+use quip_store::{AgentTurnClaim, AgentTurnTrigger};
+
+impl Supervisor {
+    pub(in crate::execution) fn notify_agent_scheduler(&self) {
+        self.coordination.signal();
+    }
+
+    pub(in crate::execution) fn workspace_busy(&self, prepared: &PreparedExecution) -> bool {
+        let directory = &prepared.tool_context.cwd;
+        let shared_writer = prepared.child.as_ref().is_some_and(|child| {
+            matches!(child.workspace, AgentWorkspace::Shared)
+                && child.permissions.files == AgentFileAccess::ReadWrite
+        });
+        self.active.values().any(|active| {
+            (shared_writer || active.shared_writer)
+                && (active.directory.starts_with(directory)
+                    || directory.starts_with(&active.directory))
+        })
+    }
+
+    pub(crate) async fn recover_agents(&mut self) -> Result<()> {
+        let mut after = None;
+        loop {
+            let page = self
+                .journal
+                .call(move |store| store.unfinished_agent_turns(after, PAGE))
+                .await
+                .map_err(runtime_error)?;
+            if page.is_empty() {
+                break;
+            }
+            for claim in page {
+                after = Some(claim.run.id);
+                self.finish_agent_turn(claim.run.id, true).await?;
+            }
+        }
+        self.notify_agent_scheduler();
+        Ok(())
+    }
+
+    pub(crate) async fn schedule_agents(&mut self) -> Result<()> {
+        self.stop_ineligible_children().await?;
+        let mut after = None;
+        loop {
+            let page = self
+                .journal
+                .call(move |store| store.agent_candidates(after, PAGE))
+                .await
+                .map_err(runtime_error)?;
+            if page.is_empty() {
+                break;
+            }
+            for id in page {
+                after = Some(id);
+                if self.wake_agent_goal(id).await? {
+                    continue;
+                }
+                if self.active.len() >= self.config.max_active_runs
+                    || self.active.values().any(|run| run.session_id == id)
+                {
+                    continue;
+                }
+                let session = self.journal.get_session(id).await.map_err(runtime_error)?;
+                let child = self
+                    .coordination
+                    .registered(id)
+                    .await
+                    .map_err(runtime_error)?;
+                let mut prepared = match self.prepare_execution(session) {
+                    Ok(prepared) => prepared,
+                    Err(error) => {
+                        if let Some(child) =
+                            child.filter(|child| child.state == AgentState::Pending)
+                        {
+                            self.coordination
+                                .apply(
+                                    AgentActor::Controller,
+                                    child_update(
+                                        &child,
+                                        AgentState::Failed,
+                                        Some(error.message),
+                                        None,
+                                    ),
+                                )
+                                .await
+                                .map_err(runtime_error)?;
+                        }
+                        continue;
+                    }
+                };
+                prepared.child = child;
+                if self.workspace_busy(&prepared) {
+                    continue;
+                }
+                let model = self.coordination.policy.model.clone();
+                match self
+                    .journal
+                    .call(move |store| store.claim_agent_turn(id, &model, crate::now_ms()))
+                    .await
+                {
+                    Ok(Some(claim)) => {
+                        let prompt = self.agent_wake_prompt(&claim).await?;
+                        prepared.child = claim.agent;
+                        self.spawn_run(&claim.run, prepared, None, prompt, true);
+                    }
+                    Ok(None) | Err(StoreError::Conflict(_) | StoreError::Busy(_)) => {}
+                    Err(error) => return Err(runtime_error(error)),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn agent_wake_prompt(&self, claim: &AgentTurnClaim) -> Result<Option<String>> {
+        self.coordination
+            .wake_prompt(&claim.trigger)
+            .await
+            .map_err(runtime_error)
+    }
+
+    async fn stop_ineligible_children(&self) -> Result<()> {
+        for active in self.active.values() {
+            if !active.coordinated_turn || active.cancellation.is_cancelled() {
+                continue;
+            }
+            let id = active.session_id;
+            let branch = active.branch_id;
+            let lease = active.lease;
+            let cancel = self
+                .journal
+                .call(move |store| {
+                    if !store.agent_turn_permitted(id, branch)? {
+                        let run = store.get_run(lease.run_id)?;
+                        if matches!(run.state, RunState::Running | RunState::Waiting)
+                            && run.lease() == lease
+                        {
+                            store.execute(
+                                &CommandRequest::new(Command::RequestRunPause { lease }),
+                                crate::now_ms(),
+                            )?;
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                })
+                .await
+                .map_err(runtime_error)?;
+            if cancel {
+                active.cancellation.cancel();
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::execution) async fn finish_agent_turn(
+        &self,
+        run_id: RunId,
+        recover: bool,
+    ) -> Result<()> {
+        let coordination = &self.coordination;
+        let policy = coordination.policy.clone();
+        let blobs = self.blobs.clone();
+        let git_result = self.inspect_agent_result(run_id).await?;
+        self.journal
+            .call(move |store| {
+                let Some(claim) = store.agent_turn(run_id)? else {
+                    return Ok(());
+                };
+                let AgentTurnClaim { run, agent, .. } = claim;
+                let now = crate::now_ms();
+                let unknown = store.session_has_unknown_tool_effects(run.session_id)?;
+                if agent
+                    .as_ref()
+                    .is_some_and(|child| child.state == AgentState::Cancelled)
+                    && !run.state.is_terminal()
+                {
+                    store.execute(
+                        &CommandRequest::new(Command::SetRunState {
+                            lease: run.lease(),
+                            state: RunState::Cancelled,
+                            reason: Some("child assignment was cancelled".into()),
+                        }),
+                        now,
+                    )?;
+                    return store.settle_agent_turn(run_id);
+                }
+                if !unknown && !run.pause_requested {
+                    let parent_ready = match &agent {
+                        Some(agent) if agent.state == AgentState::Running => {
+                            store.agent_parent_ready(agent)?
+                        }
+                        _ => true,
+                    };
+                    if run.state == RunState::Interrupted && (recover || !parent_ready) {
+                        return Ok(());
+                    }
+                    if run.state == RunState::Paused && recover {
+                        store.execute(
+                            &CommandRequest::new(Command::SetRunState {
+                                lease: run.lease(),
+                                state: RunState::Interrupted,
+                                reason: Some("daemon stopped during coordinated work".into()),
+                            }),
+                            now,
+                        )?;
+                        return Ok(());
+                    }
+                }
+                if let Some(child) = agent.filter(|child| child.state == AgentState::Running) {
+                    let (state, reason, result) = match run.state {
+                        RunState::Completed
+                            if store.agent_wait(run.session_id)?.is_some()
+                                || store.agent_wake_pending(run.session_id)? =>
+                        {
+                            (AgentState::Waiting, None, None)
+                        }
+                        RunState::Completed if store.has_pending_agent_children(child.id)? => (
+                            AgentState::Waiting,
+                            Some("awaiting delegated work".into()),
+                            None,
+                        ),
+                        RunState::Completed => match child_result(store, &run)? {
+                            Some(mut result) => {
+                                match git_result {
+                                    Ok(Some(git)) => {
+                                        result.commit = Some(git.commit);
+                                        result.diff = git.diff;
+                                        result.changed_paths = git.changed_paths;
+                                        result.unresolved = git.unresolved;
+                                    }
+                                    Ok(None) => {}
+                                    Err(reason) => result.unresolved.push(format!(
+                                        "Worktree inspection failed: {}",
+                                        reason.chars().take(512).collect::<String>()
+                                    )),
+                                }
+                                (AgentState::Complete, None, Some(result))
+                            }
+                            None => (
+                                AgentState::Failed,
+                                Some("child turn finished without a report".into()),
+                                None,
+                            ),
+                        },
+                        RunState::Cancelled => (AgentState::Cancelled, run.reason.clone(), None),
+                        RunState::Paused => (AgentState::Paused, run.reason.clone(), None),
+                        RunState::Interrupted | RunState::Blocked => {
+                            let state = if unknown {
+                                AgentState::Paused
+                            } else {
+                                AgentState::Failed
+                            };
+                            (state, run.reason.clone(), None)
+                        }
+                        RunState::Running | RunState::Waiting => {
+                            return Err(StoreError::Busy(
+                                "coordinated run still owns execution".into(),
+                            ));
+                        }
+                    };
+                    let update = child_update(&child, state, reason, result);
+                    store.execute_agent(&update, AgentActor::Controller, &policy, &blobs, now)?;
+                }
+                store.settle_agent_turn(run_id)
+            })
+            .await
+            .map_err(runtime_error)
+    }
+    async fn inspect_agent_result(
+        &self,
+        run_id: RunId,
+    ) -> Result<std::result::Result<Option<quip_tools::GitWorktreeResult>, String>> {
+        let report = self
+            .journal
+            .call(move |store| {
+                let Some(AgentTurnClaim {
+                    run,
+                    agent: Some(child),
+                    ..
+                }) = store.agent_turn(run_id)?
+                else {
+                    return Ok(None);
+                };
+                if child.state != AgentState::Running
+                    || run.state != RunState::Completed
+                    || !matches!(child.workspace, AgentWorkspace::Worktree { .. })
+                    || store.agent_wait(run.session_id)?.is_some()
+                    || store.agent_wake_pending(run.session_id)?
+                    || store.has_pending_agent_children(child.id)?
+                {
+                    return Ok(None);
+                }
+                Ok(Some((store.get_session(run.session_id)?, child.workspace)))
+            })
+            .await
+            .map_err(runtime_error)?;
+        let Some((session, workspace)) = report else {
+            return Ok(Ok(None));
+        };
+        let prepared = match self.prepare_execution(session) {
+            Ok(prepared) => prepared,
+            Err(error) => return Ok(Err(error.message)),
+        };
+        let git = self
+            .coordination
+            .workspaces
+            .inspect(&workspace, &prepared.tool_context, Cancellation::new())
+            .await;
+        Ok(git.map_err(|error| error.to_string()))
+    }
+}
+
+impl Coordination {
+    pub(in crate::execution) async fn wake_prompt(
+        &self,
+        trigger: &AgentTurnTrigger,
+    ) -> quip_store::Result<Option<String>> {
+        if matches!(trigger, AgentTurnTrigger::ChildrenSettled) {
+            return Ok(Some("The delegated agents have reached terminal states. Inspect their results with agent_result before closing your assignment.".into()));
+        }
+        let AgentTurnTrigger::WaitResolved {
+            wait: AgentWait::Child { agent_id },
+        } = *trigger
+        else {
+            return Ok(None);
+        };
+        let agent = self
+            .journal
+            .call(move |store| store.get_agent(agent_id))
+            .await?;
+        Ok(Some(format!(
+            "The awaited child {} is now {:?}. Use agent_result to inspect its recorded outcome and decide the next step.",
+            agent.id, agent.state
+        )))
+    }
+}
+
+fn child_update(
+    child: &AgentRecord,
+    state: AgentState,
+    reason: Option<String>,
+    result: Option<AgentResult>,
+) -> AgentRequest {
+    AgentRequest {
+        id: CommandId::new(),
+        command: AgentCommand::Update {
+            id: child.id,
+            expected_revision: child.revision,
+            state,
+            reason: reason.map(|reason| reason.chars().take(1024).collect()),
+            result: result.map(Box::new),
+        },
+    }
+}
+
+fn child_result(store: &Store, run: &Run) -> quip_store::Result<Option<AgentResult>> {
+    let result = store.read_branch(run.branch_id, None, 1)?;
+    let Some(NodePayload::Message(message)) = result.last().map(|node| &node.payload) else {
+        return Ok(None);
+    };
+    if message.role != Role::Assistant
+        || message
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::ToolCall { .. }))
+    {
+        return Ok(None);
+    }
+    let summary = message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            ContentBlock::TextBlob { preview, .. } => Some(preview.as_str()),
+            _ => None,
+        })
+        .flat_map(|text| text.chars().chain(std::iter::once('\n')))
+        .take(8 * 1024)
+        .collect::<String>();
+    if summary.trim().is_empty() {
+        return Ok(None);
+    }
+    let mut checks = Vec::new();
+    let mut cursor = None;
+    while checks.len() < 64 {
+        let tools = store.list_run_tools(run.id, cursor, PAGE)?;
+        if tools.is_empty() {
+            break;
+        }
+        cursor = tools.last().map(|tool| tool.id);
+        checks.extend(
+            tools
+                .iter()
+                .filter_map(|tool| {
+                    let outcome = tool
+                        .outcome
+                        .as_ref()
+                        .filter(|_| tool.name == "bash" && tool.state == ToolState::Settled)?;
+                    let command = tool.arguments.get("command")?.as_str()?;
+                    let exit_code = outcome
+                        .structured_content
+                        .get("exit_code")
+                        .and_then(|value| value.as_i64())
+                        .and_then(|code| i32::try_from(code).ok());
+                    Some(AgentCheck {
+                        command: command.chars().take(1024).collect(),
+                        exit_code,
+                    })
+                })
+                .take(64 - checks.len()),
+        );
+    }
+    Ok(Some(AgentResult {
+        summary: summary.trim().into(),
+        commit: None,
+        diff: None,
+        checks,
+        changed_paths: Vec::new(),
+        unresolved: Vec::new(),
+    }))
+}
+
+fn runtime_error(error: StoreError) -> RuntimeError {
+    RuntimeError::State(error.to_string())
+}

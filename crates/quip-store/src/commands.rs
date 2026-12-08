@@ -168,6 +168,9 @@ fn apply_with_waiting(
             } else {
                 None
             };
+            if let NodePayload::AgentMail { items } = payload {
+                agents::validate_mail_context(c, *session_id, items, consumption)?;
+            }
             let node = ConversationNode {
                 id: *id,
                 session_id: *session_id,
@@ -458,6 +461,7 @@ fn apply_with_waiting(
                 ));
             }
             let chat = writable_session(c, run.session_id)?;
+            agents::require_execution(c, run.session_id, run.branch_id)?;
             goals::require_settled_attempt(c, run.session_id)?;
             if chat.active_branch != run.branch_id {
                 return Err(StoreError::Conflict(
@@ -489,6 +493,7 @@ fn apply_with_waiting(
             effect,
         } => {
             let run = executing_run(c, *lease, false)?;
+            agents::require_execution(c, run.session_id, run.branch_id)?;
             if run.pause_requested {
                 return Err(StoreError::Conflict(
                     "run has a pending user pause request".into(),
@@ -529,7 +534,9 @@ fn apply_with_waiting(
             Ok(CommandResult::Tool(tool))
         }
         Command::StartTool { lease, id } => {
-            if executing_run(c, *lease, false)?.pause_requested {
+            let run = executing_run(c, *lease, false)?;
+            agents::require_execution(c, run.session_id, run.branch_id)?;
+            if run.pause_requested {
                 return Err(StoreError::Conflict(
                     "run has a pending user pause request".into(),
                 ));
@@ -678,68 +685,13 @@ fn apply_with_waiting(
             Ok(CommandResult::Tool(tool))
         }
         Command::SendMail { mail, lease } => {
-            let sender = writable_session(c, mail.from)?;
-            let recipient = writable_session(c, mail.to)?;
+            if agents::typed_mail_required(c, mail.from, mail.to)? {
+                return Err(StoreError::Invalid(
+                    "coordinated agent mail needs a typed agent command".into(),
+                ));
+            }
             actor(c, mail.from, *lease, true, None)?;
-            if sender.root_id != recipient.root_id {
-                return Err(StoreError::Invalid(
-                    "agent mail requires sessions in the same root tree".into(),
-                ));
-            }
-            if mail.body.trim().is_empty()
-                || mail.body.len() > 65_536
-                || mail.attachments.len() > 32
-            {
-                return Err(StoreError::Invalid(
-                    "mail needs a nonempty body of at most 64KiB and at most 32 attachments".into(),
-                ));
-            }
-            let existing: Option<String> = c
-                .query_row(
-                    "SELECT record FROM mail WHERE id = ?1",
-                    [mail.id.to_string()],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if let Some(existing) = existing {
-                let existing: MailItem = serde_json::from_str(&existing)?;
-                if existing.mail != *mail {
-                    return Err(StoreError::Conflict(
-                        "mail ID was already used with different content".into(),
-                    ));
-                }
-                emit(c, mail.to, Event::MailAccepted(existing.clone()), now)?;
-                return Ok(CommandResult::Mail(existing));
-            }
-            if let Some(reply_to) = mail.reply_to {
-                let original: MailItem = record(
-                    c,
-                    "SELECT record FROM mail WHERE id = ?1",
-                    reply_to.to_string(),
-                    "mail",
-                )?;
-                let participants_match = (original.mail.from == mail.from
-                    && original.mail.to == mail.to)
-                    || (original.mail.from == mail.to && original.mail.to == mail.from);
-                if !participants_match {
-                    return Err(StoreError::Invalid(
-                        "reply must stay between the original participants".into(),
-                    ));
-                }
-            }
-            let cursor = mailbox(c, mail.to)?;
-            let item = MailItem {
-                sequence: increment(cursor.accepted)?,
-                mail: mail.clone(),
-            };
-            c.execute("INSERT INTO mail(id,recipient,sender,sequence,reply_to,record) VALUES (?1,?2,?3,?4,?5,?6)",
-                params![mail.id.to_string(), mail.to.to_string(), mail.from.to_string(), sql_integer(item.sequence)?, mail.reply_to.map(|v|v.to_string()), json(&item)?])?;
-            c.execute(
-                "UPDATE mailbox_cursors SET accepted = ?1 WHERE session_id = ?2",
-                params![sql_integer(item.sequence)?, mail.to.to_string()],
-            )?;
-            emit(c, mail.to, Event::MailAccepted(item.clone()), now)?;
-            Ok(CommandResult::Mail(item))
+            Ok(CommandResult::Mail(accept_mail(c, mail, now)?))
         }
         Command::MarkMailDelivered {
             session_id,
@@ -769,7 +721,76 @@ fn apply_with_waiting(
     }
 }
 
-fn begin_run(
+pub(super) fn accept_mail(c: &Connection, mail: &AgentMail, now: TimestampMs) -> Result<MailItem> {
+    let sender = writable_session(c, mail.from)?;
+    let recipient = writable_session(c, mail.to)?;
+    if sender.root_id != recipient.root_id {
+        return Err(StoreError::Invalid(
+            "agent mail requires sessions in the same root tree".into(),
+        ));
+    }
+    if mail.body.trim().is_empty() || mail.body.len() > 65_536 || mail.attachments.len() > 32 {
+        return Err(StoreError::Invalid(
+            "mail needs a nonempty body of at most 64KiB and at most 32 attachments".into(),
+        ));
+    }
+    let existing: Option<String> = c
+        .query_row(
+            "SELECT record FROM mail WHERE id = ?1",
+            [mail.id.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(existing) = existing {
+        let existing: MailItem = serde_json::from_str(&existing)?;
+        if existing.mail != *mail {
+            return Err(StoreError::Conflict(
+                "mail ID was already used with different content".into(),
+            ));
+        }
+        emit(c, mail.to, Event::MailAccepted(existing.clone()), now)?;
+        return Ok(existing);
+    }
+    if let Some(reply_to) = mail.reply_to {
+        let original: MailItem = record(
+            c,
+            "SELECT record FROM mail WHERE id = ?1",
+            reply_to.to_string(),
+            "mail",
+        )?;
+        let participants_match = (original.mail.from == mail.from && original.mail.to == mail.to)
+            || (original.mail.from == mail.to && original.mail.to == mail.from);
+        if !participants_match {
+            return Err(StoreError::Invalid(
+                "reply must stay between the original participants".into(),
+            ));
+        }
+    }
+    let cursor = mailbox(c, mail.to)?;
+    let item = MailItem {
+        sequence: increment(cursor.accepted)?,
+        mail: mail.clone(),
+    };
+    c.execute(
+        "INSERT INTO mail(id,recipient,sender,sequence,reply_to,record) VALUES (?1,?2,?3,?4,?5,?6)",
+        params![
+            mail.id.to_string(),
+            mail.to.to_string(),
+            mail.from.to_string(),
+            sql_integer(item.sequence)?,
+            mail.reply_to.map(|v| v.to_string()),
+            json(&item)?
+        ],
+    )?;
+    c.execute(
+        "UPDATE mailbox_cursors SET accepted = ?1 WHERE session_id = ?2",
+        params![sql_integer(item.sequence)?, mail.to.to_string()],
+    )?;
+    emit(c, mail.to, Event::MailAccepted(item.clone()), now)?;
+    Ok(item)
+}
+
+pub(super) fn begin_run(
     c: &Connection,
     id: RunId,
     session_id: SessionId,
@@ -778,6 +799,7 @@ fn begin_run(
     append_user_message: bool,
 ) -> Result<Run> {
     let session = writable_session(c, session_id)?;
+    agents::require_execution(c, session_id, branch_id)?;
     let branch = own_branch(c, session_id, branch_id)?;
     let imported = pi_import::require_executable(c, &session, &branch)?;
     if imported && !append_user_message {
@@ -1008,7 +1030,7 @@ fn matching_run(c: &Connection, lease: RunLease) -> Result<Run> {
     }
     Ok(run)
 }
-fn executing_run(c: &Connection, lease: RunLease, allow_waiting: bool) -> Result<Run> {
+pub(super) fn executing_run(c: &Connection, lease: RunLease, allow_waiting: bool) -> Result<Run> {
     let run = matching_run(c, lease)?;
     if run.state != RunState::Running && !(allow_waiting && run.state == RunState::Waiting) {
         return Err(StoreError::Conflict(

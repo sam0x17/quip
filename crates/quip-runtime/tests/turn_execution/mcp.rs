@@ -249,3 +249,43 @@ async fn lost_mcp_result_requires_reconciliation_without_repeating_the_call() {
     provider.finish().await;
     daemon.stop().await;
 }
+
+#[tokio::test]
+async fn restricted_chat_never_starts_an_enabled_external_server() {
+    let fixture = Fixture::new();
+    initialize(&fixture);
+    let (provider, endpoint) = listener().await;
+    let provider = ProviderTask(Some(tokio::spawn(async move {
+        let (mut stream, first) = request(&provider).await;
+        assert!(!has_tool(&first));
+        reply(&mut stream, &tool("refused", NOTE_TOOL, json!({}))).await;
+        let (mut stream, second) = request(&provider).await;
+        assert!(model_saw(&second, "exceeds this agent's permissions"));
+        reply(
+            &mut stream,
+            &(delta(json!({"content":"Done."}), json!("stop")) + "data: [DONE]\n\n"),
+        )
+        .await;
+        vec![first, second]
+    })));
+    let mut config = ExecutionConfig::qwen(
+        &endpoint,
+        "fixture-qwen",
+        std::env::current_exe().unwrap(),
+        65_536,
+        4096,
+    )
+    .unwrap();
+    config.agents.permissions.shell = false;
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let session = chat(&fixture, &mut client, "restricted").await;
+    let run = start_turn(&mut client, &session).await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    provider.finish().await;
+    assert!(!fixture.cwd.join("process-ids").exists());
+    assert_eq!(statuses(&mut client).await[0].connected_sessions, 0);
+    daemon.stop().await;
+}

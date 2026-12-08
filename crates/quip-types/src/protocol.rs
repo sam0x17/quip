@@ -47,6 +47,8 @@ pub struct SessionCard {
     /// The active goal, or the most recently updated historical goal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<GoalCard>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentCard>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,6 +122,20 @@ pub enum ClientAction {
     ListGoals {
         session_id: SessionId,
         after: Option<GoalId>,
+        limit: u32,
+    },
+    AgentCommand(Box<AgentControlRequest>),
+    GetAgent {
+        agent_id: AgentId,
+    },
+    ListAgents {
+        parent_id: SessionId,
+        after: Option<AgentId>,
+        limit: u32,
+    },
+    ReadAgentInbox {
+        session_id: SessionId,
+        after: MailSequence,
         limit: u32,
     },
     ListSessions {
@@ -220,6 +236,11 @@ pub enum ServerResult {
     GoalCommand(GoalOperationOutcome),
     Goal(Option<Box<GoalView>>),
     Goals(Vec<GoalRecord>),
+    AgentCommand(Box<AgentOutcome>),
+    AgentWorkspace(Box<ToolOutcome>),
+    Agent(Box<AgentRecord>),
+    Agents(Vec<AgentRecord>),
+    AgentInbox(Vec<AgentInboxItem>),
     Sessions(Vec<Session>),
     BlobChunk {
         reference: BlobRef,

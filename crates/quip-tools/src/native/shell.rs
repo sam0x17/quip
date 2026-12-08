@@ -228,10 +228,6 @@ pub(crate) async fn bash(
 ) -> Result<ToolResult, ToolError> {
     check_cancelled(&cancellation)?;
     let timeout = timeout_duration(args.timeout, context.limits.max_execution_time)?;
-    let started = Instant::now();
-    let deadline = started
-        .checked_add(timeout)
-        .ok_or_else(|| ToolError::Invalid("shell timeout is too large".into()))?;
     if args.command.contains('\0') || args.command.len() > 1024 * 1024 {
         return Err(ToolError::Invalid(
             "shell command contains NUL or exceeds 1 MiB".into(),
@@ -242,6 +238,21 @@ pub(crate) async fn bash(
             "shell must be an existing absolute executable path".into(),
         ));
     }
+    let frame = super::encode_exec_gate(&context.shell, &args.command)?;
+    execute_gated(frame, context, cancellation, timeout).await
+}
+
+pub(super) async fn execute_gated(
+    gate_payload: Vec<u8>,
+    context: &ToolContext,
+    cancellation: Cancellation,
+    timeout: Duration,
+) -> Result<ToolResult, ToolError> {
+    check_cancelled(&cancellation)?;
+    let started = Instant::now();
+    let deadline = started
+        .checked_add(timeout)
+        .ok_or_else(|| ToolError::Invalid("execution timeout is too large".into()))?;
     validate_environment(context)?;
     let cwd = std::fs::canonicalize(&context.cwd)?;
     if !context.exec_helper.is_absolute() || !context.exec_helper.is_file() {
@@ -249,7 +260,6 @@ pub(crate) async fn bash(
             "execution helper must be an existing absolute executable path".into(),
         ));
     }
-    let gate_payload = super::encode_exec_gate(&context.shell, &args.command)?;
     let mut capture = OutputCapture::new(&context.limits, DisplayMode::Tail)?;
     let child = Command::new(&context.exec_helper)
         .arg("__exec-gate")

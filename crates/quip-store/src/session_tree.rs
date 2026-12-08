@@ -638,6 +638,15 @@ fn preview(node: ConversationNode, on_active_path: bool, tool: Option<String>) -
         NodePayload::BranchSummary { summary, .. } => {
             (TreeEntryKind::BranchSummary, shorten(&summary))
         }
+        NodePayload::AgentMail { items } => {
+            let count = items.len();
+            let preview = if count == 1 {
+                "1 agent message".to_owned()
+            } else {
+                format!("{count} agent messages")
+            };
+            (TreeEntryKind::CustomMessage, preview)
+        }
         NodePayload::ImportedMetadata(ImportedMetadata::Usage(_)) => {
             (TreeEntryKind::Usage, String::new())
         }

@@ -114,6 +114,28 @@ impl GoalTransaction<'_> {
         active_goal(self.connection, session_id)
     }
 
+    pub fn agent_wait(&self, session_id: SessionId) -> Result<Option<AgentWait>> {
+        agents::turns::wait_condition(self.connection, session_id)
+    }
+
+    /// Claim a coordinated dependency wake inside the goal scheduler's
+    /// existing transaction, so a racing goal update cannot consume it.
+    pub fn take_agent_wake(&self, session_id: SessionId) -> Result<Option<AgentTurnTrigger>> {
+        agents::turns::take_agent_wake(self.connection, session_id)
+    }
+
+    pub fn unresolved_goal_children(&self, id: GoalId) -> Result<Vec<AgentId>> {
+        agents::unresolved_goal_children(self.connection, id)
+    }
+
+    pub fn goal_child_states(&self, id: GoalId) -> Result<Vec<(AgentId, AgentState)>> {
+        agents::goal_child_states(self.connection, id)
+    }
+
+    pub fn cancel_goal_children(&self, id: GoalId) -> Result<()> {
+        agents::cancel_children(self.connection, None, Some(id), self.now)
+    }
+
     pub fn next_queued_goal(&self, session_id: SessionId) -> Result<Option<GoalRecord>> {
         next_queued_goal(self.connection, session_id)
     }
@@ -779,6 +801,37 @@ fn goal_receipt(c: &Connection, id: CommandId, hash: &str) -> Result<Option<Goal
 
 fn schema_available(c: &Connection) -> Result<bool> {
     Ok(schema::version(c)? >= schema::GOAL_SCHEMA_VERSION)
+}
+
+pub(super) fn parent_goal(c: &Connection, id: GoalId) -> Result<GoalRecord> {
+    get_goal(c, id)
+}
+
+pub(super) fn goal_for_executor(
+    c: &Connection,
+    id: SessionId,
+    lease: RunLease,
+) -> Result<Option<GoalId>> {
+    Ok(active_goal(c, id)?
+        .filter(|goal| {
+            goal.checkpoint
+                .attempt
+                .is_some_and(|attempt| attempt.lease == lease)
+        })
+        .map(|goal| goal.id))
+}
+
+pub(super) fn blocks_coordination(c: &Connection, id: SessionId) -> Result<bool> {
+    Ok(active_goal(c, id)?.is_some_and(|goal| {
+        matches!(
+            goal.checkpoint.status,
+            GoalStatusKind::Paused | GoalStatusKind::Cancelled
+        )
+    }))
+}
+
+pub(super) fn active_id(c: &Connection, id: SessionId) -> Result<Option<GoalId>> {
+    Ok(active_goal(c, id)?.map(|goal| goal.id))
 }
 
 fn slot_name(slot: GoalSlot) -> &'static str {

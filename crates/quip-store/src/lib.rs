@@ -4,6 +4,7 @@
 //! audit events, and successful command receipts share a SQLite transaction.
 //! Callers publish wake notifications only after `execute` returns successfully.
 
+mod agents;
 mod blobs;
 mod commands;
 mod error;
@@ -13,6 +14,8 @@ mod pi_import;
 mod schema;
 mod session_tree;
 
+pub use agents::turns::{AgentTurnClaim, AgentTurnTrigger};
+pub use agents::{AgentActor, AgentExecution, AgentPolicy};
 pub use blobs::{BlobStore, MAX_BLOB_RANGE_BYTES};
 pub use error::{Result, StoreError};
 pub use goals::{
@@ -210,6 +213,7 @@ impl Store {
             first_prompt,
             message_count,
             goal: None,
+            agent: self.agent_card(id)?,
         })
     }
     pub fn get_branch(&self, id: BranchId) -> Result<Branch> {
@@ -223,6 +227,11 @@ impl Store {
     pub fn active_run(&self, session_id: SessionId) -> Result<Option<Run>> {
         session(&self.connection, session_id)?;
         commands::live_run(&self.connection, session_id)
+    }
+
+    pub fn session_has_unknown_tool_effects(&self, session_id: SessionId) -> Result<bool> {
+        session(&self.connection, session_id)?;
+        commands::session_has_unknown(&self.connection, session_id)
     }
     pub fn get_tool(&self, id: ToolInvocationId) -> Result<ToolInvocation> {
         tool(&self.connection, id)
