@@ -1,10 +1,10 @@
 //! The UI owns this client worker; accepted inference remains in the daemon.
 
 mod goals;
-
 mod picker;
 
 pub(crate) use picker::PickerRow;
+
 use crate::{LaunchMode, TuiError, goal};
 use base64::Engine;
 use quip_runtime::{Client, EnvironmentStore, RuntimeError, RuntimePaths};

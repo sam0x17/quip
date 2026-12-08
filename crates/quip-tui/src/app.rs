@@ -259,8 +259,8 @@ struct App {
     picker_all: bool,
     picker_named: bool,
     picker_paths: bool,
-    picker_sort: PickerSort,
     picker_collapsed: HashSet<SessionId>,
+    picker_sort: PickerSort,
     launch_cwd: PathBuf,
     picker_rename: Option<(Session, String)>,
     started: Instant,
@@ -301,9 +301,9 @@ impl Default for App {
             picker_all: false,
             picker_named: false,
             picker_paths: false,
+            picker_collapsed: HashSet::new(),
             picker_sort: PickerSort::default(),
             launch_cwd: std::env::current_dir()
-            picker_collapsed: HashSet::new(),
                 .map(|cwd| cwd.canonicalize().unwrap_or(cwd))
                 .unwrap_or_default(),
             picker_rename: None,
@@ -968,6 +968,7 @@ mod tests {
             goal: None,
             first_prompt: None,
             message_count: 1,
+            coordination: Default::default(),
         }]));
         assert!(app.picker_all);
         assert_eq!(app.filtered_rows()[0].session.id, session.id);
@@ -983,6 +984,7 @@ mod tests {
             goal: None,
             first_prompt: None,
             message_count: 1,
+            coordination: Default::default(),
         }]));
         assert!(!app.picker_all);
     }
@@ -1003,6 +1005,7 @@ mod tests {
             }),
             first_prompt: None,
             message_count: 0,
+            coordination: Default::default(),
         }]));
         assert!(app.picker_all);
         app.editor.set_text("λ parser").unwrap();
@@ -1011,7 +1014,6 @@ mod tests {
 
     #[test]
     fn submitting_preserves_exact_multiline_input_and_current_revision() {
-            coordination: Default::default(),
         let mut app = attached();
         let (tx, mut rx) = mpsc::channel(2);
         app.editor.set_text("  λ task\nline two\n").unwrap();
@@ -1027,7 +1029,6 @@ mod tests {
         assert_eq!(text, "  λ task\nline two\n");
         assert_eq!(session.metadata_revision, 3);
         assert_eq!(branch.context_revision, 8);
-            coordination: Default::default(),
         assert!(app.editor.is_empty());
         assert!(app.pending);
         app.editor.set_text("another draft").unwrap();
@@ -1048,7 +1049,6 @@ mod tests {
         let mut app = attached();
         let run = running(&app);
         app.run = Some(run.clone());
-            coordination: Default::default(),
         let (tx, mut rx) = mpsc::channel(4);
         assert!(app.key(key(KeyCode::Char('d'), KeyModifiers::CONTROL), &tx));
         assert!(rx.try_recv().is_err());

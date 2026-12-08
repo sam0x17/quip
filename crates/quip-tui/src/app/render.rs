@@ -428,10 +428,6 @@ impl App {
                 Span::styled(" rename", role("muted")),
             ]);
         }
-        let mut lines = vec![
-            Line::raw(""),
-            rule(width, role("accent")),
-            Line::raw(""),
         let threaded = self.picker_sort == super::PickerSort::Threaded
             && self.picker_rename.is_none()
             && self.editor.is_empty();
@@ -442,6 +438,10 @@ impl App {
                 Span::styled(" collapse/expand", role("muted")),
             ]);
         }
+        let mut lines = vec![
+            Line::raw(""),
+            rule(width, role("accent")),
+            Line::raw(""),
             pair(
                 Line::styled(title, Style::new().add_modifier(Modifier::BOLD)),
                 right,
@@ -556,15 +556,15 @@ impl App {
             } else {
                 format!("{} {age}", row.message_count)
             };
-            let right = match &row.goal {
-                Some(goal) => {
-                    let status = status_label(goal.status);
-                    let run_state = if state.trim_start() == status {
             let state = if agent_state == Some(state.trim()) {
                 ""
             } else {
                 state
             };
+            let right = match &row.goal {
+                Some(goal) => {
+                    let status = status_label(goal.status);
+                    let run_state = if state.trim_start() == status {
                         ""
                     } else {
                         state
@@ -573,10 +573,6 @@ impl App {
                 }
                 None => format!("{right}{state}"),
             };
-            let name_width = usize::from(width)
-                .saturating_sub(cursor.width() + marker.width() + right.width() + 2)
-                .max(10);
-            let left = Line::from(vec![
             let right = if let Some((agent, label)) = agent.zip(agent_state) {
                 format!("agent {label} · {} · {right}", agent.model)
             } else {
@@ -595,6 +591,10 @@ impl App {
                     format!("{count} · {right}")
                 }
             };
+            let name_width = usize::from(width)
+                .saturating_sub(cursor.width() + marker.width() + right.width() + 2)
+                .max(10);
+            let left = Line::from(vec![
                 Span::styled(cursor, role("accent")),
                 Span::styled(marker, role("dim")),
                 Span::styled(truncate(&name, name_width, "…"), name_style),
