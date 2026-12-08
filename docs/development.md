@@ -179,6 +179,21 @@ The terminal shows aggregate progress, transfer rate, and ETA. Ctrl-C keeps
 verifiable partial downloads. Run the same model command again to resume in the
 saved directory. Downloading stages the files for future activation.
 
+### Import qwen-pi settings
+
+`quip setup --import-qwen-pi --review-import` inventories legacy settings, chats,
+and model directories. The review includes source digests and names of mapped
+and unmapped preferences. It omits preference values and chat contents.
+
+`quip setup --import-qwen-pi` prints the review and applies compatible
+preferences with the normal setup transaction. Use `--source-runtime` and
+`--source-config` to select another qwen-pi installation. A `--model` argument
+overrides the source's model choice. Model destinations already saved in Quip
+retain precedence. Setup can reuse legacy weights after verifying their digests.
+If a source setting falls outside Quip's supported range, setup reports the
+validation error before activation. The source installation stays available for
+the offline chat import below.
+
 ### Import qwen-pi chats
 
 Run `quip migration inventory` to see which chats, settings files, and model

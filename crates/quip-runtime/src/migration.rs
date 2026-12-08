@@ -1,13 +1,16 @@
 //! Inventory and offline import of qwen-pi migration sources.
 
 mod apply;
+mod preferences;
 mod source_fs;
 
 pub use apply::{
     ImportSessionRequest, SessionImportError, bind_imported_session, list_imported_branches,
     write_imported_jsonl,
 };
+pub use preferences::{QwenPiPreferences, SettingsImportError, SettingsImportReview};
 
+use crate::RuntimePaths;
 use quip_agent::context::{
     IssueKind, ProjectionError,
     pi::{PiImportLimits, PiSession},
@@ -24,6 +27,8 @@ use std::{
     os::{fd::OwnedFd, unix::ffi::OsStrExt},
     path::{Component, Path, PathBuf},
 };
+
+const MAX_SETTINGS_FILE: usize = 8 * 1024 * 1024;
 
 /// Location hints. Inventory follows a source root alias once, then opens
 /// each session directory and file relative to that pinned root.
@@ -105,14 +110,14 @@ pub struct SettingsSource {
     pub snapshot: Result<SourceDigest, SourceProblem>,
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SettingsSourceKind {
     QwenPi,
     Pi,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SourceDigest {
     pub bytes: usize,
     pub sha256: String,
@@ -190,8 +195,7 @@ impl QwenPiSource {
     }
 
     pub fn inventory(&self, limits: InventoryLimits) -> Result<ImportInventory, InventoryError> {
-        let runtime = canonicalize(&self.runtime)?;
-        let root = access(&runtime, source_fs::open_root(&runtime))?;
+        let runtime = access(&self.runtime, canonical_future(&self.runtime))?;
         let mut remaining_names = limits.max_directory_entries;
         let mut remaining_bytes = limits.max_total_bytes;
         let mut report = ImportInventory {
@@ -202,7 +206,9 @@ impl QwenPiSource {
             settings: Vec::new(),
             models: Vec::new(),
         };
-        if let Some(pi) = optional_directory(&root, "pi", &report.runtime)? {
+        if let Some(root) = optional_root(&report.runtime)?
+            && let Some(pi) = optional_directory(&root, "pi", &report.runtime)?
+        {
             let pi_path = report.runtime.join("pi");
             if let Some(sessions) = optional_directory(&pi, "sessions", &pi_path)? {
                 let sessions_path = pi_path.join("sessions");
@@ -290,6 +296,49 @@ impl QwenPiSource {
             Err(error) => return access(&self.runtime, Err(error)),
         };
         existing_models(&root)
+    }
+
+    fn capture_settings(&self, reviewed: &SettingsSource) -> Result<Vec<u8>, InventoryError> {
+        let (parent, name, directory) = match reviewed.kind {
+            SettingsSourceKind::QwenPi => {
+                let config = canonicalize(&self.config)?;
+                let directory = access(&config, source_fs::open_root(&config))?;
+                (config, "settings.toml", directory)
+            }
+            SettingsSourceKind::Pi => {
+                let runtime = canonicalize(&self.runtime)?;
+                let root = access(&runtime, source_fs::open_root(&runtime))?;
+                let parent = runtime.join("pi");
+                let directory =
+                    access(&parent, source_fs::open_directory(&root, OsStr::new("pi")))?;
+                (parent, "settings.json", directory)
+            }
+        };
+        let expected = reviewed
+            .snapshot
+            .as_ref()
+            .map_err(|&problem| InventoryError::Source {
+                path: reviewed.path.clone(),
+                problem,
+            })?;
+        if parent.join(name) != reviewed.path {
+            return Err(changed_source(&reviewed.path));
+        }
+        let mut remaining = MAX_SETTINGS_FILE;
+        let bytes = source_fs::snapshot(
+            &directory,
+            OsStr::new(name),
+            MAX_SETTINGS_FILE,
+            &mut remaining,
+        )
+        .map_err(|problem| InventoryError::Source {
+            path: reviewed.path.clone(),
+            problem,
+        })?;
+        if SourceDigest::of(&bytes) != *expected {
+            return Err(changed_source(&reviewed.path));
+        }
+        Ok(bytes)
     }
 
     /// Re-open a reviewed source, pinning the root and directory descriptors.
@@ -383,6 +432,43 @@ fn canonicalize(path: &Path) -> Result<PathBuf, InventoryError> {
     access(path, fs::canonicalize(path))
 }
 
+fn import_destination(
+    paths: &RuntimePaths,
+    source_runtime: &Path,
+    source_config: &Path,
+) -> io::Result<Option<RuntimePaths>> {
+    let state = canonical_future(&paths.state)?;
+    let config = canonical_future(&paths.config)?;
+    let source_config = canonical_future(source_config)?;
+    for destination in [&state, &config] {
+        if [source_runtime, source_config.as_path()]
+            .into_iter()
+            .any(|source| destination.starts_with(source) || source.starts_with(destination))
+        {
+            return Ok(None);
+        }
+    }
+    RuntimePaths::new(state, config).map(Some)
+}
+
+fn canonical_future(path: &Path) -> io::Result<PathBuf> {
+    let mut missing = Vec::new();
+    let mut ancestor = path;
+    loop {
+        match fs::canonicalize(ancestor) {
+            Ok(mut canonical) => {
+                canonical.extend(missing.into_iter().rev());
+                return Ok(canonical);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                missing.push(ancestor.file_name().ok_or(error)?);
+                ancestor = ancestor.parent().expect("file name has a parent");
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 fn resolve_hint(hint: Option<PathBuf>, home: Option<&Path>, default: &str) -> io::Result<PathBuf> {
     let require_home = || {
         home.ok_or_else(|| {
@@ -423,6 +509,14 @@ fn optional_directory(
         Ok(directory) => Ok(Some(directory)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => access(&parent.join(name), Err(error)),
+    }
+}
+
+fn optional_root(path: &Path) -> Result<Option<OwnedFd>, InventoryError> {
+    match source_fs::open_root(path) {
+        Ok(directory) => Ok(Some(directory)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => access(path, Err(error)),
     }
 }
 
@@ -565,7 +659,6 @@ fn inventory_settings(
     kind: SettingsSourceKind,
     remaining_bytes: &mut usize,
 ) -> Result<Option<SettingsSource>, InventoryError> {
-    const MAX_SETTINGS_FILE: usize = 8 * 1024 * 1024;
     let path = parent.join(name);
     let Some(file_kind) = access(&path, source_fs::file_kind(directory, OsStr::new(name)))? else {
         return Ok(None);
