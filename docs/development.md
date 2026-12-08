@@ -132,6 +132,14 @@ The panel saves settings before attempting a normal
 service restart. If a turn is active, reopen the panel to retry application
 after it finishes. Foreground daemons apply saved changes on restart.
 
+`quip doctor` checks local setup and prints the saved settings revision,
+the revision loaded by the daemon, service and socket status, and the
+readiness of the configured model and tools. Its read-only checks include
+the cached verification receipt for managed model files and the startup
+configuration for an external endpoint. `quip doctor --json` emits the same
+report for scripts. Failed checks exit with status 1. Notices such as a fresh
+configuration or a stopped daemon exit with status 0 when all other checks pass.
+
 `daemon stop` and `daemon restart` refuse while work is active. Use `--force`
 to record a pause and wait for owned work to wind down. Restart preserves those
 paused runs for explicit resume. `daemon rollback` restores the previous

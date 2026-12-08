@@ -5,6 +5,7 @@ use std::{io::IsTerminal, path::PathBuf, sync::Arc};
 
 mod asset_download;
 mod daemon_cli;
+mod doctor_cli;
 mod goal_cli;
 mod migration_cli;
 mod model_cli;
@@ -107,6 +108,12 @@ enum Action {
     },
     /// Show the running daemon and its durable event cursor.
     Status,
+    /// Check local configuration, service status, and startup prerequisites.
+    Doctor {
+        /// Print the diagnostic report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Manage persistent sessions.
     Session {
         #[command(subcommand)]
@@ -208,6 +215,9 @@ enum SessionAction {
 
 fn main() {
     if let Err(error) = launch() {
+        if error.is::<doctor_cli::ChecksFailed>() {
+            std::process::exit(1);
+        }
         eprintln!("quip: {error}");
         let code = if let Some(error) = error.downcast_ref::<print::PrintExitError>() {
             i32::from(error.exit_code())
@@ -281,6 +291,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         Action::Resume { .. } | Action::Continue => unreachable!("chat handled above"),
         Action::ExecGate => unreachable!("exec gate is handled before runtime startup"),
         Action::Daemon { command } => daemon_cli::run(paths, command).await?,
+        Action::Doctor { json } => doctor_cli::run(&paths, json).await?,
         Action::Setup(args) => setup_cli::run(paths, args).await?,
         Action::Settings { command } => settings_cli::run(paths, command).await?,
         Action::Update(options) => update_cli::run(paths, options).await?,
@@ -307,6 +318,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                     return Ok(());
                 }
                 Action::Daemon { .. }
+                | Action::Doctor { .. }
                 | Action::Setup(_)
                 | Action::Settings { .. }
                 | Action::Update(_)
