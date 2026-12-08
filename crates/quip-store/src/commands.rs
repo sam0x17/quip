@@ -4,6 +4,74 @@ pub(super) fn apply(c: &Connection, command: &Command, now: TimestampMs) -> Resu
     apply_with_waiting(c, command, now, false)
 }
 
+pub(super) struct SessionCreation<'a> {
+    pub id: SessionId,
+    pub branch_id: BranchId,
+    pub parent_id: Option<SessionId>,
+    pub cwd: &'a str,
+    pub name: &'a str,
+    pub environment: Option<EnvironmentId>,
+    pub copied_from: Option<SessionCopySource>,
+}
+
+pub(super) fn create_session(
+    c: &Connection,
+    creation: SessionCreation<'_>,
+    now: TimestampMs,
+) -> Result<CommandResult> {
+    let SessionCreation {
+        id,
+        branch_id,
+        parent_id,
+        cwd,
+        name,
+        environment,
+        copied_from,
+    } = creation;
+    unused(c, "sessions", &id.to_string())?;
+    unused(c, "branches", &branch_id.to_string())?;
+    if !Path::new(cwd).is_absolute() || cwd.len() > 16_384 || cwd.contains('\0') {
+        return Err(StoreError::Invalid(
+            "session cwd must be an absolute bounded path".into(),
+        ));
+    }
+    validate_name(name, true)?;
+    let root_id = match parent_id {
+        Some(parent) => writable_session(c, parent)?.root_id,
+        None => id,
+    };
+    let session = Session {
+        id,
+        root_id,
+        parent_id,
+        copied_from,
+        cwd: cwd.into(),
+        name: name.trim().into(),
+        environment,
+        active_branch: branch_id,
+        metadata_revision: 0,
+        created_at: now,
+        updated_at: now,
+        archived: false,
+    };
+    let branch = Branch {
+        id: branch_id,
+        session_id: id,
+        head: None,
+        context_revision: 0,
+    };
+    c.execute("INSERT INTO sessions(id, root_id, parent_id, active_branch, metadata_revision, updated_at, archived, record) VALUES (?1,?2,?3,?4,0,?5,0,?6)",
+        params![id.to_string(), root_id.to_string(), parent_id.map(|v|v.to_string()), branch_id.to_string(), sql_integer(now)?, json(&session)?])?;
+    insert_branch(c, &branch)?;
+    c.execute(
+        "INSERT INTO mailbox_cursors(session_id) VALUES (?1)",
+        [id.to_string()],
+    )?;
+    emit(c, id, Event::SessionCreated(session.clone()), now)?;
+    emit(c, id, Event::BranchCreated(branch), now)?;
+    Ok(CommandResult::Session(session))
+}
+
 fn apply_with_waiting(
     c: &Connection,
     command: &Command,
@@ -18,50 +86,19 @@ fn apply_with_waiting(
             cwd,
             name,
             environment,
-        } => {
-            unused(c, "sessions", &id.to_string())?;
-            unused(c, "branches", &branch_id.to_string())?;
-            if !Path::new(cwd).is_absolute() || cwd.len() > 16_384 || cwd.contains('\0') {
-                return Err(StoreError::Invalid(
-                    "session cwd must be an absolute bounded path".into(),
-                ));
-            }
-            validate_name(name, true)?;
-            let root_id = if let Some(parent) = parent_id {
-                writable_session(c, *parent)?.root_id
-            } else {
-                *id
-            };
-            let session = Session {
+        } => create_session(
+            c,
+            SessionCreation {
                 id: *id,
-                root_id,
+                branch_id: *branch_id,
                 parent_id: *parent_id,
-                cwd: cwd.clone(),
-                name: name.trim().into(),
+                cwd,
+                name,
                 environment: *environment,
-                active_branch: *branch_id,
-                metadata_revision: 0,
-                created_at: now,
-                updated_at: now,
-                archived: false,
-            };
-            let branch = Branch {
-                id: *branch_id,
-                session_id: *id,
-                head: None,
-                context_revision: 0,
-            };
-            c.execute("INSERT INTO sessions(id, root_id, parent_id, active_branch, metadata_revision, updated_at, archived, record) VALUES (?1,?2,?3,?4,0,?5,0,?6)",
-                params![id.to_string(), root_id.to_string(), parent_id.map(|v|v.to_string()), branch_id.to_string(), sql_integer(now)?, json(&session)?])?;
-            insert_branch(c, &branch)?;
-            c.execute(
-                "INSERT INTO mailbox_cursors(session_id) VALUES (?1)",
-                [id.to_string()],
-            )?;
-            emit(c, *id, Event::SessionCreated(session.clone()), now)?;
-            emit(c, *id, Event::BranchCreated(branch), now)?;
-            Ok(CommandResult::Session(session))
-        }
+                copied_from: None,
+            },
+            now,
+        ),
         Command::RenameSession {
             session_id,
             expected_revision,
@@ -220,6 +257,46 @@ fn apply_with_waiting(
                 now,
             )?;
             Ok(CommandResult::Session(session))
+        }
+        Command::NavigateTree {
+            session_id,
+            expected_revision,
+            expected_context_revision,
+            node_id,
+            branch_id,
+        } => {
+            let session = writable_session(c, *session_id)?;
+            revision(session.metadata_revision, *expected_revision)?;
+            let active = own_branch(c, *session_id, session.active_branch)?;
+            revision(active.context_revision, *expected_context_revision)?;
+            session_tree::navigate(c, &session, &active, *node_id, *branch_id, now)
+        }
+        Command::SetTreeLabel {
+            session_id,
+            node_id,
+            label,
+            expected_revision,
+            expected_context_revision,
+        } => {
+            let session = writable_session(c, *session_id)?;
+            revision(session.metadata_revision, *expected_revision)?;
+            let active = own_branch(c, *session_id, session.active_branch)?;
+            revision(active.context_revision, *expected_context_revision)?;
+            session_tree::set_label(c, &session, &active, *node_id, label.as_deref(), now)
+        }
+        Command::ForkSession {
+            source_session_id,
+            expected_revision,
+            expected_context_revision,
+            target,
+            id,
+            branch_id,
+        } => {
+            let source = writable_session(c, *source_session_id)?;
+            revision(source.metadata_revision, *expected_revision)?;
+            let active = own_branch(c, *source_session_id, source.active_branch)?;
+            revision(active.context_revision, *expected_context_revision)?;
+            session_tree::fork(c, &source, &active, *target, *id, *branch_id, now)
         }
         Command::BeginTurn {
             id,
@@ -794,7 +871,11 @@ fn own_branch(c: &Connection, session_id: SessionId, id: BranchId) -> Result<Bra
     }
     Ok(branch)
 }
-fn own_node(c: &Connection, session_id: SessionId, id: NodeId) -> Result<ConversationNode> {
+pub(super) fn own_node(
+    c: &Connection,
+    session_id: SessionId,
+    id: NodeId,
+) -> Result<ConversationNode> {
     let node = node(c, id)?;
     if node.session_id != session_id {
         return Err(StoreError::Invalid(

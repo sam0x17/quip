@@ -598,6 +598,16 @@ fn incompatible_revision_and_forks_from_unvetted_nodes_are_read_only() {
         assert!(
             matches!(store.execute(&begin, 76), Err(StoreError::Conflict(message)) if message.contains("read-only"))
         );
+        let label = CommandRequest::new(Command::SetTreeLabel {
+            session_id: chat.id,
+            node_id: shared,
+            label: Some("Add label".into()),
+            expected_revision: metadata_revision + 1,
+            expected_context_revision: revision,
+        });
+        assert!(
+            matches!(store.execute(&label, 76), Err(StoreError::Conflict(message)) if message.contains("read-only"))
+        );
     }
     assert!(store.active_run(chat.id).unwrap().is_none());
     store

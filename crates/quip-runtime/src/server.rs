@@ -656,6 +656,17 @@ fn dispatch(
             before,
             limit,
         } => ServerResult::Nodes(store.read_branch(branch_id, before, limit)?),
+        ClientAction::ReadSessionTree {
+            session_id,
+            after,
+            limit,
+        } => {
+            ServerResult::SessionTree(Box::new(store.read_session_tree(session_id, after, limit)?))
+        }
+        ClientAction::GetSessionNode {
+            session_id,
+            node_id,
+        } => ServerResult::SessionNode(Box::new(store.get_session_node(session_id, node_id)?)),
         ClientAction::ReadEvents { after, limit } => {
             ServerResult::Events(store.read_events(after, limit)?)
         }

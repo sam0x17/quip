@@ -29,4 +29,5 @@ base64 = "0.22.1"
 regex = "1.13.2"
 pulldown-cmark = { version = "0.13.0", default-features = false }
 shell-words = "1.1.1"
+time = { workspace = true, features = ["local-offset"] }
 tempfile.workspace = true

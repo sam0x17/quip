@@ -1,4 +1,5 @@
 use crate::{TerminalMode, TuiError, app::render::truncate};
+use base64::Engine;
 use crossterm::{
     cursor::{Hide, MoveTo, MoveToColumn, MoveUp, Show},
     event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture},
@@ -12,6 +13,13 @@ use crossterm::{
 use ratatui::{Terminal, backend::CrosstermBackend, prelude::IntoCrossterm, text::Line};
 use std::io::{self, IsTerminal, Write};
 use unicode_width::UnicodeWidthStr;
+
+pub(crate) fn copy_to_clipboard(text: &str) -> io::Result<()> {
+    let mut output = io::stdout().lock();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(text);
+    write!(output, "\x1b]52;c;{encoded}\x07")?;
+    output.flush()
+}
 
 pub(crate) struct TerminalGuard {
     pub terminal: Terminal<CrosstermBackend<io::Stdout>>,

@@ -38,6 +38,7 @@ fn prompt_uses_branch_revision_and_returns_after_durable_acceptance() {
                 id: session_id,
                 root_id: session_id,
                 parent_id: None,
+                copied_from: None,
                 cwd: "/tmp".into(),
                 name: "test".into(),
                 environment: None,

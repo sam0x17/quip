@@ -40,6 +40,7 @@ impl Fixture {
             id,
             root_id: id,
             parent_id: None,
+            copied_from: None,
             cwd: "/tmp".into(),
             name: "print".into(),
             environment: None,

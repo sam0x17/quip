@@ -1572,6 +1572,7 @@ dependencies = [
  "shell-words",
  "tempfile",
  "thiserror",
+ "time",
  "tokio",
  "unicode-segmentation",
  "unicode-width",

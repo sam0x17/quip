@@ -344,7 +344,7 @@ pub(super) fn require_editable(connection: &Connection, branch: &Branch) -> Resu
     Ok(())
 }
 
-fn is_imported_session(connection: &Connection, id: SessionId) -> Result<bool> {
+pub(super) fn is_imported_session(connection: &Connection, id: SessionId) -> Result<bool> {
     if !schema_available(connection)? {
         return Ok(false);
     }
@@ -696,6 +696,7 @@ fn create_imported_session(
         id,
         root_id: id,
         parent_id: None,
+        copied_from: None,
         cwd,
         name,
         environment: None,

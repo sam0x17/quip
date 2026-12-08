@@ -242,6 +242,29 @@ verified private schema 1 backup for an existing journal. Binaries that
 understand only schema 1 cannot open an imported journal. Keep a Quip
 executable that supports schema 2 when rolling back the service.
 
+### Chat history
+
+Use `/tree` to browse both the active and inactive paths in a chat. Selecting a
+user message opens its parent and restores the selected message to the draft.
+Selecting an assistant message opens the history through that response. The
+original branches remain available in the tree.
+
+`/fork` opens a new chat with the history before a selected user message and
+puts that message in the draft. `/clone` copies the complete active path into a
+new chat. The copies reuse the original working directory and captured tool
+environment. They have their own IDs and record the source under `copied_from`.
+
+```sh
+quip session tree CHAT_ID
+quip session navigate CHAT_ID ENTRY_ID
+quip session fork CHAT_ID USER_ENTRY_ID
+quip session clone CHAT_ID
+```
+
+In the tree, use Ctrl-T for the no-tools view, Ctrl-U for user messages, and
+Ctrl-L for labeled entries. Shift-L edits a label and Ctrl-X copies the selected
+entry's text through the terminal clipboard.
+
 ### Persistent goals
 
 Use `quip session list` to find the chat ID, then set an objective and any
@@ -292,7 +315,8 @@ Ctrl-G uses `external_editor` from `~/.quip/settings.toml`, then `$VISUAL`,
 file to close, as in `external_editor = "code --wait"`. Saving and exiting
 returns the text to the draft for review before submission.
 
-Available commands are `/help`, `/settings`, `/rename NAME`, `/goal`, `/new`,
+Available commands are `/help`, `/settings`, `/rename NAME`, `/goal`, `/tree`,
+`/fork`, `/clone`, `/new`,
 `/resume [ID]`, `/pause`, `/run-resume`, `/session`, `/older`, `/latest`, and
 `/quit`. `/run-resume` retries an unfinished turn after its blockers are resolved.
 A new prompt cannot replace an unfinished turn. Use `--tui-mode=regular` to keep

@@ -11,6 +11,7 @@ mod goals;
 mod migration;
 mod pi_import;
 mod schema;
+mod session_tree;
 
 pub use blobs::{BlobStore, MAX_BLOB_RANGE_BYTES};
 pub use error::{Result, StoreError};

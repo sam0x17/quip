@@ -6,6 +6,7 @@ pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_QUERY_ITEMS: u32 = 1000;
 pub const MAX_BLOB_CHUNK_BYTES: u32 = 64 * 1024;
 pub const MAX_STORED_TEXT_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_TREE_LABEL_BYTES: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionCursor {
@@ -30,6 +31,42 @@ pub struct SessionCard {
     /// The active goal, or the most recently updated historical goal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<GoalCard>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TreeEntryKind {
+    User,
+    Assistant,
+    AssistantToolCall,
+    Tool,
+    CustomMessage,
+    Compaction,
+    BranchSummary,
+    Metadata,
+    Usage,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionTreeEntry {
+    pub id: NodeId,
+    pub parent: Option<NodeId>,
+    pub kind: TreeEntryKind,
+    pub preview: String,
+    pub on_active_path: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_timestamp: Option<TimestampMs>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionTreePage {
+    pub session: Session,
+    pub branch: Branch,
+    /// Entries are newest first in journal insertion order.
+    pub entries: Vec<SessionTreeEntry>,
+    pub next: Option<NodeId>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -117,6 +154,15 @@ pub enum ClientAction {
         before: Option<NodeId>,
         limit: u32,
     },
+    ReadSessionTree {
+        session_id: SessionId,
+        after: Option<NodeId>,
+        limit: u32,
+    },
+    GetSessionNode {
+        session_id: SessionId,
+        node_id: NodeId,
+    },
     ReadEvents {
         after: EventSequence,
         limit: u32,
@@ -145,6 +191,8 @@ pub enum ServerResult {
     DisplayProfile(Option<DisplayProfile>),
     SessionCard(SessionCard),
     GoalCard(Option<GoalCard>),
+    SessionTree(Box<SessionTreePage>),
+    SessionNode(Box<ConversationNode>),
     Status {
         journal_version: u32,
         last_event: EventSequence,

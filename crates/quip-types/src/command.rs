@@ -54,6 +54,31 @@ pub enum Command {
         expected_revision: Revision,
         branch_id: BranchId,
     },
+    /// Select a position without removing any previously committed history.
+    NavigateTree {
+        session_id: SessionId,
+        expected_revision: Revision,
+        expected_context_revision: Revision,
+        node_id: NodeId,
+        /// ID to use when no branch already ends at the destination.
+        branch_id: BranchId,
+    },
+    SetTreeLabel {
+        session_id: SessionId,
+        node_id: NodeId,
+        label: Option<String>,
+        expected_revision: Revision,
+        expected_context_revision: Revision,
+    },
+    /// Copy one immutable history path into an independent chat.
+    ForkSession {
+        source_session_id: SessionId,
+        expected_revision: Revision,
+        expected_context_revision: Revision,
+        target: SessionForkTarget,
+        id: SessionId,
+        branch_id: BranchId,
+    },
     BeginRun {
         id: RunId,
         session_id: SessionId,
@@ -137,6 +162,13 @@ pub enum Command {
         session_id: SessionId,
         through: MailSequence,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum SessionForkTarget {
+    BeforeUser(NodeId),
+    ActiveLeaf,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

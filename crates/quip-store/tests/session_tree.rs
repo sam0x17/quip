@@ -1,0 +1,481 @@
+use quip_store::{Store, StoreError};
+use quip_types::*;
+
+fn execute(store: &mut Store, command: Command) -> CommandResult {
+    store
+        .execute(&CommandRequest::new(command), 42)
+        .unwrap()
+        .result
+}
+
+fn new_session(store: &mut Store) -> Session {
+    let CommandResult::Session(session) = execute(
+        store,
+        Command::CreateSession {
+            id: SessionId::new(),
+            branch_id: BranchId::new(),
+            parent_id: None,
+            cwd: "/tmp".into(),
+            name: "Fixture".into(),
+            environment: Some(EnvironmentId::new()),
+        },
+    ) else {
+        panic!("expected a session");
+    };
+    session
+}
+
+fn append(store: &mut Store, session: &Session, value: NodePayload) -> NodeId {
+    let id = NodeId::new();
+    let branch = store.get_branch(session.active_branch).unwrap();
+    execute(
+        store,
+        Command::AppendNode {
+            session_id: session.id,
+            branch_id: branch.id,
+            expected_revision: branch.context_revision,
+            id,
+            payload: value,
+            lease: None,
+            consume_mail: None,
+        },
+    );
+    id
+}
+
+fn message(role: Role, text: &str) -> NodePayload {
+    NodePayload::Message(Message::text(role, text))
+}
+
+fn copy_request(session: &Session, branch: &Branch, target: SessionForkTarget) -> CommandRequest {
+    CommandRequest::new(Command::ForkSession {
+        source_session_id: session.id,
+        expected_revision: session.metadata_revision,
+        expected_context_revision: branch.context_revision,
+        target,
+        id: SessionId::new(),
+        branch_id: BranchId::new(),
+    })
+}
+
+#[test]
+fn tree_rewinds_before_user_messages_and_preserves_the_abandoned_path() {
+    let directory = tempfile::tempdir().unwrap();
+    let journal = directory.path().join("journal.sqlite3");
+    let mut store = Store::open(&journal).unwrap();
+    let session = new_session(&mut store);
+    let root = append(&mut store, &session, message(Role::User, "root"));
+    let first = append(&mut store, &session, message(Role::Assistant, "first"));
+    let old_user = append(&mut store, &session, message(Role::User, "old question"));
+    let old_answer = append(&mut store, &session, message(Role::Assistant, "old answer"));
+    let old_branch = store.get_branch(session.active_branch).unwrap();
+    let selected = BranchId::new();
+    let request = CommandRequest::new(Command::NavigateTree {
+        session_id: session.id,
+        expected_revision: session.metadata_revision,
+        expected_context_revision: old_branch.context_revision,
+        node_id: old_user,
+        branch_id: selected,
+    });
+    let result = store.execute(&request, 44).unwrap();
+    let CommandResult::Session(chat) = &result.result else {
+        panic!("expected a session");
+    };
+    assert_eq!(chat.active_branch, selected);
+    assert_eq!(store.get_branch(selected).unwrap().head, Some(first));
+    let new_user = append(&mut store, chat, message(Role::User, "new question"));
+    let new_answer = append(&mut store, chat, message(Role::Assistant, "new answer"));
+    assert_eq!(store.execute(&request, 50).unwrap(), result);
+    assert_eq!(store.get_branch(selected).unwrap().head, Some(new_answer));
+    assert_eq!(
+        store.get_branch(old_branch.id).unwrap().head,
+        Some(old_answer)
+    );
+    drop(store);
+
+    let store = Store::open(journal).unwrap();
+    let page = store.read_session_tree(chat.id, None, 3).unwrap();
+    assert_eq!(page.branch.head, Some(new_answer));
+    assert_eq!(
+        page.entries
+            .iter()
+            .map(|entry| entry.id)
+            .collect::<Vec<_>>(),
+        [new_answer, new_user, old_answer]
+    );
+    assert!(page.entries[0].on_active_path);
+    assert!(!page.entries[2].on_active_path);
+    let tail = store.read_session_tree(chat.id, page.next, 3).unwrap();
+    assert_eq!(
+        tail.entries
+            .iter()
+            .map(|entry| entry.id)
+            .collect::<Vec<_>>(),
+        [old_user, first, root]
+    );
+    assert!(tail.next.is_none());
+}
+
+#[test]
+fn clone_remaps_context_targets_and_fork_copies_an_inactive_users_prefix() {
+    let mut store = Store::in_memory().unwrap();
+    let session = new_session(&mut store);
+    let root = append(&mut store, &session, message(Role::User, "root"));
+    append(&mut store, &session, message(Role::Assistant, "answer"));
+    let selected = append(
+        &mut store,
+        &session,
+        message(Role::User, "alternate question"),
+    );
+    let old_branch = store.get_branch(session.active_branch).unwrap();
+    let CommandResult::Session(session) = execute(
+        &mut store,
+        Command::NavigateTree {
+            session_id: session.id,
+            expected_revision: session.metadata_revision,
+            expected_context_revision: old_branch.context_revision,
+            node_id: selected,
+            branch_id: BranchId::new(),
+        },
+    ) else {
+        panic!("expected a session");
+    };
+    append(
+        &mut store,
+        &session,
+        NodePayload::ContextEdit {
+            target: root,
+            replacement: Some(vec![ContentBlock::text("edited root")]),
+        },
+    );
+    let active = store.get_branch(session.active_branch).unwrap();
+    let clone = copy_request(&session, &active, SessionForkTarget::ActiveLeaf);
+    let clone_outcome = store.execute(&clone, 51).unwrap();
+    let CommandResult::Session(cloned) = &clone_outcome.result else {
+        panic!()
+    };
+    assert_eq!(cloned.root_id, cloned.id);
+    assert_ne!(cloned.id, session.id);
+    assert_eq!(cloned.parent_id, None);
+    assert_eq!(
+        cloned.copied_from,
+        Some(SessionCopySource {
+            session_id: session.id,
+            head: active.head,
+        })
+    );
+    assert_eq!(cloned.environment, session.environment);
+    let nodes = store.read_branch(cloned.active_branch, None, 10).unwrap();
+    assert_eq!(nodes.len(), 3);
+    assert_ne!(root, nodes[2].id);
+    assert!(
+        matches!(&nodes[0].payload, NodePayload::ContextEdit { target, .. } if *target == nodes[2].id)
+    );
+    assert_eq!(store.execute(&clone, 52).unwrap(), clone_outcome);
+    assert!(store.active_run(cloned.id).unwrap().is_none());
+
+    let fork = copy_request(&session, &active, SessionForkTarget::BeforeUser(selected));
+    let CommandResult::Session(forked) = store.execute(&fork, 53).unwrap().result else {
+        panic!()
+    };
+    let fork_nodes = store.read_branch(forked.active_branch, None, 10).unwrap();
+    assert_eq!(fork_nodes.len(), 2);
+    assert_eq!(fork_nodes[0].payload, message(Role::Assistant, "answer"));
+    assert_eq!(
+        store.get_branch(old_branch.id).unwrap().head,
+        Some(selected)
+    );
+    assert_eq!(store.get_branch(active.id).unwrap(), active);
+}
+
+#[test]
+fn tree_cas_and_running_executor_reject_branch_mutations_atomically() {
+    let mut store = Store::in_memory().unwrap();
+    let session = new_session(&mut store);
+    let first = append(&mut store, &session, message(Role::User, "first"));
+    let branch = store.get_branch(session.active_branch).unwrap();
+    let stale = copy_request(&session, &branch, SessionForkTarget::ActiveLeaf);
+    append(&mut store, &session, message(Role::Assistant, "new answer"));
+    assert!(matches!(
+        store.execute(&stale, 55),
+        Err(StoreError::Conflict(_))
+    ));
+    let branch = store.get_branch(session.active_branch).unwrap();
+    let CommandResult::Run(run) = execute(
+        &mut store,
+        Command::BeginRun {
+            id: RunId::new(),
+            session_id: session.id,
+            branch_id: branch.id,
+        },
+    ) else {
+        panic!("expected a run")
+    };
+    let last = store.last_event_sequence().unwrap();
+    let navigate = CommandRequest::new(Command::NavigateTree {
+        session_id: session.id,
+        expected_revision: session.metadata_revision,
+        expected_context_revision: branch.context_revision,
+        node_id: first,
+        branch_id: BranchId::new(),
+    });
+    let fork = copy_request(&session, &branch, SessionForkTarget::BeforeUser(first));
+    assert!(matches!(
+        store.execute(&navigate, 56),
+        Err(StoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        store.execute(&fork, 56),
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(store.last_event_sequence().unwrap(), last);
+    assert_eq!(store.list_sessions(10).unwrap().len(), 1);
+
+    let CommandResult::Run(paused) = execute(
+        &mut store,
+        Command::SetRunState {
+            lease: run.lease(),
+            state: RunState::Paused,
+            reason: None,
+        },
+    ) else {
+        panic!("expected a paused run")
+    };
+    let last = store.last_event_sequence().unwrap();
+    assert!(matches!(
+        store.execute(&navigate, 57),
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(store.last_event_sequence().unwrap(), last);
+    assert_eq!(
+        store.get_session(session.id).unwrap().active_branch,
+        branch.id
+    );
+    let resumed = execute(
+        &mut store,
+        Command::ResumeRun {
+            run_id: paused.id,
+            expected_epoch: paused.epoch,
+        },
+    );
+    assert!(matches!(resumed, CommandResult::Run(run) if run.state == RunState::Running));
+}
+
+#[test]
+fn tree_copy_uses_resolved_labels_and_preserves_checkpoints() {
+    let mut store = Store::in_memory().unwrap();
+    let source = new_session(&mut store);
+    let first = append(&mut store, &source, message(Role::User, "question"));
+    let label_value = |target, label: Option<&str>| {
+        NodePayload::ImportedMetadata(ImportedMetadata::Label {
+            target,
+            label: label.map(str::to_owned),
+        })
+    };
+    let old_label = append(&mut store, &source, label_value(first, Some("superseded")));
+    let answer = append(&mut store, &source, message(Role::Assistant, "answer"));
+    let old_revision = store
+        .get_branch(source.active_branch)
+        .unwrap()
+        .context_revision;
+    let checkpoint = append(
+        &mut store,
+        &source,
+        NodePayload::Compaction {
+            summary: "past work".into(),
+            first_kept: Some(old_label),
+            source_revision: old_revision,
+            system_checkpoint: SystemPatch::default(),
+        },
+    );
+    let CommandResult::Branch(sibling) = execute(
+        &mut store,
+        Command::ForkBranch {
+            session_id: source.id,
+            id: BranchId::new(),
+            from: Some(first),
+        },
+    ) else {
+        panic!("expected a branch")
+    };
+    let sibling_session = Session {
+        active_branch: sibling.id,
+        ..source.clone()
+    };
+    append(
+        &mut store,
+        &sibling_session,
+        label_value(first, Some("resolved label")),
+    );
+    append(
+        &mut store,
+        &sibling_session,
+        label_value(answer, Some("removed label")),
+    );
+    append(&mut store, &sibling_session, label_value(answer, None));
+    append(
+        &mut store,
+        &source,
+        label_value(sibling.head.unwrap(), Some("final label")),
+    );
+
+    let page = store.read_session_tree(source.id, None, 10).unwrap();
+    let root = page.entries.iter().find(|entry| entry.id == first).unwrap();
+    assert_eq!(root.label.as_deref(), Some("final label"));
+    assert_eq!(root.label_timestamp, Some(42));
+    let response = page
+        .entries
+        .iter()
+        .find(|entry| entry.id == answer)
+        .unwrap();
+    assert_eq!(response.label, None);
+    assert_eq!(response.label_timestamp, None);
+
+    // A label changed on an inactive branch is still the session's current label.
+    append(
+        &mut store,
+        &sibling_session,
+        label_value(first, Some("from other branch")),
+    );
+    let page = store.read_session_tree(source.id, page.next, 10).unwrap();
+    let root = page.entries.iter().find(|entry| entry.id == first).unwrap();
+    assert_eq!(root.label.as_deref(), Some("from other branch"));
+    let active = store.get_branch(source.active_branch).unwrap();
+    let request = copy_request(&source, &active, SessionForkTarget::ActiveLeaf);
+    let CommandResult::Session(clone) = store.execute(&request, 51).unwrap().result else {
+        panic!("expected a clone")
+    };
+    let nodes = store.read_branch(clone.active_branch, None, 10).unwrap();
+    assert_eq!(nodes.len(), 4);
+    assert!(matches!(
+        &nodes[0].payload,
+        NodePayload::ImportedMetadata(ImportedMetadata::Label { target, label })
+            if *target == nodes[3].id && label.as_deref() == Some("from other branch")
+    ));
+    assert!(matches!(
+        &nodes[1].payload,
+        NodePayload::Compaction { first_kept, source_revision, .. }
+            if *first_kept == Some(nodes[2].id) && *source_revision == 2
+    ));
+    assert_eq!(nodes[2].payload, message(Role::Assistant, "answer"));
+    assert_eq!(nodes[3].payload, message(Role::User, "question"));
+    assert_eq!(
+        store
+            .get_session_node(source.id, checkpoint)
+            .unwrap()
+            .parent,
+        Some(answer)
+    );
+}
+
+#[test]
+fn tree_tool_preview_finds_the_call_on_its_own_ancestry() {
+    let mut store = Store::in_memory().unwrap();
+    let session = new_session(&mut store);
+    let user = append(&mut store, &session, message(Role::User, "read a file"));
+    let call = |path: &str| {
+        let mut message = Message::text(Role::Assistant, "");
+        message.content = vec![ContentBlock::ToolCall {
+            call_id: "reused-id".into(),
+            name: "read".into(),
+            arguments: serde_json::json!({"path": path}),
+        }];
+        NodePayload::Message(message)
+    };
+    append(&mut store, &session, call("note.txt"));
+    let mut result = Message::text(Role::Tool, "file text hidden from the tree");
+    result.tool_call_id = Some("reused-id".into());
+    let tool = append(&mut store, &session, NodePayload::Message(result));
+    let CommandResult::Branch(sibling) = execute(
+        &mut store,
+        Command::ForkBranch {
+            session_id: session.id,
+            id: BranchId::new(),
+            from: Some(user),
+        },
+    ) else {
+        panic!("expected a branch")
+    };
+    let sibling_session = Session {
+        active_branch: sibling.id,
+        ..session.clone()
+    };
+    append(&mut store, &sibling_session, call("unrelated.txt"));
+
+    let page = store.read_session_tree(session.id, None, 10).unwrap();
+    let result = page.entries.iter().find(|entry| entry.id == tool).unwrap();
+    assert_eq!(result.kind, TreeEntryKind::Tool);
+    assert_eq!(result.preview, "[read: note.txt]");
+}
+
+#[test]
+fn tree_label_cas_replay_and_clear_use_the_latest_label() {
+    let directory = tempfile::tempdir().unwrap();
+    let journal = directory.path().join("journal.sqlite3");
+    let mut store = Store::open(&journal).unwrap();
+    let source = new_session(&mut store);
+    let target = append(&mut store, &source, message(Role::User, "first"));
+    let other = new_session(&mut store);
+    let foreign = append(&mut store, &other, message(Role::User, "foreign"));
+    let set = |target, label, context_revision| {
+        CommandRequest::new(Command::SetTreeLabel {
+            session_id: source.id,
+            node_id: target,
+            label,
+            expected_revision: source.metadata_revision,
+            expected_context_revision: context_revision,
+        })
+    };
+    let last = store.last_event_sequence().unwrap();
+    for (node, label) in [
+        (foreign, "label".to_owned()),
+        (target, " ".into()),
+        (target, "line\nbreak".into()),
+        (target, "a".repeat(MAX_TREE_LABEL_BYTES + 1)),
+    ] {
+        assert!(matches!(
+            store.execute(&set(node, Some(label), 1), 60),
+            Err(StoreError::Invalid(_))
+        ));
+    }
+    assert_eq!(last, store.last_event_sequence().unwrap());
+
+    let label_text = "λ".repeat(MAX_TREE_LABEL_BYTES / 2);
+    let label = set(target, Some(format!("  {label_text}  ")), 1);
+    let clear_stale = set(target, None, 1);
+    let applied = store.execute(&label, 61).unwrap();
+    assert_eq!(store.execute(&label, 62).unwrap(), applied);
+    let CommandResult::Node { node, branch } = &applied.result else {
+        panic!("expected a label node")
+    };
+    assert!(matches!(
+        &node.payload,
+        NodePayload::ImportedMetadata(ImportedMetadata::Label { target: id, label })
+            if *id == target && label.as_deref() == Some(label_text.as_str())
+    ));
+    assert!(matches!(
+        store.execute(&clear_stale, 63),
+        Err(StoreError::Conflict(_))
+    ));
+    drop(store);
+
+    let mut store = Store::open(journal).unwrap();
+    let label_for_target = |store: &Store| {
+        store
+            .read_session_tree(source.id, None, 10)
+            .unwrap()
+            .entries
+            .into_iter()
+            .find(|entry| entry.id == target)
+            .unwrap()
+    };
+    let entry = label_for_target(&store);
+    assert_eq!(entry.label.as_deref(), Some(label_text.as_str()));
+    assert_eq!(entry.label_timestamp, Some(61));
+    store
+        .execute(&set(target, None, branch.context_revision), 64)
+        .unwrap();
+    let cleared = label_for_target(&store);
+    assert_eq!(cleared.label, None);
+    assert_eq!(cleared.label_timestamp, None);
+}
