@@ -95,7 +95,7 @@ impl ServiceManager {
                 || self.spec.executable != daemon.executable)
         {
             return Err(ServiceError::Ownership(
-                "the daemon changed before settings activation; retry with the current daemon"
+                "the daemon changed before settings activation. Retry with the current daemon"
                     .into(),
             ));
         }

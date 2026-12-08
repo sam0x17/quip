@@ -204,9 +204,7 @@ impl EditSession {
             .await
             .map_err(|error| match error {
                 ServiceError::Busy(_) => {
-                    format!(
-                        "Settings application deferred. {error}. Retry from /settings when ready."
-                    )
+                    "Settings application deferred. Retry after the current work finishes.".into()
                 }
                 ServiceError::SettingsRestored(_) => {
                     format!("{error}. Reopen /settings before retrying.")
