@@ -112,8 +112,13 @@ struct Entry {
 
 struct Notice {
     after: Option<NodeId>,
-    message: String,
-    status: bool,
+    content: NoticeContent,
+}
+
+enum NoticeContent {
+    Text(String),
+    Status(String),
+    Hotkeys,
 }
 
 /// Stores sanitized previews of one history window, never the entire session.
@@ -269,37 +274,50 @@ impl Transcript {
 
     /// Consecutive status updates share one line until another chat entry arrives.
     pub(crate) fn add_notice(&mut self, message: String, status: bool) {
-        let after = self.latest_id();
         let message = safe_text(&message);
+        self.push_notice(if status {
+            NoticeContent::Status(message)
+        } else {
+            NoticeContent::Text(message)
+        });
+    }
+
+    pub(crate) fn show_hotkeys(&mut self) {
+        self.push_notice(NoticeContent::Hotkeys);
+    }
+
+    fn push_notice(&mut self, content: NoticeContent) {
+        let after = self.latest_id();
         self.cached_width = None;
-        if status
+        if matches!(content, NoticeContent::Status(_))
             && let Some(last) = self.notices.back_mut()
-            && last.status
+            && matches!(last.content, NoticeContent::Status(_))
             && last.after == after
         {
-            last.message = message;
+            last.content = content;
             return;
         }
         if self.notices.len() == 32 {
             self.notices.pop_front();
         }
-        self.notices.push_back(Notice {
-            after,
-            message,
-            status,
-        });
+        self.notices.push_back(Notice { after, content });
     }
 
     fn render_notices(&self, rows: &mut Rows, width: u16, after: Option<NodeId>) {
         for notice in self.notices.iter().filter(|notice| notice.after == after) {
             rows.push(Line::raw(""));
-            rows.padded(
-                &notice.message,
-                width,
-                crate::palette::role("dim"),
-                Style::default(),
-                false,
-            );
+            match &notice.content {
+                NoticeContent::Status(message) | NoticeContent::Text(message) => {
+                    rows.padded(
+                        message,
+                        width,
+                        crate::palette::role("dim"),
+                        Style::default(),
+                        false,
+                    );
+                }
+                NoticeContent::Hotkeys => rows.hotkeys(width),
+            }
         }
     }
 
@@ -568,6 +586,32 @@ impl Rows {
         for logical in text.split('\n') {
             self.styled(&[Span::styled(logical, style)], width, base, word_wrap);
         }
+    }
+
+    fn hotkeys(&mut self, width: u16) {
+        // Pi 1.8.0 interactive-mode.js uses a bordered, padded Markdown table.
+        let border = Line::styled(
+            "─".repeat(usize::from(width)),
+            crate::palette::role("border"),
+        );
+        self.push(border.clone());
+        self.padded(
+            "Keyboard Shortcuts",
+            width,
+            crate::palette::role("accent").add_modifier(Modifier::BOLD),
+            Style::default(),
+            false,
+        );
+        self.push(Line::raw(""));
+        self.push(Line::raw(""));
+        let bindings = include_str!("transcript/hotkeys.md");
+        #[cfg(target_os = "macos")]
+        let bindings = bindings.replace("Alt+", "Option+");
+        #[cfg(target_os = "macos")]
+        let bindings = bindings.as_str();
+        self.markdown(bindings, width, Style::default(), false);
+        self.push(Line::raw(""));
+        self.push(border);
     }
 
     fn markdown(&mut self, text: &str, width: u16, style: Style, user: bool) {

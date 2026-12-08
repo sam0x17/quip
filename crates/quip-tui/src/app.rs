@@ -754,6 +754,19 @@ impl App {
         }
     }
 
+    fn copy_last_assistant(&mut self, actions: &mpsc::Sender<Action>) -> bool {
+        if self.pending {
+            return false;
+        }
+        if let Some(session) = &self.session {
+            self.pending = self.send(actions, Action::CopyLastAssistant(session.id));
+            self.pending
+        } else {
+            self.notice("No agent messages to copy yet.".into());
+            true
+        }
+    }
+
     fn notice(&mut self, message: String) {
         self.transcript.add_notice(message, false);
     }
@@ -1030,16 +1043,13 @@ impl App {
             "/fork" => self.open_tree(tree::Mode::Fork, actions),
             "/clone" => self.clone_session(actions),
             "/help" | "/hotkeys" => {
-                self.status = "escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ctrl+t thinking · ctrl+o more".into();
+                self.status.clear();
+                self.scroll = 0;
+                self.transcript.show_hotkeys();
             }
             "/copy" if argument.is_empty() => {
-                if let Some(session) = &self.session {
-                    if !self.send(actions, Action::CopyLastAssistant(session.id)) {
-                        return false;
-                    }
-                    self.pending = true;
-                } else {
-                    self.notice("No agent messages to copy yet.".into());
+                if !self.copy_last_assistant(actions) {
+                    return false;
                 }
             }
             "/rename" if argument.is_empty() && self.session.is_some() => {
@@ -1375,6 +1385,38 @@ mod tests {
         assert!(app.editor.is_empty());
         assert!(app.key(ctrl_c, &tx));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn hotkeys_are_local_and_copy_shortcut_preserves_the_composer() {
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(4);
+        app.editor.set_text("/hotkeys").unwrap();
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(rx.try_recv().is_err());
+        for width in [140, 40] {
+            let lines = app.transcript.rows(width);
+            let table = lines
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(table.contains("Keyboard Shortcuts") && table.contains("Navigation"));
+            assert!(table.contains("Ctrl+X") && table.contains("Ctrl+G"));
+            assert!(lines.iter().all(|line| line.width() <= usize::from(width)));
+        }
+        app.editor.set_text("λ unfinished").unwrap();
+        app.key(key(KeyCode::Char('x'), KeyModifiers::CONTROL), &tx);
+        assert!(
+            matches!(rx.try_recv().unwrap(), Action::CopyLastAssistant(id) if id == app.session.as_ref().unwrap().id)
+        );
+        app.key(key(KeyCode::Char('x'), KeyModifiers::CONTROL), &tx);
+        assert!(rx.try_recv().is_err());
+        app.update(Update::Clipboard(
+            "Copied last agent message to clipboard".into(),
+        ));
+        assert!(!app.pending);
+        assert_eq!(app.editor.text(), "λ unfinished");
     }
 
     #[test]
