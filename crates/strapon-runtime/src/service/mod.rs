@@ -107,6 +107,7 @@ pub struct ServiceStatus {
     pub registration: PathBuf,
     pub installed: bool,
     pub executable: Option<PathBuf>,
+    pub previous_executable: Option<PathBuf>,
     pub enabled: bool,
     pub inhibited: bool,
     pub manager_state: ManagerState,
@@ -412,6 +413,10 @@ impl ServiceManager {
             registration: layout.identity.registration.clone(),
             installed: executable.is_some(),
             executable,
+            previous_executable: manifest
+                .previous
+                .as_ref()
+                .map(|prior| prior.executable.clone()),
             enabled: manager.enabled.unwrap_or(manifest.current.enabled),
             inhibited: manifest.current.inhibited,
             manager_state: manager.state,
@@ -561,6 +566,7 @@ fn empty_status(layout: &Layout) -> ServiceStatus {
         registration: layout.identity.registration.clone(),
         installed: false,
         executable: None,
+        previous_executable: None,
         enabled: false,
         inhibited: true,
         manager_state: ManagerState::Unloaded,

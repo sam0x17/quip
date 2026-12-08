@@ -130,6 +130,13 @@ to record a pause and wait for owned work to wind down. Restart preserves those
 paused runs for explicit resume. `daemon rollback` restores the previous
 registration after stop, or removes the registration after a first install.
 
+On a development installation, `strapon update --from-binary PATH --sha256 DIGEST
+--wait` stages an approved build and applies it when the service is idle. It
+switches the executable on PATH after the replacement daemon starts. If you
+interrupt the wait, run `strapon update --wait` to continue the queued update.
+Use `--install-path` for a development installation outside
+`~/.local/bin/strapon`.
+
 ### qwen-pi migration inventory
 
 Run `strapon migration inventory` to see which chats, settings files, and model

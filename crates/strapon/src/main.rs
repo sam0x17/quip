@@ -7,6 +7,7 @@ mod daemon_cli;
 mod migration_cli;
 mod print;
 mod settings_cli;
+mod update_cli;
 
 use daemon_cli::DaemonAction;
 use settings_cli::SettingsAction;
@@ -66,6 +67,8 @@ enum Action {
         #[command(subcommand)]
         command: SettingsAction,
     },
+    /// Apply a verified local CLI and daemon update.
+    Update(update_cli::UpdateArgs),
     /// Inspect qwen-pi sources before migration.
     Migration {
         #[command(subcommand)]
@@ -218,6 +221,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         Action::ExecGate => unreachable!("exec gate is handled before runtime startup"),
         Action::Daemon { command } => daemon_cli::run(paths, command).await?,
         Action::Settings { command } => settings_cli::run(paths, command).await?,
+        Action::Update(options) => update_cli::run(paths, options).await?,
         Action::Path => println!(
             "{}",
             serde_json::json!({"state": paths.state, "config": paths.config})
@@ -240,6 +244,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Action::Daemon { .. }
                 | Action::Settings { .. }
+                | Action::Update(_)
                 | Action::Migration { .. }
                 | Action::Path
                 | Action::ExecGate
