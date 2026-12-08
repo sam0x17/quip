@@ -224,8 +224,10 @@ still checks each request.
 
 On a 128 GiB M5 Max, the offloaded abliterated model completed a synthetic
 1,014,927-token prompt in 789.7 seconds. Its footprint after a short turn
-was 37.04 GiB and peaked at 81.69 GiB during the long request. With other apps
-running on the same Mac, the in-memory profile hit its prefill memory limit.
+was 37.04 GiB and peaked at 81.69 GiB during the long request. The in-memory
+profile hit its admission limit on one attempt. With more memory available it
+started prefill, and the test watchdog stopped it when host reserve fell
+below 12%.
 
 On Apple Silicon, run `quip model download qwen4-standard` or
 `quip model download qwen4-abliterated`. With no model argument, Quip picks the
