@@ -1,6 +1,7 @@
 //! Inventory and offline import of qwen-pi migration sources.
 
 mod apply;
+mod batch;
 mod preferences;
 mod source_fs;
 
@@ -8,6 +9,7 @@ pub use apply::{
     ImportSessionRequest, SessionImportError, bind_imported_session, list_imported_branches,
     write_imported_jsonl,
 };
+pub use batch::{ChatImportSelection, ChatImportWriter, ReviewedChatBatch};
 pub use preferences::{QwenPiPreferences, SettingsImportError, SettingsImportReview};
 
 use crate::RuntimePaths;
@@ -17,7 +19,7 @@ use quip_agent::context::{
 };
 use quip_models::catalog::MODEL_CATALOG;
 use rustix::fs::FileType;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -32,9 +34,18 @@ const MAX_SETTINGS_FILE: usize = 8 * 1024 * 1024;
 
 /// Location hints. Inventory follows a source root alias once, then opens
 /// each session directory and file relative to that pinned root.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct QwenPiSource {
+    #[serde(
+        serialize_with = "serialize_path",
+        deserialize_with = "deserialize_path"
+    )]
     pub runtime: PathBuf,
+    #[serde(
+        serialize_with = "serialize_path",
+        deserialize_with = "deserialize_path"
+    )]
     pub config: PathBuf,
 }
 
@@ -376,16 +387,8 @@ impl QwenPiSource {
         path: &Path,
         limits: PiImportLimits,
     ) -> Result<(PathBuf, Vec<u8>), InventoryError> {
-        let mut parts = path.components();
-        let (child, file) = match (parts.next(), parts.next(), parts.next()) {
-            (Some(Component::Normal(file)), None, None) if session_filename(file) => (None, file),
-            (Some(Component::Normal(child)), Some(Component::Normal(file)), None)
-                if session_filename(file) =>
-            {
-                (Some(child), file)
-            }
-            _ => return Err(InventoryError::InvalidSessionPath(path.to_owned())),
-        };
+        let (child, file) = session_path(path)
+            .ok_or_else(|| InventoryError::InvalidSessionPath(path.to_owned()))?;
         let runtime = canonicalize(&self.runtime)?;
         let root = access(&runtime, source_fs::open_root(&runtime))?;
         let pi = access(
@@ -522,6 +525,19 @@ fn optional_root(path: &Path) -> Result<Option<OwnedFd>, InventoryError> {
 
 fn session_filename(name: &OsStr) -> bool {
     Path::new(name).extension() == Some(OsStr::new("jsonl"))
+}
+
+fn session_path(path: &Path) -> Option<(Option<&OsStr>, &OsStr)> {
+    let mut parts = path.components();
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(Component::Normal(file)), None, None) if session_filename(file) => Some((None, file)),
+        (Some(Component::Normal(child)), Some(Component::Normal(file)), None)
+            if session_filename(file) =>
+        {
+            Some((Some(child), file))
+        }
+        _ => None,
+    }
 }
 
 fn report_session(
@@ -720,8 +736,42 @@ impl<'a> From<&'a Path> for ReportPath<'a> {
     }
 }
 
-fn serialize_path<S: serde::Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+pub(crate) fn serialize_path<S: serde::Serializer>(
+    path: &Path,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
     ReportPath::from(path).serialize(serializer)
+}
+
+fn deserialize_path<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<PathBuf, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged, deny_unknown_fields)]
+    enum EncodedPath {
+        Text(PathBuf),
+        Bytes { unix_path_hex: String },
+    }
+
+    match EncodedPath::deserialize(deserializer)? {
+        EncodedPath::Text(path) => Ok(path),
+        EncodedPath::Bytes { unix_path_hex } => {
+            use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+            let invalid = || serde::de::Error::custom("invalid hexadecimal path");
+            let (hex, remainder) = unix_path_hex.as_bytes().as_chunks::<2>();
+            if !remainder.is_empty() {
+                return Err(invalid());
+            }
+            let bytes: Vec<u8> = hex
+                .iter()
+                .map(|pair| {
+                    let digit = |byte: u8| char::from(byte).to_digit(16).ok_or_else(invalid);
+                    Ok((digit(pair[0])? * 16 + digit(pair[1])?) as u8)
+                })
+                .collect::<Result<_, D::Error>>()?;
+            Ok(OsString::from_vec(bytes).into())
+        }
+    }
 }
 
 fn serialize_paths<S: serde::Serializer>(
@@ -756,6 +806,26 @@ fn existing_models(root: &Path) -> Result<Vec<ExistingModel>, InventoryError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migration_record_paths_round_trip_non_utf8_and_reject_malformed_hex() {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+        let source = QwenPiSource {
+            runtime: OsString::from_vec(b"/old-\xff".to_vec()).into(),
+            config: "/old-config".into(),
+        };
+        let record = serde_json::to_value(&source).unwrap();
+        assert_eq!(record["runtime"]["unix_path_hex"], "2f6f6c642dff");
+        assert_eq!(record["config"], "/old-config");
+        let decoded: QwenPiSource = serde_json::from_value(record).unwrap();
+        assert_eq!(decoded.runtime, source.runtime);
+        assert_eq!(decoded.config, source.config);
+        for malformed in ["2f6", "é"] {
+            let encoded =
+                serde_json::json!({"runtime":{"unix_path_hex":malformed},"config":"/settings"});
+            assert!(serde_json::from_value::<QwenPiSource>(encoded).is_err());
+        }
+    }
 
     #[test]
     fn settings_lookup_uses_the_same_pinned_directory_as_the_snapshot() {

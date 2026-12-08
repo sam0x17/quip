@@ -31,6 +31,7 @@ impl ServiceManager {
         let layout = ownership::paths(&self.spec, true)?;
         let _operation = ownership::lock(&layout)?;
         update::require_no_update(&layout)?;
+        chat_import::require_no_chat_import(&layout)?;
         let Some(mut pending) = ownership::read_setup(&layout)? else {
             return Ok(());
         };
@@ -52,6 +53,7 @@ impl ServiceManager {
         let _operation = ownership::lock(&layout)?;
         update::require_no_update(&layout)?;
         require_no_setup(&layout)?;
+        chat_import::require_no_chat_import(&layout)?;
         let store = SettingsStore::open(&layout.identity.config).map_err(settings_error)?;
         let settings = store.lock_activation().map_err(settings_error)?;
         let prepared = settings
@@ -83,7 +85,8 @@ impl ServiceManager {
         ownership::save_setup(&layout, &pending)?;
         let result = async {
             if let Some(mut manifest) = ownership::read(&layout)? {
-                self.stop_setup_service(&layout, &mut manifest).await?;
+                self.stop_with_transition_wait(&layout, &mut manifest)
+                    .await?;
             }
             settings.apply(&pending.settings).map_err(settings_error)?;
             self.install_inner(&layout).await?;
@@ -167,7 +170,7 @@ impl ServiceManager {
                 Some("installing" | "rolling_back")
             )
         {
-            self.stop_setup_service(layout, current).await?;
+            self.stop_with_transition_wait(layout, current).await?;
         }
         settings
             .restore(&pending.settings)
@@ -183,7 +186,7 @@ impl ServiceManager {
         ownership::remove_setup(layout)
     }
 
-    async fn stop_setup_service(
+    pub(super) async fn stop_with_transition_wait(
         &self,
         layout: &Layout,
         manifest: &mut Manifest,

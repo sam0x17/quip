@@ -235,7 +235,7 @@ overrides the source's model choice. Model destinations already saved in Quip
 retain precedence. Setup can reuse legacy weights after verifying their digests.
 If a source setting falls outside Quip's supported range, setup reports the
 validation error before activation. The source installation stays available for
-the offline chat import below.
+chat import.
 
 ### Import qwen-pi chats
 
@@ -245,9 +245,21 @@ sizes, and compatibility findings. It reads the existing installation and can
 run without a daemon or destination state directory. Use `--source-runtime`
 and `--source-config` for a nondefault installation.
 
-Stop the destination daemon before importing. Select one session path and its
-SHA-256 from the inventory. The path is relative to `pi/sessions` in the source
-runtime directory.
+Add `--import-chat 'project/chat.jsonl=DIGEST'` to `quip setup --import-qwen-pi`
+to import a reviewed chat. Repeat the flag to select multiple chats. Use the
+path relative to `pi/sessions` in the source runtime and the SHA-256 from the
+inventory. Add `--review-import` to check the selection before setup. For a
+different digest of an already imported source, append the latest import
+revision as `:REVISION` after the digest.
+
+Setup activates Quip before importing the selected chats. It stops the daemon
+while writing to the journal, then restarts it and reports session and branch
+IDs. Rerun `quip setup` if this phase is interrupted. If the report lists a
+failed chat, correct that selection before starting another batch. Open any
+committed chats with `quip resume` after the daemon restarts.
+
+For a standalone import, stop the destination daemon and select a path and
+digest from the inventory.
 
 ```sh
 quip daemon stop
@@ -273,9 +285,10 @@ IDs, then `quip session select-branch SESSION_ID BRANCH_ID` after starting it.
 bytes to standard output while the daemon is stopped.
 
 The first import advances the destination journal to schema 2 and saves a
-verified private schema 1 backup for an existing journal. Binaries that
-understand only schema 1 cannot open an imported journal. Keep a Quip
-executable that supports schema 2 when rolling back the service.
+verified private schema 1 backup for an existing journal. Service rollback
+restores the prior registration and keeps the journal, including committed
+imports. Setup saves imported chats as idle history. Use a Quip executable
+that supports schema 2 to open the imported journal after rollback.
 
 ### Chat history
 
