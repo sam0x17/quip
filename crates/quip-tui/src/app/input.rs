@@ -139,15 +139,21 @@ impl App {
             KeyCode::Char('t') if control && !alt => {
                 self.thinking = !self.thinking;
                 self.transcript.set_visibility(self.thinking, self.tools);
-                self.notice(if self.thinking {
-                    "Thinking blocks: visible".into()
-                } else {
-                    "Thinking blocks: hidden".into()
-                });
+                self.transcript.add_notice(
+                    if self.thinking {
+                        "Thinking blocks: visible".into()
+                    } else {
+                        "Thinking blocks: hidden".into()
+                    },
+                    true,
+                );
             }
             KeyCode::Char('o') if control && !alt => {
                 self.tools = !self.tools;
                 self.transcript.set_visibility(self.thinking, self.tools);
+                let state = if self.tools { "expanded" } else { "collapsed" };
+                self.transcript
+                    .add_notice(format!("Tool output: {state}"), true);
             }
             KeyCode::PageUp if !control => self.scroll = self.scroll.saturating_add(12),
             KeyCode::PageDown if !control => self.scroll = self.scroll.saturating_sub(12),

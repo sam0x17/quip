@@ -125,12 +125,18 @@ reject concurrent changes to the underlying file. Saved settings apply when the
 daemon next starts. The custom prompt is limited to 64 KiB and is applied to
 existing chats when their next execution begins.
 
-In chat, `/settings` edits the system prompt and global skill discovery. The
-model catalog is visible in the panel. Choosing catalog weights and setting
-the resident instance count and unload timeout require managed inference.
-The panel saves settings before attempting a normal
-service restart. If a turn is active, reopen the panel to retry application
-after it finishes. Foreground daemons apply saved changes on restart.
+In chat, `/settings` edits the system prompt and global skill discovery. With
+managed oMLX, it also selects the model, sets the RAM-limited instance count,
+and sets the idle unload interval in seconds. Use `0` to keep models loaded
+while the daemon runs. If a model still needs weights, run the
+`quip model download` command shown in the panel and retry.
+
+Managed edits use the setup transaction. If active work prevents the service
+from stopping, the draft stays open so you can retry. If the new service
+fails to start, Quip restores the prior settings and service. Foreground
+daemons apply saved changes on restart. External inference uses its own model
+alias, instance count, and unload policy. Select a catalog entry for the
+command to switch to managed oMLX.
 
 `quip doctor` checks local setup and prints the saved settings revision,
 the revision loaded by the daemon, service and socket status, and the
@@ -209,6 +215,19 @@ daemon. It installs Lightpanda when enabled. `quip setup --model qwen4-standard`
 chooses that model for activation. A rerun uses the saved model and verifies
 existing files. If the default model directory is absent, setup looks for the
 same pinned model in qwen-pi and can reuse it from its original location.
+
+To reduce unified memory use, run `quip settings edit` and set
+`qwen4_ple_ssd_offload = true` under `[execution]` for managed oMLX. After the
+daemon restarts, oMLX reads the Qwen4 PLE embedding rows from the existing model
+files. This keeps the 8-bit weights and can slow generation. The memory guard
+still checks each request.
+
+On a 128 GiB M5 Max, the offloaded abliterated model completed a synthetic
+1,014,927-token prompt in 789.7 seconds. Its footprint after a short turn
+was 37.04 GiB and peaked at 81.69 GiB during the long request. The in-memory
+profile hit its admission limit on one attempt. With more memory available it
+started prefill, and the test watchdog stopped it when host reserve fell
+below 12%.
 
 On Apple Silicon, run `quip model download qwen4-standard` or
 `quip model download qwen4-abliterated`. With no model argument, Quip picks the
@@ -513,17 +532,25 @@ cargo metadata --locked --no-deps --format-version 1
 cargo package --workspace --list --locked --allow-dirty
 ```
 
-`--allow-dirty` permits content inspection during development; it does not
-publish or build an archive. These checks do not prove that the crates build
-independently after packaging. A later gate will stage their versioned
-dependencies in a temporary local registry and build the packaged artifacts in
-dependency order. Do not run `cargo publish` or enable publication without the
-user's authorization.
+To build and install from the archives, run the package rehearsal with Python
+3.11 or later in a clean checkout. The first command uses the checkout's pinned
+compiler. The second runs the same build on the minimum supported compiler.
 
-Crate packages currently include their own `src/` and `tests/` directories.
-Repository-level fixtures are not included. Tests that depend on those fixtures
-will need fixture staging or a separate nonpublished test runner for the package
-rehearsal.
+```sh
+python3 scripts/rehearse-packages.py
+RUSTUP_TOOLCHAIN=1.89.0 python3 scripts/rehearse-packages.py
+```
+
+Cargo reads the workspace lock and fetches any missing dependencies into its
+usual cache. The script verifies their SHA-256 digests and copies them to a
+temporary local registry. It then runs Cargo offline with a fresh build
+directory and Cargo home. Cargo packages and builds each workspace member in
+dependency order. The script checks each archive's lockfile against the staged
+digests before adding the archive to the registry. Finally it installs
+`quip-cli` from the registry, checks its version and verifies that `quip path`
+reports the supplied state and config directories. The script removes the
+temporary directory on exit.
+Tests that read repository-level Pi fixtures run in the workspace CI.
 
 ## Fixtures and live qualification
 

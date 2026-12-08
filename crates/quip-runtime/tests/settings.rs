@@ -872,14 +872,36 @@ python = '/private/runtime with spaces/venv/bin/python'
     assert_eq!(managed.idle_timeout_seconds, 900);
     assert_eq!(managed.port, None);
     assert!(managed.replay_thinking);
-    assert_eq!(
-        Settings::from_toml(&settings.to_toml().unwrap()).unwrap(),
-        settings
-    );
+    assert!(!managed.qwen4_ple_ssd_offload);
+    let encoded = settings.to_toml().unwrap();
+    assert!(!encoded.contains("qwen4_ple_ssd_offload"));
+    assert_eq!(Settings::from_toml(&encoded).unwrap(), settings);
     assert!(
         settings
             .execution_config(std::env::current_exe().unwrap(), CredentialMode::Service)
             .is_err()
+    );
+}
+
+#[test]
+fn managed_omlx_ple_offload_round_trips_when_enabled() {
+    let settings = Settings::from_toml(
+        r#"schema_version = 1
+revision = 0
+[execution]
+mode = 'managed_omlx'
+python = '/private/venv/bin/python'
+qwen4_ple_ssd_offload = true
+"#,
+    )
+    .unwrap();
+    let ExecutionSettings::ManagedOmlx(managed) = &settings.execution else {
+        panic!("managed fixture parsed as a different engine");
+    };
+    assert!(managed.qwen4_ple_ssd_offload);
+    assert_eq!(
+        Settings::from_toml(&settings.to_toml().unwrap()).unwrap(),
+        settings
     );
 }
 

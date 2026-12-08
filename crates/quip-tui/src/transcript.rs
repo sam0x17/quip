@@ -110,9 +110,16 @@ struct Entry {
     bytes: usize,
 }
 
+struct Notice {
+    after: Option<NodeId>,
+    message: String,
+    status: bool,
+}
+
 /// Stores sanitized previews of one history window, never the entire session.
 pub(crate) struct Transcript {
     entries: VecDeque<Entry>,
+    notices: VecDeque<Notice>,
     bytes: usize,
     earlier_history: bool,
     thinking: bool,
@@ -126,6 +133,7 @@ impl Default for Transcript {
     fn default() -> Self {
         Self {
             entries: VecDeque::new(),
+            notices: VecDeque::new(),
             bytes: 0,
             earlier_history: false,
             thinking: true,
@@ -250,9 +258,49 @@ impl Transcript {
         self.entries.front().map(|entry| entry.id)
     }
 
-    #[cfg(test)]
     pub(crate) fn latest_id(&self) -> Option<NodeId> {
         self.entries.back().map(|entry| entry.id)
+    }
+
+    pub(crate) fn clear_notices(&mut self) {
+        self.notices.clear();
+        self.cached_width = None;
+    }
+
+    /// Consecutive status updates share one line until another chat entry arrives.
+    pub(crate) fn add_notice(&mut self, message: String, status: bool) {
+        let after = self.latest_id();
+        let message = safe_text(&message);
+        self.cached_width = None;
+        if status
+            && let Some(last) = self.notices.back_mut()
+            && last.status
+            && last.after == after
+        {
+            last.message = message;
+            return;
+        }
+        if self.notices.len() == 32 {
+            self.notices.pop_front();
+        }
+        self.notices.push_back(Notice {
+            after,
+            message,
+            status,
+        });
+    }
+
+    fn render_notices(&self, rows: &mut Rows, width: u16, after: Option<NodeId>) {
+        for notice in self.notices.iter().filter(|notice| notice.after == after) {
+            rows.push(Line::raw(""));
+            rows.padded(
+                &notice.message,
+                width,
+                crate::palette::role("dim"),
+                Style::default(),
+                false,
+            );
+        }
     }
 
     /// Rewrapping occurs only when the window, visibility, or width changes.
@@ -262,6 +310,9 @@ impl Transcript {
             let mut rows = Rows::new(self.theme);
             if self.earlier_history {
                 rows.wrapped(HISTORY_NOTICE, width, Style::default().fg(Color::DarkGray));
+            }
+            if !self.earlier_history {
+                self.render_notices(&mut rows, width, None);
             }
             let (results, consumed_results) = self.tool_results();
             for (entry_index, entry) in self.entries.iter().enumerate() {
@@ -278,6 +329,7 @@ impl Transcript {
                         },
                     );
                 }
+                self.render_notices(&mut rows, width, Some(entry.id));
             }
             self.cached_rows = rows.finish(width);
             self.cached_width = Some(width);
@@ -1230,6 +1282,41 @@ mod tests {
         assert!(rendered.contains("hello redlink safe"));
         assert!(!rendered.contains("private payload"));
         assert!(!rendered.contains("bad.invalid"));
+    }
+
+    #[test]
+    fn status_lines_coalesce_between_messages_and_remain_in_transcript_order() {
+        let mut transcript = Transcript::new();
+        let first = node(NodePayload::Message(Message::text(
+            Role::User,
+            "first turn",
+        )));
+        let second = node(NodePayload::Message(Message::text(
+            Role::User,
+            "second turn",
+        )));
+        transcript.append(&first);
+        transcript.add_notice("expanded".into(), true);
+        transcript.add_notice("hidden".into(), true);
+        transcript.add_notice("disk full".into(), false);
+        transcript.add_notice("retry".into(), true);
+        transcript.append(&second);
+        transcript.add_notice("done".into(), true);
+        transcript.replace(&[first, second]);
+        let text = lines(&mut transcript, 80);
+        assert!(!text.contains("expanded"));
+        let offsets = [
+            "first turn",
+            "hidden",
+            "disk full",
+            "retry",
+            "second turn",
+            "done",
+        ]
+        .map(|needle| text.find(needle).unwrap());
+        assert!(offsets.windows(2).all(|pair| pair[0] < pair[1]));
+        transcript.clear_notices();
+        assert!(!lines(&mut transcript, 80).contains("done"));
     }
 
     #[test]

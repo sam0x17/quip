@@ -343,7 +343,9 @@ impl App {
 
 pub(in crate::app) fn progress_row(spinner: char, message: &'static str) -> Line<'static> {
     Line::from(vec![
-        Span::styled(format!(" {spinner} "), role("accent")),
+        Span::raw(" "),
+        Span::styled(spinner.to_string(), role("accent")),
+        Span::raw(" "),
         Span::styled(message, role("muted")),
     ])
 }

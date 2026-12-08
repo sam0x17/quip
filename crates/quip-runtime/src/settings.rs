@@ -143,6 +143,9 @@ pub struct ManagedOmlxSettings {
     pub max_active_runs: usize,
     #[serde(default = "default_replay_thinking")]
     pub replay_thinking: bool,
+    /// Read Qwen4's PLE rows from the model files to reduce memory residency.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub qwen4_ple_ssd_offload: bool,
 }
 
 impl ManagedOmlxSettings {
@@ -155,6 +158,7 @@ impl ManagedOmlxSettings {
             port: None,
             max_active_runs: default_active_runs(),
             replay_thinking: default_replay_thinking(),
+            qwen4_ple_ssd_offload: false,
         }
     }
 
@@ -195,6 +199,10 @@ fn default_active_runs() -> usize {
 
 fn default_replay_thinking() -> bool {
     true
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]

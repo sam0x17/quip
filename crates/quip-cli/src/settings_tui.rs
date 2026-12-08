@@ -4,15 +4,15 @@ use quip_models::catalog::MODEL_CATALOG;
 use quip_runtime::{
     AppliedSettings, Client, CredentialMode, ExecutionSettings, RuntimePaths, Settings,
     SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore,
-    engine::omlx::maximum_instances,
+    engine::omlx::{maximum_instances, verified_model_path},
     lifecycle_status,
-    service::{ServiceManager, ServiceSpec, SystemCommandRunner},
+    service::{ServiceError, ServiceManager, ServiceSpec, SystemCommandRunner},
 };
 use quip_tui::settings::{
     Applied, Draft, ManagedOmlxDraft, ModelSummary, SaveFuture, Session, Snapshot, Source,
 };
 use quip_types::{ClientAction, DisplayProfile, LifecycleStatus, ServerResult};
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{io, path::PathBuf, sync::Arc, time::Duration};
 
 pub(crate) struct SettingsSource;
 
@@ -110,23 +110,12 @@ impl Session for EditSession {
                             ..self.original.clone()
                         }
             });
-            let store = self.store.clone();
-            let stamp = self.stamp.clone();
-            let snapshot = tokio::task::spawn_blocking(move || match (stamp, settings) {
-                (Some(stamp), Some(settings)) => store.update(&stamp, settings),
-                (None, Some(settings)) => store.initialize(settings),
-                (Some(stamp), None) => {
-                    let snapshot = store.load()?;
-                    if snapshot.stamp != stamp {
-                        return Err(SettingsError::Conflict);
-                    }
-                    Ok(snapshot)
-                }
-                (None, None) => Err(SettingsError::Missing),
-            })
-            .await
-            .map_err(|error| error.to_string())?
-            .map_err(|error| error.to_string())?;
+            if matches!(self.original.execution, ExecutionSettings::ManagedOmlx(_))
+                && !only_lightpanda
+            {
+                return self.save_managed(settings).await;
+            }
+            let snapshot = self.persist(settings).await?;
             if only_lightpanda {
                 return Ok(Applied {
                     message: "Lightpanda setting saved.".into(),
@@ -139,6 +128,101 @@ impl Session for EditSession {
 }
 
 impl EditSession {
+    async fn persist(&self, settings: Option<Settings>) -> Result<SettingsSnapshot, String> {
+        let store = self.store.clone();
+        let stamp = self.stamp.clone();
+        tokio::task::spawn_blocking(move || match (stamp, settings) {
+            (Some(stamp), Some(settings)) => store.update(&stamp, settings),
+            (None, Some(settings)) => store.initialize(settings),
+            (Some(stamp), None) => {
+                let snapshot = store.load()?;
+                if snapshot.stamp != stamp {
+                    return Err(SettingsError::Conflict);
+                }
+                Ok(snapshot)
+            }
+            (None, None) => Err(SettingsError::Missing),
+        })
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())
+    }
+
+    async fn save_managed(&self, settings: Option<Settings>) -> Result<Applied, String> {
+        let current = self.persist(None).await?;
+        let (mut client, status) = connect(&self.paths).await?;
+        if settings.is_none() && self.is_applied(&status, &current.stamp)? {
+            return Ok(settings_applied(display_profile(&mut client).await));
+        }
+
+        let desired = settings.as_ref().unwrap_or(&current.settings);
+        let ExecutionSettings::ManagedOmlx(managed) = &desired.execution else {
+            return Err("Managed model settings are required.".into());
+        };
+        // Use the setup lock order and keep the model pinned through startup.
+        let _setup = self.store.lock_setup().map_err(staging_error)?;
+        let _model = self
+            .store
+            .lock_model_download(&managed.model)
+            .map_err(staging_error)?;
+        let directory = desired
+            .model_storage
+            .destination(&self.paths.config, &managed.model)
+            .map_err(|error| error.to_string())?;
+        crate::model_cli::check_model_destination(
+            desired,
+            &self.paths.config,
+            &managed.model,
+            &directory,
+        )
+        .map_err(|error| error.to_string())?;
+        verified_model_path(&self.paths.config, &managed.model, &directory).map_err(|error| {
+            format!(
+                "Model files need verification. Run `quip model download {}` and retry. {error}",
+                managed.model
+            )
+        })?;
+        desired
+            .managed_omlx_plan(&self.paths.config, status.identity.executable.clone())
+            .map_err(|error| error.to_string())?;
+
+        if status.identity.service_id.is_none() {
+            self.persist(settings).await?;
+            return Ok(Applied {
+                message: "Settings saved. Restart the foreground daemon to apply them.".into(),
+                profile: None,
+            });
+        }
+
+        let manager = self.service(status.identity.executable.clone())?;
+        let activated = manager
+            .activate_settings(
+                &current.stamp,
+                settings.unwrap_or(current.settings),
+                &status.identity,
+            )
+            .await
+            .map_err(|error| match error {
+                ServiceError::Busy(_) => {
+                    "Settings application deferred. Retry after the current work finishes.".into()
+                }
+                ServiceError::SettingsRestored(_) => {
+                    format!("{error}. Reopen /settings before retrying.")
+                }
+                _ => error.to_string(),
+            })?;
+        // The transaction checked the exact saved revision before committing.
+        // A reconnect is only needed to refresh the terminal's display profile.
+        let profile = if let Ok((mut client, live)) = connect(&self.paths).await
+            && activated.daemon.as_ref() == Some(&live.identity)
+        {
+            display_profile(&mut client).await
+        } else {
+            None
+        };
+        Ok(settings_applied(profile))
+    }
+
     fn candidate(&self, draft: &Draft) -> Result<Settings, String> {
         let mut settings = self.original.clone();
         match (
@@ -186,7 +270,7 @@ impl EditSession {
 
     async fn apply(&self, snapshot: &SettingsSnapshot) -> Applied {
         let (message, profile) = match self.activate(snapshot).await {
-            Ok(Activation::Applied(profile)) => ("Shared settings applied.".into(), profile),
+            Ok(Activation::Applied(profile)) => return settings_applied(profile),
             Ok(Activation::ForegroundRestartRequired) => (
                 "Settings saved. Restart the foreground daemon to apply them.".into(),
                 None,
@@ -207,12 +291,7 @@ impl EditSession {
             } else {
                 CredentialMode::Foreground
             };
-            if mode == CredentialMode::Service
-                || matches!(
-                    &snapshot.settings.execution,
-                    ExecutionSettings::ManagedOmlx(_)
-                )
-            {
+            if mode == CredentialMode::Service {
                 crate::daemon_cli::prepare_execution(
                     &self.paths,
                     &snapshot.settings,
@@ -224,14 +303,7 @@ impl EditSession {
             if mode == CredentialMode::Foreground {
                 return Ok(Activation::ForegroundRestartRequired);
             }
-            let home = std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .ok_or_else(|| "HOME is unset.".to_owned())?;
-            let spec =
-                ServiceSpec::for_current_user(self.paths.clone(), status.identity.executable, home)
-                    .map_err(|error| error.to_string())?;
-            ServiceManager::new(spec, Arc::new(SystemCommandRunner))
-                .map_err(|error| error.to_string())?
+            self.service(status.identity.executable)?
                 .restart(false)
                 .await
                 .map_err(|error| error.to_string())?;
@@ -241,12 +313,16 @@ impl EditSession {
                 return Err("The active daemon has a different settings revision.".into());
             }
         }
-        let request = client.request(ClientAction::GetDisplayProfile);
-        let profile = match tokio::time::timeout(Duration::from_secs(2), request).await {
-            Ok(Ok(ServerResult::DisplayProfile(profile))) => profile,
-            _ => None,
-        };
-        Ok(Activation::Applied(profile))
+        Ok(Activation::Applied(display_profile(&mut client).await))
+    }
+
+    fn service(&self, executable: PathBuf) -> Result<ServiceManager, String> {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| "HOME is unset.".to_owned())?;
+        let spec = ServiceSpec::for_current_user(self.paths.clone(), executable, home)
+            .map_err(|error| error.to_string())?;
+        ServiceManager::new(spec, Arc::new(SystemCommandRunner)).map_err(|error| error.to_string())
     }
 
     fn is_applied(&self, status: &LifecycleStatus, stamp: &SettingsStamp) -> Result<bool, String> {
@@ -260,6 +336,31 @@ impl EditSession {
                 && record.daemon == status.identity
                 && status.admission_open
         }))
+    }
+}
+
+fn staging_error(error: SettingsError) -> String {
+    match error {
+        SettingsError::Io(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            "Settings application deferred. Wait for the running setup or model download, then retry."
+                .into()
+        }
+        _ => error.to_string(),
+    }
+}
+
+fn settings_applied(profile: Option<DisplayProfile>) -> Applied {
+    Applied {
+        message: "Shared settings applied.".into(),
+        profile,
+    }
+}
+
+async fn display_profile(client: &mut Client) -> Option<DisplayProfile> {
+    let request = client.request(ClientAction::GetDisplayProfile);
+    match tokio::time::timeout(Duration::from_secs(2), request).await {
+        Ok(Ok(ServerResult::DisplayProfile(profile))) => profile,
+        _ => None,
     }
 }
 
@@ -388,13 +489,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unverified_model_switch_preserves_the_saved_draft_without_restart() {
+    async fn unverified_model_switch_leaves_the_saved_settings_and_daemon_untouched() {
         let root = tempfile::tempdir_in("/tmp").unwrap();
         let paths =
             RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
         let store = SettingsStore::open(&paths.config).unwrap();
         let managed = ManagedOmlxSettings::new(std::env::current_exe().unwrap());
-        store
+        let original = store
             .initialize(Settings {
                 execution: ExecutionSettings::ManagedOmlx(managed),
                 ..Settings::default()
@@ -423,18 +524,9 @@ mod tests {
         let mut edit = SettingsSource.open(&paths).unwrap();
         assert!(edit.draft.managed_omlx.is_some());
         edit.draft.model_alias = Some("qwen4-standard".into());
-        let outcome = edit.session.save(Some(edit.draft)).await.unwrap();
-        assert!(
-            outcome
-                .message
-                .starts_with("Settings saved. Application pending.")
-        );
-        assert!(outcome.profile.is_none());
-        let refreshed = SettingsSource.open(&paths).unwrap();
-        assert_eq!(
-            refreshed.draft.model_alias.as_deref(),
-            Some("qwen4-standard")
-        );
+        let error = edit.session.save(Some(edit.draft)).await.err().unwrap();
+        assert!(error.contains("quip model download qwen4-standard"));
+        assert_eq!(store.load().unwrap().toml, original.toml);
         assert_eq!(
             connect(&paths).await.unwrap().1.identity.instance_id,
             instance

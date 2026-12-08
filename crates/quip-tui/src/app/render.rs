@@ -156,17 +156,25 @@ impl App {
             .run
             .as_ref()
             .is_some_and(|run| matches!(run.state, RunState::Running | RunState::Waiting));
-        let top = if working {
-            self.working_border(width)
-        } else {
-            rule(width, self.border_style())
-        };
-        let mut dock = vec![Line::raw(""), top];
+        let mut dock = vec![Line::raw("")];
+        if working {
+            let message = match self.preview.as_ref().map(|preview| preview.phase) {
+                Some(TurnPhase::Compacting) => "Auto-compacting... (esc to cancel)",
+                _ => "Working",
+            };
+            dock.push(clip_line(
+                super::tree::summary::progress_row(self.spinner(), message),
+                usize::from(width),
+            ));
+            dock.push(Line::raw(""));
+        }
+        dock.push(rule(width, self.border_style()));
+        let editor_row = dock.len() as u16;
         dock.extend(view.lines.into_iter().map(Line::raw));
         dock.push(rule(width, self.border_style()));
         dock.extend(self.completion_rows(width, role("accent"), role("muted")));
 
-        let cursor = Some((view.cursor.0, view.cursor.1 + 2));
+        let cursor = Some((view.cursor.0, view.cursor.1.saturating_add(editor_row)));
         dock.extend(self.footer(width));
         Surface {
             document,
@@ -181,15 +189,10 @@ impl App {
         if !self.older {
             lines.extend(self.preview_rows(width));
         }
-        for status in self
-            .notices
-            .iter()
-            .map(String::as_str)
-            .chain(visible_status(&self.status).then_some(self.status.as_str()))
-        {
+        if visible_status(&self.status) {
             lines.push(Line::raw(""));
             lines.extend(
-                wrap_preview(status, width.saturating_sub(1))
+                wrap_preview(&self.status, width.saturating_sub(1))
                     .into_iter()
                     .map(|line| pad_line(line, role("dim"))),
             );
@@ -342,20 +345,6 @@ impl App {
         let spinner = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
         let frame = (self.started.elapsed().as_millis() / 80) as usize % spinner.len();
         spinner[frame]
-    }
-
-    fn working_border(&self, width: u16) -> Line<'static> {
-        let message = match self.preview.as_ref().map(|preview| preview.phase) {
-            Some(TurnPhase::Compacting) => "Compacting",
-            _ => "Working",
-        };
-        let title = truncate(
-            &format!("── {} {message} ", self.spinner()),
-            usize::from(width),
-            "",
-        );
-        let rest = "─".repeat(usize::from(width).saturating_sub(title.width()));
-        Line::styled(title + &rest, self.border_style())
     }
 
     fn preview_rows(&self, width: u16) -> Vec<Line<'static>> {
@@ -643,7 +632,12 @@ impl App {
                         .max(1),
                 ),
             ));
-            spans.push(Span::styled(safe_text(&right), role("dim")));
+            let occupied: usize = spans.iter().map(Span::width).sum();
+            let available = usize::from(width).saturating_sub(occupied);
+            spans.push(Span::styled(
+                truncate(&safe_text(&right), available, "..."),
+                role("dim"),
+            ));
             let row = clip_line(Line::from(spans), usize::from(width));
             lines.push(if selected {
                 row.style(role("selectedBg"))

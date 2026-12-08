@@ -108,7 +108,12 @@ impl ManagedOmlxPlan {
             };
             let generation = root.join(format!("generation-{}", CommandId::new()));
             let prepared = config
-                .stage_with_cache(&generation, self.host_memory_bytes, Some(&cache))
+                .stage_with_cache(
+                    &generation,
+                    self.host_memory_bytes,
+                    Some(&cache),
+                    self.managed.qwen4_ple_ssd_offload,
+                )
                 .map_err(engine_error)?;
             match prepared
                 .launch_with_lease(&self.managed.python, Some(process_lease.try_clone()?))

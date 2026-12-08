@@ -34,15 +34,15 @@ The executor discovers Codex, Claude, and enabled Claude plugin skills from expl
 | 1: persistent runtime | Journal and IPC on launchd/systemd, restart receipts, reviewed Pi settings and session imports with rollback rehearsal | qwen-pi service cutover |
 | 2: first useful agent | Provider streaming, native tools, context projection/compaction, skills, TUI/print clients, real Mac coding and skill turns, service-managed tool and environment smoke tests | Ephemeral sessions and remaining overflow fixtures |
 | 3: goals and children | Daemon goal loops, single-slot scheduling, durable two-way mail, restart recovery, isolated Git worktrees, explicit integration, child controls and resume picker | Real-model coordination and the remaining failure matrix |
-| 4: interface and settings | Terminal chat and resume, Ctrl-G, rename, tree/fork/clone with branch summaries, goal and agent controls, prompt and skill settings, per-chat Lightpanda and configured MCP | Managed model settings, steering and input queues, attachments, themes/templates, project resource trust, extensions, remaining Pi parity checks |
+| 4: interface and settings | Terminal chat and resume, Ctrl-G, rename, tree/fork/clone with branch summaries, goal and agent controls, managed model, instance and idle-time settings, prompt and skill settings, per-chat Lightpanda and configured MCP | Steering and input queues, attachments, themes/templates, project resource trust, extensions, remaining Pi parity checks |
 | 5: installation and migration | Mac Git install and setup, on-demand inference and idle unload, resumable model downloads, verified updates, reviewed Pi imports | Managed Linux setup and inference, legacy service cutover and rollback |
-| 6: qualification | CI configuration for macOS ARM64 and Linux x86_64 | Full parity evidence, hardware/context tests, failure matrix, performance measurements, packaged-artifact builds |
+| 6: qualification | CI on macOS ARM64 and Linux x86_64, Mac packaged-crate install on both compilers, Mac 1M-context test with SSD offload | Full parity evidence, Linux GPU qualification, failure matrix and performance measurements |
 
 The pinned llama.cpp candidate passed CUDA toolchain assembly and CMake configuration for the RTX 4090. The CPU-only build reached 17% before its supervisor stopped it at the host memory reserve. The shared GPU remains in use. Linux Lightpanda passed checksum verification, discovered all 13 MCP tools, and read a loopback page in x86_64 emulation.
 
 ## Verification
 
-[Development instructions](development.md) describe the checks and feature boundaries. The CI matrix covers both supported operating systems and both compiler versions; it uses synthetic fixtures without GPU access or model downloads. Configuring a job is not evidence that it passed. Package metadata/content inspection is separate from the later local-registry packaged-build rehearsal.
+[Development instructions](development.md) describe the checks and feature boundaries. The CI matrix covers both supported operating systems and both compiler versions; it uses synthetic fixtures without GPU access or model downloads. Configuring a job is not evidence that it passed. The local-registry rehearsal also builds the archives and installs the CLI with locked dependencies.
 
 Local foundation verification on December 8, 2026 passed on this Apple Silicon Mac:
 
@@ -110,3 +110,9 @@ A fresh Mac test home installed `quip-cli` from the public Git repository and ra
 The coordinated-agent, branch-summary, and reviewed chat import build passed 747 tests and one documentation example on each of Rust 1.89 and 1.100, with five opt-in tests skipped. Real terminal fixtures with a scripted provider exercised parent/child questions and replies, cross-project resume, child guidance, isolated Git integration, and custom branch summaries. The receipt checks covered daemon restart, interrupted summary generation, and lost replies. The first child registration advances the journal to schema 4.
 
 Full interface parity, real-model coordination, qwen-pi service cutover, managed Linux inference, and hardware-specific context qualification remain open.
+
+On the 128 GiB M5 Max, Quip's SSD-backed Qwen4 PLE profile processed 1,014,927 prompt tokens from a cold cache and returned both test markers. First-token latency was 787 seconds, total latency was 790 seconds, and the physical footprint peaked at 81.69 GiB. The in-memory profile hit the backend's admission limit once. On a second attempt with more headroom it reached the test's 12% host-memory reserve before returning a token. The default profile still uses resident weights. [Profile configuration](development.md)
+
+The combined interface build passed 750 tests and one documentation example on each supported compiler. A launchd and terminal rehearsal with fixture weights switched both managed model variants, changed the idle timeout, preserved an active turn through a settings retry, and rolled back a failed activation. A Pi terminal replay placed the working indicator and editor cursor on the reference rows and matched the resized screen. Other screens still differ, including the startup resource listing, settings display for external endpoints and resume counts.
+
+On this Mac both Rust 1.89 and 1.100 built the eight packaged crates in dependency order and installed `quip-cli` from a temporary offline registry. The rehearsal checked 322 dependency archives against the workspace lockfile and exercised the installed binary's version and path commands. [Rehearsal instructions](development.md#ci-and-packaging)

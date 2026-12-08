@@ -247,7 +247,6 @@ struct App {
     selected: usize,
     screen: Screen,
     status: String,
-    notices: std::collections::VecDeque<String>,
     pending: bool,
     scroll: usize,
     thinking: bool,
@@ -291,7 +290,6 @@ impl Default for App {
             selected: 0,
             screen: Screen::Chat,
             status: "Connecting to daemon...".into(),
-            notices: std::collections::VecDeque::new(),
             pending: false,
             scroll: 0,
             thinking: true,
@@ -476,7 +474,7 @@ impl App {
                         .is_some_and(|current| current.id == session.id);
                 self.tree = None;
                 if self.session.is_some() || self.screen == Screen::Picker {
-                    self.notices.clear();
+                    self.transcript.clear_notices();
                     if !keep_summary_draft {
                         let draft = self.drafts.remove(&session.id).unwrap_or_default();
                         let _ = self.editor.set_text(&draft);
@@ -530,7 +528,10 @@ impl App {
             }
             Update::Session(session) => self.update_session_metadata(session),
             Update::Renamed(session) => {
-                self.notice(format!("Chat renamed to {}", safe_text(&session.name)));
+                self.transcript.add_notice(
+                    format!("Chat renamed to {}", safe_text(&session.name)),
+                    true,
+                );
                 self.update_session_metadata(session);
                 self.finish_picker_rename();
             }
@@ -659,10 +660,7 @@ impl App {
     }
 
     fn notice(&mut self, message: String) {
-        if self.notices.len() == 32 {
-            self.notices.pop_front();
-        }
-        self.notices.push_back(message);
+        self.transcript.add_notice(message, false);
     }
 
     fn update_session_metadata(&mut self, session: Session) {

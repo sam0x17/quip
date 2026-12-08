@@ -53,7 +53,20 @@ impl ServiceManager {
         expected: Option<&SettingsStamp>,
         desired: Settings,
     ) -> ServiceResult<ServiceStatus> {
-        self.activate_setup_inner(expected, desired, None).await
+        self.activate_prepared(expected, desired, None, None).await
+    }
+
+    /// Apply a verified edit to the daemon the client observed, using the same
+    /// drain and rollback transaction as setup. Setup itself may install a new
+    /// service or executable.
+    pub async fn activate_settings(
+        &self,
+        expected: &SettingsStamp,
+        desired: Settings,
+        daemon: &DaemonIdentity,
+    ) -> ServiceResult<ServiceStatus> {
+        self.activate_prepared(Some(expected), desired, Some(daemon), None)
+            .await
     }
 
     /// Activate managed oMLX on the legacy port after parking the verified
@@ -70,14 +83,15 @@ impl ServiceManager {
             ));
         };
         managed.port = Some(PORT);
-        self.activate_setup_inner(expected, desired, Some(source_runtime))
+        self.activate_prepared(expected, desired, None, Some(source_runtime))
             .await
     }
 
-    async fn activate_setup_inner(
+    async fn activate_prepared(
         &self,
         expected: Option<&SettingsStamp>,
         mut desired: Settings,
+        expected_daemon: Option<&DaemonIdentity>,
         source_runtime: Option<&Path>,
     ) -> ServiceResult<ServiceStatus> {
         desired.validate().map_err(settings_error)?;
@@ -117,6 +131,15 @@ impl ServiceManager {
         } else {
             empty_status(&layout)
         };
+        if let Some(daemon) = expected_daemon
+            && (baseline.daemon.as_ref() != Some(daemon)
+                || self.spec.executable != daemon.executable)
+        {
+            return Err(ServiceError::Ownership(
+                "the daemon changed before settings activation. Retry with the current daemon"
+                    .into(),
+            ));
+        }
         let (legacy, _source_lock) = match source_runtime {
             Some(source) if !already_active => {
                 let (snapshot, lock) = self.snapshot_legacy(&layout, source).await?;
@@ -170,6 +193,9 @@ impl ServiceManager {
                 Ok(started)
             }
             Err(error) => match self.restore_setup(&layout, &settings, &mut pending).await {
+                Ok(()) if expected_daemon.is_some() && !matches!(error, ServiceError::Busy(_)) => {
+                    Err(ServiceError::SettingsRestored(error.to_string()))
+                }
                 Ok(()) => Err(error),
                 Err(recovery) => Err(ServiceError::Degraded(format!(
                     "setup failed ({error}); rerun setup to continue recovery ({recovery})"
