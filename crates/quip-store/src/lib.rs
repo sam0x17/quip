@@ -4,6 +4,7 @@
 //! audit events, and successful command receipts share a SQLite transaction.
 //! Callers publish wake notifications only after `execute` returns successfully.
 
+mod agents;
 mod blobs;
 mod commands;
 mod error;
@@ -12,6 +13,7 @@ mod migration;
 mod pi_import;
 mod schema;
 
+pub use agents::{AgentActor, AgentExecution, AgentPolicy};
 pub use blobs::{BlobStore, MAX_BLOB_RANGE_BYTES};
 pub use error::{Result, StoreError};
 pub use goals::{

@@ -3,6 +3,7 @@
 //! Environment values never belong in these types. Only opaque references to
 //! the private environment store may cross the journal/client boundary.
 
+mod agent;
 mod command;
 mod goal;
 mod ids;
@@ -12,6 +13,7 @@ mod live;
 mod message;
 mod protocol;
 
+pub use agent::*;
 pub use command::*;
 pub use goal::*;
 pub use ids::*;
