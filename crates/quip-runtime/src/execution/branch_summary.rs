@@ -331,8 +331,9 @@ impl Supervisor {
             .map_or(&self.blobs, |chat| &chat.blobs)
             .clone();
         let private = ephemeral.is_some();
-        let policy = self.config.policy;
         let options = self.config.request_options.clone();
+        let mut policy = self.config.policy;
+        policy.replay_thinking = options.replay_thinking;
         let managed = self
             .config
             .managed_inference
