@@ -180,6 +180,9 @@ impl App {
         let menu_was_open = self.input.menu.open();
         match key.code {
             KeyCode::Esc => self.pause(actions),
+            KeyCode::Char('x') if control && !alt => {
+                self.copy_last_assistant(actions);
+            }
             KeyCode::Char('g') if control && !alt => {
                 self.input.menu.close();
                 self.input.edit_external = true;
