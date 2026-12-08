@@ -170,7 +170,7 @@ impl Modal {
             return Effect::Stay;
         }
         if let Mode::Edit(edit) = &mut self.mode {
-            if edit.key(key) {
+            if super::input::dialog_key(&mut edit.editor, key, edit.field.single_line()) {
                 self.finish_edit();
             }
             return Effect::Stay;
@@ -699,44 +699,8 @@ impl Modal {
     }
 }
 
-impl Edit {
-    fn key(&mut self, key: KeyEvent) -> bool {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        let insert_line =
-            !self.field.single_line() && (key.modifiers.contains(KeyModifiers::SHIFT) || alt);
-        let width = self.editor.layout_width();
-        match key.code {
-            KeyCode::Enter if insert_line => {
-                let _ = self.editor.insert("\n");
-            }
-            KeyCode::Enter => return true,
-            KeyCode::Up => self.editor.navigate_up(width),
-            KeyCode::Down => self.editor.navigate_down(width),
-            KeyCode::Left if ctrl || alt => self.editor.word_left(),
-            KeyCode::Right if ctrl || alt => self.editor.word_right(),
-            KeyCode::Left => self.editor.left(),
-            KeyCode::Right => self.editor.right(),
-            KeyCode::Char('a') if ctrl => self.editor.home(),
-            KeyCode::Char('e') if ctrl => self.editor.end(),
-            KeyCode::Char('u') if ctrl => self.editor.kill_to_start(),
-            KeyCode::Char('k') if ctrl => self.editor.kill_to_end(),
-            KeyCode::Char('w') if ctrl => self.editor.kill_word_left(),
-            KeyCode::Char('d') if ctrl => self.editor.delete(),
-            KeyCode::Char('y') if ctrl => {
-                let _ = self.editor.yank();
-            }
-            KeyCode::Home => self.editor.home(),
-            KeyCode::End => self.editor.end(),
-            KeyCode::Backspace => self.editor.backspace(),
-            KeyCode::Delete => self.editor.delete(),
-            KeyCode::Char(ch) if !ctrl && !alt => {
-                let _ = self.editor.type_character(ch);
-            }
-            _ => {}
-        }
-        false
-    }
+pub(super) fn input_hint(muted: Style) -> Line<'static> {
+    hint(INPUT_HINT, muted)
 }
 
 fn hint(entries: &[(&'static str, &'static str)], muted: Style) -> Line<'static> {

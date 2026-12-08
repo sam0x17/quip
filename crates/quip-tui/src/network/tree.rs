@@ -205,6 +205,55 @@ impl Worker {
         Ok(*node)
     }
 
+    pub(super) async fn copy_text(&self, text: Option<String>, copied: &str, empty: &str) {
+        let notice = match text {
+            Some(text) => match crate::terminal::copy_to_clipboard(&text).await {
+                Ok(()) => copied.to_owned(),
+                Err(error) => format!("Clipboard write failed: {error}"),
+            },
+            None => empty.to_owned(),
+        };
+        self.emit(Update::Clipboard(notice)).await;
+    }
+
+    pub(super) async fn last_assistant_text(
+        &mut self,
+        branch: BranchId,
+    ) -> Result<Option<String>, TuiError> {
+        let mut before = None;
+        loop {
+            let page = self.history(branch, before).await?;
+            before = page
+                .first()
+                .filter(|node| node.parent.is_some())
+                .map(|node| node.id);
+            for node in page.into_iter().rev() {
+                let NodePayload::Message(message) = node.payload else {
+                    continue;
+                };
+                if message.role != Role::Assistant {
+                    continue;
+                }
+                let calls_tools = message
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::ToolCall { .. }));
+                if let Some(text) = self.tree_text(message.content).await? {
+                    let text = text.trim();
+                    if !text.is_empty() {
+                        return Ok(Some(text.to_owned()));
+                    }
+                }
+                if !calls_tools {
+                    return Ok(None);
+                }
+            }
+            if before.is_none() {
+                return Ok(None);
+            }
+        }
+    }
+
     pub(super) async fn tree_text(
         &mut self,
         blocks: Vec<ContentBlock>,

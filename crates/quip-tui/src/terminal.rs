@@ -14,7 +14,56 @@ use ratatui::{Terminal, backend::CrosstermBackend, prelude::IntoCrossterm, text:
 use std::io::{self, IsTerminal, Write};
 use unicode_width::UnicodeWidthStr;
 
-pub(crate) fn copy_to_clipboard(text: &str) -> io::Result<()> {
+pub(crate) async fn copy_to_clipboard(text: &str) -> io::Result<()> {
+    use std::{env, process::Stdio, time::Duration};
+    use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
+
+    let remote = env::var_os("SSH_TTY").is_some() || env::var_os("SSH_CONNECTION").is_some();
+    let commands: &[(&str, &[&str])] = if remote {
+        &[]
+    } else if cfg!(target_os = "macos") {
+        &[("pbcopy", &[])]
+    } else if env::var_os("WAYLAND_DISPLAY").is_some() {
+        &[("wl-copy", &["--type", "text/plain"])]
+    } else if env::var_os("DISPLAY").is_some() {
+        &[
+            ("xclip", &["-selection", "clipboard"]),
+            ("xsel", &["--clipboard", "--input"]),
+        ]
+    } else {
+        &[]
+    };
+    for (program, args) in commands {
+        let child = Command::new(program)
+            .args(*args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn();
+        let mut child = match child {
+            Ok(child) => child,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        return timeout(Duration::from_secs(5), async {
+            let mut stdin = child.stdin.take().expect("piped clipboard input");
+            stdin.write_all(text.as_bytes()).await?;
+            drop(stdin);
+            let status = child.wait().await?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(io::Error::other(format!("{program} exited with {status}")))
+            }
+        })
+        .await?;
+    }
+    if text.len() > 75_000 {
+        return Err(io::Error::other(
+            "message exceeds the terminal clipboard limit; a desktop clipboard is required",
+        ));
+    }
     let mut output = io::stdout().lock();
     let encoded = base64::engine::general_purpose::STANDARD.encode(text);
     write!(output, "\x1b]52;c;{encoded}\x07")?;

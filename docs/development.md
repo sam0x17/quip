@@ -381,7 +381,11 @@ Ctrl-G uses `external_editor` from `~/.quip/settings.toml`, then `$VISUAL`,
 file to close, as in `external_editor = "code --wait"`. Saving and exiting
 returns the text to the draft for review before submission.
 
-Available commands are `/help`, `/settings`, `/rename NAME`, `/goal`, `/tree`,
+`/rename` opens a blank chat-name field. Enter saves the name and Esc cancels.
+You can also supply the name inline with `/rename NAME`. Use `/copy` to copy
+the last assistant reply on the active branch, including its full stored text.
+
+Available commands also include `/help`, `/settings`, `/goal`, `/tree`,
 `/fork`, `/clone`, `/new`,
 `/resume [ID]`, `/pause`, `/run-resume`, `/session`, `/older`, `/latest`, and
 `/quit`. `/run-resume` retries an unfinished turn after its blockers are resolved.

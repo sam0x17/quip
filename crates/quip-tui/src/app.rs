@@ -235,6 +235,7 @@ struct App {
     settings_source: Option<Arc<dyn crate::settings::Source>>,
     settings: Option<settings::Modal>,
     tree: Option<tree::Picker>,
+    rename_dialog: Option<Editor>,
     editor: Editor,
     transcript: Transcript,
     session: Option<Session>,
@@ -278,6 +279,7 @@ impl Default for App {
             settings_source: None,
             settings: None,
             tree: None,
+            rename_dialog: None,
             editor: Editor::new(),
             transcript: Transcript::new(),
             session: None,
@@ -425,7 +427,17 @@ impl App {
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => (self.key(key, actions), true),
             Event::Paste(text) => {
-                if let Some(modal) = &mut self.settings {
+                if let Some(editor) = &mut self.rename_dialog {
+                    if !self.pending {
+                        if text.contains(['\n', '\r']) {
+                            self.status = "Enter the chat name on one line.".into();
+                        } else if let Err(error) = editor.insert(&text) {
+                            self.status = error.to_string();
+                        } else {
+                            self.status.clear();
+                        }
+                    }
+                } else if let Some(modal) = &mut self.settings {
                     modal.paste(&text);
                 } else if let Some(tree) = &mut self.tree
                     && tree.summary_progress().is_none()
@@ -473,6 +485,7 @@ impl App {
                         .as_ref()
                         .is_some_and(|current| current.id == session.id);
                 self.tree = None;
+                self.rename_dialog = None;
                 if self.session.is_some() || self.screen == Screen::Picker {
                     self.transcript.clear_notices();
                     if !keep_summary_draft {
@@ -533,6 +546,7 @@ impl App {
                     true,
                 );
                 self.update_session_metadata(session);
+                self.rename_dialog = None;
                 self.finish_picker_rename();
             }
             Update::Branch(branch) => self.branch = Some(branch),
@@ -593,16 +607,9 @@ impl App {
                 );
             }
             Update::TreeApplied { .. } => {}
-            Update::TreeClipboard(text) => {
+            Update::Clipboard(message) => {
                 self.pending = false;
-                let message = match text {
-                    Some(text) => match crate::terminal::copy_to_clipboard(&text) {
-                        Ok(()) => "Copied entry text".into(),
-                        Err(error) => format!("Clipboard write failed: {error}"),
-                    },
-                    None => "No text to copy".into(),
-                };
-                self.notice(message);
+                self.notice(safe_text(&message));
             }
             Update::TreeLabelSaved { node, branch } => self.tree_label_saved(*node, branch),
             Update::BranchSummary { id, state } => self.update_branch_summary(id, state),
@@ -904,6 +911,20 @@ impl App {
             "/help" | "/hotkeys" => {
                 self.status = "escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ctrl+t thinking · ctrl+o more".into();
             }
+            "/copy" if argument.is_empty() => {
+                if let Some(session) = &self.session {
+                    if !self.send(actions, Action::CopyLastAssistant(session.id)) {
+                        return false;
+                    }
+                    self.pending = true;
+                } else {
+                    self.notice("No agent messages to copy yet.".into());
+                }
+            }
+            "/rename" if argument.is_empty() && self.session.is_some() => {
+                self.status.clear();
+                self.rename_dialog = Some(Editor::new());
+            }
             "/name" | "/rename" => {
                 if argument.is_empty() {
                     self.status = self
@@ -918,13 +939,16 @@ impl App {
                     return false;
                 }
                 if let Some(session) = self.session.clone() {
-                    self.pending = self.send(
+                    if !self.send(
                         actions,
                         Action::Rename {
                             session,
                             name: argument.into(),
                         },
-                    );
+                    ) {
+                        return false;
+                    }
+                    self.pending = true;
                 }
             }
             "/new" => {
@@ -1245,6 +1269,52 @@ mod tests {
         app.insert("search");
         app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
         assert_eq!(app.editor.text(), "unfinished\nλ draft");
+    }
+
+    #[test]
+    fn rename_dialog_retains_the_field_on_error_and_never_submits_a_turn() {
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(1);
+        let enter = key(KeyCode::Enter, KeyModifiers::NONE);
+        app.command("/rename", &tx);
+        assert!(app.rename_dialog.as_ref().unwrap().is_empty());
+        app.event(Event::Paste("new λ".into()), &tx);
+        app.key(enter, &tx);
+        let Action::Rename { mut session, name } = rx.try_recv().unwrap() else {
+            panic!("rename must issue a metadata command")
+        };
+        assert_eq!(name, "new λ");
+        app.event(Event::Paste("extra".into()), &tx);
+        app.key(enter, &tx);
+        let interrupt = key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(!app.key(interrupt, &tx));
+        assert!(app.key(interrupt, &tx));
+        app.input.last_clear = None;
+        assert!(rx.try_recv().is_err());
+        app.update(Update::Error {
+            message: "revision conflict".into(),
+            draft: None,
+        });
+        assert_eq!(app.rename_dialog.as_ref().unwrap().text(), name);
+        session.metadata_revision += 1;
+        app.update(Update::Session(session.clone()));
+        app.key(enter, &tx);
+        assert!(
+            matches!(rx.try_recv().unwrap(), Action::Rename { session: retried, .. }
+            if retried.metadata_revision == session.metadata_revision)
+        );
+        session.name = name;
+        app.update(Update::Renamed(session));
+        app.update(Update::Accepted);
+        assert!(app.rename_dialog.is_none() && app.editor.is_empty());
+        app.command("/rename", &tx);
+        app.key(enter, &tx);
+        assert!(app.rename_dialog.is_none());
+        app.command("/rename", &tx);
+        app.key(key(KeyCode::Char('c'), KeyModifiers::CONTROL), &tx);
+        assert!(app.rename_dialog.is_none());
+        assert!(app.key(key(KeyCode::Char('c'), KeyModifiers::CONTROL), &tx));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
