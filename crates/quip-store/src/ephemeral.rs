@@ -24,6 +24,17 @@ impl Store {
         Ok(inserted == 1)
     }
 
+    pub fn has_ephemeral_effects(&self, run: RunId) -> Result<bool> {
+        if !available(&self.connection)? {
+            return Ok(false);
+        }
+        Ok(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ephemeral_effects WHERE run_id = ?)",
+            [run.to_string()],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Record an observed result, including a manually reconciled outcome.
     /// Equality of these flags never authorizes another tool dispatch.
     pub fn settle_ephemeral_effect(
@@ -238,7 +249,9 @@ mod tests {
                 1,
                 "reads and rejected settlements cannot migrate the journal"
             );
+            assert!(!store.has_ephemeral_effects(run).unwrap());
             assert!(store.start_ephemeral_effect(run, first).unwrap());
+            assert!(store.has_ephemeral_effects(run).unwrap());
             assert!(!store.start_ephemeral_effect(run, first).unwrap());
             assert!(matches!(
                 store.reconcile_ephemeral_effect(run, first, false),

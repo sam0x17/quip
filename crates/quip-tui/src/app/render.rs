@@ -7,7 +7,7 @@ use crate::{
     palette::{editor_border, logo, role},
     transcript::{safe_text, wrap_preview},
 };
-use quip_types::{RunState, TurnPhase};
+use quip_types::{QueuedInputKind, RunState, TurnPhase};
 use ratatui::{
     Frame,
     layout::Rect,
@@ -204,6 +204,28 @@ impl App {
         {
             lines.push(Line::raw(""));
             lines.push(super::tree::summary::progress_row(self.spinner(), message));
+        }
+        if let Some((branch_id, items)) = &self.input_queue
+            && !items.is_empty()
+            && self
+                .branch
+                .as_ref()
+                .is_some_and(|branch| branch.id == *branch_id)
+        {
+            let dim = role("dim");
+            lines.push(Line::raw(""));
+            lines.extend(items.iter().map(|item| {
+                let label = match item.kind {
+                    QueuedInputKind::Steering => "Steering",
+                    QueuedInputKind::FollowUp => "Follow-up",
+                };
+                let text = item.preview.trim_start().lines().next().unwrap_or_default();
+                clip_line(
+                    Line::styled(format!("{label}: {}", safe_text(text)), dim),
+                    usize::from(width),
+                )
+            }));
+            lines.push(Line::styled("↳ Alt+Up to edit all queued messages", dim));
         }
         lines
     }

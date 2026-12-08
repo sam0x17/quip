@@ -1,6 +1,6 @@
 //! Pi 1.8.0 keyboard actions and editor dispatch.
 
-use super::{Action, App, Screen, completion::Menu};
+use super::{Action, App, QueuedInputKind, Screen, completion::Menu};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{style::Style, text::Line};
 use std::time::{Duration, Instant};
@@ -34,6 +34,9 @@ impl App {
         let other =
             modifiers.intersects(KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META);
         if other {
+            return false;
+        }
+        if self.restoring_inputs && !(control && !alt && key.code == KeyCode::Char('c')) {
             return false;
         }
         if self.switching && !matches!(key.code, KeyCode::Esc | KeyCode::Char('c' | 'd')) {
@@ -97,6 +100,11 @@ impl App {
         if control && !alt && key.code == KeyCode::Char('d') && self.editor.is_empty() {
             return true;
         }
+        let input_kind = if alt {
+            QueuedInputKind::FollowUp
+        } else {
+            QueuedInputKind::Steering
+        };
         if self.input.menu.open() {
             match key.code {
                 KeyCode::Esc => {
@@ -121,7 +129,7 @@ impl App {
                 }
                 KeyCode::Enter if !shift && !control => {
                     if self.complete_selection() {
-                        return self.submit(actions);
+                        return self.submit(actions, input_kind);
                     }
                     return false;
                 }
@@ -170,8 +178,8 @@ impl App {
                 self.editor.backspace();
                 self.insert("\n");
             }
-            KeyCode::Enter => return self.submit(actions),
-            KeyCode::Up if alt => self.status = "No queued messages to restore".into(),
+            KeyCode::Enter => return self.submit(actions, input_kind),
+            KeyCode::Up if alt => self.restore_queued_inputs(actions),
             KeyCode::Up => self.editor.navigate_up(self.editor.layout_width()),
             KeyCode::Down if !alt => self.editor.navigate_down(self.editor.layout_width()),
             KeyCode::Left if alt || control => self.editor.word_left(),

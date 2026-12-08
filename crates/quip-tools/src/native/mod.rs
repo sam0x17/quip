@@ -30,6 +30,11 @@ pub use tokio_util::sync::CancellationToken as Cancellation;
 
 /// Storage is supplied by the runtime; native tools never own a session journal.
 pub trait ArtifactSink: Send + Sync {
+    /// Raw tool output must stay in memory through capture and publication.
+    fn is_ephemeral(&self) -> bool {
+        false
+    }
+
     fn store(
         &self,
         media_type: &str,

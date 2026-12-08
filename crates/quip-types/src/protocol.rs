@@ -226,6 +226,10 @@ pub enum ClientAction {
     GetActiveRun {
         session_id: SessionId,
     },
+    GetQueuedInputs {
+        session_id: SessionId,
+        branch_id: BranchId,
+    },
     GetTurnPreview {
         run_id: RunId,
         after: Option<PreviewCursor>,
@@ -292,6 +296,7 @@ pub enum ServerResult {
         session: Session,
         ephemeral: bool,
     },
+    QueuedInputs(Vec<QueuedInputPreview>),
     Lifecycle(LifecycleStatus),
     McpStatuses(Vec<McpServerStatus>),
     DisplayProfile(Option<DisplayProfile>),

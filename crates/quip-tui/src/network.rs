@@ -54,6 +54,18 @@ pub(crate) enum Action {
         branch: Branch,
         text: String,
     },
+    QueueInput {
+        session_id: SessionId,
+        branch_id: BranchId,
+        lease: RunLease,
+        kind: QueuedInputKind,
+        text: String,
+    },
+    TakeQueuedInputs {
+        session_id: SessionId,
+        branch_id: BranchId,
+        max_bytes: usize,
+    },
     Rename {
         ephemeral: bool,
         session: Session,
@@ -140,6 +152,11 @@ pub(crate) enum Update {
         state: SummaryUpdate,
     },
     Accepted,
+    InputQueue {
+        branch_id: BranchId,
+        items: Vec<QueuedInputPreview>,
+    },
+    RestoredInputs(Vec<QueuedInput>),
     Error {
         message: String,
         draft: Option<String>,
@@ -163,6 +180,11 @@ enum After {
         session_id: SessionId,
         ephemeral: bool,
     },
+    QueueInput {
+        draft: String,
+        uncertain: bool,
+    },
+    TakeQueuedInputs,
     Goal {
         draft: String,
         uncertain: bool,
@@ -239,6 +261,7 @@ pub(crate) async fn work(
         agent_card: None,
         goal_refresh: None,
         preview: None,
+        input_queue: None,
         pending: None,
         pending_attach: None,
         deferred_prompt: None,
@@ -304,6 +327,7 @@ struct Worker {
     agent_card: Option<AgentCard>,
     goal_refresh: Option<Instant>,
     preview: Option<PreviewCursor>,
+    input_queue: Option<(BranchId, Vec<QueuedInputPreview>)>,
     pending: Option<Pending>,
     pending_attach: Option<SessionId>,
     deferred_prompt: Option<(SessionId, String)>,
@@ -375,7 +399,7 @@ impl Worker {
         {
             let draft = match action {
                 Action::CheckEphemeral => return Ok(()),
-                Action::Submit { text, .. } => Some(text),
+                Action::Submit { text, .. } | Action::QueueInput { text, .. } => Some(text),
                 Action::Goal { draft, .. } | Action::AgentActivity { draft, .. } => Some(draft),
                 _ => None,
             };
@@ -494,6 +518,50 @@ impl Worker {
                     }
                     Err(error) => self.error(error, Some(text)).await,
                 }
+            }
+            Action::QueueInput {
+                session_id,
+                branch_id,
+                lease,
+                kind,
+                text,
+            } => {
+                self.pending = Some(Pending {
+                    action: ClientAction::Execute(Box::new(CommandRequest::new(
+                        Command::QueueInput {
+                            session_id,
+                            branch_id,
+                            lease,
+                            input: QueuedInput {
+                                id: NodeId::new(),
+                                kind,
+                                text: text.clone(),
+                            },
+                        },
+                    ))),
+                    after: After::QueueInput {
+                        draft: text,
+                        uncertain: false,
+                    },
+                });
+                self.finish_pending().await?;
+            }
+            Action::TakeQueuedInputs {
+                session_id,
+                branch_id,
+                max_bytes,
+            } => {
+                self.pending = Some(Pending {
+                    action: ClientAction::Execute(Box::new(CommandRequest::new(
+                        Command::TakeQueuedInputs {
+                            session_id,
+                            branch_id,
+                            max_bytes,
+                        },
+                    ))),
+                    after: After::TakeQueuedInputs,
+                });
+                self.finish_pending().await?;
             }
             Action::Rename {
                 session,
@@ -630,11 +698,15 @@ impl Worker {
                         } | After::Agent {
                             uncertain: false,
                             ..
+                        } | After::QueueInput {
+                            uncertain: false,
+                            ..
                         }
                     ) =>
             {
                 let draft = match pending.after {
                     After::Submit { draft }
+                    | After::QueueInput { draft, .. }
                     | After::Upload { draft, .. }
                     | After::Goal { draft, .. }
                     | After::Agent { draft, .. } => Some(draft),
@@ -645,8 +717,9 @@ impl Worker {
                 return Ok(());
             }
             Err(error) => {
-                if let After::Goal { uncertain, .. } | After::Agent { uncertain, .. } =
-                    &mut pending.after
+                if let After::Goal { uncertain, .. }
+                | After::Agent { uncertain, .. }
+                | After::QueueInput { uncertain, .. } = &mut pending.after
                 {
                     *uncertain = true;
                 }
@@ -778,6 +851,14 @@ impl Worker {
                 self.emit(Update::Accepted).await;
                 self.refresh().await?;
             }
+            (After::QueueInput { .. }, CommandResult::QueuedInput(_)) => {
+                self.emit(Update::Accepted).await;
+                self.refresh().await?;
+            }
+            (After::TakeQueuedInputs, CommandResult::TakenInputs(items)) => {
+                self.emit(Update::RestoredInputs(items)).await;
+                self.refresh().await?;
+            }
             _ => {
                 return Err(TuiError::Message(
                     "daemon receipt does not match the requested operation".into(),
@@ -876,6 +957,9 @@ impl Worker {
             run: self.run.clone(),
         })
         .await;
+        self.input_queue = None;
+        self.refresh_input_queue(session.id, session.active_branch)
+            .await?;
         self.refresh_agent_card(&session).await;
         self.goal_refresh = Some(Instant::now());
         if self
@@ -966,6 +1050,16 @@ impl Worker {
         if self.run != previous_run {
             self.emit(Update::Run(self.run.clone())).await;
         }
+        if self.run.is_some()
+            || previous_run.is_some()
+            || self
+                .input_queue
+                .as_ref()
+                .is_none_or(|(branch, items)| *branch != session.active_branch || !items.is_empty())
+        {
+            self.refresh_input_queue(session.id, session.active_branch)
+                .await?;
+        }
         if let Some(run) = &self.run
             && matches!(run.state, RunState::Running | RunState::Waiting)
         {
@@ -987,6 +1081,31 @@ impl Worker {
         if self.goal_refresh.is_some_and(|at| Instant::now() >= at) {
             self.refresh_goal_card(session.id).await;
             self.refresh_agent_card(&session).await;
+        }
+        Ok(())
+    }
+
+    async fn refresh_input_queue(
+        &mut self,
+        session_id: SessionId,
+        branch_id: BranchId,
+    ) -> Result<(), TuiError> {
+        let ServerResult::QueuedInputs(items) = self
+            .ask(ClientAction::GetQueuedInputs {
+                session_id,
+                branch_id,
+            })
+            .await?
+        else {
+            return Err(TuiError::Message("unexpected input queue response".into()));
+        };
+        if self
+            .input_queue
+            .as_ref()
+            .is_none_or(|(branch, saved)| *branch != branch_id || saved != &items)
+        {
+            self.input_queue = Some((branch_id, items.clone()));
+            self.emit(Update::InputQueue { branch_id, items }).await;
         }
         Ok(())
     }

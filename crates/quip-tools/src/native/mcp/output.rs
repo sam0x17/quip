@@ -19,7 +19,7 @@ pub(super) fn convert(
     if result.content.len() > MAX_CONTENT_BLOCKS {
         return Err(McpError::ResponseLimit);
     }
-    let mut output = OutputCapture::new(&context.limits, DisplayMode::Head)?;
+    let mut output = OutputCapture::new(context, DisplayMode::Head)?;
     let mut attachments = Vec::new();
     for block in result.content {
         match block {
@@ -84,7 +84,7 @@ pub(super) fn convert(
         }
     }
     let is_error = result.is_error.unwrap_or(false);
-    let mut output = output.finish(context, metadata, is_error)?;
+    let mut output = output.finish(metadata, is_error)?;
     if !attachments.is_empty()
         && matches!(output.content.as_slice(), [ContentBlock::Text { text }] if text.is_empty())
     {

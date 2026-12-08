@@ -96,7 +96,7 @@ struct Rows {
 impl Rows {
     fn new(context: &ToolContext) -> Result<Self, ToolError> {
         Ok(Self {
-            output: OutputCapture::new(&context.limits, DisplayMode::Head)?,
+            output: OutputCapture::new(context, DisplayMode::Head)?,
             count: 0,
         })
     }
@@ -111,7 +111,6 @@ impl Rows {
 
     fn finish(
         mut self,
-        context: &ToolContext,
         budget: &Budget<'_>,
         details: serde_json::Value,
         empty: &str,
@@ -136,11 +135,8 @@ impl Rows {
                 .as_bytes(),
             )?;
         }
-        self.output.finish(
-            context,
-            budget.annotate(details),
-            !budget.reasons.is_empty(),
-        )
+        self.output
+            .finish(budget.annotate(details), !budget.reasons.is_empty())
     }
 }
 
@@ -240,7 +236,6 @@ pub(crate) fn find(
         }
     }
     output.finish(
-        context,
         &budget,
         json!({"matches": matches, "result_limit_reached": limited, "limit": effective_limit}),
         "No files found matching pattern",
@@ -294,7 +289,6 @@ pub(crate) fn ls(
         returned += 1;
     }
     output.finish(
-        context,
         &budget,
         json!({"entries": returned, "entry_limit_reached": limited, "limit": effective_limit}),
         "(empty directory)",
@@ -570,7 +564,6 @@ pub(crate) fn grep(
         }
     }
     output.finish(
-        context,
         &budget,
         json!({"matches": matches, "match_limit_reached": limited, "limit": effective_limit}),
         "No matches found",

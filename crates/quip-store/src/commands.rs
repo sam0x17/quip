@@ -356,6 +356,17 @@ fn apply_with_waiting(
             now,
             false,
         )?)),
+        Command::QueueInput {
+            session_id,
+            branch_id,
+            lease,
+            input,
+        } => input_queue::enqueue(c, *session_id, *branch_id, *lease, input, now),
+        Command::TakeQueuedInputs {
+            session_id,
+            branch_id,
+            max_bytes,
+        } => input_queue::take(c, *session_id, *branch_id, *max_bytes, now),
         Command::BeginGoalContinuation {
             id,
             goal_id,

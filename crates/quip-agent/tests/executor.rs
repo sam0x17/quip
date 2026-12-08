@@ -52,6 +52,23 @@ struct MemoryJournal {
 }
 
 impl Journal for MemoryJournal {
+    fn advance_input(
+        &self,
+        lease: RunLease,
+        final_response: bool,
+    ) -> JournalFuture<'_, quip_store::InputAdvance> {
+        Box::pin(async move {
+            let mut store = self.store.lock().unwrap();
+            if final_response && self.pause_before_completion.swap(false, Ordering::SeqCst) {
+                store.execute(
+                    &CommandRequest::new(Command::RequestRunPause { lease }),
+                    1_000,
+                )?;
+            }
+            store.advance_input(lease, final_response, 1_000)
+        })
+    }
+
     fn execute_with_disposition(
         &self,
         request: CommandRequest,

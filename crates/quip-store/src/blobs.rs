@@ -72,6 +72,11 @@ impl Seek for BlobReader {
 }
 
 impl BlobStore {
+    /// Whether blobs are held entirely in process memory.
+    pub fn is_ephemeral(&self) -> bool {
+        matches!(&self.backend, Backend::Memory(_))
+    }
+
     /// Keep up to 128 MiB of distinct content in this process. An upload that
     /// would exceed the store's byte or entry limit fails without publication.
     pub fn in_memory() -> Self {
