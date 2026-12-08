@@ -103,7 +103,7 @@ impl UserPrompt {
                         "unsupported binary attachment: {name}"
                     )));
                 }
-                format!("\n{}\n", text.trim_start_matches('\u{feff}'))
+                format!("\n{}\n", text.strip_prefix('\u{feff}').unwrap_or(text))
             };
             if prompt.text.len() + header.len() + body.len() + "</file>\n".len()
                 > MAX_STORED_TEXT_BYTES

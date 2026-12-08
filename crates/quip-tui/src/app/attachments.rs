@@ -13,6 +13,7 @@ use std::{
 pub(super) struct Attachments {
     drafts: HashMap<SessionId, Vec<Attachment>>,
     pub(super) paste: Option<Paste>,
+    pub(super) submitted: Option<(SessionId, Vec<Attachment>)>,
 }
 
 pub(super) enum Paste {
@@ -26,7 +27,7 @@ impl Attachments {
             .get(&id)
             .into_iter()
             .flatten()
-            .filter(|file| text.contains(&file.item.label))
+            .filter(|file| file.item.selected_by(text))
             .cloned()
             .collect()
     }
@@ -125,15 +126,13 @@ async fn capture(paths: Vec<PathBuf>) -> Result<(String, Vec<Attachment>), Strin
             }
             let mut prompt =
                 UserPrompt::with_files(&[path], Path::new("/")).map_err(|e| e.to_string())?;
-            if let Some(file) = prompt.attachments.pop() {
+            let file = prompt.attachments.pop().or_else(|| {
+                (!prompt.text.is_empty()).then(|| Attachment::text(label.clone(), prompt.text))
+            });
+            if let Some(file) = file {
+                bytes += file.item.source.byte_length;
                 files.push(file);
-            } else if !prompt.text.is_empty() {
-                files.push(Attachment::text(label.clone(), prompt.text));
             }
-            bytes += files
-                .last()
-                .filter(|file| file.item.label == label)
-                .map_or(0, |file| file.item.source.byte_length);
             if bytes > MAX_PROMPT_IMAGE_BYTES as u64 {
                 return Err("Combined attachments exceed 32 MiB.".into());
             }
@@ -198,5 +197,48 @@ impl App {
             return;
         }
         self.insert(&insert);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[tokio::test]
+    async fn marked_paths_carry_captured_contents_without_rereading_an_edit() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("λ screenshot.txt");
+        fs::write(&path, "original body").unwrap();
+        let escaped = shell_words::quote(path.to_str().unwrap()).into_owned();
+        assert_eq!(dropped_paths(&escaped), Some(vec![path.clone()]));
+        let (label, files) = capture(vec![path.clone()]).await.unwrap();
+        fs::write(path, "changed body").unwrap();
+        let id = SessionId::new();
+        let mut registry = Attachments::default();
+        registry.stage(id, &files, "").unwrap();
+        assert!(registry.selected(SessionId::new(), &label).is_empty());
+        assert!(registry.selected(id, &format!("{label}.backup")).is_empty());
+        let draft = format!("inspect {label}");
+        let prompt = UserPrompt {
+            attachments: registry.selected(id, &draft),
+            text: draft,
+        };
+        let (message, uploads) = prompt.prepare().unwrap();
+        assert!(
+            matches!(&message.content[1], quip_types::ContentBlock::TextBlob { preview, .. } if preview == &label)
+        );
+        let quip_types::ClientAction::StoreTextBlob { base64 } = uploads[0].action() else {
+            panic!()
+        };
+        use base64::Engine;
+        let body = String::from_utf8(
+            base64::engine::general_purpose::STANDARD
+                .decode(base64)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(body.contains("original body"));
+        assert!(!body.contains("changed body"));
     }
 }

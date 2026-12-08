@@ -115,7 +115,7 @@ fn reference(bytes: &[u8], media_type: &str) -> BlobRef {
 }
 
 impl UserPrompt {
-    pub fn prepare(&self) -> Result<(Message, Vec<PromptUpload>)> {
+    pub fn validate_limits(&self) -> Result<()> {
         if self.text.len() > MAX_STORED_TEXT_BYTES {
             return Err(RuntimeError::State(
                 "prompt exceeds the 4 MiB input limit".into(),
@@ -131,9 +131,14 @@ impl UserPrompt {
                 .is_none_or(|sum| sum > MAX_PROMPT_IMAGE_BYTES as u64)
         {
             return Err(RuntimeError::State(
-                "attachments exceed the limit of 16 images or 32 MiB per prompt".into(),
+                "attachments exceed the limit of 16 files or 32 MiB per prompt".into(),
             ));
         }
+        Ok(())
+    }
+
+    pub fn prepare(&self) -> Result<(Message, Vec<PromptUpload>)> {
+        self.validate_limits()?;
         let mut uploads = Vec::new();
         let mut message = Message::text(Role::User, &self.text);
         // Escaped text can greatly exceed its original size in a journal record.

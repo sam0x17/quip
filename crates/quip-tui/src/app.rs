@@ -686,7 +686,11 @@ impl App {
             }
             Update::TreeLabelSaved { node, branch } => self.tree_label_saved(*node, branch),
             Update::BranchSummary { id, state } => self.update_branch_summary(id, state),
+            Update::SubmittingAttachments(id, files) => {
+                self.attachments.submitted = Some((id, files));
+            }
             Update::Accepted => {
+                self.attachments.submitted = None;
                 if let Some(session) = &self.session {
                     let keep = self.attachments.selected(session.id, self.editor.text());
                     self.attachments.forget(session.id);
@@ -766,6 +770,11 @@ impl App {
                 }
             }
             Update::Error { message, draft } => {
+                if draft.is_some()
+                    && let Some((id, files)) = self.attachments.submitted.take()
+                {
+                    self.attachments.restore(id, files);
+                }
                 self.pending = false;
                 self.restoring_inputs = false;
                 self.switching = false;
@@ -938,11 +947,16 @@ impl App {
             return false;
         };
         let files = self.attachments.selected(session.id, &text);
-        if self.agent.is_some() && !files.is_empty() {
-            self.status =
-                "Send attachments to the root chat; direct child guidance accepts text.".into();
+        if let Err(error) = (quip_runtime::prompt::UserPrompt {
+            text: text.clone(),
+            attachments: files.clone(),
+        })
+        .validate_limits()
+        {
+            self.status = error.to_string();
             return false;
         }
+        let submitted = (!files.is_empty()).then(|| (session.id, files.clone()));
         let action = if let Some(run) = &self.run
             && self.agent.is_none()
             && !run.state.is_terminal()
@@ -971,6 +985,7 @@ impl App {
         };
         let queueing = matches!(action, Action::QueueInput { .. });
         if self.send(actions, action) {
+            self.attachments.submitted = submitted;
             self.editor.record_history(&text);
             self.editor.take();
             self.pending = true;

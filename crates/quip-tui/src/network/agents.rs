@@ -1,6 +1,7 @@
 use super::{After, Pending, Update, Worker};
 use crate::{TuiError, agents};
 use quip_runtime::RuntimeError;
+use quip_runtime::prompt::{PromptUpload, UserPrompt};
 use quip_types::*;
 
 const ACTIVITY_PAGE: u32 = 8;
@@ -57,26 +58,36 @@ impl Worker {
     pub(super) async fn attach_agent_guidance(
         &mut self,
         session: &Session,
-        text: String,
+        prompt: UserPrompt,
     ) -> Result<(), TuiError> {
         let Some(parent) = session.parent_id else {
             self.error(
                 TuiError::Message("The chat has no parent assignment.".into()),
-                Some(text),
+                Some(prompt.text),
             )
             .await;
             return Ok(());
         };
+        let files = UserPrompt {
+            text: String::new(),
+            attachments: prompt.attachments,
+        };
+        let (_, uploads) = files.prepare()?;
         self.send_agent_mail(
             parent,
             AgentSendArgs {
                 recipient: session.id,
                 kind: MailKind::Redirect,
-                body: text.clone(),
+                body: prompt.text.clone(),
                 reply_to: None,
-                attachments: Vec::new(),
+                attachments: files
+                    .attachments
+                    .into_iter()
+                    .map(|attachment| attachment.item.source)
+                    .collect(),
             },
-            text,
+            prompt.text,
+            uploads,
         )
         .await
     }
@@ -156,7 +167,7 @@ impl Worker {
                 self.attach(parent).await?;
             }
             agents::Action::Send(args) => {
-                self.send_agent_mail(session.id, args, draft.to_owned())
+                self.send_agent_mail(session.id, args, draft.to_owned(), Vec::new())
                     .await?
             }
         }
@@ -168,6 +179,7 @@ impl Worker {
         session_id: SessionId,
         args: AgentSendArgs,
         draft: String,
+        uploads: Vec<PromptUpload>,
     ) -> Result<(), TuiError> {
         if args.body.len() > 64 * 1024 {
             self.error(
@@ -177,17 +189,20 @@ impl Worker {
             .await;
             return Ok(());
         }
-        self.pending = Some(Pending {
-            action: ClientAction::AgentCommand(Box::new(AgentControlRequest {
-                id: CommandId::new(),
-                session_id,
-                command: AgentUserCommand::Send(Box::new(args)),
-            })),
-            after: After::Agent {
-                draft,
-                uncertain: false,
-            },
-        });
+        self.pending = Some(
+            Pending {
+                action: ClientAction::AgentCommand(Box::new(AgentControlRequest {
+                    id: CommandId::new(),
+                    session_id,
+                    command: AgentUserCommand::Send(Box::new(args)),
+                })),
+                after: After::Agent {
+                    draft,
+                    uncertain: false,
+                },
+            }
+            .with_uploads(uploads.into()),
+        );
         self.finish_pending().await
     }
 

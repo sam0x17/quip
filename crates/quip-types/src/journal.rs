@@ -234,6 +234,16 @@ pub struct InputAttachment {
 }
 
 impl InputAttachment {
+    /// Keep an edited filename from selecting an attachment whose path is only a prefix.
+    pub fn selected_by(&self, text: &str) -> bool {
+        text.match_indices(&self.label).any(|(index, label)| {
+            let before = text[..index].chars().next_back();
+            let after = text[index + label.len()..].chars().next();
+            before.is_none_or(|ch| ch.is_whitespace() || matches!(ch, '"' | '\'' | '('))
+                && after.is_none_or(|ch| ch.is_whitespace() || matches!(ch, '"' | '\'' | ')'))
+        })
+    }
+
     pub fn block(&self) -> ContentBlock {
         if self.source.media_type == "text/plain" {
             ContentBlock::TextBlob {

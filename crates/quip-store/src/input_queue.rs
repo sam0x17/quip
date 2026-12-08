@@ -133,7 +133,7 @@ pub(super) fn enqueue(
             item.label.is_empty()
                 || item.label.len() > 4096
                 || item.label.chars().any(char::is_control)
-                || !input.text.contains(&item.label)
+                || !item.selected_by(&input.text)
                 || !matches!(
                     item.source.media_type.as_str(),
                     "text/plain" | "image/png" | "image/jpeg" | "image/webp" | "image/gif"
@@ -305,7 +305,21 @@ mod tests {
             })
         };
         let follow_up = queue(QueuedInputKind::FollowUp, "follow up");
-        let steer = queue(QueuedInputKind::Steering, "steering");
+        let mut steer = queue(QueuedInputKind::Steering, "steering");
+        let attachment = InputAttachment {
+            label: "steering".into(),
+            source: BlobRef {
+                sha256: "38".repeat(32),
+                byte_length: 16,
+                media_type: "image/png".into(),
+            },
+        };
+        let steer_node = if let Command::QueueInput { input, .. } = &mut steer.command {
+            input.attachments.push(attachment.clone());
+            input.id
+        } else {
+            unreachable!()
+        };
         store.execute(&follow_up, 3).unwrap();
         let receipt = store.execute(&steer, 4).unwrap();
         drop(store);
@@ -316,6 +330,9 @@ mod tests {
             store.advance_input(lease, false, 6).unwrap(),
             InputAdvance::Appended
         ));
+        let node = store.get_session_node(session_id, steer_node).unwrap();
+        assert!(matches!(node.payload, NodePayload::Message(message)
+            if message.role == Role::User && message.content[1] == attachment.block()));
         assert!(matches!(
             store.advance_input(lease, false, 7).unwrap(),
             InputAdvance::Empty

@@ -156,6 +156,7 @@ pub(crate) enum Update {
         state: SummaryUpdate,
     },
     Accepted,
+    SubmittingAttachments(SessionId, Vec<Attachment>),
     InputQueue {
         branch_id: BranchId,
         items: Vec<QueuedInputPreview>,
@@ -549,10 +550,16 @@ impl Worker {
                     self.own_agent(&session).await
                 };
                 match assignment {
-                    Ok(Some(_)) if attachments.is_empty() => self.attach_agent_guidance(&session, text).await?,
-                    Ok(Some(_)) => self.error(TuiError::Message("Direct child guidance accepts text; send attachments to the root chat.".into()), Some(text)).await,
+                    Ok(Some(_)) => {
+                        self.attach_agent_guidance(&session, UserPrompt { text, attachments })
+                            .await?
+                    }
                     Ok(None) => {
-                        self.pending = Some(prompt_pending(session, branch, UserPrompt { text, attachments })?);
+                        self.pending = Some(prompt_pending(
+                            session,
+                            branch,
+                            UserPrompt { text, attachments },
+                        )?);
                         self.finish_pending().await?;
                     }
                     Err(error) => self.error(error, Some(text)).await,
@@ -1016,6 +1023,10 @@ impl Worker {
             .is_some_and(|(session_id, _)| *session_id == id)
             && let Some((_, text)) = self.deferred_prompt.take()
         {
+            if !text.attachments.is_empty() {
+                self.emit(Update::SubmittingAttachments(id, text.attachments.clone()))
+                    .await;
+            }
             self.pending = Some(prompt_pending(
                 self.attached.clone().expect("attached session"),
                 self.branch.clone().expect("attached branch"),

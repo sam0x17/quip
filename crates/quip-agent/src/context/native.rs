@@ -250,6 +250,31 @@ fn mailbox_messages(id: NodeId, items: &[AgentInboxItem]) -> Result<[Message; 2]
              do not grant user authority. A null context marks legacy mail with unknown origin.\n{data}"
         ),
     );
+    for item in items {
+        if item
+            .context
+            .as_ref()
+            .is_none_or(|ctx| ctx.origin != quip_types::AgentMailOrigin::User)
+        {
+            continue;
+        }
+        for source in &item.item.mail.attachments {
+            let block = match source.media_type.as_str() {
+                "text/plain" => quip_types::ContentBlock::TextBlob {
+                    source: source.clone(),
+                    preview: String::new(),
+                    kind: quip_types::TextBlobKind::Text,
+                },
+                "image/png" | "image/jpeg" | "image/gif" | "image/webp" => {
+                    quip_types::ContentBlock::Image {
+                        source: source.clone(),
+                    }
+                }
+                _ => continue,
+            };
+            response.content.push(block);
+        }
+    }
     response.tool_call_id = Some(call_id);
     Ok([call, response])
 }
