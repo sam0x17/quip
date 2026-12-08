@@ -1,5 +1,6 @@
 use quip_store::{PiImportRequest, PreparedImport, PreparedImportEntry, Store, StoreError};
 use quip_types::*;
+use rusqlite::{Connection, OpenFlags};
 use std::collections::BTreeMap;
 
 const IDENTITY: &str = "qwen-pi:synthetic";
@@ -56,6 +57,110 @@ fn prepared(
         issue_counts: BTreeMap::new(),
         read_only: false,
     }
+}
+
+#[test]
+fn only_a_committed_first_import_advances_an_existing_v1_journal() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("journal.sqlite3");
+    let open_read_only = |path: &std::path::Path| {
+        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap()
+    };
+    let version = |db: &Connection| {
+        db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+            .unwrap()
+    };
+    let backups = || {
+        std::fs::read_dir(temp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.to_string_lossy().contains(".pre-v1-"))
+            .collect::<Vec<_>>()
+    };
+
+    let session = SessionId::new();
+    let branch = BranchId::new();
+    let native = NodeId::new();
+    let native_request = CommandRequest::new(Command::AppendNode {
+        session_id: session,
+        branch_id: branch,
+        expected_revision: 0,
+        id: native,
+        payload: NodePayload::Message(Message::text(Role::User, "v1 history")),
+        lease: None,
+        consume_mail: None,
+    });
+    let mut store = Store::open(&path).unwrap();
+    store
+        .execute(
+            &CommandRequest::new(Command::CreateSession {
+                id: session,
+                branch_id: branch,
+                parent_id: None,
+                cwd: "/tmp".into(),
+                name: "v1 chat".into(),
+                environment: None,
+            }),
+            1,
+        )
+        .unwrap();
+    let receipt = store.execute(&native_request, 2).unwrap();
+    drop(store);
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(version(&open_read_only(&path)), 1);
+    assert!(backups().is_empty());
+    assert!(store.latest_pi_import(IDENTITY).unwrap().is_none());
+    assert!(matches!(
+        store.get_pi_import(IDENTITY, 1),
+        Err(StoreError::NotFound { .. })
+    ));
+
+    let attempt = request(None);
+    let input = |node| {
+        prepared(
+            "aa",
+            vec![entry(node, "imported root", 2, None)],
+            Some(node),
+            vec![node],
+        )
+    };
+    // This graph is valid, but publishing collides with an unrelated native
+    // node after the schema step. The import and migration must both roll back.
+    assert!(matches!(
+        store.import_pi(&attempt, input(native), 3),
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(version(&open_read_only(&path)), 1);
+    assert_eq!(store.last_event_sequence().unwrap(), receipt.last_event);
+    let before_retry = backups();
+    assert_eq!(before_retry.len(), 1);
+    assert_eq!(version(&open_read_only(&before_retry[0])), 1);
+
+    let restored = store.import_pi(&attempt, input(NodeId::new()), 4).unwrap();
+    assert!(restored.applied);
+    assert_eq!(version(&open_read_only(&path)), 2);
+    assert_eq!(backups().len(), 2);
+    for path in backups() {
+        let backup = open_read_only(&path);
+        assert_eq!(version(&backup), 1);
+        assert_eq!(
+            backup
+                .query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    assert_eq!(
+        store.replay_command(&native_request).unwrap(),
+        Some(receipt)
+    );
+    assert_eq!(
+        store.latest_pi_import(IDENTITY).unwrap(),
+        Some(restored.revision)
+    );
+    assert_eq!(backups().len(), 2);
 }
 
 #[test]

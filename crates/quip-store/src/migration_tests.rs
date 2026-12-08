@@ -41,6 +41,7 @@ fn migration_backs_up_committed_wal_records_before_applying_each_step() {
     assert!(table_exists(&migrated, "v3"));
     let mut migrated = Store {
         connection: migrated,
+        path: Some(path.clone()),
     };
     assert_eq!(migrated.execute(&request, 99).unwrap(), receipt);
 
@@ -53,7 +54,10 @@ fn migration_backs_up_committed_wal_records_before_applying_each_step() {
     assert_eq!(version(&backup), 1);
     assert!(!table_exists(&backup, "v2"));
     assert!(!table_exists(&backup, "v3"));
-    let backup = Store { connection: backup };
+    let backup = Store {
+        connection: backup,
+        path: Some(saved[0].clone()),
+    };
     assert_eq!(backup.get_session(id).unwrap().name, "WAL receipt");
     assert_eq!(backup.replay_command(&request).unwrap(), Some(receipt));
 
@@ -92,6 +96,7 @@ fn failed_upgrade_rolls_back_every_schema_step_and_keeps_the_backup() {
     let backup_bytes = fs::read(&saved[0]).unwrap();
     let backup = Store {
         connection: schema::read_only(&saved[0]).unwrap(),
+        path: Some(saved[0].clone()),
     };
     assert_eq!(backup.get_session(id).unwrap().name, "WAL receipt");
     drop(backup);
@@ -138,7 +143,10 @@ fn a_new_journal_uses_the_current_schema_without_producing_a_backup() {
 fn open_v1(path: &Path) -> Store {
     let mut connection = Connection::open(path).unwrap();
     schema::initialize_with_migrations(&mut connection, Some(path), &[]).unwrap();
-    Store { connection }
+    Store {
+        connection,
+        path: Some(path.to_owned()),
+    }
 }
 
 fn create_session() -> (SessionId, CommandRequest) {

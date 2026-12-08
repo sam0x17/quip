@@ -23,7 +23,10 @@ use quip_types::*;
 use rusqlite::{Connection, OptionalExtension, Params, TransactionBehavior, params};
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 /// Larger content needs references to bytes stored in [`BlobStore`].
 pub const MAX_RECORD_BYTES: usize = 1024 * 1024;
@@ -33,6 +36,7 @@ pub const MAX_PAGE_BYTES: usize = 2 * 1024 * 1024;
 
 pub struct Store {
     connection: Connection,
+    path: Option<PathBuf>,
 }
 
 /// Whether this transaction applied a command or returned its historical receipt.
@@ -100,15 +104,22 @@ impl Store {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
         }
-        let mut connection = Connection::open(path)?;
-        schema::initialize(&mut connection, Some(path))?;
-        Ok(Self { connection })
+        let path = std::path::absolute(path)?;
+        let mut connection = Connection::open(&path)?;
+        schema::initialize(&mut connection)?;
+        Ok(Self {
+            connection,
+            path: Some(path),
+        })
     }
 
     pub fn in_memory() -> Result<Self> {
         let mut connection = Connection::open_in_memory()?;
-        schema::initialize(&mut connection, None)?;
-        Ok(Self { connection })
+        schema::initialize(&mut connection)?;
+        Ok(Self {
+            connection,
+            path: None,
+        })
     }
 
     /// Read an existing success before admission checks. This is historical

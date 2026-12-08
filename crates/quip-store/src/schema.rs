@@ -1,5 +1,5 @@
 use crate::{Result, StoreError, migration};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 use std::path::Path;
 
 const BASE_SCHEMA_VERSION: u32 = 1;
@@ -7,6 +7,7 @@ const BASE_SCHEMA_VERSION: u32 = 1;
 // so a store can open a journal written by any supported older release.
 const MIGRATIONS: &[&str] = &[include_str!("pi_import/schema.sql")];
 pub const SCHEMA_VERSION: u32 = BASE_SCHEMA_VERSION + MIGRATIONS.len() as u32;
+pub(super) const PI_IMPORT_SCHEMA_VERSION: u32 = 2;
 const APPLICATION_ID: u32 = 0x5354_5250;
 const FORMAT: &str = "strapon-sqlite-journal";
 
@@ -28,7 +29,7 @@ pub(super) fn validate(connection: &Connection, supported: u32) -> Result<u32> {
     if application_id != APPLICATION_ID {
         return Err(StoreError::ForeignDatabase);
     }
-    let version: u32 = connection.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let version = version(connection)?;
     if !(BASE_SCHEMA_VERSION..=supported).contains(&version) {
         return Err(StoreError::UnsupportedSchema {
             found: version,
@@ -49,16 +50,74 @@ pub(super) fn validate(connection: &Connection, supported: u32) -> Result<u32> {
     Ok(version)
 }
 
-pub fn initialize(connection: &mut Connection, path: Option<&Path>) -> Result<()> {
-    initialize_with_migrations(connection, path, MIGRATIONS)
+pub(super) fn version(connection: &Connection) -> Result<u32> {
+    Ok(connection.pragma_query_value(None, "user_version", |r| r.get(0))?)
 }
 
+/// Initialize an empty journal or open a supported one without advancing it.
+pub(super) fn initialize(connection: &mut Connection) -> Result<()> {
+    let (tx, _) = open_base(connection, SCHEMA_VERSION)?;
+    tx.commit()?;
+    Ok(())
+}
+
+#[cfg(test)]
 pub(super) fn initialize_with_migrations(
     connection: &mut Connection,
     path: Option<&Path>,
     migrations: &[&str],
 ) -> Result<()> {
     let supported = BASE_SCHEMA_VERSION + migrations.len() as u32;
+    let (tx, existing) = open_base(connection, supported)?;
+    apply_steps(
+        &tx,
+        existing.and(path),
+        existing.unwrap_or(BASE_SCHEMA_VERSION),
+        supported,
+        migrations,
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(super) fn activate_pi_import(tx: &Transaction<'_>, path: Option<&Path>) -> Result<()> {
+    apply_steps(
+        tx,
+        path,
+        validate(tx, SCHEMA_VERSION)?,
+        PI_IMPORT_SCHEMA_VERSION,
+        MIGRATIONS,
+    )
+}
+
+fn apply_steps(
+    tx: &Transaction<'_>,
+    path: Option<&Path>,
+    version: u32,
+    target: u32,
+    migrations: &[&str],
+) -> Result<()> {
+    if version >= target {
+        return Ok(());
+    }
+    if let Some(path) = path {
+        // The write reservation prevents a competing commit between the
+        // backup snapshot and this transaction's first schema change.
+        migration::backup(path, version)?;
+    }
+    for sql in &migrations
+        [(version - BASE_SCHEMA_VERSION) as usize..(target - BASE_SCHEMA_VERSION) as usize]
+    {
+        tx.execute_batch(sql)?;
+    }
+    tx.pragma_update(None, "user_version", target)?;
+    Ok(())
+}
+
+fn open_base(
+    connection: &mut Connection,
+    supported: u32,
+) -> Result<(Transaction<'_>, Option<u32>)> {
     connection.set_limit(
         rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH,
         (crate::MAX_RECORD_BYTES * 2) as i32,
@@ -76,8 +135,7 @@ pub(super) fn initialize_with_migrations(
         |r| r.get(0),
     )?;
     let version = if application_id == 0 && table_count == 0 {
-        let version: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if version != 0 {
+        if version(&tx)? != 0 {
             return Err(StoreError::ForeignDatabase);
         }
         tx.execute_batch(SCHEMA)?;
@@ -86,25 +144,11 @@ pub(super) fn initialize_with_migrations(
             [FORMAT],
         )?;
         tx.pragma_update(None, "application_id", APPLICATION_ID)?;
-        BASE_SCHEMA_VERSION
+        tx.pragma_update(None, "user_version", BASE_SCHEMA_VERSION)?;
+        None
     } else {
-        let version = validate(&tx, supported)?;
-        if version < supported {
-            let path = path.ok_or_else(|| {
-                StoreError::Invalid("journal migration requires a backup path".into())
-            })?;
-            // The write reservation prevents a competing commit between the
-            // backup snapshot and this transaction's first schema change.
-            migration::backup(path, version)?;
-        }
-        version
+        Some(validate(&tx, supported)?)
     };
-    for sql in &migrations[(version - BASE_SCHEMA_VERSION) as usize..] {
-        tx.execute_batch(sql)?;
-    }
-    if application_id == 0 || version != supported {
-        tx.pragma_update(None, "user_version", supported)?;
-    }
     // Additive indexes also apply to existing v1 databases. Their ordering lets
     // cursor queries stop at the page byte limit without sorting record payloads.
     tx.execute_batch(
@@ -113,8 +157,7 @@ pub(super) fn initialize_with_migrations(
              WHERE state IN ('running','waiting');
          CREATE INDEX IF NOT EXISTS tools_run_id ON tools(run_id, id);",
     )?;
-    tx.commit()?;
-    Ok(())
+    Ok((tx, version))
 }
 
 const SCHEMA: &str = r#"

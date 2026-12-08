@@ -115,28 +115,33 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(saved) = import_receipt(&tx, request.command_id, &request_hash)? {
-            return Ok(PiImportOutcome {
-                revision: saved,
-                applied: false,
-            });
-        }
-        if let Some(saved) = digest_revision(&tx, &input)? {
-            if request.cwd_override.is_some() && request.cwd_override != saved.cwd_override {
-                return Err(StoreError::Conflict(
-                    "use explicit environment binding to change an imported working directory"
-                        .into(),
-                ));
+        let available = schema_available(&tx)?;
+        let latest = if available {
+            if let Some(saved) = import_receipt(&tx, request.command_id, &request_hash)? {
+                return Ok(PiImportOutcome {
+                    revision: saved,
+                    applied: false,
+                });
             }
-            insert_receipt(&tx, request.command_id, &request_hash, &saved)?;
-            tx.commit()?;
-            return Ok(PiImportOutcome {
-                revision: saved,
-                applied: false,
-            });
-        }
+            if let Some(saved) = digest_revision(&tx, &input)? {
+                if request.cwd_override.is_some() && request.cwd_override != saved.cwd_override {
+                    return Err(StoreError::Conflict(
+                        "use explicit environment binding to change an imported working directory"
+                            .into(),
+                    ));
+                }
+                insert_receipt(&tx, request.command_id, &request_hash, &saved)?;
+                tx.commit()?;
+                return Ok(PiImportOutcome {
+                    revision: saved,
+                    applied: false,
+                });
+            }
+            latest_revision(&tx, &input.source_identity)?
+        } else {
+            None
+        };
 
-        let latest = latest_revision(&tx, &input.source_identity)?;
         if latest.as_ref().map(|revision| revision.revision) != request.expected_revision {
             return Err(StoreError::Conflict(
                 "the source import revision changed after preparation".into(),
@@ -164,6 +169,9 @@ impl Store {
             }
         }
         let graph = ImportGraph::new(&input)?;
+        if !available {
+            schema::activate_pi_import(&tx, self.path.as_deref())?;
+        }
         let saved = publish(&tx, request, input, graph, latest.as_ref(), now)?;
         insert_receipt(&tx, request.command_id, &request_hash, &saved)?;
         tx.commit()?;
@@ -174,6 +182,9 @@ impl Store {
     }
 
     pub fn latest_pi_import(&self, identity: &str) -> Result<Option<PiImportRevision>> {
+        if !schema_available(&self.connection)? {
+            return Ok(None);
+        }
         latest_revision(&self.connection, identity)
     }
 
@@ -282,6 +293,10 @@ impl Store {
     }
 }
 
+pub(super) fn schema_available(connection: &Connection) -> Result<bool> {
+    Ok(schema::version(connection)? >= schema::PI_IMPORT_SCHEMA_VERSION)
+}
+
 pub(super) fn require_executable(
     connection: &Connection,
     chat: &Session,
@@ -300,6 +315,9 @@ pub(super) fn require_executable(
 }
 
 pub(super) fn require_editable(connection: &Connection, branch: &Branch) -> Result<()> {
+    if !schema_available(connection)? {
+        return Ok(());
+    }
     // An imported branch keeps the verdict of its source revision. A native
     // fork at an imported node may proceed only if some compatible revision
     // contains that exact node and its immutable ancestry.
@@ -327,6 +345,9 @@ pub(super) fn require_editable(connection: &Connection, branch: &Branch) -> Resu
 }
 
 fn is_imported_session(connection: &Connection, id: SessionId) -> Result<bool> {
+    if !schema_available(connection)? {
+        return Ok(false);
+    }
     Ok(connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM pi_import_sources WHERE session_id = ?1)",
         [id.to_string()],
@@ -339,6 +360,12 @@ fn get_revision(
     identity: &str,
     revision: Revision,
 ) -> Result<PiImportRevision> {
+    if !schema_available(connection)? {
+        return Err(StoreError::NotFound {
+            kind: "Pi import revision",
+            id: revision.to_string(),
+        });
+    }
     let row: Option<String> = connection
         .query_row(
             "SELECT record FROM pi_import_revisions WHERE identity = ?1 AND revision = ?2",
