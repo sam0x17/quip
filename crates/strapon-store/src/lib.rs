@@ -7,6 +7,7 @@
 mod blobs;
 mod commands;
 mod error;
+mod migration;
 mod schema;
 
 pub use blobs::{BlobStore, MAX_BLOB_RANGE_BYTES};
@@ -95,13 +96,13 @@ impl Store {
             fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
         }
         let mut connection = Connection::open(path)?;
-        schema::initialize(&mut connection)?;
+        schema::initialize(&mut connection, Some(path))?;
         Ok(Self { connection })
     }
 
     pub fn in_memory() -> Result<Self> {
         let mut connection = Connection::open_in_memory()?;
-        schema::initialize(&mut connection)?;
+        schema::initialize(&mut connection, None)?;
         Ok(Self { connection })
     }
 

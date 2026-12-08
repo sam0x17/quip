@@ -1,31 +1,38 @@
-use crate::{Result, StoreError};
+use crate::{Result, StoreError, migration};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use std::path::Path;
 
-pub const SCHEMA_VERSION: u32 = 1;
+const BASE_SCHEMA_VERSION: u32 = 1;
+// Each entry advances the version once. Keep shipped migrations in this list
+// so a store can open a journal written by any supported older release.
+const MIGRATIONS: &[&str] = &[];
+pub const SCHEMA_VERSION: u32 = BASE_SCHEMA_VERSION + MIGRATIONS.len() as u32;
 const APPLICATION_ID: u32 = 0x5354_5250;
 const FORMAT: &str = "strapon-sqlite-journal";
 
 /// Read-only preflight deliberately precedes chmod, WAL setup, and schema writes.
 pub fn preflight(path: &Path) -> Result<()> {
-    let connection = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    validate(&connection)
+    validate(&read_only(path)?, SCHEMA_VERSION).map(|_| ())
 }
 
-pub fn validate(connection: &Connection) -> Result<()> {
+pub(super) fn read_only(path: &Path) -> Result<Connection> {
+    Ok(Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?)
+}
+
+pub(super) fn validate(connection: &Connection, supported: u32) -> Result<u32> {
     let application_id: u32 =
         connection.pragma_query_value(None, "application_id", |r| r.get(0))?;
     if application_id != APPLICATION_ID {
         return Err(StoreError::ForeignDatabase);
     }
     let version: u32 = connection.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if version != SCHEMA_VERSION {
+    if !(BASE_SCHEMA_VERSION..=supported).contains(&version) {
         return Err(StoreError::UnsupportedSchema {
             found: version,
-            supported: SCHEMA_VERSION,
+            supported,
         });
     }
     let marker: Option<String> = connection
@@ -39,10 +46,19 @@ pub fn validate(connection: &Connection) -> Result<()> {
     if marker.as_deref() != Some(FORMAT) {
         return Err(StoreError::ForeignDatabase);
     }
-    Ok(())
+    Ok(version)
 }
 
-pub fn initialize(connection: &mut Connection) -> Result<()> {
+pub fn initialize(connection: &mut Connection, path: Option<&Path>) -> Result<()> {
+    initialize_with_migrations(connection, path, MIGRATIONS)
+}
+
+pub(super) fn initialize_with_migrations(
+    connection: &mut Connection,
+    path: Option<&Path>,
+    migrations: &[&str],
+) -> Result<()> {
+    let supported = BASE_SCHEMA_VERSION + migrations.len() as u32;
     connection.set_limit(
         rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH,
         (crate::MAX_RECORD_BYTES * 2) as i32,
@@ -59,7 +75,7 @@ pub fn initialize(connection: &mut Connection) -> Result<()> {
         [],
         |r| r.get(0),
     )?;
-    if application_id == 0 && table_count == 0 {
+    let version = if application_id == 0 && table_count == 0 {
         let version: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if version != 0 {
             return Err(StoreError::ForeignDatabase);
@@ -70,9 +86,24 @@ pub fn initialize(connection: &mut Connection) -> Result<()> {
             [FORMAT],
         )?;
         tx.pragma_update(None, "application_id", APPLICATION_ID)?;
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        BASE_SCHEMA_VERSION
     } else {
-        validate(&tx)?;
+        let version = validate(&tx, supported)?;
+        if version < supported {
+            let path = path.ok_or_else(|| {
+                StoreError::Invalid("journal migration requires a backup path".into())
+            })?;
+            // The write reservation prevents a competing commit between the
+            // backup snapshot and this transaction's first schema change.
+            migration::backup(path, version)?;
+        }
+        version
+    };
+    for sql in &migrations[(version - BASE_SCHEMA_VERSION) as usize..] {
+        tx.execute_batch(sql)?;
+    }
+    if application_id == 0 || version != supported {
+        tx.pragma_update(None, "user_version", supported)?;
     }
     // Additive indexes also apply to existing v1 databases. Their ordering lets
     // cursor queries stop at the page byte limit without sorting record payloads.
