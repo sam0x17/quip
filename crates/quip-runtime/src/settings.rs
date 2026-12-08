@@ -2,7 +2,9 @@
 //! changes desired configuration; activation is recorded separately at startup.
 
 pub(crate) mod filesystem;
+mod mcp;
 mod store;
+pub use mcp::{McpServerSettings, McpSettings};
 pub use store::SettingsStore;
 pub(crate) use store::{SettingsActivation, SetupSettings};
 
@@ -63,6 +65,8 @@ pub struct Settings {
     pub skills: SkillPreferences,
     #[serde(default, skip_serializing_if = "ModelStorage::is_default")]
     pub model_storage: ModelStorage,
+    #[serde(default, skip_serializing_if = "McpSettings::is_empty")]
+    pub mcp: McpSettings,
     #[serde(
         default = "lightpanda_enabled_by_default",
         skip_serializing_if = "lightpanda_default_enabled"
@@ -87,6 +91,7 @@ impl Default for Settings {
             external_editor: None,
             skills: SkillPreferences::default(),
             model_storage: ModelStorage::default(),
+            mcp: McpSettings::default(),
             lightpanda: lightpanda_enabled_by_default(),
             lightpanda_executable: None,
             lightpanda_idle_timeout_seconds: lightpanda_idle_seconds(),
@@ -419,6 +424,7 @@ impl Settings {
             return Err(SettingsError::Invalid("invalid external editor command"));
         }
         self.model_storage.validate()?;
+        self.mcp.validate()?;
         if let Some(path) = &self.lightpanda_executable
             && (!path.is_absolute()
                 || path.as_os_str().len() > 4096

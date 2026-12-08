@@ -215,8 +215,8 @@ async fn serve_inner(
         };
         if let Some(on_ready) = options.on_ready.take() { on_ready(&lifecycle.status().identity)?; }
         let mut clients = JoinSet::new();
-        let mut browser_reap = tokio::time::interval(Duration::from_secs(1));
-        browser_reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut tool_reap = tokio::time::interval(Duration::from_secs(1));
+        tool_reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         tokio::pin!(shutdown);
         let loop_result = loop {
             lifecycle.advance(&journal, supervisor.as_ref()).await;
@@ -247,7 +247,7 @@ async fn serve_inner(
                     }
                 },
                 Some(control) = controls.recv(), if supervisor.is_some() => {
-                    if !admission.is_open() && !matches!(control.action, ClientAction::CancelTurn(_)) {
+                    if !admission.is_open() && !matches!(control.action, ClientAction::CancelTurn(_) | ClientAction::GetMcpStatus) {
                         let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "daemon admission is closed for shutdown")));
                     } else if let Some(supervisor) = &mut supervisor { supervisor.handle(control).await; }
                 },
@@ -255,8 +255,8 @@ async fn serve_inner(
                     if supervisor.as_ref().is_some_and(Supervisor::has_tasks) => {
                         if let Err(error) = supervisor.as_mut().expect("enabled supervisor").finished(completion).await { break Err(error); }
                     },
-                _ = browser_reap.tick(), if supervisor.as_ref().is_some_and(Supervisor::has_browsers) => {
-                    supervisor.as_mut().expect("enabled supervisor").reap_browsers();
+                _ = tool_reap.tick(), if supervisor.as_ref().is_some_and(Supervisor::has_tool_sessions) => {
+                    supervisor.as_mut().expect("enabled supervisor").reap_tool_sessions();
                 },
                 Some(_) = clients.join_next(), if !clients.is_empty() => {},
                 accepted = listener.accept(), if clients.len() < 64 => {
@@ -471,6 +471,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     | ClientAction::ResumeTurn(_)
                     | ClientAction::CancelTurn(_)
                     | ClientAction::GoalCommand(_)
+                    | ClientAction::GetMcpStatus
             ) {
                 if let Some(control) = &control {
                     match control.try_send(Control {
@@ -594,6 +595,7 @@ fn dispatch(
         | ClientAction::StartTurn(_)
         | ClientAction::ResumeTurn(_)
         | ClientAction::CancelTurn(_)
+        | ClientAction::GetMcpStatus
         | ClientAction::GoalCommand(_) => {
             return Err(quip_store::StoreError::Invalid(
                 "execution control requires the supervisor".into(),

@@ -31,6 +31,7 @@ const MAX_PROVIDER_NAME_BYTES: usize = 64;
 
 /// Runtime-supplied endpoint for an explicitly enabled server. Environment and
 /// credential values are kept out of Debug output and settings serialization.
+#[derive(Clone, PartialEq, Eq)]
 pub enum McpEndpoint {
     Stdio {
         executable: PathBuf,
@@ -52,6 +53,8 @@ pub enum McpError {
     Disabled,
     #[error("unknown MCP tool or invalid argument object")]
     InvalidCall,
+    #[error("MCP tool capabilities changed since discovery")]
+    StaleDiscovery,
     #[error("MCP request exceeds its byte limit")]
     RequestLimit,
     #[error("MCP response exceeds its byte or item limit")]
@@ -127,6 +130,14 @@ impl McpSession {
             .is_some_and(Connection::is_connected)
     }
 
+    pub fn needs_discovery(&self) -> bool {
+        !self.is_connected()
+            || self
+                .connection
+                .as_ref()
+                .is_some_and(Connection::list_changed)
+    }
+
     pub fn close(&mut self) -> bool {
         self.tools.clear();
         self.connection.take().is_some()
@@ -150,6 +161,32 @@ impl McpSession {
         cancellation: &Cancellation,
         dispatch: impl Fn() -> bool,
     ) -> Result<ToolResult, McpError> {
+        self.call(name, arguments, context, cancellation, dispatch, true)
+            .await
+    }
+
+    /// Dispatch only from a currently connected and unchanged discovery session.
+    pub async fn call_advertised_if(
+        &mut self,
+        name: &str,
+        arguments: &Value,
+        context: &ToolContext,
+        cancellation: &Cancellation,
+        dispatch: impl Fn() -> bool,
+    ) -> Result<ToolResult, McpError> {
+        self.call(name, arguments, context, cancellation, dispatch, false)
+            .await
+    }
+
+    async fn call(
+        &mut self,
+        name: &str,
+        arguments: &Value,
+        context: &ToolContext,
+        cancellation: &Cancellation,
+        dispatch: impl Fn() -> bool,
+        allow_rediscovery: bool,
+    ) -> Result<ToolResult, McpError> {
         if !dispatch() {
             return Err(McpError::Disabled);
         }
@@ -164,12 +201,10 @@ impl McpSession {
         context.limits.validate()?;
 
         let deadline = Instant::now() + self.timeout.min(context.limits.max_execution_time);
-        if !self.is_connected()
-            || self
-                .connection
-                .as_ref()
-                .is_some_and(Connection::list_changed)
-        {
+        if self.needs_discovery() {
+            if !allow_rediscovery {
+                return Err(McpError::StaleDiscovery);
+            }
             self.discover(deadline, cancellation).await?;
         }
         let raw_name = self.tools.get(name).cloned().ok_or(McpError::InvalidCall)?;
@@ -182,6 +217,9 @@ impl McpSession {
         }
         if Instant::now() >= deadline {
             return Err(McpError::Timeout);
+        }
+        if !allow_rediscovery && self.needs_discovery() {
+            return Err(McpError::StaleDiscovery);
         }
 
         let connection = self

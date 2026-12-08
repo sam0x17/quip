@@ -22,6 +22,8 @@ mod journal;
 #[cfg(feature = "server")]
 mod live;
 #[cfg(feature = "server")]
+mod mcp;
+#[cfg(feature = "server")]
 pub mod migration;
 #[cfg(feature = "server")]
 mod preparation;

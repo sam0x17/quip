@@ -151,6 +151,12 @@ done
     .unwrap();
     assert!(matches!(
         session
+            .call_advertised_if("mcp__fixture__echo", &json!({}), &context, &token, || true)
+            .await,
+        Err(McpError::StaleDiscovery)
+    ));
+    assert!(matches!(
+        session
             .call_if("mcp__fixture__echo", &json!({}), &context, &token, || true)
             .await,
         Err(McpError::InvalidCall)

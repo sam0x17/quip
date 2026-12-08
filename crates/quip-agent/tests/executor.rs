@@ -392,6 +392,7 @@ impl Fixture {
             observer: None,
             skill_catalog: None,
             browser: None,
+            mcp: None,
         };
         Self {
             root,

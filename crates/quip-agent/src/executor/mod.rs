@@ -9,7 +9,10 @@ mod preview;
 mod skills;
 mod tools;
 
-pub use browser::{BrowserFuture, BrowserTools};
+pub use browser::{
+    ExternalToolFuture, ExternalToolFuture as BrowserFuture, ExternalTools,
+    ExternalTools as BrowserTools,
+};
 use model::{fixed_costs, has_partial, is_capacity};
 use preview::Progress;
 pub use preview::{
@@ -110,6 +113,7 @@ pub struct Executor {
     pub observer: Option<Arc<dyn TurnObserver>>,
     pub skill_catalog: Option<Arc<quip_tools::skills::SkillCatalog>>,
     pub browser: Option<Arc<dyn BrowserTools>>,
+    pub mcp: Option<Arc<dyn ExternalTools>>,
 }
 
 struct LoadedContext {
@@ -284,15 +288,15 @@ impl Executor {
                     .block(lease, "context contains unresolved projection issues")
                     .await;
             }
-            let browser_patch = self
-                .browser_tools_patch(&loaded.projection, &cancellation)
+            let external_patch = self
+                .external_tools_patch(&loaded.projection, &cancellation)
                 .await;
             if cancellation.is_cancelled() {
                 return self
                     .pause(lease, "turn cancelled before model dispatch")
                     .await;
             }
-            if let Some(patch) = browser_patch {
+            if let Some(patch) = external_patch {
                 self.append(lease, &loaded.branch, NodePayload::SystemPatch(patch))
                     .await?;
                 continue;
