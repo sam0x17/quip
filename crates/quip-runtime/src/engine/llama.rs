@@ -1,0 +1,665 @@
+//! Managed llama.cpp router with one lazily loaded model.
+
+mod gpu;
+#[cfg(test)]
+mod tests;
+
+use fs2::FileExt;
+use quip_agent::executor::InferenceGate;
+use quip_models::EndpointConfig;
+use reqwest::{Client, StatusCode};
+use rustix::{
+    fs::OFlags,
+    process::{Pid, Signal, geteuid, kill_process, kill_process_group},
+};
+use serde::Deserialize;
+use std::{
+    fs::{self, File, OpenOptions},
+    future::Future,
+    io::{self, Read, Write},
+    net::{Ipv4Addr, SocketAddrV4, TcpListener},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, symlink},
+    path::{Path, PathBuf},
+    pin::Pin,
+    process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    process::{Child, Command},
+    sync::{OwnedRwLockWriteGuard, RwLock},
+    time::{sleep, timeout},
+};
+
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(45);
+const STOP_TIMEOUT: Duration = Duration::from_secs(25);
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_STATUS_BYTES: usize = 64 * 1024;
+
+pub struct LlamaConfig {
+    pub executable: PathBuf,
+    pub library_directory: PathBuf,
+    pub weights: PathBuf,
+    pub projector: PathBuf,
+    pub model_id: String,
+    pub context_tokens: u32,
+    pub output_tokens: u32,
+    pub idle_timeout_seconds: u32,
+    /// An existing, empty, owner-only directory for this generation.
+    pub working_directory: PathBuf,
+}
+
+type LlamaGpuCheck = Arc<dyn Fn(u32) -> Result<(), String> + Send + Sync>;
+
+/// Check the Linux CUDA profile before downloads or model setup. This performs
+/// only a bounded nvidia-smi query and never creates a CUDA context.
+pub fn probe_llama_host() -> Result<(), LlamaError> {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return Err(LlamaError::UnsupportedPlatform);
+    }
+    gpu::NvidiaGpu::select().map(|_| ())
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum LlamaError {
+    #[error("managed llama.cpp requires native x86_64 Linux")]
+    UnsupportedPlatform,
+    #[error("{0}")]
+    Invalid(&'static str),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error("llama.cpp did not report its configured model without loading it")]
+    InvalidStatus,
+    #[error("llama.cpp did not respond to its local control request")]
+    Unreachable,
+    #[error("llama.cpp is still starting")]
+    Starting,
+    #[error("could not verify the managed llama.cpp listener")]
+    ListenerUnverified,
+    #[error("a previously managed llama.cpp router still holds the engine lease")]
+    PreviousEngineAlive,
+    #[error(
+        "no supported RTX 4090 found (compute 8.9, at least 24,000 MiB, driver 570.124.06 or newer)"
+    )]
+    GpuUnavailable,
+    #[error("llama.cpp exited while starting")]
+    StartupExit,
+    #[error("timed out waiting for the managed llama.cpp router to start")]
+    StartupTimeout,
+    #[error("llama.cpp has admitted, queued, loading, or running work")]
+    Busy,
+    #[error("timed out waiting for the managed llama.cpp router to stop")]
+    ShutdownTimeout,
+}
+
+pub struct LlamaEngine {
+    child: Child,
+    gate: Arc<LlamaGate>,
+    control: Control,
+    model_id: String,
+    endpoint: EndpointConfig,
+    stopping: bool,
+}
+
+pub struct LlamaShutdownPermit {
+    gate: Arc<LlamaGate>,
+    _guard: OwnedRwLockWriteGuard<()>,
+}
+
+struct LlamaGate {
+    transition: Arc<RwLock<()>>,
+    accepting: AtomicBool,
+    address: SocketAddrV4,
+    pid: u32,
+    check_gpu: LlamaGpuCheck,
+}
+
+impl InferenceGate for LlamaGate {
+    fn acquire(&self) -> Result<Box<dyn Send>, String> {
+        let guard = self
+            .transition
+            .clone()
+            .try_read_owned()
+            .map_err(|_| "llama.cpp is stopping".to_owned())?;
+        if !self.accepting.load(Ordering::Acquire)
+            || !owns_listener(self.pid, self.address).unwrap_or(false)
+        {
+            return Err("the managed llama.cpp listener is unavailable".into());
+        }
+        Ok(Box::new(guard))
+    }
+
+    fn check_dispatch(&self) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+        Box::pin(async move {
+            if !self.accepting.load(Ordering::Acquire)
+                || !owns_listener(self.pid, self.address).unwrap_or(false)
+            {
+                return Err("the managed llama.cpp listener is unavailable".into());
+            }
+            let pid = self.pid;
+            let check_gpu = self.check_gpu.clone();
+            tokio::task::spawn_blocking(move || check_gpu(pid))
+                .await
+                .map_err(|_| "could not verify NVIDIA GPU admission".to_owned())?
+        })
+    }
+}
+
+impl LlamaEngine {
+    pub async fn start(config: LlamaConfig) -> Result<Self, LlamaError> {
+        if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            return Err(LlamaError::UnsupportedPlatform);
+        }
+        let gpu = tokio::task::spawn_blocking(gpu::NvidiaGpu::select)
+            .await
+            .map_err(|_| LlamaError::GpuUnavailable)??;
+        let device = gpu.uuid().to_owned();
+        Self::launch(config, Some(&device), Arc::new(move |pid| gpu.admit(pid))).await
+    }
+
+    async fn launch(
+        config: LlamaConfig,
+        device: Option<&str>,
+        check_gpu: LlamaGpuCheck,
+    ) -> Result<Self, LlamaError> {
+        let (mut command, api_key) = config.prepare(device)?;
+        let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let address = match reservation.local_addr()? {
+            std::net::SocketAddr::V4(address) => address,
+            _ => return Err(LlamaError::Invalid("llama.cpp requires an IPv4 listener")),
+        };
+        let endpoint = EndpointConfig::new(&format!("http://{address}/v1/chat/completions"))
+            .map_err(|_| LlamaError::Invalid("invalid llama.cpp endpoint"))?
+            .with_tokenizer_endpoint(&format!(
+                "http://{address}/v1/chat/completions/input_tokens"
+            ))
+            .map_err(|_| LlamaError::Invalid("invalid llama.cpp tokenizer endpoint"))?
+            .with_api_key(&api_key);
+        let control = Control::new(address, api_key)?;
+        command.arg("--port").arg(address.port().to_string());
+
+        drop(reservation);
+        let child = command.spawn()?;
+        let pid = child.id().ok_or(LlamaError::StartupExit)?;
+        let mut engine = Self {
+            child,
+            gate: Arc::new(LlamaGate {
+                transition: Arc::new(RwLock::new(())),
+                accepting: AtomicBool::new(false),
+                address,
+                pid,
+                check_gpu,
+            }),
+            control,
+            model_id: config.model_id,
+            endpoint,
+            stopping: false,
+        };
+        let ready = timeout(STARTUP_TIMEOUT, engine.wait_for_ready())
+            .await
+            .unwrap_or(Err(LlamaError::StartupTimeout));
+        if let Err(error) = ready {
+            engine.terminate(true).await?;
+            return Err(error);
+        }
+        engine.gate.accepting.store(true, Ordering::Release);
+        Ok(engine)
+    }
+
+    async fn wait_for_ready(&mut self) -> Result<(), LlamaError> {
+        loop {
+            if !self.running()? {
+                return Err(LlamaError::StartupExit);
+            }
+            if self.control.owns_listener(self.gate.pid)? {
+                match self.control.model_state(&self.model_id).await {
+                    Ok(ModelState::Unloaded) => return Ok(()),
+                    Err(LlamaError::Starting | LlamaError::Unreachable) => {}
+                    Ok(_) => return Err(LlamaError::InvalidStatus),
+                    Err(error) => return Err(error),
+                }
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    pub fn endpoint_config(&self) -> Result<EndpointConfig, LlamaError> {
+        Ok(self.endpoint.clone())
+    }
+
+    pub fn gate(&self) -> Arc<dyn InferenceGate> {
+        self.gate.clone()
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.gate.pid
+    }
+
+    pub async fn wait_for_exit(&mut self) -> Result<(), LlamaError> {
+        let result = self.child.wait().await;
+        self.gate.accepting.store(false, Ordering::Release);
+        result?;
+        Ok(())
+    }
+
+    pub async fn prepare_stop(&mut self) -> Result<LlamaShutdownPermit, LlamaError> {
+        let gate = self.gate.clone();
+        let guard = gate
+            .transition
+            .clone()
+            .try_write_owned()
+            .map_err(|_| LlamaError::Busy)?;
+        if self.running()? && !self.stopping {
+            if !self.control.owns_listener(gate.pid)? {
+                return Err(LlamaError::ListenerUnverified);
+            }
+            match self.control.model_state(&self.model_id).await? {
+                ModelState::Unloaded | ModelState::Sleeping => {}
+                ModelState::Loaded if self.control.idle(&self.model_id).await? => {}
+                _ => return Err(LlamaError::Busy),
+            }
+        }
+        Ok(LlamaShutdownPermit {
+            gate,
+            _guard: guard,
+        })
+    }
+
+    pub async fn stop_prepared(&mut self, permit: LlamaShutdownPermit) -> Result<(), LlamaError> {
+        if !Arc::ptr_eq(&permit.gate, &self.gate) {
+            return Err(LlamaError::Invalid(
+                "shutdown permit belongs to another router",
+            ));
+        }
+        self.terminate(false).await
+    }
+
+    pub async fn stop(&mut self, force: bool) -> Result<(), LlamaError> {
+        let _permit = self.prepare_stop().await?;
+        self.terminate(force).await
+    }
+
+    async fn terminate(&mut self, force: bool) -> Result<(), LlamaError> {
+        if !self.running()? {
+            return Ok(());
+        }
+        // Holding the unreaped Child prevents its PID from being recycled.
+        let pid = i32::try_from(self.gate.pid)
+            .ok()
+            .and_then(Pid::from_raw)
+            .ok_or(LlamaError::Invalid("invalid llama.cpp process ID"))?;
+        match kill_process(pid, Signal::TERM) {
+            Ok(()) | Err(rustix::io::Errno::SRCH) => {}
+            Err(error) => return Err(io::Error::from(error).into()),
+        }
+        // A timed-out shutdown can leave the owned process alive after its
+        // listener closes. A retry can still signal that child.
+        self.stopping = true;
+        self.gate.accepting.store(false, Ordering::Release);
+        match timeout(STOP_TIMEOUT, self.child.wait()).await {
+            Ok(result) => {
+                result?;
+                Ok(())
+            }
+            Err(_) if force => {
+                // Workers inherit this router's freshly initialized process group.
+                match kill_process_group(pid, Signal::KILL) {
+                    Ok(()) | Err(rustix::io::Errno::SRCH) => {}
+                    Err(error) => return Err(io::Error::from(error).into()),
+                }
+                timeout(STOP_TIMEOUT, self.child.wait())
+                    .await
+                    .map_err(|_| LlamaError::ShutdownTimeout)??;
+                Ok(())
+            }
+            Err(_) => Err(LlamaError::ShutdownTimeout),
+        }
+    }
+
+    fn running(&mut self) -> Result<bool, LlamaError> {
+        let running = self.child.try_wait()?.is_none();
+        if !running {
+            self.gate.accepting.store(false, Ordering::Release);
+        }
+        Ok(running)
+    }
+}
+
+impl Drop for LlamaEngine {
+    fn drop(&mut self) {
+        self.gate.accepting.store(false, Ordering::Release);
+    }
+}
+
+impl LlamaConfig {
+    fn prepare(&self, device: Option<&str>) -> Result<(Command, String), LlamaError> {
+        if self.model_id.is_empty()
+            || self.model_id.len() > 96
+            || !self
+                .model_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            || self.context_tokens <= self.output_tokens
+            || self.context_tokens > i32::MAX as u32
+            || self.output_tokens == 0
+            || self.idle_timeout_seconds > i32::MAX as u32
+        {
+            return Err(LlamaError::Invalid("invalid llama.cpp model profile"));
+        }
+        for path in [
+            &self.executable,
+            &self.library_directory,
+            &self.weights,
+            &self.projector,
+            &self.working_directory,
+        ] {
+            if !path.is_absolute() {
+                return Err(LlamaError::Invalid("llama.cpp paths must be absolute"));
+            }
+        }
+        let root = self.working_directory.canonicalize()?;
+        private_directory(&root)?;
+        if fs::read_dir(&root)?.next().is_some() {
+            return Err(LlamaError::Invalid(
+                "llama.cpp generation directory is not empty",
+            ));
+        }
+        let libraries = self.library_directory.canonicalize()?;
+        private_directory(&libraries)?;
+        let executable = self.executable.canonicalize()?;
+        if !executable.is_file() || !executable.starts_with(&libraries) {
+            return Err(LlamaError::Invalid(
+                "llama.cpp executable is outside its environment",
+            ));
+        }
+        let weights = self.weights.canonicalize()?;
+        let projector = self.projector.canonicalize()?;
+        if !weights.is_file() || !projector.is_file() || weights == projector {
+            return Err(LlamaError::Invalid(
+                "llama.cpp requires local weights and projector",
+            ));
+        }
+        let weight_name = weights
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| {
+                name.ends_with(".gguf")
+                    && *name == name.trim_end()
+                    && !name.contains(['#', ';'])
+                    && !name.chars().any(char::is_control)
+            })
+            .ok_or(LlamaError::Invalid("invalid llama.cpp weights filename"))?;
+        let parent = weights.parent().ok_or(LlamaError::Invalid(
+            "llama.cpp weights need a parent directory",
+        ))?;
+        let lease = engine_lease(root.parent().ok_or(LlamaError::Invalid(
+            "llama.cpp needs a stable generation parent",
+        ))?)?;
+
+        symlink(parent, root.join("weights"))?;
+        symlink(projector, root.join("projector.gguf"))?;
+        let idle = if self.idle_timeout_seconds == 0 {
+            -1
+        } else {
+            i64::from(self.idle_timeout_seconds)
+        };
+        let compute = if device.is_some() {
+            "device = CUDA0\nfit-target = 1024\n"
+        } else {
+            "device = none\nngl = 0\n"
+        };
+        let preset = format!(
+            "version = 1\n[{}]\nmodel = weights/{weight_name}\nmmproj = projector.gguf\n\
+             ctx-size = {}\npredict = {}\nsleep-idle-seconds = {idle}\n\
+             lazy-mode = auto\nspec-type = none\n{compute}",
+            self.model_id, self.context_tokens, self.output_tokens,
+        );
+        private_file(&root.join("models.ini"))?.write_all(preset.as_bytes())?;
+        let mut entropy = [0_u8; 32];
+        File::open("/dev/urandom")?.read_exact(&mut entropy)?;
+        let key: String = entropy.iter().map(|byte| format!("{byte:02x}")).collect();
+        private_file(&root.join("api-key"))?.write_all(format!("{key}\n").as_bytes())?;
+        let mut command = Command::new(executable);
+        // The router strips API-key options from child presets. The private key
+        // file environment variable survives spawning and authenticates both.
+        command
+            .args([
+                "--host",
+                "127.0.0.1",
+                "--models-preset",
+                "models.ini",
+                "--models-max",
+                "1",
+                "--parallel",
+                "1",
+                "--metrics",
+                "--offline",
+                "--no-webui",
+                "--cache-ram",
+                "0",
+            ])
+            .current_dir(&root)
+            .env_clear()
+            .env("HOME", &root)
+            .env("PATH", "/usr/bin:/bin")
+            .env("LLAMA_CACHE", root.join("cache"))
+            .env("LD_LIBRARY_PATH", libraries)
+            .env("LLAMA_ARG_API_KEY_FILE", root.join("api-key"))
+            .env("CUDA_VISIBLE_DEVICES", device.unwrap_or_default())
+            .stdin(Stdio::from(lease))
+            // Worker errors can echo a chat payload. Ephemeral sessions share this router.
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .kill_on_drop(true);
+        Ok((command, key))
+    }
+}
+
+fn private_directory(path: &Path) -> Result<(), LlamaError> {
+    let meta = path.metadata()?;
+    if !meta.is_dir() || meta.uid() != geteuid().as_raw() || meta.mode() & 0o077 != 0 {
+        return Err(LlamaError::Invalid(
+            "llama.cpp directories must be owner-only",
+        ));
+    }
+    Ok(())
+}
+
+fn private_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+}
+
+fn engine_lease(parent: &Path) -> Result<File, LlamaError> {
+    private_directory(parent)?;
+    let lease = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+        .open(parent.join("engine.lock"))?;
+    let meta = lease.metadata()?;
+    if !meta.is_file() || meta.uid() != geteuid().as_raw() || meta.mode() & 0o077 != 0 {
+        return Err(LlamaError::Invalid(
+            "llama.cpp engine lease must be owner-only",
+        ));
+    }
+    match FileExt::try_lock_exclusive(&lease) {
+        Ok(()) => Ok(lease),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            Err(LlamaError::PreviousEngineAlive)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+struct Control {
+    client: Client,
+    address: SocketAddrV4,
+    api_key: String,
+}
+
+impl Control {
+    fn new(address: SocketAddrV4, api_key: String) -> Result<Self, LlamaError> {
+        let client = Client::builder()
+            .timeout(CONTROL_TIMEOUT)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|_| LlamaError::Unreachable)?;
+        Ok(Self {
+            client,
+            address,
+            api_key,
+        })
+    }
+
+    async fn get(&self, route: &str) -> Result<Vec<u8>, LlamaError> {
+        let mut response = self
+            .client
+            .get(format!("http://{}{route}", self.address))
+            .bearer_auth(&self.api_key)
+            .send()
+            .await
+            .map_err(|_| LlamaError::Unreachable)?;
+        match response.status() {
+            StatusCode::OK => {}
+            StatusCode::SERVICE_UNAVAILABLE => return Err(LlamaError::Starting),
+            _ => return Err(LlamaError::InvalidStatus),
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| LlamaError::Unreachable)?
+        {
+            if bytes.len().saturating_add(chunk.len()) > MAX_STATUS_BYTES {
+                return Err(LlamaError::InvalidStatus);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    }
+
+    fn owns_listener(&self, pid: u32) -> Result<bool, LlamaError> {
+        owns_listener(pid, self.address).map_err(|_| LlamaError::ListenerUnverified)
+    }
+
+    async fn model_state(&self, model_id: &str) -> Result<ModelState, LlamaError> {
+        let bytes = self.get("/v1/models").await?;
+        model_state(&bytes, model_id)
+    }
+
+    async fn idle(&self, model_id: &str) -> Result<bool, LlamaError> {
+        // Metrics do not wake a sleeping worker. The autoload override
+        // also prevents a teardown check from starting a missing worker.
+        let bytes = self
+            .get(&format!("/metrics?model={model_id}&autoload=false"))
+            .await?;
+        metrics_idle(&bytes)
+    }
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum ModelState {
+    Unloaded,
+    Loading,
+    Loaded,
+    Sleeping,
+}
+
+fn model_state(bytes: &[u8], model_id: &str) -> Result<ModelState, LlamaError> {
+    #[derive(Deserialize)]
+    struct Models {
+        data: Vec<Model>,
+    }
+    #[derive(Deserialize)]
+    struct Model {
+        id: String,
+        status: Status,
+    }
+    #[derive(Deserialize)]
+    struct Status {
+        value: ModelState,
+    }
+
+    let models: Models = serde_json::from_slice(bytes).map_err(|_| LlamaError::InvalidStatus)?;
+    match models.data.as_slice() {
+        [model] if model.id == model_id => Ok(model.status.value),
+        _ => Err(LlamaError::InvalidStatus),
+    }
+}
+
+fn metrics_idle(bytes: &[u8]) -> Result<bool, LlamaError> {
+    let metrics = std::str::from_utf8(bytes).map_err(|_| LlamaError::InvalidStatus)?;
+    let mut processing = None;
+    let mut queued = None;
+    for line in metrics.lines() {
+        let Some((name, value)) = line.split_once(' ') else {
+            continue;
+        };
+        let target = match name {
+            "llamacpp:requests_processing" => &mut processing,
+            "llamacpp:requests_deferred" => &mut queued,
+            _ => continue,
+        };
+        let value: u64 = value
+            .trim()
+            .parse()
+            .map_err(|_| LlamaError::InvalidStatus)?;
+        if target.replace(value).is_some() {
+            return Err(LlamaError::InvalidStatus);
+        }
+    }
+    match (processing, queued) {
+        (Some(processing), Some(queued)) => Ok(processing == 0 && queued == 0),
+        _ => Err(LlamaError::InvalidStatus),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn owns_listener(pid: u32, address: SocketAddrV4) -> io::Result<bool> {
+    let proc = PathBuf::from(format!("/proc/{pid}"));
+    let sockets = fs::read_to_string(proc.join("net/tcp"))?;
+    let loopback = u32::from_ne_bytes(address.ip().octets());
+    let local = format!("{loopback:08X}:{:04X}", address.port());
+    let inodes: Vec<_> = sockets
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            if fields.get(1) == Some(&local.as_str()) && fields.get(3) == Some(&"0A") {
+                fields.get(9).map(|inode| format!("socket:[{inode}]"))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if inodes.len() != 1 {
+        return Ok(false);
+    }
+    for entry in fs::read_dir(proc.join("fd"))? {
+        match fs::read_link(entry?.path()) {
+            Ok(path) if path.as_os_str() == inodes[0].as_str() => return Ok(true),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn owns_listener(_pid: u32, _address: SocketAddrV4) -> io::Result<bool> {
+    Ok(false)
+}

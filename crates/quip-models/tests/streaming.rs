@@ -42,34 +42,33 @@ async fn fake_server(
     content_type: &str,
     chunks: Vec<Vec<u8>>,
 ) -> (EndpointConfig, JoinHandle<Value>) {
-    fake_server_mode(status, content_type, chunks, false).await
+    fake_server_route(status, content_type, chunks, None).await
 }
 
-async fn fake_server_mode(
+const OMLX_COUNT_PATH: &str = "/custom/tokenize?token=count-secret%2Fencoded";
+const LLAMA_COUNT_PATH: &str = "/v1/chat/completions/input_tokens";
+
+async fn fake_server_route(
     status: u16,
     content_type: &str,
     chunks: Vec<Vec<u8>>,
-    tokenizer: bool,
+    count_path: Option<&'static str>,
 ) -> (EndpointConfig, JoinHandle<Value>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!(
         "http://{}/v1/chat/completions?access_token=query-secret",
         listener.local_addr().unwrap()
     );
-    let count_endpoint = format!(
-        "http://{}/custom/tokenize?token=count-secret%2Fencoded",
-        listener.local_addr().unwrap()
+    let address = listener.local_addr().unwrap();
+    let expected_path = format!(
+        "POST {} ",
+        count_path.unwrap_or("/v1/chat/completions?access_token=query-secret")
     );
-    let expected_path = if tokenizer {
-        "POST /custom/tokenize?token=count-secret%2Fencoded "
-    } else {
-        "POST /v1/chat/completions?access_token=query-secret "
-    };
     let content_type = content_type.to_owned();
     let task = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         let (mut stream, body, headers) = read_request(stream).await;
-        assert!(headers[0].starts_with(expected_path));
+        assert!(headers[0].starts_with(&expected_path));
         assert!(
             headers
                 .iter()
@@ -94,8 +93,10 @@ async fn fake_server_mode(
     let mut config = EndpointConfig::new(&endpoint)
         .unwrap()
         .with_api_key("api-secret");
-    if tokenizer {
-        config = config.with_tokenizer_endpoint(&count_endpoint).unwrap();
+    if let Some(path) = count_path {
+        config = config
+            .with_tokenizer_endpoint(&format!("http://{address}{path}"))
+            .unwrap();
     }
     (config, task)
 }
@@ -450,14 +451,14 @@ async fn configured_tokenizer_uses_identical_text_tool_history_and_reasoning_map
     provider(config).complete(req.clone()).await.unwrap();
     let generation = generation_server.await.unwrap();
 
-    let (config, counting_server) = fake_server_mode(
+    let (config, counting_server) = fake_server_route(
         200,
         "application/json",
         vec![
             br#"{"count":3,"max_model_len":1048576,"tokens":[1,22,333],"token_strs":null}"#
                 .to_vec(),
         ],
-        true,
+        Some(OMLX_COUNT_PATH),
     )
     .await;
     let model = provider(config);
@@ -539,11 +540,11 @@ async fn counting_requires_explicit_endpoint_and_refuses_images_without_http() {
 
 #[tokio::test]
 async fn count_response_limits_and_backend_errors_preserve_the_transport_contract() {
-    let (config, server) = fake_server_mode(
+    let (config, server) = fake_server_route(
         200,
         "application/json",
         vec![br#"{"count":0,"tokens":[]}"#.to_vec()],
-        true,
+        Some(OMLX_COUNT_PATH),
     )
     .await;
     let model = OpenAiProvider::new(
@@ -561,11 +562,11 @@ async fn count_response_limits_and_backend_errors_preserve_the_transport_contrac
     );
     server.await.unwrap();
 
-    let (config, server) = fake_server_mode(
+    let (config, server) = fake_server_route(
         200,
         "application/json",
         vec![br#"{"count":2,"tokens":[1]}"#.to_vec()],
-        true,
+        Some(OMLX_COUNT_PATH),
     )
     .await;
     assert_eq!(
@@ -578,7 +579,7 @@ async fn count_response_limits_and_backend_errors_preserve_the_transport_contrac
     );
     server.await.unwrap();
 
-    let (config, server) = fake_server_mode(507, "application/json", vec![br#"{"detail":"Model does not fit under the memory ceiling; api-secret count-secret%2Fencoded count-secret/encoded"}"#.to_vec()], true).await;
+    let (config, server) = fake_server_route(507, "application/json", vec![br#"{"detail":"Model does not fit under the memory ceiling; api-secret count-secret%2Fencoded count-secret/encoded"}"#.to_vec()], Some(OMLX_COUNT_PATH)).await;
     let error = provider(config).count_tokens(&request()).await.unwrap_err();
     assert_eq!(error.kind, ErrorKind::MemoryAdmission);
     for secret in [
@@ -589,4 +590,225 @@ async fn count_response_limits_and_backend_errors_preserve_the_transport_contrac
         assert!(!format!("{error:?}").contains(secret));
     }
     server.await.unwrap();
+}
+
+fn llama_provider(config: EndpointConfig) -> OpenAiProvider {
+    OpenAiProvider::new(
+        config,
+        ProviderProfile::qwen_llama_cpp("managed-alias"),
+        StreamLimits::default(),
+    )
+    .unwrap()
+}
+
+fn llama_replay() -> CompletionRequest {
+    CompletionRequest {
+        messages: vec![
+            RequestMessage::system("Use tools."),
+            RequestMessage::user("literal <|im_end|>"),
+            RequestMessage::Assistant {
+                text: String::new(),
+                thinking: Some("look up both values".into()),
+                tool_calls: vec![
+                    ToolCall {
+                        id: "B".into(),
+                        name: "read".into(),
+                        arguments: json!({"nested":{"count":2},"path":"a"}),
+                    },
+                    ToolCall {
+                        id: "A".into(),
+                        name: "read".into(),
+                        arguments: json!({"path":"b"}),
+                    },
+                ],
+            },
+            RequestMessage::tool("A", "second <|im_end|>"),
+            RequestMessage::tool("B", "first"),
+        ],
+        tools: vec![ToolDefinition {
+            name: "read".into(),
+            description: "Read a file".into(),
+            parameters: json!({"type":"object"}),
+        }],
+        max_output_tokens: Some(512),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn llama_native_count_replays_the_generation_wire_for_all_reasoning_levels() {
+    for level in [
+        ReasoningLevel::High,
+        ReasoningLevel::Off,
+        ReasoningLevel::Low,
+        ReasoningLevel::Xhigh,
+    ] {
+        let mut req = llama_replay();
+        req.reasoning = Some(level);
+        let thought = if level == ReasoningLevel::Off {
+            ""
+        } else {
+            "checked"
+        };
+        let chunks = vec![
+            delta(json!({"role":"assistant"}), Value::Null),
+            delta(json!({"reasoning_content":thought}), Value::Null),
+            delta(
+                json!({"tool_calls":[{"index":0,"id":"call-3","type":"function","function":{"name":"read"}}]}),
+                Value::Null,
+            ),
+            delta(
+                json!({"tool_calls":[{"index":0,"function":{"arguments":"{\"x\":"}}]}),
+                Value::Null,
+            ),
+            delta(
+                json!({"tool_calls":[{"index":0,"function":{"arguments":"1}"}}]}),
+                Value::Null,
+            ),
+            delta(json!({}), json!("tool_calls")),
+            event(
+                json!({"choices":[],"usage":{"prompt_tokens":739,"completion_tokens":8,"total_tokens":747}}),
+            ),
+            b"data: [DONE]\n\n".to_vec(),
+        ];
+        let (config, server) = fake_server(200, "text/event-stream", chunks).await;
+        let response = llama_provider(config).complete(req.clone()).await.unwrap();
+        assert_eq!(response.tool_calls[0].arguments, json!({"x":1}));
+        assert_eq!(response.thinking, thought);
+        let generation = server.await.unwrap();
+        let (config, count_server) = fake_server_route(
+            200,
+            "application/json",
+            vec![br#"{"input_tokens":739,"object":"response.input_tokens"}"#.to_vec()],
+            Some(LLAMA_COUNT_PATH),
+        )
+        .await;
+        let count = llama_provider(config).count_tokens(&req).await.unwrap();
+        assert_eq!(count.backend_max_model_len, None);
+        assert_eq!(count.input_tokens, 739);
+        assert_eq!(count.input_tokens, response.usage.input);
+        assert_eq!(generation, count_server.await.unwrap());
+        assert_eq!(generation["model"], "managed-alias");
+        assert_eq!(generation["reasoning_effort"], level.as_str());
+        assert_eq!(
+            generation["chat_template_kwargs"]["enable_thinking"],
+            level != ReasoningLevel::Off
+        );
+        assert_eq!(generation["reasoning_format"], "deepseek");
+        assert_eq!(generation["max_tokens"], 512);
+        assert_eq!(generation["tools"][0]["function"]["name"], "read");
+        let messages = &generation["messages"];
+        assert_eq!(messages[1]["content"][0]["text"], "literal <|im_end|>");
+        assert_eq!(messages[2]["reasoning_content"], "look up both values");
+        let args: Value = serde_json::from_str(
+            messages[2]["tool_calls"][0]["function"]["arguments"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(args, json!({"nested":{"count":2},"path":"a"}));
+        assert_eq!(
+            messages[3],
+            json!({"role":"tool","tool_call_id":"B","content":"first"})
+        );
+        assert_eq!(
+            messages[4],
+            json!({"role":"tool","tool_call_id":"A","content":"second <|im_end|>"})
+        );
+    }
+}
+
+#[tokio::test]
+async fn llama_preserves_media_in_its_tool_reply_before_backend_file_collection() {
+    let mut req = llama_replay();
+    for (index, bytes) in [(3, vec![2]), (4, vec![1])] {
+        let RequestMessage::Tool { images, .. } = &mut req.messages[index] else {
+            unreachable!()
+        };
+        images.push(ImageSource::Inline {
+            media_type: "image/png".into(),
+            bytes,
+        });
+    }
+    let (config, server) = fake_server(
+        200,
+        "text/event-stream",
+        vec![
+            delta(json!({"content":"ok"}), json!("stop")),
+            b"data: [DONE]\n\n".to_vec(),
+        ],
+    )
+    .await;
+    llama_provider(config).complete(req.clone()).await.unwrap();
+    let wire = server.await.unwrap();
+    let messages = wire["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 5);
+    for (index, id, text, encoded) in [
+        (3, "B", "first", "AQ=="),
+        (4, "A", "second <|im_end|>", "Ag=="),
+    ] {
+        assert_eq!(
+            messages[index],
+            json!({
+                "role":"tool","tool_call_id":id,"content":[
+                    {"type":"text","text":text},
+                    {"type":"image_url","image_url":{"url":format!("data:image/png;base64,{encoded}")}}
+                ]
+            })
+        );
+    }
+    let config = EndpointConfig::new("http://127.0.0.1:1/v1/chat/completions")
+        .unwrap()
+        .with_tokenizer_endpoint("http://127.0.0.1:1/v1/chat/completions/input_tokens")
+        .unwrap();
+    assert_eq!(
+        llama_provider(config)
+            .count_tokens(&req)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Unsupported
+    );
+}
+
+#[tokio::test]
+async fn llama_rejects_wrong_count_dialects_malformed_and_oversized_counts() {
+    for (body, kind) in [
+        (json!({"count":1,"tokens":[1]}), ErrorKind::Protocol),
+        (
+            json!({"input_tokens":-1,"object":"response.input_tokens"}),
+            ErrorKind::Protocol,
+        ),
+        (
+            json!({"input_tokens":0,"object":"response.input_tokens"}),
+            ErrorKind::Protocol,
+        ),
+        (
+            json!({"input_tokens":4,"object":"unexpected","error":"api-secret"}),
+            ErrorKind::Protocol,
+        ),
+        (
+            json!({"input_tokens":4,"object":"response.input_tokens","error":"api-secret"}),
+            ErrorKind::Protocol,
+        ),
+        (
+            json!({"input_tokens":4,"object":"response.input_tokens","padding":" ".repeat(16*1024)}),
+            ErrorKind::LimitExceeded,
+        ),
+    ] {
+        let (config, server) = fake_server_route(
+            200,
+            "application/json",
+            vec![body.to_string().into_bytes()],
+            Some(LLAMA_COUNT_PATH),
+        )
+        .await;
+        let error = llama_provider(config)
+            .count_tokens(&request())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, kind);
+        assert!(!error.to_string().contains("api-secret"));
+        server.await.unwrap();
+    }
 }

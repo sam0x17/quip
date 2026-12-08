@@ -267,6 +267,7 @@ struct InferenceProbe {
     active: Arc<AtomicUsize>,
     saw_tool: AtomicBool,
     deny: bool,
+    deny_dispatch: AtomicBool,
 }
 
 struct ProbeLease(Arc<AtomicUsize>);
@@ -286,6 +287,17 @@ impl InferenceGate for InferenceProbe {
         self.active.fetch_add(1, Ordering::SeqCst);
         self.acquired.notify_one();
         Ok(Box::new(ProbeLease(self.active.clone())))
+    }
+
+    fn check_dispatch(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + '_>> {
+        Box::pin(async {
+            if self.deny_dispatch.load(Ordering::SeqCst) {
+                return Err("host occupied during the wait".into());
+            }
+            Ok(())
+        })
     }
 }
 
@@ -1419,6 +1431,41 @@ async fn cancelling_a_queued_model_operation_releases_its_engine_lease() {
     assert_eq!(fixture.saved_run().state, RunState::Paused);
     assert_eq!(inference.active.load(Ordering::SeqCst), 0);
     drop(slot);
+}
+
+#[tokio::test]
+async fn host_becoming_busy_in_the_model_queue_blocks_before_dispatch() {
+    let mut fixture = Fixture::new(EndpointConfig::new("http://127.0.0.1:1").unwrap());
+    let slot = fixture.executor.admission.try_acquire().unwrap();
+    let gate = Arc::new(InferenceProbe::default());
+    fixture.executor.inference_gate = Some(gate.clone());
+    let occupied = async {
+        gate.acquired.notified().await;
+        gate.deny_dispatch.store(true, Ordering::SeqCst);
+        drop(slot);
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            fixture
+                .executor
+                .execute(fixture.run.lease(), Cancellation::new()),
+            occupied
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome.unwrap(),
+        TurnOutcome::Blocked {
+            reason: "host occupied during the wait".into()
+        }
+    );
+    assert_eq!(
+        fixture.saved_run().reason.as_deref(),
+        Some("host occupied during the wait")
+    );
+    assert_eq!(gate.active.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.executor.admission.available_permits(), 1);
 }
 
 #[tokio::test]

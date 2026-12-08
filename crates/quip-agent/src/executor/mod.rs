@@ -95,6 +95,7 @@ pub trait Journal: Send + Sync {
 pub trait InferenceGate: Send + Sync {
     fn acquire(&self) -> Result<Box<dyn Send>, String>;
 
+    /// Recheck host conditions after waiting for an inference slot.
     fn check_dispatch(
         &self,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {

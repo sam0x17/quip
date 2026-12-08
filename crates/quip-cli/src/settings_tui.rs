@@ -4,7 +4,7 @@ use quip_models::catalog::MODEL_CATALOG;
 use quip_runtime::{
     AppliedSettings, Client, CredentialMode, ExecutionSettings, RuntimePaths, Settings,
     SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore,
-    engine::omlx::{maximum_instances, verified_model_path},
+    engine::omlx::maximum_instances,
     lifecycle_status,
     service::{ServiceError, ServiceManager, ServiceSpec, SystemCommandRunner},
 };
@@ -46,6 +46,14 @@ impl Source for SettingsSource {
                 }),
                 maximum_instances().ok(),
             ),
+            ExecutionSettings::ManagedLlamaCpp(managed) => (
+                Some(managed.model.clone()),
+                Some(ManagedOmlxDraft {
+                    instances: std::num::NonZeroU32::MIN,
+                    idle_timeout_seconds: managed.idle_timeout_seconds,
+                }),
+                Some(1),
+            ),
             ExecutionSettings::JournalOnly => (None, None, None),
         };
         let draft = Draft {
@@ -65,7 +73,7 @@ impl Source for SettingsSource {
             .iter()
             .map(|entry| ModelSummary {
                 id: entry.id,
-                name: entry.name,
+                name: crate::model_cli::model_name(entry),
             })
             .collect();
         Ok(Snapshot {
@@ -110,9 +118,7 @@ impl Session for EditSession {
                             ..self.original.clone()
                         }
             });
-            if matches!(self.original.execution, ExecutionSettings::ManagedOmlx(_))
-                && !only_lightpanda
-            {
+            if self.original.execution.managed_model().is_some() && !only_lightpanda {
                 return self.save_managed(settings).await;
             }
             let snapshot = self.persist(settings).await?;
@@ -156,35 +162,37 @@ impl EditSession {
         }
 
         let desired = settings.as_ref().unwrap_or(&current.settings);
-        let ExecutionSettings::ManagedOmlx(managed) = &desired.execution else {
-            return Err("Managed model settings are required.".into());
-        };
+        let model = desired
+            .execution
+            .managed_model()
+            .ok_or("Managed model settings are required.")?;
         // Use the setup lock order and keep the model pinned through startup.
         let _setup = self.store.lock_setup().map_err(staging_error)?;
         let _model = self
             .store
-            .lock_model_download(&managed.model)
+            .lock_model_download(model)
             .map_err(staging_error)?;
         let directory = desired
             .model_storage
-            .destination(&self.paths.config, &managed.model)
+            .destination(&self.paths.config, model)
             .map_err(|error| error.to_string())?;
-        crate::model_cli::check_model_destination(
+        crate::model_cli::check_model_destination(desired, &self.paths.config, model, &directory)
+            .map_err(|error| error.to_string())?;
+        crate::model_cli::platform_weights::verified_model_path(&self.paths.config, model, &directory).map_err(|error| {
+            format!("Model files need verification. Run `quip model download {model}` and retry. {error}")
+        })?;
+        let mode = if status.identity.service_id.is_some() {
+            CredentialMode::Service
+        } else {
+            CredentialMode::Foreground
+        };
+        crate::daemon_cli::prepare_execution(
+            &self.paths,
             desired,
-            &self.paths.config,
-            &managed.model,
-            &directory,
+            status.identity.executable.clone(),
+            mode,
         )
         .map_err(|error| error.to_string())?;
-        verified_model_path(&self.paths.config, &managed.model, &directory).map_err(|error| {
-            format!(
-                "Model files need verification. Run `quip model download {}` and retry. {error}",
-                managed.model
-            )
-        })?;
-        desired
-            .managed_omlx_plan(&self.paths.config, status.identity.executable.clone())
-            .map_err(|error| error.to_string())?;
 
         if status.identity.service_id.is_none() {
             self.persist(settings).await?;
@@ -246,6 +254,13 @@ impl EditSession {
                 }
                 managed.model.clone_from(model);
                 managed.instances = preferences.instances;
+                managed.idle_timeout_seconds = preferences.idle_timeout_seconds;
+            }
+            (ExecutionSettings::ManagedLlamaCpp(managed), Some(model), Some(preferences)) => {
+                if preferences.instances.get() != 1 {
+                    return Err("The Linux CUDA candidate supports one model instance.".into());
+                }
+                managed.model.clone_from(model);
                 managed.idle_timeout_seconds = preferences.idle_timeout_seconds;
             }
             (ExecutionSettings::JournalOnly, None, None) => {}

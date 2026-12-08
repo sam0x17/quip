@@ -72,7 +72,38 @@ impl ExecutionConfig {
         context_tokens: u64,
         output_tokens: u32,
     ) -> Result<Self> {
-        let mut profile = ProviderProfile::qwen_omlx(model);
+        Self::with_profile(
+            endpoint,
+            ProviderProfile::qwen_omlx(model),
+            exec_helper,
+            context_tokens,
+            output_tokens,
+        )
+    }
+
+    pub(crate) fn llama_with_endpoint(
+        endpoint: EndpointConfig,
+        model: &str,
+        exec_helper: PathBuf,
+        context_tokens: u64,
+        output_tokens: u32,
+    ) -> Result<Self> {
+        Self::with_profile(
+            endpoint,
+            ProviderProfile::qwen_llama_cpp(model),
+            exec_helper,
+            context_tokens,
+            output_tokens,
+        )
+    }
+
+    fn with_profile(
+        endpoint: EndpointConfig,
+        mut profile: ProviderProfile,
+        exec_helper: PathBuf,
+        context_tokens: u64,
+        output_tokens: u32,
+    ) -> Result<Self> {
         profile.max_output_tokens = output_tokens;
         let provider = OpenAiProvider::new(endpoint, profile, StreamLimits::default())
             .map_err(|error| RuntimeError::State(error.to_string()))?;
