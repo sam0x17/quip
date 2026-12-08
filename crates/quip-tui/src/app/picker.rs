@@ -139,7 +139,7 @@ impl App {
             .filter_map(|row| search.score(row).map(|score| (row, score)))
             .collect();
         rows.sort_by_key(|(row, score)| {
-            let rank = super::network::rank(row.run.as_ref());
+            let rank = row.rank();
             let score = if self.picker_sort == PickerSort::Recent {
                 0
             } else {
@@ -217,10 +217,12 @@ impl Search {
     fn score(&self, row: &PickerRow) -> Option<usize> {
         let id = row.session.id.to_string();
         let name = &row.session.name;
+        let objective = row.goal.as_ref().map_or("", |goal| &goal.objective);
         let other = [
-            &row.session.cwd,
-            row.first_prompt.as_ref().unwrap_or(&id),
-            &id,
+            row.session.cwd.as_str(),
+            row.first_prompt.as_deref().unwrap_or(""),
+            id.as_str(),
+            objective,
         ];
         match self {
             Self::Regex(regex) => {
@@ -235,7 +237,7 @@ impl Search {
             }
             Self::Terms(terms) => {
                 let name = normalize(name);
-                let other = other.map(|field| normalize(field));
+                let other = other.map(normalize);
                 let mut score = 0;
                 for (phrase, term) in terms {
                     score += if let Some(index) = name.find(term) {

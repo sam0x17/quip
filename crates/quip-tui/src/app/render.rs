@@ -2,6 +2,7 @@
 
 use super::{App, Screen};
 use crate::{
+    goal::status_label,
     palette::{editor_border, role},
     transcript::{safe_text, wrap_preview},
 };
@@ -204,7 +205,7 @@ impl App {
         let surface = self.surface(width, height);
         let mut lines: Vec<_> = surface.document.into_iter().chain(surface.dock).collect();
         if let Some(session) = &self.session
-            && !self.transcript.is_empty()
+            && (!self.transcript.is_empty() || self.goal.is_some())
         {
             lines.push(Line::styled("To resume this session:", role("dim")));
             lines.push(Line::raw(format!("quip resume {}", session.id)));
@@ -225,6 +226,9 @@ impl App {
             && !session.name.is_empty()
         {
             cwd.push_str(&format!(" • {}", session.name));
+        }
+        if let Some(goal) = &self.goal {
+            cwd.push_str(&format!(" • goal {}", status_label(goal.status)));
         }
 
         let mut parts = Vec::new();
@@ -459,8 +463,12 @@ impl App {
         for (index, row) in rows.iter().enumerate().skip(start).take(available) {
             let selected = index == self.selected;
             let cwd = short_path(&row.session.cwd);
-            let name = if row.session.name.is_empty() {
-                row.first_prompt.as_deref().unwrap_or("(empty session)")
+            let objective = row.goal.as_ref().map(|goal| goal.objective.as_str());
+            let title = if row.session.name.is_empty() {
+                row.first_prompt
+                    .as_deref()
+                    .or(objective)
+                    .unwrap_or("(empty session)")
             } else {
                 &row.session.name
             };
@@ -479,7 +487,11 @@ impl App {
             if selected {
                 name_style = name_style.add_modifier(Modifier::BOLD);
             }
-            let name = safe_text(name)
+            let name = match objective.filter(|objective| *objective != title) {
+                Some(objective) => format!("{title} · {objective}"),
+                None => title.to_owned(),
+            };
+            let name = safe_text(&name)
                 .split_whitespace()
                 .collect::<Vec<_>>()
                 .join(" ");
@@ -508,7 +520,18 @@ impl App {
             } else {
                 format!("{} {age}", row.message_count)
             };
-            let right = format!("{right}{state}");
+            let right = match &row.goal {
+                Some(goal) => {
+                    let status = status_label(goal.status);
+                    let run_state = if state.trim_start() == status {
+                        ""
+                    } else {
+                        state
+                    };
+                    format!("{right}{run_state} goal {status}")
+                }
+                None => format!("{right}{state}"),
+            };
             let name_width = usize::from(width)
                 .saturating_sub(cursor.width() + marker.width() + right.width() + 2)
                 .max(10);

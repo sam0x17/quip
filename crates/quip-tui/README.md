@@ -26,14 +26,25 @@ initial layout.
 | Page Up / Page Down, mouse wheel | Scroll the visible transcript page |
 | Ctrl-T / Ctrl-O | Toggle reasoning / tool bodies |
 | Ctrl-R | Open the chat picker |
-| Escape / Ctrl-C | Request a durable pause of active work |
-| Ctrl-Q, empty Ctrl-D, `/quit` | Detach |
+| Escape | Request a durable pause of active work |
+| Ctrl-C | Clear the editor. Press twice quickly to detach |
+| Empty Ctrl-D, `/quit` | Detach |
 
-Commands currently include `/rename`, `/new`, `/resume [session]`, `/pause`,
+Commands include `/goal`, `/rename`, `/new`, `/resume [session]`, `/pause`,
 `/run-resume`, `/session`, `/older`, `/latest`, `/help`, and `/quit`. `/resume`
 without an ID opens a searchable picker; selecting a paused chat leaves it paused.
-Only `/run-resume` resumes execution. Normal prompts wait for the current turn to
-finish; steering/follow-up queues remain part of the later interface milestone.
+Use `/run-resume` for a paused turn and `/goal resume` for a paused goal. Normal
+prompts wait for the current turn to finish. Steering and follow-up queues remain
+part of the later interface milestone.
+
+Start a daemon-owned goal with `/goal <objective>`. To set acceptance criteria,
+add a newline with Ctrl-J and put each criterion on its own line beginning with
+`- `. Use `/goal create <objective>` when the objective starts with a subcommand
+name. `/goal status` shows current criteria and any pause or blocker. Use
+`/goal list` to find a queued or historical goal by ID and `/goal help` for all
+controls. An objective-only `/goal edit` keeps the existing criteria.
+The chat footer shows the goal state. The resume picker shows and searches goal
+objectives, including chats with no current turn.
 
 The client retries uncertain command acknowledgments with the original command
 ID. Definite rejections restore the draft, and an initial prompt survives a

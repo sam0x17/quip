@@ -590,6 +590,9 @@ fn dispatch(
             card.goal = goals::session_card_goal(store, blobs, session_id)?;
             ServerResult::SessionCard(card)
         }
+        ClientAction::GetGoalCard { session_id } => {
+            ServerResult::GoalCard(goals::session_card_goal(store, blobs, session_id)?)
+        }
         ClientAction::GetDisplayProfile => {
             return Err(quip_store::StoreError::Invalid(
                 "display profile is supplied by the runtime".into(),

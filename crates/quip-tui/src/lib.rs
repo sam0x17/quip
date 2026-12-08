@@ -2,6 +2,7 @@
 
 mod app;
 mod editor;
+mod goal;
 mod markdown;
 mod network;
 mod palette;

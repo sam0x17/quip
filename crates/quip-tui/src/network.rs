@@ -1,11 +1,19 @@
 //! The UI owns this client worker; accepted inference remains in the daemon.
 
-use crate::{LaunchMode, TuiError};
+mod goals;
+
+use crate::{LaunchMode, TuiError, goal};
 use base64::Engine;
 use quip_runtime::{Client, EnvironmentStore, RuntimeError, RuntimePaths};
 use quip_types::*;
-use std::{collections::HashMap, path::PathBuf, time::Duration};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 use tokio::sync::mpsc;
+
+const GOAL_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 
 pub(crate) enum Action {
     New {
@@ -23,6 +31,11 @@ pub(crate) enum Action {
         session: Session,
         name: String,
     },
+    Goal {
+        session_id: SessionId,
+        action: goal::Action,
+        draft: String,
+    },
     Pause(RunLease),
     Resume(Run),
     Older(NodeId),
@@ -32,6 +45,7 @@ pub(crate) enum Action {
 pub(crate) struct PickerRow {
     pub session: Session,
     pub run: Option<Run>,
+    pub goal: Option<GoalCard>,
     pub first_prompt: Option<String>,
     pub message_count: u64,
 }
@@ -54,6 +68,11 @@ pub(crate) enum Update {
     Run(Option<Run>),
     Preview(TurnPreview),
     Picker(Vec<PickerRow>),
+    GoalCard {
+        session_id: SessionId,
+        goal: Option<GoalCard>,
+    },
+    GoalNotice(String),
     Accepted,
     Error {
         message: String,
@@ -75,6 +94,10 @@ enum After {
         draft: String,
     },
     Rename,
+    Goal {
+        draft: String,
+        uncertain: bool,
+    },
     RunControl,
     Upload {
         session: Box<Session>,
@@ -126,6 +149,8 @@ pub(crate) async fn work(
         attached: None,
         branch: None,
         run: None,
+        goal_card: None,
+        goal_refresh: None,
         preview: None,
         pending: None,
         pending_attach: None,
@@ -177,6 +202,8 @@ struct Worker {
     attached: Option<Session>,
     branch: Option<Branch>,
     run: Option<Run>,
+    goal_card: Option<GoalCard>,
+    goal_refresh: Option<Instant>,
     preview: Option<PreviewCursor>,
     pending: Option<Pending>,
     pending_attach: Option<SessionId>,
@@ -229,6 +256,7 @@ impl Worker {
         if self.pending.is_some() || self.pending_attach.is_some() {
             let draft = match action {
                 Action::Submit { text, .. } => Some(text),
+                Action::Goal { draft, .. } => Some(draft),
                 _ => None,
             };
             self.emit(Update::Error {
@@ -284,6 +312,11 @@ impl Worker {
                 });
                 self.finish_pending().await?;
             }
+            Action::Goal {
+                session_id,
+                action,
+                draft,
+            } => self.goal_action(session_id, action, draft).await?,
             Action::Pause(lease) => {
                 self.pending = Some(Pending {
                     action: ClientAction::CancelTurn(Box::new(CommandRequest::new(
@@ -332,16 +365,25 @@ impl Worker {
     }
 
     async fn finish_pending(&mut self) -> Result<(), TuiError> {
-        let Some(pending) = self.pending.take() else {
+        let Some(mut pending) = self.pending.take() else {
             return Ok(());
         };
         let reply = match self.ask(pending.action.clone()).await {
             Ok(reply) => reply,
             Err(TuiError::Runtime(RuntimeError::Remote(error)))
-                if error.code != ErrorCode::Busy =>
+                if error.code != ErrorCode::Busy
+                    || matches!(
+                        pending.after,
+                        After::Goal {
+                            uncertain: false,
+                            ..
+                        }
+                    ) =>
             {
                 let draft = match pending.after {
-                    After::Submit { draft } | After::Upload { draft, .. } => Some(draft),
+                    After::Submit { draft }
+                    | After::Upload { draft, .. }
+                    | After::Goal { draft, .. } => Some(draft),
                     After::Create { prompt } => prompt,
                     _ => None,
                 };
@@ -349,6 +391,9 @@ impl Worker {
                 return Ok(());
             }
             Err(error) => {
+                if let After::Goal { uncertain, .. } = &mut pending.after {
+                    *uncertain = true;
+                }
                 self.pending = Some(pending);
                 self.emit(Update::Status(format!(
                     "{error}. Command receipt pending; reconnecting."
@@ -357,6 +402,27 @@ impl Worker {
                 return Ok(());
             }
         };
+        if let ClientAction::GoalCommand(request) = &pending.action {
+            if let ServerResult::GoalCommand(receipt) = reply
+                && receipt.command_id == request.id
+            {
+                self.emit(Update::GoalNotice(goals::goal_receipt(request)))
+                    .await;
+                self.goal_refresh = Some(Instant::now());
+            } else {
+                self.client = None;
+                if let After::Goal { uncertain, .. } = &mut pending.after {
+                    *uncertain = true;
+                }
+                self.pending = Some(pending);
+                self.emit(Update::Status(
+                    "Goal receipt did not match the request. Reconnecting to retry the same command."
+                        .into(),
+                ))
+                .await;
+            }
+            return Ok(());
+        }
         if let After::Upload {
             session,
             branch,
@@ -473,6 +539,7 @@ impl Worker {
         self.attached = Some(session.clone());
         self.branch = Some(branch.clone());
         self.run = None;
+        self.goal_card = None;
         self.preview = None;
         self.viewing_older = false;
         self.refresh_runs().await?;
@@ -484,6 +551,7 @@ impl Worker {
             run: self.run.clone(),
         })
         .await;
+        self.goal_refresh = Some(Instant::now());
         if self
             .deferred_prompt
             .as_ref()
@@ -577,6 +645,9 @@ impl Worker {
                 self.emit(Update::Preview(preview)).await;
             }
         }
+        if self.goal_refresh.is_some_and(|at| Instant::now() >= at) {
+            self.refresh_goal_card(session.id).await;
+        }
         Ok(())
     }
 
@@ -627,6 +698,7 @@ impl Worker {
                     rows.entry(session.id).or_insert(PickerRow {
                         session,
                         run: None,
+                        goal: None,
                         first_prompt: None,
                         message_count: 0,
                     });
@@ -652,6 +724,7 @@ impl Worker {
                 {
                     Ok(ServerResult::SessionCard(card)) => {
                         row.run = card.active_run;
+                        row.goal = card.goal;
                         row.first_prompt = card.first_prompt;
                         row.message_count = card.message_count;
                         continue;
@@ -664,12 +737,16 @@ impl Worker {
         let mut rows: Vec<_> = rows
             .into_values()
             .filter(|row| {
-                !cards || row.message_count > 0 || row.run.is_some() || !row.session.name.is_empty()
+                !cards
+                    || row.message_count > 0
+                    || row.run.is_some()
+                    || row.goal.is_some()
+                    || !row.session.name.is_empty()
             })
             .collect();
         rows.sort_by_key(|row| {
             (
-                rank(row.run.as_ref()),
+                row.rank(),
                 std::cmp::Reverse(row.session.updated_at),
                 row.session.id,
             )
@@ -679,13 +756,23 @@ impl Worker {
     }
 }
 
-pub(crate) fn rank(run: Option<&Run>) -> u8 {
-    match run.map(|run| run.state) {
-        Some(RunState::Running) => 0,
-        Some(RunState::Waiting) => 1,
-        Some(RunState::Blocked | RunState::Interrupted) => 2,
-        Some(RunState::Paused) => 3,
-        _ => 4,
+impl PickerRow {
+    pub(crate) fn rank(&self) -> u8 {
+        let run_rank = match self.run.as_ref().map(|run| run.state) {
+            Some(RunState::Running) => 0,
+            Some(RunState::Waiting) => 1,
+            Some(RunState::Blocked | RunState::Interrupted) => 2,
+            Some(RunState::Paused) => 3,
+            _ => 4,
+        };
+        let goal_rank = match self.goal.as_ref().map(|goal| goal.status) {
+            Some(GoalStatusKind::Running) => 0,
+            Some(GoalStatusKind::Waiting) => 1,
+            Some(GoalStatusKind::Blocked) => 2,
+            Some(GoalStatusKind::Paused) => 3,
+            _ => 4,
+        };
+        run_rank.min(goal_rank)
     }
 }
 

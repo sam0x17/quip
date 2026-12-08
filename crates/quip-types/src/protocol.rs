@@ -47,6 +47,9 @@ pub enum ClientAction {
     GetSessionCard {
         session_id: SessionId,
     },
+    GetGoalCard {
+        session_id: SessionId,
+    },
     Lifecycle(LifecycleCommand),
     Execute(Box<CommandRequest>),
     /// Runtime accepts exactly BeginTurn and schedules only a newly applied run.
@@ -141,6 +144,7 @@ pub enum ServerResult {
     Lifecycle(LifecycleStatus),
     DisplayProfile(Option<DisplayProfile>),
     SessionCard(SessionCard),
+    GoalCard(Option<GoalCard>),
     Status {
         journal_version: u32,
         last_event: EventSequence,
