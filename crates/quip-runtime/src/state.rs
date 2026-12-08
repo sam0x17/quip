@@ -50,7 +50,18 @@ impl Binding {
 /// Holds the exclusive OS lock until all database workers have stopped.
 pub struct StateGuard {
     pub paths: RuntimePaths,
-    _lock: File,
+    _lock: StateLock,
+}
+
+struct StateLock {
+    file: File,
+}
+
+impl Drop for StateLock {
+    fn drop(&mut self) {
+        // A forked child can retain the open file description until exec.
+        let _ = fs2::FileExt::unlock(&self.file);
+    }
 }
 
 impl StateGuard {
@@ -64,20 +75,21 @@ impl StateGuard {
         let binding_path = paths.state.join("binding.json");
         let lock_path = paths.state.join("daemon.lock");
         check_regular_if_present(&lock_path)?;
-        let mut lock = OpenOptions::new()
+        let file = OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
             .mode(0o600)
             .open(&lock_path)?;
-        fs2::FileExt::try_lock_exclusive(&lock).map_err(|error| {
+        fs2::FileExt::try_lock_exclusive(&file).map_err(|error| {
             RuntimeError::State(format!(
                 "another daemon owns this state directory, or it cannot be locked: {error}"
             ))
         })?;
+        let mut lock = StateLock { file };
         let mut marker = Vec::new();
-        (&mut lock)
+        (&mut lock.file)
             .take(LOCK_OWNER.len() as u64 + 1)
             .read_to_end(&mut marker)?;
         // An interrupted marker write is recoverable only before creating any
@@ -103,7 +115,7 @@ impl StateGuard {
             recover_binding_initialization(&paths.state, marker == LOCK_OWNER)?;
         }
         if !binding_exists || marker != LOCK_OWNER {
-            persist_lock_owner(&mut lock, &paths.state, &marker, &mut File::sync_all)?;
+            persist_lock_owner(&mut lock.file, &paths.state, &marker, &mut File::sync_all)?;
         }
         if !binding_exists {
             let binding = Binding {
