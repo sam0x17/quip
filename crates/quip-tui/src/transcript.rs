@@ -4,7 +4,10 @@ mod tool;
 
 use crate::markdown::{MarkdownOptions, render_markdown};
 
-use quip_types::{ContentBlock, ConversationNode, NodeId, NodePayload, Role, TextBlobKind};
+use quip_types::{
+    AgentMailOrigin, ContentBlock, ConversationNode, MailKind, NodeId, NodePayload, Role,
+    TextBlobKind,
+};
 use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
@@ -984,6 +987,36 @@ fn preview(node: &ConversationNode) -> Entry {
                 builder.content(content, true, Color::Reset, false);
             }
         }
+        NodePayload::AgentMail { items } => {
+            kind = EntryKind::Custom { collapsed: None };
+            builder.section("Agent activity", "", Kind::Plain, Color::Magenta);
+            for item in items.iter().take(MAX_BLOCKS) {
+                if builder.remaining() < 64 || builder.scan_remaining == 0 {
+                    builder.omitted = true;
+                    break;
+                }
+                let mail = &item.item.mail;
+                let origin = match item.context.as_ref().map(|context| context.origin) {
+                    Some(AgentMailOrigin::Agent) => "Agent",
+                    Some(AgentMailOrigin::User) => "User",
+                    None => "Legacy",
+                };
+                let mail_kind = match mail.kind {
+                    MailKind::Update => "update",
+                    MailKind::Question => "question",
+                    MailKind::Answer => "answer",
+                    MailKind::Redirect => "redirect",
+                    MailKind::Result => "result",
+                };
+                builder.section(
+                    &format!("{origin} {mail_kind} from {}", mail.from),
+                    &mail.body,
+                    Kind::Markdown,
+                    Color::Reset,
+                );
+            }
+            builder.omitted |= items.len() > MAX_BLOCKS;
+        }
         NodePayload::ImportedMetadata(_) => {}
         NodePayload::ImportedOpaque { source_format, .. } => builder.section(
             "Imported entry",
@@ -1158,7 +1191,10 @@ fn json_preview(value: &serde_json::Value, limit: usize) -> (String, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use quip_types::{BlobRef, BranchId, Message, RunId, SessionId, SystemPatch};
+    use quip_types::{
+        AgentInboxItem, AgentMail, AgentMailContext, BlobRef, BranchId, MailId, MailItem, Message,
+        RunId, SessionId, SystemPatch,
+    };
 
     fn node(payload: NodePayload) -> ConversationNode {
         ConversationNode {
@@ -1483,6 +1519,60 @@ mod tests {
         assert!(!output.contains("retained summary"));
         transcript.set_visibility(true, true);
         assert!(lines(&mut transcript, 120).contains("retained summary"));
+    }
+
+    #[test]
+    fn coordinated_mail_renders_as_agent_activity_with_typed_provenance() {
+        let recipient = SessionId::new();
+        let sender = SessionId::new();
+        let mail = |sequence, origin: Option<AgentMailOrigin>, kind, body: &str| {
+            let id = MailId::new();
+            AgentInboxItem {
+                item: MailItem {
+                    sequence,
+                    mail: AgentMail {
+                        id,
+                        from: sender,
+                        to: recipient,
+                        reply_to: None,
+                        kind,
+                        body: body.into(),
+                        attachments: Vec::new(),
+                    },
+                },
+                context: origin.map(|origin| AgentMailContext {
+                    id,
+                    correlation_id: id,
+                    origin,
+                }),
+            }
+        };
+        let mut transcript = Transcript::new();
+        transcript.append(&node(NodePayload::AgentMail {
+            items: vec![
+                mail(
+                    1,
+                    Some(AgentMailOrigin::Agent),
+                    MailKind::Question,
+                    "Can we use UTF-8?\x1b]0;hidden title\x07",
+                ),
+                mail(2, Some(AgentMailOrigin::User), MailKind::Answer, "Yes."),
+                mail(3, None, MailKind::Update, "Earlier correspondence."),
+            ],
+        }));
+        assert!(matches!(
+            transcript.entries[0].kind,
+            EntryKind::Custom { collapsed: None }
+        ));
+
+        let output = lines(&mut transcript, 120);
+        assert!(output.contains("Agent activity"));
+        for label in ["Agent question", "User answer", "Legacy update"] {
+            assert!(output.contains(&format!("{label} from {sender}")));
+        }
+        assert!(output.contains("Can we use UTF-8?"));
+        assert!(output.contains("Earlier correspondence."));
+        assert!(!output.contains("hidden title"));
     }
 
     #[test]
