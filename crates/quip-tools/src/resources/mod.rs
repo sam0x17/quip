@@ -44,18 +44,62 @@ impl ProjectResources {
         pi_agent_dir: Option<&Path>,
         extra_prompts: &[PathBuf],
     ) -> Result<Self, ResourceError> {
+        if extra_prompts.len() > MAX_EXTRA_PATHS
+            || extra_prompts
+                .iter()
+                .any(|path| path.as_os_str().len() > 4096)
+        {
+            return Err(ResourceError(
+                "explicit prompt paths exceed the resource limits",
+            ));
+        }
+        let mut resources = Self::load_instructions(cwd, config, pi_agent_dir)?;
+        let pi = pi_agent_dir.map(|dir| cwd.join(dir));
+        let mut budget = Budget {
+            entries: MAX_ENTRIES,
+            bytes: MAX_TEMPLATE_CATALOG_BYTES,
+            metadata: 1024 * 1024,
+        };
+        // Pi's package-manager rank places project auto-discovery before user auto-discovery.
+        // The resource loader appends additional CLI template paths after those ranked entries.
+        let roots = [
+            Some(cwd.join(".quip/prompts")),
+            Some(cwd.join(".pi/prompts")),
+            Some(config.join("prompts")),
+            pi.map(|p| p.join("prompts")),
+        ];
+        let mut seen = BTreeSet::new();
+        for (path, explicit) in roots
+            .into_iter()
+            .flatten()
+            .map(|p| (p, false))
+            .chain(extra_prompts.iter().map(|p| (cwd.join(p), true)))
+        {
+            if seen.insert((path.clone(), explicit)) {
+                resources.collect(&path, explicit, &mut budget);
+            }
+        }
+        resources
+            .inventory
+            .templates
+            .sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(resources)
+    }
+
+    /// Read instructions for inference without walking or loading unused prompt templates.
+    pub fn load_instructions(
+        cwd: &Path,
+        config: &Path,
+        pi_agent_dir: Option<&Path>,
+    ) -> Result<Self, ResourceError> {
         if !cwd.is_absolute() || !config.is_absolute() || !cwd.is_dir() {
             return Err(ResourceError(
                 "resource discovery needs an absolute session directory and config path",
             ));
         }
-        if extra_prompts.len() > MAX_EXTRA_PATHS {
-            return Err(ResourceError("too many explicit prompt paths"));
-        }
         if [cwd, config]
             .into_iter()
             .chain(pi_agent_dir)
-            .chain(extra_prompts.iter().map(PathBuf::as_path))
             .any(|path| path.as_os_str().len() > 4096)
         {
             return Err(ResourceError("resource path exceeds 4096 bytes"));
@@ -89,6 +133,7 @@ impl ProjectResources {
             let shadowed = main.join(name);
             instructions.retain(|(path, _)| path != &shadowed);
         }
+        let mut remaining = MAX_INSTRUCTIONS;
         for (path, body) in instructions {
             let origin = path.to_string_lossy();
             let attribute = origin
@@ -96,51 +141,28 @@ impl ProjectResources {
                 .replace('"', "&quot;")
                 .replace('<', "&lt;")
                 .replace('>', "&gt;");
+            let prefix = if resources.instructions.is_empty() {
+                "Project-specific instructions and guidelines:\n\n"
+            } else {
+                "\n\n"
+            };
             let section = format!(
-                "<project_instructions path=\"{attribute}\">\n{body}\n</project_instructions>"
+                "{prefix}<project_instructions path=\"{attribute}\">\n{body}\n</project_instructions>"
             );
-            if resources.instructions.len() + section.len() + 64 > MAX_INSTRUCTIONS {
+            // Journaled system sections use JSON. Include the escaping overhead
+            // so a control-heavy file cannot exhaust the record budget.
+            let bytes = serde_json::to_vec(&section)
+                .expect("string section is serializable")
+                .len();
+            if bytes > remaining {
                 resources.warn(&path, "project instructions exceed the combined byte limit");
                 continue;
             }
-            if resources.instructions.is_empty() {
-                resources
-                    .instructions
-                    .push_str("Project-specific instructions and guidelines:");
-            }
-            resources.instructions.push_str("\n\n");
+            remaining -= bytes;
             resources.instructions.push_str(&section);
             resources.inventory.instructions.push(origin.into_owned());
         }
 
-        let mut budget = Budget {
-            entries: MAX_ENTRIES,
-            bytes: MAX_TEMPLATE_CATALOG_BYTES,
-            metadata: 1024 * 1024,
-        };
-        // Pi's package-manager rank places project auto-discovery before user auto-discovery.
-        // The resource loader appends additional CLI template paths after those ranked entries.
-        let roots = [
-            Some(cwd.join(".quip/prompts")),
-            Some(cwd.join(".pi/prompts")),
-            Some(config.join("prompts")),
-            pi.map(|p| p.join("prompts")),
-        ];
-        let mut seen = BTreeSet::new();
-        for (path, explicit) in roots
-            .into_iter()
-            .flatten()
-            .map(|p| (p, false))
-            .chain(extra_prompts.iter().map(|p| (cwd.join(p), true)))
-        {
-            if seen.insert((path.clone(), explicit)) {
-                resources.collect(&path, explicit, &mut budget);
-            }
-        }
-        resources
-            .inventory
-            .templates
-            .sort_by(|a, b| a.name.cmp(&b.name));
         Ok(resources)
     }
 

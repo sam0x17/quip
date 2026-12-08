@@ -234,3 +234,21 @@ fn bad_resources_report_paths_and_leave_other_templates_usable() {
             .any(|d| d.contains("private-marker"))
     );
 }
+
+#[test]
+fn instruction_budget_counts_json_escapes_and_preserves_other_sources() {
+    let f = Fixture::new();
+    put(f.config.join("AGENTS.md"), &"\u{0001}".repeat(30_000));
+    put(f.project.join("AGENTS.md"), "local instruction");
+    let resources = f.load(&f.project, &[]);
+    assert!(resources.instruction_prompt().contains("local instruction"));
+    assert!(!resources.instruction_prompt().contains('\u{0001}'));
+    assert!(
+        resources
+            .manifest()
+            .diagnostics
+            .iter()
+            .any(|message| message.contains("quip home/AGENTS.md")
+                && message.contains("combined byte limit"))
+    );
+}
