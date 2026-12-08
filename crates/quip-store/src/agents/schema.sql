@@ -23,6 +23,7 @@ CREATE TABLE agent_mail (
     record TEXT NOT NULL CHECK(json_valid(record)),
     CHECK(last_event >= first_event)
 ) STRICT;
+CREATE INDEX agent_mail_correlation ON agent_mail(correlation_id);
 CREATE TRIGGER agent_mail_no_update BEFORE UPDATE ON agent_mail
 BEGIN SELECT RAISE(ABORT, 'agent mail context is immutable'); END;
 CREATE TRIGGER agent_mail_no_delete BEFORE DELETE ON agent_mail
@@ -33,3 +34,24 @@ CREATE TABLE agent_commands (
     request_hash TEXT NOT NULL,
     outcome TEXT NOT NULL CHECK(json_valid(outcome))
 ) STRICT;
+
+CREATE TABLE agent_waits (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(id),
+    run_id TEXT NOT NULL,
+    epoch INTEGER NOT NULL CHECK(epoch > 0),
+    invocation_id TEXT NOT NULL UNIQUE REFERENCES tools(id),
+    dependency_id TEXT NOT NULL REFERENCES sessions(id),
+    goal_id TEXT REFERENCES goal_heads(id),
+    wait TEXT NOT NULL CHECK(json_valid(wait)),
+    retired INTEGER NOT NULL CHECK(retired IN (0, 1)),
+    FOREIGN KEY(run_id, session_id) REFERENCES runs(id, session_id)
+) STRICT;
+
+CREATE TABLE agent_turns (
+    run_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    cause TEXT NOT NULL CHECK(json_valid(cause)),
+    settled INTEGER NOT NULL CHECK(settled IN (0, 1)),
+    FOREIGN KEY(run_id, session_id) REFERENCES runs(id, session_id)
+) STRICT;
+CREATE UNIQUE INDEX agent_turns_one_claim ON agent_turns(session_id) WHERE settled = 0;

@@ -14,6 +14,7 @@ mod pi_import;
 mod schema;
 
 pub use agents::{AgentActor, AgentExecution, AgentPolicy};
+pub use agents::turns::{AgentTurnClaim, AgentTurnTrigger};
 pub use blobs::{BlobStore, MAX_BLOB_RANGE_BYTES};
 pub use error::{Result, StoreError};
 pub use goals::{

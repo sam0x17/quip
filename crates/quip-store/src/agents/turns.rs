@@ -1,0 +1,292 @@
+//! Transactional admission for child turns and parent mailbox continuations.
+
+mod waits;
+
+use super::*;
+use serde::Deserialize;
+pub(crate) use waits::condition as wait_condition;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AgentTurnTrigger {
+    Initial,
+    Mailbox { sequence: MailSequence },
+    WaitResolved { wait: AgentWait },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct AgentTurnClaim {
+    pub run: Run,
+    pub agent: Option<AgentRecord>,
+    pub trigger: AgentTurnTrigger,
+}
+
+impl Store {
+    /// Whether an agent has a qualifying unread message or a satisfied wait.
+    /// The scheduler uses this before marking a finished child terminal.
+    pub fn agent_wake_pending(&self, session_id: SessionId) -> Result<bool> {
+        if !schema_available(&self.connection)? {
+            return Ok(false);
+        }
+        Ok(self.agent_wait_is_ready(session_id)?
+            || waits::wake_mail(&self.connection, session_id)?.is_some())
+    }
+
+    /// Return a bounded page of potential candidates. Claiming rechecks the
+    /// selected branch, model, ancestor state, and actual wake condition.
+    pub fn agent_candidates(&self, after: Option<SessionId>, limit: u32) -> Result<Vec<SessionId>> {
+        query_limit(limit)?;
+        if !schema_available(&self.connection)? {
+            return Ok(Vec::new());
+        }
+        page_records(
+            &self.connection,
+            "WITH candidates(id) AS (
+                 SELECT id FROM agents WHERE state = 'pending'
+                 UNION
+                 SELECT a.session_id FROM agent_turns a JOIN runs r ON r.id = a.run_id
+                     WHERE a.settled = 0 AND r.state = 'interrupted'
+                 UNION
+                 SELECT w.session_id FROM agent_waits w JOIN agents a ON a.id = w.dependency_id
+                     WHERE w.retired = 0 AND a.state IN ('complete','failed','cancelled')
+                 UNION
+                 SELECT w.session_id FROM agent_waits w
+                     JOIN agent_mail a ON a.correlation_id = json_extract(w.wait, '$.correlation_id')
+                     JOIN mail m ON m.id = a.id
+                     WHERE w.retired = 0 AND json_extract(w.wait, '$.kind') = 'answer'
+                       AND m.reply_to = a.correlation_id
+                       AND json_extract(m.record, '$.mail.kind') = 'answer'
+                 UNION
+                 SELECT m.recipient FROM mail m
+                     JOIN agent_mail a ON a.id = m.id
+                     JOIN mailbox_cursors c ON c.session_id = m.recipient
+                     WHERE m.sequence > c.consumed
+                       AND json_extract(m.record, '$.mail.kind') IN ('question','redirect','result')
+             )
+             SELECT json_quote(id) FROM candidates
+             WHERE id > ?1 ORDER BY id LIMIT ?2",
+            params![after.map(|id| id.to_string()).unwrap_or_default(), limit],
+        )
+    }
+
+    /// Recheck the wake and record ownership in the same transaction that
+    /// authorizes the run. A resolved wait is removed only when a claim commits.
+    pub fn claim_agent_turn(
+        &mut self,
+        session_id: SessionId,
+        model: &str,
+        now: TimestampMs,
+    ) -> Result<Option<AgentTurnClaim>> {
+        sql_integer(now)?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = claim(&tx, session_id, model, now)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    pub fn agent_turn(&self, run_id: RunId) -> Result<Option<AgentTurnClaim>> {
+        recorded_turn(&self.connection, run_id)
+    }
+
+    /// These owned runs need either recovery or controller settlement. The
+    /// record contains the current run epoch and current agent revision.
+    pub fn unfinished_agent_turns(
+        &self,
+        after: Option<RunId>,
+        limit: u32,
+    ) -> Result<Vec<AgentTurnClaim>> {
+        query_limit(limit)?;
+        if !schema_available(&self.connection)? {
+            return Ok(Vec::new());
+        }
+        page_records(
+            &self.connection,
+            "SELECT json_object('run', json(r.record), 'agent', json(a.record), 'trigger', json(t.cause))
+             FROM agent_turns t JOIN runs r ON r.id = t.run_id
+                 LEFT JOIN agents a ON a.id = t.session_id
+             WHERE t.settled = 0 AND t.run_id > ?1 ORDER BY t.run_id LIMIT ?2",
+            params![after.map(|id| id.to_string()).unwrap_or_default(), limit],
+        )
+    }
+
+    /// Acknowledge controller reconciliation. Replaying settlement is harmless;
+    /// an executing run keeps its claim until it crosses a safe boundary.
+    pub fn settle_agent_turn(&mut self, run_id: RunId) -> Result<()> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(record) = recorded_turn(&tx, run_id)? {
+            if matches!(record.run.state, RunState::Running | RunState::Waiting) {
+                return Err(StoreError::Busy(
+                    "coordinated turn still owns execution".into(),
+                ));
+            }
+            tx.execute(
+                "UPDATE agent_turns SET settled = 1 WHERE run_id = ?1",
+                [run_id.to_string()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+fn recorded_turn(c: &Connection, id: RunId) -> Result<Option<AgentTurnClaim>> {
+    if !schema_available(c)? {
+        return Ok(None);
+    }
+    let record = c.query_row(
+        "SELECT json_object('run', json(r.record), 'agent', json(a.record), 'trigger', json(t.cause))
+         FROM agent_turns t JOIN runs r ON r.id = t.run_id
+             LEFT JOIN agents a ON a.id = t.session_id
+         WHERE t.run_id = ?1",
+        [id.to_string()],
+        |row| row.get::<_, String>(0),
+    ).optional()?;
+    record
+        .map(|record| {
+            check_record(&record)?;
+            Ok(serde_json::from_str(&record)?)
+        })
+        .transpose()
+}
+
+fn claim(
+    c: &Connection,
+    id: SessionId,
+    model: &str,
+    now: TimestampMs,
+) -> Result<Option<AgentTurnClaim>> {
+    if !schema_available(c)? {
+        return Ok(None);
+    }
+    let chat = session(c, id)?;
+    let mut agent = find_agent(c, id)?;
+    if chat.archived
+        || (chat.parent_id.is_some() && agent.is_none())
+        || goals::active_id(c, id)?.is_some()
+    {
+        return Ok(None);
+    }
+    if commands::session_has_unknown(c, id)? {
+        return Ok(None);
+    }
+    if let Some(child) = &agent {
+        if child.state == AgentState::Paused
+            || child.state.is_terminal()
+            || child.branch_id != chat.active_branch
+        {
+            return Ok(None);
+        }
+        if child.model != model {
+            return Err(StoreError::Conflict(
+                "the child's recorded model is unavailable".into(),
+            ));
+        }
+        if let Err(error) = require_agent_parent(c, child) {
+            return match error {
+                StoreError::Busy(_) | StoreError::Conflict(_) => Ok(None),
+                other => Err(other),
+            };
+        }
+    }
+    let unsettled_id = c
+        .query_row(
+            "SELECT run_id FROM agent_turns WHERE session_id = ?1 AND settled = 0",
+            [id.to_string()],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?;
+    let unsettled = unsettled_id.map(|raw| parse_run_id(&raw)).transpose()?;
+    let live = commands::live_run(c, id)?;
+    let trigger = match live.as_ref() {
+        Some(run)
+            if run.branch_id == chat.active_branch
+                && ((Some(run.id) == unsettled
+                    && run.state == RunState::Interrupted
+                    && !run.pause_requested)
+                    || (run.state == RunState::Paused
+                        && agent
+                            .as_ref()
+                            .is_some_and(|a| a.state == AgentState::Pending))) =>
+        {
+            let Some(recorded) = recorded_turn(c, run.id)? else {
+                return Ok(None);
+            };
+            recorded.trigger
+        }
+        Some(_) => return Ok(None),
+        None if unsettled.is_some() => return Ok(None),
+        None if agent
+            .as_ref()
+            .is_some_and(|a| a.state == AgentState::Pending) =>
+        {
+            AgentTurnTrigger::Initial
+        }
+        None => {
+            let Some(trigger) = take_agent_wake(c, id)? else {
+                return Ok(None);
+            };
+            trigger
+        }
+    };
+    if let Some(child) = &mut agent
+        && child.state != AgentState::Running
+    {
+        child.state = AgentState::Running;
+        child.reason = None;
+        put_agent(c, child, now)?;
+    }
+    let run = match live {
+        Some(previous) => {
+            let result = commands::apply(
+                c,
+                &Command::ResumeRun {
+                    run_id: previous.id,
+                    expected_epoch: previous.epoch,
+                },
+                now,
+            )?;
+            let CommandResult::Run(run) = result else {
+                return Err(StoreError::Corrupt(
+                    "coordinated resume did not return a run".into(),
+                ));
+            };
+            run
+        }
+        None => commands::begin_run(c, RunId::new(), id, chat.active_branch, now, false)?,
+    };
+    c.execute(
+        "INSERT INTO agent_turns(run_id, session_id, cause, settled) VALUES (?1, ?2, ?3, 0)
+         ON CONFLICT(run_id) DO UPDATE SET settled = 0",
+        params![run.id.to_string(), id.to_string(), json(&trigger)?],
+    )?;
+    Ok(Some(AgentTurnClaim {
+        run,
+        agent,
+        trigger,
+    }))
+}
+
+fn parse_run_id(raw: &str) -> Result<RunId> {
+    raw.parse()
+        .map_err(|_| StoreError::Corrupt("invalid coordinated run ID".into()))
+}
+
+pub(crate) fn take_agent_wake(c: &Connection, id: SessionId) -> Result<Option<AgentTurnTrigger>> {
+    if !schema_available(c)? {
+        return Ok(None);
+    }
+    let wait = waits::stored(c, id)?;
+    if let Some(wait) = &wait
+        && waits::resolved(c, wait)?
+    {
+        waits::retire(c, id)?;
+        return Ok(Some(AgentTurnTrigger::WaitResolved {
+            wait: wait.condition,
+        }));
+    }
+    Ok(waits::wake_mail(c, id)?.map(|sequence| AgentTurnTrigger::Mailbox { sequence }))
+}

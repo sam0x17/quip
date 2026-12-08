@@ -749,3 +749,463 @@ fn goal_attempt_pins_child_and_cancelled_history_blocks_admission() {
     ));
     assert_eq!(fixture.spawn(root).parent_goal, None);
 }
+
+fn run_state(fixture: &mut Fixture, lease: RunLease, state: RunState) {
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::SetRunState {
+                lease,
+                state,
+                reason: None,
+            }),
+            9,
+        )
+        .unwrap();
+}
+
+fn tool_call(
+    fixture: &mut Fixture,
+    lease: RunLease,
+    name: &str,
+    arguments: serde_json::Value,
+    effect: EffectKind,
+) -> ToolInvocationId {
+    let id = ToolInvocationId::new();
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::PrepareTool {
+                lease,
+                id,
+                call_id: id.to_string(),
+                name: name.into(),
+                arguments,
+                effect,
+            }),
+            9,
+        )
+        .unwrap();
+    fixture
+        .store
+        .execute(&CommandRequest::new(Command::StartTool { lease, id }), 9)
+        .unwrap();
+    id
+}
+
+fn settle_wait(fixture: &mut Fixture, lease: RunLease, id: ToolInvocationId) {
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::SettleTool {
+                lease,
+                id,
+                outcome: ToolOutcome {
+                    content: vec![ContentBlock::text("Waiting for the dependency.")],
+                    is_error: false,
+                    structured_content: serde_json::Value::Null,
+                },
+            }),
+            10,
+        )
+        .unwrap();
+    run_state(fixture, lease, RunState::Completed);
+}
+
+fn consume_question(fixture: &mut Fixture, lease: RunLease, through: MailSequence) {
+    let branch = fixture.store.get_branch(fixture.branch).unwrap();
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::MarkMailDelivered {
+                session_id: fixture.root,
+                through,
+            }),
+            11,
+        )
+        .unwrap();
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::AppendNode {
+                session_id: fixture.root,
+                branch_id: fixture.branch,
+                expected_revision: branch.context_revision,
+                id: NodeId::new(),
+                payload: NodePayload::Message(Message::text(
+                    Role::Assistant,
+                    "I read the child's question.",
+                )),
+                lease: Some(lease),
+                consume_mail: Some(MailConsumption {
+                    expected_consumed: 0,
+                    through,
+                }),
+            }),
+            11,
+        )
+        .unwrap();
+}
+
+#[test]
+fn owned_claim_recovers_the_same_run_and_refuses_unknown_effects() {
+    let mut fixture = Fixture::new();
+    assert!(fixture.store.agent_candidates(None, 10).unwrap().is_empty());
+    assert_eq!(version(&fixture), 1);
+    let child = fixture.spawn(fixture.root);
+    assert_eq!(
+        fixture.store.agent_candidates(None, 10).unwrap(),
+        [child.id]
+    );
+    let first = fixture
+        .store
+        .claim_agent_turn(child.id, "fixture-qwen", 5)
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.trigger, quip_store::AgentTurnTrigger::Initial);
+    assert_eq!(first.run.branch_id, child.branch_id);
+    assert!(
+        fixture
+            .store
+            .read_branch(child.branch_id, None, 10)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        fixture
+            .store
+            .claim_agent_turn(child.id, "fixture-qwen", 6)
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(
+        fixture.store.settle_agent_turn(first.run.id),
+        Err(StoreError::Busy(_))
+    ));
+    fixture.reopen();
+    fixture.store.recover_interrupted(7).unwrap();
+    let resumed = fixture
+        .store
+        .claim_agent_turn(child.id, "fixture-qwen", 8)
+        .unwrap()
+        .unwrap();
+    assert_eq!(resumed.run.id, first.run.id);
+    assert!(resumed.run.epoch > first.run.epoch);
+    let started = tool_call(
+        &mut fixture,
+        resumed.run.lease(),
+        "write",
+        serde_json::json!({}),
+        EffectKind::Mutating,
+    );
+    fixture.reopen();
+    fixture.store.recover_interrupted(11).unwrap();
+    assert_eq!(
+        fixture.store.get_tool(started).unwrap().state,
+        ToolState::OutcomeUnknown
+    );
+    assert!(
+        fixture
+            .store
+            .claim_agent_turn(child.id, "fixture-qwen", 12)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        fixture.store.unfinished_agent_turns(None, 10).unwrap()[0]
+            .run
+            .state,
+        RunState::Blocked
+    );
+}
+
+#[test]
+fn parent_question_and_correlated_answer_resume_the_correct_session_after_restart() {
+    use quip_store::AgentTurnTrigger;
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let child = fixture.spawn(root);
+    let parent_lease = fixture.run(root, fixture.branch);
+    let wait = AgentWait::Child { agent_id: child.id };
+    let invocation = tool_call(
+        &mut fixture,
+        parent_lease,
+        "agent_wait",
+        serde_json::to_value(wait).unwrap(),
+        EffectKind::ReadOnly,
+    );
+    assert!(
+        fixture
+            .store
+            .register_agent_wait(parent_lease, invocation, &wait, 9)
+            .unwrap()
+    );
+    settle_wait(&mut fixture, parent_lease, invocation);
+    let claim = fixture
+        .store
+        .claim_agent_turn(child.id, "fixture-qwen", 10)
+        .unwrap()
+        .unwrap();
+    let child_lease = claim.run.lease();
+    let question = send(
+        child.id,
+        root,
+        MailKind::Question,
+        None,
+        "Which fixture should I read?",
+    );
+    let envelope = accepted(
+        fixture
+            .operation(
+                AgentActor::Session {
+                    id: child.id,
+                    lease: child_lease,
+                },
+                &question,
+            )
+            .unwrap(),
+    );
+    let wait = AgentWait::Answer {
+        correlation_id: envelope.context.correlation_id,
+    };
+    let invocation = tool_call(
+        &mut fixture,
+        child_lease,
+        "agent_wait",
+        serde_json::to_value(wait).unwrap(),
+        EffectKind::ReadOnly,
+    );
+    assert!(
+        fixture
+            .store
+            .register_agent_wait(child_lease, invocation, &wait, 9)
+            .unwrap()
+    );
+    settle_wait(&mut fixture, child_lease, invocation);
+    let child_record = fixture.store.get_agent(child.id).unwrap();
+    fixture
+        .operation(
+            AgentActor::Controller,
+            &change(&child_record, AgentState::Waiting),
+        )
+        .unwrap();
+    fixture.store.settle_agent_turn(claim.run.id).unwrap();
+    fixture.reopen();
+    assert!(
+        fixture
+            .store
+            .claim_agent_turn(child.id, "fixture-qwen", 11)
+            .unwrap()
+            .is_none()
+    );
+    let parent = fixture
+        .store
+        .claim_agent_turn(root, "fixture-qwen", 12)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        parent.trigger,
+        AgentTurnTrigger::Mailbox {
+            sequence: envelope.item.sequence
+        }
+    );
+    let lease = parent.run.lease();
+    consume_question(&mut fixture, lease, envelope.item.sequence);
+    let answer = send(
+        root,
+        child.id,
+        MailKind::Answer,
+        Some(envelope.context.id),
+        "Read the first fixture.",
+    );
+    fixture
+        .operation(AgentActor::Session { id: root, lease }, &answer)
+        .unwrap();
+    run_state(&mut fixture, lease, RunState::Completed);
+    fixture.store.settle_agent_turn(parent.run.id).unwrap();
+    fixture.reopen();
+    let resumed = fixture
+        .store
+        .claim_agent_turn(child.id, "fixture-qwen", 13)
+        .unwrap()
+        .unwrap();
+    assert_eq!(resumed.trigger, AgentTurnTrigger::WaitResolved { wait });
+    assert_eq!(fixture.store.agent_wait(child.id).unwrap(), None);
+    let resumed_invocation = tool_call(
+        &mut fixture,
+        resumed.run.lease(),
+        "agent_wait",
+        serde_json::to_value(wait).unwrap(),
+        EffectKind::ReadOnly,
+    );
+    assert!(
+        !fixture
+            .store
+            .register_agent_wait(resumed.run.lease(), resumed_invocation, &wait, 14)
+            .unwrap()
+    );
+    assert!(
+        fixture
+            .store
+            .claim_agent_turn(root, "fixture-qwen", 14)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        fixture
+            .store
+            .claim_agent_turn(child.id, "fixture-qwen", 14)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn a_wait_cycle_with_no_unread_question_is_rejected() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let child = fixture.spawn(root);
+    let root_lease = fixture.run(root, fixture.branch);
+    let child_run = fixture
+        .store
+        .claim_agent_turn(child.id, "fixture-qwen", 5)
+        .unwrap()
+        .unwrap()
+        .run;
+    let lease = child_run.lease();
+    let question = send(
+        child.id,
+        root,
+        MailKind::Question,
+        None,
+        "Which file should I open?",
+    );
+    let envelope = accepted(
+        fixture
+            .operation(
+                AgentActor::Session {
+                    id: child.id,
+                    lease,
+                },
+                &question,
+            )
+            .unwrap(),
+    );
+    consume_question(&mut fixture, root_lease, envelope.item.sequence);
+    let root_wait = AgentWait::Child { agent_id: child.id };
+    let root_invocation = tool_call(
+        &mut fixture,
+        root_lease,
+        "agent_wait",
+        serde_json::to_value(root_wait).unwrap(),
+        EffectKind::ReadOnly,
+    );
+    assert!(
+        fixture
+            .store
+            .register_agent_wait(root_lease, root_invocation, &root_wait, 9)
+            .unwrap()
+    );
+    let child_wait = AgentWait::Answer {
+        correlation_id: envelope.context.correlation_id,
+    };
+    let child_invocation = tool_call(
+        &mut fixture,
+        lease,
+        "agent_wait",
+        serde_json::to_value(child_wait).unwrap(),
+        EffectKind::ReadOnly,
+    );
+    assert!(
+        matches!(fixture.store.register_agent_wait(lease, child_invocation, &child_wait, 9),
+        Err(StoreError::Conflict(reason)) if reason.contains("dependency cycle"))
+    );
+    assert_eq!(fixture.store.agent_wait(root).unwrap(), Some(root_wait));
+    assert_eq!(fixture.store.agent_wait(child.id).unwrap(), None);
+    assert!(matches!(
+        fixture
+            .store
+            .register_agent_wait(root_lease, child_invocation, &child_wait, 9),
+        Err(StoreError::Conflict(_))
+    ));
+}
+
+#[test]
+fn a_paused_ancestor_fences_a_child_and_terminal_status_wakes_a_wait_only_once() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let child = fixture.spawn(root);
+    let lease = fixture.run(root, fixture.branch);
+    let wait = AgentWait::Child { agent_id: child.id };
+    let invocation = tool_call(
+        &mut fixture,
+        lease,
+        "agent_wait",
+        serde_json::to_value(wait).unwrap(),
+        EffectKind::ReadOnly,
+    );
+    assert!(
+        fixture
+            .store
+            .register_agent_wait(lease, invocation, &wait, 9)
+            .unwrap()
+    );
+    fixture
+        .store
+        .execute(&CommandRequest::new(Command::RequestRunPause { lease }), 9)
+        .unwrap();
+    settle_wait(&mut fixture, lease, invocation);
+    fixture.reopen();
+    assert!(
+        fixture
+            .store
+            .claim_agent_turn(child.id, "fixture-qwen", 11)
+            .unwrap()
+            .is_none()
+    );
+    fixture
+        .operation(AgentActor::User, &change(&child, AgentState::Cancelled))
+        .unwrap();
+    assert!(fixture.store.agent_wait_is_ready(root).unwrap());
+    assert!(
+        fixture
+            .store
+            .claim_agent_turn(root, "fixture-qwen", 11)
+            .unwrap()
+            .is_none()
+    );
+    let paused = fixture.store.get_run(lease.run_id).unwrap();
+    let receipt = fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::ResumeRun {
+                run_id: paused.id,
+                expected_epoch: paused.epoch,
+            }),
+            11,
+        )
+        .unwrap();
+    let CommandResult::Run(run) = receipt.result else {
+        panic!("expected reopened parent executor");
+    };
+    run_state(&mut fixture, run.lease(), RunState::Completed);
+    let wake = fixture
+        .store
+        .claim_agent_turn(root, "fixture-qwen", 12)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        wake.trigger,
+        quip_store::AgentTurnTrigger::WaitResolved { wait }
+    );
+    run_state(&mut fixture, wake.run.lease(), RunState::Completed);
+    fixture.store.settle_agent_turn(wake.run.id).unwrap();
+    fixture.reopen();
+    assert!(
+        fixture
+            .store
+            .claim_agent_turn(root, "fixture-qwen", 13)
+            .unwrap()
+            .is_none()
+    );
+}

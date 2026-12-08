@@ -110,6 +110,16 @@ impl GoalTransaction<'_> {
         active_goal(self.connection, session_id)
     }
 
+    pub fn agent_wait(&self, session_id: SessionId) -> Result<Option<AgentWait>> {
+        agents::turns::wait_condition(self.connection, session_id)
+    }
+
+    /// Claim a coordinated dependency wake inside the goal scheduler's
+    /// existing transaction, so a racing goal update cannot consume it.
+    pub fn take_agent_wake(&self, session_id: SessionId) -> Result<Option<AgentTurnTrigger>> {
+        agents::turns::take_agent_wake(self.connection, session_id)
+    }
+
     pub fn next_queued_goal(&self, session_id: SessionId) -> Result<Option<GoalRecord>> {
         next_queued_goal(self.connection, session_id)
     }
@@ -802,6 +812,10 @@ pub(super) fn blocks_coordination(c: &Connection, id: SessionId) -> Result<bool>
             GoalStatusKind::Paused | GoalStatusKind::Cancelled
         )
     }))
+}
+
+pub(super) fn active_id(c: &Connection, id: SessionId) -> Result<Option<GoalId>> {
+    Ok(active_goal(c, id)?.map(|goal| goal.id))
 }
 
 fn slot_name(slot: GoalSlot) -> &'static str {

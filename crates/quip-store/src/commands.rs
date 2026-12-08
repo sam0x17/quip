@@ -713,7 +713,7 @@ pub(super) fn accept_mail(c: &Connection, mail: &AgentMail, now: TimestampMs) ->
     Ok(item)
 }
 
-fn begin_run(
+pub(super) fn begin_run(
     c: &Connection,
     id: RunId,
     session_id: SessionId,

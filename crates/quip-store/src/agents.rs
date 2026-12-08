@@ -1,6 +1,7 @@
 //! Durable delegated session identities, policy snapshots, and lifecycle.
 
 mod mail;
+pub(super) mod turns;
 pub(super) use mail::validate_context as validate_mail_context;
 
 use crate::*;
@@ -378,14 +379,19 @@ fn update(
     child.state = state;
     child.reason = reason;
     child.result = result;
+    put_agent(connection, &mut child, now)?;
+    Ok(child)
+}
+
+fn put_agent(connection: &Connection, child: &mut AgentRecord, now: TimestampMs) -> Result<()> {
     child.revision = increment(child.revision)?;
     child.updated_at = child.updated_at.max(now);
     connection.execute(
         "UPDATE agents SET state = ?1, revision = ?2, record = ?3 WHERE id = ?4",
         params![
-            agent_state(state),
+            agent_state(child.state),
             sql_integer(child.revision)?,
-            json(&child)?,
+            json(child)?,
             child.id.to_string()
         ],
     )?;
@@ -395,7 +401,7 @@ fn update(
         Event::AgentChanged(Box::new(child.clone())),
         now,
     )?;
-    Ok(child)
+    Ok(())
 }
 
 fn workspace(parent: &Session, spec: &SpawnAgent) -> Result<String> {
@@ -476,7 +482,9 @@ fn require_admission(c: &Connection, id: SessionId) -> Result<()> {
     let mut cursor = Some(id);
     while let Some(session_id) = cursor {
         let chat = session(c, session_id)?;
-        if chat.archived || goals::blocks_coordination(c, session_id)? {
+        let paused = commands::live_run(c, session_id)?
+            .is_some_and(|run| run.pause_requested || run.state == RunState::Paused);
+        if chat.archived || paused || goals::blocks_coordination(c, session_id)? {
             return Err(StoreError::Busy(
                 "a parent chat is paused, terminal, or archived".into(),
             ));
