@@ -2,6 +2,7 @@
 
 use super::{App, Screen};
 use crate::{
+    agents,
     goal::status_label,
     palette::{editor_border, logo, role},
     transcript::{safe_text, wrap_preview},
@@ -240,6 +241,9 @@ impl App {
         if let Some(goal) = &self.goal {
             cwd.push_str(&format!(" • goal {}", status_label(goal.status)));
         }
+        if let Some(agent) = &self.agent {
+            cwd.push_str(&format!(" • agent {}", agents::state_label(agent.state)));
+        }
 
         let mut parts = Vec::new();
         if self.totals.input > 0 {
@@ -438,6 +442,16 @@ impl App {
                 Span::styled(" rename", role("muted")),
             ]);
         }
+        let threaded = self.picker_sort == super::PickerSort::Threaded
+            && self.picker_rename.is_none()
+            && self.editor.is_empty();
+        if threaded && rows.iter().any(|row| row.coordination.child_count > 0) {
+            key_spans.extend([
+                Span::styled(" · ", role("muted")),
+                Span::styled("←/→", role("dim")),
+                Span::styled(" collapse/expand", role("muted")),
+            ]);
+        }
         let mut lines = vec![
             Line::raw(""),
             rule(width, role("accent")),
@@ -473,7 +487,13 @@ impl App {
         for (index, row) in rows.iter().enumerate().skip(start).take(available) {
             let selected = index == self.selected;
             let cwd = short_path(&row.session.cwd);
-            let objective = row.goal.as_ref().map(|goal| goal.objective.as_str());
+            let agent = row.coordination.agent.as_ref();
+            let agent_state = row.coordination.state_label();
+            let objective = row
+                .goal
+                .as_ref()
+                .map(|goal| goal.objective.as_str())
+                .or_else(|| agent.map(|agent| agent.objective.as_str()));
             let title = if row.session.name.is_empty() {
                 row.first_prompt
                     .as_deref()
@@ -513,22 +533,47 @@ impl App {
                 Some(RunState::Interrupted) => " interrupted",
                 _ => "",
             };
-            let marker = if row.session.parent_id.is_some()
-                && self.picker_sort == super::PickerSort::Threaded
-                && self.editor.is_empty()
-            {
-                "└─ "
-            } else {
-                ""
-            };
+            let mut marker = String::new();
+            if threaded {
+                if agent.is_some() {
+                    let indent = row
+                        .coordination
+                        .depth
+                        .saturating_sub(1)
+                        .saturating_mul(2)
+                        .min(usize::from(width) / 4);
+                    marker.push_str(&" ".repeat(indent));
+                }
+                if row.session.parent_id.is_some() {
+                    marker.push_str("└─ ");
+                }
+                if row.coordination.child_count > 0 {
+                    marker.push_str(if self.picker_collapsed.contains(&row.session.id) {
+                        "▸ "
+                    } else {
+                        "▾ "
+                    });
+                }
+            }
             let cursor = if selected { "› " } else { "  " };
-            let age = format_age(row.session.updated_at, quip_runtime::now_ms());
+            let age = format_age(row.last_activity(), quip_runtime::now_ms());
             let right = if self.picker_paths {
                 format!("{} {} {} {age}", cwd, row.session.id, row.message_count)
             } else if !cwd_scope {
-                format!("{cwd} {} {age}", row.message_count)
+                let project = row
+                    .coordination
+                    .project
+                    .as_deref()
+                    .map(short_path)
+                    .unwrap_or(cwd);
+                format!("{project} {} {age}", row.message_count)
             } else {
                 format!("{} {age}", row.message_count)
+            };
+            let state = if agent_state == Some(state.trim()) {
+                ""
+            } else {
+                state
             };
             let right = match &row.goal {
                 Some(goal) => {
@@ -541,6 +586,24 @@ impl App {
                     format!("{right}{run_state} goal {status}")
                 }
                 None => format!("{right}{state}"),
+            };
+            let right = if let Some((agent, label)) = agent.zip(agent_state) {
+                format!("agent {label} · {} · {right}", agent.model)
+            } else {
+                right
+            };
+            let right = match row.coordination.child_count {
+                0 => right,
+                count => {
+                    let active = row.coordination.active_descendants;
+                    let members = if count == 1 { "child" } else { "children" };
+                    let count = if active == 0 {
+                        format!("{count} {members}")
+                    } else {
+                        format!("{count} {members}, {active} active agents")
+                    };
+                    format!("{count} · {right}")
+                }
             };
             let name_width = usize::from(width)
                 .saturating_sub(cursor.width() + marker.width() + right.width() + 2)

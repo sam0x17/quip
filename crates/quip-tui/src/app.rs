@@ -6,7 +6,7 @@ mod settings;
 mod tree;
 
 use crate::{
-    LaunchMode, TerminalMode, TuiError,
+    LaunchMode, TerminalMode, TuiError, agents,
     editor::{Editor, MAX_INPUT_BYTES},
     external_editor, goal,
     network::{self, Action, PickerRow, Update},
@@ -19,7 +19,7 @@ use futures_util::StreamExt;
 use quip_runtime::RuntimePaths;
 use quip_types::*;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -239,6 +239,7 @@ struct App {
     branch: Option<Branch>,
     run: Option<Run>,
     goal: Option<GoalCard>,
+    agent: Option<AgentCard>,
     preview: Option<TurnPreview>,
     rows: Vec<PickerRow>,
     selected: usize,
@@ -261,6 +262,7 @@ struct App {
     picker_all: bool,
     picker_named: bool,
     picker_paths: bool,
+    picker_collapsed: HashSet<SessionId>,
     picker_sort: PickerSort,
     launch_cwd: PathBuf,
     picker_rename: Option<(Session, String)>,
@@ -281,6 +283,7 @@ impl Default for App {
             branch: None,
             run: None,
             goal: None,
+            agent: None,
             preview: None,
             rows: Vec::new(),
             selected: 0,
@@ -303,6 +306,7 @@ impl Default for App {
             picker_all: false,
             picker_named: false,
             picker_paths: false,
+            picker_collapsed: HashSet::new(),
             picker_sort: PickerSort::default(),
             launch_cwd: std::env::current_dir()
                 .map(|cwd| cwd.canonicalize().unwrap_or(cwd))
@@ -452,6 +456,7 @@ impl App {
                 self.branch = Some(branch);
                 self.run = run;
                 self.goal = None;
+                self.agent = None;
                 self.transcript.replace(&nodes);
                 self.preview = None;
                 self.screen = Screen::Chat;
@@ -513,10 +518,9 @@ impl App {
             }
             Update::Picker(rows) => {
                 self.input.menu.close();
-                self.picker_all = self.session.is_none()
-                    && rows.iter().any(|row| {
-                        Path::new(&row.session.cwd) != self.launch_cwd && row.rank() <= 1
-                    });
+                self.picker_all =
+                    self.session.is_none() && picker::other_active_project(&rows, &self.launch_cwd);
+                self.picker_collapsed.clear();
                 self.rows = rows;
                 self.selected = 0;
                 self.screen = Screen::Picker;
@@ -568,7 +572,7 @@ impl App {
                 self.pending = false;
                 self.status.clear();
             }
-            Update::GoalNotice(message) => {
+            Update::GoalNotice(message) | Update::AgentNotice(message) => {
                 self.pending = false;
                 self.status.clear();
                 self.scroll = 0;
@@ -588,6 +592,15 @@ impl App {
                     .find(|row| row.session.id == session_id)
                 {
                     row.goal = goal;
+                }
+            }
+            Update::AgentCard { session_id, agent } => {
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.id == session_id)
+                {
+                    self.agent = agent;
                 }
             }
             Update::Error { message, draft } => {
@@ -752,10 +765,11 @@ impl App {
         if text.trim_start().starts_with('/') {
             return self.command(text.trim_start(), actions);
         }
-        if self
-            .run
-            .as_ref()
-            .is_some_and(|run| !run.state.is_terminal())
+        if self.agent.is_none()
+            && self
+                .run
+                .as_ref()
+                .is_some_and(|run| !run.state.is_terminal())
         {
             self.status = "This chat owns an unfinished turn. Wait for completion, or use /pause and /run-resume. Your draft is preserved.".into();
             return false;
@@ -776,7 +790,12 @@ impl App {
             self.editor.take();
             self.pending = true;
             self.scroll = 0;
-            self.status = "Submitting prompt...".into();
+            self.status = if self.agent.is_some() {
+                "Sending agent guidance..."
+            } else {
+                "Submitting prompt..."
+            }
+            .into();
         }
         false
     }
@@ -787,6 +806,31 @@ impl App {
             .map_or((text, ""), |(a, b)| (a, b.trim()));
         match command {
             "/quit" => return true,
+            "/agents" => {
+                let action = match agents::Action::parse(argument) {
+                    Ok(action) => action,
+                    Err(message) => {
+                        self.status = message.into();
+                        return false;
+                    }
+                };
+                let Some(session) = self.session.clone() else {
+                    self.status = "Open a chat before using /agents.".into();
+                    return false;
+                };
+                if !self.send(
+                    actions,
+                    Action::AgentActivity {
+                        session,
+                        action,
+                        draft: text.into(),
+                    },
+                ) {
+                    return false;
+                }
+                self.pending = true;
+                self.status = "Loading agent activity...".into();
+            }
             "/goal" => {
                 let action = match goal::Action::parse(argument) {
                     Ok(action) => action,
@@ -1014,6 +1058,7 @@ mod tests {
             goal: None,
             first_prompt: None,
             message_count: 1,
+            coordination: Default::default(),
         }]));
         assert!(app.picker_all);
         assert_eq!(app.filtered_rows()[0].session.id, session.id);
@@ -1029,6 +1074,7 @@ mod tests {
             goal: None,
             first_prompt: None,
             message_count: 1,
+            coordination: Default::default(),
         }]));
         assert!(!app.picker_all);
     }
@@ -1049,6 +1095,7 @@ mod tests {
             }),
             first_prompt: None,
             message_count: 0,
+            coordination: Default::default(),
         }]));
         assert!(app.picker_all);
         app.editor.set_text("λ parser").unwrap();

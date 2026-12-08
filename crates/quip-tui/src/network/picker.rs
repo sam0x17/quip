@@ -1,0 +1,271 @@
+use super::{Update, Worker};
+use crate::TuiError;
+use quip_types::*;
+use std::{cmp::Reverse, collections::HashMap};
+
+const SESSION_LIMIT: usize = 4096;
+
+pub(crate) struct PickerRow {
+    pub session: Session,
+    pub run: Option<Run>,
+    pub goal: Option<GoalCard>,
+    pub first_prompt: Option<String>,
+    pub message_count: u64,
+    pub coordination: PickerCoordination,
+}
+
+#[derive(Default)]
+pub(crate) struct PickerCoordination {
+    pub agent: Option<AgentCard>,
+    pub child_count: usize,
+    pub active_descendants: usize,
+    pub project: Option<String>,
+    pub depth: usize,
+    descendant_rank: Option<u8>,
+    descendant_updated_at: TimestampMs,
+}
+
+impl PickerCoordination {
+    pub(crate) fn state_label(&self) -> Option<&'static str> {
+        Some(match self.agent.as_ref()?.state {
+            AgentState::Pending => "queued",
+            AgentState::Running => "running",
+            AgentState::Waiting => "waiting",
+            AgentState::Paused => "paused",
+            AgentState::Complete => "complete",
+            AgentState::Failed => "failed",
+            AgentState::Cancelled => "cancelled",
+        })
+    }
+}
+
+impl PickerRow {
+    fn new(session: Session) -> Self {
+        Self {
+            session,
+            run: None,
+            goal: None,
+            first_prompt: None,
+            message_count: 0,
+            coordination: PickerCoordination::default(),
+        }
+    }
+
+    pub(crate) fn rank(&self) -> u8 {
+        self.session_rank()
+            .min(self.coordination.descendant_rank.unwrap_or(4))
+    }
+
+    fn session_rank(&self) -> u8 {
+        let run_rank = match self.run.as_ref().map(|run| run.state) {
+            Some(RunState::Running) => 0,
+            Some(RunState::Waiting) => 1,
+            Some(RunState::Blocked | RunState::Interrupted) => 2,
+            Some(RunState::Paused) => 3,
+            _ => 4,
+        };
+        let goal_rank = match self.goal.as_ref().map(|goal| goal.status) {
+            Some(GoalStatusKind::Running) => 0,
+            Some(GoalStatusKind::Waiting) => 1,
+            Some(GoalStatusKind::Blocked) => 2,
+            Some(GoalStatusKind::Paused) => 3,
+            _ => 4,
+        };
+        let agent_rank = match self.coordination.agent.as_ref().map(|agent| agent.state) {
+            Some(AgentState::Running) => 0,
+            Some(AgentState::Waiting | AgentState::Pending) => 1,
+            Some(AgentState::Paused) => 3,
+            _ => 4,
+        };
+        run_rank.min(goal_rank).min(agent_rank)
+    }
+
+    pub(crate) fn last_activity(&self) -> TimestampMs {
+        self.coordination
+            .agent
+            .as_ref()
+            .map_or(self.session.updated_at, |agent| {
+                self.session.updated_at.max(agent.updated_at)
+            })
+            .max(self.coordination.descendant_updated_at)
+    }
+}
+
+impl Worker {
+    pub(super) async fn picker(&mut self) -> Result<(), TuiError> {
+        let mut rows = HashMap::<SessionId, PickerRow>::new();
+        let mut before = None;
+        loop {
+            let sessions = self.sessions(before).await?;
+            if sessions.is_empty() {
+                break;
+            }
+            before = sessions.last().map(|session| SessionCursor {
+                updated_at: session.updated_at,
+                id: session.id,
+            });
+            for session in sessions.into_iter().filter(|session| !session.archived) {
+                rows.entry(session.id)
+                    .or_insert_with(|| PickerRow::new(session));
+                if rows.len() == SESSION_LIMIT {
+                    break;
+                }
+            }
+            if rows.len() == SESSION_LIMIT {
+                self.emit(Update::Status(
+                    "Picker shows the 4096 most recent chats; use /resume ID for an older chat."
+                        .into(),
+                ))
+                .await;
+                break;
+            }
+        }
+        let mut cards = true;
+        for row in rows.values_mut() {
+            if cards {
+                match self
+                    .ask(ClientAction::GetSessionCard {
+                        session_id: row.session.id,
+                    })
+                    .await
+                {
+                    Ok(ServerResult::SessionCard(card)) => {
+                        row.run = card.active_run;
+                        row.goal = card.goal;
+                        row.first_prompt = card.first_prompt;
+                        row.message_count = card.message_count;
+                        row.coordination.agent = card.agent;
+                        continue;
+                    }
+                    _ => cards = false,
+                }
+            }
+            row.run = self.active_run(row.session.id).await?;
+        }
+        summarize_agents(&mut rows);
+        let mut rows: Vec<_> = rows
+            .into_values()
+            .filter(|row| {
+                !cards
+                    || row.message_count > 0
+                    || row.run.is_some()
+                    || row.goal.is_some()
+                    || row.coordination.agent.is_some()
+                    || row.coordination.child_count > 0
+                    || !row.session.name.is_empty()
+            })
+            .collect();
+        rows.sort_by_key(|row| (row.rank(), Reverse(row.last_activity()), row.session.id));
+        self.emit(Update::Picker(rows)).await;
+        Ok(())
+    }
+}
+
+fn summarize_agents(rows: &mut HashMap<SessionId, PickerRow>) {
+    let children: Vec<_> = rows
+        .values()
+        .filter_map(|row| {
+            row.coordination.agent.as_ref()?;
+            let root = rows.get(&row.session.root_id);
+            Some((
+                row.session.id,
+                row.session.parent_id?,
+                row.session.root_id,
+                row.session_rank(),
+                row.last_activity(),
+                root.map(|root| root.session.cwd.clone()),
+            ))
+        })
+        .collect();
+    for (id, mut parent, root, rank, activity, project) in children {
+        let mut depth = 0;
+        for distance in 0..rows.len() {
+            let Some(row) = rows.get_mut(&parent) else {
+                break;
+            };
+            if row.session.root_id != root {
+                break;
+            }
+            depth += 1;
+            if distance == 0 {
+                row.coordination.child_count += 1;
+            }
+            if rank <= 1 {
+                row.coordination.active_descendants += 1;
+            }
+            row.coordination.descendant_updated_at =
+                row.coordination.descendant_updated_at.max(activity);
+            let prior = row.coordination.descendant_rank.unwrap_or(4);
+            row.coordination.descendant_rank = Some(prior.min(rank));
+            let Some(next) = row.session.parent_id else {
+                break;
+            };
+            parent = next;
+        }
+        if let Some(row) = rows.get_mut(&id) {
+            row.coordination.project = project;
+            row.coordination.depth = depth;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(id: SessionId, root: SessionId, parent: Option<SessionId>, project: &str) -> PickerRow {
+        PickerRow::new(Session {
+            id,
+            root_id: root,
+            parent_id: parent,
+            cwd: project.into(),
+            name: String::new(),
+            environment: None,
+            active_branch: BranchId::new(),
+            metadata_revision: 1,
+            created_at: 1,
+            updated_at: 1,
+            archived: false,
+        })
+    }
+
+    #[test]
+    fn a_detached_grandchild_promotes_its_parent_and_root() {
+        let root = SessionId::new();
+        let child = SessionId::new();
+        let grandchild = SessionId::new();
+        let old_chat = SessionId::new();
+        let objective = "Inspect the failing test".to_owned();
+        let card = |state, updated_at| AgentCard {
+            objective: objective.clone(),
+            state,
+            model: "fixture".into(),
+            updated_at,
+        };
+        let mut rows = HashMap::from([
+            (root, row(root, root, None, "/project")),
+            (child, row(child, root, Some(root), "/child")),
+            (
+                grandchild,
+                row(grandchild, root, Some(child), "/grandchild"),
+            ),
+            (old_chat, row(old_chat, old_chat, None, "/older")),
+        ]);
+        rows.get_mut(&child).unwrap().coordination.agent = Some(card(AgentState::Complete, 2));
+        rows.get_mut(&grandchild).unwrap().coordination.agent = Some(card(AgentState::Waiting, 3));
+        summarize_agents(&mut rows);
+
+        let card = &rows[&root];
+        assert_eq!(card.rank(), 1);
+        assert_eq!(card.last_activity(), 3);
+        assert_eq!(card.coordination.child_count, 1);
+        assert_eq!(card.coordination.active_descendants, 1);
+        assert_eq!(rows[&child].rank(), 1);
+        assert_eq!(rows[&grandchild].coordination.depth, 2);
+        assert_eq!(
+            rows[&grandchild].coordination.project.as_deref(),
+            Some("/project")
+        );
+        assert_eq!(rows[&old_chat].rank(), 4);
+    }
+}

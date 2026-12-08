@@ -46,6 +46,14 @@ controls. An objective-only `/goal edit` keeps the existing criteria.
 The chat footer shows the goal state. The resume picker shows and searches goal
 objectives, including chats with no current turn.
 
+`/agents` lists the current chat's children. `/agents open <id>` opens a child's
+transcript, and `/agents parent` returns to its parent. Type into an attached
+agent chat to send guidance. In the parent, `/agents inbox` shows incoming
+mail and `/agents sent <id>` shows outgoing mail. Reply to a question with
+`/agents reply <id> <mail-id> <answer>`. The resume picker groups agents with
+their parents and searches their objectives, including waiting agents with no
+current turn.
+
 The client retries uncertain command acknowledgments with the original command
 ID. Definite rejections restore the draft, and an initial prompt survives a
 disconnect between session creation and attachment. Metadata renames never enter

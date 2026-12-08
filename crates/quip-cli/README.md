@@ -18,6 +18,16 @@ foreground daemon with `quip daemon run --endpoint URL`. For a persistent
 service, save the execution profile with `quip settings`, then run
 `quip daemon install` and `quip daemon start`.
 
+`quip agents SESSION_ID` manages the session's delegated agents. Run
+`quip agents SESSION_ID spawn 'Review the parser' --workspace research` for a
+read-only assignment. Coding assignments use an isolated Git worktree by
+default. `list` and `status` show current assignments. `inbox` includes
+questions and their mail IDs, which `send AGENT_ID 'Answer' --kind answer
+--reply-to MAIL_ID` uses to correlate replies. `wait AGENT_ID` stays attached
+until the agent settles, and `result AGENT_ID` reads the recorded report.
+`follow-up`, `pause`, `resume`, `cancel`, `integrate`, and `cleanup` have
+individual `--help` pages.
+
 Part of the [Quip workspace](https://github.com/sam0x17/quip). See the
 [development guide](https://github.com/sam0x17/quip/blob/main/docs/development.md)
 for endpoint options, isolated state directories, terminal controls, and exit

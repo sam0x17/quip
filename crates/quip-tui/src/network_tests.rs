@@ -42,6 +42,7 @@ fn worker(paths: RuntimePaths) -> Worker {
         branch: None,
         run: None,
         goal_card: None,
+        agent_card: None,
         goal_refresh: None,
         preview: None,
         pending: None,
@@ -61,6 +62,93 @@ fn fixture() -> (tempfile::TempDir, RuntimePaths, UnixListener) {
     let paths = RuntimePaths::new(directory.path(), directory.path().join("config")).unwrap();
     let listener = UnixListener::bind(paths.socket()).unwrap();
     (directory, paths, listener)
+}
+
+#[tokio::test]
+async fn child_guidance_retries_the_same_user_mail_after_disconnect() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (mut child, _) = session();
+        let parent = SessionId::new();
+        child.parent_id = Some(parent);
+        child.root_id = parent;
+        let child_id = child.id;
+        let server = tokio::spawn(async move {
+            let mut first = None;
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let frame: ClientRequest = serde_json::from_str(&line).unwrap();
+                let ClientAction::AgentCommand(request) = frame.action else {
+                    panic!("guidance must be mail");
+                };
+                if let Some(first) = first.as_ref() {
+                    assert_eq!(first, &request);
+                } else {
+                    first = Some(request);
+                    continue;
+                }
+                assert_eq!(request.session_id, parent);
+                let AgentUserCommand::Send(message) = request.command else {
+                    panic!("expected send mail");
+                };
+                assert_eq!(message.recipient, child_id);
+                assert_eq!(message.kind, MailKind::Redirect);
+                assert_eq!(message.body, "Use the newest fixture λ.");
+                let mail_id = MailId(request.id.0);
+                let response = ServerResponse {
+                    version: PROTOCOL_VERSION,
+                    request_id: frame.request_id,
+                    result: Ok(ServerResult::AgentCommand(Box::new(AgentOutcome {
+                        command_id: request.id,
+                        first_event: 1,
+                        last_event: 2,
+                        result: AgentCommandResult::Mail(Box::new(AgentMailEnvelope {
+                            context: AgentMailContext {
+                                id: mail_id,
+                                correlation_id: mail_id,
+                                origin: AgentMailOrigin::User,
+                            },
+                            item: MailItem {
+                                sequence: 1,
+                                mail: AgentMail {
+                                    id: mail_id,
+                                    from: parent,
+                                    to: child_id,
+                                    reply_to: None,
+                                    kind: message.kind,
+                                    body: message.body,
+                                    attachments: Vec::new(),
+                                },
+                            },
+                        })),
+                    }))),
+                };
+                let mut bytes = serde_json::to_vec(&response).unwrap();
+                bytes.push(b'\n');
+                stream.get_mut().write_all(&bytes).await.unwrap();
+            }
+        });
+        let mut worker = worker(paths);
+        worker
+            .attach_agent_guidance(&child, "Use the newest fixture λ.".into())
+            .await
+            .unwrap();
+        assert!(matches!(
+            worker.pending.as_ref().map(|p| &p.after),
+            Some(After::Agent {
+                uncertain: true,
+                ..
+            })
+        ));
+        worker.finish_pending().await.unwrap();
+        assert!(worker.pending.is_none());
+        server.await.unwrap();
+    })
+    .await
+    .expect("agent mail receipt must settle");
 }
 
 #[tokio::test]
