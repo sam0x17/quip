@@ -235,7 +235,7 @@ impl Supervisor {
                                     .any(|&(id, state)| id == session && state.is_terminal())
                         }
                         WorkAvailability::Waiting {
-                            reason: WaitReason::UserAnswer { .. },
+                            reason: WaitReason::AgentAnswer { .. },
                         } => mail_ready,
                         _ => false,
                     })

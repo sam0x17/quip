@@ -128,6 +128,10 @@ impl GoalTransaction<'_> {
         agents::goal_child_states(self.connection, id)
     }
 
+    pub fn coordinated_child(&self, id: AgentId) -> Result<Option<AgentRecord>> {
+        agents::find_agent(self.connection, id)
+    }
+
     pub fn cancel_goal_children(&self, id: GoalId) -> Result<()> {
         agents::cancel_children(self.connection, None, Some(id), self.now)
     }
