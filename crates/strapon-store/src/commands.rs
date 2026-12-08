@@ -1,0 +1,713 @@
+use crate::*;
+
+pub(super) fn apply(c: &Connection, command: &Command, now: TimestampMs) -> Result<CommandResult> {
+    match command {
+        Command::CreateSession {
+            id,
+            branch_id,
+            parent_id,
+            cwd,
+            name,
+            environment,
+        } => {
+            unused(c, "sessions", &id.to_string())?;
+            unused(c, "branches", &branch_id.to_string())?;
+            if !Path::new(cwd).is_absolute() || cwd.len() > 16_384 || cwd.contains('\0') {
+                return Err(StoreError::Invalid(
+                    "session cwd must be an absolute bounded path".into(),
+                ));
+            }
+            validate_name(name, true)?;
+            let root_id = if let Some(parent) = parent_id {
+                writable_session(c, *parent)?.root_id
+            } else {
+                *id
+            };
+            let session = Session {
+                id: *id,
+                root_id,
+                parent_id: *parent_id,
+                cwd: cwd.clone(),
+                name: name.trim().into(),
+                environment: *environment,
+                active_branch: *branch_id,
+                metadata_revision: 0,
+                created_at: now,
+                updated_at: now,
+                archived: false,
+            };
+            let branch = Branch {
+                id: *branch_id,
+                session_id: *id,
+                head: None,
+                context_revision: 0,
+            };
+            c.execute("INSERT INTO sessions(id, root_id, parent_id, active_branch, metadata_revision, updated_at, archived, record) VALUES (?1,?2,?3,?4,0,?5,0,?6)",
+                params![id.to_string(), root_id.to_string(), parent_id.map(|v|v.to_string()), branch_id.to_string(), sql_integer(now)?, json(&session)?])?;
+            insert_branch(c, &branch)?;
+            c.execute(
+                "INSERT INTO mailbox_cursors(session_id) VALUES (?1)",
+                [id.to_string()],
+            )?;
+            emit(c, *id, Event::SessionCreated(session.clone()), now)?;
+            emit(c, *id, Event::BranchCreated(branch), now)?;
+            Ok(CommandResult::Session(session))
+        }
+        Command::RenameSession {
+            session_id,
+            expected_revision,
+            name,
+        } => {
+            validate_name(name, false)?;
+            let mut session = writable_session(c, *session_id)?;
+            revision(session.metadata_revision, *expected_revision)?;
+            session.name = name.trim().into();
+            session.metadata_revision = increment(session.metadata_revision)?;
+            session.updated_at = session.updated_at.max(now);
+            put_session(c, &session)?;
+            emit(
+                c,
+                *session_id,
+                Event::SessionRenamed {
+                    name: session.name.clone(),
+                    metadata_revision: session.metadata_revision,
+                },
+                now,
+            )?;
+            Ok(CommandResult::Session(session))
+        }
+        Command::AppendNode {
+            session_id,
+            branch_id,
+            expected_revision,
+            id,
+            payload,
+            lease,
+            consume_mail,
+        } => {
+            let mut session = writable_session(c, *session_id)?;
+            let mut branch = own_branch(c, *session_id, *branch_id)?;
+            revision(branch.context_revision, *expected_revision)?;
+            actor(c, *session_id, *lease, false, Some(*branch_id))?;
+            unused(c, "nodes", &id.to_string())?;
+            validate_node(c, &branch, payload)?;
+            let consumption = if let Some(consumption) = consume_mail {
+                if lease.is_none() {
+                    return Err(StoreError::Invalid(
+                        "mail consumption requires an executor lease".into(),
+                    ));
+                }
+                let cursor = mailbox(c, *session_id)?;
+                revision(cursor.consumed, consumption.expected_consumed)?;
+                if consumption.through < cursor.consumed || consumption.through > cursor.delivered {
+                    return Err(StoreError::Invalid(
+                        "mail consumption must be a delivered contiguous prefix".into(),
+                    ));
+                }
+                Some(*consumption)
+            } else {
+                None
+            };
+            let node = ConversationNode {
+                id: *id,
+                session_id: *session_id,
+                branch_id: *branch_id,
+                parent: branch.head,
+                payload: payload.clone(),
+                created_at: now,
+            };
+            c.execute("INSERT INTO nodes(id,session_id,branch_id,parent_id,record) VALUES (?1,?2,?3,?4,?5)",
+                params![id.to_string(), session_id.to_string(), branch_id.to_string(), node.parent.map(|v|v.to_string()), json(&node)?])?;
+            branch.head = Some(*id);
+            branch.context_revision = increment(branch.context_revision)?;
+            put_branch(c, &branch)?;
+            session.updated_at = session.updated_at.max(now);
+            put_session(c, &session)?;
+            emit(
+                c,
+                *session_id,
+                Event::NodeAppended {
+                    node: node.clone(),
+                    context_revision: branch.context_revision,
+                },
+                now,
+            )?;
+            if let Some(consumption) = consumption {
+                c.execute(
+                    "UPDATE mailbox_cursors SET consumed = ?1 WHERE session_id = ?2",
+                    params![sql_integer(consumption.through)?, session_id.to_string()],
+                )?;
+                emit(
+                    c,
+                    *session_id,
+                    Event::MailConsumed {
+                        through: consumption.through,
+                    },
+                    now,
+                )?;
+            }
+            Ok(CommandResult::Node { node, branch })
+        }
+        Command::ForkBranch {
+            session_id,
+            id,
+            from,
+        } => {
+            writable_session(c, *session_id)?;
+            unused(c, "branches", &id.to_string())?;
+            if let Some(from) = from {
+                own_node(c, *session_id, *from)?;
+            }
+            let branch = Branch {
+                id: *id,
+                session_id: *session_id,
+                head: *from,
+                context_revision: 0,
+            };
+            insert_branch(c, &branch)?;
+            emit(c, *session_id, Event::BranchCreated(branch.clone()), now)?;
+            Ok(CommandResult::Branch(branch))
+        }
+        Command::SelectBranch {
+            session_id,
+            expected_revision,
+            branch_id,
+        } => {
+            let mut session = writable_session(c, *session_id)?;
+            revision(session.metadata_revision, *expected_revision)?;
+            own_branch(c, *session_id, *branch_id)?;
+            if live_run(c, *session_id)?
+                .is_some_and(|r| matches!(r.state, RunState::Running | RunState::Waiting))
+            {
+                return Err(StoreError::Busy(
+                    "pause the session executor before selecting a branch".into(),
+                ));
+            }
+            session.active_branch = *branch_id;
+            session.metadata_revision = increment(session.metadata_revision)?;
+            session.updated_at = session.updated_at.max(now);
+            put_session(c, &session)?;
+            emit(
+                c,
+                *session_id,
+                Event::BranchSelected {
+                    branch_id: *branch_id,
+                    metadata_revision: session.metadata_revision,
+                },
+                now,
+            )?;
+            Ok(CommandResult::Session(session))
+        }
+        Command::BeginRun {
+            id,
+            session_id,
+            branch_id,
+        } => {
+            let session = writable_session(c, *session_id)?;
+            own_branch(c, *session_id, *branch_id)?;
+            if session.active_branch != *branch_id {
+                return Err(StoreError::Conflict(
+                    "run must own the selected branch".into(),
+                ));
+            }
+            if live_run(c, *session_id)?.is_some() {
+                return Err(StoreError::Busy("session already has a live run".into()));
+            }
+            if session_has_unknown(c, *session_id)? {
+                return Err(StoreError::Conflict(
+                    "reconcile unknown tool outcomes before starting another run".into(),
+                ));
+            }
+            unused(c, "runs", &id.to_string())?;
+            let run = Run {
+                id: *id,
+                session_id: *session_id,
+                branch_id: *branch_id,
+                epoch: 1,
+                state: RunState::Running,
+                reason: None,
+            };
+            c.execute("INSERT INTO runs(id,session_id,branch_id,epoch,state,record) VALUES (?1,?2,?3,?4,?5,?6)",
+                params![id.to_string(), session_id.to_string(), branch_id.to_string(), sql_integer(run.epoch)?, run_state(run.state), json(&run)?])?;
+            emit(c, *session_id, Event::RunChanged(run.clone()), now)?;
+            Ok(CommandResult::Run(run))
+        }
+        Command::SetRunState {
+            lease,
+            state,
+            reason,
+        } => {
+            let mut run = matching_run(c, *lease)?;
+            if run.state.is_terminal() {
+                return Err(StoreError::Conflict(
+                    "terminal runs cannot be changed".into(),
+                ));
+            }
+            if matches!(state, RunState::Running | RunState::Waiting)
+                && !matches!(run.state, RunState::Running | RunState::Waiting)
+            {
+                return Err(StoreError::Conflict(
+                    "use resume_run to obtain a fresh executor epoch".into(),
+                ));
+            }
+            if *state == RunState::Completed {
+                let pending: bool = c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM tools WHERE run_id = ?1 AND state != 'settled')",
+                    [run.id.to_string()],
+                    |r| r.get(0),
+                )?;
+                if pending {
+                    return Err(StoreError::Conflict(
+                        "cannot complete a run with unsettled tool invocations".into(),
+                    ));
+                }
+            }
+            if !matches!(state, RunState::Running | RunState::Waiting) {
+                mark_started_unknown(c, &run, now)?;
+                run.epoch = increment(run.epoch)?;
+            }
+            run.state = *state;
+            run.reason = reason.clone();
+            put_run(c, &run)?;
+            emit(c, run.session_id, Event::RunChanged(run.clone()), now)?;
+            Ok(CommandResult::Run(run))
+        }
+        Command::ResumeRun {
+            run_id,
+            expected_epoch,
+        } => {
+            let mut run = run(c, *run_id)?;
+            revision(run.epoch, *expected_epoch)?;
+            if !matches!(
+                run.state,
+                RunState::Paused | RunState::Blocked | RunState::Interrupted
+            ) {
+                return Err(StoreError::Conflict(
+                    "only paused, blocked, or interrupted runs can resume".into(),
+                ));
+            }
+            if session(c, run.session_id)?.active_branch != run.branch_id {
+                return Err(StoreError::Conflict(
+                    "select the run's branch before resuming it".into(),
+                ));
+            }
+            if session_has_unknown(c, run.session_id)? {
+                return Err(StoreError::Conflict(
+                    "unknown tool outcomes require reconciliation before resume".into(),
+                ));
+            }
+            run.epoch = increment(run.epoch)?;
+            run.state = RunState::Running;
+            run.reason = None;
+            put_run(c, &run)?;
+            emit(c, run.session_id, Event::RunChanged(run.clone()), now)?;
+            Ok(CommandResult::Run(run))
+        }
+        Command::PrepareTool {
+            lease,
+            id,
+            call_id,
+            name,
+            arguments,
+            effect,
+        } => {
+            let run = executing_run(c, *lease, false)?;
+            if call_id.is_empty() || call_id.len() > 1024 || name.is_empty() || name.len() > 1024 {
+                return Err(StoreError::Invalid(
+                    "tool call ID and name must be nonempty and bounded".into(),
+                ));
+            }
+            unused(c, "tools", &id.to_string())?;
+            let duplicate: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tools WHERE run_id = ?1 AND call_id = ?2)",
+                params![run.id.to_string(), call_id],
+                |r| r.get(0),
+            )?;
+            if duplicate {
+                return Err(StoreError::Conflict(
+                    "tool call ID was already prepared in this run".into(),
+                ));
+            }
+            let tool = ToolInvocation {
+                id: *id,
+                run_id: run.id,
+                session_id: run.session_id,
+                call_id: call_id.clone(),
+                name: name.clone(),
+                arguments: arguments.clone(),
+                effect: *effect,
+                state: ToolState::Prepared,
+                process: None,
+                outcome: None,
+            };
+            c.execute("INSERT INTO tools(id,run_id,session_id,call_id,state,record) VALUES (?1,?2,?3,?4,?5,?6)",
+                params![id.to_string(), run.id.to_string(), run.session_id.to_string(), call_id, tool_state(tool.state), json(&tool)?])?;
+            emit(c, run.session_id, Event::ToolChanged(tool.clone()), now)?;
+            Ok(CommandResult::Tool(tool))
+        }
+        Command::StartTool { lease, id } => {
+            executing_run(c, *lease, false)?;
+            let mut tool = own_tool(c, *lease, *id)?;
+            if tool.state != ToolState::Prepared {
+                return Err(StoreError::Conflict(
+                    "only a prepared invocation can start".into(),
+                ));
+            }
+            tool.state = ToolState::Started;
+            put_tool(c, &tool)?;
+            emit(c, tool.session_id, Event::ToolChanged(tool.clone()), now)?;
+            Ok(CommandResult::Tool(tool))
+        }
+        Command::BindToolProcess { lease, id, process } => {
+            executing_run(c, *lease, true)?;
+            let mut tool = own_tool(c, *lease, *id)?;
+            if tool.state != ToolState::Started {
+                return Err(StoreError::Conflict(
+                    "process identity can only bind to a started invocation".into(),
+                ));
+            }
+            if process.pid == 0
+                || process.start_identity.is_empty()
+                || process.boot_identity.is_empty()
+            {
+                return Err(StoreError::Invalid(
+                    "process identity needs PID, start identity, and boot identity".into(),
+                ));
+            }
+            if tool.process.as_ref().is_some_and(|old| old != process) {
+                return Err(StoreError::Conflict(
+                    "invocation is already bound to another process".into(),
+                ));
+            }
+            tool.process = Some(process.clone());
+            put_tool(c, &tool)?;
+            emit(c, tool.session_id, Event::ToolChanged(tool.clone()), now)?;
+            Ok(CommandResult::Tool(tool))
+        }
+        Command::SettleTool { lease, id, outcome } => {
+            executing_run(c, *lease, true)?;
+            let mut tool = own_tool(c, *lease, *id)?;
+            match tool.state {
+                ToolState::Started => {
+                    tool.state = ToolState::Settled;
+                    tool.outcome = Some(outcome.clone());
+                }
+                ToolState::Settled if tool.outcome.as_ref() == Some(outcome) => {}
+                ToolState::Settled => {
+                    return Err(StoreError::Conflict(
+                        "settled tool outcome cannot be replaced".into(),
+                    ));
+                }
+                _ => return Err(StoreError::Conflict(
+                    "only a started invocation can settle; unknown effects require reconciliation"
+                        .into(),
+                )),
+            }
+            put_tool(c, &tool)?;
+            emit(c, tool.session_id, Event::ToolChanged(tool.clone()), now)?;
+            Ok(CommandResult::Tool(tool))
+        }
+        Command::ReconcileTool { id, outcome } => {
+            let mut tool = tool(c, *id)?;
+            if tool.state != ToolState::OutcomeUnknown {
+                return Err(StoreError::Conflict(
+                    "only an unknown outcome can be reconciled".into(),
+                ));
+            }
+            tool.state = ToolState::Settled;
+            tool.outcome = Some(outcome.clone());
+            put_tool(c, &tool)?;
+            emit(c, tool.session_id, Event::ToolChanged(tool.clone()), now)?;
+            Ok(CommandResult::Tool(tool))
+        }
+        Command::SendMail { mail, lease } => {
+            let sender = writable_session(c, mail.from)?;
+            let recipient = writable_session(c, mail.to)?;
+            actor(c, mail.from, *lease, true, None)?;
+            if sender.root_id != recipient.root_id {
+                return Err(StoreError::Invalid(
+                    "agent mail requires sessions in the same root tree".into(),
+                ));
+            }
+            if mail.body.trim().is_empty()
+                || mail.body.len() > 65_536
+                || mail.attachments.len() > 32
+            {
+                return Err(StoreError::Invalid(
+                    "mail needs a nonempty body of at most 64KiB and at most 32 attachments".into(),
+                ));
+            }
+            let existing: Option<String> = c
+                .query_row(
+                    "SELECT record FROM mail WHERE id = ?1",
+                    [mail.id.to_string()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(existing) = existing {
+                let existing: MailItem = serde_json::from_str(&existing)?;
+                if existing.mail != *mail {
+                    return Err(StoreError::Conflict(
+                        "mail ID was already used with different content".into(),
+                    ));
+                }
+                emit(c, mail.to, Event::MailAccepted(existing.clone()), now)?;
+                return Ok(CommandResult::Mail(existing));
+            }
+            if let Some(reply_to) = mail.reply_to {
+                let original: MailItem = record(
+                    c,
+                    "SELECT record FROM mail WHERE id = ?1",
+                    reply_to.to_string(),
+                    "mail",
+                )?;
+                let participants_match = (original.mail.from == mail.from
+                    && original.mail.to == mail.to)
+                    || (original.mail.from == mail.to && original.mail.to == mail.from);
+                if !participants_match {
+                    return Err(StoreError::Invalid(
+                        "reply must stay between the original participants".into(),
+                    ));
+                }
+            }
+            let cursor = mailbox(c, mail.to)?;
+            let item = MailItem {
+                sequence: increment(cursor.accepted)?,
+                mail: mail.clone(),
+            };
+            c.execute("INSERT INTO mail(id,recipient,sender,sequence,reply_to,record) VALUES (?1,?2,?3,?4,?5,?6)",
+                params![mail.id.to_string(), mail.to.to_string(), mail.from.to_string(), sql_integer(item.sequence)?, mail.reply_to.map(|v|v.to_string()), json(&item)?])?;
+            c.execute(
+                "UPDATE mailbox_cursors SET accepted = ?1 WHERE session_id = ?2",
+                params![sql_integer(item.sequence)?, mail.to.to_string()],
+            )?;
+            emit(c, mail.to, Event::MailAccepted(item.clone()), now)?;
+            Ok(CommandResult::Mail(item))
+        }
+        Command::MarkMailDelivered {
+            session_id,
+            through,
+        } => {
+            let mut cursor = mailbox(c, *session_id)?;
+            if *through > cursor.accepted {
+                return Err(StoreError::Invalid(
+                    "cannot deliver mail beyond the accepted prefix".into(),
+                ));
+            }
+            cursor.delivered = cursor.delivered.max(*through);
+            c.execute(
+                "UPDATE mailbox_cursors SET delivered = ?1 WHERE session_id = ?2",
+                params![sql_integer(cursor.delivered)?, session_id.to_string()],
+            )?;
+            emit(
+                c,
+                *session_id,
+                Event::MailDelivered {
+                    through: cursor.delivered,
+                },
+                now,
+            )?;
+            Ok(CommandResult::Mailbox(cursor))
+        }
+    }
+}
+
+fn validate_name(name: &str, empty_allowed: bool) -> Result<()> {
+    if name.len() > 1024
+        || name.chars().any(char::is_control)
+        || (!empty_allowed && name.trim().is_empty())
+    {
+        return Err(StoreError::Invalid(
+            "session name must be a nonempty bounded single line".into(),
+        ));
+    }
+    Ok(())
+}
+fn revision(actual: u64, expected: u64) -> Result<()> {
+    if actual != expected {
+        return Err(StoreError::Conflict(format!(
+            "expected revision {expected}, current revision is {actual}"
+        )));
+    }
+    Ok(())
+}
+fn unused(c: &Connection, table: &str, id: &str) -> Result<()> {
+    let sql = format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE id = ?1)");
+    if c.query_row(&sql, [id], |r| r.get::<_, bool>(0))? {
+        return Err(StoreError::Conflict(format!(
+            "identifier already exists in {table}"
+        )));
+    }
+    Ok(())
+}
+fn writable_session(c: &Connection, id: SessionId) -> Result<Session> {
+    let session = session(c, id)?;
+    if session.archived {
+        return Err(StoreError::Conflict("session is archived".into()));
+    }
+    Ok(session)
+}
+fn own_branch(c: &Connection, session_id: SessionId, id: BranchId) -> Result<Branch> {
+    let branch = branch(c, id)?;
+    if branch.session_id != session_id {
+        return Err(StoreError::Invalid(
+            "branch belongs to another session".into(),
+        ));
+    }
+    Ok(branch)
+}
+fn own_node(c: &Connection, session_id: SessionId, id: NodeId) -> Result<ConversationNode> {
+    let node = node(c, id)?;
+    if node.session_id != session_id {
+        return Err(StoreError::Invalid(
+            "node belongs to another session".into(),
+        ));
+    }
+    Ok(node)
+}
+fn insert_branch(c: &Connection, branch: &Branch) -> Result<()> {
+    c.execute(
+        "INSERT INTO branches(id,session_id,head,context_revision,record) VALUES (?1,?2,?3,?4,?5)",
+        params![
+            branch.id.to_string(),
+            branch.session_id.to_string(),
+            branch.head.map(|v| v.to_string()),
+            sql_integer(branch.context_revision)?,
+            json(branch)?
+        ],
+    )?;
+    Ok(())
+}
+fn validate_node(c: &Connection, branch: &Branch, payload: &NodePayload) -> Result<()> {
+    match payload {
+        NodePayload::ContextEdit { target, .. } => {
+            if !is_ancestor(c, branch.session_id, branch.head, *target)? {
+                return Err(StoreError::Invalid(
+                    "context edit target must be on the current branch".into(),
+                ));
+            }
+            let target = own_node(c, branch.session_id, *target)?;
+            if !matches!(
+                target.payload,
+                NodePayload::Message(Message {
+                    role: Role::User | Role::Assistant | Role::Tool,
+                    ..
+                }) | NodePayload::CustomMessage { .. }
+            ) {
+                return Err(StoreError::Invalid(
+                    "context edits can only target conversational messages".into(),
+                ));
+            }
+        }
+        NodePayload::Compaction {
+            source_revision,
+            first_kept,
+            ..
+        } => {
+            revision(branch.context_revision, *source_revision)?;
+            if let Some(target) = first_kept
+                && !is_ancestor(c, branch.session_id, branch.head, *target)?
+            {
+                return Err(StoreError::Invalid(
+                    "compaction boundary must be on the current branch".into(),
+                ));
+            }
+        }
+        NodePayload::BranchSummary { from, .. } => {
+            own_node(c, branch.session_id, *from)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+fn live_run(c: &Connection, id: SessionId) -> Result<Option<Run>> {
+    let record: Option<String> = c.query_row("SELECT record FROM runs WHERE session_id = ?1 AND state NOT IN ('completed','cancelled')", [id.to_string()], |r| r.get(0)).optional()?;
+    record
+        .map(|value| Ok(serde_json::from_str(&value)?))
+        .transpose()
+}
+fn matching_run(c: &Connection, lease: RunLease) -> Result<Run> {
+    let run = run(c, lease.run_id)?;
+    if run.epoch != lease.epoch {
+        return Err(StoreError::Conflict(
+            "executor lease has been fenced".into(),
+        ));
+    }
+    Ok(run)
+}
+fn executing_run(c: &Connection, lease: RunLease, allow_waiting: bool) -> Result<Run> {
+    let run = matching_run(c, lease)?;
+    if run.state != RunState::Running && !(allow_waiting && run.state == RunState::Waiting) {
+        return Err(StoreError::Conflict(
+            "run does not authorize executor writes in its current state".into(),
+        ));
+    }
+    if session(c, run.session_id)?.active_branch != run.branch_id {
+        return Err(StoreError::Conflict(
+            "executor no longer owns the selected branch".into(),
+        ));
+    }
+    Ok(run)
+}
+fn actor(
+    c: &Connection,
+    id: SessionId,
+    lease: Option<RunLease>,
+    waiting: bool,
+    target_branch: Option<BranchId>,
+) -> Result<()> {
+    if let Some(lease) = lease {
+        let run = executing_run(c, lease, waiting)?;
+        if run.session_id != id || target_branch.is_some_and(|branch| run.branch_id != branch) {
+            return Err(StoreError::Conflict(
+                "executor lease belongs to another session or branch".into(),
+            ));
+        }
+    } else if live_run(c, id)?.is_some() {
+        return Err(StoreError::Busy(
+            "session is owned by a run; an executor lease is required".into(),
+        ));
+    }
+    Ok(())
+}
+fn own_tool(c: &Connection, lease: RunLease, id: ToolInvocationId) -> Result<ToolInvocation> {
+    let tool = tool(c, id)?;
+    if tool.run_id != lease.run_id {
+        return Err(StoreError::Conflict(
+            "invocation belongs to another run".into(),
+        ));
+    }
+    Ok(tool)
+}
+pub(super) fn has_unknown(c: &Connection, id: RunId) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tools WHERE run_id = ?1 AND state = 'outcome_unknown')",
+        [id.to_string()],
+        |r| r.get(0),
+    )?)
+}
+fn session_has_unknown(c: &Connection, id: SessionId) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tools WHERE session_id = ?1 AND state = 'outcome_unknown')",
+        [id.to_string()],
+        |r| r.get(0),
+    )?)
+}
+pub(super) fn mark_started_unknown(c: &Connection, run: &Run, now: TimestampMs) -> Result<bool> {
+    let mut stmt =
+        c.prepare("SELECT id FROM tools WHERE run_id = ?1 AND state = 'started' ORDER BY id")?;
+    let ids = stmt
+        .query_map([run.id.to_string()], |r| r.get::<_, String>(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let changed = !ids.is_empty();
+    for id in ids {
+        let id = id
+            .parse()
+            .map_err(|_| StoreError::Corrupt("invalid tool invocation ID".into()))?;
+        let mut tool = tool(c, id)?;
+        tool.state = ToolState::OutcomeUnknown;
+        put_tool(c, &tool)?;
+        emit(c, tool.session_id, Event::ToolChanged(tool), now)?;
+    }
+    Ok(changed)
+}

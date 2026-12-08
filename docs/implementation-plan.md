@@ -1,6 +1,6 @@
 # strapon implementation plan
 
-Status: ready for implementation after three Claude Fable Max cold reads and a follow-up verification, completed December 8, 2026. [Reports and dispositions](reviews/README.md) record the reviewed revisions and final READY verdict. Implementation has not started.
+Status: implementation underway. Three Claude Fable Max cold reads and a follow-up verification completed December 8, 2026. [Reports and dispositions](reviews/README.md) record the reviewed revisions and final READY verdict. [Implementation progress](progress.md) tracks completed work and outstanding gates; intermediate builds are not complete replacements for qwen-pi.
 
 ## 1. Product and agreed scope
 

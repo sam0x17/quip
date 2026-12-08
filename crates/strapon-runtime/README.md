@@ -1,0 +1,5 @@
+# strapon-runtime
+
+Daemon and local client transport for strapon.
+
+Part of the [strapon workspace](https://github.com/sam0x17/strapon). Implementation is in progress; see the workspace's implementation plan and progress log for supported behavior. Publication is disabled.

@@ -1,0 +1,20 @@
+[package]
+name = "strapon-tools"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Native tools and extension interfaces for strapon"
+readme = "README.md"
+include = ["src/**", "tests/**", "Cargo.toml", "README.md", "LICENSE"]
+
+[lints]
+workspace = true
+
+[features]
+default = ["native"]
+sdk = []
+native = ["sdk"]

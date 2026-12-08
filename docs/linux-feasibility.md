@@ -1,0 +1,100 @@
+# Linux inference feasibility
+
+Milestone 0 source evaluation, December 8, 2026. **Linux inference is not qualified yet.** No model was downloaded or loaded, no GPU benchmark ran, and no host software or service was changed during this evaluation.
+
+Use **llama.cpp as the first qualification candidate** on the shared RTX 4090 host. It has dedicated support for the exact Qwen4 architecture, matching-source GGUF families for both configured variants, and lazy loading of the large PLE embedding table. vLLM remains a possible alternative, but its current official NVIDIA recipe does not establish a 24 GiB configuration. This is a candidate choice, not release-backend selection.
+
+The machine was busy during the read-only probe: 11,294 MiB of 24,564 MiB VRAM used, 58% GPU utilization, and 24,424,252 KiB available system RAM. Those are observations, not reservations or permission to start another GPU workload. Connection details remain in ignored local configuration.
+
+## Exact model identity
+
+Both existing Mac configs declare `Qwen4MoeForConditionalGeneration` and `qwen4_moe`, with 40 language layers, 256 experts/8 selected, QSA sparse attention, hyper-connections, a vision tower, and PLE n-gram embeddings. The advertised context is 1,048,576 tokens.
+
+The nominal 35B architecture also includes a roughly 20.48B-parameter PLE table and an MTP module. The complete original checkpoints report about 56.82B parameters. A quantized file's disk size therefore cannot be treated as its GPU-resident footprint.
+
+| Existing variant | Pinned MLX revision | Source family named by its card |
+| --- | --- | --- |
+| `zviratko/Qwen4-35B-A3B-Uncensored-oQ8e-mtp` | `8bc9462d38ad77ac86149115145712cccc5f51d3` | `OpenUncensored/Qwen4-35B-A3B-Uncensored` |
+| `mlx-community/Qwen4-35B-A3B-oQ8e-mtp` | `a6ecad024f2202ba0f0969d5f98d2e4498494619` | `Qwen/Qwen4-35B-A3B` |
+
+The cards establish source-family correspondence. They do not record the original float-checkpoint revisions needed to prove bitwise source-tensor identity across MLX and GGUF conversions. Preserve that distinction when comparing model quality.
+
+The original standard source at `c93e56b88723044caa5fb44d752795e41f7a0cc8` and uncensored source at `0b86787a3396095bc19ab2746ac58040ee53cc01` both identify Apache-2.0 licensing. The Mac setup and its oMLX compatibility patch remain unchanged.
+
+Sources: [pinned uncensored MLX card](https://huggingface.co/zviratko/Qwen4-35B-A3B-Uncensored-oQ8e-mtp/blob/8bc9462d38ad77ac86149115145712cccc5f51d3/README.md), [pinned standard MLX card](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ8e-mtp/blob/a6ecad024f2202ba0f0969d5f98d2e4498494619/README.md), [standard source](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/c93e56b88723044caa5fb44d752795e41f7a0cc8), [uncensored source](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored/tree/0b86787a3396095bc19ab2746ac58040ee53cc01).
+
+## llama.cpp candidate
+
+Source pin: `aa16847d7c49c1094d076dc8e1cdd2413b485a98`, MIT. The latest stable release observed was `v1.1.1`, commit `1579b02545274244eb159d204218d8dfab37baf0`. Qualification should build and record the evaluated source pin, toolchain, CUDA architecture, and final binary digest; it must not silently follow `main` or a mutable release URL.
+
+Dedicated Qwen4 support landed in [PR #33626](https://github.com/ggml-org/llama.cpp/pull/33626), merge `74e7f44650e264c311e777cd894e24f9847dc050`. The evaluated source contains:
+
+- An explicit `Qwen4MoeForConditionalGeneration` [converter registration](https://github.com/ggml-org/llama.cpp/blob/aa16847d7c49c1094d076dc8e1cdd2413b485a98/conversion/qwen4exp.py#L17), with a corresponding vision conversion using the Qwen3-VL tower.
+- A [Qwen4 execution implementation](https://github.com/ggml-org/llama.cpp/blob/aa16847d7c49c1094d076dc8e1cdd2413b485a98/src/models/qwen4exp.cpp) for QSA, Gated DeltaNet, hyper-connections, and PLE.
+- [Chat-parser tests](https://github.com/ggml-org/llama.cpp/blob/aa16847d7c49c1094d076dc8e1cdd2413b485a98/tests/test-chat.cpp#L2918) covering reasoning, tool calls, multiple calls, and [fragmented streaming](https://github.com/ggml-org/llama.cpp/blob/aa16847d7c49c1094d076dc8e1cdd2413b485a98/tests/test-chat.cpp#L9765).
+- [`--lazy-mode auto`](https://github.com/ggml-org/llama.cpp/blob/aa16847d7c49c1094d076dc8e1cdd2413b485a98/common/arg.cpp#L2697), which keeps eligible large tensors disk-backed and fetches rows on demand. It requires mmap. This can reduce resident memory for PLE, but does not eliminate host page-cache, I/O, or working-set costs.
+
+### Candidate artifacts
+
+Use the paired Bartowski families for the first comparison so both variants have the same named quantization choices and F16 projectors. Exact filenames, immutable revisions, lengths, and Hugging Face LFS SHA-256 values are in [the evidence manifest](../fixtures/backends/linux-candidates.json). The digests have been obtained from provider metadata; the files themselves have not been downloaded or hashed locally.
+
+| Variant | Repository revision | Q3_K_M disk bytes | Q4_K_M disk bytes | F16 projector bytes |
+| --- | --- | ---: | ---: | ---: |
+| Standard | `bartowski/Qwen4-35B-A3B-GGUF` at `beca70cfdea28322e3ed11e224848936fb0ccfc6` | 29,715,747,104 | 37,308,182,816 | 899,283,168 |
+| Uncensored | `bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF` at `e5f9144f581c49e996fcd679039991ca77d894e1` | 29,715,747,712 | 37,308,183,424 | 899,283,680 |
+
+Both cards identify Apache-2.0. Q3_K_M is the initial headroom candidate; Q4_K_M is the quality candidate to compare if measured admission allows it. Neither is a selected default, and no context size or throughput is qualified. Keep MTP disabled, use one inference slot, and begin with a small bounded context before measuring larger windows.
+
+Publisher-owned alternatives exist: [ggml-org standard](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/tree/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11) and [OpenUncensored GGUF](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF/tree/81a0b3d826fcfb27cdc3a04ee91df94218a451d7). Their different PLE/projector quantization choices and resulting disk sizes must not be treated as equivalent solely because each says Q4_K_M.
+
+### Rendering limitation to qualify
+
+The shipped [Qwen4 Jinja template](https://github.com/ggml-org/llama.cpp/blob/aa16847d7c49c1094d076dc8e1cdd2413b485a98/models/templates/Qwen4-35B-A3B.jinja) explicitly calls itself a compatibility template. It supports `off`, `low`, `high`, and `xhigh`, but its opening comment records these limitations:
+
+- Flat-string rendering cannot reproduce the native encoder's `allow_special=false` handling of message data or guarantee identical native token IDs.
+- Tool arguments must be dictionaries; other input representations need normalization.
+- Tool-result ordering is limited for media runs and missing/null IDs. The native encoder orders tool results before collecting media.
+
+The adapter must preserve canonical structured arguments internally, use the backend's expected OpenAI-compatible wire representation, and verify that the server supplies dictionary arguments to its template. Normalize result ordering before media collection where required. Qualification must include literal control-token text inside user/tool content, multiple results returned out of order, image-bearing tool results, missing IDs, and fragmented tool-call JSON. Do not claim native-encoder parity merely because a normal chat completion succeeds. If the required behavior cannot be preserved, keep the Linux release gate open and evaluate another rendering/backend path.
+
+## vLLM comparison
+
+Evaluated source: `cc5391ef5811f1f7efe7629a073b7f995bc43739`, Apache-2.0. Latest stable observed: `v0.34.0`, commit `62d4bc3c7e33b1b6c906e233e6af2d3506c482ca`.
+
+Current source registers the exact [Qwen4Moe architecture alias](https://github.com/vllm-project/vllm/blob/cc5391ef5811f1f7efe7629a073b7f995bc43739/vllm/model_executor/models/registry.py#L647) and [adapts `qwen4_moe` configs](https://github.com/vllm-project/vllm/blob/cc5391ef5811f1f7efe7629a073b7f995bc43739/vllm/transformers_utils/config.py#L447). It includes a [native Qwen4 renderer](https://github.com/vllm-project/vllm/blob/cc5391ef5811f1f7efe7629a073b7f995bc43739/vllm/renderers/qwen4.py), [tool/reasoning parser](https://github.com/vllm-project/vllm/blob/cc5391ef5811f1f7efe7629a073b7f995bc43739/vllm/parser/qwen4.py), and vision support. The parser recognizes a tool call from its control token and honors Qwen4's reasoning-off parameters.
+
+The [official Qwen4 recipe at this pin](https://github.com/vllm-project/vllm/blob/cc5391ef5811f1f7efe7629a073b7f995bc43739/recipes/models/Qwen/Qwen4-35B-A3B.yaml) requires unreleased `0.36.0`/nightly or a dedicated Qwen4 image. Its documented profiles are:
+
+| Profile | GPU-resident weights | Host PLE table | Recipe minimum VRAM |
+| --- | ---: | ---: | ---: |
+| Official FP8 | 39.7 GB | 20.5 GB | 48 GB |
+| Official BF16 | 72.7 GB | 41 GB | 88 GB |
+
+RTX 4090 is not an advertised hardware profile in that recipe. This does not prove vLLM cannot run a smaller custom quantization: community standard AWQ/GPTQ artifacts exist, and generic QSA code includes paths below Hopper. For example, `Ar4ikov/Qwen4-35B-A3B-AWQ-INT4-W4A16-ASYM-ngram-FP8` at `3350f9ac4ccd4fdeb2f2525e31456d71462bfec9` identifies the standard source and Apache-2.0. Its Ada execution, peak memory, model quality, and a corresponding conversion of the same uncensored family were not established here. A bounded model search did not find a matching uncensored AWQ/GPTQ pair; that search is not an absence proof.
+
+For now, vLLM requires more qualification work than the paired GGUF route. Do not install the official FP8 recipe on this host expecting it to fit its 24 GiB GPU.
+
+## Lightpanda and host prerequisites
+
+The existing Lightpanda pin has a Linux x86_64 binary:
+
+- Version `1.0.7`, source tag commit `a2814cbe8786478ac717ca7cce21f58125b869cb`, AGPL-3.0.
+- Asset `lightpanda-x86_64-linux`, 77,473,096 bytes.
+- GitHub-reported SHA-256: `955491863b0eec8c92a2093697205d331a8944174965ba3f772c67492e3a4d16`.
+- [Release and asset](https://github.com/lightpanda-io/browser/releases/tag/1.0.7).
+
+This proves an appropriate published artifact exists. Its actual download checksum, stdio MCP behavior, all 13 tools, and resource limits still need the planned Linux smoke tests.
+
+The host probe found Ubuntu 26.04.1 LTS, NVIDIA driver `595.91.07`, Python 3.14.4, and Docker on PATH. `vllm`, `llama-server`, `uv`, and `nvcc` were not found on PATH; this is not an exhaustive inventory of private environments. The root filesystem reported about 769 GiB free. A compiler/container-runtime preflight and pinned backend build remain necessary; never change the installed driver or existing training environments to satisfy a test.
+
+## Remaining milestone-0 gates
+
+1. Wait for an idle or explicitly coordinated GPU window. Recheck training activity and reserve/document CPU, system RAM, VRAM, disk, and download headroom. The observation above supplies no resource lease.
+2. Build the selected immutable llama.cpp source in a task-owned directory, with bounded compiler concurrency. Record compiler/CUDA versions, build options, license, and executable hash. Inspect existing Docker/NVIDIA runtime support before deciding how to build; do not alter global drivers or packages.
+3. Download one candidate plus its matching projector with rate limits and digest verification. Probe the uncensored default first; qualify the standard variant separately. Avoid fetching every quantization at once.
+4. Start a task-owned loopback server, MTP off, one inference slot, lazy PLE enabled, and a small context. Measure resident VRAM, host RSS/page-cache behavior, disk traffic, startup and reload, then raise context only when the measured resource contract permits it.
+5. Exercise reasoning controls, streaming text/tool calls, a full tool-result round trip, the rendering edge cases above, and image comprehension. HTTP 200 or parser unit tests alone do not pass this gate.
+6. Compare Q3_K_M and Q4_K_M on the same coding/tool fixtures when capacity permits. Choose the best measured quality/performance profile, with a pinned effective context and output limit. Keep both variants and the Mac's current profile.
+7. Record cancellation, memory/admission failures, idle unload/reload, and cleanup of only task-owned resources. Run the Linux Lightpanda smoke tests. Mark the runtime catalog entry qualified only after these results exist.
+
+Until then, portable runtime work and Mac integration may proceed, but the complete release cannot claim managed Linux inference is ready.

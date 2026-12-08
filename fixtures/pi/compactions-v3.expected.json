@@ -1,0 +1,2834 @@
+{
+  "fixture_format": 1,
+  "source": "compactions-v3.input.jsonl",
+  "description": "Checkpoint replay, retained tool groups, edits, nested compaction provenance, and self-ID retain-none.",
+  "aliases": {
+    "system": "00000001",
+    "model": "00000002",
+    "thinking": "00000003",
+    "old_user": "00000004",
+    "old_assistant": "00000005",
+    "kept_user": "00000006",
+    "patch": "00000007",
+    "tool_call": "00000008",
+    "tool_result": "00000009",
+    "edit": "0000000a",
+    "hidden": "0000000b",
+    "first_compaction": "0000000c",
+    "post_patch": "0000000d",
+    "post_user": "0000000e",
+    "readded_section": "0000000f",
+    "post_edit": "00000010",
+    "second_compaction": "00000011",
+    "retain_none": "00000012",
+    "after_none": "00000013",
+    "label": "00000014"
+  },
+  "global_metadata": {
+    "header": {
+      "type": "session",
+      "version": 3,
+      "id": "fixture-compactions-v3",
+      "timestamp": "2026-01-01T00:00:00.000Z",
+      "cwd": "/synthetic/projects/Café 日本語",
+      "parentSession": "/synthetic/sessions/parent-session.jsonl"
+    },
+    "reopened_leaf_id": "00000014",
+    "session_name": null,
+    "tree": [
+      {
+        "entry_id": "00000001",
+        "children": [
+          {
+            "entry_id": "00000002",
+            "children": [
+              {
+                "entry_id": "00000003",
+                "children": [
+                  {
+                    "entry_id": "00000004",
+                    "children": [
+                      {
+                        "entry_id": "00000005",
+                        "children": [
+                          {
+                            "entry_id": "00000006",
+                            "label": "compacted-bookmark",
+                            "label_timestamp": "2026-01-01T00:00:20.000Z",
+                            "children": [
+                              {
+                                "entry_id": "00000007",
+                                "children": [
+                                  {
+                                    "entry_id": "00000008",
+                                    "children": [
+                                      {
+                                        "entry_id": "00000009",
+                                        "children": [
+                                          {
+                                            "entry_id": "0000000a",
+                                            "children": [
+                                              {
+                                                "entry_id": "0000000b",
+                                                "children": [
+                                                  {
+                                                    "entry_id": "0000000c",
+                                                    "children": [
+                                                      {
+                                                        "entry_id": "0000000d",
+                                                        "children": [
+                                                          {
+                                                            "entry_id": "0000000e",
+                                                            "children": [
+                                                              {
+                                                                "entry_id": "0000000f",
+                                                                "children": [
+                                                                  {
+                                                                    "entry_id": "00000010",
+                                                                    "children": [
+                                                                      {
+                                                                        "entry_id": "00000011",
+                                                                        "children": [
+                                                                          {
+                                                                            "entry_id": "00000012",
+                                                                            "children": [
+                                                                              {
+                                                                                "entry_id": "00000013",
+                                                                                "children": [
+                                                                                  {
+                                                                                    "entry_id": "00000014",
+                                                                                    "children": []
+                                                                                  }
+                                                                                ]
+                                                                              }
+                                                                            ]
+                                                                          }
+                                                                        ]
+                                                                      }
+                                                                    ]
+                                                                  }
+                                                                ]
+                                                              }
+                                                            ]
+                                                          }
+                                                        ]
+                                                      }
+                                                    ]
+                                                  }
+                                                ]
+                                              }
+                                            ]
+                                          }
+                                        ]
+                                      }
+                                    ]
+                                  }
+                                ]
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "cases": [
+    {
+      "name": "before-compaction",
+      "leaf": {
+        "mode": "explicit",
+        "entry_id": "0000000b"
+      },
+      "expected": {
+        "selected_entry_ids": [
+          "00000001",
+          "00000002",
+          "00000003",
+          "00000004",
+          "00000005",
+          "00000006",
+          "00000007",
+          "00000008",
+          "00000009",
+          "0000000a",
+          "0000000b"
+        ],
+        "source_message_counts": [
+          {
+            "entry_id": "00000001",
+            "count": 1
+          },
+          {
+            "entry_id": "00000002",
+            "count": 0
+          },
+          {
+            "entry_id": "00000003",
+            "count": 0
+          },
+          {
+            "entry_id": "00000004",
+            "count": 1
+          },
+          {
+            "entry_id": "00000005",
+            "count": 1
+          },
+          {
+            "entry_id": "00000006",
+            "count": 1
+          },
+          {
+            "entry_id": "00000007",
+            "count": 1
+          },
+          {
+            "entry_id": "00000008",
+            "count": 1
+          },
+          {
+            "entry_id": "00000009",
+            "count": 1
+          },
+          {
+            "entry_id": "0000000a",
+            "count": 0
+          },
+          {
+            "entry_id": "0000000b",
+            "count": 1
+          }
+        ],
+        "thinking_level": "high",
+        "model": {
+          "provider": "omlx",
+          "modelId": "local-qwen4"
+        },
+        "runtime_messages": [
+          {
+            "role": "system",
+            "content": "Initial compactable prompt.",
+            "timestamp": 1767225601000,
+            "sections": {
+              "preamble": "Synthetic compaction case.",
+              "cwd": "/synthetic/projects/Café 日本語",
+              "obsolete": "Will be removed."
+            },
+            "toolsAdded": [
+              {
+                "name": "read",
+                "description": "Read a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path"
+                  ]
+                }
+              },
+              {
+                "name": "write",
+                "description": "Write a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    },
+                    "content": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "content"
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": "Old work, represented by the summary later.",
+            "timestamp": 1767225604000
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "Old work completed."
+              }
+            ],
+            "timestamp": 1767225605000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "local-qwen4",
+            "thinkingLevel": "high",
+            "usage": {
+              "input": 20,
+              "output": 5,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 25,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "stopReason": "stop"
+          },
+          {
+            "role": "user",
+            "content": "Keep this recent request and its tool group.",
+            "timestamp": 1767225606000
+          },
+          {
+            "role": "system",
+            "content": "An appended instruction.",
+            "timestamp": 1767225607000,
+            "sections": {
+              "obsolete": null,
+              "skills": "fixture-skill metadata"
+            },
+            "toolsRemoved": [
+              {
+                "name": "write"
+              }
+            ],
+            "toolsAdded": [
+              {
+                "name": "grep",
+                "description": "Search a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "pattern": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "pattern"
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "toolCall",
+                "id": "fixture-compact-call",
+                "name": "grep",
+                "arguments": {
+                  "pattern": "RECEIPT"
+                }
+              }
+            ],
+            "timestamp": 1767225608000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "local-qwen4",
+            "thinkingLevel": "high",
+            "usage": {
+              "input": 20,
+              "output": 5,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 25,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "stopReason": "toolUse"
+          },
+          {
+            "role": "toolResult",
+            "content": [
+              {
+                "type": "text",
+                "text": "Retained result summary: FIXTURE-COMPACTION-42."
+              }
+            ],
+            "timestamp": 1767225609000,
+            "toolCallId": "fixture-compact-call",
+            "toolName": "grep",
+            "isError": false
+          },
+          {
+            "role": "custom",
+            "customType": "fixture-continuation",
+            "content": "Resume the pending fixture task.",
+            "display": false,
+            "timestamp": 1767225611000
+          }
+        ],
+        "llm_messages": [
+          {
+            "role": "system",
+            "content": "Initial compactable prompt.",
+            "timestamp": 1767225601000,
+            "sections": {
+              "preamble": "Synthetic compaction case.",
+              "cwd": "/synthetic/projects/Café 日本語",
+              "obsolete": "Will be removed."
+            },
+            "toolsAdded": [
+              {
+                "name": "read",
+                "description": "Read a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path"
+                  ]
+                }
+              },
+              {
+                "name": "write",
+                "description": "Write a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    },
+                    "content": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "content"
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": "Old work, represented by the summary later.",
+            "timestamp": 1767225604000
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "Old work completed."
+              }
+            ],
+            "timestamp": 1767225605000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "local-qwen4",
+            "thinkingLevel": "high",
+            "usage": {
+              "input": 20,
+              "output": 5,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 25,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "stopReason": "stop"
+          },
+          {
+            "role": "user",
+            "content": "Keep this recent request and its tool group.",
+            "timestamp": 1767225606000
+          },
+          {
+            "role": "system",
+            "content": "An appended instruction.",
+            "timestamp": 1767225607000,
+            "sections": {
+              "obsolete": null,
+              "skills": "fixture-skill metadata"
+            },
+            "toolsRemoved": [
+              {
+                "name": "write"
+              }
+            ],
+            "toolsAdded": [
+              {
+                "name": "grep",
+                "description": "Search a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "pattern": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "pattern"
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "toolCall",
+                "id": "fixture-compact-call",
+                "name": "grep",
+                "arguments": {
+                  "pattern": "RECEIPT"
+                }
+              }
+            ],
+            "timestamp": 1767225608000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "local-qwen4",
+            "thinkingLevel": "high",
+            "usage": {
+              "input": 20,
+              "output": 5,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 25,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "stopReason": "toolUse"
+          },
+          {
+            "role": "toolResult",
+            "content": [
+              {
+                "type": "text",
+                "text": "Retained result summary: FIXTURE-COMPACTION-42."
+              }
+            ],
+            "timestamp": 1767225609000,
+            "toolCallId": "fixture-compact-call",
+            "toolName": "grep",
+            "isError": false
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Resume the pending fixture task."
+              }
+            ],
+            "timestamp": 1767225611000
+          }
+        ],
+        "collapsed_system_messages": [
+          {
+            "role": "system",
+            "content": "Initial compactable prompt.\n\nAn appended instruction.",
+            "sections": {
+              "preamble": "Synthetic compaction case.",
+              "cwd": "/synthetic/projects/Café 日本語",
+              "skills": "fixture-skill metadata"
+            },
+            "toolsAdded": [
+              {
+                "name": "read",
+                "description": "Read a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path"
+                  ]
+                }
+              },
+              {
+                "name": "grep",
+                "description": "Search a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "pattern": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "pattern"
+                  ]
+                }
+              }
+            ],
+            "timestamp": 1767225601000
+          },
+          {
+            "role": "user",
+            "content": "Old work, represented by the summary later.",
+            "timestamp": 1767225604000
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "Old work completed."
+              }
+            ],
+            "timestamp": 1767225605000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "local-qwen4",
+            "thinkingLevel": "high",
+            "usage": {
+              "input": 20,
+              "output": 5,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 25,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "stopReason": "stop"
+          },
+          {
+            "role": "user",
+            "content": "Keep this recent request and its tool group.",
+            "timestamp": 1767225606000
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "toolCall",
+                "id": "fixture-compact-call",
+                "name": "grep",
+                "arguments": {
+                  "pattern": "RECEIPT"
+                }
+              }
+            ],
+            "timestamp": 1767225608000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "local-qwen4",
+            "thinkingLevel": "high",
+            "usage": {
+              "input": 20,
+              "output": 5,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 25,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "stopReason": "toolUse"
+          },
+          {
+            "role": "toolResult",
+            "content": [
+              {
+                "type": "text",
+                "text": "Retained result summary: FIXTURE-COMPACTION-42."
+              }
+            ],
+            "timestamp": 1767225609000,
+            "toolCallId": "fixture-compact-call",
+            "toolName": "grep",
+            "isError": false
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Resume the pending fixture task."
+              }
+            ],
+            "timestamp": 1767225611000
+          }
+        ],
+        "current_system_message": {
+          "role": "system",
+          "content": "Initial compactable prompt.\n\nAn appended instruction.",
+          "sections": {
+            "preamble": "Synthetic compaction case.",
+            "cwd": "/synthetic/projects/Café 日本語",
+            "skills": "fixture-skill metadata"
+          },
+          "toolsAdded": [
+            {
+              "name": "read",
+              "description": "Read a synthetic fixture file.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path"
+                ]
+              }
+            },
+            {
+              "name": "grep",
+              "description": "Search a synthetic fixture file.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "pattern": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "pattern"
+                ]
+              }
+            }
+          ],
+          "timestamp": 1767225601000
+        },
+        "current_system_prompt": "Initial compactable prompt.\n\nAn appended instruction.\n\nSynthetic compaction case.\n\n/synthetic/projects/Café 日本語\n\nfixture-skill metadata",
+        "current_tools": [
+          {
+            "name": "read",
+            "description": "Read a synthetic fixture file.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            }
+          },
+          {
+            "name": "grep",
+            "description": "Search a synthetic fixture file.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "pattern": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "pattern"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "first-compaction-retains-edits-and-tool-group",
+      "leaf": {
+        "mode": "explicit",
+        "entry_id": "0000000c"
+      },
+      "expected": {
+        "selected_entry_ids": [
+          "0000000c",
+          "00000006",
+          "00000008",
+          "00000009",
+          "0000000a",
+          "0000000b"
+        ],
+        "source_message_counts": [
+          {
+            "entry_id": "0000000c",
+            "count": 2
+          },
+          {
+            "entry_id": "00000006",
+            "count": 1
+          },
+          {
+            "entry_id": "00000008",
+            "count": 1
+          },
+          {
+            "entry_id": "00000009",
+            "count": 1
+          },
+          {
+            "entry_id": "0000000a",
+            "count": 0
+          },
+          {
+            "entry_id": "0000000b",
+            "count": 1
+          }
+        ],
+        "thinking_level": "high",
+        "model": {
+          "provider": "omlx",
+          "modelId": "local-qwen4"
+        },
+        "runtime_messages": [
+          {
+            "role": "system",
+            "content": "Initial compactable prompt.\n\nAn appended instruction.",
+            "sections": {
+              "preamble": "Synthetic compaction case.",
+              "cwd": "/synthetic/projects/Café 日本語",
+              "skills": "fixture-skill metadata"
+            },
+            "toolsAdded": [
+              {
+                "name": "read",
+                "description": "Read a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path"
+                  ]
+                }
+              },
+              {
+                "name": "grep",
+                "description": "Search a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "pattern": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "pattern"
+                  ]
+                }
+              }
+            ],
+            "timestamp": 1767225612000
+          },
+          {
+            "role": "compactionSummary",
+            "summary": "Older work completed; preserve receipt FIXTURE-COMPACTION-42.",
+            "tokensBefore": 983040,
+            "timestamp": 1767225612000
+          },
+          {
+            "role": "user",
+            "content": "Keep this recent request and its tool group.",
+            "timestamp": 1767225606000
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "toolCall",
+                "id": "fixture-compact-call",
+                "name": "grep",
+                "arguments": {
+                  "pattern": "RECEIPT"
+                }
+              }
+            ],
+            "timestamp": 1767225608000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "local-qwen4",
+            "thinkingLevel": "high",
+            "usage": {
+              "input": 20,
+              "output": 5,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 25,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "stopReason": "toolUse"
+          },
+          {
+            "role": "toolResult",
+            "content": [
+              {
+                "type": "text",
+                "text": "Retained result summary: FIXTURE-COMPACTION-42."
+              }
+            ],
+            "timestamp": 1767225609000,
+            "toolCallId": "fixture-compact-call",
+            "toolName": "grep",
+            "isError": false
+          },
+          {
+            "role": "custom",
+            "customType": "fixture-continuation",
+            "content": "Resume the pending fixture task.",
+            "display": false,
+            "timestamp": 1767225611000
+          }
+        ],
+        "llm_messages": [
+          {
+            "role": "system",
+            "content": "Initial compactable prompt.\n\nAn appended instruction.",
+            "sections": {
+              "preamble": "Synthetic compaction case.",
+              "cwd": "/synthetic/projects/Café 日本語",
+              "skills": "fixture-skill metadata"
+            },
+            "toolsAdded": [
+              {
+                "name": "read",
+                "description": "Read a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path"
+                  ]
+                }
+              },
+              {
+                "name": "grep",
+                "description": "Search a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "pattern": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "pattern"
+                  ]
+                }
+              }
+            ],
+            "timestamp": 1767225612000
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "The conversation history before this point was compacted into the following summary:\n\n<summary>\nOlder work completed; preserve receipt FIXTURE-COMPACTION-42.\n</summary>"
+              }
+            ],
+            "timestamp": 1767225612000
+          },
+          {
+            "role": "user",
+            "content": "Keep this recent request and its tool group.",
+            "timestamp": 1767225606000
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "toolCall",
+                "id": "fixture-compact-call",
+                "name": "grep",
+                "arguments": {
+                  "pattern": "RECEIPT"
+                }
+              }
+            ],
+            "timestamp": 1767225608000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "local-qwen4",
+            "thinkingLevel": "high",
+            "usage": {
+              "input": 20,
+              "output": 5,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 25,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "stopReason": "toolUse"
+          },
+          {
+            "role": "toolResult",
+            "content": [
+              {
+                "type": "text",
+                "text": "Retained result summary: FIXTURE-COMPACTION-42."
+              }
+            ],
+            "timestamp": 1767225609000,
+            "toolCallId": "fixture-compact-call",
+            "toolName": "grep",
+            "isError": false
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Resume the pending fixture task."
+              }
+            ],
+            "timestamp": 1767225611000
+          }
+        ],
+        "collapsed_system_messages": [
+          {
+            "role": "system",
+            "content": "Initial compactable prompt.\n\nAn appended instruction.",
+            "sections": {
+              "preamble": "Synthetic compaction case.",
+              "cwd": "/synthetic/projects/Café 日本語",
+              "skills": "fixture-skill metadata"
+            },
+            "toolsAdded": [
+              {
+                "name": "read",
+                "description": "Read a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path"
+                  ]
+                }
+              },
+              {
+                "name": "grep",
+                "description": "Search a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "pattern": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "pattern"
+                  ]
+                }
+              }
+            ],
+            "timestamp": 1767225612000
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "The conversation history before this point was compacted into the following summary:\n\n<summary>\nOlder work completed; preserve receipt FIXTURE-COMPACTION-42.\n</summary>"
+              }
+            ],
+            "timestamp": 1767225612000
+          },
+          {
+            "role": "user",
+            "content": "Keep this recent request and its tool group.",
+            "timestamp": 1767225606000
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "toolCall",
+                "id": "fixture-compact-call",
+                "name": "grep",
+                "arguments": {
+                  "pattern": "RECEIPT"
+                }
+              }
+            ],
+            "timestamp": 1767225608000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "local-qwen4",
+            "thinkingLevel": "high",
+            "usage": {
+              "input": 20,
+              "output": 5,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 25,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "stopReason": "toolUse"
+          },
+          {
+            "role": "toolResult",
+            "content": [
+              {
+                "type": "text",
+                "text": "Retained result summary: FIXTURE-COMPACTION-42."
+              }
+            ],
+            "timestamp": 1767225609000,
+            "toolCallId": "fixture-compact-call",
+            "toolName": "grep",
+            "isError": false
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Resume the pending fixture task."
+              }
+            ],
+            "timestamp": 1767225611000
+          }
+        ],
+        "current_system_message": {
+          "role": "system",
+          "content": "Initial compactable prompt.\n\nAn appended instruction.",
+          "sections": {
+            "preamble": "Synthetic compaction case.",
+            "cwd": "/synthetic/projects/Café 日本語",
+            "skills": "fixture-skill metadata"
+          },
+          "toolsAdded": [
+            {
+              "name": "read",
+              "description": "Read a synthetic fixture file.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path"
+                ]
+              }
+            },
+            {
+              "name": "grep",
+              "description": "Search a synthetic fixture file.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "pattern": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "pattern"
+                ]
+              }
+            }
+          ],
+          "timestamp": 1767225612000
+        },
+        "current_system_prompt": "Initial compactable prompt.\n\nAn appended instruction.\n\nSynthetic compaction case.\n\n/synthetic/projects/Café 日本語\n\nfixture-skill metadata",
+        "current_tools": [
+          {
+            "name": "read",
+            "description": "Read a synthetic fixture file.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            }
+          },
+          {
+            "name": "grep",
+            "description": "Search a synthetic fixture file.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "pattern": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "pattern"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "post-compaction-system-replay",
+      "leaf": {
+        "mode": "explicit",
+        "entry_id": "00000010"
+      },
+      "expected": {
+        "selected_entry_ids": [
+          "0000000c",
+          "00000006",
+          "00000008",
+          "00000009",
+          "0000000a",
+          "0000000b",
+          "0000000d",
+          "0000000e",
+          "0000000f",
+          "00000010"
+        ],
+        "source_message_counts": [
+          {
+            "entry_id": "0000000c",
+            "count": 2
+          },
+          {
+            "entry_id": "00000006",
+            "count": 1
+          },
+          {
+            "entry_id": "00000008",
+            "count": 1
+          },
+          {
+            "entry_id": "00000009",
+            "count": 1
+          },
+          {
+            "entry_id": "0000000a",
+            "count": 0
+          },
+          {
+            "entry_id": "0000000b",
+            "count": 1
+          },
+          {
+            "entry_id": "0000000d",
+            "count": 1
+          },
+          {
+            "entry_id": "0000000e",
+            "count": 1
+          },
+          {
+            "entry_id": "0000000f",
+            "count": 1
+          },
+          {
+            "entry_id": "00000010",
+            "count": 0
+          }
+        ],
+        "thinking_level": "high",
+        "model": {
+          "provider": "omlx",
+          "modelId": "local-qwen4"
+        },
+        "runtime_messages": [
+          {
+            "role": "system",
+            "content": "Initial compactable prompt.\n\nAn appended instruction.",
+            "sections": {
+              "preamble": "Synthetic compaction case.",
+              "cwd": "/synthetic/projects/Café 日本語",
+              "skills": "fixture-skill metadata"
+            },
+            "toolsAdded": [
+              {
+                "name": "read",
+                "description": "Read a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path"
+                  ]
+                }
+              },
+              {
+                "name": "grep",
+                "description": "Search a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "pattern": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "pattern"
+                  ]
+                }
+              }
+            ],
+            "timestamp": 1767225612000
+          },
+          {
+            "role": "compactionSummary",
+            "summary": "Older work completed; preserve receipt FIXTURE-COMPACTION-42.",
+            "tokensBefore": 983040,
+            "timestamp": 1767225612000
+          },
+          {
+            "role": "user",
+            "content": "Keep this recent request and its tool group.",
+            "timestamp": 1767225606000
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "toolCall",
+                "id": "fixture-compact-call",
+                "name": "grep",
+                "arguments": {
+                  "pattern": "RECEIPT"
+                }
+              }
+            ],
+            "timestamp": 1767225608000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "local-qwen4",
+            "thinkingLevel": "high",
+            "usage": {
+              "input": 20,
+              "output": 5,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 25,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "stopReason": "toolUse"
+          },
+          {
+            "role": "toolResult",
+            "content": [
+              {
+                "type": "text",
+                "text": "Newest retained result: FIXTURE-COMPACTION-42."
+              }
+            ],
+            "timestamp": 1767225609000,
+            "toolCallId": "fixture-compact-call",
+            "toolName": "grep",
+            "isError": false
+          },
+          {
+            "role": "custom",
+            "customType": "fixture-continuation",
+            "content": "Resume the pending fixture task.",
+            "display": false,
+            "timestamp": 1767225611000
+          },
+          {
+            "role": "system",
+            "content": "A post-compaction instruction.",
+            "timestamp": 1767225613000,
+            "sections": {
+              "preamble": null,
+              "cwd": "/synthetic/worktrees/compacted",
+              "task": "Complete the fixture."
+            },
+            "toolsRemoved": [
+              {
+                "name": "read"
+              }
+            ],
+            "toolsAdded": [
+              {
+                "name": "read",
+                "description": "Updated read declaration after compaction.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path"
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": "Continue after the first checkpoint.",
+            "timestamp": 1767225614000
+          },
+          {
+            "role": "system",
+            "content": "",
+            "timestamp": 1767225615000,
+            "sections": {
+              "preamble": "Reintroduced section at the end."
+            }
+          }
+        ],
+        "llm_messages": [
+          {
+            "role": "system",
+            "content": "Initial compactable prompt.\n\nAn appended instruction.",
+            "sections": {
+              "preamble": "Synthetic compaction case.",
+              "cwd": "/synthetic/projects/Café 日本語",
+              "skills": "fixture-skill metadata"
+            },
+            "toolsAdded": [
+              {
+                "name": "read",
+                "description": "Read a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path"
+                  ]
+                }
+              },
+              {
+                "name": "grep",
+                "description": "Search a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "pattern": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "pattern"
+                  ]
+                }
+              }
+            ],
+            "timestamp": 1767225612000
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "The conversation history before this point was compacted into the following summary:\n\n<summary>\nOlder work completed; preserve receipt FIXTURE-COMPACTION-42.\n</summary>"
+              }
+            ],
+            "timestamp": 1767225612000
+          },
+          {
+            "role": "user",
+            "content": "Keep this recent request and its tool group.",
+            "timestamp": 1767225606000
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "toolCall",
+                "id": "fixture-compact-call",
+                "name": "grep",
+                "arguments": {
+                  "pattern": "RECEIPT"
+                }
+              }
+            ],
+            "timestamp": 1767225608000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "local-qwen4",
+            "thinkingLevel": "high",
+            "usage": {
+              "input": 20,
+              "output": 5,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 25,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "stopReason": "toolUse"
+          },
+          {
+            "role": "toolResult",
+            "content": [
+              {
+                "type": "text",
+                "text": "Newest retained result: FIXTURE-COMPACTION-42."
+              }
+            ],
+            "timestamp": 1767225609000,
+            "toolCallId": "fixture-compact-call",
+            "toolName": "grep",
+            "isError": false
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Resume the pending fixture task."
+              }
+            ],
+            "timestamp": 1767225611000
+          },
+          {
+            "role": "system",
+            "content": "A post-compaction instruction.",
+            "timestamp": 1767225613000,
+            "sections": {
+              "preamble": null,
+              "cwd": "/synthetic/worktrees/compacted",
+              "task": "Complete the fixture."
+            },
+            "toolsRemoved": [
+              {
+                "name": "read"
+              }
+            ],
+            "toolsAdded": [
+              {
+                "name": "read",
+                "description": "Updated read declaration after compaction.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path"
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": "Continue after the first checkpoint.",
+            "timestamp": 1767225614000
+          },
+          {
+            "role": "system",
+            "content": "",
+            "timestamp": 1767225615000,
+            "sections": {
+              "preamble": "Reintroduced section at the end."
+            }
+          }
+        ],
+        "collapsed_system_messages": [
+          {
+            "role": "system",
+            "content": "Initial compactable prompt.\n\nAn appended instruction.\n\nA post-compaction instruction.",
+            "sections": {
+              "cwd": "/synthetic/worktrees/compacted",
+              "skills": "fixture-skill metadata",
+              "task": "Complete the fixture.",
+              "preamble": "Reintroduced section at the end."
+            },
+            "toolsAdded": [
+              {
+                "name": "grep",
+                "description": "Search a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "pattern": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "pattern"
+                  ]
+                }
+              },
+              {
+                "name": "read",
+                "description": "Updated read declaration after compaction.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path"
+                  ]
+                }
+              }
+            ],
+            "timestamp": 1767225612000
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "The conversation history before this point was compacted into the following summary:\n\n<summary>\nOlder work completed; preserve receipt FIXTURE-COMPACTION-42.\n</summary>"
+              }
+            ],
+            "timestamp": 1767225612000
+          },
+          {
+            "role": "user",
+            "content": "Keep this recent request and its tool group.",
+            "timestamp": 1767225606000
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "toolCall",
+                "id": "fixture-compact-call",
+                "name": "grep",
+                "arguments": {
+                  "pattern": "RECEIPT"
+                }
+              }
+            ],
+            "timestamp": 1767225608000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "local-qwen4",
+            "thinkingLevel": "high",
+            "usage": {
+              "input": 20,
+              "output": 5,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 25,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "stopReason": "toolUse"
+          },
+          {
+            "role": "toolResult",
+            "content": [
+              {
+                "type": "text",
+                "text": "Newest retained result: FIXTURE-COMPACTION-42."
+              }
+            ],
+            "timestamp": 1767225609000,
+            "toolCallId": "fixture-compact-call",
+            "toolName": "grep",
+            "isError": false
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Resume the pending fixture task."
+              }
+            ],
+            "timestamp": 1767225611000
+          },
+          {
+            "role": "user",
+            "content": "Continue after the first checkpoint.",
+            "timestamp": 1767225614000
+          }
+        ],
+        "current_system_message": {
+          "role": "system",
+          "content": "Initial compactable prompt.\n\nAn appended instruction.\n\nA post-compaction instruction.",
+          "sections": {
+            "cwd": "/synthetic/worktrees/compacted",
+            "skills": "fixture-skill metadata",
+            "task": "Complete the fixture.",
+            "preamble": "Reintroduced section at the end."
+          },
+          "toolsAdded": [
+            {
+              "name": "grep",
+              "description": "Search a synthetic fixture file.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "pattern": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "pattern"
+                ]
+              }
+            },
+            {
+              "name": "read",
+              "description": "Updated read declaration after compaction.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path"
+                ]
+              }
+            }
+          ],
+          "timestamp": 1767225612000
+        },
+        "current_system_prompt": "Initial compactable prompt.\n\nAn appended instruction.\n\nA post-compaction instruction.\n\n/synthetic/worktrees/compacted\n\nfixture-skill metadata\n\nComplete the fixture.\n\nReintroduced section at the end.",
+        "current_tools": [
+          {
+            "name": "grep",
+            "description": "Search a synthetic fixture file.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "pattern": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "pattern"
+              ]
+            }
+          },
+          {
+            "name": "read",
+            "description": "Updated read declaration after compaction.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "older-compaction-retained-without-second-summary",
+      "leaf": {
+        "mode": "explicit",
+        "entry_id": "00000011"
+      },
+      "expected": {
+        "selected_entry_ids": [
+          "00000011",
+          "00000008",
+          "00000009",
+          "0000000a",
+          "0000000b",
+          "0000000c",
+          "0000000e",
+          "00000010"
+        ],
+        "source_message_counts": [
+          {
+            "entry_id": "00000011",
+            "count": 2
+          },
+          {
+            "entry_id": "00000008",
+            "count": 1
+          },
+          {
+            "entry_id": "00000009",
+            "count": 1
+          },
+          {
+            "entry_id": "0000000a",
+            "count": 0
+          },
+          {
+            "entry_id": "0000000b",
+            "count": 1
+          },
+          {
+            "entry_id": "0000000c",
+            "count": 0
+          },
+          {
+            "entry_id": "0000000e",
+            "count": 1
+          },
+          {
+            "entry_id": "00000010",
+            "count": 0
+          }
+        ],
+        "thinking_level": "high",
+        "model": {
+          "provider": "omlx",
+          "modelId": "local-qwen4"
+        },
+        "runtime_messages": [
+          {
+            "role": "system",
+            "content": "Initial compactable prompt.\n\nAn appended instruction.\n\nA post-compaction instruction.",
+            "sections": {
+              "cwd": "/synthetic/worktrees/compacted",
+              "skills": "fixture-skill metadata",
+              "task": "Complete the fixture.",
+              "preamble": "Reintroduced section at the end."
+            },
+            "toolsAdded": [
+              {
+                "name": "grep",
+                "description": "Search a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "pattern": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "pattern"
+                  ]
+                }
+              },
+              {
+                "name": "read",
+                "description": "Updated read declaration after compaction.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path"
+                  ]
+                }
+              }
+            ],
+            "timestamp": 1767225617000
+          },
+          {
+            "role": "compactionSummary",
+            "summary": "Second summary; an older compaction remains inside the retained raw range.",
+            "tokensBefore": 983040,
+            "timestamp": 1767225617000
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "toolCall",
+                "id": "fixture-compact-call",
+                "name": "grep",
+                "arguments": {
+                  "pattern": "RECEIPT"
+                }
+              }
+            ],
+            "timestamp": 1767225608000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "local-qwen4",
+            "thinkingLevel": "high",
+            "usage": {
+              "input": 20,
+              "output": 5,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 25,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "stopReason": "toolUse"
+          },
+          {
+            "role": "toolResult",
+            "content": [
+              {
+                "type": "text",
+                "text": "Newest retained result: FIXTURE-COMPACTION-42."
+              }
+            ],
+            "timestamp": 1767225609000,
+            "toolCallId": "fixture-compact-call",
+            "toolName": "grep",
+            "isError": false
+          },
+          {
+            "role": "custom",
+            "customType": "fixture-continuation",
+            "content": "Resume the pending fixture task.",
+            "display": false,
+            "timestamp": 1767225611000
+          },
+          {
+            "role": "user",
+            "content": "Continue after the first checkpoint.",
+            "timestamp": 1767225614000
+          }
+        ],
+        "llm_messages": [
+          {
+            "role": "system",
+            "content": "Initial compactable prompt.\n\nAn appended instruction.\n\nA post-compaction instruction.",
+            "sections": {
+              "cwd": "/synthetic/worktrees/compacted",
+              "skills": "fixture-skill metadata",
+              "task": "Complete the fixture.",
+              "preamble": "Reintroduced section at the end."
+            },
+            "toolsAdded": [
+              {
+                "name": "grep",
+                "description": "Search a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "pattern": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "pattern"
+                  ]
+                }
+              },
+              {
+                "name": "read",
+                "description": "Updated read declaration after compaction.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path"
+                  ]
+                }
+              }
+            ],
+            "timestamp": 1767225617000
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "The conversation history before this point was compacted into the following summary:\n\n<summary>\nSecond summary; an older compaction remains inside the retained raw range.\n</summary>"
+              }
+            ],
+            "timestamp": 1767225617000
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "toolCall",
+                "id": "fixture-compact-call",
+                "name": "grep",
+                "arguments": {
+                  "pattern": "RECEIPT"
+                }
+              }
+            ],
+            "timestamp": 1767225608000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "local-qwen4",
+            "thinkingLevel": "high",
+            "usage": {
+              "input": 20,
+              "output": 5,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 25,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "stopReason": "toolUse"
+          },
+          {
+            "role": "toolResult",
+            "content": [
+              {
+                "type": "text",
+                "text": "Newest retained result: FIXTURE-COMPACTION-42."
+              }
+            ],
+            "timestamp": 1767225609000,
+            "toolCallId": "fixture-compact-call",
+            "toolName": "grep",
+            "isError": false
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Resume the pending fixture task."
+              }
+            ],
+            "timestamp": 1767225611000
+          },
+          {
+            "role": "user",
+            "content": "Continue after the first checkpoint.",
+            "timestamp": 1767225614000
+          }
+        ],
+        "collapsed_system_messages": [
+          {
+            "role": "system",
+            "content": "Initial compactable prompt.\n\nAn appended instruction.\n\nA post-compaction instruction.",
+            "sections": {
+              "cwd": "/synthetic/worktrees/compacted",
+              "skills": "fixture-skill metadata",
+              "task": "Complete the fixture.",
+              "preamble": "Reintroduced section at the end."
+            },
+            "toolsAdded": [
+              {
+                "name": "grep",
+                "description": "Search a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "pattern": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "pattern"
+                  ]
+                }
+              },
+              {
+                "name": "read",
+                "description": "Updated read declaration after compaction.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path"
+                  ]
+                }
+              }
+            ],
+            "timestamp": 1767225617000
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "The conversation history before this point was compacted into the following summary:\n\n<summary>\nSecond summary; an older compaction remains inside the retained raw range.\n</summary>"
+              }
+            ],
+            "timestamp": 1767225617000
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "toolCall",
+                "id": "fixture-compact-call",
+                "name": "grep",
+                "arguments": {
+                  "pattern": "RECEIPT"
+                }
+              }
+            ],
+            "timestamp": 1767225608000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "local-qwen4",
+            "thinkingLevel": "high",
+            "usage": {
+              "input": 20,
+              "output": 5,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 25,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "stopReason": "toolUse"
+          },
+          {
+            "role": "toolResult",
+            "content": [
+              {
+                "type": "text",
+                "text": "Newest retained result: FIXTURE-COMPACTION-42."
+              }
+            ],
+            "timestamp": 1767225609000,
+            "toolCallId": "fixture-compact-call",
+            "toolName": "grep",
+            "isError": false
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Resume the pending fixture task."
+              }
+            ],
+            "timestamp": 1767225611000
+          },
+          {
+            "role": "user",
+            "content": "Continue after the first checkpoint.",
+            "timestamp": 1767225614000
+          }
+        ],
+        "current_system_message": {
+          "role": "system",
+          "content": "Initial compactable prompt.\n\nAn appended instruction.\n\nA post-compaction instruction.",
+          "sections": {
+            "cwd": "/synthetic/worktrees/compacted",
+            "skills": "fixture-skill metadata",
+            "task": "Complete the fixture.",
+            "preamble": "Reintroduced section at the end."
+          },
+          "toolsAdded": [
+            {
+              "name": "grep",
+              "description": "Search a synthetic fixture file.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "pattern": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "pattern"
+                ]
+              }
+            },
+            {
+              "name": "read",
+              "description": "Updated read declaration after compaction.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path"
+                ]
+              }
+            }
+          ],
+          "timestamp": 1767225617000
+        },
+        "current_system_prompt": "Initial compactable prompt.\n\nAn appended instruction.\n\nA post-compaction instruction.\n\n/synthetic/worktrees/compacted\n\nfixture-skill metadata\n\nComplete the fixture.\n\nReintroduced section at the end.",
+        "current_tools": [
+          {
+            "name": "grep",
+            "description": "Search a synthetic fixture file.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "pattern": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "pattern"
+              ]
+            }
+          },
+          {
+            "name": "read",
+            "description": "Updated read declaration after compaction.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "self-id-retains-none",
+      "leaf": {
+        "mode": "explicit",
+        "entry_id": "00000012"
+      },
+      "expected": {
+        "selected_entry_ids": [
+          "00000012"
+        ],
+        "source_message_counts": [
+          {
+            "entry_id": "00000012",
+            "count": 2
+          }
+        ],
+        "thinking_level": "high",
+        "model": {
+          "provider": "omlx",
+          "modelId": "local-qwen4"
+        },
+        "runtime_messages": [
+          {
+            "role": "system",
+            "content": "Initial compactable prompt.\n\nAn appended instruction.\n\nA post-compaction instruction.",
+            "sections": {
+              "cwd": "/synthetic/worktrees/compacted",
+              "skills": "fixture-skill metadata",
+              "task": "Complete the fixture.",
+              "preamble": "Reintroduced section at the end."
+            },
+            "toolsAdded": [
+              {
+                "name": "grep",
+                "description": "Search a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "pattern": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "pattern"
+                  ]
+                }
+              },
+              {
+                "name": "read",
+                "description": "Updated read declaration after compaction.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path"
+                  ]
+                }
+              }
+            ],
+            "timestamp": 1767225618000
+          },
+          {
+            "role": "compactionSummary",
+            "summary": "Complete handoff: fixture receipt is FIXTURE-COMPACTION-42.",
+            "tokensBefore": 983040,
+            "timestamp": 1767225618000
+          }
+        ],
+        "llm_messages": [
+          {
+            "role": "system",
+            "content": "Initial compactable prompt.\n\nAn appended instruction.\n\nA post-compaction instruction.",
+            "sections": {
+              "cwd": "/synthetic/worktrees/compacted",
+              "skills": "fixture-skill metadata",
+              "task": "Complete the fixture.",
+              "preamble": "Reintroduced section at the end."
+            },
+            "toolsAdded": [
+              {
+                "name": "grep",
+                "description": "Search a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "pattern": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "pattern"
+                  ]
+                }
+              },
+              {
+                "name": "read",
+                "description": "Updated read declaration after compaction.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path"
+                  ]
+                }
+              }
+            ],
+            "timestamp": 1767225618000
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "The conversation history before this point was compacted into the following summary:\n\n<summary>\nComplete handoff: fixture receipt is FIXTURE-COMPACTION-42.\n</summary>"
+              }
+            ],
+            "timestamp": 1767225618000
+          }
+        ],
+        "collapsed_system_messages": [
+          {
+            "role": "system",
+            "content": "Initial compactable prompt.\n\nAn appended instruction.\n\nA post-compaction instruction.",
+            "sections": {
+              "cwd": "/synthetic/worktrees/compacted",
+              "skills": "fixture-skill metadata",
+              "task": "Complete the fixture.",
+              "preamble": "Reintroduced section at the end."
+            },
+            "toolsAdded": [
+              {
+                "name": "grep",
+                "description": "Search a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "pattern": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "pattern"
+                  ]
+                }
+              },
+              {
+                "name": "read",
+                "description": "Updated read declaration after compaction.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path"
+                  ]
+                }
+              }
+            ],
+            "timestamp": 1767225618000
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "The conversation history before this point was compacted into the following summary:\n\n<summary>\nComplete handoff: fixture receipt is FIXTURE-COMPACTION-42.\n</summary>"
+              }
+            ],
+            "timestamp": 1767225618000
+          }
+        ],
+        "current_system_message": {
+          "role": "system",
+          "content": "Initial compactable prompt.\n\nAn appended instruction.\n\nA post-compaction instruction.",
+          "sections": {
+            "cwd": "/synthetic/worktrees/compacted",
+            "skills": "fixture-skill metadata",
+            "task": "Complete the fixture.",
+            "preamble": "Reintroduced section at the end."
+          },
+          "toolsAdded": [
+            {
+              "name": "grep",
+              "description": "Search a synthetic fixture file.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "pattern": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "pattern"
+                ]
+              }
+            },
+            {
+              "name": "read",
+              "description": "Updated read declaration after compaction.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path"
+                ]
+              }
+            }
+          ],
+          "timestamp": 1767225618000
+        },
+        "current_system_prompt": "Initial compactable prompt.\n\nAn appended instruction.\n\nA post-compaction instruction.\n\n/synthetic/worktrees/compacted\n\nfixture-skill metadata\n\nComplete the fixture.\n\nReintroduced section at the end.",
+        "current_tools": [
+          {
+            "name": "grep",
+            "description": "Search a synthetic fixture file.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "pattern": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "pattern"
+              ]
+            }
+          },
+          {
+            "name": "read",
+            "description": "Updated read declaration after compaction.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "reopen-after-retain-none",
+      "leaf": {
+        "mode": "last_serialized_entry"
+      },
+      "expected": {
+        "selected_entry_ids": [
+          "00000012",
+          "00000013",
+          "00000014"
+        ],
+        "source_message_counts": [
+          {
+            "entry_id": "00000012",
+            "count": 2
+          },
+          {
+            "entry_id": "00000013",
+            "count": 1
+          },
+          {
+            "entry_id": "00000014",
+            "count": 0
+          }
+        ],
+        "thinking_level": "high",
+        "model": {
+          "provider": "omlx",
+          "modelId": "local-qwen4"
+        },
+        "runtime_messages": [
+          {
+            "role": "system",
+            "content": "Initial compactable prompt.\n\nAn appended instruction.\n\nA post-compaction instruction.",
+            "sections": {
+              "cwd": "/synthetic/worktrees/compacted",
+              "skills": "fixture-skill metadata",
+              "task": "Complete the fixture.",
+              "preamble": "Reintroduced section at the end."
+            },
+            "toolsAdded": [
+              {
+                "name": "grep",
+                "description": "Search a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "pattern": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "pattern"
+                  ]
+                }
+              },
+              {
+                "name": "read",
+                "description": "Updated read declaration after compaction.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path"
+                  ]
+                }
+              }
+            ],
+            "timestamp": 1767225618000
+          },
+          {
+            "role": "compactionSummary",
+            "summary": "Complete handoff: fixture receipt is FIXTURE-COMPACTION-42.",
+            "tokensBefore": 983040,
+            "timestamp": 1767225618000
+          },
+          {
+            "role": "user",
+            "content": "Proceed solely from the complete handoff.",
+            "timestamp": 1767225619000
+          }
+        ],
+        "llm_messages": [
+          {
+            "role": "system",
+            "content": "Initial compactable prompt.\n\nAn appended instruction.\n\nA post-compaction instruction.",
+            "sections": {
+              "cwd": "/synthetic/worktrees/compacted",
+              "skills": "fixture-skill metadata",
+              "task": "Complete the fixture.",
+              "preamble": "Reintroduced section at the end."
+            },
+            "toolsAdded": [
+              {
+                "name": "grep",
+                "description": "Search a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "pattern": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "pattern"
+                  ]
+                }
+              },
+              {
+                "name": "read",
+                "description": "Updated read declaration after compaction.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path"
+                  ]
+                }
+              }
+            ],
+            "timestamp": 1767225618000
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "The conversation history before this point was compacted into the following summary:\n\n<summary>\nComplete handoff: fixture receipt is FIXTURE-COMPACTION-42.\n</summary>"
+              }
+            ],
+            "timestamp": 1767225618000
+          },
+          {
+            "role": "user",
+            "content": "Proceed solely from the complete handoff.",
+            "timestamp": 1767225619000
+          }
+        ],
+        "collapsed_system_messages": [
+          {
+            "role": "system",
+            "content": "Initial compactable prompt.\n\nAn appended instruction.\n\nA post-compaction instruction.",
+            "sections": {
+              "cwd": "/synthetic/worktrees/compacted",
+              "skills": "fixture-skill metadata",
+              "task": "Complete the fixture.",
+              "preamble": "Reintroduced section at the end."
+            },
+            "toolsAdded": [
+              {
+                "name": "grep",
+                "description": "Search a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "pattern": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "pattern"
+                  ]
+                }
+              },
+              {
+                "name": "read",
+                "description": "Updated read declaration after compaction.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path"
+                  ]
+                }
+              }
+            ],
+            "timestamp": 1767225618000
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "The conversation history before this point was compacted into the following summary:\n\n<summary>\nComplete handoff: fixture receipt is FIXTURE-COMPACTION-42.\n</summary>"
+              }
+            ],
+            "timestamp": 1767225618000
+          },
+          {
+            "role": "user",
+            "content": "Proceed solely from the complete handoff.",
+            "timestamp": 1767225619000
+          }
+        ],
+        "current_system_message": {
+          "role": "system",
+          "content": "Initial compactable prompt.\n\nAn appended instruction.\n\nA post-compaction instruction.",
+          "sections": {
+            "cwd": "/synthetic/worktrees/compacted",
+            "skills": "fixture-skill metadata",
+            "task": "Complete the fixture.",
+            "preamble": "Reintroduced section at the end."
+          },
+          "toolsAdded": [
+            {
+              "name": "grep",
+              "description": "Search a synthetic fixture file.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "pattern": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "pattern"
+                ]
+              }
+            },
+            {
+              "name": "read",
+              "description": "Updated read declaration after compaction.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path"
+                ]
+              }
+            }
+          ],
+          "timestamp": 1767225618000
+        },
+        "current_system_prompt": "Initial compactable prompt.\n\nAn appended instruction.\n\nA post-compaction instruction.\n\n/synthetic/worktrees/compacted\n\nfixture-skill metadata\n\nComplete the fixture.\n\nReintroduced section at the end.",
+        "current_tools": [
+          {
+            "name": "grep",
+            "description": "Search a synthetic fixture file.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "pattern": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "pattern"
+              ]
+            }
+          },
+          {
+            "name": "read",
+            "description": "Updated read declaration after compaction.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

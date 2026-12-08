@@ -1,0 +1,186 @@
+use crate::{Result, StoreError};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use std::path::Path;
+
+pub const SCHEMA_VERSION: u32 = 1;
+const APPLICATION_ID: u32 = 0x5354_5250;
+const FORMAT: &str = "strapon-sqlite-journal";
+
+/// Read-only preflight deliberately precedes chmod, WAL setup, and schema writes.
+pub fn preflight(path: &Path) -> Result<()> {
+    let connection = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    validate(&connection)
+}
+
+pub fn validate(connection: &Connection) -> Result<()> {
+    let application_id: u32 =
+        connection.pragma_query_value(None, "application_id", |r| r.get(0))?;
+    if application_id != APPLICATION_ID {
+        return Err(StoreError::ForeignDatabase);
+    }
+    let version: u32 = connection.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version != SCHEMA_VERSION {
+        return Err(StoreError::UnsupportedSchema {
+            found: version,
+            supported: SCHEMA_VERSION,
+        });
+    }
+    let marker: Option<String> = connection
+        .query_row(
+            "SELECT value FROM strapon_meta WHERE key = 'format'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|_| StoreError::ForeignDatabase)?;
+    if marker.as_deref() != Some(FORMAT) {
+        return Err(StoreError::ForeignDatabase);
+    }
+    Ok(())
+}
+
+pub fn initialize(connection: &mut Connection) -> Result<()> {
+    connection.set_limit(
+        rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH,
+        (crate::MAX_RECORD_BYTES * 2) as i32,
+    )?;
+    connection.busy_timeout(std::time::Duration::from_secs(5))?;
+    connection.pragma_update(None, "foreign_keys", true)?;
+    connection.pragma_update(None, "synchronous", "FULL")?;
+    let _: String = connection.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
+    connection.pragma_update(None, "journal_mode", "WAL")?;
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let application_id: u32 = tx.pragma_query_value(None, "application_id", |r| r.get(0))?;
+    let table_count: i64 = tx.query_row(
+        "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+        [],
+        |r| r.get(0),
+    )?;
+    if application_id == 0 && table_count == 0 {
+        let version: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version != 0 {
+            return Err(StoreError::ForeignDatabase);
+        }
+        tx.execute_batch(SCHEMA)?;
+        tx.execute(
+            "INSERT INTO strapon_meta(key, value) VALUES ('format', ?1)",
+            [FORMAT],
+        )?;
+        tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    } else {
+        validate(&tx)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+const SCHEMA: &str = r#"
+CREATE TABLE strapon_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+CREATE TABLE sessions (
+    id TEXT PRIMARY KEY,
+    root_id TEXT NOT NULL REFERENCES sessions(id) DEFERRABLE INITIALLY DEFERRED,
+    parent_id TEXT REFERENCES sessions(id),
+    active_branch TEXT NOT NULL,
+    metadata_revision INTEGER NOT NULL CHECK(metadata_revision >= 0),
+    updated_at INTEGER NOT NULL CHECK(updated_at >= 0),
+    archived INTEGER NOT NULL CHECK(archived IN (0,1)),
+    record TEXT NOT NULL CHECK(json_valid(record)),
+    FOREIGN KEY(active_branch, id) REFERENCES branches(id, session_id) DEFERRABLE INITIALLY DEFERRED
+) STRICT;
+CREATE INDEX sessions_recent ON sessions(archived, updated_at DESC, id DESC);
+CREATE INDEX sessions_root ON sessions(root_id, parent_id);
+CREATE TABLE branches (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    head TEXT,
+    context_revision INTEGER NOT NULL CHECK(context_revision >= 0),
+    record TEXT NOT NULL CHECK(json_valid(record)),
+    UNIQUE(id, session_id),
+    FOREIGN KEY(head, session_id) REFERENCES nodes(id, session_id) DEFERRABLE INITIALLY DEFERRED
+) STRICT;
+CREATE TABLE nodes (
+    ordinal INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    branch_id TEXT NOT NULL,
+    parent_id TEXT,
+    record TEXT NOT NULL CHECK(json_valid(record)),
+    UNIQUE(id, session_id),
+    FOREIGN KEY(branch_id, session_id) REFERENCES branches(id, session_id),
+    FOREIGN KEY(parent_id, session_id) REFERENCES nodes(id, session_id)
+) STRICT;
+CREATE INDEX nodes_session ON nodes(session_id, ordinal);
+CREATE TRIGGER nodes_parent_exists BEFORE INSERT ON nodes
+WHEN NEW.parent_id IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM nodes WHERE id = NEW.parent_id AND session_id = NEW.session_id
+)
+BEGIN SELECT RAISE(ABORT, 'node parent must already exist in the same session'); END;
+CREATE TRIGGER nodes_no_update BEFORE UPDATE ON nodes
+BEGIN SELECT RAISE(ABORT, 'conversation nodes are immutable'); END;
+CREATE TRIGGER nodes_no_delete BEFORE DELETE ON nodes
+BEGIN SELECT RAISE(ABORT, 'conversation nodes are append-only'); END;
+CREATE TABLE events (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    version INTEGER NOT NULL,
+    recorded_at INTEGER NOT NULL CHECK(recorded_at >= 0),
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    event TEXT NOT NULL CHECK(json_valid(event))
+) STRICT;
+CREATE INDEX events_session ON events(session_id, sequence);
+CREATE TRIGGER events_no_update BEFORE UPDATE ON events
+BEGIN SELECT RAISE(ABORT, 'journal events are immutable'); END;
+CREATE TRIGGER events_no_delete BEFORE DELETE ON events
+BEGIN SELECT RAISE(ABORT, 'journal events are append-only'); END;
+CREATE TABLE commands (
+    id TEXT PRIMARY KEY,
+    request_hash TEXT NOT NULL,
+    outcome TEXT NOT NULL CHECK(json_valid(outcome))
+) STRICT;
+CREATE TABLE runs (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    branch_id TEXT NOT NULL,
+    epoch INTEGER NOT NULL CHECK(epoch > 0),
+    state TEXT NOT NULL CHECK(state IN ('running','waiting','paused','blocked','interrupted','completed','cancelled')),
+    record TEXT NOT NULL CHECK(json_valid(record)),
+    UNIQUE(id, session_id),
+    FOREIGN KEY(branch_id, session_id) REFERENCES branches(id, session_id)
+) STRICT;
+CREATE UNIQUE INDEX runs_one_live_session ON runs(session_id)
+WHERE state NOT IN ('completed','cancelled');
+CREATE TABLE tools (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    call_id TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('prepared','started','settled','outcome_unknown')),
+    record TEXT NOT NULL CHECK(json_valid(record)),
+    UNIQUE(run_id, call_id),
+    FOREIGN KEY(run_id, session_id) REFERENCES runs(id, session_id)
+) STRICT;
+CREATE INDEX tools_run_state ON tools(run_id, state);
+CREATE TABLE mailbox_cursors (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(id),
+    accepted INTEGER NOT NULL DEFAULT 0,
+    delivered INTEGER NOT NULL DEFAULT 0,
+    consumed INTEGER NOT NULL DEFAULT 0,
+    CHECK(0 <= consumed AND consumed <= delivered AND delivered <= accepted)
+) STRICT;
+CREATE TABLE mail (
+    id TEXT PRIMARY KEY,
+    recipient TEXT NOT NULL REFERENCES sessions(id),
+    sender TEXT NOT NULL REFERENCES sessions(id),
+    sequence INTEGER NOT NULL CHECK(sequence > 0),
+    reply_to TEXT REFERENCES mail(id),
+    record TEXT NOT NULL CHECK(json_valid(record)),
+    UNIQUE(recipient, sequence)
+) STRICT;
+CREATE TRIGGER mail_no_update BEFORE UPDATE ON mail
+BEGIN SELECT RAISE(ABORT, 'mail is immutable'); END;
+CREATE TRIGGER mail_no_delete BEFORE DELETE ON mail
+BEGIN SELECT RAISE(ABORT, 'mail is append-only'); END;
+"#;

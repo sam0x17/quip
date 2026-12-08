@@ -1,0 +1,128 @@
+use crate::*;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CommandRequest {
+    pub id: CommandId,
+    pub command: Command,
+}
+
+impl CommandRequest {
+    pub fn new(command: Command) -> Self {
+        Self {
+            id: CommandId::new(),
+            command,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum Command {
+    CreateSession {
+        id: SessionId,
+        branch_id: BranchId,
+        parent_id: Option<SessionId>,
+        cwd: String,
+        name: String,
+        environment: Option<EnvironmentId>,
+    },
+    RenameSession {
+        session_id: SessionId,
+        expected_revision: Revision,
+        name: String,
+    },
+    AppendNode {
+        session_id: SessionId,
+        branch_id: BranchId,
+        expected_revision: Revision,
+        id: NodeId,
+        payload: NodePayload,
+        /// Required for actor writes while a run owns this session.
+        lease: Option<RunLease>,
+        /// Must commit atomically with the node; never consume the current high-water mark implicitly.
+        consume_mail: Option<MailConsumption>,
+    },
+    ForkBranch {
+        session_id: SessionId,
+        id: BranchId,
+        from: Option<NodeId>,
+    },
+    SelectBranch {
+        session_id: SessionId,
+        expected_revision: Revision,
+        branch_id: BranchId,
+    },
+    BeginRun {
+        id: RunId,
+        session_id: SessionId,
+        branch_id: BranchId,
+    },
+    SetRunState {
+        lease: RunLease,
+        state: RunState,
+        reason: Option<String>,
+    },
+    /// Acquires a new fencing epoch for a paused/blocked/interrupted run.
+    ResumeRun { run_id: RunId, expected_epoch: u64 },
+    PrepareTool {
+        lease: RunLease,
+        id: ToolInvocationId,
+        call_id: String,
+        name: String,
+        arguments: Value,
+        effect: EffectKind,
+    },
+    StartTool {
+        lease: RunLease,
+        id: ToolInvocationId,
+    },
+    BindToolProcess {
+        lease: RunLease,
+        id: ToolInvocationId,
+        process: ProcessIdentity,
+    },
+    SettleTool {
+        lease: RunLease,
+        id: ToolInvocationId,
+        outcome: ToolOutcome,
+    },
+    /// Restricted to explicit user recovery by the runtime; never exposed as an agent tool.
+    ReconcileTool {
+        id: ToolInvocationId,
+        outcome: ToolOutcome,
+    },
+    SendMail {
+        mail: AgentMail,
+        #[serde(default)]
+        lease: Option<RunLease>,
+    },
+    MarkMailDelivered {
+        session_id: SessionId,
+        through: MailSequence,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CommandOutcome {
+    pub command_id: CommandId,
+    pub first_event: EventSequence,
+    pub last_event: EventSequence,
+    pub result: CommandResult,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum CommandResult {
+    Session(Session),
+    Branch(Branch),
+    Node {
+        node: ConversationNode,
+        branch: Branch,
+    },
+    Run(Run),
+    Tool(ToolInvocation),
+    Mail(MailItem),
+    Mailbox(MailboxCursor),
+}

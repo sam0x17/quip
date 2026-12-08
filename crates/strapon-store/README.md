@@ -1,0 +1,71 @@
+# strapon-store
+
+The SQLite journal for [strapon](https://github.com/sam0x17/strapon). It stores
+sessions, immutable conversation trees, run ownership, tool outcomes, and mail
+between sessions. Publication is disabled while the workspace is under development.
+
+`Store` is synchronous. The runtime owns it on a blocking worker and acquires the
+daemon directory lock before opening the database or recovering interrupted runs.
+The store does not launch models, tools, or background agents.
+
+Every successful command commits its projections, audit events, and receipt in
+one `BEGIN IMMEDIATE` transaction. Repeating a command ID with the same body
+returns its saved result before checking current revisions or leases. Reusing that
+ID with a different body fails. JSON object key order does not affect this check;
+array order does. Failed commands roll back and leave no receipt.
+
+A saved receipt acknowledges past work. It does not authorize a runtime to launch
+a tool again. Publish wake notifications only after a successful commit.
+
+The store enforces these boundaries:
+
+- Session metadata revisions, branch context revisions, audit event sequences,
+  and recipient mail sequences advance independently.
+- Conversation nodes and audit events are append-only. Branch selection and forks
+  preserve existing paths. Context edits must target conversational nodes on the
+  current path; compaction records require the expected context revision.
+- Each session has at most one nonterminal run, including paused and blocked runs.
+  Actor writes require its current epoch and selected branch. Interrupting or
+  resuming a run fences old workers by changing the epoch.
+- Tool dispatch is recorded as `Started` before launching a process. Recovery
+  marks these invocations `OutcomeUnknown`, including invocations with no process
+  identity yet. `Prepared` invocations remain prepared. Unknown outcomes prevent
+  a session from resuming or starting a replacement run until reconciled.
+- Mail stays within one root session tree. Acceptance, delivery, and consumption
+  use separate cursors. A node append can consume an explicit captured prefix
+  atomically, leaving later arrivals unread. Duplicate mail IDs preserve the
+  accepted sequence when their contents match.
+
+The caller must restrict tool reconciliation to explicit recovery decisions.
+Pausing a run interrupts execution and marks started tools unknown; a future goal
+pause that lets a tool group finish must use separate goal state.
+
+On disk, schema version 1 uses WAL, `synchronous=FULL`, foreign keys, and format
+markers. Existing nonempty files are checked read-only before configuration
+changes. Foreign and unsupported schema versions are rejected. On Unix, database
+files use mode `0600`, newly created directories use `0700`, and database symlinks
+or files owned by another user are rejected. Existing parent directories remain
+the runtime's responsibility.
+
+Queries accept at most `MAX_QUERY_ITEMS` items. Serialized records are limited to
+1 MiB and returned pages to approximately 2 MiB of serialized payload. A byte
+limit can shorten a page. Continue branch history from the last returned node
+(newest first, exclusive cursor), and events or mail from the last returned
+sequence. `list_sessions` currently returns a bounded recent window without a
+pagination cursor.
+
+Blob references can be recorded, but blob byte storage is not implemented here.
+Importing existing chats, projecting model context, and managing goal state also
+remain outside this crate's current scope.
+
+Run the focused checks with:
+
+```sh
+cargo test -p strapon-store
+cargo clippy -p strapon-store --all-targets -- -D warnings
+```
+
+The integration tests cover transactional rollback after injected failure, CAS
+races between connections, receipt replay, branch history, lease fencing, recovery
+of uncertain tool outcomes, mail consumption, query size limits, and refusal to
+modify foreign or newer databases.

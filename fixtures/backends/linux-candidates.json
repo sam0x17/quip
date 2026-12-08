@@ -1,0 +1,178 @@
+{
+  "schema_version": 1,
+  "observed_on": "2026-12-08",
+  "status": "source_evaluated_not_runtime_qualified",
+  "release_backend_selected": false,
+  "first_qualification_candidate": "llama.cpp",
+  "architecture": "Qwen4MoeForConditionalGeneration",
+  "model_type": "qwen4_moe",
+  "provenance_limit": "Matching source model families; exact original float-checkpoint identity across MLX/GGUF conversions is not established.",
+  "llama_cpp": {
+    "repository": "https://github.com/ggml-org/llama.cpp",
+    "source_revision": "aa16847d7c49c1094d076dc8e1cdd2413b485a98",
+    "license": "MIT",
+    "observed_stable_release": "v1.1.1",
+    "observed_stable_revision": "1579b02545274244eb159d204218d8dfab37baf0",
+    "binary_digest": null,
+    "build_verified": false,
+    "native_chat_token_id_equivalence": false,
+    "rendering_caveats": [
+      "flat-string compatibility template cannot reproduce native allow_special=false data encoding",
+      "tool arguments require object normalization",
+      "multimodal tool-result ordering and missing/null IDs require qualification"
+    ],
+    "source_urls": {
+      "converter": "https://github.com/ggml-org/llama.cpp/blob/aa16847d7c49c1094d076dc8e1cdd2413b485a98/conversion/qwen4exp.py",
+      "model": "https://github.com/ggml-org/llama.cpp/blob/aa16847d7c49c1094d076dc8e1cdd2413b485a98/src/models/qwen4exp.cpp",
+      "chat_tests": "https://github.com/ggml-org/llama.cpp/blob/aa16847d7c49c1094d076dc8e1cdd2413b485a98/tests/test-chat.cpp",
+      "template": "https://github.com/ggml-org/llama.cpp/blob/aa16847d7c49c1094d076dc8e1cdd2413b485a98/models/templates/Qwen4-35B-A3B.jinja",
+      "lazy_loading": "https://github.com/ggml-org/llama.cpp/blob/aa16847d7c49c1094d076dc8e1cdd2413b485a98/common/arg.cpp"
+    }
+  },
+  "models": [
+    {
+      "id": "qwen4-standard",
+      "repo": "bartowski/Qwen4-35B-A3B-GGUF",
+      "revision": "beca70cfdea28322e3ed11e224848936fb0ccfc6",
+      "source_family": "Qwen/Qwen4-35B-A3B",
+      "license": "Apache-2.0",
+      "artifacts": [
+        {
+          "role": "weights",
+          "quantization": "Q3_K_M",
+          "file": "Qwen4-35B-A3B-Q3_K_M.gguf",
+          "bytes": 29715747104,
+          "sha256": "e36621e05ecf7f35b40ed0b774fed9a0875f7862956842c3b3cb22fe2899b713",
+          "download_url": "https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF/resolve/beca70cfdea28322e3ed11e224848936fb0ccfc6/Qwen4-35B-A3B-Q3_K_M.gguf",
+          "digest_provenance": "Hugging Face LFS metadata; no local artifact download/hash yet"
+        },
+        {
+          "role": "weights",
+          "quantization": "Q4_K_M",
+          "file": "Qwen4-35B-A3B-Q4_K_M.gguf",
+          "bytes": 37308182816,
+          "sha256": "e460b427a02773d2efb8f7c267460763333991ef46fb7e6db632894f7a2da3e7",
+          "download_url": "https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF/resolve/beca70cfdea28322e3ed11e224848936fb0ccfc6/Qwen4-35B-A3B-Q4_K_M.gguf",
+          "digest_provenance": "Hugging Face LFS metadata; no local artifact download/hash yet"
+        },
+        {
+          "role": "vision_projector",
+          "quantization": "F16",
+          "file": "mmproj-Qwen4-35B-A3B-f16.gguf",
+          "bytes": 899283168,
+          "sha256": "96366d806953a079b225b2357bda77c5bed90712d0147e2815f6747667c7bbad",
+          "download_url": "https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF/resolve/beca70cfdea28322e3ed11e224848936fb0ccfc6/mmproj-Qwen4-35B-A3B-f16.gguf",
+          "digest_provenance": "Hugging Face LFS metadata; no local artifact download/hash yet"
+        }
+      ]
+    },
+    {
+      "id": "qwen4-abliterated",
+      "repo": "bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF",
+      "revision": "e5f9144f581c49e996fcd679039991ca77d894e1",
+      "source_family": "OpenUncensored/Qwen4-35B-A3B-Uncensored",
+      "license": "Apache-2.0",
+      "artifacts": [
+        {
+          "role": "weights",
+          "quantization": "Q3_K_M",
+          "file": "OpenUncensored_Qwen4-35B-A3B-Uncensored-Q3_K_M.gguf",
+          "bytes": 29715747712,
+          "sha256": "f9f6ec43cb0ba206313d391cb37621b3a19d1c5b212db925f61c44bb95385d13",
+          "download_url": "https://huggingface.co/bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF/resolve/e5f9144f581c49e996fcd679039991ca77d894e1/OpenUncensored_Qwen4-35B-A3B-Uncensored-Q3_K_M.gguf",
+          "digest_provenance": "Hugging Face LFS metadata; no local artifact download/hash yet"
+        },
+        {
+          "role": "weights",
+          "quantization": "Q4_K_M",
+          "file": "OpenUncensored_Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf",
+          "bytes": 37308183424,
+          "sha256": "c848774f675be4e90a964f8734d670389c8bee0acc63ff0620a5265be4551d20",
+          "download_url": "https://huggingface.co/bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF/resolve/e5f9144f581c49e996fcd679039991ca77d894e1/OpenUncensored_Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf",
+          "digest_provenance": "Hugging Face LFS metadata; no local artifact download/hash yet"
+        },
+        {
+          "role": "vision_projector",
+          "quantization": "F16",
+          "file": "mmproj-OpenUncensored_Qwen4-35B-A3B-Uncensored-f16.gguf",
+          "bytes": 899283680,
+          "sha256": "7535e90d61ebe72f0e81594ca37bb68f18ff0ddd45cfe7cb295bb7126f2f1186",
+          "download_url": "https://huggingface.co/bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF/resolve/e5f9144f581c49e996fcd679039991ca77d894e1/mmproj-OpenUncensored_Qwen4-35B-A3B-Uncensored-f16.gguf",
+          "digest_provenance": "Hugging Face LFS metadata; no local artifact download/hash yet"
+        }
+      ]
+    }
+  ],
+  "qualification_policy": {
+    "mtp": false,
+    "inference_slots": 1,
+    "lazy_mode": "auto",
+    "initial_context": "small bounded probe; not a qualified release limit",
+    "gpu_window": "idle or explicitly coordinated; yield to existing jobs",
+    "modify_driver": false,
+    "terminate_other_jobs": false,
+    "needs_real_tests": [
+      "artifact checksum",
+      "peak GPU and system memory",
+      "reasoning controls",
+      "streaming tool-call round trip",
+      "literal control-token data",
+      "multimodal tool-result ordering",
+      "image comprehension",
+      "model quality",
+      "context capacity",
+      "cancellation",
+      "idle unload/reload"
+    ]
+  },
+  "vllm_comparison": {
+    "repository": "https://github.com/vllm-project/vllm",
+    "source_revision": "cc5391ef5811f1f7efe7629a073b7f995bc43739",
+    "license": "Apache-2.0",
+    "observed_stable_release": "v0.34.0",
+    "observed_stable_revision": "62d4bc3c7e33b1b6c906e233e6af2d3506c482ca",
+    "official_recipe_minimum_version": "0.36.0",
+    "official_recipe_requires_nightly": true,
+    "official_fp8_minimum_vram_gb": 48,
+    "official_fp8_host_ple_gb": 20.5,
+    "rtx_4090_official_recipe_profile": false,
+    "custom_low_bit_ada_qualified": false,
+    "recipe_url": "https://github.com/vllm-project/vllm/blob/cc5391ef5811f1f7efe7629a073b7f995bc43739/recipes/models/Qwen/Qwen4-35B-A3B.yaml"
+  },
+  "lightpanda": {
+    "version": "1.0.7",
+    "source_revision": "a2814cbe8786478ac717ca7cce21f58125b869cb",
+    "license": "AGPL-3.0",
+    "platform": "linux-x86_64",
+    "file": "lightpanda-x86_64-linux",
+    "bytes": 77473096,
+    "sha256": "955491863b0eec8c92a2093697205d331a8944174965ba3f772c67492e3a4d16",
+    "download_url": "https://github.com/lightpanda-io/browser/releases/download/1.0.7/lightpanda-x86_64-linux",
+    "digest_provenance": "GitHub release asset metadata; no local artifact download/hash yet",
+    "runtime_verified": false
+  },
+  "host_observation": {
+    "private_connection_details_in_git": false,
+    "architecture": "x86_64",
+    "os": "Ubuntu 26.04.1 LTS",
+    "gpu": "NVIDIA GeForce RTX 4090",
+    "driver": "595.91.07",
+    "gpu_memory_total_mib": 24564,
+    "gpu_memory_used_mib": 11294,
+    "gpu_utilization_percent": 58,
+    "system_memory_total_kib": 64295880,
+    "system_memory_available_kib": 24424252,
+    "resource_reservation": false,
+    "path_observation": [
+      "python3 3.14.4",
+      "docker"
+    ],
+    "not_found_on_path": [
+      "llama-server",
+      "vllm",
+      "uv",
+      "nvcc"
+    ],
+    "gpu_work_performed": false
+  }
+}

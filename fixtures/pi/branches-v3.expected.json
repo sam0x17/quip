@@ -1,0 +1,4020 @@
+{
+  "fixture_format": 1,
+  "source": "branches-v3.input.jsonl",
+  "description": "Branch-local context and settings, global names/labels, images, hidden context, tool edits, provider replay, and shell inclusion.",
+  "aliases": {
+    "system": "00000001",
+    "model": "00000002",
+    "thinking": "00000003",
+    "user": "00000004",
+    "tool_call": "00000005",
+    "tool_result": "00000006",
+    "metadata": "00000007",
+    "hidden": "00000008",
+    "usage": "00000009",
+    "name_initial": "0000000a",
+    "label_initial": "0000000b",
+    "a_system": "0000000c",
+    "a_thinking": "0000000d",
+    "a_selected_model": "0000000e",
+    "a_answer": "0000000f",
+    "a_edit_result": "00000010",
+    "a_omit_user": "00000011",
+    "a_edit_latest": "00000012",
+    "a_user": "00000013",
+    "a_label": "00000014",
+    "a_name": "00000015",
+    "b_summary": "00000016",
+    "b_user": "00000017",
+    "b_shell": "00000018",
+    "b_shell_excluded": "00000019",
+    "b_answer": "0000001a",
+    "b_name": "0000001b",
+    "b_label_clear": "0000001c"
+  },
+  "global_metadata": {
+    "header": {
+      "type": "session",
+      "version": 3,
+      "id": "fixture-branches-v3",
+      "timestamp": "2026-01-01T00:00:00.000Z",
+      "cwd": "/synthetic/projects/Café 日本語"
+    },
+    "reopened_leaf_id": "0000001c",
+    "session_name": "Latest global fixture title",
+    "tree": [
+      {
+        "entry_id": "00000001",
+        "children": [
+          {
+            "entry_id": "00000002",
+            "children": [
+              {
+                "entry_id": "00000003",
+                "children": [
+                  {
+                    "entry_id": "00000004",
+                    "children": [
+                      {
+                        "entry_id": "00000005",
+                        "children": [
+                          {
+                            "entry_id": "00000006",
+                            "children": [
+                              {
+                                "entry_id": "00000007",
+                                "children": [
+                                  {
+                                    "entry_id": "00000008",
+                                    "children": [
+                                      {
+                                        "entry_id": "00000009",
+                                        "children": [
+                                          {
+                                            "entry_id": "0000000a",
+                                            "children": [
+                                              {
+                                                "entry_id": "0000000b",
+                                                "children": [
+                                                  {
+                                                    "entry_id": "0000000c",
+                                                    "children": [
+                                                      {
+                                                        "entry_id": "0000000d",
+                                                        "children": [
+                                                          {
+                                                            "entry_id": "0000000e",
+                                                            "children": [
+                                                              {
+                                                                "entry_id": "0000000f",
+                                                                "children": [
+                                                                  {
+                                                                    "entry_id": "00000010",
+                                                                    "children": [
+                                                                      {
+                                                                        "entry_id": "00000011",
+                                                                        "children": [
+                                                                          {
+                                                                            "entry_id": "00000012",
+                                                                            "children": [
+                                                                              {
+                                                                                "entry_id": "00000013",
+                                                                                "children": [
+                                                                                  {
+                                                                                    "entry_id": "00000014",
+                                                                                    "children": [
+                                                                                      {
+                                                                                        "entry_id": "00000015",
+                                                                                        "children": []
+                                                                                      }
+                                                                                    ]
+                                                                                  }
+                                                                                ]
+                                                                              }
+                                                                            ]
+                                                                          }
+                                                                        ]
+                                                                      }
+                                                                    ]
+                                                                  }
+                                                                ]
+                                                              }
+                                                            ]
+                                                          }
+                                                        ]
+                                                      }
+                                                    ]
+                                                  },
+                                                  {
+                                                    "entry_id": "00000016",
+                                                    "children": [
+                                                      {
+                                                        "entry_id": "00000017",
+                                                        "children": [
+                                                          {
+                                                            "entry_id": "00000018",
+                                                            "children": [
+                                                              {
+                                                                "entry_id": "00000019",
+                                                                "children": [
+                                                                  {
+                                                                    "entry_id": "0000001a",
+                                                                    "children": [
+                                                                      {
+                                                                        "entry_id": "0000001b",
+                                                                        "children": [
+                                                                          {
+                                                                            "entry_id": "0000001c",
+                                                                            "children": []
+                                                                          }
+                                                                        ]
+                                                                      }
+                                                                    ]
+                                                                  }
+                                                                ]
+                                                              }
+                                                            ]
+                                                          }
+                                                        ]
+                                                      }
+                                                    ]
+                                                  }
+                                                ]
+                                              }
+                                            ]
+                                          }
+                                        ]
+                                      }
+                                    ]
+                                  }
+                                ]
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "cases": [
+    {
+      "name": "before-branch-a-edits",
+      "leaf": {
+        "mode": "explicit",
+        "entry_id": "0000000f"
+      },
+      "expected": {
+        "selected_entry_ids": [
+          "00000001",
+          "00000002",
+          "00000003",
+          "00000004",
+          "00000005",
+          "00000006",
+          "00000007",
+          "00000008",
+          "00000009",
+          "0000000a",
+          "0000000b",
+          "0000000c",
+          "0000000d",
+          "0000000e",
+          "0000000f"
+        ],
+        "source_message_counts": [
+          {
+            "entry_id": "00000001",
+            "count": 1
+          },
+          {
+            "entry_id": "00000002",
+            "count": 0
+          },
+          {
+            "entry_id": "00000003",
+            "count": 0
+          },
+          {
+            "entry_id": "00000004",
+            "count": 1
+          },
+          {
+            "entry_id": "00000005",
+            "count": 1
+          },
+          {
+            "entry_id": "00000006",
+            "count": 1
+          },
+          {
+            "entry_id": "00000007",
+            "count": 0
+          },
+          {
+            "entry_id": "00000008",
+            "count": 1
+          },
+          {
+            "entry_id": "00000009",
+            "count": 0
+          },
+          {
+            "entry_id": "0000000a",
+            "count": 0
+          },
+          {
+            "entry_id": "0000000b",
+            "count": 0
+          },
+          {
+            "entry_id": "0000000c",
+            "count": 1
+          },
+          {
+            "entry_id": "0000000d",
+            "count": 0
+          },
+          {
+            "entry_id": "0000000e",
+            "count": 0
+          },
+          {
+            "entry_id": "0000000f",
+            "count": 1
+          }
+        ],
+        "thinking_level": "low",
+        "model": {
+          "provider": "omlx",
+          "modelId": "actual-assistant-model-alias"
+        },
+        "runtime_messages": [
+          {
+            "role": "system",
+            "content": "Base fixture instructions.",
+            "timestamp": 1767225601000,
+            "sections": {
+              "preamble": "Work only with synthetic data.",
+              "cwd": "/synthetic/projects/Café 日本語",
+              "obsolete": "Remove this section later."
+            },
+            "toolsAdded": [
+              {
+                "name": "read",
+                "description": "Read a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path"
+                  ]
+                }
+              },
+              {
+                "name": "write",
+                "description": "Write a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    },
+                    "content": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "content"
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Inspect the fixture image and notes. Receipt: FIXTURE-RECEIPT-17."
+              },
+              {
+                "type": "image",
+                "mimeType": "image/png",
+                "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+              }
+            ],
+            "timestamp": 1767225604000
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "thinking",
+                "thinking": "Read the fixture notes.",
+                "thinkingSignature": "opaque-fixture-signature"
+              },
+              {
+                "type": "toolCall",
+                "id": "fixture-call-1",
+                "name": "read",
+                "arguments": {
+                  "path": "Café/日本語.md"
+                },
+                "thoughtSignature": "opaque-tool-signature"
+              }
+            ],
+            "timestamp": 1767225605000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "local-qwen4",
+            "thinkingLevel": "high",
+            "usage": {
+              "input": 20,
+              "output": 5,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 25,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "stopReason": "toolUse"
+          },
+          {
+            "role": "toolResult",
+            "content": [
+              {
+                "type": "text",
+                "text": "Original fixture notes.\nReceipt: FIXTURE-RECEIPT-17."
+              }
+            ],
+            "timestamp": 1767225606000,
+            "toolCallId": "fixture-call-1",
+            "toolName": "read",
+            "isError": false,
+            "details": {
+              "lineCount": 2
+            },
+            "usage": {
+              "input": 2,
+              "output": 1,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 3,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            }
+          },
+          {
+            "role": "custom",
+            "customType": "local-compaction-continuation",
+            "content": "Continue using the fixture receipt and the tool result.",
+            "display": false,
+            "details": {
+              "doNotSendToModel": "custom detail fixture payload"
+            },
+            "timestamp": 1767225608000
+          },
+          {
+            "role": "system",
+            "content": "Branch A instructions.",
+            "timestamp": 1767225612000,
+            "sections": {
+              "cwd": "/synthetic/worktrees/branch-a",
+              "obsolete": null,
+              "skills": "A fixture skill is available."
+            },
+            "toolsRemoved": [
+              {
+                "name": "write"
+              }
+            ],
+            "toolsAdded": [
+              {
+                "name": "grep",
+                "description": "Search a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "pattern": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "pattern"
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "Branch A draft answer."
+              }
+            ],
+            "timestamp": 1767225615000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "actual-assistant-model-alias",
+            "thinkingLevel": "xhigh",
+            "usage": {
+              "input": 30,
+              "output": 12,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 42,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              },
+              "reasoning": 7
+            },
+            "stopReason": "stop",
+            "responseId": "fixture-response-a"
+          }
+        ],
+        "llm_messages": [
+          {
+            "role": "system",
+            "content": "Base fixture instructions.",
+            "timestamp": 1767225601000,
+            "sections": {
+              "preamble": "Work only with synthetic data.",
+              "cwd": "/synthetic/projects/Café 日本語",
+              "obsolete": "Remove this section later."
+            },
+            "toolsAdded": [
+              {
+                "name": "read",
+                "description": "Read a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path"
+                  ]
+                }
+              },
+              {
+                "name": "write",
+                "description": "Write a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    },
+                    "content": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "content"
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Inspect the fixture image and notes. Receipt: FIXTURE-RECEIPT-17."
+              },
+              {
+                "type": "image",
+                "mimeType": "image/png",
+                "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+              }
+            ],
+            "timestamp": 1767225604000
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "thinking",
+                "thinking": "Read the fixture notes.",
+                "thinkingSignature": "opaque-fixture-signature"
+              },
+              {
+                "type": "toolCall",
+                "id": "fixture-call-1",
+                "name": "read",
+                "arguments": {
+                  "path": "Café/日本語.md"
+                },
+                "thoughtSignature": "opaque-tool-signature"
+              }
+            ],
+            "timestamp": 1767225605000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "local-qwen4",
+            "thinkingLevel": "high",
+            "usage": {
+              "input": 20,
+              "output": 5,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 25,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "stopReason": "toolUse"
+          },
+          {
+            "role": "toolResult",
+            "content": [
+              {
+                "type": "text",
+                "text": "Original fixture notes.\nReceipt: FIXTURE-RECEIPT-17."
+              }
+            ],
+            "timestamp": 1767225606000,
+            "toolCallId": "fixture-call-1",
+            "toolName": "read",
+            "isError": false,
+            "details": {
+              "lineCount": 2
+            },
+            "usage": {
+              "input": 2,
+              "output": 1,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 3,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            }
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Continue using the fixture receipt and the tool result."
+              }
+            ],
+            "timestamp": 1767225608000
+          },
+          {
+            "role": "system",
+            "content": "Branch A instructions.",
+            "timestamp": 1767225612000,
+            "sections": {
+              "cwd": "/synthetic/worktrees/branch-a",
+              "obsolete": null,
+              "skills": "A fixture skill is available."
+            },
+            "toolsRemoved": [
+              {
+                "name": "write"
+              }
+            ],
+            "toolsAdded": [
+              {
+                "name": "grep",
+                "description": "Search a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "pattern": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "pattern"
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "Branch A draft answer."
+              }
+            ],
+            "timestamp": 1767225615000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "actual-assistant-model-alias",
+            "thinkingLevel": "xhigh",
+            "usage": {
+              "input": 30,
+              "output": 12,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 42,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              },
+              "reasoning": 7
+            },
+            "stopReason": "stop",
+            "responseId": "fixture-response-a"
+          }
+        ],
+        "collapsed_system_messages": [
+          {
+            "role": "system",
+            "content": "Base fixture instructions.\n\nBranch A instructions.",
+            "sections": {
+              "preamble": "Work only with synthetic data.",
+              "cwd": "/synthetic/worktrees/branch-a",
+              "skills": "A fixture skill is available."
+            },
+            "toolsAdded": [
+              {
+                "name": "read",
+                "description": "Read a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path"
+                  ]
+                }
+              },
+              {
+                "name": "grep",
+                "description": "Search a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "pattern": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "pattern"
+                  ]
+                }
+              }
+            ],
+            "timestamp": 1767225601000
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Inspect the fixture image and notes. Receipt: FIXTURE-RECEIPT-17."
+              },
+              {
+                "type": "image",
+                "mimeType": "image/png",
+                "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+              }
+            ],
+            "timestamp": 1767225604000
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "thinking",
+                "thinking": "Read the fixture notes.",
+                "thinkingSignature": "opaque-fixture-signature"
+              },
+              {
+                "type": "toolCall",
+                "id": "fixture-call-1",
+                "name": "read",
+                "arguments": {
+                  "path": "Café/日本語.md"
+                },
+                "thoughtSignature": "opaque-tool-signature"
+              }
+            ],
+            "timestamp": 1767225605000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "local-qwen4",
+            "thinkingLevel": "high",
+            "usage": {
+              "input": 20,
+              "output": 5,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 25,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "stopReason": "toolUse"
+          },
+          {
+            "role": "toolResult",
+            "content": [
+              {
+                "type": "text",
+                "text": "Original fixture notes.\nReceipt: FIXTURE-RECEIPT-17."
+              }
+            ],
+            "timestamp": 1767225606000,
+            "toolCallId": "fixture-call-1",
+            "toolName": "read",
+            "isError": false,
+            "details": {
+              "lineCount": 2
+            },
+            "usage": {
+              "input": 2,
+              "output": 1,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 3,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            }
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Continue using the fixture receipt and the tool result."
+              }
+            ],
+            "timestamp": 1767225608000
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "Branch A draft answer."
+              }
+            ],
+            "timestamp": 1767225615000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "actual-assistant-model-alias",
+            "thinkingLevel": "xhigh",
+            "usage": {
+              "input": 30,
+              "output": 12,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 42,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              },
+              "reasoning": 7
+            },
+            "stopReason": "stop",
+            "responseId": "fixture-response-a"
+          }
+        ],
+        "current_system_message": {
+          "role": "system",
+          "content": "Base fixture instructions.\n\nBranch A instructions.",
+          "sections": {
+            "preamble": "Work only with synthetic data.",
+            "cwd": "/synthetic/worktrees/branch-a",
+            "skills": "A fixture skill is available."
+          },
+          "toolsAdded": [
+            {
+              "name": "read",
+              "description": "Read a synthetic fixture file.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path"
+                ]
+              }
+            },
+            {
+              "name": "grep",
+              "description": "Search a synthetic fixture file.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "pattern": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "pattern"
+                ]
+              }
+            }
+          ],
+          "timestamp": 1767225601000
+        },
+        "current_system_prompt": "Base fixture instructions.\n\nBranch A instructions.\n\nWork only with synthetic data.\n\n/synthetic/worktrees/branch-a\n\nA fixture skill is available.",
+        "current_tools": [
+          {
+            "name": "read",
+            "description": "Read a synthetic fixture file.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            }
+          },
+          {
+            "name": "grep",
+            "description": "Search a synthetic fixture file.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "pattern": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "pattern"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "string-tool-result-replacement",
+      "leaf": {
+        "mode": "explicit",
+        "entry_id": "00000010"
+      },
+      "expected": {
+        "selected_entry_ids": [
+          "00000001",
+          "00000002",
+          "00000003",
+          "00000004",
+          "00000005",
+          "00000006",
+          "00000007",
+          "00000008",
+          "00000009",
+          "0000000a",
+          "0000000b",
+          "0000000c",
+          "0000000d",
+          "0000000e",
+          "0000000f",
+          "00000010"
+        ],
+        "source_message_counts": [
+          {
+            "entry_id": "00000001",
+            "count": 1
+          },
+          {
+            "entry_id": "00000002",
+            "count": 0
+          },
+          {
+            "entry_id": "00000003",
+            "count": 0
+          },
+          {
+            "entry_id": "00000004",
+            "count": 1
+          },
+          {
+            "entry_id": "00000005",
+            "count": 1
+          },
+          {
+            "entry_id": "00000006",
+            "count": 1
+          },
+          {
+            "entry_id": "00000007",
+            "count": 0
+          },
+          {
+            "entry_id": "00000008",
+            "count": 1
+          },
+          {
+            "entry_id": "00000009",
+            "count": 0
+          },
+          {
+            "entry_id": "0000000a",
+            "count": 0
+          },
+          {
+            "entry_id": "0000000b",
+            "count": 0
+          },
+          {
+            "entry_id": "0000000c",
+            "count": 1
+          },
+          {
+            "entry_id": "0000000d",
+            "count": 0
+          },
+          {
+            "entry_id": "0000000e",
+            "count": 0
+          },
+          {
+            "entry_id": "0000000f",
+            "count": 1
+          },
+          {
+            "entry_id": "00000010",
+            "count": 0
+          }
+        ],
+        "thinking_level": "low",
+        "model": {
+          "provider": "omlx",
+          "modelId": "actual-assistant-model-alias"
+        },
+        "runtime_messages": [
+          {
+            "role": "system",
+            "content": "Base fixture instructions.",
+            "timestamp": 1767225601000,
+            "sections": {
+              "preamble": "Work only with synthetic data.",
+              "cwd": "/synthetic/projects/Café 日本語",
+              "obsolete": "Remove this section later."
+            },
+            "toolsAdded": [
+              {
+                "name": "read",
+                "description": "Read a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path"
+                  ]
+                }
+              },
+              {
+                "name": "write",
+                "description": "Write a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    },
+                    "content": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "content"
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Inspect the fixture image and notes. Receipt: FIXTURE-RECEIPT-17."
+              },
+              {
+                "type": "image",
+                "mimeType": "image/png",
+                "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+              }
+            ],
+            "timestamp": 1767225604000
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "thinking",
+                "thinking": "Read the fixture notes.",
+                "thinkingSignature": "opaque-fixture-signature"
+              },
+              {
+                "type": "toolCall",
+                "id": "fixture-call-1",
+                "name": "read",
+                "arguments": {
+                  "path": "Café/日本語.md"
+                },
+                "thoughtSignature": "opaque-tool-signature"
+              }
+            ],
+            "timestamp": 1767225605000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "local-qwen4",
+            "thinkingLevel": "high",
+            "usage": {
+              "input": 20,
+              "output": 5,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 25,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "stopReason": "toolUse"
+          },
+          {
+            "role": "toolResult",
+            "content": [
+              {
+                "type": "text",
+                "text": "First replacement for the tool result."
+              }
+            ],
+            "timestamp": 1767225606000,
+            "toolCallId": "fixture-call-1",
+            "toolName": "read",
+            "isError": false,
+            "details": {
+              "lineCount": 2
+            },
+            "usage": {
+              "input": 2,
+              "output": 1,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 3,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            }
+          },
+          {
+            "role": "custom",
+            "customType": "local-compaction-continuation",
+            "content": "Continue using the fixture receipt and the tool result.",
+            "display": false,
+            "details": {
+              "doNotSendToModel": "custom detail fixture payload"
+            },
+            "timestamp": 1767225608000
+          },
+          {
+            "role": "system",
+            "content": "Branch A instructions.",
+            "timestamp": 1767225612000,
+            "sections": {
+              "cwd": "/synthetic/worktrees/branch-a",
+              "obsolete": null,
+              "skills": "A fixture skill is available."
+            },
+            "toolsRemoved": [
+              {
+                "name": "write"
+              }
+            ],
+            "toolsAdded": [
+              {
+                "name": "grep",
+                "description": "Search a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "pattern": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "pattern"
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "Branch A draft answer."
+              }
+            ],
+            "timestamp": 1767225615000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "actual-assistant-model-alias",
+            "thinkingLevel": "xhigh",
+            "usage": {
+              "input": 30,
+              "output": 12,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 42,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              },
+              "reasoning": 7
+            },
+            "stopReason": "stop",
+            "responseId": "fixture-response-a"
+          }
+        ],
+        "llm_messages": [
+          {
+            "role": "system",
+            "content": "Base fixture instructions.",
+            "timestamp": 1767225601000,
+            "sections": {
+              "preamble": "Work only with synthetic data.",
+              "cwd": "/synthetic/projects/Café 日本語",
+              "obsolete": "Remove this section later."
+            },
+            "toolsAdded": [
+              {
+                "name": "read",
+                "description": "Read a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path"
+                  ]
+                }
+              },
+              {
+                "name": "write",
+                "description": "Write a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    },
+                    "content": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "content"
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Inspect the fixture image and notes. Receipt: FIXTURE-RECEIPT-17."
+              },
+              {
+                "type": "image",
+                "mimeType": "image/png",
+                "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+              }
+            ],
+            "timestamp": 1767225604000
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "thinking",
+                "thinking": "Read the fixture notes.",
+                "thinkingSignature": "opaque-fixture-signature"
+              },
+              {
+                "type": "toolCall",
+                "id": "fixture-call-1",
+                "name": "read",
+                "arguments": {
+                  "path": "Café/日本語.md"
+                },
+                "thoughtSignature": "opaque-tool-signature"
+              }
+            ],
+            "timestamp": 1767225605000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "local-qwen4",
+            "thinkingLevel": "high",
+            "usage": {
+              "input": 20,
+              "output": 5,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 25,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "stopReason": "toolUse"
+          },
+          {
+            "role": "toolResult",
+            "content": [
+              {
+                "type": "text",
+                "text": "First replacement for the tool result."
+              }
+            ],
+            "timestamp": 1767225606000,
+            "toolCallId": "fixture-call-1",
+            "toolName": "read",
+            "isError": false,
+            "details": {
+              "lineCount": 2
+            },
+            "usage": {
+              "input": 2,
+              "output": 1,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 3,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            }
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Continue using the fixture receipt and the tool result."
+              }
+            ],
+            "timestamp": 1767225608000
+          },
+          {
+            "role": "system",
+            "content": "Branch A instructions.",
+            "timestamp": 1767225612000,
+            "sections": {
+              "cwd": "/synthetic/worktrees/branch-a",
+              "obsolete": null,
+              "skills": "A fixture skill is available."
+            },
+            "toolsRemoved": [
+              {
+                "name": "write"
+              }
+            ],
+            "toolsAdded": [
+              {
+                "name": "grep",
+                "description": "Search a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "pattern": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "pattern"
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "Branch A draft answer."
+              }
+            ],
+            "timestamp": 1767225615000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "actual-assistant-model-alias",
+            "thinkingLevel": "xhigh",
+            "usage": {
+              "input": 30,
+              "output": 12,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 42,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              },
+              "reasoning": 7
+            },
+            "stopReason": "stop",
+            "responseId": "fixture-response-a"
+          }
+        ],
+        "collapsed_system_messages": [
+          {
+            "role": "system",
+            "content": "Base fixture instructions.\n\nBranch A instructions.",
+            "sections": {
+              "preamble": "Work only with synthetic data.",
+              "cwd": "/synthetic/worktrees/branch-a",
+              "skills": "A fixture skill is available."
+            },
+            "toolsAdded": [
+              {
+                "name": "read",
+                "description": "Read a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path"
+                  ]
+                }
+              },
+              {
+                "name": "grep",
+                "description": "Search a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "pattern": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "pattern"
+                  ]
+                }
+              }
+            ],
+            "timestamp": 1767225601000
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Inspect the fixture image and notes. Receipt: FIXTURE-RECEIPT-17."
+              },
+              {
+                "type": "image",
+                "mimeType": "image/png",
+                "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+              }
+            ],
+            "timestamp": 1767225604000
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "thinking",
+                "thinking": "Read the fixture notes.",
+                "thinkingSignature": "opaque-fixture-signature"
+              },
+              {
+                "type": "toolCall",
+                "id": "fixture-call-1",
+                "name": "read",
+                "arguments": {
+                  "path": "Café/日本語.md"
+                },
+                "thoughtSignature": "opaque-tool-signature"
+              }
+            ],
+            "timestamp": 1767225605000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "local-qwen4",
+            "thinkingLevel": "high",
+            "usage": {
+              "input": 20,
+              "output": 5,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 25,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "stopReason": "toolUse"
+          },
+          {
+            "role": "toolResult",
+            "content": [
+              {
+                "type": "text",
+                "text": "First replacement for the tool result."
+              }
+            ],
+            "timestamp": 1767225606000,
+            "toolCallId": "fixture-call-1",
+            "toolName": "read",
+            "isError": false,
+            "details": {
+              "lineCount": 2
+            },
+            "usage": {
+              "input": 2,
+              "output": 1,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 3,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            }
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Continue using the fixture receipt and the tool result."
+              }
+            ],
+            "timestamp": 1767225608000
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "Branch A draft answer."
+              }
+            ],
+            "timestamp": 1767225615000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "actual-assistant-model-alias",
+            "thinkingLevel": "xhigh",
+            "usage": {
+              "input": 30,
+              "output": 12,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 42,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              },
+              "reasoning": 7
+            },
+            "stopReason": "stop",
+            "responseId": "fixture-response-a"
+          }
+        ],
+        "current_system_message": {
+          "role": "system",
+          "content": "Base fixture instructions.\n\nBranch A instructions.",
+          "sections": {
+            "preamble": "Work only with synthetic data.",
+            "cwd": "/synthetic/worktrees/branch-a",
+            "skills": "A fixture skill is available."
+          },
+          "toolsAdded": [
+            {
+              "name": "read",
+              "description": "Read a synthetic fixture file.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path"
+                ]
+              }
+            },
+            {
+              "name": "grep",
+              "description": "Search a synthetic fixture file.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "pattern": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "pattern"
+                ]
+              }
+            }
+          ],
+          "timestamp": 1767225601000
+        },
+        "current_system_prompt": "Base fixture instructions.\n\nBranch A instructions.\n\nWork only with synthetic data.\n\n/synthetic/worktrees/branch-a\n\nA fixture skill is available.",
+        "current_tools": [
+          {
+            "name": "read",
+            "description": "Read a synthetic fixture file.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            }
+          },
+          {
+            "name": "grep",
+            "description": "Search a synthetic fixture file.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "pattern": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "pattern"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "latest-edit-and-omission",
+      "leaf": {
+        "mode": "explicit",
+        "entry_id": "00000015"
+      },
+      "expected": {
+        "selected_entry_ids": [
+          "00000001",
+          "00000002",
+          "00000003",
+          "00000004",
+          "00000005",
+          "00000006",
+          "00000007",
+          "00000008",
+          "00000009",
+          "0000000a",
+          "0000000b",
+          "0000000c",
+          "0000000d",
+          "0000000e",
+          "0000000f",
+          "00000010",
+          "00000011",
+          "00000012",
+          "00000013",
+          "00000014",
+          "00000015"
+        ],
+        "source_message_counts": [
+          {
+            "entry_id": "00000001",
+            "count": 1
+          },
+          {
+            "entry_id": "00000002",
+            "count": 0
+          },
+          {
+            "entry_id": "00000003",
+            "count": 0
+          },
+          {
+            "entry_id": "00000004",
+            "count": 0
+          },
+          {
+            "entry_id": "00000005",
+            "count": 1
+          },
+          {
+            "entry_id": "00000006",
+            "count": 1
+          },
+          {
+            "entry_id": "00000007",
+            "count": 0
+          },
+          {
+            "entry_id": "00000008",
+            "count": 1
+          },
+          {
+            "entry_id": "00000009",
+            "count": 0
+          },
+          {
+            "entry_id": "0000000a",
+            "count": 0
+          },
+          {
+            "entry_id": "0000000b",
+            "count": 0
+          },
+          {
+            "entry_id": "0000000c",
+            "count": 1
+          },
+          {
+            "entry_id": "0000000d",
+            "count": 0
+          },
+          {
+            "entry_id": "0000000e",
+            "count": 0
+          },
+          {
+            "entry_id": "0000000f",
+            "count": 1
+          },
+          {
+            "entry_id": "00000010",
+            "count": 0
+          },
+          {
+            "entry_id": "00000011",
+            "count": 0
+          },
+          {
+            "entry_id": "00000012",
+            "count": 0
+          },
+          {
+            "entry_id": "00000013",
+            "count": 1
+          },
+          {
+            "entry_id": "00000014",
+            "count": 0
+          },
+          {
+            "entry_id": "00000015",
+            "count": 0
+          }
+        ],
+        "thinking_level": "low",
+        "model": {
+          "provider": "omlx",
+          "modelId": "actual-assistant-model-alias"
+        },
+        "runtime_messages": [
+          {
+            "role": "system",
+            "content": "Base fixture instructions.",
+            "timestamp": 1767225601000,
+            "sections": {
+              "preamble": "Work only with synthetic data.",
+              "cwd": "/synthetic/projects/Café 日本語",
+              "obsolete": "Remove this section later."
+            },
+            "toolsAdded": [
+              {
+                "name": "read",
+                "description": "Read a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path"
+                  ]
+                }
+              },
+              {
+                "name": "write",
+                "description": "Write a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    },
+                    "content": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "content"
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "thinking",
+                "thinking": "Read the fixture notes.",
+                "thinkingSignature": "opaque-fixture-signature"
+              },
+              {
+                "type": "toolCall",
+                "id": "fixture-call-1",
+                "name": "read",
+                "arguments": {
+                  "path": "Café/日本語.md"
+                },
+                "thoughtSignature": "opaque-tool-signature"
+              }
+            ],
+            "timestamp": 1767225605000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "local-qwen4",
+            "thinkingLevel": "high",
+            "usage": {
+              "input": 20,
+              "output": 5,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 25,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "stopReason": "toolUse"
+          },
+          {
+            "role": "toolResult",
+            "content": [
+              {
+                "type": "text",
+                "text": "Latest replacement for the tool result."
+              }
+            ],
+            "timestamp": 1767225606000,
+            "toolCallId": "fixture-call-1",
+            "toolName": "read",
+            "isError": false,
+            "details": {
+              "lineCount": 2
+            },
+            "usage": {
+              "input": 2,
+              "output": 1,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 3,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            }
+          },
+          {
+            "role": "custom",
+            "customType": "local-compaction-continuation",
+            "content": "Continue using the fixture receipt and the tool result.",
+            "display": false,
+            "details": {
+              "doNotSendToModel": "custom detail fixture payload"
+            },
+            "timestamp": 1767225608000
+          },
+          {
+            "role": "system",
+            "content": "Branch A instructions.",
+            "timestamp": 1767225612000,
+            "sections": {
+              "cwd": "/synthetic/worktrees/branch-a",
+              "obsolete": null,
+              "skills": "A fixture skill is available."
+            },
+            "toolsRemoved": [
+              {
+                "name": "write"
+              }
+            ],
+            "toolsAdded": [
+              {
+                "name": "grep",
+                "description": "Search a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "pattern": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "pattern"
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "Branch A draft answer."
+              }
+            ],
+            "timestamp": 1767225615000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "actual-assistant-model-alias",
+            "thinkingLevel": "xhigh",
+            "usage": {
+              "input": 30,
+              "output": 12,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 42,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              },
+              "reasoning": 7
+            },
+            "stopReason": "stop",
+            "responseId": "fixture-response-a"
+          },
+          {
+            "role": "user",
+            "content": "Finish branch A from the edited context.",
+            "timestamp": 1767225619000
+          }
+        ],
+        "llm_messages": [
+          {
+            "role": "system",
+            "content": "Base fixture instructions.",
+            "timestamp": 1767225601000,
+            "sections": {
+              "preamble": "Work only with synthetic data.",
+              "cwd": "/synthetic/projects/Café 日本語",
+              "obsolete": "Remove this section later."
+            },
+            "toolsAdded": [
+              {
+                "name": "read",
+                "description": "Read a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path"
+                  ]
+                }
+              },
+              {
+                "name": "write",
+                "description": "Write a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    },
+                    "content": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "content"
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "thinking",
+                "thinking": "Read the fixture notes.",
+                "thinkingSignature": "opaque-fixture-signature"
+              },
+              {
+                "type": "toolCall",
+                "id": "fixture-call-1",
+                "name": "read",
+                "arguments": {
+                  "path": "Café/日本語.md"
+                },
+                "thoughtSignature": "opaque-tool-signature"
+              }
+            ],
+            "timestamp": 1767225605000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "local-qwen4",
+            "thinkingLevel": "high",
+            "usage": {
+              "input": 20,
+              "output": 5,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 25,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "stopReason": "toolUse"
+          },
+          {
+            "role": "toolResult",
+            "content": [
+              {
+                "type": "text",
+                "text": "Latest replacement for the tool result."
+              }
+            ],
+            "timestamp": 1767225606000,
+            "toolCallId": "fixture-call-1",
+            "toolName": "read",
+            "isError": false,
+            "details": {
+              "lineCount": 2
+            },
+            "usage": {
+              "input": 2,
+              "output": 1,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 3,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            }
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Continue using the fixture receipt and the tool result."
+              }
+            ],
+            "timestamp": 1767225608000
+          },
+          {
+            "role": "system",
+            "content": "Branch A instructions.",
+            "timestamp": 1767225612000,
+            "sections": {
+              "cwd": "/synthetic/worktrees/branch-a",
+              "obsolete": null,
+              "skills": "A fixture skill is available."
+            },
+            "toolsRemoved": [
+              {
+                "name": "write"
+              }
+            ],
+            "toolsAdded": [
+              {
+                "name": "grep",
+                "description": "Search a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "pattern": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "pattern"
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "Branch A draft answer."
+              }
+            ],
+            "timestamp": 1767225615000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "actual-assistant-model-alias",
+            "thinkingLevel": "xhigh",
+            "usage": {
+              "input": 30,
+              "output": 12,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 42,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              },
+              "reasoning": 7
+            },
+            "stopReason": "stop",
+            "responseId": "fixture-response-a"
+          },
+          {
+            "role": "user",
+            "content": "Finish branch A from the edited context.",
+            "timestamp": 1767225619000
+          }
+        ],
+        "collapsed_system_messages": [
+          {
+            "role": "system",
+            "content": "Base fixture instructions.\n\nBranch A instructions.",
+            "sections": {
+              "preamble": "Work only with synthetic data.",
+              "cwd": "/synthetic/worktrees/branch-a",
+              "skills": "A fixture skill is available."
+            },
+            "toolsAdded": [
+              {
+                "name": "read",
+                "description": "Read a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path"
+                  ]
+                }
+              },
+              {
+                "name": "grep",
+                "description": "Search a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "pattern": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "pattern"
+                  ]
+                }
+              }
+            ],
+            "timestamp": 1767225601000
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "thinking",
+                "thinking": "Read the fixture notes.",
+                "thinkingSignature": "opaque-fixture-signature"
+              },
+              {
+                "type": "toolCall",
+                "id": "fixture-call-1",
+                "name": "read",
+                "arguments": {
+                  "path": "Café/日本語.md"
+                },
+                "thoughtSignature": "opaque-tool-signature"
+              }
+            ],
+            "timestamp": 1767225605000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "local-qwen4",
+            "thinkingLevel": "high",
+            "usage": {
+              "input": 20,
+              "output": 5,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 25,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "stopReason": "toolUse"
+          },
+          {
+            "role": "toolResult",
+            "content": [
+              {
+                "type": "text",
+                "text": "Latest replacement for the tool result."
+              }
+            ],
+            "timestamp": 1767225606000,
+            "toolCallId": "fixture-call-1",
+            "toolName": "read",
+            "isError": false,
+            "details": {
+              "lineCount": 2
+            },
+            "usage": {
+              "input": 2,
+              "output": 1,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 3,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            }
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Continue using the fixture receipt and the tool result."
+              }
+            ],
+            "timestamp": 1767225608000
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "Branch A draft answer."
+              }
+            ],
+            "timestamp": 1767225615000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "actual-assistant-model-alias",
+            "thinkingLevel": "xhigh",
+            "usage": {
+              "input": 30,
+              "output": 12,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 42,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              },
+              "reasoning": 7
+            },
+            "stopReason": "stop",
+            "responseId": "fixture-response-a"
+          },
+          {
+            "role": "user",
+            "content": "Finish branch A from the edited context.",
+            "timestamp": 1767225619000
+          }
+        ],
+        "current_system_message": {
+          "role": "system",
+          "content": "Base fixture instructions.\n\nBranch A instructions.",
+          "sections": {
+            "preamble": "Work only with synthetic data.",
+            "cwd": "/synthetic/worktrees/branch-a",
+            "skills": "A fixture skill is available."
+          },
+          "toolsAdded": [
+            {
+              "name": "read",
+              "description": "Read a synthetic fixture file.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path"
+                ]
+              }
+            },
+            {
+              "name": "grep",
+              "description": "Search a synthetic fixture file.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "pattern": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "pattern"
+                ]
+              }
+            }
+          ],
+          "timestamp": 1767225601000
+        },
+        "current_system_prompt": "Base fixture instructions.\n\nBranch A instructions.\n\nWork only with synthetic data.\n\n/synthetic/worktrees/branch-a\n\nA fixture skill is available.",
+        "current_tools": [
+          {
+            "name": "read",
+            "description": "Read a synthetic fixture file.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            }
+          },
+          {
+            "name": "grep",
+            "description": "Search a synthetic fixture file.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "pattern": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "pattern"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "sibling-branch-keeps-originals",
+      "leaf": {
+        "mode": "explicit",
+        "entry_id": "0000001c"
+      },
+      "expected": {
+        "selected_entry_ids": [
+          "00000001",
+          "00000002",
+          "00000003",
+          "00000004",
+          "00000005",
+          "00000006",
+          "00000007",
+          "00000008",
+          "00000009",
+          "0000000a",
+          "0000000b",
+          "00000016",
+          "00000017",
+          "00000018",
+          "00000019",
+          "0000001a",
+          "0000001b",
+          "0000001c"
+        ],
+        "source_message_counts": [
+          {
+            "entry_id": "00000001",
+            "count": 1
+          },
+          {
+            "entry_id": "00000002",
+            "count": 0
+          },
+          {
+            "entry_id": "00000003",
+            "count": 0
+          },
+          {
+            "entry_id": "00000004",
+            "count": 1
+          },
+          {
+            "entry_id": "00000005",
+            "count": 1
+          },
+          {
+            "entry_id": "00000006",
+            "count": 1
+          },
+          {
+            "entry_id": "00000007",
+            "count": 0
+          },
+          {
+            "entry_id": "00000008",
+            "count": 1
+          },
+          {
+            "entry_id": "00000009",
+            "count": 0
+          },
+          {
+            "entry_id": "0000000a",
+            "count": 0
+          },
+          {
+            "entry_id": "0000000b",
+            "count": 0
+          },
+          {
+            "entry_id": "00000016",
+            "count": 1
+          },
+          {
+            "entry_id": "00000017",
+            "count": 1
+          },
+          {
+            "entry_id": "00000018",
+            "count": 1
+          },
+          {
+            "entry_id": "00000019",
+            "count": 1
+          },
+          {
+            "entry_id": "0000001a",
+            "count": 1
+          },
+          {
+            "entry_id": "0000001b",
+            "count": 0
+          },
+          {
+            "entry_id": "0000001c",
+            "count": 0
+          }
+        ],
+        "thinking_level": "high",
+        "model": {
+          "provider": "omlx",
+          "modelId": "local-qwen4"
+        },
+        "runtime_messages": [
+          {
+            "role": "system",
+            "content": "Base fixture instructions.",
+            "timestamp": 1767225601000,
+            "sections": {
+              "preamble": "Work only with synthetic data.",
+              "cwd": "/synthetic/projects/Café 日本語",
+              "obsolete": "Remove this section later."
+            },
+            "toolsAdded": [
+              {
+                "name": "read",
+                "description": "Read a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path"
+                  ]
+                }
+              },
+              {
+                "name": "write",
+                "description": "Write a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    },
+                    "content": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "content"
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Inspect the fixture image and notes. Receipt: FIXTURE-RECEIPT-17."
+              },
+              {
+                "type": "image",
+                "mimeType": "image/png",
+                "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+              }
+            ],
+            "timestamp": 1767225604000
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "thinking",
+                "thinking": "Read the fixture notes.",
+                "thinkingSignature": "opaque-fixture-signature"
+              },
+              {
+                "type": "toolCall",
+                "id": "fixture-call-1",
+                "name": "read",
+                "arguments": {
+                  "path": "Café/日本語.md"
+                },
+                "thoughtSignature": "opaque-tool-signature"
+              }
+            ],
+            "timestamp": 1767225605000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "local-qwen4",
+            "thinkingLevel": "high",
+            "usage": {
+              "input": 20,
+              "output": 5,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 25,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "stopReason": "toolUse"
+          },
+          {
+            "role": "toolResult",
+            "content": [
+              {
+                "type": "text",
+                "text": "Original fixture notes.\nReceipt: FIXTURE-RECEIPT-17."
+              }
+            ],
+            "timestamp": 1767225606000,
+            "toolCallId": "fixture-call-1",
+            "toolName": "read",
+            "isError": false,
+            "details": {
+              "lineCount": 2
+            },
+            "usage": {
+              "input": 2,
+              "output": 1,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 3,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            }
+          },
+          {
+            "role": "custom",
+            "customType": "local-compaction-continuation",
+            "content": "Continue using the fixture receipt and the tool result.",
+            "display": false,
+            "details": {
+              "doNotSendToModel": "custom detail fixture payload"
+            },
+            "timestamp": 1767225608000
+          },
+          {
+            "role": "branchSummary",
+            "summary": "Branch A explored a draft; branch B keeps the original notes.",
+            "fromId": "00000015",
+            "timestamp": 1767225622000
+          },
+          {
+            "role": "user",
+            "content": "Use the untouched original notes on branch B.",
+            "timestamp": 1767225623000
+          },
+          {
+            "role": "bashExecution",
+            "timestamp": 1767225624000,
+            "command": "printf 'fixture visible'",
+            "output": "fixture visible",
+            "exitCode": 0,
+            "cancelled": false,
+            "truncated": false
+          },
+          {
+            "role": "bashExecution",
+            "timestamp": 1767225625000,
+            "command": "printf 'fixture excluded'",
+            "output": "fixture excluded",
+            "exitCode": 0,
+            "cancelled": false,
+            "truncated": false,
+            "excludeFromContext": true
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "Branch B answer with the original receipt."
+              }
+            ],
+            "timestamp": 1767225626000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "local-qwen4",
+            "thinkingLevel": "high",
+            "usage": {
+              "input": 20,
+              "output": 5,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 25,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "stopReason": "stop"
+          }
+        ],
+        "llm_messages": [
+          {
+            "role": "system",
+            "content": "Base fixture instructions.",
+            "timestamp": 1767225601000,
+            "sections": {
+              "preamble": "Work only with synthetic data.",
+              "cwd": "/synthetic/projects/Café 日本語",
+              "obsolete": "Remove this section later."
+            },
+            "toolsAdded": [
+              {
+                "name": "read",
+                "description": "Read a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path"
+                  ]
+                }
+              },
+              {
+                "name": "write",
+                "description": "Write a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    },
+                    "content": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "content"
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Inspect the fixture image and notes. Receipt: FIXTURE-RECEIPT-17."
+              },
+              {
+                "type": "image",
+                "mimeType": "image/png",
+                "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+              }
+            ],
+            "timestamp": 1767225604000
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "thinking",
+                "thinking": "Read the fixture notes.",
+                "thinkingSignature": "opaque-fixture-signature"
+              },
+              {
+                "type": "toolCall",
+                "id": "fixture-call-1",
+                "name": "read",
+                "arguments": {
+                  "path": "Café/日本語.md"
+                },
+                "thoughtSignature": "opaque-tool-signature"
+              }
+            ],
+            "timestamp": 1767225605000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "local-qwen4",
+            "thinkingLevel": "high",
+            "usage": {
+              "input": 20,
+              "output": 5,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 25,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "stopReason": "toolUse"
+          },
+          {
+            "role": "toolResult",
+            "content": [
+              {
+                "type": "text",
+                "text": "Original fixture notes.\nReceipt: FIXTURE-RECEIPT-17."
+              }
+            ],
+            "timestamp": 1767225606000,
+            "toolCallId": "fixture-call-1",
+            "toolName": "read",
+            "isError": false,
+            "details": {
+              "lineCount": 2
+            },
+            "usage": {
+              "input": 2,
+              "output": 1,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 3,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            }
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Continue using the fixture receipt and the tool result."
+              }
+            ],
+            "timestamp": 1767225608000
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "The following is a summary of a branch that this conversation came back from:\n\n<summary>\nBranch A explored a draft; branch B keeps the original notes.</summary>"
+              }
+            ],
+            "timestamp": 1767225622000
+          },
+          {
+            "role": "user",
+            "content": "Use the untouched original notes on branch B.",
+            "timestamp": 1767225623000
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Ran `printf 'fixture visible'`\n```\nfixture visible\n```"
+              }
+            ],
+            "timestamp": 1767225624000
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "Branch B answer with the original receipt."
+              }
+            ],
+            "timestamp": 1767225626000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "local-qwen4",
+            "thinkingLevel": "high",
+            "usage": {
+              "input": 20,
+              "output": 5,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 25,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "stopReason": "stop"
+          }
+        ],
+        "collapsed_system_messages": [
+          {
+            "role": "system",
+            "content": "Base fixture instructions.",
+            "sections": {
+              "preamble": "Work only with synthetic data.",
+              "cwd": "/synthetic/projects/Café 日本語",
+              "obsolete": "Remove this section later."
+            },
+            "toolsAdded": [
+              {
+                "name": "read",
+                "description": "Read a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path"
+                  ]
+                }
+              },
+              {
+                "name": "write",
+                "description": "Write a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    },
+                    "content": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "content"
+                  ]
+                }
+              }
+            ],
+            "timestamp": 1767225601000
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Inspect the fixture image and notes. Receipt: FIXTURE-RECEIPT-17."
+              },
+              {
+                "type": "image",
+                "mimeType": "image/png",
+                "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+              }
+            ],
+            "timestamp": 1767225604000
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "thinking",
+                "thinking": "Read the fixture notes.",
+                "thinkingSignature": "opaque-fixture-signature"
+              },
+              {
+                "type": "toolCall",
+                "id": "fixture-call-1",
+                "name": "read",
+                "arguments": {
+                  "path": "Café/日本語.md"
+                },
+                "thoughtSignature": "opaque-tool-signature"
+              }
+            ],
+            "timestamp": 1767225605000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "local-qwen4",
+            "thinkingLevel": "high",
+            "usage": {
+              "input": 20,
+              "output": 5,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 25,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "stopReason": "toolUse"
+          },
+          {
+            "role": "toolResult",
+            "content": [
+              {
+                "type": "text",
+                "text": "Original fixture notes.\nReceipt: FIXTURE-RECEIPT-17."
+              }
+            ],
+            "timestamp": 1767225606000,
+            "toolCallId": "fixture-call-1",
+            "toolName": "read",
+            "isError": false,
+            "details": {
+              "lineCount": 2
+            },
+            "usage": {
+              "input": 2,
+              "output": 1,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 3,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            }
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Continue using the fixture receipt and the tool result."
+              }
+            ],
+            "timestamp": 1767225608000
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "The following is a summary of a branch that this conversation came back from:\n\n<summary>\nBranch A explored a draft; branch B keeps the original notes.</summary>"
+              }
+            ],
+            "timestamp": 1767225622000
+          },
+          {
+            "role": "user",
+            "content": "Use the untouched original notes on branch B.",
+            "timestamp": 1767225623000
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Ran `printf 'fixture visible'`\n```\nfixture visible\n```"
+              }
+            ],
+            "timestamp": 1767225624000
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "Branch B answer with the original receipt."
+              }
+            ],
+            "timestamp": 1767225626000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "local-qwen4",
+            "thinkingLevel": "high",
+            "usage": {
+              "input": 20,
+              "output": 5,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 25,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "stopReason": "stop"
+          }
+        ],
+        "current_system_message": {
+          "role": "system",
+          "content": "Base fixture instructions.",
+          "sections": {
+            "preamble": "Work only with synthetic data.",
+            "cwd": "/synthetic/projects/Café 日本語",
+            "obsolete": "Remove this section later."
+          },
+          "toolsAdded": [
+            {
+              "name": "read",
+              "description": "Read a synthetic fixture file.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path"
+                ]
+              }
+            },
+            {
+              "name": "write",
+              "description": "Write a synthetic fixture file.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  },
+                  "content": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path",
+                  "content"
+                ]
+              }
+            }
+          ],
+          "timestamp": 1767225601000
+        },
+        "current_system_prompt": "Base fixture instructions.\n\nWork only with synthetic data.\n\n/synthetic/projects/Café 日本語\n\nRemove this section later.",
+        "current_tools": [
+          {
+            "name": "read",
+            "description": "Read a synthetic fixture file.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            }
+          },
+          {
+            "name": "write",
+            "description": "Write a synthetic fixture file.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "content": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path",
+                "content"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "empty-in-memory-leaf",
+      "leaf": {
+        "mode": "explicit",
+        "entry_id": null
+      },
+      "expected": {
+        "selected_entry_ids": [],
+        "source_message_counts": [],
+        "thinking_level": "off",
+        "model": null,
+        "runtime_messages": [],
+        "llm_messages": [],
+        "collapsed_system_messages": [],
+        "current_system_message": null,
+        "current_system_prompt": "",
+        "current_tools": []
+      }
+    },
+    {
+      "name": "reopen-default-leaf",
+      "leaf": {
+        "mode": "last_serialized_entry"
+      },
+      "expected": {
+        "selected_entry_ids": [
+          "00000001",
+          "00000002",
+          "00000003",
+          "00000004",
+          "00000005",
+          "00000006",
+          "00000007",
+          "00000008",
+          "00000009",
+          "0000000a",
+          "0000000b",
+          "00000016",
+          "00000017",
+          "00000018",
+          "00000019",
+          "0000001a",
+          "0000001b",
+          "0000001c"
+        ],
+        "source_message_counts": [
+          {
+            "entry_id": "00000001",
+            "count": 1
+          },
+          {
+            "entry_id": "00000002",
+            "count": 0
+          },
+          {
+            "entry_id": "00000003",
+            "count": 0
+          },
+          {
+            "entry_id": "00000004",
+            "count": 1
+          },
+          {
+            "entry_id": "00000005",
+            "count": 1
+          },
+          {
+            "entry_id": "00000006",
+            "count": 1
+          },
+          {
+            "entry_id": "00000007",
+            "count": 0
+          },
+          {
+            "entry_id": "00000008",
+            "count": 1
+          },
+          {
+            "entry_id": "00000009",
+            "count": 0
+          },
+          {
+            "entry_id": "0000000a",
+            "count": 0
+          },
+          {
+            "entry_id": "0000000b",
+            "count": 0
+          },
+          {
+            "entry_id": "00000016",
+            "count": 1
+          },
+          {
+            "entry_id": "00000017",
+            "count": 1
+          },
+          {
+            "entry_id": "00000018",
+            "count": 1
+          },
+          {
+            "entry_id": "00000019",
+            "count": 1
+          },
+          {
+            "entry_id": "0000001a",
+            "count": 1
+          },
+          {
+            "entry_id": "0000001b",
+            "count": 0
+          },
+          {
+            "entry_id": "0000001c",
+            "count": 0
+          }
+        ],
+        "thinking_level": "high",
+        "model": {
+          "provider": "omlx",
+          "modelId": "local-qwen4"
+        },
+        "runtime_messages": [
+          {
+            "role": "system",
+            "content": "Base fixture instructions.",
+            "timestamp": 1767225601000,
+            "sections": {
+              "preamble": "Work only with synthetic data.",
+              "cwd": "/synthetic/projects/Café 日本語",
+              "obsolete": "Remove this section later."
+            },
+            "toolsAdded": [
+              {
+                "name": "read",
+                "description": "Read a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path"
+                  ]
+                }
+              },
+              {
+                "name": "write",
+                "description": "Write a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    },
+                    "content": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "content"
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Inspect the fixture image and notes. Receipt: FIXTURE-RECEIPT-17."
+              },
+              {
+                "type": "image",
+                "mimeType": "image/png",
+                "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+              }
+            ],
+            "timestamp": 1767225604000
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "thinking",
+                "thinking": "Read the fixture notes.",
+                "thinkingSignature": "opaque-fixture-signature"
+              },
+              {
+                "type": "toolCall",
+                "id": "fixture-call-1",
+                "name": "read",
+                "arguments": {
+                  "path": "Café/日本語.md"
+                },
+                "thoughtSignature": "opaque-tool-signature"
+              }
+            ],
+            "timestamp": 1767225605000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "local-qwen4",
+            "thinkingLevel": "high",
+            "usage": {
+              "input": 20,
+              "output": 5,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 25,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "stopReason": "toolUse"
+          },
+          {
+            "role": "toolResult",
+            "content": [
+              {
+                "type": "text",
+                "text": "Original fixture notes.\nReceipt: FIXTURE-RECEIPT-17."
+              }
+            ],
+            "timestamp": 1767225606000,
+            "toolCallId": "fixture-call-1",
+            "toolName": "read",
+            "isError": false,
+            "details": {
+              "lineCount": 2
+            },
+            "usage": {
+              "input": 2,
+              "output": 1,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 3,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            }
+          },
+          {
+            "role": "custom",
+            "customType": "local-compaction-continuation",
+            "content": "Continue using the fixture receipt and the tool result.",
+            "display": false,
+            "details": {
+              "doNotSendToModel": "custom detail fixture payload"
+            },
+            "timestamp": 1767225608000
+          },
+          {
+            "role": "branchSummary",
+            "summary": "Branch A explored a draft; branch B keeps the original notes.",
+            "fromId": "00000015",
+            "timestamp": 1767225622000
+          },
+          {
+            "role": "user",
+            "content": "Use the untouched original notes on branch B.",
+            "timestamp": 1767225623000
+          },
+          {
+            "role": "bashExecution",
+            "timestamp": 1767225624000,
+            "command": "printf 'fixture visible'",
+            "output": "fixture visible",
+            "exitCode": 0,
+            "cancelled": false,
+            "truncated": false
+          },
+          {
+            "role": "bashExecution",
+            "timestamp": 1767225625000,
+            "command": "printf 'fixture excluded'",
+            "output": "fixture excluded",
+            "exitCode": 0,
+            "cancelled": false,
+            "truncated": false,
+            "excludeFromContext": true
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "Branch B answer with the original receipt."
+              }
+            ],
+            "timestamp": 1767225626000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "local-qwen4",
+            "thinkingLevel": "high",
+            "usage": {
+              "input": 20,
+              "output": 5,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 25,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "stopReason": "stop"
+          }
+        ],
+        "llm_messages": [
+          {
+            "role": "system",
+            "content": "Base fixture instructions.",
+            "timestamp": 1767225601000,
+            "sections": {
+              "preamble": "Work only with synthetic data.",
+              "cwd": "/synthetic/projects/Café 日本語",
+              "obsolete": "Remove this section later."
+            },
+            "toolsAdded": [
+              {
+                "name": "read",
+                "description": "Read a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path"
+                  ]
+                }
+              },
+              {
+                "name": "write",
+                "description": "Write a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    },
+                    "content": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "content"
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Inspect the fixture image and notes. Receipt: FIXTURE-RECEIPT-17."
+              },
+              {
+                "type": "image",
+                "mimeType": "image/png",
+                "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+              }
+            ],
+            "timestamp": 1767225604000
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "thinking",
+                "thinking": "Read the fixture notes.",
+                "thinkingSignature": "opaque-fixture-signature"
+              },
+              {
+                "type": "toolCall",
+                "id": "fixture-call-1",
+                "name": "read",
+                "arguments": {
+                  "path": "Café/日本語.md"
+                },
+                "thoughtSignature": "opaque-tool-signature"
+              }
+            ],
+            "timestamp": 1767225605000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "local-qwen4",
+            "thinkingLevel": "high",
+            "usage": {
+              "input": 20,
+              "output": 5,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 25,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "stopReason": "toolUse"
+          },
+          {
+            "role": "toolResult",
+            "content": [
+              {
+                "type": "text",
+                "text": "Original fixture notes.\nReceipt: FIXTURE-RECEIPT-17."
+              }
+            ],
+            "timestamp": 1767225606000,
+            "toolCallId": "fixture-call-1",
+            "toolName": "read",
+            "isError": false,
+            "details": {
+              "lineCount": 2
+            },
+            "usage": {
+              "input": 2,
+              "output": 1,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 3,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            }
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Continue using the fixture receipt and the tool result."
+              }
+            ],
+            "timestamp": 1767225608000
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "The following is a summary of a branch that this conversation came back from:\n\n<summary>\nBranch A explored a draft; branch B keeps the original notes.</summary>"
+              }
+            ],
+            "timestamp": 1767225622000
+          },
+          {
+            "role": "user",
+            "content": "Use the untouched original notes on branch B.",
+            "timestamp": 1767225623000
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Ran `printf 'fixture visible'`\n```\nfixture visible\n```"
+              }
+            ],
+            "timestamp": 1767225624000
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "Branch B answer with the original receipt."
+              }
+            ],
+            "timestamp": 1767225626000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "local-qwen4",
+            "thinkingLevel": "high",
+            "usage": {
+              "input": 20,
+              "output": 5,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 25,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "stopReason": "stop"
+          }
+        ],
+        "collapsed_system_messages": [
+          {
+            "role": "system",
+            "content": "Base fixture instructions.",
+            "sections": {
+              "preamble": "Work only with synthetic data.",
+              "cwd": "/synthetic/projects/Café 日本語",
+              "obsolete": "Remove this section later."
+            },
+            "toolsAdded": [
+              {
+                "name": "read",
+                "description": "Read a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path"
+                  ]
+                }
+              },
+              {
+                "name": "write",
+                "description": "Write a synthetic fixture file.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    },
+                    "content": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "content"
+                  ]
+                }
+              }
+            ],
+            "timestamp": 1767225601000
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Inspect the fixture image and notes. Receipt: FIXTURE-RECEIPT-17."
+              },
+              {
+                "type": "image",
+                "mimeType": "image/png",
+                "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+              }
+            ],
+            "timestamp": 1767225604000
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "thinking",
+                "thinking": "Read the fixture notes.",
+                "thinkingSignature": "opaque-fixture-signature"
+              },
+              {
+                "type": "toolCall",
+                "id": "fixture-call-1",
+                "name": "read",
+                "arguments": {
+                  "path": "Café/日本語.md"
+                },
+                "thoughtSignature": "opaque-tool-signature"
+              }
+            ],
+            "timestamp": 1767225605000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "local-qwen4",
+            "thinkingLevel": "high",
+            "usage": {
+              "input": 20,
+              "output": 5,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 25,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "stopReason": "toolUse"
+          },
+          {
+            "role": "toolResult",
+            "content": [
+              {
+                "type": "text",
+                "text": "Original fixture notes.\nReceipt: FIXTURE-RECEIPT-17."
+              }
+            ],
+            "timestamp": 1767225606000,
+            "toolCallId": "fixture-call-1",
+            "toolName": "read",
+            "isError": false,
+            "details": {
+              "lineCount": 2
+            },
+            "usage": {
+              "input": 2,
+              "output": 1,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 3,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            }
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Continue using the fixture receipt and the tool result."
+              }
+            ],
+            "timestamp": 1767225608000
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "The following is a summary of a branch that this conversation came back from:\n\n<summary>\nBranch A explored a draft; branch B keeps the original notes.</summary>"
+              }
+            ],
+            "timestamp": 1767225622000
+          },
+          {
+            "role": "user",
+            "content": "Use the untouched original notes on branch B.",
+            "timestamp": 1767225623000
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Ran `printf 'fixture visible'`\n```\nfixture visible\n```"
+              }
+            ],
+            "timestamp": 1767225624000
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "Branch B answer with the original receipt."
+              }
+            ],
+            "timestamp": 1767225626000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "local-qwen4",
+            "thinkingLevel": "high",
+            "usage": {
+              "input": 20,
+              "output": 5,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 25,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "stopReason": "stop"
+          }
+        ],
+        "current_system_message": {
+          "role": "system",
+          "content": "Base fixture instructions.",
+          "sections": {
+            "preamble": "Work only with synthetic data.",
+            "cwd": "/synthetic/projects/Café 日本語",
+            "obsolete": "Remove this section later."
+          },
+          "toolsAdded": [
+            {
+              "name": "read",
+              "description": "Read a synthetic fixture file.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path"
+                ]
+              }
+            },
+            {
+              "name": "write",
+              "description": "Write a synthetic fixture file.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  },
+                  "content": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path",
+                  "content"
+                ]
+              }
+            }
+          ],
+          "timestamp": 1767225601000
+        },
+        "current_system_prompt": "Base fixture instructions.\n\nWork only with synthetic data.\n\n/synthetic/projects/Café 日本語\n\nRemove this section later.",
+        "current_tools": [
+          {
+            "name": "read",
+            "description": "Read a synthetic fixture file.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            }
+          },
+          {
+            "name": "write",
+            "description": "Write a synthetic fixture file.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "content": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path",
+                "content"
+              ]
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

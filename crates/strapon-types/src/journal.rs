@@ -1,0 +1,204 @@
+use crate::*;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Session {
+    pub id: SessionId,
+    pub root_id: SessionId,
+    pub parent_id: Option<SessionId>,
+    pub cwd: String,
+    pub name: String,
+    pub environment: Option<EnvironmentId>,
+    pub active_branch: BranchId,
+    pub metadata_revision: Revision,
+    pub created_at: TimestampMs,
+    pub updated_at: TimestampMs,
+    pub archived: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Branch {
+    pub id: BranchId,
+    pub session_id: SessionId,
+    pub head: Option<NodeId>,
+    pub context_revision: Revision,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ConversationNode {
+    pub id: NodeId,
+    pub session_id: SessionId,
+    pub branch_id: BranchId,
+    pub parent: Option<NodeId>,
+    pub payload: NodePayload,
+    pub created_at: TimestampMs,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunLease {
+    pub run_id: RunId,
+    pub epoch: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunState {
+    Running,
+    Waiting,
+    Paused,
+    Blocked,
+    Interrupted,
+    Completed,
+    Cancelled,
+}
+
+impl RunState {
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Cancelled)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Run {
+    pub id: RunId,
+    pub session_id: SessionId,
+    pub branch_id: BranchId,
+    pub epoch: u64,
+    pub state: RunState,
+    pub reason: Option<String>,
+}
+
+impl Run {
+    pub fn lease(&self) -> RunLease {
+        RunLease {
+            run_id: self.id,
+            epoch: self.epoch,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectKind {
+    ReadOnly,
+    Mutating,
+    #[default]
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolState {
+    Prepared,
+    Started,
+    Settled,
+    OutcomeUnknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessIdentity {
+    pub pid: u32,
+    pub start_identity: String,
+    pub boot_identity: String,
+    pub process_group: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ToolOutcome {
+    pub content: Vec<ContentBlock>,
+    pub is_error: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ToolInvocation {
+    pub id: ToolInvocationId,
+    pub run_id: RunId,
+    pub session_id: SessionId,
+    pub call_id: String,
+    pub name: String,
+    pub arguments: Value,
+    pub effect: EffectKind,
+    pub state: ToolState,
+    pub process: Option<ProcessIdentity>,
+    pub outcome: Option<ToolOutcome>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MailKind {
+    Update,
+    Question,
+    Answer,
+    Redirect,
+    Result,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AgentMail {
+    pub id: MailId,
+    pub from: SessionId,
+    pub to: SessionId,
+    pub reply_to: Option<MailId>,
+    pub kind: MailKind,
+    pub body: String,
+    #[serde(default)]
+    pub attachments: Vec<BlobRef>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MailItem {
+    pub sequence: MailSequence,
+    pub mail: AgentMail,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailboxCursor {
+    pub accepted: MailSequence,
+    pub delivered: MailSequence,
+    pub consumed: MailSequence,
+}
+
+/// A captured contiguous batch. New arrivals after `through` remain unread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailConsumption {
+    pub expected_consumed: MailSequence,
+    pub through: MailSequence,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct JournalEvent {
+    pub version: u32,
+    pub sequence: EventSequence,
+    pub recorded_at: TimestampMs,
+    pub session_id: SessionId,
+    pub event: Event,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum Event {
+    SessionCreated(Session),
+    SessionRenamed {
+        name: String,
+        metadata_revision: Revision,
+    },
+    BranchCreated(Branch),
+    BranchSelected {
+        branch_id: BranchId,
+        metadata_revision: Revision,
+    },
+    NodeAppended {
+        node: ConversationNode,
+        context_revision: Revision,
+    },
+    RunChanged(Run),
+    ToolChanged(ToolInvocation),
+    MailAccepted(MailItem),
+    MailDelivered {
+        through: MailSequence,
+    },
+    MailConsumed {
+        through: MailSequence,
+    },
+}

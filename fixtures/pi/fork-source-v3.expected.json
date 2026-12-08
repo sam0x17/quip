@@ -1,0 +1,227 @@
+{
+  "fixture_format": 1,
+  "source": "fork-source-v3.input.jsonl",
+  "description": "Native fork input: removing an internal label requires parent rechaining and firstKeptEntryId remapping.",
+  "aliases": {
+    "user": "00000001",
+    "label": "00000002",
+    "assistant": "00000003",
+    "compaction": "00000004",
+    "tail": "00000005"
+  },
+  "global_metadata": {
+    "header": {
+      "type": "session",
+      "version": 3,
+      "id": "fixture-fork-source-v3",
+      "timestamp": "2026-01-01T00:00:00.000Z",
+      "cwd": "/synthetic/projects/Café 日本語"
+    },
+    "reopened_leaf_id": "00000005",
+    "session_name": null,
+    "tree": [
+      {
+        "entry_id": "00000001",
+        "label": "fork-bookmark",
+        "label_timestamp": "2026-01-01T00:00:02.000Z",
+        "children": [
+          {
+            "entry_id": "00000002",
+            "children": [
+              {
+                "entry_id": "00000003",
+                "children": [
+                  {
+                    "entry_id": "00000004",
+                    "children": [
+                      {
+                        "entry_id": "00000005",
+                        "children": []
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "cases": [
+    {
+      "name": "before-native-branch-extraction",
+      "leaf": {
+        "mode": "last_serialized_entry"
+      },
+      "expected": {
+        "selected_entry_ids": [
+          "00000004",
+          "00000002",
+          "00000003",
+          "00000005"
+        ],
+        "source_message_counts": [
+          {
+            "entry_id": "00000004",
+            "count": 1
+          },
+          {
+            "entry_id": "00000002",
+            "count": 0
+          },
+          {
+            "entry_id": "00000003",
+            "count": 1
+          },
+          {
+            "entry_id": "00000005",
+            "count": 1
+          }
+        ],
+        "thinking_level": "off",
+        "model": {
+          "provider": "omlx",
+          "modelId": "local-qwen4"
+        },
+        "runtime_messages": [
+          {
+            "role": "compactionSummary",
+            "summary": "The initial user request is summarized; keep the label and assistant.",
+            "tokensBefore": 983040,
+            "timestamp": 1767225604000
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "The retained assistant follows a label entry."
+              }
+            ],
+            "timestamp": 1767225603000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "local-qwen4",
+            "thinkingLevel": "high",
+            "usage": {
+              "input": 20,
+              "output": 5,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 25,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "stopReason": "stop"
+          },
+          {
+            "role": "user",
+            "content": "Continue the extracted branch.",
+            "timestamp": 1767225605000
+          }
+        ],
+        "llm_messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "The conversation history before this point was compacted into the following summary:\n\n<summary>\nThe initial user request is summarized; keep the label and assistant.\n</summary>"
+              }
+            ],
+            "timestamp": 1767225604000
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "The retained assistant follows a label entry."
+              }
+            ],
+            "timestamp": 1767225603000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "local-qwen4",
+            "thinkingLevel": "high",
+            "usage": {
+              "input": 20,
+              "output": 5,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 25,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "stopReason": "stop"
+          },
+          {
+            "role": "user",
+            "content": "Continue the extracted branch.",
+            "timestamp": 1767225605000
+          }
+        ],
+        "collapsed_system_messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "The conversation history before this point was compacted into the following summary:\n\n<summary>\nThe initial user request is summarized; keep the label and assistant.\n</summary>"
+              }
+            ],
+            "timestamp": 1767225604000
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "The retained assistant follows a label entry."
+              }
+            ],
+            "timestamp": 1767225603000,
+            "api": "openai-completions",
+            "provider": "omlx",
+            "model": "local-qwen4",
+            "thinkingLevel": "high",
+            "usage": {
+              "input": 20,
+              "output": 5,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 25,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "stopReason": "stop"
+          },
+          {
+            "role": "user",
+            "content": "Continue the extracted branch.",
+            "timestamp": 1767225605000
+          }
+        ],
+        "current_system_message": null,
+        "current_system_prompt": "",
+        "current_tools": []
+      }
+    }
+  ]
+}

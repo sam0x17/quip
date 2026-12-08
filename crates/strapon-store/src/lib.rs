@@ -1,0 +1,583 @@
+//! Durable session journal and projections for strapon.
+//!
+//! One synchronous connection is owned by one runtime worker. Domain changes,
+//! audit events, and successful command receipts share a SQLite transaction.
+//! Callers publish wake notifications only after `execute` returns successfully.
+
+mod commands;
+mod error;
+mod schema;
+
+pub use error::{Result, StoreError};
+pub use schema::SCHEMA_VERSION;
+
+use rusqlite::{Connection, OptionalExtension, Params, TransactionBehavior, params};
+use serde::{Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
+use std::{fs, path::Path};
+use strapon_types::*;
+
+/// Larger content needs blob references; this crate does not store blob bytes.
+pub const MAX_RECORD_BYTES: usize = 1024 * 1024;
+/// Queries may return fewer rows than the requested item count. Continue from
+/// the last returned cursor; no row is skipped when a byte boundary is reached.
+pub const MAX_PAGE_BYTES: usize = 2 * 1024 * 1024;
+
+pub struct Store {
+    connection: Connection,
+}
+
+impl Store {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let existing = match fs::symlink_metadata(path) {
+            Ok(metadata) => Some(metadata),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        if let Some(metadata) = &existing {
+            if !metadata.is_file() || metadata.file_type().is_symlink() {
+                return Err(StoreError::Invalid(
+                    "database must be a regular file".into(),
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if metadata.uid() != rustix::process::geteuid().as_raw() {
+                    return Err(StoreError::Invalid(
+                        "database belongs to another user".into(),
+                    ));
+                }
+            }
+            if metadata.len() != 0 {
+                schema::preflight(path)?;
+            }
+        }
+        if existing.is_none() {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                let mut builder = fs::DirBuilder::new();
+                builder.recursive(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                builder.create(parent)?;
+            }
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            options.open(path)?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        }
+        let mut connection = Connection::open(path)?;
+        schema::initialize(&mut connection)?;
+        Ok(Self { connection })
+    }
+
+    pub fn in_memory() -> Result<Self> {
+        let mut connection = Connection::open_in_memory()?;
+        schema::initialize(&mut connection)?;
+        Ok(Self { connection })
+    }
+
+    /// Replayed success receipts precede CAS/lease validation. A receipt is an
+    /// acknowledgement of past work, not fresh authority to launch a process.
+    pub fn execute(
+        &mut self,
+        request: &CommandRequest,
+        now: TimestampMs,
+    ) -> Result<CommandOutcome> {
+        let request_hash = request_hash(request)?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let receipt: Option<(String, String)> = tx
+            .query_row(
+                "SELECT request_hash, outcome FROM commands WHERE id = ?1",
+                [request.id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((saved_hash, outcome)) = receipt {
+            if saved_hash != request_hash {
+                return Err(StoreError::Conflict(
+                    "command ID was already used with another request".into(),
+                ));
+            }
+            return Ok(serde_json::from_str(&outcome)?);
+        }
+        sql_integer(now)?;
+        let before = last_sequence(&tx)?;
+        let result = commands::apply(&tx, &request.command, now)?;
+        let after = last_sequence(&tx)?;
+        if after <= before {
+            return Err(StoreError::Corrupt(
+                "successful command emitted no journal event".into(),
+            ));
+        }
+        let outcome = CommandOutcome {
+            command_id: request.id,
+            first_event: increment(before)?,
+            last_event: after,
+            result,
+        };
+        tx.execute(
+            "INSERT INTO commands(id, request_hash, outcome) VALUES (?1, ?2, ?3)",
+            params![request.id.to_string(), request_hash, json(&outcome)?],
+        )?;
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    pub fn get_session(&self, id: SessionId) -> Result<Session> {
+        session(&self.connection, id)
+    }
+    pub fn get_branch(&self, id: BranchId) -> Result<Branch> {
+        branch(&self.connection, id)
+    }
+    pub fn get_run(&self, id: RunId) -> Result<Run> {
+        run(&self.connection, id)
+    }
+    pub fn get_tool(&self, id: ToolInvocationId) -> Result<ToolInvocation> {
+        tool(&self.connection, id)
+    }
+
+    pub fn list_sessions(&self, limit: u32) -> Result<Vec<Session>> {
+        query_limit(limit)?;
+        page_records(
+            &self.connection,
+            "SELECT record FROM sessions WHERE archived = 0 ORDER BY updated_at DESC, id DESC LIMIT ?1",
+            [limit],
+        )
+    }
+
+    /// A cursor is exclusive and must be on this branch's current immutable path.
+    /// Point lookups keep payloads out of a recursive SQL sort. At most one record
+    /// beyond the page's byte boundary is inspected, without deserializing it.
+    pub fn read_branch(
+        &self,
+        id: BranchId,
+        before: Option<NodeId>,
+        limit: u32,
+    ) -> Result<Vec<ConversationNode>> {
+        query_limit(limit)?;
+        let branch = branch(&self.connection, id)?;
+        let start = if let Some(before) = before {
+            if !is_ancestor(&self.connection, branch.session_id, branch.head, before)? {
+                return Err(StoreError::Invalid(
+                    "node cursor is not on the requested branch".into(),
+                ));
+            }
+            node(&self.connection, before)?.parent
+        } else {
+            branch.head
+        };
+        let Some(start) = start else {
+            return Ok(Vec::new());
+        };
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut statement = self
+            .connection
+            .prepare("SELECT parent_id, record FROM nodes WHERE id = ?1 AND session_id = ?2")?;
+        let mut cursor = Some(start);
+        let mut result = Vec::new();
+        let mut bytes = 0;
+        while let Some(id) = cursor {
+            if result.len() >= limit as usize {
+                break;
+            }
+            let (parent, value): (Option<String>, String) = statement.query_row(
+                params![id.to_string(), branch.session_id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            check_record(&value)?;
+            if !result.is_empty() && bytes + value.len() > MAX_PAGE_BYTES {
+                break;
+            }
+            bytes += value.len();
+            result.push(serde_json::from_str(&value)?);
+            cursor = parent
+                .map(|parent| {
+                    parent
+                        .parse()
+                        .map_err(|_| StoreError::Corrupt("invalid parent node ID".into()))
+                })
+                .transpose()?;
+        }
+        Ok(result)
+    }
+
+    pub fn read_events(&self, after: EventSequence, limit: u32) -> Result<Vec<JournalEvent>> {
+        query_limit(limit)?;
+        let mut stmt = self.connection.prepare(
+            "SELECT sequence, version, recorded_at, session_id, event FROM events WHERE sequence > ?1 ORDER BY sequence LIMIT ?2")?;
+        let rows = stmt.query_map(params![sql_integer(after)?, limit], |r| {
+            Ok((
+                read_u64(r, 0)?,
+                r.get::<_, u32>(1)?,
+                read_u64(r, 2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?;
+        let mut result = Vec::new();
+        let mut bytes = 0;
+        for r in rows {
+            let (sequence, version, recorded_at, session_id, payload) = r?;
+            check_record(&payload)?;
+            let size = payload.len() + 256;
+            if !result.is_empty() && bytes + size > MAX_PAGE_BYTES {
+                break;
+            }
+            bytes += size;
+            result.push(JournalEvent {
+                sequence,
+                version,
+                recorded_at,
+                session_id: session_id
+                    .parse()
+                    .map_err(|_| StoreError::Corrupt("invalid journal session ID".into()))?,
+                event: serde_json::from_str(&payload)?,
+            });
+        }
+        Ok(result)
+    }
+
+    pub fn read_mail(
+        &self,
+        id: SessionId,
+        after: MailSequence,
+        limit: u32,
+    ) -> Result<Vec<MailItem>> {
+        query_limit(limit)?;
+        session(&self.connection, id)?;
+        page_records(
+            &self.connection,
+            "SELECT record FROM mail WHERE recipient = ?1 AND sequence > ?2 ORDER BY sequence LIMIT ?3",
+            params![id.to_string(), sql_integer(after)?, limit],
+        )
+    }
+
+    pub fn mailbox_cursor(&self, id: SessionId) -> Result<MailboxCursor> {
+        mailbox(&self.connection, id)
+    }
+    pub fn last_event_sequence(&self) -> Result<EventSequence> {
+        last_sequence(&self.connection)
+    }
+
+    /// Only the current daemon directory-lock owner may invoke recovery.
+    /// Prepared invocations never crossed the dispatch boundary and stay prepared.
+    pub fn recover_interrupted(&mut self, now: TimestampMs) -> Result<Vec<Run>> {
+        sql_integer(now)?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let runs: Vec<Run> = records(
+            &tx,
+            "SELECT record FROM runs WHERE state NOT IN ('completed','cancelled') ORDER BY id",
+            [],
+        )?;
+        let mut changed = Vec::new();
+        for mut run in runs {
+            let unknown = commands::mark_started_unknown(&tx, &run, now)?;
+            let active = matches!(run.state, RunState::Running | RunState::Waiting);
+            if active || unknown {
+                run.epoch = increment(run.epoch)?;
+                if active {
+                    let has_unknown = commands::has_unknown(&tx, run.id)?;
+                    run.state = if has_unknown {
+                        RunState::Blocked
+                    } else {
+                        RunState::Interrupted
+                    };
+                    run.reason = Some(
+                        if has_unknown {
+                            "tool_outcome_unknown"
+                        } else {
+                            "daemon_interrupted"
+                        }
+                        .into(),
+                    );
+                }
+                put_run(&tx, &run)?;
+                emit(&tx, run.session_id, Event::RunChanged(run.clone()), now)?;
+                changed.push(run);
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+}
+
+fn json<T: Serialize>(value: &T) -> Result<String> {
+    let json = serde_json::to_string(value)?;
+    if json.len() > MAX_RECORD_BYTES {
+        return Err(StoreError::Invalid(
+            "journal record exceeds 1MiB; large content requires blob storage".into(),
+        ));
+    }
+    Ok(json)
+}
+fn check_record(value: &str) -> Result<()> {
+    if value.len() > MAX_RECORD_BYTES {
+        return Err(StoreError::Corrupt(
+            "stored record exceeds its size limit".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn request_hash(request: &CommandRequest) -> Result<String> {
+    fn sort(value: serde_json::Value) -> serde_json::Value {
+        match value {
+            serde_json::Value::Object(map) => {
+                let mut pairs: Vec<_> = map.into_iter().collect();
+                pairs.sort_by(|(a, _), (b, _)| a.cmp(b));
+                serde_json::Value::Object(pairs.into_iter().map(|(k, v)| (k, sort(v))).collect())
+            }
+            serde_json::Value::Array(items) => {
+                serde_json::Value::Array(items.into_iter().map(sort).collect())
+            }
+            other => other,
+        }
+    }
+    let canonical = serde_json::to_vec(&sort(serde_json::to_value(&request.command)?))?;
+    if canonical.len() > MAX_FRAME_BYTES {
+        return Err(StoreError::Invalid(
+            "command exceeds the maximum frame size".into(),
+        ));
+    }
+    let digest = Sha256::digest(canonical);
+    Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn sql_integer(value: u64) -> Result<i64> {
+    i64::try_from(value)
+        .map_err(|_| StoreError::Invalid("integer exceeds SQLite's signed range".into()))
+}
+fn increment(value: u64) -> Result<u64> {
+    let next = value
+        .checked_add(1)
+        .ok_or_else(|| StoreError::Invalid("counter exhausted".into()))?;
+    sql_integer(next)?;
+    Ok(next)
+}
+fn query_limit(limit: u32) -> Result<()> {
+    if limit > MAX_QUERY_ITEMS {
+        return Err(StoreError::Invalid(format!(
+            "query limit exceeds {MAX_QUERY_ITEMS}"
+        )));
+    }
+    Ok(())
+}
+fn records<T: DeserializeOwned>(
+    connection: &Connection,
+    sql: &str,
+    params: impl Params,
+) -> Result<Vec<T>> {
+    let mut stmt = connection.prepare(sql)?;
+    let rows = stmt.query_map(params, |r| r.get::<_, String>(0))?;
+    rows.map(|r| {
+        let value = r?;
+        check_record(&value)?;
+        Ok(serde_json::from_str(&value)?)
+    })
+    .collect()
+}
+fn page_records<T: DeserializeOwned>(
+    connection: &Connection,
+    sql: &str,
+    params: impl Params,
+) -> Result<Vec<T>> {
+    let mut stmt = connection.prepare(sql)?;
+    let rows = stmt.query_map(params, |r| r.get::<_, String>(0))?;
+    let mut result = Vec::new();
+    let mut bytes = 0;
+    for row in rows {
+        let value = row?;
+        check_record(&value)?;
+        if !result.is_empty() && bytes + value.len() > MAX_PAGE_BYTES {
+            break;
+        }
+        bytes += value.len();
+        result.push(serde_json::from_str(&value)?);
+    }
+    Ok(result)
+}
+fn record<T: DeserializeOwned>(
+    connection: &Connection,
+    sql: &str,
+    id: String,
+    kind: &'static str,
+) -> Result<T> {
+    let value: Option<String> = connection.query_row(sql, [&id], |r| r.get(0)).optional()?;
+    let value = value.ok_or(StoreError::NotFound { kind, id })?;
+    check_record(&value)?;
+    Ok(serde_json::from_str(&value)?)
+}
+fn session(c: &Connection, id: SessionId) -> Result<Session> {
+    record(
+        c,
+        "SELECT record FROM sessions WHERE id = ?1",
+        id.to_string(),
+        "session",
+    )
+}
+fn branch(c: &Connection, id: BranchId) -> Result<Branch> {
+    record(
+        c,
+        "SELECT record FROM branches WHERE id = ?1",
+        id.to_string(),
+        "branch",
+    )
+}
+fn node(c: &Connection, id: NodeId) -> Result<ConversationNode> {
+    record(
+        c,
+        "SELECT record FROM nodes WHERE id = ?1",
+        id.to_string(),
+        "node",
+    )
+}
+fn run(c: &Connection, id: RunId) -> Result<Run> {
+    record(
+        c,
+        "SELECT record FROM runs WHERE id = ?1",
+        id.to_string(),
+        "run",
+    )
+}
+fn tool(c: &Connection, id: ToolInvocationId) -> Result<ToolInvocation> {
+    record(
+        c,
+        "SELECT record FROM tools WHERE id = ?1",
+        id.to_string(),
+        "tool invocation",
+    )
+}
+fn mailbox(c: &Connection, id: SessionId) -> Result<MailboxCursor> {
+    session(c, id)?;
+    Ok(c.query_row(
+        "SELECT accepted, delivered, consumed FROM mailbox_cursors WHERE session_id = ?1",
+        [id.to_string()],
+        |r| {
+            Ok(MailboxCursor {
+                accepted: read_u64(r, 0)?,
+                delivered: read_u64(r, 1)?,
+                consumed: read_u64(r, 2)?,
+            })
+        },
+    )?)
+}
+fn last_sequence(c: &Connection) -> Result<EventSequence> {
+    Ok(
+        c.query_row("SELECT coalesce(max(sequence), 0) FROM events", [], |r| {
+            read_u64(r, 0)
+        })?,
+    )
+}
+fn emit(c: &Connection, id: SessionId, event: Event, now: TimestampMs) -> Result<EventSequence> {
+    c.execute(
+        "INSERT INTO events(version, recorded_at, session_id, event) VALUES (?1, ?2, ?3, ?4)",
+        params![
+            JOURNAL_VERSION,
+            sql_integer(now)?,
+            id.to_string(),
+            json(&event)?
+        ],
+    )?;
+    u64::try_from(c.last_insert_rowid())
+        .map_err(|_| StoreError::Corrupt("negative event sequence".into()))
+}
+fn put_session(c: &Connection, session: &Session) -> Result<()> {
+    c.execute("UPDATE sessions SET active_branch = ?1, metadata_revision = ?2, updated_at = ?3, archived = ?4, record = ?5 WHERE id = ?6",
+        params![session.active_branch.to_string(), sql_integer(session.metadata_revision)?, sql_integer(session.updated_at)?, session.archived, json(session)?, session.id.to_string()])?;
+    Ok(())
+}
+fn put_branch(c: &Connection, branch: &Branch) -> Result<()> {
+    c.execute(
+        "UPDATE branches SET head = ?1, context_revision = ?2, record = ?3 WHERE id = ?4",
+        params![
+            branch.head.map(|v| v.to_string()),
+            sql_integer(branch.context_revision)?,
+            json(branch)?,
+            branch.id.to_string()
+        ],
+    )?;
+    Ok(())
+}
+fn run_state(state: RunState) -> &'static str {
+    match state {
+        RunState::Running => "running",
+        RunState::Waiting => "waiting",
+        RunState::Paused => "paused",
+        RunState::Blocked => "blocked",
+        RunState::Interrupted => "interrupted",
+        RunState::Completed => "completed",
+        RunState::Cancelled => "cancelled",
+    }
+}
+fn tool_state(state: ToolState) -> &'static str {
+    match state {
+        ToolState::Prepared => "prepared",
+        ToolState::Started => "started",
+        ToolState::Settled => "settled",
+        ToolState::OutcomeUnknown => "outcome_unknown",
+    }
+}
+fn put_run(c: &Connection, run: &Run) -> Result<()> {
+    c.execute(
+        "UPDATE runs SET epoch = ?1, state = ?2, record = ?3 WHERE id = ?4",
+        params![
+            sql_integer(run.epoch)?,
+            run_state(run.state),
+            json(run)?,
+            run.id.to_string()
+        ],
+    )?;
+    Ok(())
+}
+fn put_tool(c: &Connection, tool: &ToolInvocation) -> Result<()> {
+    c.execute(
+        "UPDATE tools SET state = ?1, record = ?2 WHERE id = ?3",
+        params![tool_state(tool.state), json(tool)?, tool.id.to_string()],
+    )?;
+    Ok(())
+}
+fn is_ancestor(
+    c: &Connection,
+    session: SessionId,
+    head: Option<NodeId>,
+    target: NodeId,
+) -> Result<bool> {
+    let Some(head) = head else {
+        return Ok(false);
+    };
+    Ok(c.query_row("WITH RECURSIVE ancestry(id, parent_id) AS (
+        SELECT id, parent_id FROM nodes WHERE id = ?1 AND session_id = ?2
+        UNION ALL SELECT n.id, n.parent_id FROM nodes n JOIN ancestry a ON n.id = a.parent_id WHERE n.session_id = ?2
+    ) SELECT EXISTS(SELECT 1 FROM ancestry WHERE id = ?3)", params![head.to_string(), session.to_string(), target.to_string()], |r| r.get(0))?)
+}
+
+fn read_u64(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u64> {
+    let value: i64 = row.get(index)?;
+    u64::try_from(value).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            index,
+            rusqlite::types::Type::Integer,
+            Box::new(error),
+        )
+    })
+}

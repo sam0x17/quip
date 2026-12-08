@@ -1,0 +1,141 @@
+name: Checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  foundation:
+    name: ${{ matrix.platform.name }} / Rust ${{ matrix.toolchain }}
+    runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 25
+    env:
+      RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - name: macOS ARM64
+            runner: macos-15
+            architecture: arm64
+          - name: Linux x86_64
+            runner: ubuntu-24.04
+            architecture: x86_64
+        toolchain: ["1.100.0", "1.89.0"]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Verify runner architecture
+        env:
+          EXPECTED_ARCHITECTURE: ${{ matrix.platform.architecture }}
+        run: test "$(uname -m)" = "$EXPECTED_ARCHITECTURE"
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          components: rustfmt, clippy
+      - name: Formatting
+        if: matrix.toolchain == '1.100.0'
+        run: cargo fmt --all --check
+      - name: Clippy
+        if: matrix.toolchain == '1.100.0'
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Workspace check
+        run: cargo check --workspace --all-targets --all-features --locked
+      - name: Workspace tests
+        run: cargo test --workspace --all-targets --all-features --locked
+      - name: Documentation tests
+        run: cargo test --workspace --doc --all-features --locked
+      - name: Rustdoc
+        if: matrix.toolchain == '1.100.0'
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps --all-features --locked
+      - name: Runtime client-only check
+        run: cargo check -p strapon-runtime --no-default-features --features client --all-targets --locked
+      - name: Tools SDK-only check
+        run: cargo check -p strapon-tools --no-default-features --features sdk --all-targets --locked
+      - name: Check dependency boundaries
+        run: |
+          python3 - <<'PY'
+          import subprocess
+
+          def check_tree(package, feature, forbidden):
+              output = subprocess.check_output([
+                  "cargo", "tree", "-p", package, "--no-default-features",
+                  "--features", feature, "--edges", "normal", "--prefix", "none",
+                  "--format", "{p} features=[{f}]", "--locked",
+              ], text=True)
+              rows = output.splitlines()
+              assert rows[0].endswith(f"features=[{feature}]"), rows[0]
+              names = {row.split()[0] for row in rows}
+              unexpected = names & forbidden
+              assert not unexpected, f"{package}: unexpected dependencies: {sorted(unexpected)}"
+              print(f"{package} ({feature}): dependency boundary passed")
+
+          server = {"strapon-store", "strapon-agent", "strapon-models"}
+          check_tree("strapon-runtime", "client", server)
+          check_tree("strapon-tools", "sdk", server | {"strapon-runtime", "rmcp"})
+          PY
+      - name: Check package manifests and contents
+        if: matrix.platform.runner == 'ubuntu-24.04' && matrix.toolchain == '1.100.0'
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path, PurePosixPath
+          import subprocess
+
+          metadata = json.loads(subprocess.check_output([
+              "cargo", "metadata", "--locked", "--no-deps", "--format-version", "1",
+          ], text=True))
+          members = set(metadata["workspace_members"])
+          packages = [p for p in metadata["packages"] if p["id"] in members]
+          local = {p["name"]: p for p in packages}
+          root = Path(metadata["workspace_root"])
+          assert (root / "Cargo.lock").is_file(), "workspace lockfile is missing"
+          generated = {".cargo_vcs_info.json", "Cargo.lock", "Cargo.toml", "Cargo.toml.orig"}
+
+          for package in packages:
+              name = package["name"]
+              for key, expected in {
+                  "publish": [], "edition": "2024", "rust_version": "1.89",
+                  "authors": ["sam0x17"], "license": "MIT", "readme": "README.md",
+                  "repository": "https://github.com/sam0x17/strapon",
+              }.items():
+                  assert package[key] == expected, f"{name}: unexpected {key}: {package[key]!r}"
+              assert package["description"], f"{name}: missing description"
+              directory = Path(package["manifest_path"]).parent
+              assert (directory / "LICENSE").read_bytes() == (root / "LICENSE").read_bytes(), name
+              for dependency in package["dependencies"]:
+                  if dependency.get("path"):
+                      target = local[dependency["name"]]
+                      assert dependency["req"] == "^" + target["version"], (name, dependency)
+              files = set(subprocess.check_output([
+                  "cargo", "package", "-p", name, "--list", "--locked", "--allow-dirty",
+              ], text=True).splitlines())
+              required = {"Cargo.toml", "README.md", "LICENSE"}
+              required.update(Path(t["src_path"]).relative_to(directory).as_posix()
+                              for t in package["targets"])
+              assert required <= files, f"{name}: missing package files: {sorted(required - files)}"
+              for filename in files:
+                  path = PurePosixPath(filename)
+                  assert not path.is_absolute() and ".." not in path.parts, (name, filename)
+                  allowed = filename in generated | {"README.md", "LICENSE"}
+                  assert allowed or path.parts[0] in {"src", "tests"}, (name, filename)
+              print(f"{name}: metadata and {len(files)} package paths checked")
+          PY

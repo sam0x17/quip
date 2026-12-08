@@ -1,0 +1,128 @@
+use crate::{NodeId, Revision};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobRef {
+    pub sha256: String,
+    pub byte_length: u64,
+    pub media_type: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ContentBlock {
+    Text {
+        text: String,
+    },
+    Thinking {
+        text: String,
+    },
+    Image {
+        source: BlobRef,
+    },
+    ToolCall {
+        call_id: String,
+        name: String,
+        arguments: Value,
+    },
+    Resource {
+        source: BlobRef,
+        description: String,
+    },
+}
+
+impl ContentBlock {
+    pub fn text(value: impl Into<String>) -> Self {
+        Self::Text { text: value.into() }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenUsage {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Message {
+    pub role: Role,
+    pub content: Vec<ContentBlock>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TokenUsage>,
+}
+
+impl Message {
+    pub fn text(role: Role, text: impl Into<String>) -> Self {
+        Self {
+            role,
+            content: vec![ContentBlock::text(text)],
+            tool_call_id: None,
+            model: None,
+            usage: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ToolDefinition {
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
+}
+
+/// Ordered sections preserve prompt replay order. None removes a section.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SystemPatch {
+    pub sections: Vec<(String, Option<String>)>,
+    pub text: Option<String>,
+    pub tools_added: Vec<ToolDefinition>,
+    pub tools_removed: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum NodePayload {
+    Message(Message),
+    SystemPatch(SystemPatch),
+    ContextEdit {
+        target: NodeId,
+        replacement: Option<Vec<ContentBlock>>,
+    },
+    Compaction {
+        summary: String,
+        /// None retains no earlier nodes. The raw tree remains intact.
+        first_kept: Option<NodeId>,
+        source_revision: Revision,
+        system_checkpoint: SystemPatch,
+    },
+    BranchSummary {
+        from: NodeId,
+        summary: String,
+    },
+    CustomMessage {
+        kind: String,
+        content: Vec<ContentBlock>,
+        display: bool,
+    },
+    /// Unknown imported entries are preserved; the importer decides if execution is safe.
+    ImportedOpaque {
+        source_format: String,
+        original: Value,
+    },
+}

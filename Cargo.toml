@@ -1,0 +1,40 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0-alpha.1"
+edition = "2024"
+rust-version = "1.89"
+authors = ["sam0x17"]
+license = "MIT"
+repository = "https://github.com/sam0x17/strapon"
+publish = false
+
+[workspace.dependencies]
+strapon-types = { path = "crates/strapon-types", version = "0.1.0-alpha.1" }
+strapon-store = { path = "crates/strapon-store", version = "0.1.0-alpha.1" }
+strapon-runtime = { path = "crates/strapon-runtime", version = "0.1.0-alpha.1", default-features = false }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+thiserror = "2.0.21"
+uuid = { version = "1.29.3", features = ["v7", "serde"] }
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }
+sha2 = "0.11.3"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "sync", "time", "signal"] }
+clap = { version = "4.6.10", features = ["derive"] }
+tempfile = "3.27.0"
+fs2 = "0.4.3"
+rustix = { version = "1.1", features = ["process"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

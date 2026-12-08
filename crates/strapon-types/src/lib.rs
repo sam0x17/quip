@@ -1,0 +1,28 @@
+//! Versioned data shared by the journal, agent executor, and local clients.
+//!
+//! Environment values never belong in these types. Only opaque references to
+//! the private environment store may cross the journal/client boundary.
+
+mod command;
+mod ids;
+mod journal;
+mod message;
+mod protocol;
+
+pub use command::*;
+pub use ids::*;
+pub use journal::*;
+pub use message::*;
+pub use protocol::*;
+
+pub const JOURNAL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Milliseconds since the Unix epoch; supplied by the caller for deterministic tests.
+pub type TimestampMs = u64;
+/// Revision of one explicitly named resource, not a global event cursor.
+pub type Revision = u64;
+/// Durable audit-log cursor. Zero means before the first event.
+pub type EventSequence = u64;
+/// A sequence local to a single recipient mailbox. Zero means no messages.
+pub type MailSequence = u64;
