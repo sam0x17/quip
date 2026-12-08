@@ -354,7 +354,9 @@ async fn run_setup(
         let activated = service
             .activate_setup_cutover(expected, settings, &source.runtime)
             .await?;
-        eprintln!("Quip now manages the legacy oMLX port. To restore qwen-pi, run `quip migration rollback`.");
+        eprintln!(
+            "Quip now manages the legacy oMLX port. To restore qwen-pi, run `quip migration rollback`."
+        );
         activated
     } else {
         service.activate_setup(expected, settings).await?

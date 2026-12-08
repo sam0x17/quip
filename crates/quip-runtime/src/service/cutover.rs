@@ -1,7 +1,7 @@
 //! Restore the legacy service only after Quip has drained and stopped.
 
-use super::*;
 use super::qwen_pi::{LegacySnapshot, PORT};
+use super::*;
 use crate::settings::{ExecutionSettings, SettingsStore};
 
 #[derive(Serialize, Deserialize)]
@@ -187,7 +187,8 @@ pub(super) fn was_rolled_back(layout: &Layout) -> ServiceResult<bool> {
 }
 
 fn saved_legacy_port(layout: &Layout) -> ServiceResult<bool> {
-    let store = SettingsStore::open(&layout.identity.config).map_err(super::setup::settings_error)?;
+    let store =
+        SettingsStore::open(&layout.identity.config).map_err(super::setup::settings_error)?;
     let snapshot = match store.load() {
         Ok(snapshot) => snapshot,
         Err(crate::settings::SettingsError::Missing) => return Ok(false),

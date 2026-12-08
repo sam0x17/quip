@@ -1,7 +1,7 @@
 //! Apply a prepared settings snapshot together with the owned service.
 
-use super::*;
 use super::qwen_pi::{LegacySnapshot, PORT};
+use super::*;
 use crate::settings::{
     ExecutionSettings, Settings, SettingsActivation, SettingsError, SettingsStamp, SettingsStore,
     SetupSettings,

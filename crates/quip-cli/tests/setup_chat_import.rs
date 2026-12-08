@@ -154,7 +154,11 @@ fn cutover_preview_reports_the_requested_handover_without_installing() {
     );
     sources.assert_no_destination();
 
-    let output = sources.quip().args(["setup", "--cutover"]).output().unwrap();
+    let output = sources
+        .quip()
+        .args(["setup", "--cutover"])
+        .output()
+        .unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("--import-qwen-pi"));
     sources.assert_no_destination();
