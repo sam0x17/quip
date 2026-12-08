@@ -1,14 +1,19 @@
 //! Bounded transcript previews. The journal remains the full source of history.
 
+mod tool;
+
+use crate::markdown::{MarkdownOptions, render_markdown};
+
 use ratatui::{
     style::{Color, Modifier, Style},
-    text::Line,
+    text::{Line, Span},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io::Write,
 };
 use strapon_types::{ContentBlock, ConversationNode, NodeId, NodePayload, Role, TextBlobKind};
+use tool::{call_details, render_tool, tool_argument_preview};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -21,35 +26,82 @@ const MAX_ROWS: usize = 4096;
 const TRUNCATED: &str = "\n[Preview truncated; full content remains in saved history.]";
 const HISTORY_NOTICE: &str = "[Earlier saved history is outside this view.]";
 const ROW_NOTICE: &str = "[Earlier display rows omitted; saved history is unchanged.]";
-const MESSAGE_TEXT: Color = Color::Rgb(222, 224, 225);
-const USER_BACKGROUND: Color = Color::Rgb(33, 59, 73);
-const THINKING_TEXT: Color = Color::Rgb(150, 160, 164);
-const TOOL_PENDING_BACKGROUND: Color = Color::Rgb(52, 56, 58);
-const TOOL_SUCCESS_BACKGROUND: Color = Color::Rgb(37, 65, 49);
-const TOOL_ERROR_BACKGROUND: Color = Color::Rgb(91, 40, 42);
-const TOOL_OUTPUT: Color = Color::Rgb(157, 165, 169);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
-    Plain,
-    Reasoning,
-    Tool,
+const MUTED: Style = Style::new().add_modifier(Modifier::DIM);
+const THINKING: Style = MUTED.add_modifier(Modifier::ITALIC);
+const ACCENT: Style = Style::new().fg(Color::Magenta);
+const WARNING: Style = Style::new().fg(Color::Yellow);
+const ERROR: Style = Style::new().fg(Color::Red);
+const TOOL_TITLE: Style = Style::new().add_modifier(Modifier::BOLD);
+
+/// Styles shared by journal entries and the live preview. Default styles use
+/// Pi's ANSI palette fallback when the terminal cannot report its colors.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TranscriptTheme {
+    pub(crate) user: Style,
+    pub(crate) custom: Style,
+    pub(crate) tool_pending: Style,
+    pub(crate) tool_success: Style,
+    pub(crate) tool_error: Style,
+    pub(crate) thinking: Style,
+    pub(crate) tool_output: Style,
+    pub(crate) accent: Style,
+    pub(crate) error: Style,
+    pub(crate) warning: Style,
 }
 
-#[derive(Clone, Debug)]
+impl Default for TranscriptTheme {
+    fn default() -> Self {
+        Self {
+            user: Style::new(),
+            custom: Style::new(),
+            tool_pending: Style::new(),
+            tool_success: Style::new(),
+            tool_error: Style::new(),
+            thinking: THINKING,
+            tool_output: MUTED,
+            accent: ACCENT,
+            error: ERROR,
+            warning: WARNING,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum Kind {
+    Plain,
+    Markdown,
+    Reasoning,
+    Skill,
+    Tool(ToolPreview),
+}
+
+#[derive(Debug)]
 struct Section {
     title: String,
     body: String,
     kind: Kind,
     color: Color,
-    tool_call: Option<String>,
+}
+
+#[derive(Debug)]
+struct ToolPreview {
+    id: Option<String>,
+    detail: String,
+    range: String,
+}
+
+enum EntryKind {
+    User,
+    Assistant,
+    Diagnostic,
+    Custom { collapsed: Option<&'static str> },
+    Tool { id: Option<String>, failed: bool },
 }
 
 struct Entry {
     id: NodeId,
-    role: Option<Role>,
-    tool_result: Option<String>,
-    tool_error: bool,
+    kind: EntryKind,
     sections: Vec<Section>,
     bytes: usize,
 }
@@ -61,6 +113,7 @@ pub(crate) struct Transcript {
     earlier_history: bool,
     thinking: bool,
     tools: bool,
+    theme: TranscriptTheme,
     cached_width: Option<u16>,
     cached_rows: Vec<Line<'static>>,
 }
@@ -73,6 +126,7 @@ impl Default for Transcript {
             earlier_history: false,
             thinking: true,
             tools: false,
+            theme: TranscriptTheme::default(),
             cached_width: None,
             cached_rows: Vec::new(),
         }
@@ -124,6 +178,64 @@ impl Transcript {
         }
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn assistant_preview_rows(
+        &self,
+        text: &str,
+        thinking: &str,
+        show_thinking: bool,
+        width: u16,
+    ) -> Vec<Line<'static>> {
+        let mut rows = Rows::new(self.theme);
+        let mut builder = Builder::new();
+        builder.reasoning("", thinking, 2048, 0);
+        builder.section("", text, Kind::Markdown, Color::Reset);
+        let entry = builder.finish(NodeId::new(), EntryKind::Assistant);
+        entry.render(&mut rows, width, show_thinking, false, |_| None);
+        rows.finish(width)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn tool_preview_rows(
+        &self,
+        name: &str,
+        arguments: &str,
+        width: u16,
+    ) -> Vec<Line<'static>> {
+        let mut rows = Rows::new(self.theme);
+        let name = fragment(name);
+        let arguments = safe_text(arguments);
+        let parsed = serde_json::from_str(&arguments).ok();
+        let (detail, range) = parsed
+            .as_ref()
+            .map(|json| call_details(&name, json))
+            .unwrap_or_default();
+        let arguments = if name == "write" {
+            parsed
+                .as_ref()
+                .map(|json| tool_argument_preview(&name, json, MAX_NODE_BYTES).0)
+                .unwrap_or_default()
+        } else {
+            arguments
+        };
+        let call = ToolPreview {
+            id: None,
+            detail,
+            range,
+        };
+        render_tool(&mut rows, width, &name, &call, &arguments, None, self.tools);
+        rows.finish(width)
+    }
+
+    // The terminal may discover theme colors after the first frame.
+    #[allow(dead_code)]
+    pub(crate) fn set_theme(&mut self, theme: TranscriptTheme) {
+        if self.theme != theme {
+            self.theme = theme;
+            self.cached_width = None;
+        }
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
@@ -145,106 +257,24 @@ impl Transcript {
     pub(crate) fn rows(&mut self, width: u16) -> &[Line<'static>] {
         let width = width.max(1);
         if self.cached_width != Some(width) {
-            let mut rows = Rows::default();
-            let results: BTreeMap<_, _> = self
-                .entries
-                .iter()
-                .filter_map(|entry| entry.tool_result.as_deref().map(|id| (id, entry)))
-                .collect();
-            let mut shown_results = BTreeSet::new();
+            let mut rows = Rows::new(self.theme);
             if self.earlier_history {
                 rows.wrapped(HISTORY_NOTICE, width, Style::default().fg(Color::DarkGray));
             }
-            for entry in &self.entries {
-                if entry
-                    .tool_result
-                    .as_deref()
-                    .is_some_and(|id| shown_results.contains(id))
-                {
-                    continue;
-                }
-                let user_style = Style::default().fg(MESSAGE_TEXT).bg(USER_BACKGROUND);
-                let user_message = entry.role == Some(Role::User) && !entry.sections.is_empty();
-                if user_message {
-                    rows.push(Line::styled(" ".repeat(usize::from(width)), user_style));
-                }
-                for section in &entry.sections {
-                    if let Some(call_id) = section.tool_call.as_deref() {
-                        let result = results.get(call_id).copied();
-                        if result.is_some() {
-                            shown_results.insert(call_id);
-                        }
-                        rows.tool(&section.title, result, width, self.tools);
-                        continue;
-                    }
-                    let shown = match section.kind {
-                        Kind::Plain => true,
-                        Kind::Reasoning => self.thinking,
-                        Kind::Tool => self.tools,
-                    };
-                    if section.kind == Kind::Reasoning {
-                        let text = if shown {
-                            section.body.trim()
-                        } else if section.title.is_empty() {
-                            ""
-                        } else {
-                            "Thinking..."
-                        };
-                        if !text.is_empty() {
-                            rows.message(
-                                text,
-                                width,
-                                Style::default()
-                                    .fg(THINKING_TEXT)
-                                    .add_modifier(Modifier::ITALIC),
-                                false,
-                            );
-                        }
-                        continue;
-                    }
-                    if !section.title.is_empty() {
-                        let title = if shown {
-                            section.title.clone()
-                        } else {
-                            format!("{} [collapsed]", section.title)
-                        };
-                        rows.wrapped(
-                            &title,
-                            width,
-                            Style::default()
-                                .fg(section.color)
-                                .add_modifier(Modifier::BOLD),
-                        );
-                    }
-                    if shown && !section.body.is_empty() {
-                        match entry.role {
-                            Some(Role::User) => {
-                                rows.message(&section.body, width, user_style, true);
-                            }
-                            Some(Role::Assistant) => {
-                                let body = section.body.trim();
-                                if !body.is_empty() {
-                                    rows.message(
-                                        body,
-                                        width,
-                                        Style::default().fg(section.color),
-                                        false,
-                                    );
-                                }
-                            }
-                            _ => rows.wrapped(
-                                &section.body,
-                                width,
-                                Style::default().fg(section.color),
-                            ),
-                        }
-                    }
-                }
-                if user_message {
-                    rows.push(Line::styled(" ".repeat(usize::from(width)), user_style));
-                }
-                if !entry.sections.is_empty() {
-                    rows.push(Line::raw(""));
+            let (results, consumed_results) = self.tool_results();
+            for (entry_index, entry) in self.entries.iter().enumerate() {
+                if !consumed_results.contains(&entry_index) {
+                    entry.render(
+                        &mut rows,
+                        width,
+                        self.thinking,
+                        self.tools,
+                        |section_index| {
+                            results
+                                .get(&(entry_index, section_index))
+                                .map(|&index| &self.entries[index])
+                        },
+                    );
                 }
             }
             self.cached_rows = rows.finish(width);
@@ -252,15 +282,212 @@ impl Transcript {
         }
         &self.cached_rows
     }
+
+    fn tool_results(&self) -> (HashMap<(usize, usize), usize>, HashSet<usize>) {
+        let mut pending: HashMap<&str, Vec<_>> = HashMap::new();
+        let mut results = HashMap::new();
+        let mut consumed = HashSet::new();
+        for (entry_index, entry) in self.entries.iter().enumerate() {
+            if let EntryKind::Tool { id: Some(id), .. } = &entry.kind
+                && let Some(request) = pending.get_mut(id.as_str()).and_then(Vec::pop)
+            {
+                results.insert(request, entry_index);
+                consumed.insert(entry_index);
+            }
+            for (section_index, section) in entry.sections.iter().enumerate() {
+                if let Kind::Tool(ToolPreview { id: Some(id), .. }) = &section.kind {
+                    pending
+                        .entry(id)
+                        .or_default()
+                        .push((entry_index, section_index));
+                }
+            }
+        }
+        (results, consumed)
+    }
+}
+
+impl Entry {
+    fn render<'a>(
+        &self,
+        rows: &mut Rows,
+        width: u16,
+        thinking: bool,
+        tools: bool,
+        result: impl Fn(usize) -> Option<&'a Entry>,
+    ) {
+        if self.sections.is_empty() && !matches!(self.kind, EntryKind::Tool { .. }) {
+            return;
+        }
+        let base = Style::new();
+        match &self.kind {
+            EntryKind::User => {
+                let style = rows.theme.user;
+                rows.blank(base);
+                rows.blank(style);
+                for section in &self.sections {
+                    rows.markdown(&section.body, width, style, true);
+                }
+                rows.blank(style);
+            }
+            EntryKind::Assistant | EntryKind::Diagnostic => {
+                let mut needs_spacer = true;
+                let mut sections = self.sections.iter().enumerate().peekable();
+                while let Some((index, section)) = sections.next() {
+                    match &section.kind {
+                        Kind::Tool(call) => {
+                            render_tool(
+                                rows,
+                                width,
+                                &section.title,
+                                call,
+                                &section.body,
+                                result(index),
+                                tools,
+                            );
+                            needs_spacer = false;
+                        }
+                        Kind::Reasoning => {
+                            let mut paragraphs: Vec<_> = Some(section.body.trim())
+                                .filter(|body| !body.is_empty())
+                                .into_iter()
+                                .collect();
+                            while sections
+                                .peek()
+                                .is_some_and(|(_, next)| matches!(next.kind, Kind::Reasoning))
+                            {
+                                if let Some((_, next)) = sections.next() {
+                                    let body = next.body.trim();
+                                    if !body.is_empty() {
+                                        paragraphs.push(body);
+                                    }
+                                }
+                            }
+                            if paragraphs.is_empty() {
+                                continue;
+                            }
+                            if needs_spacer {
+                                rows.blank(base);
+                            }
+                            if thinking {
+                                rows.markdown(
+                                    &paragraphs.join("\n\n"),
+                                    width,
+                                    rows.theme.thinking,
+                                    false,
+                                );
+                            } else {
+                                rows.padded("Thinking...", width, rows.theme.thinking, base, false);
+                            }
+                            needs_spacer = true;
+                        }
+                        Kind::Skill => {
+                            rows.blank(base);
+                            let style = rows.theme.custom;
+                            rows.blank(style);
+                            let mut label = vec![
+                                Span::styled(
+                                    "[skill] ",
+                                    rows.theme.accent.add_modifier(Modifier::BOLD),
+                                ),
+                                Span::raw(section.title.as_str()),
+                            ];
+                            if !tools {
+                                label.push(Span::styled(" (ctrl+o to expand)", MUTED));
+                            }
+                            rows.styled(&label, width, style, true);
+                            if tools {
+                                rows.padded(&section.body, width, style, style, true);
+                            }
+                            rows.blank(style);
+                            needs_spacer = true;
+                        }
+                        Kind::Markdown | Kind::Plain => {
+                            if section.title.is_empty() && section.body.trim().is_empty() {
+                                continue;
+                            }
+                            if needs_spacer {
+                                rows.blank(base);
+                            }
+                            needs_spacer = false;
+                            let style = Style::new().fg(section.color);
+                            if !section.title.is_empty() {
+                                rows.padded(
+                                    &section.title,
+                                    width,
+                                    style.add_modifier(Modifier::BOLD),
+                                    base,
+                                    true,
+                                );
+                            }
+                            if matches!(section.kind, Kind::Markdown) {
+                                rows.markdown(section.body.trim(), width, base, false);
+                            } else if !section.body.is_empty() {
+                                rows.padded(&section.body, width, style, base, true);
+                            }
+                        }
+                    }
+                }
+            }
+            EntryKind::Custom { collapsed } => {
+                let style = rows.theme.custom;
+                rows.blank(base);
+                rows.blank(style);
+                for section in &self.sections {
+                    if !section.title.is_empty() {
+                        rows.padded(
+                            &section.title,
+                            width,
+                            rows.theme.accent.add_modifier(Modifier::BOLD),
+                            style,
+                            true,
+                        );
+                        rows.blank(style);
+                    }
+                    if let Some(label) = collapsed.filter(|_| !tools) {
+                        let spans = [
+                            Span::raw(label),
+                            Span::styled("ctrl+o", MUTED),
+                            Span::raw(" to expand)"),
+                        ];
+                        rows.styled(&spans, width, style, true);
+                        break;
+                    }
+                    rows.markdown(&section.body, width, style, false);
+                }
+                rows.blank(style);
+            }
+            EntryKind::Tool { id, .. } => {
+                let call = ToolPreview {
+                    id: None,
+                    detail: id.as_deref().map(fragment).unwrap_or_default(),
+                    range: String::new(),
+                };
+                render_tool(rows, width, "Tool result", &call, "", Some(self), tools);
+            }
+        }
+    }
+}
+
+fn bounded_call_id(id: &str) -> Option<String> {
+    (!id.is_empty() && id.len() <= 256).then(|| id.to_owned())
 }
 
 #[derive(Default)]
 struct Rows {
     rows: VecDeque<Line<'static>>,
     omitted: bool,
+    theme: TranscriptTheme,
 }
 
 impl Rows {
+    fn new(theme: TranscriptTheme) -> Self {
+        Self {
+            theme,
+            ..Self::default()
+        }
+    }
+
     fn push(&mut self, line: Line<'static>) {
         self.rows.push_back(line);
         if self.rows.len() > MAX_ROWS {
@@ -270,72 +497,125 @@ impl Rows {
     }
 
     fn wrapped(&mut self, text: &str, width: u16, style: Style) {
-        self.wrapped_padded(text, usize::from(width), 0, style, false);
+        for logical in text.split('\n') {
+            self.wrap_spans(&[Span::styled(logical, style)], width, style, false, false);
+        }
     }
 
-    fn message(&mut self, text: &str, width: u16, style: Style, fill: bool) {
-        let width = usize::from(width);
-        self.wrapped_padded(text, width, usize::from(width >= 4), style, fill);
+    fn blank(&mut self, style: Style) {
+        self.push(Line::styled(" ", style));
     }
 
-    fn tool(&mut self, title: &str, result: Option<&Entry>, width: u16, expanded: bool) {
-        let background = match result {
-            Some(entry) if entry.tool_error => TOOL_ERROR_BACKGROUND,
-            Some(_) => TOOL_SUCCESS_BACKGROUND,
-            None => TOOL_PENDING_BACKGROUND,
+    fn padded(&mut self, text: &str, width: u16, style: Style, base: Style, word_wrap: bool) {
+        for logical in text.split('\n') {
+            self.styled(&[Span::styled(logical, style)], width, base, word_wrap);
+        }
+    }
+
+    fn markdown(&mut self, text: &str, width: u16, style: Style, user: bool) {
+        let pad = width >= 4;
+        let content_width = if pad { width - 2 } else { width };
+        let options = if user {
+            MarkdownOptions::user()
+        } else {
+            MarkdownOptions::default()
         };
-        let style = Style::default().fg(MESSAGE_TEXT).bg(background);
-        self.push(Line::styled(" ".repeat(usize::from(width)), style));
-        self.message(title, width, style.add_modifier(Modifier::BOLD), true);
-        if expanded
-            && let Some(result) = result
-            && result
-                .sections
-                .iter()
-                .any(|section| !section.body.trim().is_empty())
-        {
-            self.push(Line::styled(" ".repeat(usize::from(width)), style));
-            for section in &result.sections {
-                let body = section.body.trim();
-                if !body.is_empty() {
-                    self.message(body, width, style.fg(TOOL_OUTPUT), true);
+        for mut line in render_markdown(text, content_width, style, options) {
+            line.style = style.patch(line.style);
+            if line.spans.is_empty() {
+                self.blank(line.style);
+            } else {
+                if pad {
+                    line.spans.insert(0, Span::raw(" "));
                 }
+                self.push(line);
             }
         }
-        self.push(Line::styled(" ".repeat(usize::from(width)), style));
     }
 
-    fn wrapped_padded(&mut self, text: &str, width: usize, pad: usize, style: Style, fill: bool) {
-        let content_width = width - pad * 2;
-        let mut emit = |body: &str, columns: usize| {
-            let mut line = String::with_capacity(body.len() + width);
-            line.push_str(&" ".repeat(pad));
-            line.push_str(body);
-            if fill {
-                line.push_str(&" ".repeat(width.saturating_sub(columns + pad)));
-            }
-            self.push(Line::styled(line, style));
-        };
-        for logical in text.split('\n') {
-            let mut line = String::new();
+    fn styled(&mut self, spans: &[Span<'_>], width: u16, style: Style, word_wrap: bool) {
+        self.wrap_spans(spans, width, style, word_wrap, true);
+    }
+
+    fn wrap_spans(
+        &mut self,
+        spans: &[Span<'_>],
+        width: u16,
+        style: Style,
+        word_wrap: bool,
+        padded: bool,
+    ) {
+        let full_width = usize::from(width.max(1));
+        let pad = usize::from(padded && full_width >= 4);
+        let width = full_width - pad * 2;
+
+        let graphemes: Vec<_> = spans
+            .iter()
+            .flat_map(|span| {
+                span.content.graphemes(true).map(move |text| {
+                    let mut size = text.width();
+                    let text = if size > width {
+                        size = 1;
+                        "\u{fffd}"
+                    } else {
+                        text
+                    };
+                    (text, size, span.style)
+                })
+            })
+            .collect();
+        let mut start = 0;
+        loop {
+            let mut end = start;
             let mut columns = 0;
-            for grapheme in logical.graphemes(true) {
-                let grapheme_width = grapheme.width();
-                if columns > 0 && columns + grapheme_width > content_width {
-                    emit(&line, columns);
-                    line.clear();
-                    columns = 0;
+            let mut last_break = None;
+            let mut seen_word = false;
+            for &(text, size, _) in &graphemes[start..] {
+                if word_wrap && text == " " && seen_word {
+                    last_break = Some(end);
+                } else if text != " " {
+                    seen_word = true;
                 }
-                if grapheme_width > content_width {
-                    // A two-column grapheme cannot fit in a one-column terminal.
-                    line.push('\u{fffd}');
-                    columns += 1;
-                } else {
-                    line.push_str(grapheme);
-                    columns += grapheme_width;
+                if columns + size > width {
+                    break;
+                }
+                columns += size;
+                end += 1;
+            }
+            let mut next = end;
+            if word_wrap
+                && end < graphemes.len()
+                && let Some(boundary) = last_break
+            {
+                end = boundary;
+                while end > start && graphemes[end - 1].0 == " " {
+                    end -= 1;
+                }
+                next = boundary + 1;
+                while next < graphemes.len() && graphemes[next].0 == " " {
+                    next += 1;
                 }
             }
-            emit(&line, columns);
+            let mut line = Vec::new();
+            if pad > 0 {
+                line.push(Span::raw(" "));
+            }
+            for &(text, _, span_style) in &graphemes[start..end] {
+                if let Some(last) = line.last_mut().filter(|last| last.style == span_style) {
+                    last.content.to_mut().push_str(text);
+                } else {
+                    line.push(Span::styled(text.to_owned(), span_style));
+                }
+            }
+            if line.is_empty() {
+                self.blank(style);
+            } else {
+                self.push(Line::from(line).style(style));
+            }
+            if next == graphemes.len() {
+                break;
+            }
+            start = next;
         }
     }
 
@@ -421,7 +701,6 @@ impl Builder {
             body,
             kind,
             color,
-            tool_call: None,
         });
     }
 
@@ -449,13 +728,25 @@ impl Builder {
             .saturating_sub(scan_before - self.scan_remaining);
     }
 
-    fn content(&mut self, blocks: &[ContentBlock], kind: Kind, color: Color, interrupted: bool) {
+    fn content(
+        &mut self,
+        blocks: &[ContentBlock],
+        markdown: bool,
+        color: Color,
+        interrupted: bool,
+    ) {
         let mut pending_calls = blocks
             .iter()
             .take(MAX_BLOCKS)
             .filter(|block| matches!(block, ContentBlock::ToolCall { .. }))
             .count();
         for block in blocks.iter().take(MAX_BLOCKS) {
+            let kind = if markdown {
+                Kind::Markdown
+            } else {
+                Kind::Plain
+            };
+
             if self.remaining() < 64 || self.scan_remaining == 0 {
                 self.omitted = true;
                 break;
@@ -502,7 +793,7 @@ impl Builder {
                                 scan_limit,
                             ),
                         );
-                        self.section("", &reference, kind, color);
+                        self.section("", &reference, Kind::Plain, color);
                     }
                 }
                 ContentBlock::Thinking { text } => {
@@ -514,29 +805,36 @@ impl Builder {
                     arguments,
                 } => {
                     pending_calls = pending_calls.saturating_sub(1);
-                    if !interrupted {
-                        let count = self.sections.len();
-                        self.section(&tool_title(name, arguments), "", Kind::Tool, MESSAGE_TEXT);
-                        if self.sections.len() > count && call_id.len() <= 1024 {
-                            self.sections[count].tool_call = Some(call_id.clone());
-                        }
-                        continue;
-                    }
-                    let title = format!(
-                        "Unexecuted tool fragment: {} [{}]",
-                        fragment(name),
-                        fragment(call_id)
-                    );
+                    let name = fragment(name);
+                    let (detail, range) = call_details(&name, arguments);
+                    let (detail, range) =
+                        if detail.len() + range.len() + name.len() + 64 <= self.remaining() {
+                            (detail, range)
+                        } else {
+                            (String::new(), String::new())
+                        };
+                    let id = bounded_call_id(call_id)
+                        .filter(|id| {
+                            id.len() + detail.len() + range.len() + name.len() + 64
+                                <= self.remaining()
+                        })
+                        .filter(|_| !interrupted);
+                    self.bytes += id.as_ref().map_or(0, String::len) + detail.len() + range.len();
+                    let (title, kind) = if interrupted {
+                        (format!("Unexecuted tool fragment: {name}"), Kind::Plain)
+                    } else {
+                        (name, Kind::Tool(ToolPreview { id, detail, range }))
+                    };
                     let body_limit = self
                         .remaining()
                         .saturating_sub(pending_calls.min(8) * 256 + title.len().min(256))
                         .min(8 * 1024);
-                    let (json, cut) = json_preview(arguments, body_limit);
+                    let (json, cut) = tool_argument_preview(&title, arguments, body_limit);
                     self.omitted |= cut;
                     self.limited_section(
                         &title,
                         &json,
-                        Kind::Tool,
+                        kind,
                         Color::Yellow,
                         (
                             body_limit,
@@ -573,35 +871,31 @@ impl Builder {
                     source,
                 } => {
                     let body = format!(
-                        "Loaded skill: {}\nSource: {}\n[Saved body: {} bytes; blob {}]",
-                        fragment(name),
+                        "Source: {}\n[Saved body: {} bytes; blob {}]",
                         fragment(source_path),
                         source.byte_length,
                         fragment(&source.sha256)
                     );
-                    self.section("", &body, kind, color);
+                    self.section(&fragment(name), &body, Kind::Skill, color);
                 }
             }
         }
         self.omitted |= blocks.len() > MAX_BLOCKS;
     }
 
-    fn finish(mut self, id: NodeId, role: Option<Role>) -> Entry {
+    fn finish(mut self, id: NodeId, kind: EntryKind) -> Entry {
         if self.omitted {
             self.sections.push(Section {
                 title: String::new(),
                 body: TRUNCATED.trim_start_matches('\n').into(),
                 kind: Kind::Plain,
                 color: Color::DarkGray,
-                tool_call: None,
             });
             self.bytes += TRUNCATED.len();
         }
         Entry {
             id,
-            role,
-            tool_result: None,
-            tool_error: false,
+            kind,
             sections: self.sections,
             bytes: self.bytes,
         }
@@ -610,29 +904,32 @@ impl Builder {
 
 fn preview(node: &ConversationNode) -> Entry {
     let mut builder = Builder::new();
-    let mut role = None;
+    let mut kind = EntryKind::Diagnostic;
     match &node.payload {
-        NodePayload::Message(message) => {
-            role = Some(message.role);
-            let (title, kind, color) = match message.role {
-                Role::User | Role::Assistant => (String::new(), Kind::Plain, MESSAGE_TEXT),
-                Role::Tool => (
-                    format!(
-                        "Tool result [{}]",
-                        fragment(message.tool_call_id.as_deref().unwrap_or("unknown call"))
-                    ),
-                    Kind::Tool,
-                    Color::Yellow,
-                ),
-                Role::System => (String::new(), Kind::Plain, Color::DarkGray),
-            };
-            if !title.is_empty() {
-                builder.section(&title, "", kind, color);
+        NodePayload::Message(message) => match message.role {
+            Role::User => {
+                kind = EntryKind::User;
+                builder.content(&message.content, true, Color::Reset, false);
             }
-            if message.role != Role::System {
-                builder.content(&message.content, kind, color, false);
+            Role::Assistant => {
+                kind = EntryKind::Assistant;
+                builder.content(&message.content, true, Color::Reset, false);
             }
-        }
+            Role::Tool => {
+                let id = message.tool_call_id.as_deref().and_then(bounded_call_id);
+                let failed = matches!(message.content.first(), Some(ContentBlock::Text { text })
+                    if text.trim_end_matches('\n') == "Tool reported an error:");
+                builder.bytes += id.as_ref().map_or(0, String::len);
+                kind = EntryKind::Tool { id, failed };
+                builder.content(
+                    &message.content[usize::from(failed)..],
+                    false,
+                    Color::Reset,
+                    false,
+                );
+            }
+            Role::System => {}
+        },
         NodePayload::InterruptedAssistant {
             content,
             reason,
@@ -645,7 +942,7 @@ fn preview(node: &ConversationNode) -> Entry {
                 Kind::Plain,
                 Color::Red,
             );
-            builder.content(content, Kind::Plain, Color::White, true);
+            builder.content(content, true, Color::Reset, true);
             if !partial_response.is_null() {
                 builder.section(
                     "",
@@ -657,19 +954,31 @@ fn preview(node: &ConversationNode) -> Entry {
         }
         NodePayload::SystemPatch(_) | NodePayload::ContextEdit { .. } => {}
         NodePayload::Compaction { summary, .. } => {
-            builder.section("Context compacted", summary, Kind::Plain, Color::DarkGray);
+            kind = EntryKind::Custom {
+                collapsed: Some("Context compacted ("),
+            };
+            builder.section("[compaction]", summary, Kind::Markdown, Color::Reset);
         }
         NodePayload::BranchSummary { summary, .. } => {
-            builder.section("Branch summary", summary, Kind::Plain, Color::DarkGray);
+            kind = EntryKind::Custom {
+                collapsed: Some("Branch summary ("),
+            };
+            builder.section("[branch]", summary, Kind::Markdown, Color::Reset);
         }
         NodePayload::CustomMessage {
-            kind,
+            kind: custom_kind,
             content,
             display,
         } => {
             if *display {
-                builder.section(&fragment(kind), "", Kind::Plain, Color::Magenta);
-                builder.content(content, Kind::Plain, Color::White, false);
+                kind = EntryKind::Custom { collapsed: None };
+                builder.section(
+                    &format!("[{}]", fragment(custom_kind)),
+                    "",
+                    Kind::Plain,
+                    Color::Magenta,
+                );
+                builder.content(content, true, Color::Reset, false);
             }
         }
         NodePayload::ImportedMetadata(_) => {}
@@ -683,36 +992,7 @@ fn preview(node: &ConversationNode) -> Entry {
             Color::DarkGray,
         ),
     }
-    let mut entry = builder.finish(node.id, role);
-    if let NodePayload::Message(message) = &node.payload
-        && message.role == Role::Tool
-    {
-        entry.tool_result = message
-            .tool_call_id
-            .as_ref()
-            .filter(|id| id.len() <= 1024)
-            .cloned();
-        entry.tool_error = matches!(message.content.first(), Some(ContentBlock::Text { text }) if text == "Tool reported an error:\n");
-    }
-    entry
-}
-
-fn tool_title(name: &str, arguments: &serde_json::Value) -> String {
-    let argument = |key| arguments.get(key).and_then(serde_json::Value::as_str);
-    if name == "bash" {
-        return argument("command")
-            .map(|command| format!("$ {}", fragment(command)))
-            .unwrap_or_else(|| "bash".into());
-    }
-    let target = match name {
-        "grep" | "find" => argument("pattern"),
-        _ => argument("path"),
-    };
-    let name = fragment(name);
-    target.map_or_else(
-        || name.clone(),
-        |target| format!("{name} {}", fragment(target)),
-    )
+    builder.finish(node.id, kind)
 }
 
 fn fragment(text: &str) -> String {
@@ -929,6 +1209,138 @@ mod tests {
     }
 
     #[test]
+    fn assistant_and_tool_rows_match_the_pi_reference_geometry() {
+        let user = Message::text(Role::User, "Read note.txt then reply.");
+        let mut assistant = Message::text(Role::Assistant, "");
+        assistant.content = vec![
+            ContentBlock::Thinking {
+                text: "I should use the fixture.".into(),
+            },
+            ContentBlock::ToolCall {
+                call_id: "read-1".into(),
+                name: "read".into(),
+                arguments: serde_json::json!({"path":"note.txt"}),
+            },
+        ];
+        let mut tool = Message::text(Role::Tool, "A synthetic fixture line.");
+        tool.tool_call_id = Some("read-1".into());
+        let mut final_answer =
+            Message::text(Role::Assistant, "Oracle **reply**.\n\n- alpha\n- beta");
+        final_answer.content.insert(
+            0,
+            ContentBlock::Thinking {
+                text: "I should use the fixture.".into(),
+            },
+        );
+        let mut transcript = Transcript::new();
+        transcript.replace(&[
+            node(NodePayload::Message(user)),
+            node(NodePayload::SystemPatch(SystemPatch::default())),
+            node(NodePayload::Message(assistant)),
+            node(NodePayload::Message(tool)),
+            node(NodePayload::Message(final_answer)),
+        ]);
+        let muted_thinking = Style::new()
+            .fg(Color::Rgb(150, 150, 150))
+            .add_modifier(Modifier::ITALIC);
+        let result_background = Color::Rgb(27, 49, 25);
+        let user_background = Color::Rgb(25, 41, 76);
+        transcript.set_theme(TranscriptTheme {
+            user: Style::new().bg(user_background),
+            tool_success: Style::new().bg(result_background),
+            thinking: muted_thinking,
+            ..TranscriptTheme::default()
+        });
+        let lines = transcript.rows(100);
+        assert_eq!(
+            lines
+                .iter()
+                .map(|line| line.to_string().trim_end().to_owned())
+                .collect::<Vec<_>>(),
+            [
+                "",
+                "",
+                " Read note.txt then reply.",
+                "",
+                "",
+                " I should use the fixture.",
+                "",
+                "",
+                " read note.txt",
+                "",
+                "",
+                " I should use the fixture.",
+                "",
+                " Oracle reply.",
+                "",
+                " - alpha",
+                " - beta",
+            ]
+        );
+        assert_eq!(lines[1].style.bg, Some(user_background));
+        assert_eq!(lines[2].style.bg, Some(user_background));
+        assert_eq!(lines[3].style.bg, Some(user_background));
+        assert_eq!(lines[5].style, muted_thinking);
+        assert_eq!(lines[7].style.bg, Some(result_background));
+        assert_eq!(lines[8].style.bg, Some(result_background));
+        assert_eq!(lines[9].style.bg, Some(result_background));
+        assert!(
+            lines[8]
+                .spans
+                .iter()
+                .any(|span| span.content == "read"
+                    && span.style.add_modifier.contains(Modifier::BOLD))
+        );
+        assert!(lines[13].spans.iter().any(
+            |span| span.content == "reply" && span.style.add_modifier.contains(Modifier::BOLD)
+        ));
+
+        transcript.set_visibility(true, true);
+        assert!(
+            self::lines(&mut transcript, 100)
+                .contains(" read note.txt\n \n A synthetic fixture line.")
+        );
+    }
+
+    #[test]
+    fn tool_results_match_raw_ids_and_unmatched_results_survive_paging() {
+        let mut request = Message::text(Role::Assistant, "");
+        request.content = vec![
+            ContentBlock::ToolCall {
+                call_id: "call\x1b[31m".into(),
+                name: "read".into(),
+                arguments: serde_json::json!({"path":"first.txt"}),
+            },
+            ContentBlock::ToolCall {
+                call_id: "call".into(),
+                name: "read".into(),
+                arguments: serde_json::json!({"path":"second.txt"}),
+            },
+        ];
+        let results = [
+            ("call", "second output"),
+            ("call\x1b[31m", "first output"),
+            ("paged-out", "earlier output"),
+        ]
+        .map(|(id, text)| {
+            let mut message = Message::text(Role::Tool, text);
+            message.tool_call_id = Some(id.into());
+            node(NodePayload::Message(message))
+        });
+        let mut transcript = Transcript::new();
+        transcript.append(&node(NodePayload::Message(request)));
+        for result in &results {
+            transcript.append(result);
+        }
+        transcript.set_visibility(true, true);
+        let rendered = lines(&mut transcript, 80);
+        assert!(rendered.contains("read first.txt\n \n first output"));
+        assert!(rendered.contains("read second.txt\n \n second output"));
+        assert!(rendered.contains("Tool result paged-out\n \n earlier output"));
+        assert!(!rendered.contains('\x1b'));
+    }
+
+    #[test]
     fn reasoning_and_tool_bodies_collapse_without_hiding_their_presence() {
         let mut assistant = Message::text(Role::Assistant, "final text");
         assistant.content.insert(
@@ -953,7 +1365,6 @@ mod tests {
         let collapsed = lines(&mut transcript, 120);
         assert!(collapsed.contains("Thinking..."));
         assert!(collapsed.contains("read requested-file"));
-        assert!(!collapsed.contains("Tool result"));
         assert!(!collapsed.contains("private reasoning body"));
         assert!(!collapsed.contains("tool output body"));
         assert!(collapsed.contains("final text"));
@@ -962,33 +1373,6 @@ mod tests {
         assert!(expanded.contains("private reasoning body"));
         assert!(expanded.contains("requested-file"));
         assert!(expanded.contains("tool output body"));
-    }
-
-    #[test]
-    fn pi_chat_rows_omit_role_headings_and_internal_prompt_patches() {
-        let mut transcript = Transcript::new();
-        transcript.replace(&[
-            node(NodePayload::SystemPatch(SystemPatch {
-                text: Some("internal configuration".into()),
-                ..SystemPatch::default()
-            })),
-            node(NodePayload::Message(Message::text(Role::User, "Hello"))),
-            node(NodePayload::Message(Message::text(Role::Assistant, "Hi"))),
-        ]);
-        let rows = transcript.rows(12);
-        assert_eq!(
-            rows.iter().map(ToString::to_string).collect::<Vec<_>>(),
-            [
-                "            ",
-                " Hello      ",
-                "            ",
-                "",
-                " Hi",
-                ""
-            ],
-        );
-        assert_eq!(rows[1].style.bg, Some(USER_BACKGROUND));
-        assert_eq!(rows[4].style.bg, None);
     }
 
     #[test]
@@ -1091,7 +1475,11 @@ mod tests {
         assert!(!output.contains("Tool request: write"));
         assert!(!output.contains("secret fragment"));
         assert!(!output.contains("hidden payload"));
-        assert!(output.contains("Context compacted\nretained summary"));
+        assert!(output.contains("[compaction]"));
+        assert!(output.contains("Context compacted (ctrl+o to expand)"));
+        assert!(!output.contains("retained summary"));
+        transcript.set_visibility(true, true);
+        assert!(lines(&mut transcript, 120).contains("retained summary"));
     }
 
     #[test]
@@ -1119,12 +1507,13 @@ mod tests {
         transcript.set_visibility(false, false);
         let hidden = lines(&mut transcript, 120);
         assert!(!hidden.contains("saved reasoning preview"));
-        assert!(hidden.contains("Loaded skill: fix-slop"));
-        assert!(hidden.contains("Source: /skills/fix-slop/SKILL.md"));
+        assert!(hidden.contains("[skill] fix-slop (ctrl+o to expand)"));
+        assert!(!hidden.contains("Source: /skills/fix-slop/SKILL.md"));
         assert!(hidden.len() < 1024);
         transcript.set_visibility(true, true);
         let shown = lines(&mut transcript, 120);
         assert!(shown.contains("saved reasoning preview"));
+        assert!(shown.contains("Source: /skills/fix-slop/SKILL.md"));
         assert!(shown.contains("Full saved text: 1000000 bytes"));
     }
 

@@ -1,0 +1,237 @@
+use super::{
+    Entry, EntryKind, MAX_SCAN_BYTES, MUTED, Rows, TOOL_TITLE, ToolPreview, fragment, json_preview,
+    sanitize,
+};
+use ratatui::{style::Style, text::Span};
+
+pub(super) fn render_tool(
+    rows: &mut Rows,
+    width: u16,
+    name: &str,
+    call: &ToolPreview,
+    args: &str,
+    result: Option<&Entry>,
+    expanded: bool,
+) {
+    let failed =
+        result.is_some_and(|entry| matches!(entry.kind, EntryKind::Tool { failed: true, .. }));
+    let base = match (result, failed) {
+        (None, _) => rows.theme.tool_pending,
+        (_, true) => rows.theme.tool_error,
+        (_, false) => rows.theme.tool_success,
+    };
+    rows.blank(Style::new());
+    rows.blank(base);
+    let shell = matches!(name, "bash" | "shell");
+    let title_name = if shell { "$" } else { name };
+    let mut title = vec![Span::styled(title_name, TOOL_TITLE)];
+    if !call.detail.is_empty() {
+        title.push(Span::raw(" "));
+        title.push(Span::styled(
+            call.detail.as_str(),
+            if shell { TOOL_TITLE } else { rows.theme.accent },
+        ));
+    }
+    if !call.range.is_empty() {
+        title.push(Span::styled(
+            call.range.as_str(),
+            if name == "read" {
+                rows.theme.warning
+            } else {
+                rows.theme.tool_output
+            },
+        ));
+    }
+    rows.styled(&title, width, base, true);
+    if name == "write" && !args.is_empty() {
+        rows.blank(base);
+        render_tool_body(
+            rows,
+            width,
+            args,
+            if expanded { usize::MAX } else { 10 },
+            false,
+            base,
+            rows.theme.tool_output,
+        );
+    } else if expanded && call.detail.is_empty() && !args.is_empty() {
+        rows.blank(base);
+        rows.padded(args, width, rows.theme.tool_output, base, false);
+    }
+    if let Some(result) = result {
+        let limit = match (expanded, failed, name) {
+            (true, false, "write") => 0,
+            (true, _, _) => usize::MAX,
+            (_, true, _) => 10,
+            (_, _, "bash" | "shell") => 5,
+            (_, _, "grep") => 15,
+            (_, _, "find" | "ls") => 20,
+            (_, _, _) => 0,
+        };
+        if limit > 0 {
+            let output = result
+                .sections
+                .iter()
+                .map(|section| section.body.trim_end_matches('\n'))
+                .filter(|body| !body.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !output.is_empty() {
+                rows.blank(base);
+                let color = if failed && matches!(name, "edit" | "write") {
+                    rows.theme.error
+                } else {
+                    rows.theme.tool_output
+                };
+                render_tool_body(rows, width, &output, limit, shell, base, color);
+            }
+        }
+    }
+    rows.blank(base);
+}
+
+fn render_tool_body(
+    rows: &mut Rows,
+    width: u16,
+    text: &str,
+    limit: usize,
+    keep_end: bool,
+    base: Style,
+    style: Style,
+) {
+    if limit == usize::MAX {
+        rows.padded(text, width, style, base, true);
+        return;
+    }
+    if keep_end {
+        let mut wrapped = Rows::new(rows.theme);
+        wrapped.padded(text, width, style, base, true);
+        let hidden = wrapped.rows.len().saturating_sub(limit) + usize::from(wrapped.omitted);
+        if hidden > 0 {
+            rows.padded(
+                &format!("... ({hidden} earlier lines, ctrl+o to expand)"),
+                width,
+                MUTED,
+                base,
+                true,
+            );
+        }
+        let count = wrapped.rows.len().saturating_sub(limit);
+        for line in wrapped.rows.into_iter().skip(count) {
+            rows.push(line);
+        }
+        return;
+    }
+    let lines: Vec<_> = text.lines().collect();
+    for line in lines.iter().take(limit) {
+        rows.padded(line, width, style, base, true);
+    }
+    let hidden = lines.len().saturating_sub(limit);
+    if hidden > 0 {
+        rows.padded(
+            &format!("... ({hidden} more lines, ctrl+o to expand)"),
+            width,
+            MUTED,
+            base,
+            true,
+        );
+    }
+}
+
+pub(super) fn call_details(name: &str, args: &serde_json::Value) -> (String, String) {
+    let path = args
+        .get("file_path")
+        .or_else(|| args.get("path"))
+        .and_then(serde_json::Value::as_str);
+    let limit = count_argument(args, "limit");
+    let path_label = || fragment(path.filter(|path| !path.is_empty()).unwrap_or("."));
+    match name {
+        "read" => {
+            let offset = count_argument(args, "offset");
+            let range = match (offset, limit) {
+                (None, None) => String::new(),
+                (Some(start), None) => format!(":{start}"),
+                (start, Some(count)) => {
+                    let start = start.unwrap_or(1);
+                    let end = start.saturating_add(count.saturating_sub(1));
+                    if start == end {
+                        format!(":{start}")
+                    } else {
+                        format!(":{start}-{end}")
+                    }
+                }
+            };
+            let blob_id = args
+                .get("blob")
+                .and_then(|blob| blob.get("sha256"))
+                .and_then(serde_json::Value::as_str);
+            let detail = path
+                .map(fragment)
+                .or_else(|| blob_id.map(|id| format!("[blob {}]", fragment(id))))
+                .unwrap_or_default();
+            (detail, range)
+        }
+        "write" | "edit" => (path.map(fragment).unwrap_or_default(), String::new()),
+        "bash" | "shell" => (
+            call_argument(args, "command"),
+            args.get("timeout")
+                .and_then(serde_json::Value::as_f64)
+                .map_or_else(String::new, |timeout| format!(" (timeout {timeout}s)")),
+        ),
+        "find" | "grep" => {
+            let pattern = call_argument(args, "pattern");
+            let mut range = format!(" in {}", path_label());
+            if name == "grep" {
+                let glob = call_argument(args, "glob");
+                if !glob.is_empty() {
+                    range.push_str(&format!(" ({glob})"));
+                }
+                if let Some(limit) = limit {
+                    range.push_str(&format!(" limit {limit}"));
+                }
+                (format!("/{pattern}/"), range)
+            } else {
+                if let Some(limit) = limit {
+                    range.push_str(&format!(" (limit {limit})"));
+                }
+                (pattern, range)
+            }
+        }
+        "ls" => (
+            path_label(),
+            limit.map_or_else(String::new, |limit| format!(" (limit {limit})")),
+        ),
+        "web_search" => (call_argument(args, "query"), String::new()),
+        "web_fetch" => (call_argument(args, "url"), String::new()),
+        "load_skill" => (call_argument(args, "name"), String::new()),
+        _ => (String::new(), String::new()),
+    }
+}
+
+fn count_argument(args: &serde_json::Value, key: &str) -> Option<u64> {
+    let value = args.get(key)?;
+    value.as_u64().or_else(|| value.as_str()?.parse().ok())
+}
+
+fn call_argument(args: &serde_json::Value, key: &str) -> String {
+    args.get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(fragment)
+        .unwrap_or_default()
+}
+
+pub(super) fn tool_argument_preview(
+    name: &str,
+    arguments: &serde_json::Value,
+    limit: usize,
+) -> (String, bool) {
+    if name == "write" {
+        let content = arguments
+            .get("content")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let mut scan = MAX_SCAN_BYTES;
+        return sanitize(content, limit, &mut scan);
+    }
+    json_preview(arguments, limit)
+}
