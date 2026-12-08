@@ -1,6 +1,6 @@
 use crate::{
     editor::Editor,
-    settings::{Draft, ModelSummary, Session, Snapshot, Source},
+    settings::{Draft, ModelSummary, SaveControl, SaveStatus, Session, Snapshot, Source},
     transcript::safe_text,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -11,7 +11,7 @@ use ratatui::{
     text::{Line, Span},
 };
 use std::{collections::HashSet, num::NonZeroU32, path::PathBuf, sync::Arc};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -54,7 +54,19 @@ pub(super) struct Modal {
     mode: Mode,
     external_alias: Option<String>,
     error: Option<String>,
-    result: Option<oneshot::Receiver<Outcome>>,
+    result: Option<PendingSave>,
+}
+
+struct PendingSave {
+    result: oneshot::Receiver<Outcome>,
+    control: SaveControl,
+    progress: watch::Receiver<SaveStatus>,
+}
+
+impl Drop for PendingSave {
+    fn drop(&mut self) {
+        self.control.cancel();
+    }
 }
 
 enum Mode {
@@ -135,9 +147,20 @@ impl Modal {
         self.result.is_some()
     }
 
+    pub(super) fn progress_changed(&mut self) -> bool {
+        self.result.as_mut().is_some_and(|save| {
+            if save.progress.has_changed().unwrap_or(false) {
+                save.progress.borrow_and_update();
+                true
+            } else {
+                false
+            }
+        })
+    }
+
     pub(super) fn take_outcome(&mut self) -> Option<Outcome> {
         use oneshot::error::TryRecvError;
-        let outcome = match self.result.as_mut()?.try_recv() {
+        let outcome = match self.result.as_mut()?.result.try_recv() {
             Ok(outcome) => outcome,
             Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Closed) => Outcome {
@@ -155,13 +178,16 @@ impl Modal {
     }
 
     pub(super) fn key(&mut self, key: KeyEvent) -> Effect {
-        if self.pending() {
-            return Effect::Stay;
-        }
-        self.error = None;
         let controls = key.modifiers;
         let cancel = key.code == KeyCode::Esc
             || (controls.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c'));
+        if let Some(save) = &self.result {
+            if cancel {
+                save.control.cancel();
+            }
+            return Effect::Stay;
+        }
+        self.error = None;
         if cancel {
             if matches!(self.mode, Mode::Main) {
                 return Effect::Close;
@@ -524,14 +550,41 @@ impl Modal {
     ) -> (Vec<Line<'static>>, Option<(u16, u16)>) {
         let mut rows = vec![Line::raw("")];
         let mut cursor = None;
-        if self.pending() {
-            push_text(
-                &mut rows,
-                "Applying shared Quip settings...",
-                " ",
-                width,
-                accent,
-            );
+        if let Some(save) = &self.result {
+            let state = save.progress.borrow();
+            match &*state {
+                SaveStatus::Preparing => {
+                    push_text(&mut rows, "Preparing settings...", " ", width, accent)
+                }
+                SaveStatus::Applying => push_text(
+                    &mut rows,
+                    "Applying shared Quip settings...",
+                    " ",
+                    width,
+                    accent,
+                ),
+                SaveStatus::Cancelling => push_text(&mut rows, "Cancelling...", " ", width, muted),
+                SaveStatus::Transfer {
+                    phase,
+                    percent,
+                    detail,
+                } => {
+                    let model = self.draft.model_alias.as_deref().unwrap_or_default();
+                    push_text(&mut rows, &format!("{phase} {model}"), " ", width, accent);
+                    let cells = usize::from(width.saturating_sub(10).min(40));
+                    let filled = cells * usize::from(*percent) / 100;
+                    let bar = format!(
+                        "[{}{}] {percent:>3}%",
+                        "━".repeat(filled),
+                        "─".repeat(cells - filled)
+                    );
+                    push_text(&mut rows, &bar, " ", width, accent);
+                    push_text(&mut rows, detail, " ", width, muted);
+                }
+            }
+            if matches!(*state, SaveStatus::Preparing | SaveStatus::Transfer { .. }) {
+                rows.push(hint(&[("escape/ctrl+c", "cancel")], muted));
+            }
         } else {
             match &self.mode {
                 Mode::Main | Mode::Model | Mode::Instances | Mode::Toggle(_) => {
@@ -680,9 +733,14 @@ impl Modal {
         let session = Arc::clone(&self.session);
         let draft = (self.draft != self.original).then(|| self.draft.clone());
         let (sender, receiver) = oneshot::channel();
-        self.result = Some(receiver);
+        let (control, progress) = SaveControl::new();
+        self.result = Some(PendingSave {
+            result: receiver,
+            control: control.clone(),
+            progress,
+        });
         tokio::spawn(async move {
-            let outcome = match session.save(draft).await {
+            let outcome = match session.save_with_progress(draft, control).await {
                 Ok(applied) => Outcome {
                     message: applied.message,
                     close: true,
@@ -958,6 +1016,83 @@ mod tests {
         assert_eq!(modal.draft.lightpanda, Some(false));
         assert_eq!(modal.main_options()[3], "Lightpanda: disabled");
         assert_eq!(modal.original.lightpanda, Some(true));
+    }
+
+    #[test]
+    fn pending_transfer_renders_progress_and_escape_cancels_without_losing_the_draft() {
+        let (_, mut modal) = fixture(false);
+        modal.draft.model_alias = Some("qwen4-standard".into());
+        let (control, progress) = SaveControl::new();
+        let (sender, result) = oneshot::channel();
+        modal.result = Some(PendingSave {
+            control: control.clone(),
+            progress,
+            result,
+        });
+        control.transfer(
+            "Downloading",
+            25,
+            "10 MiB/40 MiB  2 MiB/s  ETA 00:15".into(),
+        );
+        assert!(modal.progress_changed());
+        assert!(!modal.progress_changed());
+        let rows = modal.rows(60, 20, Style::default(), Style::default()).0;
+        let screen: Vec<_> = rows.iter().map(ToString::to_string).collect();
+        assert!(
+            screen
+                .iter()
+                .any(|line| line.contains("Downloading qwen4-standard"))
+        );
+        assert!(
+            screen
+                .iter()
+                .any(|line| line.contains("25%") && line.contains("━"))
+        );
+        assert!(screen.iter().any(|line| line.contains("ETA 00:15")));
+        assert_eq!(modal.key(key(KeyCode::Esc)), Effect::Stay);
+        assert!(control.cancellation().is_cancelled());
+        control.transfer("Verifying", 100, String::new());
+        assert!(control.begin_apply().is_err());
+        assert!(
+            modal
+                .rows(60, 20, Style::default(), Style::default())
+                .0
+                .iter()
+                .any(|line| line.to_string().contains("Cancelling"))
+        );
+        assert!(
+            sender
+                .send(Outcome {
+                    message: "Download cancelled.".into(),
+                    close: false,
+                    profile: None
+                })
+                .is_ok()
+        );
+        assert!(!modal.take_outcome().unwrap().close);
+        assert_eq!(modal.draft.model_alias.as_deref(), Some("qwen4-standard"));
+        assert_eq!(modal.error.as_deref(), Some("Download cancelled."));
+    }
+
+    #[test]
+    fn closing_the_panel_cancels_staging_but_allows_a_started_activation_to_settle() {
+        for applying in [false, true] {
+            let (_, mut modal) = fixture(false);
+            let (control, progress) = SaveControl::new();
+            let (_sender, result) = oneshot::channel();
+            modal.result = Some(PendingSave {
+                control: control.clone(),
+                progress,
+                result,
+            });
+            if applying {
+                control.begin_apply().unwrap();
+                assert_eq!(modal.key(key(KeyCode::Esc)), Effect::Stay);
+                assert!(!control.cancellation().is_cancelled());
+            }
+            drop(modal);
+            assert_eq!(control.cancellation().is_cancelled(), !applying);
+        }
     }
 
     #[tokio::test]

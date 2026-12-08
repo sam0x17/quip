@@ -200,6 +200,32 @@ impl ArtifactManifest {
         &self.artifacts
     }
 
+    /// Return bytes that a new download may still need on this destination.
+    ///
+    /// Uses the same cache and file pins as a transfer. An occupied partial
+    /// slot can be extended or reused after truncation.
+    pub fn additional_disk_bytes(
+        &self,
+        destination: &Path,
+        cancellation: &DownloadCancellation,
+    ) -> Result<u64, DownloadError> {
+        check_cancelled(cancellation)?;
+        let cache = Arc::new(Cache::open(destination)?);
+        let mut needed = 0_u64;
+        for artifact in self.artifacts() {
+            let Some(partial) = cache
+                .clone()
+                .prepare(artifact, &self.revision, cancellation)?
+            else {
+                continue;
+            };
+            needed =
+                needed.saturating_add(artifact.size().saturating_sub(partial.allocated_bytes()?));
+        }
+        check_cancelled(cancellation)?;
+        Ok(needed)
+    }
+
     /// Verify a complete model in place without opening a writable cache or using the network.
     /// This performs blocking I/O. The returned path is canonical and can be reused by setup.
     pub fn verify_existing(

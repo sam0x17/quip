@@ -13,6 +13,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod settings_transfer;
+pub(crate) use settings_transfer::stage_settings_model;
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Subcommand)]

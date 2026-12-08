@@ -9,7 +9,8 @@ use quip_runtime::{
     service::{ServiceError, ServiceManager, ServiceSpec, SystemCommandRunner},
 };
 use quip_tui::settings::{
-    Applied, Draft, ManagedOmlxDraft, ModelSummary, SaveFuture, Session, Snapshot, Source,
+    Applied, Draft, ManagedOmlxDraft, ModelSummary, SaveControl, SaveFuture, Session, Snapshot,
+    Source,
 };
 use quip_types::{ClientAction, DisplayProfile, LifecycleStatus, ServerResult};
 use std::{io, path::PathBuf, sync::Arc, time::Duration};
@@ -97,6 +98,14 @@ impl Session for EditSession {
     }
 
     fn save(self: Arc<Self>, draft: Option<Draft>) -> SaveFuture {
+        self.save_with_progress(draft, SaveControl::new().0)
+    }
+
+    fn save_with_progress(
+        self: Arc<Self>,
+        draft: Option<Draft>,
+        control: SaveControl,
+    ) -> SaveFuture {
         Box::pin(async move {
             let settings = draft
                 .as_ref()
@@ -113,8 +122,9 @@ impl Session for EditSession {
             if matches!(self.original.execution, ExecutionSettings::ManagedOmlx(_))
                 && !only_lightpanda
             {
-                return self.save_managed(settings).await;
+                return self.save_managed(settings, &control).await;
             }
+            control.begin_apply()?;
             let snapshot = self.persist(settings).await?;
             if only_lightpanda {
                 return Ok(Applied {
@@ -148,14 +158,19 @@ impl EditSession {
         .map_err(|error| error.to_string())
     }
 
-    async fn save_managed(&self, settings: Option<Settings>) -> Result<Applied, String> {
+    async fn save_managed(
+        &self,
+        settings: Option<Settings>,
+        control: &SaveControl,
+    ) -> Result<Applied, String> {
         let current = self.persist(None).await?;
         let (mut client, status) = connect(&self.paths).await?;
         if settings.is_none() && self.is_applied(&status, &current.stamp)? {
             return Ok(settings_applied(display_profile(&mut client).await));
         }
 
-        let desired = settings.as_ref().unwrap_or(&current.settings);
+        let edited = settings.is_some();
+        let mut desired = settings.unwrap_or_else(|| current.settings.clone());
         let ExecutionSettings::ManagedOmlx(managed) = &desired.execution else {
             return Err("Managed model settings are required.".into());
         };
@@ -170,24 +185,53 @@ impl EditSession {
             .destination(&self.paths.config, &managed.model)
             .map_err(|error| error.to_string())?;
         crate::model_cli::check_model_destination(
-            desired,
+            &desired,
             &self.paths.config,
             &managed.model,
             &directory,
         )
         .map_err(|error| error.to_string())?;
-        verified_model_path(&self.paths.config, &managed.model, &directory).map_err(|error| {
-            format!(
-                "Model files need verification. Run `quip model download {}` and retry. {error}",
-                managed.model
+        if let Err(error) = verified_model_path(&self.paths.config, &managed.model, &directory) {
+            let switching = matches!(&current.settings.execution, ExecutionSettings::ManagedOmlx(active) if active.model != managed.model);
+            if !switching {
+                return Err(format!(
+                    "Model files need verification. Run `quip model download {}` and retry. {error}",
+                    managed.model
+                ));
+            }
+            let progress = control.clone();
+            let staged = crate::model_cli::stage_settings_model(
+                &self.paths.config,
+                &desired,
+                &managed.model,
+                control.cancellation(),
+                move |phase, sample| {
+                    let (percent, detail) = crate::asset_download::progress_summary(sample);
+                    progress.transfer(phase, percent, detail);
+                },
             )
-        })?;
+            .await?;
+            if directory.canonicalize().ok().as_ref() != Some(&staged) {
+                desired
+                    .model_storage
+                    .locations
+                    .insert(managed.model.clone(), staged);
+            }
+            // Daemon identity and the reviewed settings can change during a long transfer.
+            self.persist(None).await?;
+            if connect(&self.paths).await?.1.identity != status.identity {
+                return Err(
+                    "The daemon changed during the download. Retry Save and apply changes.".into(),
+                );
+            }
+        }
         desired
             .managed_omlx_plan(&self.paths.config, status.identity.executable.clone())
             .map_err(|error| error.to_string())?;
 
+        control.begin_apply()?;
         if status.identity.service_id.is_none() {
-            self.persist(settings).await?;
+            self.persist(edited.then_some(desired)).await?;
             return Ok(Applied {
                 message: "Settings saved. Restart the foreground daemon to apply them.".into(),
                 profile: None,
@@ -196,11 +240,7 @@ impl EditSession {
 
         let manager = self.service(status.identity.executable.clone())?;
         let activated = manager
-            .activate_settings(
-                &current.stamp,
-                settings.unwrap_or(current.settings),
-                &status.identity,
-            )
+            .activate_settings(&current.stamp, desired, &status.identity)
             .await
             .map_err(|error| match error {
                 ServiceError::Busy(_) => {
@@ -489,7 +529,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unverified_model_switch_leaves_the_saved_settings_and_daemon_untouched() {
+    async fn concurrent_model_download_leaves_the_saved_settings_and_daemon_untouched() {
         let root = tempfile::tempdir_in("/tmp").unwrap();
         let paths =
             RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
@@ -524,8 +564,9 @@ mod tests {
         let mut edit = SettingsSource.open(&paths).unwrap();
         assert!(edit.draft.managed_omlx.is_some());
         edit.draft.model_alias = Some("qwen4-standard".into());
+        let _download = store.lock_model_download("qwen4-standard").unwrap();
         let error = edit.session.save(Some(edit.draft)).await.err().unwrap();
-        assert!(error.contains("quip model download qwen4-standard"));
+        assert!(error.contains("running setup or model download"));
         assert_eq!(store.load().unwrap().toml, original.toml);
         assert_eq!(
             connect(&paths).await.unwrap().1.identity.instance_id,
