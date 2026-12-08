@@ -568,12 +568,12 @@ fn header(width: u16, expanded: bool) -> Vec<Line<'static>> {
     let mut lines = vec![
         Line::raw(""),
         Line::from(vec![
-            Span::styled(" /--\\ ", Style::new().fg(Color::Rgb(228, 138, 122))),
+            Span::styled(" /-\\  ", Style::new().fg(Color::Rgb(228, 138, 122))),
             Span::styled(version, DIM),
         ]),
     ];
     let mut first = vec![Span::styled(
-        r" \__/\",
+        r" \_/\ ",
         Style::new().fg(Color::Rgb(79, 142, 179)),
     )];
     if expanded {
