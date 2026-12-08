@@ -813,15 +813,11 @@ fn header(width: u16, expanded: bool) -> Vec<Line<'static>> {
         ("ctrl+v", "to paste files on macOS, images, or text"),
         ("drop files", "to attach"),
     ];
-    let [logo_top, logo_tail] = logo();
     let mut lines = vec![
         Line::raw(""),
-        Line::from(vec![
-            Span::styled(" /-\\  ", logo_top),
-            Span::styled(version, role("dim")),
-        ]),
+        Line::from(Span::styled(version, role("dim"))),
     ];
-    let mut first = vec![Span::styled(r" \_/\ ", logo_tail)];
+    let mut first = Vec::new();
     if expanded {
         first.push(Span::styled("escape", role("dim")));
         first.push(Span::styled(" to interrupt", role("muted")));
@@ -859,6 +855,7 @@ fn header(width: u16, expanded: bool) -> Vec<Line<'static>> {
         ]));
     }
     lines.push(Line::raw(""));
+    add_header_logo(&mut lines, width, expanded);
     lines.extend(
         wrap_preview(intro, width.saturating_sub(1))
             .into_iter()
@@ -866,6 +863,43 @@ fn header(width: u16, expanded: bool) -> Vec<Line<'static>> {
     );
     lines.push(Line::raw(""));
     lines
+}
+
+/// Fit the Q into the same header rows as the version and shortcut hints.
+/// The large mark uses Braille's two-by-four dot grid. Each span change
+/// follows the cut between the violet bowl and the electric-blue tail.
+fn add_header_logo(lines: &mut [Line<'static>], width: u16, expanded: bool) {
+    let [violet, blue] = logo();
+    // Leave enough columns for the standard single-line shortcut hint.
+    if width >= 96 || (expanded && width >= 64) {
+        let mark = [
+            ("  ⣠⣤⣤⣤⣤⣄⡀", "", ""),
+            (" ⣾⣿⠋⠉⠉⠙⢿⣿⡄", "", ""),
+            (" ⣿⣿  ", "⢤⣤⣌", "⠻⡇"),
+            (" ⠻⢿⣷⣶⣶⣿", "⣿⣷⡀", ""),
+            ("   ⠉⠉⠉⠉", "⠉⠛⠛⠂", ""),
+        ];
+        for (line, (left, tail, right)) in lines.iter_mut().zip(mark) {
+            let padding = 13 - left.chars().count() - tail.chars().count() - right.chars().count();
+            line.spans.splice(
+                0..0,
+                [
+                    Span::styled(left, violet),
+                    Span::styled(tail, blue),
+                    Span::styled(right, violet),
+                    Span::raw(" ".repeat(padding)),
+                ],
+            );
+        }
+    } else {
+        lines[1]
+            .spans
+            .splice(0..0, [Span::styled(" ▟▀▀▙  ", violet)]);
+        lines[2].spans.splice(
+            0..0,
+            [Span::styled(" ▜▄▄", violet), Span::styled("▚▖ ", blue)],
+        );
+    }
 }
 
 fn footer_stats(stats: String, model: &str, width: usize) -> Line<'static> {

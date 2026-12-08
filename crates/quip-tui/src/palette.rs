@@ -45,8 +45,8 @@ pub(crate) fn logo() -> [Style; 2] {
 }
 
 fn logo_styles(background: Option<Rgb>, truecolor: bool) -> [Style; 2] {
-    const DARK_TERMINAL: [Rgb; 2] = [[0xe4, 0x76, 0xff], [0xb7, 0x8a, 0xff]];
-    const LIGHT_TERMINAL: [Rgb; 2] = [[0xa6, 0x2e, 0xc4], [0x78, 0x40, 0xda]];
+    const DARK_TERMINAL: [Rgb; 2] = [[0xa1, 0x78, 0xff], [0x49, 0xa7, 0xff]];
+    const LIGHT_TERMINAL: [Rgb; 2] = [[0x69, 0x37, 0xd4], [0x14, 0x67, 0xc2]];
     let colors = match background {
         Some(background) => {
             let contrast = |pair: [Rgb; 2]| {
@@ -58,7 +58,7 @@ fn logo_styles(background: Option<Rgb>, truecolor: bool) -> [Style; 2] {
                 LIGHT_TERMINAL
             }
         }
-        None => [[0xd7, 0x5f, 0xd7], [0x87, 0x5f, 0xff]],
+        None => [[0x87, 0x5f, 0xff], [0x00, 0x87, 0xff]],
     };
     colors.map(|color| {
         Style::new()
