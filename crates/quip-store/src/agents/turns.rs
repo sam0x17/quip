@@ -207,10 +207,12 @@ fn claim(
                 && ((Some(run.id) == unsettled
                     && run.state == RunState::Interrupted
                     && !run.pause_requested)
-                    || (run.state == RunState::Paused
-                        && agent
-                            .as_ref()
-                            .is_some_and(|a| a.state == AgentState::Pending))) =>
+                    || (matches!(
+                        run.state,
+                        RunState::Paused | RunState::Blocked | RunState::Interrupted
+                    ) && agent
+                        .as_ref()
+                        .is_some_and(|a| a.state == AgentState::Pending))) =>
         {
             let Some(recorded) = recorded_turn(c, run.id)? else {
                 return Ok(None);

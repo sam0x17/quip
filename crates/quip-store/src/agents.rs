@@ -352,6 +352,11 @@ fn update(
             if state == AgentState::Pending {
                 require_agent_parent(connection, &child)?;
                 require_executor_stopped(connection, child.id)?;
+                if commands::session_has_unknown(connection, child.id)? {
+                    return Err(StoreError::Conflict(
+                        "reconcile unknown tool outcomes before resuming the agent".into(),
+                    ));
+                }
             }
         }
         AgentActor::Session { .. }

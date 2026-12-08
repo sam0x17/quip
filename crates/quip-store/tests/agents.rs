@@ -917,6 +917,50 @@ fn owned_claim_recovers_the_same_run_and_refuses_unknown_effects() {
             .state,
         RunState::Blocked
     );
+
+    let running = fixture.store.get_agent(child.id).unwrap();
+    fixture
+        .operation(
+            AgentActor::Controller,
+            &change(&running, AgentState::Paused),
+        )
+        .unwrap();
+    let paused = fixture.store.get_agent(child.id).unwrap();
+    assert!(matches!(
+        fixture.operation(AgentActor::User, &change(&paused, AgentState::Pending)),
+        Err(StoreError::Conflict(_))
+    ));
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::ReconcileTool {
+                id: started,
+                outcome: ToolOutcome {
+                    content: vec![ContentBlock::text("Checked the fixture's write.")],
+                    is_error: false,
+                    structured_content: serde_json::Value::Null,
+                },
+            }),
+            13,
+        )
+        .unwrap();
+    assert!(
+        fixture
+            .store
+            .claim_agent_turn(child.id, "fixture-qwen", 14)
+            .unwrap()
+            .is_none()
+    );
+    fixture
+        .operation(AgentActor::User, &change(&paused, AgentState::Pending))
+        .unwrap();
+    let explicit = fixture
+        .store
+        .claim_agent_turn(child.id, "fixture-qwen", 15)
+        .unwrap()
+        .unwrap();
+    assert_eq!(explicit.run.id, first.run.id);
+    assert!(explicit.run.epoch > resumed.run.epoch);
 }
 
 #[test]
