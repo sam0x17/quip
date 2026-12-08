@@ -6,10 +6,13 @@ const MAX_SUMMARY_RESULTS: usize = 64;
 const MAX_INLINE_HISTORY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SOURCE_NODES: usize = 100_000;
 
+pub(crate) type SummaryHistory =
+    std::sync::Mutex<VecDeque<(BranchSummaryRequest, BranchSummaryStatus)>>;
+
 #[derive(Default)]
 pub(super) struct BranchSummaries {
     active: HashMap<CommandId, ActiveSummary>,
-    finished: VecDeque<(BranchSummaryRequest, BranchSummaryStatus)>,
+    finished: SummaryHistory,
     pub(super) tasks: JoinSet<SummaryResult>,
 }
 
@@ -17,6 +20,7 @@ pub(super) type SummaryResult = std::result::Result<Option<String>, ProtocolErro
 pub(crate) type SummaryCompletion = std::result::Result<(Id, SummaryResult), JoinError>;
 
 struct ActiveSummary {
+    ephemeral: Option<Arc<EphemeralChat>>,
     request: BranchSummaryRequest,
     cancel: Cancellation,
     task: Id,
@@ -69,8 +73,11 @@ impl Supervisor {
                 Err(error) => BranchSummaryStatus::Failed(error.message),
                 Ok(summary) => {
                     let request = active.request.clone();
-                    match self
-                        .journal
+                    let journal = active
+                        .ephemeral
+                        .as_ref()
+                        .map_or(&self.journal, |chat| &chat.journal);
+                    match journal
                         .call(move |store| {
                             store.commit_branch_summary(
                                 &request,
@@ -86,23 +93,39 @@ impl Supervisor {
                 }
             }
         };
-        if self.branch_summaries.finished.len() == MAX_SUMMARY_RESULTS {
-            self.branch_summaries.finished.pop_front();
+        if let Some(chat) = &active.ephemeral {
+            chat.set_active(false);
         }
-        self.branch_summaries
-            .finished
-            .push_back((active.request, status));
+        let history = active
+            .ephemeral
+            .as_ref()
+            .map_or(&self.branch_summaries.finished, |chat| &chat.summaries);
+        let mut history = history.lock().expect("branch summary history");
+        if history.len() == MAX_SUMMARY_RESULTS {
+            history.pop_front();
+        }
+        history.push_back((active.request, status));
     }
 
     pub(super) async fn branch_summary(
         &mut self,
         action: BranchSummaryAction,
+        ephemeral: Option<Arc<EphemeralChat>>,
     ) -> std::result::Result<ServerResult, ProtocolError> {
         let (request, start, cancel) = match action {
             BranchSummaryAction::Start(request) => (request, true, false),
             BranchSummaryAction::Inspect(request) => (request, false, false),
             BranchSummaryAction::Cancel(request) => (request, false, true),
         };
+        if ephemeral
+            .as_ref()
+            .is_some_and(|chat| chat.id != request.session_id)
+        {
+            return Err(protocol(
+                ErrorCode::InvalidRequest,
+                "session binding does not match the branch summary",
+            ));
+        }
         if request
             .instructions
             .as_ref()
@@ -114,24 +137,36 @@ impl Supervisor {
             ));
         }
         if let Some(active) = self.branch_summaries.active.get(&request.id) {
+            if active.ephemeral.as_ref().map(|c| c.id) != ephemeral.as_ref().map(|c| c.id) {
+                return Err(protocol(
+                    ErrorCode::Conflict,
+                    "branch summary command ID is already in use",
+                ));
+            }
             check_identity(&active.request, &request)?;
             if cancel {
                 active.cancel.cancel();
             }
             return Ok(ServerResult::BranchSummary(BranchSummaryStatus::Running));
         }
-        if let Some((existing, status)) = self
-            .branch_summaries
-            .finished
+        let history = ephemeral
+            .as_ref()
+            .map_or(&self.branch_summaries.finished, |chat| &chat.summaries);
+        if let Some((existing, status)) = history
+            .lock()
+            .expect("branch summary history")
             .iter()
             .find(|(existing, _)| existing.id == request.id)
         {
             check_identity(existing, &request)?;
             return Ok(ServerResult::BranchSummary(status.clone()));
         }
+        let journal = ephemeral
+            .as_ref()
+            .map_or(&self.journal, |chat| &chat.journal)
+            .clone();
         let lookup = request.clone();
-        if let Some(session) = self
-            .journal
+        if let Some(session) = journal
             .call(move |store| store.replay_branch_summary(&lookup))
             .await
             .map_err(store_error)?
@@ -145,15 +180,24 @@ impl Supervisor {
                 BranchSummaryStatus::Interrupted,
             ));
         }
-        if self.branch_summaries.owns_session(request.session_id) || self.at_active_work_limit() {
+        if self.branch_summaries.owns_session(request.session_id)
+            || self
+                .active
+                .values()
+                .any(|run| run.session_id == request.session_id)
+            || self.at_active_work_limit()
+        {
             return Err(protocol(
                 ErrorCode::Busy,
                 "a branch summary or the active work limit prevents starting this summary",
             ));
         }
 
-        let journal = self.journal.clone();
-        let blobs = self.blobs.clone();
+        let blobs = ephemeral
+            .as_ref()
+            .map_or(&self.blobs, |chat| &chat.blobs)
+            .clone();
+        let private = ephemeral.is_some();
         let policy = self.config.policy;
         let managed = self
             .config
@@ -179,6 +223,7 @@ impl Supervisor {
                 Some(route) => (route.provider, route.permit, Some(route.gate), Some(route.assignment)),
                 None => (external, external_permit, None, None),
             };
+            let provider = if private { provider.without_cache_store() } else { provider };
             let _permit = tokio::select! {
                 biased;
                 _ = token.cancelled() => return Ok(None),
@@ -210,9 +255,13 @@ impl Supervisor {
             }
             Ok(result)
         });
+        if let Some(chat) = &ephemeral {
+            chat.set_active(true);
+        }
         self.branch_summaries.active.insert(
             request.id,
             ActiveSummary {
+                ephemeral,
                 request,
                 cancel: cancellation,
                 task: task.id(),

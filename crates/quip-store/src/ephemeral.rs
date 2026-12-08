@@ -32,7 +32,12 @@ impl Store {
         id: ToolInvocationId,
         is_error: bool,
     ) -> Result<()> {
-        self.update_ephemeral_effect(run, id, if is_error { "failed" } else { "succeeded" })
+        self.update_ephemeral_effect(
+            run,
+            id,
+            if is_error { "failed" } else { "succeeded" },
+            false,
+        )
     }
 
     pub fn mark_ephemeral_effect_unknown(
@@ -40,7 +45,29 @@ impl Store {
         run: RunId,
         id: ToolInvocationId,
     ) -> Result<()> {
-        self.update_ephemeral_effect(run, id, "outcome_unknown")
+        self.update_ephemeral_effect(run, id, "outcome_unknown", false)
+    }
+
+    /// An exited in-memory executor cannot subsequently confirm an open intent.
+    pub fn fence_ephemeral_effects(&mut self, run: RunId) -> Result<()> {
+        if available(&self.connection)? {
+            self.connection.execute(
+                "UPDATE ephemeral_effects SET state = 'outcome_unknown' WHERE run_id = ? AND state = 'started'",
+                [run.to_string()],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// A manual acknowledgement can only resolve an uncertain effect. An active
+    /// executor retains sole ownership of its started operation.
+    pub fn reconcile_ephemeral_effect(
+        &mut self,
+        run: RunId,
+        id: ToolInvocationId,
+        is_error: bool,
+    ) -> Result<()> {
+        self.update_ephemeral_effect(run, id, if is_error { "failed" } else { "succeeded" }, true)
     }
 
     fn update_ephemeral_effect(
@@ -48,6 +75,7 @@ impl Store {
         run: RunId,
         id: ToolInvocationId,
         next: &str,
+        manual: bool,
     ) -> Result<()> {
         let tx = self
             .connection
@@ -57,6 +85,11 @@ impl Store {
         }
         let current = effect_state(&tx, run, id)?;
         if current != next {
+            if manual && current == "started" {
+                return Err(StoreError::Busy(
+                    "ephemeral tool still has an executor".into(),
+                ));
+            }
             if current != "started" && current != "outcome_unknown" {
                 return Err(StoreError::Conflict(
                     "ephemeral tool outcome is already settled".into(),
@@ -208,6 +241,10 @@ mod tests {
             assert!(store.start_ephemeral_effect(run, first).unwrap());
             assert!(!store.start_ephemeral_effect(run, first).unwrap());
             assert!(matches!(
+                store.reconcile_ephemeral_effect(run, first, false),
+                Err(StoreError::Busy(_))
+            ));
+            assert!(matches!(
                 store.start_ephemeral_effect(other_run, first),
                 Err(StoreError::Conflict(_))
             ));
@@ -248,8 +285,8 @@ mod tests {
             store.settle_ephemeral_effect(other_run, first, false),
             Err(StoreError::Conflict(_))
         ));
-        store.settle_ephemeral_effect(run, first, false).unwrap();
-        store.settle_ephemeral_effect(run, first, false).unwrap();
+        store.reconcile_ephemeral_effect(run, first, false).unwrap();
+        store.reconcile_ephemeral_effect(run, first, false).unwrap();
         assert!(matches!(
             store.settle_ephemeral_effect(run, first, true),
             Err(StoreError::Conflict(_))

@@ -37,7 +37,7 @@ impl Fixture {
         .unwrap();
         drop(StateGuard::acquire(&paths).unwrap());
         let (sender, mut receiver) = mpsc::channel::<Job>(64);
-        let journal = JournalHandle(sender);
+        let journal = JournalHandle(sender, None);
         let drop_job_after = Arc::new(AtomicUsize::new(0));
         let discard = drop_job_after.clone();
         let completed_jobs = Arc::new(AtomicUsize::new(0));
@@ -168,6 +168,7 @@ impl Fixture {
         self.supervisor.active.insert(
             lease.run_id,
             ActiveRun {
+                ephemeral: None,
                 goal: None,
                 session_id: run.session_id,
                 branch_id: run.branch_id,
@@ -219,6 +220,7 @@ async fn resume_waits_for_the_previous_actor_to_return_and_be_reaped() {
         fixture.supervisor.active.insert(
             run.id,
             ActiveRun {
+                ephemeral: None,
                 goal: None,
                 session_id: run.session_id,
                 branch_id: run.branch_id,
@@ -238,7 +240,7 @@ async fn resume_waits_for_the_previous_actor_to_return_and_be_reaped() {
         });
         let error = fixture
             .supervisor
-            .start(request.clone(), true)
+            .start(request.clone(), true, None)
             .await
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::Busy);
@@ -260,7 +262,8 @@ async fn resume_waits_for_the_previous_actor_to_return_and_be_reaped() {
         fixture.supervisor.finished(completion).await.unwrap();
         assert!(!fixture.supervisor.active.contains_key(&run.id));
 
-        let ServerResult::Command(receipt) = fixture.supervisor.start(request, true).await.unwrap()
+        let ServerResult::Command(receipt) =
+            fixture.supervisor.start(request, true, None).await.unwrap()
         else {
             panic!("resume did not return its receipt");
         };
@@ -336,6 +339,7 @@ async fn failed_fallback_write_retains_ownership_until_a_fence_is_persisted() {
         fixture.supervisor.active.insert(
             run.id,
             ActiveRun {
+                ephemeral: None,
                 goal: None,
                 session_id: run.session_id,
                 branch_id: run.branch_id,
@@ -415,6 +419,7 @@ async fn forced_stop_persists_every_pause_before_signalling_any_executor() {
         fixture.supervisor.active.insert(
             lease.run_id,
             ActiveRun {
+                ephemeral: None,
                 goal: None,
                 session_id: run.session_id,
                 branch_id: run.branch_id,

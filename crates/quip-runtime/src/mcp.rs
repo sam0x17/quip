@@ -61,6 +61,7 @@ struct Health {
 }
 
 struct TurnTools {
+    ephemeral: bool,
     settings: SettingsStore,
     chat: Arc<Chat>,
     lease: RunLease,
@@ -84,6 +85,7 @@ impl McpServers {
         session: SessionId,
         lease: RunLease,
         environment: &[(OsString, OsString)],
+        ephemeral: bool,
     ) -> Option<Arc<dyn ExternalTools>> {
         if !load_servers(&self.settings)
             .is_ok_and(|servers| servers.values().any(McpServerSettings::enabled))
@@ -97,6 +99,7 @@ impl McpServers {
             }
         }
         Some(Arc::new(TurnTools {
+            ephemeral,
             settings: self.settings.clone(),
             chat: self.chats.entry(session).or_default().clone(),
             lease,
@@ -223,7 +226,13 @@ impl TurnTools {
             Health {
                 settings: settings.clone(),
                 connected,
-                error,
+                error: error.map(|error| {
+                    if self.ephemeral {
+                        "ephemeral tool request failed".into()
+                    } else {
+                        error
+                    }
+                }),
                 observed: Instant::now(),
             },
         );

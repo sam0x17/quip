@@ -4,10 +4,11 @@ mod agents;
 mod branch_summary;
 pub(crate) mod goals;
 pub use agents::AgentSettings;
+pub(crate) use branch_summary::SummaryHistory;
 
 use crate::{
     EnvironmentStore, LightpandaConfig, Result, RuntimeError, RuntimePaths, browser::Browsers,
-    journal::JournalHandle, live::LivePreviews, mcp::McpServers,
+    ephemeral::EphemeralChat, journal::JournalHandle, live::LivePreviews, mcp::McpServers,
 };
 use quip_agent::{
     bridge::{RequestOptions, StoredArtifacts},
@@ -116,10 +117,12 @@ impl ExecutionConfig {
 pub(crate) struct Control {
     pub action: ClientAction,
     pub reply: oneshot::Sender<std::result::Result<ServerResult, ProtocolError>>,
+    pub ephemeral: Option<Arc<EphemeralChat>>,
     pub _activity: Option<crate::lifecycle::Activity>,
 }
 
 struct ActiveRun {
+    ephemeral: Option<Arc<EphemeralChat>>,
     lease: RunLease,
     session_id: SessionId,
     branch_id: BranchId,
@@ -132,6 +135,7 @@ struct ActiveRun {
 }
 
 struct PreparedExecution {
+    ephemeral: Option<Arc<EphemeralChat>>,
     tool_context: ToolContext,
     skill_paths: Option<SkillPaths>,
     root_session: bool,
@@ -268,16 +272,18 @@ impl Supervisor {
         let Some(run) = self.active.get(&id).filter(|run| run.lease == lease) else {
             return Ok(());
         };
+        let journal = run
+            .ephemeral
+            .as_ref()
+            .map_or(&self.journal, |chat| &chat.journal);
         if let Some(reason) = failure {
-            let current = self
-                .journal
+            let current = journal
                 .get_run(id)
                 .await
                 .map_err(|error| RuntimeError::State(error.to_string()))?;
             // A stale lease fails harmlessly if the executor already fenced itself.
             // Otherwise this fences the actor and marks started effects unknown.
-            let result = self
-                .journal
+            let result = journal
                 .execute_with_disposition(CommandRequest::new(Command::SetRunState {
                     lease: run.lease,
                     state: if current.pause_requested {
@@ -291,8 +297,7 @@ impl Supervisor {
             if let Err(error) = result {
                 // A changed epoch proves this actor no longer owns the run. A
                 // storage failure must stop admission instead of losing ownership.
-                let current = self
-                    .journal
+                let current = journal
                     .get_run(id)
                     .await
                     .map_err(|error| RuntimeError::State(error.to_string()))?;
@@ -303,8 +308,17 @@ impl Supervisor {
         }
         let (goal, coordinated_turn, shared_writer) =
             (run.goal, run.coordinated_turn, run.shared_writer);
+        if let Some(chat) = &run.ephemeral {
+            self.journal
+                .call(move |store| store.fence_ephemeral_effects(id))
+                .await
+                .map_err(|error| RuntimeError::State(error.to_string()))?;
+            chat.previews.finish(lease);
+            chat.set_active(false);
+        } else {
+            self.previews.finish(lease);
+        }
         self.active.remove(&id);
-        self.previews.finish(lease);
         if let Some(goal) = goal {
             self.settle_goal(goal, lease).await?;
         }
@@ -327,12 +341,18 @@ impl Supervisor {
                 .status()
                 .map(ServerResult::McpStatuses)
                 .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string())),
-            ClientAction::StartTurn(request) => self.start(*request, false).await,
-            ClientAction::ResumeTurn(request) => self.start(*request, true).await,
-            ClientAction::CancelTurn(request) => self.cancel(*request).await,
+            ClientAction::StartTurn(request) => {
+                self.start(*request, false, control.ephemeral).await
+            }
+            ClientAction::ResumeTurn(request) => {
+                self.start(*request, true, control.ephemeral).await
+            }
+            ClientAction::CancelTurn(request) => self.cancel(*request, control.ephemeral).await,
             ClientAction::GoalCommand(request) => self.control_goal(*request).await,
             ClientAction::AgentCommand(request) => self.control_agent(*request).await,
-            ClientAction::BranchSummary(action) => self.branch_summary(*action).await,
+            ClientAction::BranchSummary(action) => {
+                self.branch_summary(*action, control.ephemeral).await
+            }
             _ => Err(protocol(
                 ErrorCode::InvalidRequest,
                 "unsupported execution control",
@@ -346,6 +366,7 @@ impl Supervisor {
         &mut self,
         request: CommandRequest,
         resume: bool,
+        ephemeral: Option<Arc<EphemeralChat>>,
     ) -> std::result::Result<ServerResult, ProtocolError> {
         if !matches!(
             (resume, &request.command),
@@ -356,14 +377,24 @@ impl Supervisor {
                 "execution control does not match its command",
             ));
         }
+        let journal = ephemeral
+            .as_ref()
+            .map_or(&self.journal, |chat| &chat.journal);
         let lookup = request.clone();
-        if let Some(outcome) = self
-            .journal
+        if let Some(outcome) = journal
             .call(move |store| store.replay_command(&lookup))
             .await
             .map_err(store_error)?
         {
             return Ok(ServerResult::Command(Box::new(outcome)));
+        }
+        if let Command::BeginTurn { id, .. } = request.command
+            && self.active.contains_key(&id)
+        {
+            return Err(protocol(
+                ErrorCode::Conflict,
+                "run ID already has an active owner",
+            ));
         }
         if self.at_active_work_limit() {
             return Err(protocol(
@@ -382,7 +413,7 @@ impl Supervisor {
         let session_id = match request.command {
             Command::BeginTurn { session_id, .. } => session_id,
             Command::ResumeRun { run_id, .. } => {
-                self.journal
+                journal
                     .get_run(run_id)
                     .await
                     .map_err(store_error)?
@@ -397,20 +428,15 @@ impl Supervisor {
             ));
         }
         // Validate the execution environment before durably accepting the prompt.
-        let session = self
-            .journal
-            .get_session(session_id)
-            .await
-            .map_err(store_error)?;
-        let prepared = self.prepare_execution(session)?;
+        let session = journal.get_session(session_id).await.map_err(store_error)?;
+        let prepared = self.prepare_scoped_execution(session, ephemeral.clone())?;
         if self.workspace_busy(&prepared) {
             return Err(protocol(
                 ErrorCode::Busy,
                 "a shared child is still working in this directory",
             ));
         }
-        let execution = self
-            .journal
+        let execution = journal
             .call(move |store| {
                 match store.get_agent(session_id) {
                     Ok(_) => {
@@ -447,16 +473,31 @@ impl Supervisor {
         &self,
         session: Session,
     ) -> std::result::Result<PreparedExecution, ProtocolError> {
-        let environment = session.environment.ok_or_else(|| {
-            protocol(
-                ErrorCode::InvalidRequest,
-                "session has no captured environment; create it with this client",
-            )
-        })?;
-        let environment = self
-            .environments
-            .load(environment)
-            .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()))?;
+        self.prepare_scoped_execution(session, None)
+    }
+
+    fn prepare_scoped_execution(
+        &self,
+        session: Session,
+        ephemeral: Option<Arc<EphemeralChat>>,
+    ) -> std::result::Result<PreparedExecution, ProtocolError> {
+        let (environment, blobs) = match &ephemeral {
+            Some(chat) => (chat.environment.clone(), chat.blobs.clone()),
+            None => {
+                let id = session.environment.ok_or_else(|| {
+                    protocol(
+                        ErrorCode::InvalidRequest,
+                        "session has no captured environment; create it with this client",
+                    )
+                })?;
+                (
+                    self.environments
+                        .load(id)
+                        .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()))?,
+                    self.blobs.clone(),
+                )
+            }
+        };
         let skill_paths = if self.config.skill_settings.enabled {
             match &self.config.skill_paths {
                 Some(paths) => Some(paths.clone()),
@@ -483,13 +524,14 @@ impl Supervisor {
             exec_helper: self.config.exec_helper.clone(),
             environment,
             limits: ToolLimits::default(),
-            artifacts: Arc::new(StoredArtifacts(self.blobs.clone())),
+            artifacts: Arc::new(StoredArtifacts(blobs)),
             process_observer: Arc::new(UnboundProcess),
         };
         tool_context
             .validate()
             .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()))?;
         Ok(PreparedExecution {
+            ephemeral,
             tool_context,
             skill_paths,
             root_session: session.parent_id.is_none(),
@@ -515,6 +557,7 @@ impl Supervisor {
         coordinated_turn: bool,
     ) {
         let PreparedExecution {
+            ephemeral,
             tool_context,
             skill_paths,
             root_session,
@@ -529,8 +572,12 @@ impl Supervisor {
         // Generic MCP servers can perform arbitrary operations. Only an unrestricted
         // root chat receives the adapter for its approved server definitions.
         let mcp = if root_session && self.config.agents.permissions == AgentPermissions::FULL {
-            self.mcp
-                .for_turn(run.session_id, lease, &tool_context.environment)
+            self.mcp.for_turn(
+                run.session_id,
+                lease,
+                &tool_context.environment,
+                ephemeral.is_some(),
+            )
         } else {
             None
         };
@@ -562,16 +609,31 @@ impl Supervisor {
             .map_or(self.config.agents.permissions, |child| {
                 child.permissions.intersect(self.config.agents.permissions)
             });
-        let coordinated = self.agent_tools(run.session_id, &tool_context);
+        // A coordinated child's durable mailbox and worktree belong to a persistent chat.
+        let coordinated = ephemeral
+            .is_none()
+            .then(|| self.agent_tools(run.session_id, &tool_context));
+        let (journal, blobs, previews, provider) = match &ephemeral {
+            Some(chat) => {
+                chat.set_active(true);
+                (
+                    &chat.journal,
+                    &chat.blobs,
+                    &chat.previews,
+                    provider.without_cache_store(),
+                )
+            }
+            None => (&self.journal, &self.blobs, &self.previews, provider),
+        };
         let mut base_system_prompt = self.config.base_system_prompt.clone();
         if let Some(child) = &child {
             base_system_prompt.push_str(&agents::child_instruction(child));
         }
         let mut executor = Executor {
-            journal: self.journal.shared(),
+            journal: journal.shared(),
             provider,
             tools: self.tools.clone(),
-            blobs: self.blobs.clone(),
+            blobs: blobs.clone(),
             admission,
             inference_gate,
             tool_context,
@@ -579,10 +641,10 @@ impl Supervisor {
             request_options: self.config.request_options.clone(),
             base_system_prompt,
             custom_system_prompt: self.config.custom_system_prompt.clone(),
-            observer: Some(self.previews.begin(lease)),
+            observer: Some(previews.begin(lease)),
             skill_catalog: None,
             permissions: Some(permissions),
-            coordinated: Some(coordinated),
+            coordinated,
             browser: self
                 .browsers
                 .as_mut()
@@ -639,6 +701,7 @@ impl Supervisor {
         self.active.insert(
             run.id,
             ActiveRun {
+                ephemeral,
                 lease,
                 session_id: run.session_id,
                 branch_id: run.branch_id,
@@ -655,6 +718,7 @@ impl Supervisor {
     async fn cancel(
         &mut self,
         request: CommandRequest,
+        ephemeral: Option<Arc<EphemeralChat>>,
     ) -> std::result::Result<ServerResult, ProtocolError> {
         let Command::RequestRunPause { lease } = request.command else {
             return Err(protocol(
@@ -662,8 +726,10 @@ impl Supervisor {
                 "cancel_turn requires a request_run_pause command",
             ));
         };
-        let execution = self
-            .journal
+        let journal = ephemeral
+            .as_ref()
+            .map_or(&self.journal, |chat| &chat.journal);
+        let execution = journal
             .execute_with_disposition(request)
             .await
             .map_err(store_error)?;

@@ -127,6 +127,7 @@ impl EndpointConfig {
 #[derive(Clone)]
 pub struct OpenAiProvider {
     client: Client,
+    skip_cache_store: bool,
     config: EndpointConfig,
     profile: ProviderProfile,
     limits: StreamLimits,
@@ -197,10 +198,17 @@ impl OpenAiProvider {
         })?;
         Ok(Self {
             client,
+            skip_cache_store: false,
             config,
             profile,
             limits,
         })
+    }
+
+    /// oMLX honors this header on every completion, including compaction.
+    pub fn without_cache_store(mut self) -> Self {
+        self.skip_cache_store = true;
+        self
     }
 
     pub fn profile(&self) -> &ProviderProfile {
@@ -234,6 +242,11 @@ impl OpenAiProvider {
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .header(reqwest::header::ACCEPT, "application/json")
             .body(body);
+        if self.skip_cache_store {
+            request = request
+                .header("X-oMLX-Cache-Store", "off")
+                .header(reqwest::header::CACHE_CONTROL, "no-store");
+        }
         if let Some(key) = &self.config.api_key {
             request = request.bearer_auth(key);
         }
@@ -299,6 +312,11 @@ impl OpenAiProvider {
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .header(reqwest::header::ACCEPT, "text/event-stream")
             .body(body);
+        if self.skip_cache_store {
+            request = request
+                .header("X-oMLX-Cache-Store", "off")
+                .header(reqwest::header::CACHE_CONTROL, "no-store");
+        }
         if let Some(key) = &self.config.api_key {
             request = request.bearer_auth(key);
         }

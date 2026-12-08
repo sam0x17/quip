@@ -1,5 +1,7 @@
 use crate::{Result, RuntimeError};
-use quip_types::EnvironmentId;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use quip_types::InlineEnvironment;
+use quip_types::{BranchId, ClientAction, Command, CommandRequest, EnvironmentId, SessionId};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -7,7 +9,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     os::unix::{
-        ffi::{OsStrExt, OsStringExt},
+        ffi::OsStringExt,
         fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
@@ -26,6 +28,95 @@ struct Snapshot {
     variables: RawVariables,
 }
 
+#[derive(Default)]
+struct VariableLimits {
+    keys: BTreeSet<Vec<u8>>,
+    bytes: usize,
+}
+
+impl VariableLimits {
+    fn accept(&mut self, key: &[u8], value: &[u8]) -> bool {
+        self.bytes = self
+            .bytes
+            .saturating_add(key.len())
+            .saturating_add(value.len());
+        self.keys.len() < MAX_VARIABLES
+            && self.bytes <= MAX_RAW_BYTES
+            && !key.is_empty()
+            && !key.contains(&b'=')
+            && !key.contains(&0)
+            && !value.contains(&0)
+            && self.keys.insert(key.to_vec())
+    }
+}
+
+fn invalid_environment() -> RuntimeError {
+    RuntimeError::State("environment is invalid or exceeds the snapshot limit".into())
+}
+
+fn inline_environment(variables: RawVariables) -> InlineEnvironment {
+    let mut bytes = Vec::new();
+    for (key, value) in variables {
+        bytes.extend(key);
+        bytes.push(b'=');
+        bytes.extend(value);
+        bytes.push(0);
+    }
+    InlineEnvironment(STANDARD.encode(bytes))
+}
+
+#[cfg(any(feature = "server", test))]
+pub(crate) fn decode_ephemeral_environment(
+    snapshot: InlineEnvironment,
+) -> Result<Vec<(OsString, OsString)>> {
+    if snapshot.0.len() > (MAX_RAW_BYTES + 2 * MAX_VARIABLES).div_ceil(3) * 4 {
+        return Err(invalid_environment());
+    }
+    let bytes = STANDARD
+        .decode(snapshot.0)
+        .map_err(|_| invalid_environment())?;
+    if bytes.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut limits = VariableLimits::default();
+    bytes
+        .strip_suffix(&[0])
+        .ok_or_else(invalid_environment)?
+        .split(|&c| c == 0)
+        .map(|entry| {
+            let separator = entry
+                .iter()
+                .position(|&c| c == b'=')
+                .ok_or_else(invalid_environment)?;
+            let (key, rest) = entry.split_at(separator);
+            let value = &rest[1..];
+            if !limits.accept(key, value) {
+                return Err(invalid_environment());
+            }
+            Ok((
+                OsString::from_vec(key.to_vec()),
+                OsString::from_vec(value.to_vec()),
+            ))
+        })
+        .collect()
+}
+
+fn encode_variables(
+    variables: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Result<RawVariables> {
+    let mut limits = VariableLimits::default();
+    variables
+        .into_iter()
+        .map(|(key, value)| {
+            let pair = (key.into_vec(), value.into_vec());
+            if !limits.accept(&pair.0, &pair.1) {
+                return Err(invalid_environment());
+            }
+            Ok(pair)
+        })
+        .collect()
+}
+
 fn read_variables<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<RawVariables, D::Error> {
@@ -40,18 +131,9 @@ fn read_variables<'de, D: serde::Deserializer<'de>>(
             mut sequence: A,
         ) -> std::result::Result<Self::Value, A::Error> {
             let mut output = Vec::new();
-            let mut keys = BTreeSet::new();
-            let mut size = 0usize;
+            let mut limits = VariableLimits::default();
             while let Some((key, value)) = sequence.next_element::<(Vec<u8>, Vec<u8>)>()? {
-                size = size.saturating_add(key.len()).saturating_add(value.len());
-                if output.len() >= MAX_VARIABLES
-                    || size > MAX_RAW_BYTES
-                    || key.is_empty()
-                    || key.contains(&b'=')
-                    || key.contains(&0)
-                    || value.contains(&0)
-                    || !keys.insert(key.clone())
-                {
+                if !limits.accept(&key, &value) {
                     return Err(serde::de::Error::custom("invalid environment snapshot"));
                 }
                 output.push((key, value));
@@ -81,6 +163,36 @@ impl EnvironmentStore {
         Ok(Self { directory })
     }
 
+    /// Build a new top-level chat request with the environment of this client.
+    pub fn create_session(state: &Path, cwd: &Path, ephemeral: bool) -> Result<ClientAction> {
+        let cwd = fs::canonicalize(cwd)?;
+        let cwd = cwd
+            .to_str()
+            .ok_or_else(|| RuntimeError::State("working directory must be UTF-8".into()))?
+            .to_owned();
+        let environment = if ephemeral {
+            None
+        } else {
+            Some(Self::open(state)?.capture_current()?)
+        };
+        let request = Box::new(CommandRequest::new(Command::CreateSession {
+            id: SessionId::new(),
+            branch_id: BranchId::new(),
+            parent_id: None,
+            cwd,
+            name: String::new(),
+            environment,
+        }));
+        if ephemeral {
+            Ok(ClientAction::OpenEphemeral {
+                request,
+                environment: inline_environment(encode_variables(std::env::vars_os())?),
+            })
+        } else {
+            Ok(ClientAction::Execute(request))
+        }
+    }
+
     /// Capture on the client that creates the session, never on its login daemon.
     pub fn capture_current(&self) -> Result<EnvironmentId> {
         self.save(std::env::vars_os())
@@ -90,29 +202,10 @@ impl EnvironmentStore {
         &self,
         variables: impl IntoIterator<Item = (OsString, OsString)>,
     ) -> Result<EnvironmentId> {
-        let mut snapshot = Snapshot {
+        let snapshot = Snapshot {
             version: 1,
-            variables: Vec::new(),
+            variables: encode_variables(variables)?,
         };
-        let mut size = 0usize;
-        let mut keys = BTreeSet::new();
-        for (key, value) in variables {
-            let (key, value) = (key.as_bytes(), value.as_bytes());
-            size = size.saturating_add(key.len()).saturating_add(value.len());
-            if snapshot.variables.len() >= MAX_VARIABLES
-                || size > MAX_RAW_BYTES
-                || key.is_empty()
-                || key.contains(&b'=')
-                || key.contains(&0)
-                || value.contains(&0)
-                || !keys.insert(key.to_vec())
-            {
-                return Err(RuntimeError::State(
-                    "environment is invalid or exceeds the snapshot limit".into(),
-                ));
-            }
-            snapshot.variables.push((key.to_vec(), value.to_vec()));
-        }
         let id = EnvironmentId::new();
         let target = self.directory.join(format!("{id}.json"));
         let temporary = self.directory.join(format!("{id}.tmp"));
@@ -161,23 +254,12 @@ impl EnvironmentStore {
                 "environment snapshot version is unsupported".into(),
             ));
         }
-        let mut size = 0usize;
-        let mut output = Vec::new();
-        for (key, value) in snapshot.variables {
-            size = size.saturating_add(key.len()).saturating_add(value.len());
-            if size > MAX_RAW_BYTES
-                || key.is_empty()
-                || key.contains(&b'=')
-                || key.contains(&0)
-                || value.contains(&0)
-            {
-                return Err(RuntimeError::State(
-                    "environment snapshot contains invalid variables".into(),
-                ));
-            }
-            output.push((OsString::from_vec(key), OsString::from_vec(value)));
-        }
-        Ok(output)
+        // The deserializer already validated the variables while reading.
+        Ok(snapshot
+            .variables
+            .into_iter()
+            .map(|(key, value)| (OsString::from_vec(key), OsString::from_vec(value)))
+            .collect())
     }
 }
 
@@ -198,6 +280,24 @@ fn check_private(path: &Path, directory: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maximum_non_utf8_environment_fits_one_ephemeral_frame() {
+        let key = b"TOKEN".to_vec();
+        let value = vec![0xff; MAX_RAW_BYTES - key.len()];
+        let wire = inline_environment(vec![(key.clone(), value.clone())]);
+        assert!(wire.0.len() < quip_types::MAX_FRAME_BYTES - 65_536);
+        assert_eq!(format!("{wire:?}"), "InlineEnvironment([redacted])");
+        assert_eq!(
+            decode_ephemeral_environment(wire).unwrap(),
+            [(OsString::from_vec(key), OsString::from_vec(value))]
+        );
+        for invalid in [b"A".as_slice(), b"A=B", b"A=B\0A=dup\0", b"=x\0"] {
+            assert!(
+                decode_ephemeral_environment(InlineEnvironment(STANDARD.encode(invalid))).is_err()
+            );
+        }
+    }
 
     #[test]
     fn environment_survives_reopen_with_non_utf8_values() {

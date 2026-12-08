@@ -354,6 +354,91 @@ fn receipt_run(receipt: &CommandOutcome) -> Run {
 }
 
 #[tokio::test]
+async fn ephemeral_turn_detaches_replays_only_its_receipt_and_disappears_on_completion() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut original) = fixture.start(&endpoint).await;
+    let create =
+        EnvironmentStore::create_session(&fixture.paths.state, &fixture.cwd, true).unwrap();
+    let receipt = command(ask(&mut original, create.clone()).await);
+    let CommandResult::Session(ref session) = receipt.result else {
+        panic!("expected session")
+    };
+    let id = session.id;
+    let start = prompt(session, 0);
+    let turn = command(
+        ask(
+            &mut original,
+            ClientAction::StartTurn(Box::new(start.clone())),
+        )
+        .await,
+    );
+    let run = receipt_run(&turn);
+    let (mut stream, _) = request(&listener).await;
+    drop(original);
+
+    let mut observer = Client::connect(&fixture.paths).await.unwrap();
+    assert!(
+        matches!(ask(&mut observer, ClientAction::ListEphemeral).await,
+        ServerResult::Sessions(rows) if rows.len() == 1 && rows[0].id == id)
+    );
+    assert!(
+        matches!(ask(&mut observer, ClientAction::ReadEvents { after: 0, limit: 100 }).await,
+        ServerResult::Events(events) if events.is_empty())
+    );
+    assert!(matches!(
+        ask(&mut observer, ClientAction::BindSession { session_id: id }).await,
+        ServerResult::BoundSession {
+            ephemeral: true,
+            ..
+        }
+    ));
+    assert_eq!(command(ask(&mut observer, create).await), receipt);
+    assert_eq!(
+        command(ask(&mut observer, ClientAction::StartTurn(Box::new(start))).await),
+        turn
+    );
+
+    let answer = "ephemeral-private-answer-123479";
+    reply(
+        &mut stream,
+        &(delta(json!({"content":answer}), json!("stop")) + "data: [DONE]\n\n"),
+    )
+    .await;
+    assert_eq!(
+        finished_run(&mut observer, run.id).await.state,
+        RunState::Completed
+    );
+    let mut picker = Client::connect(&fixture.paths).await.unwrap();
+    bounded(async {
+        while !matches!(ask(&mut picker, ClientAction::ListEphemeral).await, ServerResult::Sessions(rows) if rows.is_empty()) {
+            sleep(Duration::from_millis(5)).await;
+        }
+    }).await;
+    assert!(
+        picker
+            .request(ClientAction::BindSession { session_id: id })
+            .await
+            .is_err()
+    );
+    let nodes = history(&mut observer, session.active_branch).await;
+    assert!(serde_json::to_string(&nodes).unwrap().contains(answer));
+    drop((observer, picker));
+    daemon.stop().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    assert!(
+        matches!(ask(&mut client, ClientAction::ListEphemeral).await, ServerResult::Sessions(rows) if rows.is_empty())
+    );
+    assert!(
+        client
+            .request(ClientAction::GetRun { run_id: run.id })
+            .await
+            .is_err()
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn detached_turn_executes_once_and_survives_daemon_restart() {
     let (listener, endpoint) = listener().await;
     let (seen, received) = oneshot::channel();
