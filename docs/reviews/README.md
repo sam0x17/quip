@@ -6,6 +6,7 @@ Each round uses a fresh Claude Fable 5.2 session at maximum effort, with memory 
 | --- | --- | --- | --- |
 | 1 | `15f6988b56376e1a08ed44a7b32651ceef06a8bd` | Needs revision | [Full report](round-1.md) |
 | 2 | `26e0ff3a51d90c8261dce1e7f5cadf8415e1985d` | Ready; optional clarifications | [Full report](round-2.md) |
+| 3 | `be75cf612afc67a3fb0e36588c4449a986a146bc` | Needs a local progress-rule repair | [Full report](round-3.md) |
 
 Round 1 changes:
 
@@ -29,3 +30,7 @@ Round 2 found no substantive blocker. The next revision addresses its non-blocki
 New user input after the second review supplied a shared Linux qualification host. The plan records its hardware, requires yielding to existing training jobs, and keeps connection details outside Git. During round 3, the user chose the already-described option of a smaller Linux quantization/context profile while preserving both Qwen variants and the Mac profile. The final document records that choice; round 3's frozen input still listed the choice as pending.
 
 The review approves an implementation plan only. Linux backend feasibility, runtime behavior, performance, and migration still require the planned implementation gates.
+
+Round 3 found one substantive gap: the no-progress rule did not define its comparison state or cover differently worded, successful no-op turns. The revision defines a journaled per-work-item fingerprint, excludes volatile bookkeeping and rephrasing, specifies persisted backoff/exhaustion, and adds adversarial fixtures. It also clarifies forced-stop effects, ordinary engine-stop protections, blocked-goal recovery, project-resource trust, and system-RAM admission on the shared host.
+
+The next review is a targeted follow-up verification of these local repairs against the complete revised plan and the third report. It is not described as a fourth cold read.
