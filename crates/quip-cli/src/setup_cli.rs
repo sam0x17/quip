@@ -48,6 +48,9 @@ pub(crate) struct SetupArgs {
     /// Review qwen-pi settings and apply compatible preferences during setup.
     #[arg(long)]
     import_qwen_pi: bool,
+    /// Hand control of the legacy oMLX port to Quip after verifying the old service is idle.
+    #[arg(long, requires = "import_qwen_pi")]
+    cutover: bool,
     /// Select a reviewed legacy chat. Repeat to import multiple chats after setup.
     #[arg(
         long = "import-chat",
@@ -120,11 +123,14 @@ struct SetupReview<'a> {
     settings: &'a SettingsImportReview,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     selected_chats: &'a [ChatImportArgument],
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    cutover: bool,
 }
 
 struct ReviewedImport {
     preferences: QwenPiPreferences,
     chats: Option<ReviewedChatBatch>,
+    cutover: bool,
 }
 
 pub(crate) fn preflight(args: &SetupArgs) -> Result<()> {
@@ -151,7 +157,8 @@ pub(crate) async fn run(paths: RuntimePaths, args: SetupArgs) -> Result<()> {
         let imported = {
             let source = source.clone();
             let chats = args.import_chats.clone();
-            tokio::task::spawn_blocking(move || review_import(&source, &chats))
+            let cutover = args.cutover;
+            tokio::task::spawn_blocking(move || review_import(&source, &chats, cutover))
                 .await?
                 .map_err(|error| -> Box<dyn std::error::Error> { error })?
         };
@@ -160,6 +167,7 @@ pub(crate) async fn run(paths: RuntimePaths, args: SetupArgs) -> Result<()> {
         let review = SetupReview {
             settings: &preferences.review,
             selected_chats: &args.import_chats,
+            cutover: imported.cutover,
         };
         if args.review_import {
             return write_json(io::stdout().lock(), &review);
@@ -193,6 +201,7 @@ pub(crate) async fn run(paths: RuntimePaths, args: SetupArgs) -> Result<()> {
 fn review_import(
     source: &QwenPiSource,
     selected_chats: &[ChatImportArgument],
+    cutover: bool,
 ) -> std::result::Result<ReviewedImport, Box<dyn std::error::Error + Send + Sync>> {
     let inventory = source.inventory(InventoryLimits::default())?;
     let chats = if selected_chats.is_empty() {
@@ -205,7 +214,11 @@ fn review_import(
         Some(source.review_chat_imports(&inventory, selections)?)
     };
     let preferences = source.review_preferences(inventory)?;
-    Ok(ReviewedImport { preferences, chats })
+    Ok(ReviewedImport {
+        preferences,
+        chats,
+        cutover,
+    })
 }
 
 fn write_json(mut output: impl Write, report: &impl Serialize) -> Result<()> {
@@ -224,7 +237,7 @@ fn finish_chat_import(report: &ChatImportReport) -> Result<()> {
     Ok(())
 }
 
-fn user_service(paths: RuntimePaths, executable: PathBuf) -> Result<ServiceManager> {
+pub(crate) fn user_service(paths: RuntimePaths, executable: PathBuf) -> Result<ServiceManager> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or("HOME is required for the Quip user service")?;
@@ -336,9 +349,18 @@ async fn run_setup(
     }
 
     eprintln!("Starting the Quip user service");
-    let activated = service
-        .activate_setup(snapshot.as_ref().map(|snapshot| &snapshot.stamp), settings)
-        .await?;
+    let expected = snapshot.as_ref().map(|snapshot| &snapshot.stamp);
+    let activated = if import.as_ref().is_some_and(|import| import.cutover) {
+        let activated = service
+            .activate_setup_cutover(expected, settings, &source.runtime)
+            .await?;
+        eprintln!(
+            "Quip now manages the legacy oMLX port. To restore qwen-pi, run `quip migration rollback`."
+        );
+        activated
+    } else {
+        service.activate_setup(expected, settings).await?
+    };
     if let Some(chats) = import.and_then(|import| import.chats) {
         check_cancelled(token)?;
         eprintln!("Importing the reviewed chats");

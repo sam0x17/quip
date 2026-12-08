@@ -330,7 +330,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         Action::Update(options) => update_cli::run(paths, options).await?,
         Action::Goal(options) => goal_cli::run(paths, options).await?,
         Action::Agents(options) => agent_cli::run(paths, options).await?,
-        Action::Migration { command } => migration_cli::run(paths, command)?,
+        Action::Migration { command } => migration_cli::run(paths, command).await?,
         Action::Path => println!(
             "{}",
             serde_json::json!({"state": paths.state, "config": paths.config})

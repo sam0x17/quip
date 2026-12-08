@@ -128,6 +128,7 @@ impl ServiceManager {
         let _lock = ownership::lock(&layout)?;
         setup::require_no_setup(&layout)?;
         chat_import::require_no_chat_import(&layout)?;
+        self.verify_cutover(&layout).await?;
         let mut manifest = required(&layout)?;
         if manifest
             .shutdown_ticket

@@ -2,10 +2,12 @@
 //! endpoints are never stopped or adopted by these adapters.
 
 mod chat_import;
+mod cutover;
 mod format;
 mod lifecycle;
 mod manager;
 mod ownership;
+mod qwen_pi;
 mod runner;
 mod setup;
 #[cfg(test)]
@@ -13,6 +15,7 @@ mod tests;
 mod update;
 
 pub use chat_import::{ChatImportFailure, ChatImportReceipt, ChatImportReport};
+pub use cutover::MigrationRollbackReport;
 pub use lifecycle::{LifecycleControl, LifecycleFuture};
 pub use runner::{
     CommandFuture, CommandOutput, CommandRunner, ManagerCommand, SystemCommandRunner,
@@ -162,6 +165,7 @@ impl ServiceManager {
         update::require_no_update(&layout)?;
         setup::require_no_setup(&layout)?;
         chat_import::require_no_chat_import(&layout)?;
+        cutover::require_no_rollback(&layout)?;
         self.install_inner(&layout).await
     }
 
@@ -263,6 +267,7 @@ impl ServiceManager {
         update::require_no_update(&layout)?;
         setup::require_no_setup(&layout)?;
         chat_import::require_no_chat_import(&layout)?;
+        self.verify_cutover_start(&layout).await?;
         let mut manifest = required(&layout)?;
         self.start_inner(&layout, &mut manifest).await
     }
@@ -273,6 +278,7 @@ impl ServiceManager {
         update::require_no_update(&layout)?;
         setup::require_no_setup(&layout)?;
         chat_import::require_no_chat_import(&layout)?;
+        cutover::require_no_rollback(&layout)?;
         let mut manifest = required(&layout)?;
         self.stop_inner(&layout, &mut manifest, force).await
     }
@@ -283,6 +289,7 @@ impl ServiceManager {
         update::require_no_update(&layout)?;
         setup::require_no_setup(&layout)?;
         chat_import::require_no_chat_import(&layout)?;
+        self.verify_cutover_start(&layout).await?;
         let mut manifest = required(&layout)?;
         self.stop_inner(&layout, &mut manifest, force).await?;
         self.start_inner(&layout, &mut manifest).await
@@ -311,6 +318,9 @@ impl ServiceManager {
         if status.pending.is_none() && ownership::read_chat_import(&layout)?.is_some() {
             status.pending = Some("importing_chats".into());
         }
+        if status.pending.is_none() && cutover::is_rolling_back(&layout)? {
+            status.pending = Some("rolling_back_qwen_pi".into());
+        }
         Ok(status)
     }
 
@@ -322,6 +332,7 @@ impl ServiceManager {
         update::require_no_update(&layout)?;
         setup::require_no_setup(&layout)?;
         chat_import::require_no_chat_import(&layout)?;
+        cutover::require_no_rollback(&layout)?;
         let manifest = required(&layout)?;
         // The attempted installation may have stopped after saving its manifest
         // and before publishing its registration. Both recorded bytes are owned.
@@ -555,6 +566,7 @@ pub fn verify_managed_start(
     Ok(manifest.current.installed
         && manifest.current.enabled
         && !manifest.current.inhibited
+        && !cutover::is_rolling_back(&layout)?
         && matches!(manifest.pending.as_deref(), None | Some("starting")))
 }
 

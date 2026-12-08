@@ -4,22 +4,35 @@ use serde::{Deserialize, de::DeserializeOwned};
 use std::{net::SocketAddrV4, time::Duration};
 
 #[cfg(target_os = "macos")]
-use crate::service::{CommandRunner, ManagerCommand, SystemCommandRunner};
+use crate::service::ManagerCommand;
+use crate::service::{CommandRunner, SystemCommandRunner};
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_STATUS_BYTES: usize = 64 * 1024;
 
-pub(super) struct Control {
+pub(crate) struct Control {
     client: Client,
     address: SocketAddrV4,
-    authorization: HeaderValue,
+    authorization: Option<HeaderValue>,
 }
 
 impl Control {
     pub(super) fn new(address: SocketAddrV4, api_key: &str) -> Result<Self, OmlxError> {
-        let mut authorization = HeaderValue::from_str(&format!("Bearer {api_key}"))
-            .map_err(|_| OmlxError::Invalid("invalid oMLX control credential"))?;
-        authorization.set_sensitive(true);
+        Self::with_optional_auth(address, Some(api_key))
+    }
+
+    pub(crate) fn with_optional_auth(
+        address: SocketAddrV4,
+        api_key: Option<&str>,
+    ) -> Result<Self, OmlxError> {
+        let authorization = api_key
+            .map(|key| -> Result<_, OmlxError> {
+                let mut value = HeaderValue::from_str(&format!("Bearer {key}"))
+                    .map_err(|_| OmlxError::Invalid("invalid oMLX control credential"))?;
+                value.set_sensitive(true);
+                Ok(value)
+            })
+            .transpose()?;
         let client = Client::builder()
             .connect_timeout(CONTROL_TIMEOUT)
             .timeout(CONTROL_TIMEOUT)
@@ -40,8 +53,8 @@ impl Control {
         authenticated: bool,
     ) -> Result<T, OmlxError> {
         let request = self.client.get(format!("http://{}{path}", self.address));
-        let request = if authenticated {
-            request.header(reqwest::header::AUTHORIZATION, self.authorization.clone())
+        let request = if authenticated && let Some(authorization) = &self.authorization {
+            request.header(reqwest::header::AUTHORIZATION, authorization.clone())
         } else {
             request
         };
@@ -75,7 +88,15 @@ impl Control {
     }
 
     pub(super) async fn inspect(&self, pid: u32) -> Result<OmlxStatus, OmlxError> {
-        self.verify_listener(pid).await?;
+        self.inspect_using(pid, &SystemCommandRunner).await
+    }
+
+    pub(crate) async fn inspect_using(
+        &self,
+        pid: u32,
+        runner: &dyn CommandRunner,
+    ) -> Result<OmlxStatus, OmlxError> {
+        self.verify_listener(pid, runner).await?;
         self.verify_health(pid).await?;
         let status: BackendStatus = self.get("/api/status", true).await?;
         if status.version != OMLX_VERSION {
@@ -111,7 +132,7 @@ impl Control {
     }
 
     #[cfg(target_os = "macos")]
-    async fn verify_listener(&self, pid: u32) -> Result<(), OmlxError> {
+    async fn verify_listener(&self, pid: u32, runner: &dyn CommandRunner) -> Result<(), OmlxError> {
         // Cross-check the local socket table before sending our private key.
         // /health alone only tells us what PID a listener claims to have.
         let pid = pid.to_string();
@@ -126,7 +147,7 @@ impl Control {
             "-sTCP:LISTEN",
             "-Fpn",
         ];
-        let result = SystemCommandRunner
+        let result = runner
             .run(ManagerCommand {
                 program: "/usr/sbin/lsof".into(),
                 arguments: arguments.into_iter().map(Into::into).collect(),
@@ -154,7 +175,11 @@ impl Control {
     }
 
     #[cfg(not(target_os = "macos"))]
-    async fn verify_listener(&self, _pid: u32) -> Result<(), OmlxError> {
+    async fn verify_listener(
+        &self,
+        _pid: u32,
+        _runner: &dyn CommandRunner,
+    ) -> Result<(), OmlxError> {
         // Real oMLX startup rejects these hosts before constructing Control.
         // The portable lifecycle fixtures use their own child HTTP server.
         Ok(())
