@@ -126,6 +126,14 @@ async fn creates_from_recorded_head_then_explicitly_integrates_and_removes() {
         .context
         .environment
         .push(("GIT_DIR".into(), "/nonexistent-git-dir".into()));
+    assert_eq!(
+        repo.fixture
+            .tools
+            .git_worktree_base(&repo.fixture.context, Cancellation::new())
+            .await
+            .unwrap(),
+        repo.base
+    );
     let tree = repo.create().await;
     assert_eq!(tree.directory, repo.child);
     assert_eq!(tree.base_commit, repo.base);
@@ -135,7 +143,33 @@ async fn creates_from_recorded_head_then_explicitly_integrates_and_removes() {
     );
     assert_eq!(head(&repo.child), repo.base);
 
+    fs::write(repo.child.join("tracked.txt"), "local draft\n").unwrap();
+    repo.fixture
+        .tools
+        .verify_git_worktree(&tree, &repo.fixture.context, Cancellation::new())
+        .await
+        .unwrap();
+    let wrong_branch = GitWorktree {
+        branch: "quip/unrelated".into(),
+        ..tree.clone()
+    };
+    let error = repo
+        .fixture
+        .tools
+        .verify_git_worktree(&wrong_branch, &repo.fixture.context, Cancellation::new())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("recorded branch"));
+    assert_eq!(repo.fixture.observer.processes.lock().unwrap().len(), 1);
+
     commit_file(&repo.child, "tracked.txt", "child update\n");
+    let error = repo
+        .fixture
+        .tools
+        .verify_git_worktree(&tree, &repo.fixture.context, Cancellation::new())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("recorded commit"));
     assert_eq!(head(&repo.parent), repo.base);
     let removal = repo
         .fixture
@@ -216,6 +250,13 @@ async fn refuses_dirty_parents_and_never_releases_an_unrecorded_git_process() {
     let repo = Repo::new();
     let untracked = repo.parent.join("unfinished.txt");
     fs::write(&untracked, "preserve\n").unwrap();
+    let error = repo
+        .fixture
+        .tools
+        .git_worktree_base(&repo.fixture.context, Cancellation::new())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("uncommitted or untracked"));
     let error = repo
         .fixture
         .tools

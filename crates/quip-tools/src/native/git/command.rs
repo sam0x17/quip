@@ -212,12 +212,19 @@ impl Git {
         Ok(checkout)
     }
 
-    pub(super) async fn commit_at(&self, cwd: &Path, expected: &str) -> Result<(), ToolError> {
-        validate_oid(expected)?;
-        let actual = self
+    pub(super) async fn head_commit(&self, cwd: &Path) -> Result<String, ToolError> {
+        let commit = self
             .read(cwd, &["rev-parse", "--verify", "HEAD^{commit}"])
             .await?;
-        if actual != expected.as_bytes() {
+        let commit =
+            String::from_utf8(commit).map_err(|_| invalid("Git returned an invalid object ID"))?;
+        validate_oid(&commit)?;
+        Ok(commit)
+    }
+
+    pub(super) async fn commit_at(&self, cwd: &Path, expected: &str) -> Result<(), ToolError> {
+        validate_oid(expected)?;
+        if self.head_commit(cwd).await? != expected {
             return Err(invalid("checkout no longer matches the recorded commit"));
         }
         Ok(())

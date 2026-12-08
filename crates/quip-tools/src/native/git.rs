@@ -46,6 +46,35 @@ pub struct GitIntegrateArgs {
 }
 
 impl NativeTools {
+    /// Resolve the base commit of a clean checkout before recording a child assignment.
+    pub async fn git_worktree_base(
+        &self,
+        context: &ToolContext,
+        cancellation: Cancellation,
+    ) -> Result<String, ToolError> {
+        let git = Git::new(context, cancellation)?;
+        let _guard = git.within_deadline(self.git_mutations.lock()).await?;
+        let parent = git.parent().await?;
+        git.clean(&parent, false).await?;
+        git.head_commit(&parent.root).await
+    }
+
+    /// Verify the recorded worktree, branch, and base commit after creation.
+    pub async fn verify_git_worktree(
+        &self,
+        worktree: &GitWorktree,
+        context: &ToolContext,
+        cancellation: Cancellation,
+    ) -> Result<(), ToolError> {
+        validate_child(worktree)?;
+        let git = Git::new(context, cancellation)?;
+        let _guard = git.within_deadline(self.git_mutations.lock()).await?;
+        let parent = git.parent().await?;
+        let child = git.child(&parent, worktree).await?;
+        git.branch_at(&child.root, &worktree.branch, &worktree.base_commit)
+            .await
+    }
+
     /// A runtime exposes these separately so workspace permissions can be checked
     /// against the persisted child assignment before dispatch.
     pub fn git_definitions(&self) -> Vec<ToolDefinition> {
