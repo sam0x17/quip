@@ -212,6 +212,26 @@ verified private schema 1 backup for an existing journal. Binaries that
 understand only schema 1 cannot open an imported journal. Keep a Quip
 executable that supports schema 2 when rolling back the service.
 
+### Persistent goals
+
+Use `quip session list` to find the chat ID, then set an objective and any
+acceptance criteria. Repeat `--criterion` to supply multiple criteria.
+
+```sh
+quip goal SESSION_ID create 'Fix the failing parser tests' --criterion 'cargo test -p parser passes'
+quip goal SESSION_ID status
+quip goal SESSION_ID pause
+quip goal SESSION_ID resume
+```
+
+The daemon keeps working when the client detaches and resumes eligible goals
+after restart. Use `quip goal SESSION_ID --help` for editing, queueing, and
+cancelling. A running attempt must settle before replacing its goal.
+
+The first successful goal creation advances the journal to schema 3 and saves
+a verified backup of the previous schema. Use a schema 3 binary when rolling
+back a daemon that has accepted a goal.
+
 ### Terminal controls
 
 The terminal client displays the transcript, current model progress, run state,
@@ -238,8 +258,8 @@ A new prompt cannot replace an unfinished turn. Use `--tui-mode=regular` to keep
 the chat on the main terminal screen. The resume picker opens on that screen
 before entering the default fullscreen chat. `quip resume` opens the All view
 when another project has a running or waiting chat. Use Tab to switch scopes.
-Goal loops, steering queues, model
-switching, MCP/browser tools, and other Pi interface features remain pending.
+The `/goal` command, steering queues, model switching, and MCP integration are
+still in development.
 
 ### Print, piped input, and JSONL
 

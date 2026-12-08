@@ -89,4 +89,6 @@ The combined runtime checkpoint passed 631 local tests before the read-only mode
 
 Lightpanda runs through the daemon with a private browser per chat. Tests against the pinned binary exercised all 13 tools, public search, browser state isolation, and idle cleanup. An isolated daemon test preserved browser results through detach and restart, and rejected a call after `/settings` disabled Lightpanda. The Mac preview has the checksum-verified binary and its setting applied. The browser checkpoint passed 638 local tests and strict Clippy.
 
-The next work adds durable import, goal scheduling, coordinated subagents, and the remaining interface parity. The release also requires managed installation and qualification of both inference backends.
+The daemon now runs goal continuations and accepts goal controls through `quip goal`. An isolated restart preserved a paused goal and a queued successor. A shell fixture confirmed that a passing check can complete a goal and a failing check cannot. The combined goal and browser build passed 643 tests, strict Clippy, and a Rust 1.89 workspace check.
+
+The next work adds `/goal` in chat, coordinated subagents, and the remaining interface parity. The release also requires managed installation and qualification of both inference backends.
