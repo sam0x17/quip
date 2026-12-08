@@ -230,7 +230,11 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         return migration_cli::run(command);
     }
     if let Some(Action::Model { command }) = &arguments.command {
-        return model_cli::run(command).await.map_err(Into::into);
+        let config = match arguments.config_dir {
+            Some(config) => config,
+            None => RuntimePaths::from_environment()?.config,
+        };
+        return model_cli::run(&config, command).await;
     }
     let paths = match (arguments.state_dir, arguments.config_dir) {
         (Some(state), Some(config)) => RuntimePaths::new(state, config)?,

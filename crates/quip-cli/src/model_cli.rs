@@ -1,42 +1,243 @@
 use clap::{Args, Subcommand, builder::PossibleValuesParser};
-use quip_models::{
-    catalog::{
-        CatalogEntry, DEFAULT_MODEL_ID, MODEL_CATALOG, catalog_entry, mac_download_manifest,
-    },
-    download::DownloadError,
+use quip_models::catalog::{
+    CatalogEntry, DEFAULT_MODEL_ID, MODEL_CATALOG, catalog_entry, mac_download_manifest,
 };
-use std::path::{Path, PathBuf};
+use quip_models::download::DownloadError;
+use quip_runtime::settings::{SettingsError, SettingsStore};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Subcommand)]
 pub(crate) enum ModelAction {
-    /// Download a pinned Mac model into a private staging directory.
+    /// Download a pinned Mac model into its private storage directory.
     Download(ModelDownload),
 }
 
 #[derive(Args)]
 pub(crate) struct ModelDownload {
-    /// Mac model variant to download.
-    #[arg(long, default_value = DEFAULT_MODEL_ID,
+    /// Mac model variant to download. Defaults to qwen4-abliterated.
+    #[arg(value_parser = PossibleValuesParser::new(MODEL_CATALOG.map(|entry| entry.id)))]
+    model: Option<String>,
+    /// Select the model by name instead of the positional argument.
+    #[arg(long = "model", value_name = "MODEL", conflicts_with = "model",
           value_parser = PossibleValuesParser::new(MODEL_CATALOG.map(|entry| entry.id)))]
-    model: String,
-    /// Directory reserved for this model. Reuse it to resume an interrupted download.
+    model_flag: Option<String>,
+    /// Save and use an override directory for this model.
     #[arg(long, value_name = "DIRECTORY")]
-    destination: PathBuf,
+    destination: Option<PathBuf>,
 }
 
-pub(crate) async fn run(action: &ModelAction) -> Result<(), DownloadError> {
+pub(crate) async fn run(config: &Path, action: &ModelAction) -> Result<()> {
     let ModelAction::Download(args) = action;
-    let entry = catalog_entry(&args.model)
-        .ok_or(DownloadError::InvalidManifest("unknown Mac model variant"))?;
-    download_mac_model(entry, &args.destination).await
-}
-
-pub(crate) async fn download_mac_model(
-    entry: &CatalogEntry,
-    destination: &Path,
-) -> Result<(), DownloadError> {
-    let manifest = mac_download_manifest(entry)?;
-    crate::asset_download::run(&manifest, destination, entry.name).await?;
+    let id = args
+        .model
+        .as_deref()
+        .or(args.model_flag.as_deref())
+        .unwrap_or(DEFAULT_MODEL_ID);
+    let model = catalog_entry(id).ok_or("unknown Mac model variant")?;
+    let manifest = mac_download_manifest(model)?;
+    let config = absolute(config)?;
+    let store = SettingsStore::open(&config)?;
+    let _download_lock = match store.lock_model_download(model.id) {
+        Ok(lock) => lock,
+        Err(SettingsError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {
+            return Err(DownloadError::Busy.into());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let destination = destination(&store, &config, model, args.destination.as_deref())?;
+    crate::asset_download::run(&manifest, &destination, model.name).await?;
     println!("Model files ready in {}", destination.display());
     Ok(())
+}
+
+fn destination(
+    store: &SettingsStore,
+    config: &Path,
+    model: &CatalogEntry,
+    override_path: Option<&Path>,
+) -> Result<PathBuf> {
+    let override_path = override_path.map(absolute).transpose()?;
+    // An unrelated settings edit may win the first write. Re-read its fields
+    // and validate the destination against the new snapshot before saving.
+    for _ in 0..4 {
+        let snapshot = match store.load() {
+            Ok(snapshot) => Some(snapshot),
+            Err(SettingsError::Missing) => None,
+            Err(error) => return Err(error.into()),
+        };
+        let mut settings = snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.settings.clone())
+            .unwrap_or_default();
+        let selected = match &override_path {
+            Some(path) => path.clone(),
+            None => settings.model_storage.destination(config, model.id)?,
+        };
+        let selected_location = existing_location(&selected)?;
+        for other in MODEL_CATALOG.iter().filter(|entry| entry.id != model.id) {
+            let other_path = settings.model_storage.destination(config, other.id)?;
+            let other_path = existing_location(&other_path)?;
+            if selected_location.starts_with(&other_path)
+                || other_path.starts_with(&selected_location)
+            {
+                return Err(
+                    format!("model destination overlaps the location for {}", other.id).into(),
+                );
+            }
+        }
+
+        let selected = crate::asset_download::prepare_destination(&selected)?;
+        if override_path.is_none()
+            || settings.model_storage.locations.get(model.id) == Some(&selected)
+        {
+            return Ok(selected);
+        }
+        settings
+            .model_storage
+            .locations
+            .insert(model.id.into(), selected.clone());
+        let result = match snapshot {
+            Some(snapshot) => store.update(&snapshot.stamp, settings),
+            None => store.initialize(settings),
+        };
+        match result {
+            Ok(_) => return Ok(selected),
+            Err(SettingsError::AlreadyExists | SettingsError::Conflict) => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(SettingsError::Conflict.into())
+}
+
+fn absolute(path: &Path) -> io::Result<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "directory path is empty",
+        ));
+    }
+    if path.is_absolute() {
+        Ok(path.to_owned())
+    } else {
+        Ok(std::env::current_dir()?.join(path))
+    }
+}
+
+fn existing_location(path: &Path) -> io::Result<PathBuf> {
+    let mut existing = path;
+    let mut missing = Vec::new();
+    loop {
+        match fs::canonicalize(existing) {
+            Ok(mut canonical) => {
+                canonical.extend(missing.into_iter().rev());
+                return Ok(canonical);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                missing.push(existing.file_name().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "unusable model directory path")
+                })?);
+                existing = existing.parent().ok_or(error)?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Action, Arguments};
+    use clap::Parser;
+    use quip_runtime::settings::{ModelStorage, Settings};
+
+    #[test]
+    fn accepts_the_positional_model_without_a_destination() {
+        let arguments =
+            Arguments::try_parse_from(["quip", "model", "download", "qwen4-standard"]).unwrap();
+        let Some(Action::Model {
+            command: ModelAction::Download(args),
+        }) = arguments.command
+        else {
+            panic!("expected a model download");
+        };
+        assert_eq!(args.model.as_deref(), Some("qwen4-standard"));
+        assert!(args.destination.is_none());
+        assert!(
+            Arguments::try_parse_from(["quip", "model", "download", "--model", "qwen4-standard"])
+                .is_ok()
+        );
+        assert!(
+            Arguments::try_parse_from([
+                "quip",
+                "model",
+                "download",
+                "qwen4-standard",
+                "--model",
+                "qwen4-abliterated"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn creates_private_model_directories_under_a_fresh_config_home() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().canonicalize().unwrap().join(".quip");
+        let store = SettingsStore::open(&config).unwrap();
+        let model = catalog_entry(DEFAULT_MODEL_ID).unwrap();
+        let _lock = store.lock_model_download(model.id).unwrap();
+        let expected = config.join("models").join(model.id);
+        assert_eq!(destination(&store, &config, model, None).unwrap(), expected);
+        assert!(expected.is_dir());
+        assert!(!config.join("settings.toml").exists());
+    }
+
+    #[test]
+    fn an_override_persists_for_one_model_and_keeps_the_configured_root() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().canonicalize().unwrap();
+        let config = home.join(".quip");
+        let store = SettingsStore::open(&config).unwrap();
+        let shared = home.join("shared-models");
+        let override_path = home.join("separate").join("standard");
+        let settings = Settings {
+            system_prompt: "Keep the original prompt.".into(),
+            model_storage: ModelStorage {
+                directory: Some(shared.clone()),
+                ..ModelStorage::default()
+            },
+            ..Settings::default()
+        };
+        store.initialize(settings).unwrap();
+        let standard = catalog_entry("qwen4-standard").unwrap();
+        let default = catalog_entry(DEFAULT_MODEL_ID).unwrap();
+
+        assert_eq!(
+            destination(&store, &config, standard, Some(&override_path)).unwrap(),
+            override_path,
+        );
+        let saved = SettingsStore::open(&config).unwrap();
+        assert_eq!(
+            destination(&saved, &config, standard, None).unwrap(),
+            override_path
+        );
+        assert_eq!(
+            destination(&saved, &config, default, None).unwrap(),
+            shared.join(default.id)
+        );
+        assert_eq!(
+            saved.load().unwrap().settings.system_prompt,
+            "Keep the original prompt."
+        );
+        assert!(destination(&saved, &config, default, Some(&override_path)).is_err());
+        let alias = home.join("alias");
+        std::os::unix::fs::symlink(&override_path, &alias).unwrap();
+        assert!(destination(&saved, &config, default, Some(&alias.join("child"))).is_err());
+        assert_eq!(saved.load().unwrap().settings.revision, 1);
+    }
 }

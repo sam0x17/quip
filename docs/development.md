@@ -146,13 +146,16 @@ Use `--install-path` for a development installation outside
 
 ### Prepare model files
 
-On Apple Silicon, `quip model download --destination DIRECTORY` stages the
-pinned abliterated Qwen snapshot. Pass `--model qwen4-standard` for the standard
-variant. Each takes about 62 GB. Choose a private directory with an existing
-parent and enough free space. The terminal shows aggregate progress, transfer
-rate, and ETA. Ctrl-C keeps verifiable partial downloads, and repeating the
-command with the same model and directory resumes them. The download command
-leaves the active model and service configuration unchanged.
+On Apple Silicon, run `quip model download qwen4-standard` or
+`quip model download qwen4-abliterated`. With no model argument, Quip picks the
+abliterated variant. Each takes about 62 GB and goes into its own directory under
+`~/.quip/models` by default. Set `directory` under `[model_storage]` in
+`~/.quip/settings.toml` for a different default root. `--destination DIRECTORY`
+saves an override for the selected model under `[model_storage.locations]`.
+
+The terminal shows aggregate progress, transfer rate, and ETA. Ctrl-C keeps
+verifiable partial downloads. Run the same model command again to resume in the
+saved directory. Downloading stages the files for future activation.
 
 ### qwen-pi migration inventory
 
