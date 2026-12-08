@@ -1,12 +1,16 @@
+mod memory;
+
 use crate::{Result, StoreError};
+use memory::MemoryBlobs;
 use quip_types::BlobRef;
 use rustix::fs::{AtFlags, CWD, Mode, OFlags, RenameFlags};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{File, Metadata},
-    io::{self, Read, Seek, SeekFrom, Write},
-    os::unix::fs::MetadataExt,
+    io::{self, Cursor, Read, Seek, SeekFrom, Write},
+    os::unix::fs::{FileExt, MetadataExt},
     path::{Component, Path},
+    sync::Arc,
 };
 
 const BUFFER_BYTES: usize = 64 * 1024;
@@ -14,14 +18,68 @@ pub const MAX_BLOB_RANGE_BYTES: usize = 1024 * 1024;
 
 /// Content-addressed bytes, separate from the journal's transactions.
 ///
-/// Methods use a pinned directory descriptor. Published files are immutable by
+/// On disk, methods use a pinned directory descriptor. Published files are immutable by
 /// convention: verification detects existing corruption, but another process
 /// running as the same user can still modify an already verified inode.
 pub struct BlobStore {
-    directory: File,
+    backend: Backend,
+}
+
+enum Backend {
+    Directory(File),
+    Memory(MemoryBlobs),
+}
+
+/// A read-only view of verified bytes starting at offset zero.
+pub struct BlobReader(Reader);
+
+enum Reader {
+    File(File),
+    Memory(Cursor<Arc<[u8]>>),
+}
+
+impl BlobReader {
+    /// Read without changing the cursor. Compaction readers can share a verified
+    /// blob across chunk previews while maintaining their own offsets.
+    pub fn read_exact_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<()> {
+        match &self.0 {
+            Reader::File(file) => file.read_exact_at(buffer, offset),
+            Reader::Memory(reader) => {
+                let mut view = Cursor::new(&**reader.get_ref());
+                view.set_position(offset);
+                view.read_exact(buffer)
+            }
+        }
+    }
+}
+
+impl Read for BlobReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match &mut self.0 {
+            Reader::File(reader) => reader.read(buf),
+            Reader::Memory(reader) => reader.read(buf),
+        }
+    }
+}
+
+impl Seek for BlobReader {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        match &mut self.0 {
+            Reader::File(reader) => reader.seek(position),
+            Reader::Memory(reader) => reader.seek(position),
+        }
+    }
 }
 
 impl BlobStore {
+    /// Keep up to 128 MiB of distinct content in this process. An upload that
+    /// would exceed the store's byte or entry limit fails without publication.
+    pub fn in_memory() -> Self {
+        Self {
+            backend: Backend::Memory(MemoryBlobs::new(128 * 1024 * 1024, 16_384)),
+        }
+    }
+
     /// Open the exact blob directory, creating it if absent. Its parent must
     /// already exist, belong to the current user, and have owner-only access.
     /// The parent and blob directory themselves must not be symlinks. System
@@ -56,10 +114,12 @@ impl BlobStore {
         // acknowledged. The caller owns creation/durability of older ancestors.
         directory.sync_all()?;
         parent.sync_all()?;
-        Ok(Self { directory })
+        Ok(Self {
+            backend: Backend::Directory(directory),
+        })
     }
 
-    /// Stream bytes into a private temporary file, then activate only after EOF.
+    /// Stream bytes and publish them only after EOF.
     /// The limit applies to raw bytes; text decoding is never performed.
     pub fn put(&self, reader: impl Read, media_type: &str, max_bytes: u64) -> Result<BlobRef> {
         self.put_with_cancel(reader, media_type, max_bytes, || false)
@@ -70,51 +130,33 @@ impl BlobStore {
     /// is reported as `StoreError::Io` with `ErrorKind::Interrupted`.
     pub fn put_with_cancel(
         &self,
-        mut reader: impl Read,
+        reader: impl Read,
         media_type: &str,
         max_bytes: u64,
         mut cancelled: impl FnMut() -> bool,
     ) -> Result<BlobRef> {
         validate_media_type(media_type)?;
         check_cancelled(&mut cancelled)?;
-        let mut temporary = Temporary::create(&self.directory)?;
-        let mut buffer = [0u8; BUFFER_BYTES];
-        let mut hasher = Sha256::new();
-        let mut byte_length = 0u64;
-        loop {
-            check_cancelled(&mut cancelled)?;
-            // One-byte lookahead distinguishes exact-limit EOF from overflow.
-            let available = (max_bytes - byte_length)
-                .saturating_add(1)
-                .min(BUFFER_BYTES as u64) as usize;
-            let count = match reader.read(&mut buffer[..available]) {
-                Ok(count) => count,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error.into()),
-            };
-            if count == 0 {
-                break;
+        let directory = match &self.backend {
+            Backend::Directory(directory) => directory,
+            Backend::Memory(memory) => {
+                return memory.put(reader, media_type, max_bytes, &mut cancelled);
             }
-            if count as u64 > max_bytes - byte_length {
-                return Err(StoreError::Invalid(format!(
-                    "blob exceeds byte limit {max_bytes}"
-                )));
-            }
-            temporary.file.write_all(&buffer[..count])?;
-            hasher.update(&buffer[..count]);
-            byte_length += count as u64;
-        }
-        let reference = BlobRef {
-            sha256: digest_hex(hasher.finalize().as_ref()),
-            byte_length,
-            media_type: media_type.to_owned(),
         };
+        let mut temporary = Temporary::create(directory)?;
+        let reference = copy_blob(
+            reader,
+            &mut temporary.file,
+            media_type,
+            max_bytes,
+            &mut cancelled,
+        )?;
         temporary.file.sync_all()?;
         check_cancelled(&mut cancelled)?;
         match rustix::fs::renameat_with(
-            &self.directory,
+            directory,
             temporary.name.as_ref().expect("unpublished temporary"),
-            &self.directory,
+            directory,
             reference.sha256.as_str(),
             RenameFlags::NOREPLACE,
         ) {
@@ -122,31 +164,35 @@ impl BlobStore {
             Err(rustix::io::Errno::EXIST) => {
                 // A competing writer may have installed this hash. Never trust
                 // its filename or length alone, and never overwrite corruption.
-                self.verified_reader(&reference, &mut cancelled)?
-                    .sync_all()?;
+                Self::verified_file(directory, &reference, &mut cancelled)?.sync_all()?;
                 check_cancelled(&mut cancelled)?;
                 temporary.remove()?;
             }
             Err(error) => return Err(io::Error::from(error).into()),
         }
-        self.directory.sync_all()?;
+        directory.sync_all()?;
         Ok(reference)
     }
 
-    /// Verify the complete length and SHA256 with bounded memory, then return a
-    /// read-only file at offset zero. Verification is O(blob size), including for
-    /// range reads. Callers doing many ranges should retain this reader and seek.
-    pub fn open_reader(&self, reference: &BlobRef) -> Result<File> {
-        self.verified_reader(reference, &mut || false)
+    /// Open the verified contents. Disk reads recheck the complete file
+    /// before returning. Memory reads share immutable bytes with the store.
+    pub fn open_reader(&self, reference: &BlobRef) -> Result<BlobReader> {
+        validate_reference(reference)?;
+        let reader = match &self.backend {
+            Backend::Directory(directory) => {
+                Reader::File(Self::verified_file(directory, reference, &mut || false)?)
+            }
+            Backend::Memory(memory) => Reader::Memory(Cursor::new(memory.get(reference)?)),
+        };
+        Ok(BlobReader(reader))
     }
 
-    fn verified_reader(
-        &self,
+    fn verified_file(
+        directory: &File,
         reference: &BlobRef,
         cancelled: &mut impl FnMut() -> bool,
     ) -> Result<File> {
-        validate_reference(reference)?;
-        let mut file = self.open_data_file(&reference.sha256)?;
+        let mut file = Self::open_data_file(directory, &reference.sha256)?;
         let before = file.metadata()?;
         check_private(&before, false)?;
         if before.len() != reference.byte_length {
@@ -177,7 +223,7 @@ impl BlobStore {
         }
         let after = file.metadata()?;
         check_private(&after, false)?;
-        let current = self.open_data_file(&reference.sha256)?.metadata()?;
+        let current = Self::open_data_file(directory, &reference.sha256)?.metadata()?;
         check_private(&current, false)?;
         if bytes != reference.byte_length
             || after.len() != before.len()
@@ -197,9 +243,9 @@ impl BlobStore {
         Ok(file)
     }
 
-    fn open_data_file(&self, digest: &str) -> Result<File> {
+    fn open_data_file(directory: &File, digest: &str) -> Result<File> {
         let descriptor = rustix::fs::openat(
-            &self.directory,
+            directory,
             digest,
             OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
             Mode::empty(),
@@ -230,6 +276,46 @@ impl BlobStore {
         file.read_exact(&mut output)?;
         Ok(output)
     }
+}
+
+fn copy_blob(
+    mut reader: impl Read,
+    mut writer: impl Write,
+    media_type: &str,
+    max_bytes: u64,
+    cancelled: &mut impl FnMut() -> bool,
+) -> Result<BlobRef> {
+    let mut buffer = [0u8; BUFFER_BYTES];
+    let mut hasher = Sha256::new();
+    let mut byte_length = 0u64;
+    loop {
+        check_cancelled(cancelled)?;
+        // One-byte lookahead distinguishes exact-limit EOF from overflow.
+        let available = (max_bytes - byte_length)
+            .saturating_add(1)
+            .min(BUFFER_BYTES as u64) as usize;
+        let count = match reader.read(&mut buffer[..available]) {
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if count == 0 {
+            break;
+        }
+        if count as u64 > max_bytes - byte_length {
+            return Err(StoreError::Invalid(format!(
+                "blob exceeds byte limit {max_bytes}"
+            )));
+        }
+        writer.write_all(&buffer[..count])?;
+        hasher.update(&buffer[..count]);
+        byte_length += count as u64;
+    }
+    Ok(BlobRef {
+        sha256: digest_hex(hasher.finalize().as_ref()),
+        byte_length,
+        media_type: media_type.to_owned(),
+    })
 }
 
 fn directory_flags() -> OFlags {

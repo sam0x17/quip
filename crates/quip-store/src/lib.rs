@@ -8,6 +8,7 @@ mod agents;
 mod blobs;
 mod branch_summary;
 mod commands;
+mod ephemeral;
 mod error;
 mod goals;
 mod migration;
@@ -17,7 +18,7 @@ mod session_tree;
 
 pub use agents::turns::{AgentTurnClaim, AgentTurnTrigger};
 pub use agents::{AgentActor, AgentExecution, AgentPolicy};
-pub use blobs::{BlobStore, MAX_BLOB_RANGE_BYTES};
+pub use blobs::{BlobReader, BlobStore, MAX_BLOB_RANGE_BYTES};
 pub use branch_summary::BranchSummaryPlan;
 pub use error::{Result, StoreError};
 pub use goals::{
@@ -125,6 +126,8 @@ impl Store {
 
     pub fn in_memory() -> Result<Self> {
         let mut connection = Connection::open_in_memory()?;
+        // Temporary b-trees (including sorts) must stay in this process too.
+        connection.pragma_update(None, "temp_store", "MEMORY")?;
         schema::initialize(&mut connection)?;
         Ok(Self {
             connection,
@@ -411,6 +414,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ephemeral::recover(&tx)?;
         let runs: Vec<Run> = records(
             &tx,
             "SELECT record FROM runs WHERE state NOT IN ('completed','cancelled') ORDER BY id",

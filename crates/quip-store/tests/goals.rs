@@ -3,7 +3,12 @@ use quip_store::{
     GoalOperationExecution, GoalTransaction, MAX_RECORD_BYTES, Result, Store, StoreError,
 };
 use quip_types::*;
-use std::{fs::Permissions, os::unix::fs::PermissionsExt, path::PathBuf};
+use std::{
+    fs::Permissions,
+    io::{Seek, SeekFrom},
+    os::unix::fs::PermissionsExt,
+    path::PathBuf,
+};
 
 struct Fixture {
     _directory: tempfile::TempDir,
@@ -196,9 +201,8 @@ fn goal_receipts_replay_without_reexecuting_and_large_state_stays_out_of_events(
             .blobs
             .open_reader(&state.state)
             .unwrap()
-            .metadata()
-            .unwrap()
-            .len(),
+            .seek(SeekFrom::End(0))
+            .unwrap(),
         bytes.len() as u64
     );
 }
