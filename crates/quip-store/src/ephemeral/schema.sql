@@ -5,3 +5,4 @@ CREATE TABLE ephemeral_effects (
 ) STRICT;
 CREATE INDEX ephemeral_effects_uncertain ON ephemeral_effects(invocation_id)
     WHERE state = 'outcome_unknown';
+CREATE INDEX ephemeral_effects_run ON ephemeral_effects(run_id);

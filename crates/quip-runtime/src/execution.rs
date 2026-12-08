@@ -396,6 +396,21 @@ impl Supervisor {
                 "run ID already has an active owner",
             ));
         }
+        // A stale RPC client may resubmit creation and StartTurn together, even
+        // after a crash. A retired turn that dispatched a tool cannot start anew.
+        if ephemeral.is_some()
+            && let Command::BeginTurn { id, .. } = request.command
+            && self
+                .journal
+                .call(move |store| store.has_ephemeral_effects(id))
+                .await
+                .map_err(store_error)?
+        {
+            return Err(protocol(
+                ErrorCode::Conflict,
+                "a retired ephemeral run already recorded external effects",
+            ));
+        }
         if self.at_active_work_limit() {
             return Err(protocol(
                 ErrorCode::Busy,
