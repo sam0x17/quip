@@ -516,17 +516,25 @@ cargo metadata --locked --no-deps --format-version 1
 cargo package --workspace --list --locked --allow-dirty
 ```
 
-`--allow-dirty` permits content inspection during development; it does not
-publish or build an archive. These checks do not prove that the crates build
-independently after packaging. A later gate will stage their versioned
-dependencies in a temporary local registry and build the packaged artifacts in
-dependency order. Do not run `cargo publish` or enable publication without the
-user's authorization.
+To build and install from the archives, run the package rehearsal with Python
+3.11 or later in a clean checkout. The first command uses the checkout's pinned
+compiler. The second runs the same build on the minimum supported compiler.
 
-Crate packages currently include their own `src/` and `tests/` directories.
-Repository-level fixtures are not included. Tests that depend on those fixtures
-will need fixture staging or a separate nonpublished test runner for the package
-rehearsal.
+```sh
+python3 scripts/rehearse-packages.py
+RUSTUP_TOOLCHAIN=1.89.0 python3 scripts/rehearse-packages.py
+```
+
+Cargo reads the workspace lock and fetches any missing dependencies into its
+usual cache. The script verifies their SHA-256 digests and copies them to a
+temporary local registry. It then runs Cargo offline with a fresh build
+directory and Cargo home. Cargo packages and builds each workspace member in
+dependency order. The script checks each archive's lockfile against the staged
+digests before adding the archive to the registry. Finally it installs
+`quip-cli` from the registry, checks its version and verifies that `quip path`
+reports the supplied state and config directories. The script removes the
+temporary directory on exit.
+Tests that read repository-level Pi fixtures run in the workspace CI.
 
 ## Fixtures and live qualification
 
