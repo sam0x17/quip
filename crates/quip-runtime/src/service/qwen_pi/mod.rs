@@ -5,7 +5,6 @@ mod registration;
 use super::{
     Layout, ManagerState, ServiceError, ServiceManager, ServicePlatform, ServiceResult,
     manager::{parse_launchd_view, utf8},
-    ownership::hash,
 };
 use crate::engine::omlx::{LocalOmlxControl, OmlxError, OmlxStatus};
 use registration::{Registration, inspect, owned_directory, read_owned_file};
@@ -34,7 +33,6 @@ const MAX_SETTINGS_BYTES: u64 = 64 * 1024;
 pub(super) struct LegacySnapshot {
     runtime: PathBuf,
     lease: LeaseIdentity,
-    settings_digest: String,
     jobs: Vec<LegacyJob>,
 }
 
@@ -67,7 +65,7 @@ impl LegacySnapshot {
         if identity != self.lease {
             return Err(ownership("operation lock identity changed"));
         }
-        self.control_settings(layout)?;
+        legacy_api_key(&self.runtime, layout.identity.uid)?;
         Ok(file)
     }
 
@@ -86,16 +84,6 @@ impl LegacySnapshot {
         }
         check_separate_runtime(&self.runtime, layout)?;
         Ok(())
-    }
-
-    fn control_settings(&self, layout: &Layout) -> ServiceResult<ControlSettings> {
-        let settings = read_control_settings(&self.runtime, layout.identity.uid)?;
-        if settings.digest != self.settings_digest {
-            return Err(ownership(
-                "oMLX settings changed since the service was captured",
-            ));
-        }
-        Ok(settings)
     }
 
     fn verify_lease_name(&self, layout: &Layout) -> ServiceResult<()> {
@@ -133,7 +121,7 @@ impl ServiceManager {
         let runtime = owned_directory(source_runtime, layout.identity.uid)?;
         check_separate_runtime(&runtime, layout)?;
         let (file, lease) = lock_existing(&runtime, layout.identity.uid)?;
-        let settings_digest = read_control_settings(&runtime, layout.identity.uid)?.digest;
+        legacy_api_key(&runtime, layout.identity.uid)?;
         let observed = self.observe_legacy(layout, &runtime).await?;
         if observed.is_empty() {
             return Err(ownership(
@@ -160,7 +148,6 @@ impl ServiceManager {
         let snapshot = LegacySnapshot {
             runtime,
             lease,
-            settings_digest,
             jobs,
         };
         let running = snapshot
@@ -182,7 +169,7 @@ impl ServiceManager {
         layout: &Layout,
         snapshot: &LegacySnapshot,
     ) -> ServiceResult<()> {
-        snapshot.control_settings(layout)?;
+        legacy_api_key(&snapshot.runtime, layout.identity.uid)?;
         let observed = self.check_initial_jobs(layout, snapshot).await?;
         for job in &observed {
             if let Some(pid) = job.pid {
@@ -270,7 +257,7 @@ impl ServiceManager {
     ) -> ServiceResult<()> {
         snapshot.verify_source(layout)?;
         snapshot.verify_lease_name(layout)?;
-        snapshot.control_settings(layout)?;
+        legacy_api_key(&snapshot.runtime, layout.identity.uid)?;
         let observed = self.observe_legacy(layout, &snapshot.runtime).await?;
         snapshot.compare(&observed)?;
         if observed
@@ -493,8 +480,8 @@ impl ServiceManager {
         snapshot: &LegacySnapshot,
         pid: u32,
     ) -> ServiceResult<OmlxStatus> {
-        let settings = snapshot.control_settings(layout)?;
-        let control = LocalOmlxControl::with_optional_auth(address(), settings.api_key.as_deref())
+        let auth = legacy_api_key(&snapshot.runtime, layout.identity.uid)?;
+        let control = LocalOmlxControl::with_optional_auth(address(), auth.as_deref())
             .map_err(|_| ownership("has an invalid oMLX control credential"))?;
         match control.inspect_using(pid, self.runner.as_ref()).await {
             Ok(status) => Ok(status),
@@ -552,12 +539,7 @@ fn require_port_free() -> ServiceResult<()> {
     Ok(())
 }
 
-struct ControlSettings {
-    digest: String,
-    api_key: Option<String>,
-}
-
-fn read_control_settings(runtime: &Path, uid: u32) -> ServiceResult<ControlSettings> {
+fn legacy_api_key(runtime: &Path, uid: u32) -> ServiceResult<Option<String>> {
     #[derive(Deserialize)]
     struct Settings {
         server: Server,
@@ -585,13 +567,10 @@ fn read_control_settings(runtime: &Path, uid: u32) -> ServiceResult<ControlSetti
             "oMLX settings do not use the legacy loopback address",
         ));
     }
-    Ok(ControlSettings {
-        digest: hash(&bytes),
-        api_key: settings
-            .auth
-            .and_then(|auth| auth.api_key)
-            .filter(|key| !key.is_empty()),
-    })
+    Ok(settings
+        .auth
+        .and_then(|auth| auth.api_key)
+        .filter(|key| !key.is_empty()))
 }
 
 fn check_separate_runtime(runtime: &Path, layout: &Layout) -> ServiceResult<()> {
@@ -699,30 +678,22 @@ mod tests {
         for auth in [json!(null), json!({}), json!({"api_key": null})] {
             let bytes = json!({"server": {"host": "127.0.0.1", "port": PORT}, "auth": auth});
             fs::write(&settings, bytes.to_string()).unwrap();
-            assert_eq!(
-                read_control_settings(source.path(), uid).unwrap().api_key,
-                None
-            );
+            assert_eq!(legacy_api_key(source.path(), uid).unwrap(), None);
         }
         let bytes = json!({"server": {"host": "127.0.0.1", "port": PORT}, "auth": {"api_key": "fixture-key"}}).to_string();
         fs::write(&settings, &bytes).unwrap();
-        let loaded = read_control_settings(source.path(), uid).unwrap();
-        assert_eq!(loaded.api_key.as_deref(), Some("fixture-key"));
-        assert_eq!(loaded.digest, hash(bytes.as_bytes()));
+        let loaded = legacy_api_key(source.path(), uid).unwrap();
+        assert_eq!(loaded.as_deref(), Some("fixture-key"));
         let wrong_address = json!({"server": {"host": "0.0.0.0", "port": PORT}});
         fs::write(&settings, wrong_address.to_string()).unwrap();
         assert_eq!(
-            read_control_settings(source.path(), uid)
-                .err()
-                .unwrap()
-                .to_string(),
+            legacy_api_key(source.path(), uid).unwrap_err().to_string(),
             "service ownership check failed: legacy qwen-pi service: oMLX settings do not use the legacy loopback address"
         );
         fs::write(&settings, b"fixture-key").unwrap();
         assert!(
-            !read_control_settings(source.path(), uid)
-                .err()
-                .unwrap()
+            !legacy_api_key(source.path(), uid)
+                .unwrap_err()
                 .to_string()
                 .contains("fixture-key")
         );
