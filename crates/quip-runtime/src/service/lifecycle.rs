@@ -241,8 +241,24 @@ impl ServiceManager {
             }
             return self.finish_stop(layout, manifest, &ticket).await;
         }
-        let live = self.live(layout, Some(manifest)).await?;
-        let view = self.inspect_manager(layout, Some(manifest)).await?;
+        // launchd may still report a failed candidate's PID while its backend
+        // exits, before the daemon has ever opened its socket. Recheck both
+        // sides so a late-ready daemon still goes through the normal drain.
+        let failed_start = manifest.pending.as_deref() == Some("start_failed")
+            && manifest.current.inhibited
+            && !manifest.current.enabled
+            && manifest.shutdown_ticket.is_none();
+        let deadline = tokio::time::Instant::now() + OPERATION_TIMEOUT;
+        let (live, view) = loop {
+            let live = self.live(layout, Some(manifest)).await?;
+            let retry = failed_start && tokio::time::Instant::now() < deadline;
+            match self.inspect_manager(layout, Some(manifest)).await {
+                Ok(view) if retry && live.is_none() && view.state == ManagerState::Running => {}
+                Err(ServiceError::ManagerTransition(_)) if retry => {}
+                result => break (live, result?),
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        };
         let Some(live) = live else {
             if manifest.shutdown_ticket.is_some() {
                 return Err(ServiceError::Degraded("shutdown outcome lacks its durable stopped receipt; inspect the installation, then roll back offline to recover".into()));

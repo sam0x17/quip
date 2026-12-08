@@ -105,6 +105,7 @@ struct FakeState {
     actions: Vec<Action>,
     busy: bool,
     fail_candidate: bool,
+    failed_process_polls: usize,
     pid_counter: u32,
 }
 
@@ -139,14 +140,16 @@ impl CommandRunner for FakeDaemon {
                     )
                     .into_bytes();
                 }
-                "print" => match &state.loaded {
+                "print" => match state.loaded.clone() {
                     Some(program) => {
-                        let process = state.daemon.as_ref().map_or_else(
-                            || "\tstate = not running\n".into(),
-                            |daemon| {
-                                format!("\tstate = running\n\tpid = {}\n", daemon.identity.pid)
-                            },
-                        );
+                        let process = if state.failed_process_polls > 0 {
+                            state.failed_process_polls -= 1;
+                            "\tstate = running\n\tpid = 9001\n".into()
+                        } else if let Some(daemon) = &state.daemon {
+                            format!("\tstate = running\n\tpid = {}\n", daemon.identity.pid)
+                        } else {
+                            "\tstate = not running\n".into()
+                        };
                         output.stdout = format!(
                             "\tpath = {}\n\tprogram = {}\n{process}",
                             identity.registration.display(),
@@ -179,6 +182,8 @@ impl CommandRunner for FakeDaemon {
                     let fail = state.fail_candidate && bytes == CANDIDATE;
                     state.actions.push(Action::Start(bytes));
                     if fail {
+                        state.loaded = Some(executable);
+                        state.failed_process_polls = 3;
                         output.code = Some(1);
                     } else {
                         state.pid_counter += 1;
@@ -199,6 +204,7 @@ impl CommandRunner for FakeDaemon {
                     }
                 }
                 "bootout" => {
+                    assert_eq!(state.failed_process_polls, 0);
                     assert!(state.daemon.is_none());
                     assert!(state.loaded.take().is_some());
                     state.actions.push(Action::Unload);
