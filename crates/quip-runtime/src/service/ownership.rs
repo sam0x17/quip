@@ -13,6 +13,7 @@ use std::{
 };
 
 const MAX_MANIFEST_BYTES: usize = 512 * 1024;
+pub(super) const CHAT_IMPORT_RECORD: &str = "chat-import.json";
 const MAX_EXECUTABLE_BYTES: u64 = 512 * 1024 * 1024;
 const LOCK_MARKER: &[u8] = b"strapon service operation lock v1\n";
 const READ_FLAGS: OFlags = OFlags::RDONLY
@@ -300,6 +301,59 @@ pub(super) fn save_setup(layout: &Layout, setup: &setup::PendingSetup) -> Servic
 
 pub(super) fn remove_setup(layout: &Layout) -> ServiceResult<()> {
     let path = layout.directory.join("setup.json");
+    private_if_present(&path)?;
+    fs::remove_file(path)?;
+    File::open(&layout.directory)?.sync_all()?;
+    Ok(())
+}
+
+pub(super) fn read_chat_import(
+    layout: &Layout,
+) -> ServiceResult<Option<chat_import::PendingChatImport>> {
+    match read_private(
+        &layout.directory.join(CHAT_IMPORT_RECORD),
+        MAX_MANIFEST_BYTES,
+    ) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(ServiceError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) fn begin_chat_import(
+    layout: &Layout,
+    import: &chat_import::PendingChatImport,
+    entries: usize,
+) -> ServiceResult<()> {
+    let bytes = serde_json::to_vec(import)?;
+    // Reserve room for the receipts and escaped failure text before any chat commits.
+    let maximum = bytes
+        .len()
+        .saturating_add(entries.saturating_mul(256))
+        .saturating_add(6 * 1024);
+    if maximum > MAX_MANIFEST_BYTES {
+        return Err(ServiceError::Invalid(
+            "reviewed chats exceed the import record limit".into(),
+        ));
+    }
+    atomic_write(&layout.directory.join(CHAT_IMPORT_RECORD), &bytes, true)
+}
+
+pub(super) fn save_chat_import(
+    layout: &Layout,
+    import: &chat_import::PendingChatImport,
+) -> ServiceResult<()> {
+    let bytes = serde_json::to_vec(import)?;
+    if bytes.len() > MAX_MANIFEST_BYTES {
+        return Err(ServiceError::Invalid(
+            "chat import record exceeds size limit".into(),
+        ));
+    }
+    atomic_write(&layout.directory.join(CHAT_IMPORT_RECORD), &bytes, false)
+}
+
+pub(super) fn remove_chat_import(layout: &Layout) -> ServiceResult<()> {
+    let path = layout.directory.join(CHAT_IMPORT_RECORD);
     private_if_present(&path)?;
     fs::remove_file(path)?;
     File::open(&layout.directory)?.sync_all()?;

@@ -3,7 +3,7 @@
 use super::*;
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -127,6 +127,7 @@ impl ServiceManager {
         let layout = ownership::paths(&self.spec, false)?;
         let _lock = ownership::lock(&layout)?;
         setup::require_no_setup(&layout)?;
+        chat_import::require_no_chat_import(&layout)?;
         let mut manifest = required(&layout)?;
         if manifest
             .shutdown_ticket

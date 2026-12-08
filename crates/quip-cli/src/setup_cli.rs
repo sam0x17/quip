@@ -3,7 +3,10 @@ use crate::{
     migration_cli::SourceArgs,
     model_cli::{check_model_destination, verify_model},
 };
-use clap::{Args, builder::PossibleValuesParser};
+use clap::{
+    Args,
+    builder::{OsStringValueParser, PossibleValuesParser, TypedValueParser},
+};
 use quip_models::{
     catalog::{
         CatalogEntry, DEFAULT_MODEL_ID, MODEL_CATALOG, catalog_entry, mac_download_manifest,
@@ -16,11 +19,17 @@ use quip_runtime::{
         self,
         provision::{self, ProvisionError, ProvisionProgress},
     },
-    migration::{InventoryLimits, QwenPiPreferences, QwenPiSource},
-    service::{ServiceManager, ServiceSpec, SystemCommandRunner},
+    migration::{
+        ChatImportSelection, InventoryLimits, QwenPiPreferences, QwenPiSource, ReviewedChatBatch,
+        SettingsImportReview,
+    },
+    service::{ChatImportReport, ServiceManager, ServiceSpec, SystemCommandRunner},
     settings::{ExecutionSettings, ManagedOmlxSettings, Settings, SettingsError, SettingsStore},
 };
+use quip_types::Revision;
+use serde::Serialize;
 use std::{
+    ffi::OsString,
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -39,11 +48,83 @@ pub(crate) struct SetupArgs {
     /// Review qwen-pi settings and apply compatible preferences during setup.
     #[arg(long)]
     import_qwen_pi: bool,
+    /// Select a reviewed legacy chat. Repeat to import multiple chats after setup.
+    #[arg(
+        long = "import-chat",
+        value_name = "PATH=SHA256[:EXPECTED_REVISION]",
+        requires = "import_qwen_pi",
+        value_parser = OsStringValueParser::new().try_map(parse_chat_argument)
+    )]
+    import_chats: Vec<ChatImportArgument>,
     /// Print the import review and exit without installing or saving anything.
     #[arg(long, requires = "import_qwen_pi")]
     review_import: bool,
     #[command(flatten)]
     source: SourceArgs,
+}
+
+#[derive(Clone, Serialize)]
+struct ChatImportArgument {
+    path: PathBuf,
+    sha256: String,
+    expected_revision: Option<Revision>,
+}
+
+fn parse_chat_argument(value: OsString) -> std::result::Result<ChatImportArgument, &'static str> {
+    let value = value
+        .into_string()
+        .map_err(|_| "the chat selection must be UTF-8")?;
+    let (path, digest) = value
+        .rsplit_once('=')
+        .filter(|(path, _)| !path.is_empty())
+        .ok_or("use PATH=SHA256[:EXPECTED_REVISION] from the import review")?;
+    let (sha256, expected_revision) = match digest.split_once(':') {
+        Some((sha256, revision)) => {
+            if revision.is_empty() || !revision.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err("expected revision must be a nonnegative integer");
+            }
+            let revision = revision
+                .parse()
+                .map_err(|_| "expected revision is out of range")?;
+            (sha256, Some(revision))
+        }
+        None => (digest, None),
+    };
+    if sha256.len() != 64
+        || !sha256
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err("use a lowercase SHA-256 digest from the import review");
+    }
+    Ok(ChatImportArgument {
+        path: path.into(),
+        sha256: sha256.into(),
+        expected_revision,
+    })
+}
+
+impl From<&ChatImportArgument> for ChatImportSelection {
+    fn from(argument: &ChatImportArgument) -> Self {
+        Self {
+            path: argument.path.clone(),
+            sha256: argument.sha256.clone(),
+            expected_revision: argument.expected_revision,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct SetupReview<'a> {
+    #[serde(flatten)]
+    settings: &'a SettingsImportReview,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    selected_chats: &'a [ChatImportArgument],
+}
+
+struct ReviewedImport {
+    preferences: QwenPiPreferences,
+    chats: Option<ReviewedChatBatch>,
 }
 
 pub(crate) fn preflight(args: &SetupArgs) -> Result<()> {
@@ -58,22 +139,32 @@ pub(crate) fn preflight(args: &SetupArgs) -> Result<()> {
 }
 
 pub(crate) async fn run(paths: RuntimePaths, args: SetupArgs) -> Result<()> {
+    if !args.review_import
+        && let Some(report) = user_service(paths.clone(), std::env::current_exe()?)?
+            .recover_chat_import()
+            .await?
+    {
+        return finish_chat_import(&report);
+    }
     let source = args.source.resolve()?;
-    let (paths, preferences) = if args.import_qwen_pi {
-        let preferences = {
+    let (paths, imported) = if args.import_qwen_pi {
+        let imported = {
             let source = source.clone();
-            tokio::task::spawn_blocking(move || {
-                let inventory = source.inventory(InventoryLimits::default())?;
-                source.review_preferences(inventory)
-            })
-            .await??
+            let chats = args.import_chats.clone();
+            tokio::task::spawn_blocking(move || review_import(&source, &chats))
+                .await?
+                .map_err(|error| -> Box<dyn std::error::Error> { error })?
         };
+        let preferences = &imported.preferences;
         let paths = preferences.destination(&paths)?;
+        let review = SetupReview {
+            settings: &preferences.review,
+            selected_chats: &args.import_chats,
+        };
         if args.review_import {
-            write_review(io::stdout().lock(), &preferences)?;
-            return Ok(());
+            return write_json(io::stdout().lock(), &review);
         }
-        write_review(io::stderr().lock(), &preferences)?;
+        write_json(io::stderr().lock(), &review)?;
         if preferences.review.inventory.settings.is_empty()
             && preferences.review.inventory.sessions.is_empty()
             && preferences.review.inventory.models.is_empty()
@@ -81,7 +172,7 @@ pub(crate) async fn run(paths: RuntimePaths, args: SetupArgs) -> Result<()> {
             return Err("no qwen-pi settings, chats, or model directories were found".into());
         }
         preferences.verify_sources(&source)?;
-        (paths, Some(preferences))
+        (paths, Some(imported))
     } else {
         (paths, None)
     };
@@ -94,33 +185,65 @@ pub(crate) async fn run(paths: RuntimePaths, args: SetupArgs) -> Result<()> {
             }
         }
     });
-    let result = run_setup(paths, args.model, &source, preferences.as_ref(), &token).await;
+    let result = run_setup(paths, args.model, &source, imported, &token).await;
     signal.abort();
     result
 }
 
-fn write_review(mut output: impl Write, preferences: &QwenPiPreferences) -> Result<()> {
-    serde_json::to_writer_pretty(&mut output, &preferences.review)?;
+fn review_import(
+    source: &QwenPiSource,
+    selected_chats: &[ChatImportArgument],
+) -> std::result::Result<ReviewedImport, Box<dyn std::error::Error + Send + Sync>> {
+    let inventory = source.inventory(InventoryLimits::default())?;
+    let chats = if selected_chats.is_empty() {
+        None
+    } else {
+        let selections = selected_chats
+            .iter()
+            .map(ChatImportSelection::from)
+            .collect();
+        Some(source.review_chat_imports(&inventory, selections)?)
+    };
+    let preferences = source.review_preferences(inventory)?;
+    Ok(ReviewedImport { preferences, chats })
+}
+
+fn write_json(mut output: impl Write, report: &impl Serialize) -> Result<()> {
+    serde_json::to_writer_pretty(&mut output, report)?;
     writeln!(output)?;
     output.flush()?;
     Ok(())
+}
+
+fn finish_chat_import(report: &ChatImportReport) -> Result<()> {
+    write_json(io::stdout().lock(), report)?;
+    if report.failure.is_some() {
+        return Err("Quip restarted after chat import stopped. Review the failure and rerun setup with the chats you still want to import.".into());
+    }
+    eprintln!("Run `quip resume` to open an imported chat.");
+    Ok(())
+}
+
+fn user_service(paths: RuntimePaths, executable: PathBuf) -> Result<ServiceManager> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or("HOME is required for the Quip user service")?;
+    Ok(ServiceManager::new(
+        ServiceSpec::for_current_user(paths, executable, home)?,
+        Arc::new(SystemCommandRunner),
+    )?)
 }
 
 async fn run_setup(
     paths: RuntimePaths,
     requested_model: Option<String>,
     source: &QwenPiSource,
-    imported: Option<&QwenPiPreferences>,
+    import: Option<ReviewedImport>,
     token: &DownloadCancellation,
 ) -> Result<()> {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or("HOME is required for the Quip user service")?;
     let executable = std::env::current_exe()?;
-    let service = ServiceManager::new(
-        ServiceSpec::for_current_user(paths.clone(), executable.clone(), home)?,
-        Arc::new(SystemCommandRunner),
-    )?;
+    let service = user_service(paths.clone(), executable.clone())?;
+    let imported = import.as_ref().map(|import| &import.preferences);
     // Recover and bind the owned runtime before creating any backend files.
     // Creating a config leaf first would prevent binding a nested state path.
     service.recover_setup().await?;
@@ -213,9 +336,15 @@ async fn run_setup(
     }
 
     eprintln!("Starting the Quip user service");
-    service
+    let activated = service
         .activate_setup(snapshot.as_ref().map(|snapshot| &snapshot.stamp), settings)
         .await?;
+    if let Some(chats) = import.and_then(|import| import.chats) {
+        check_cancelled(token)?;
+        eprintln!("Importing the reviewed chats");
+        let report = service.import_reviewed_chats(&activated, chats).await?;
+        return finish_chat_import(&report);
+    }
     println!("Quip is ready. Run `quip` to start a chat.");
     Ok(())
 }

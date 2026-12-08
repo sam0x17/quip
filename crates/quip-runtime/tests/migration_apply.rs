@@ -3,13 +3,15 @@
 use quip_runtime::{
     RuntimePaths, StateGuard,
     migration::{
-        ImportSessionRequest, InventoryLimits, QwenPiSource, SessionImportError,
-        bind_imported_session, list_imported_branches, write_imported_jsonl,
+        ChatImportSelection, ImportSessionRequest, InventoryLimits, QwenPiSource,
+        ReviewedChatBatch, SessionImportError, bind_imported_session, list_imported_branches,
+        write_imported_jsonl,
     },
 };
 use quip_store::{PiImportOutcome, Store, StoreError};
 use quip_types::{
-    Command, CommandId, CommandRequest, ImportedMetadata, Message, NodeId, NodePayload, Role, RunId,
+    BranchId, Command, CommandId, CommandRequest, ImportedMetadata, Message, NodeId, NodePayload,
+    Role, RunId, SessionId,
 };
 use serde_json::{Value, json};
 use std::{fs, os::unix::fs::symlink, path::Path};
@@ -81,6 +83,24 @@ impl Fixture {
             },
         )
     }
+
+    fn selection(&self, path: &str, expected_revision: Option<u64>) -> ChatImportSelection {
+        ChatImportSelection {
+            path: path.into(),
+            sha256: self.digest(path),
+            expected_revision,
+        }
+    }
+
+    fn review(
+        &self,
+        selections: Vec<ChatImportSelection>,
+    ) -> Result<ReviewedChatBatch, SessionImportError> {
+        self.source.review_chat_imports(
+            &self.source.inventory(InventoryLimits::default())?,
+            selections,
+        )
+    }
 }
 
 fn message(id: &str, parent: Option<&str>, text: &str) -> Value {
@@ -88,6 +108,174 @@ fn message(id: &str, parent: Option<&str>, text: &str) -> Value {
         "type":"message","id":id,"parentId":parent,"timestamp":TIMESTAMP,
         "message":{"role":"user","content":[{"type":"text","text":text}]}
     })
+}
+
+#[test]
+fn chat_batch_recovers_an_acknowledgement_without_rereading_the_committed_source() {
+    let fixture = Fixture::new();
+    let mut original = Vec::new();
+    for path in ["a.jsonl", "b.jsonl", "c.jsonl"] {
+        original.push(fixture.write(path, path, &[]));
+    }
+    let reviewed = fixture
+        .review(
+            ["a.jsonl", "b.jsonl", "c.jsonl"]
+                .into_iter()
+                .map(|path| fixture.selection(path, None))
+                .collect(),
+        )
+        .unwrap();
+    assert!(matches!(
+        reviewed.open(&fixture.paths),
+        Err(SessionImportError::Io(_))
+    ));
+    assert!(!fixture.paths.state.exists());
+
+    let guard = StateGuard::acquire(&fixture.paths).unwrap();
+    let mut store = Store::open(guard.paths.database()).unwrap();
+    let native = SessionId::new();
+    store
+        .execute(
+            &CommandRequest::new(Command::CreateSession {
+                id: native,
+                branch_id: BranchId::new(),
+                parent_id: None,
+                cwd: fixture.root.path().to_string_lossy().into_owned(),
+                name: "existing Quip chat".into(),
+                environment: None,
+            }),
+            1,
+        )
+        .unwrap();
+    drop(store);
+    assert!(matches!(
+        reviewed.open(&fixture.paths),
+        Err(SessionImportError::Runtime(_))
+    ));
+    drop(guard);
+
+    let recovery_record = serde_json::to_vec(&reviewed).unwrap();
+    let mut writer = reviewed.open(&fixture.paths).unwrap();
+    let first = writer.apply(&reviewed, 0).unwrap();
+    assert!(first.applied);
+    assert_eq!(first.revision.entry_count, 0);
+    assert!(StateGuard::acquire(&fixture.paths).is_err());
+    drop(writer);
+
+    let changed = fixture.write(
+        "a.jsonl",
+        "a.jsonl",
+        &[message("root", None, "new revision")],
+    );
+    let changed_before_commit = fixture.write(
+        "c.jsonl",
+        "c.jsonl",
+        &[message("root", None, "unreviewed revision")],
+    );
+    let recovered: ReviewedChatBatch = serde_json::from_slice(&recovery_record).unwrap();
+    let mut writer = recovered.open(&fixture.paths).unwrap();
+    let replay = writer.apply(&recovered, 0).unwrap();
+    assert!(!replay.applied);
+    assert_eq!(replay.revision, first.revision);
+    let second = writer.apply(&recovered, 1).unwrap();
+    assert!(second.applied);
+    assert_eq!(second.revision.entry_count, 0);
+    assert!(matches!(
+        writer.apply(&recovered, 2),
+        Err(SessionImportError::Inventory(_))
+    ));
+    drop(writer);
+
+    let store = Store::open(fixture.paths.database()).unwrap();
+    assert_eq!(store.list_sessions(10).unwrap().len(), 3);
+    assert_eq!(
+        store.get_session(native).unwrap().name,
+        "existing Quip chat"
+    );
+    assert!(
+        store
+            .get_session(second.revision.session_id)
+            .unwrap()
+            .environment
+            .is_none()
+    );
+    drop(store);
+    for (outcome, reviewed_bytes) in [first, second].iter().zip(&original) {
+        let mut exported = Vec::new();
+        write_imported_jsonl(
+            &fixture.paths,
+            &outcome.revision.source_identity,
+            outcome.revision.revision,
+            &mut exported,
+        )
+        .unwrap();
+        assert_eq!(exported, reviewed_bytes.as_bytes());
+    }
+    let sessions = fixture.source.runtime.join("pi/sessions");
+    assert_eq!(
+        fs::read_to_string(sessions.join("a.jsonl")).unwrap(),
+        changed
+    );
+    assert_eq!(
+        fs::read_to_string(sessions.join("b.jsonl")).unwrap(),
+        original[1]
+    );
+    assert_eq!(
+        fs::read_to_string(sessions.join("c.jsonl")).unwrap(),
+        changed_before_commit
+    );
+    assert_eq!(fs::read_dir(sessions).unwrap().count(), 4);
+}
+
+#[test]
+fn selected_aliases_stay_digest_bound_and_distinct_revisions_require_explicit_cas() {
+    let fixture = Fixture::new();
+    let first = "project/a.jsonl";
+    let alias = "project/alias.jsonl";
+    let different = "project/b.jsonl";
+    for path in [first, alias] {
+        fixture.write(path, "same", &[message("root", None, "original")]);
+    }
+    fixture.write(different, "same", &[message("root", None, "different")]);
+    let review = fixture
+        .source
+        .inventory(InventoryLimits::default())
+        .unwrap();
+    let selected = fixture.selection(alias, None);
+    assert!(matches!(
+        fixture.review(vec![selected.clone(), fixture.selection(first, None)]),
+        Err(SessionImportError::DuplicateChat(_))
+    ));
+    let initial = fixture
+        .apply(first, &fixture.digest(first), CommandId::new(), None)
+        .unwrap();
+    assert!(initial.applied);
+    let different_snapshot = fixture.selection(different, None);
+    let missing_revision = fixture.review(vec![different_snapshot.clone()]).unwrap();
+    assert!(matches!(
+        missing_revision
+            .open(&fixture.paths)
+            .unwrap()
+            .apply(&missing_revision, 0),
+        Err(SessionImportError::Store(StoreError::Conflict(_)))
+    ));
+    let reviewed = fixture
+        .review(vec![ChatImportSelection {
+            expected_revision: Some(initial.revision.revision),
+            ..different_snapshot
+        }])
+        .unwrap();
+    let revised = reviewed
+        .open(&fixture.paths)
+        .unwrap()
+        .apply(&reviewed, 0)
+        .unwrap();
+    assert_eq!(revised.revision.revision, 2);
+    fixture.write(alias, "same", &[message("root", None, "changed alias")]);
+    assert!(matches!(
+        fixture.source.review_chat_imports(&review, vec![selected]),
+        Err(SessionImportError::Inventory(_))
+    ));
 }
 
 #[test]
