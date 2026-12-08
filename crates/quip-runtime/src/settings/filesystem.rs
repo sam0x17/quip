@@ -120,14 +120,22 @@ impl Directory {
     }
 
     pub(crate) fn read(&self, name: &str, max: usize) -> SettingsResult<Option<Vec<u8>>> {
-        self.check()?;
         check_name(name)?;
-        let file = match rustix::fs::openat(&self.file, name, READ_FLAGS, Mode::empty()) {
-            Ok(fd) => File::from(fd),
-            Err(rustix::io::Errno::NOENT) => return Ok(None),
-            Err(error) => return Err(io::Error::from(error).into()),
-        };
-        read_private(file, max).map(Some)
+        // A writer can atomically replace the opened file before we read it.
+        // Reopen the name through the same directory for a current snapshot.
+        for remaining in (0..=3).rev() {
+            self.check()?;
+            let file = match rustix::fs::openat(&self.file, name, READ_FLAGS, Mode::empty()) {
+                Ok(fd) => File::from(fd),
+                Err(rustix::io::Errno::NOENT) => return Ok(None),
+                Err(error) => return Err(io::Error::from(error).into()),
+            };
+            match read_private(file, max) {
+                Err(SettingsError::Conflict) if remaining > 0 => continue,
+                result => return result.map(Some),
+            }
+        }
+        Err(SettingsError::Conflict)
     }
 
     /// The returned descriptor owns the advisory lock until it is dropped.
@@ -246,11 +254,14 @@ fn check_private(metadata: &Metadata, directory: bool) -> SettingsResult<()> {
         || (!directory && !metadata.is_file())
         || metadata.uid() != rustix::process::geteuid().as_raw()
         || metadata.mode() & 0o077 != 0
-        || (!directory && metadata.nlink() != 1)
+        || (!directory && metadata.nlink() > 1)
     {
         return Err(SettingsError::Invalid(
             "storage must be private and owned by the current user",
         ));
+    }
+    if !directory && metadata.nlink() == 0 {
+        return Err(SettingsError::Conflict);
     }
     Ok(())
 }
@@ -320,6 +331,22 @@ pub(super) fn credential(path: &Path) -> SettingsResult<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacing_open_settings_reports_a_conflict_and_keeps_a_readable_snapshot() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = Directory::create(&root.path().join("private")).unwrap();
+        let name = "applied-settings.json";
+        directory.write(name, b"old", || Ok(())).unwrap();
+        let opened = File::open(directory.path().join(name)).unwrap();
+        directory.write(name, b"new", || Ok(())).unwrap();
+
+        assert!(matches!(
+            read_private(opened, 64),
+            Err(SettingsError::Conflict)
+        ));
+        assert_eq!(directory.read(name, 64).unwrap().unwrap(), b"new");
+    }
 
     #[test]
     fn failure_before_rename_retains_original_and_removes_temporary() {
