@@ -63,7 +63,15 @@ pub(super) struct Layout {
 }
 
 pub(super) struct OperationLock {
-    _file: File,
+    file: File,
+}
+
+impl Drop for OperationLock {
+    fn drop(&mut self) {
+        // A concurrent fork can briefly retain the same open file description
+        // before exec, even with close-on-exec set. Release the flock now.
+        let _ = fs2::FileExt::unlock(&self.file);
+    }
 }
 
 #[derive(Deserialize)]
@@ -176,17 +184,24 @@ pub(super) fn lock(layout: &Layout) -> ServiceResult<OperationLock> {
     owned_directory(&layout.directory, true)?;
     let path = layout.directory.join("operation.lock");
     private_if_present(&path)?;
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .mode(0o600)
         .open(&path)?;
-    fs2::FileExt::try_lock_exclusive(&file)
-        .map_err(|_| ServiceError::Busy("another service operation holds the lock".into()))?;
+    fs2::FileExt::try_lock_exclusive(&file).map_err(|error| {
+        if error.kind() == io::ErrorKind::WouldBlock {
+            ServiceError::Busy("another service operation holds the lock".into())
+        } else {
+            error.into()
+        }
+    })?;
+    let mut guard = OperationLock { file };
+    let file = &mut guard.file;
     let mut marker = Vec::new();
-    (&mut file)
+    (&mut *file)
         .take(LOCK_MARKER.len() as u64 + 1)
         .read_to_end(&mut marker)?;
     if !LOCK_MARKER.starts_with(&marker) {
@@ -202,7 +217,7 @@ pub(super) fn lock(layout: &Layout) -> ServiceResult<OperationLock> {
     }
     file.sync_all()?;
     File::open(&layout.directory)?.sync_all()?;
-    Ok(OperationLock { _file: file })
+    Ok(guard)
 }
 
 pub(super) fn read(layout: &Layout) -> ServiceResult<Option<Manifest>> {
@@ -1007,5 +1022,20 @@ mod tests {
             Err(ServiceError::Invalid(_))
         ));
         assert!(!layout.directory.join("bin").exists());
+    }
+    #[test]
+    fn operation_lock_releases_even_if_the_file_description_is_still_open() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = layout(root.path());
+        let held = lock(&layout).unwrap();
+        let duplicate = held.file.try_clone().unwrap();
+        assert!(matches!(lock(&layout), Err(ServiceError::Busy(_))));
+
+        drop(held);
+        // Keep the duplicate alive across reacquisition, like a forked child
+        // that has not yet reached exec and closed its inherited descriptor.
+        let reacquired = lock(&layout);
+        drop(duplicate);
+        reacquired.unwrap();
     }
 }
