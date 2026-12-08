@@ -437,6 +437,10 @@ chat keeps pending input across terminal closure and daemon restart.
 An ephemeral chat keeps it in memory for the lifetime of the chat.
 Use `/run-resume` to continue a paused or interrupted turn.
 
+Use `/compact [INSTRUCTIONS]` in an idle chat to summarize older context
+while keeping recent messages and the original transcript. Optional
+instructions guide the summary. Press Esc during compaction to cancel.
+
 Use `--tui-mode=regular` to keep the chat on the main terminal screen.
 The resume picker opens on that screen
 before entering the default fullscreen chat. `quip resume` opens the All view

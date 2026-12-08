@@ -214,6 +214,17 @@ fn enabled(c: &Connection) -> Result<bool> {
     Ok(schema::version(c)? >= schema::INPUT_QUEUE_SCHEMA_VERSION)
 }
 
+pub(super) fn has_queued_inputs(c: &Connection, branch: BranchId) -> Result<bool> {
+    if !enabled(c)? {
+        return Ok(false);
+    }
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM queued_inputs WHERE branch_id = ?1)",
+        [branch.to_string()],
+        |row| row.get(0),
+    )?)
+}
+
 fn changed(
     c: &Connection,
     session: SessionId,

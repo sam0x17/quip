@@ -1,0 +1,213 @@
+//! Revision fences and receipts for manual checkpoints.
+
+use crate::*;
+
+impl Store {
+    pub fn replay_compaction(
+        &self,
+        request: &CompactionRequest,
+    ) -> Result<Option<CompactionStatus>> {
+        replay(&self.connection, request.id, &compaction_hash(request)?)
+    }
+
+    /// Pin the active branch and check whether its head is already a checkpoint.
+    pub fn prepare_compaction(&self, request: &CompactionRequest) -> Result<(Branch, bool)> {
+        validate_instructions(request)?;
+        let tx = self.connection.unchecked_transaction()?;
+        let (branch, checkpoint_at_head) = source(&tx, request)?;
+        tx.commit()?;
+        Ok((branch, checkpoint_at_head))
+    }
+
+    /// Publish a checkpoint and its receipt in one transaction without starting
+    /// a turn. An unchanged result gets a receipt as well.
+    pub fn commit_compaction(
+        &mut self,
+        request: &CompactionRequest,
+        prepared: Option<NodePayload>,
+        now: TimestampMs,
+    ) -> Result<CompactionStatus> {
+        let hash = compaction_hash(request)?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(status) = replay(&tx, request.id, &hash)? {
+            return Ok(status);
+        }
+        sql_integer(now)?;
+        let (branch, checkpoint_at_head) = source(&tx, request)?;
+        let before = last_sequence(&tx)?;
+        let status = if checkpoint_at_head {
+            CompactionStatus::AlreadyCompacted
+        } else if let Some(payload) = prepared {
+            if !matches!(&payload, NodePayload::Compaction { summary, .. } if !summary.trim().is_empty())
+            {
+                return Err(StoreError::Invalid(
+                    "expected a nonempty compaction checkpoint".into(),
+                ));
+            }
+            commands::apply(
+                &tx,
+                &Command::AppendNode {
+                    session_id: request.session_id,
+                    branch_id: branch.id,
+                    expected_revision: request.expected_context_revision,
+                    id: request.summary_node_id,
+                    payload,
+                    lease: None,
+                    consume_mail: None,
+                },
+                now,
+            )?;
+            CompactionStatus::Completed(Box::new(session(&tx, request.session_id)?))
+        } else {
+            CompactionStatus::NothingToCompact
+        };
+        let after = last_sequence(&tx)?;
+        record_command_receipt(
+            &tx,
+            request.id,
+            &hash,
+            before,
+            after,
+            CommandResult::Compaction(status.clone()),
+        )?;
+        tx.commit()?;
+        Ok(status)
+    }
+}
+
+fn validate_instructions(request: &CompactionRequest) -> Result<()> {
+    if request
+        .instructions
+        .as_ref()
+        .is_some_and(|text| text.len() > MAX_COMPACTION_INSTRUCTIONS_BYTES || text.contains('\0'))
+    {
+        return Err(StoreError::Invalid(format!(
+            "compaction instructions must be valid text of at most {MAX_COMPACTION_INSTRUCTIONS_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
+fn compaction_hash(request: &CompactionRequest) -> Result<String> {
+    validate_instructions(request)?;
+    intent_hash(&("manual_compaction_v1", request))
+}
+
+fn replay(c: &Connection, id: CommandId, hash: &str) -> Result<Option<CompactionStatus>> {
+    command_receipt(c, id, hash)?
+        .map(|receipt| match receipt.result {
+            CommandResult::Compaction(status) => Ok(status),
+            _ => Err(StoreError::Corrupt("invalid compaction receipt".into())),
+        })
+        .transpose()
+}
+
+fn source(c: &Connection, request: &CompactionRequest) -> Result<(Branch, bool)> {
+    let session = commands::writable_session(c, request.session_id)?;
+    commands::revision(session.metadata_revision, request.expected_revision)?;
+    let branch = commands::own_branch(c, session.id, session.active_branch)?;
+    commands::revision(branch.context_revision, request.expected_context_revision)?;
+    if commands::live_run(c, session.id)?.is_some()
+        || commands::session_has_unknown(c, session.id)?
+        || goals::has_active_goal(c, session.id)?
+        || input_queue::has_queued_inputs(c, branch.id)?
+    {
+        return Err(StoreError::Conflict(
+            "finish active work and resolve pending inputs or tool outcomes before compacting"
+                .into(),
+        ));
+    }
+    pi_import::require_executable(c, &session, &branch)?;
+    pi_import::require_editable(c, &branch)?;
+    commands::unused(c, "nodes", &request.summary_node_id.to_string())?;
+    let checkpoint_at_head = match branch.head {
+        Some(id) => matches!(
+            commands::own_node(c, session.id, id)?.payload,
+            NodePayload::Compaction { .. }
+        ),
+        None => false,
+    };
+    Ok((branch, checkpoint_at_head))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stale_compaction_cannot_publish_or_claim_a_receipt() {
+        let mut store = Store::in_memory().unwrap();
+        let session_id = SessionId::new();
+        let branch_id = BranchId::new();
+        store
+            .execute(
+                &CommandRequest::new(Command::CreateSession {
+                    id: session_id,
+                    branch_id,
+                    parent_id: None,
+                    cwd: "/tmp".into(),
+                    name: String::new(),
+                    environment: None,
+                }),
+                1,
+            )
+            .unwrap();
+        let prepare = |expected_context_revision| CompactionRequest {
+            id: CommandId::new(),
+            session_id,
+            expected_revision: 0,
+            expected_context_revision,
+            summary_node_id: NodeId::new(),
+            instructions: None,
+        };
+        let stale = prepare(0);
+        store.prepare_compaction(&stale).unwrap();
+        store
+            .execute(
+                &CommandRequest::new(Command::AppendNode {
+                    session_id,
+                    branch_id,
+                    expected_revision: 0,
+                    id: NodeId::new(),
+                    payload: NodePayload::Message(Message::text(Role::User, "durable history")),
+                    lease: None,
+                    consume_mail: None,
+                }),
+                2,
+            )
+            .unwrap();
+        let checkpoint = |source_revision| NodePayload::Compaction {
+            summary: "preserve the receipt".into(),
+            first_kept: None,
+            source_revision,
+            system_checkpoint: SystemPatch::default(),
+        };
+        assert!(matches!(
+            store.commit_compaction(&stale, Some(checkpoint(0)), 3),
+            Err(StoreError::Conflict(_))
+        ));
+        assert_eq!(store.replay_compaction(&stale).unwrap(), None);
+
+        let current = prepare(1);
+        let complete = store
+            .commit_compaction(&current, Some(checkpoint(1)), 4)
+            .unwrap();
+        assert!(matches!(complete, CompactionStatus::Completed(_)));
+        assert_eq!(store.replay_compaction(&current).unwrap(), Some(complete));
+        let already = prepare(2);
+        let events = store.last_event_sequence().unwrap();
+        assert_eq!(
+            store.commit_compaction(&already, None, 5).unwrap(),
+            CompactionStatus::AlreadyCompacted
+        );
+        assert_eq!(
+            store.replay_compaction(&already).unwrap(),
+            Some(CompactionStatus::AlreadyCompacted)
+        );
+        assert_eq!(store.last_event_sequence().unwrap(), events);
+        assert_eq!(store.read_branch(branch_id, None, 10).unwrap().len(), 2);
+        assert_eq!(store.active_run(session_id).unwrap(), None);
+    }
+}

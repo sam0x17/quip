@@ -194,6 +194,7 @@ pub struct CommandOutcome {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum CommandResult {
+    Compaction(CompactionStatus),
     Session(Session),
     Branch(Branch),
     Node {

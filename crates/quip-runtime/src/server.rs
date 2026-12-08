@@ -260,7 +260,9 @@ async fn serve_inner(
                 Some(control) = controls.recv(), if supervisor.is_some() => {
                     let may_drain = matches!(control.action, ClientAction::CancelTurn(_) | ClientAction::GetMcpStatus)
                         || matches!(&control.action, ClientAction::BranchSummary(action)
-                            if !matches!(action.as_ref(), BranchSummaryAction::Start(_)));
+                            if !matches!(action.as_ref(), BranchSummaryAction::Start(_)))
+                        || matches!(&control.action, ClientAction::Compact(action)
+                            if !matches!(action.as_ref(), CompactionAction::Start(_)));
                     if !admission.is_open() && !may_drain {
                         let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "daemon admission is closed for shutdown")));
                     } else if let Some(supervisor) = &mut supervisor { supervisor.handle(control).await; }
@@ -375,6 +377,8 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 | ClientAction::StoreTextBlob { .. }
         ) || matches!(&request.action, ClientAction::BranchSummary(action)
             if matches!(action.as_ref(), BranchSummaryAction::Start(_)))
+            || matches!(&request.action, ClientAction::Compact(action)
+                if matches!(action.as_ref(), CompactionAction::Start(_)))
         {
             admission.enter().map(Some)
         } else {
@@ -557,7 +561,11 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     | ClientAction::GoalCommand(_)
                     | ClientAction::GetMcpStatus
                     | ClientAction::AgentCommand(_)
-            ) || (control.is_some() && matches!(&request.action, ClientAction::BranchSummary(_)))
+            ) || (control.is_some()
+                && matches!(
+                    &request.action,
+                    ClientAction::BranchSummary(_) | ClientAction::Compact(_)
+                ))
             {
                 if let Some(control) = &control {
                     match control.try_send(Control {
@@ -646,6 +654,11 @@ fn mutation_session(action: &ClientAction) -> Option<SessionId> {
             BranchSummaryAction::Inspect(request)
             | BranchSummaryAction::Start(request)
             | BranchSummaryAction::Cancel(request) => Some(request.session_id),
+        },
+        ClientAction::Compact(action) => match action.as_ref() {
+            CompactionAction::Start(request)
+            | CompactionAction::Inspect(request)
+            | CompactionAction::Cancel(request) => Some(request.session_id),
         },
         _ => None,
     }
@@ -769,6 +782,21 @@ fn dispatch(
                     BranchSummaryStatus::Completed(Box::new(session))
                 });
             ServerResult::BranchSummary(status)
+        }
+        ClientAction::Compact(action) => {
+            let request = match *action {
+                CompactionAction::Inspect(request) | CompactionAction::Cancel(request) => request,
+                CompactionAction::Start(_) => {
+                    return Err(quip_store::StoreError::Invalid(
+                        "daemon has no configured inference endpoint for compaction".into(),
+                    ));
+                }
+            };
+            ServerResult::Compaction(
+                store
+                    .replay_compaction(&request)?
+                    .unwrap_or(CompactionStatus::Interrupted),
+            )
         }
         ClientAction::GetRun { run_id } => ServerResult::Run(store.get_run(run_id)?),
         ClientAction::GetGoal {

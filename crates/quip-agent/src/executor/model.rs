@@ -104,7 +104,7 @@ impl Executor {
         }
     }
 }
-pub(super) fn fixed_costs(projection: &NativeProjection) -> FixedContextCosts {
+pub fn fixed_costs(projection: &NativeProjection) -> FixedContextCosts {
     let image_tokens = projection
         .messages
         .iter()

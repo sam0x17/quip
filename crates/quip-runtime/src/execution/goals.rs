@@ -159,6 +159,12 @@ impl Supervisor {
     }
 
     pub(super) async fn control_goal(&mut self, request: GoalRequest) -> ControlResult {
+        if self.branch_summaries.owns_session(request.session_id) {
+            return Err(protocol(
+                ErrorCode::Busy,
+                "wait for this chat's summary before changing its goal",
+            ));
+        }
         let blobs = self.blobs.clone();
         let (outcome, cancel) = self
             .journal

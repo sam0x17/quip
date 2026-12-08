@@ -353,6 +353,7 @@ impl Supervisor {
             ClientAction::BranchSummary(action) => {
                 self.branch_summary(*action, control.ephemeral).await
             }
+            ClientAction::Compact(action) => self.compaction(*action, control.ephemeral).await,
             _ => Err(protocol(
                 ErrorCode::InvalidRequest,
                 "unsupported execution control",
@@ -439,7 +440,7 @@ impl Supervisor {
         if self.branch_summaries.owns_session(session_id) {
             return Err(protocol(
                 ErrorCode::Conflict,
-                "wait for this chat's branch summary before starting a turn",
+                "wait for this chat's summary before starting a turn",
             ));
         }
         // Validate the execution environment before durably accepting the prompt.

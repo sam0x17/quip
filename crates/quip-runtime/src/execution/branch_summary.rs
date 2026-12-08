@@ -1,13 +1,17 @@
 use super::*;
-use quip_agent::{bridge::OpenAiSummarizer, compaction};
+use quip_agent::{
+    bridge::OpenAiSummarizer,
+    compaction::{self, CompactionReason},
+    executor::{LoadedContext, fixed_costs, load_context},
+};
+use quip_store::Store;
 use std::collections::VecDeque;
 
 const MAX_SUMMARY_RESULTS: usize = 64;
 const MAX_INLINE_HISTORY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SOURCE_NODES: usize = 100_000;
 
-pub(crate) type SummaryHistory =
-    std::sync::Mutex<VecDeque<(BranchSummaryRequest, BranchSummaryStatus)>>;
+pub(crate) type SummaryHistory = std::sync::Mutex<VecDeque<(SummaryRequest, ServerResult)>>;
 
 #[derive(Default)]
 pub(super) struct BranchSummaries {
@@ -16,12 +20,126 @@ pub(super) struct BranchSummaries {
     pub(super) tasks: JoinSet<SummaryResult>,
 }
 
-pub(super) type SummaryResult = std::result::Result<Option<String>, ProtocolError>;
+pub(super) type SummaryResult = std::result::Result<PreparedSummary, ProtocolError>;
 pub(crate) type SummaryCompletion = std::result::Result<(Id, SummaryResult), JoinError>;
+
+pub(crate) enum PreparedSummary {
+    Branch(Option<String>),
+    Compaction(Option<Box<NodePayload>>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SummaryRequest {
+    Branch(BranchSummaryRequest),
+    Compaction(CompactionRequest),
+}
+
+impl SummaryRequest {
+    fn id(&self) -> CommandId {
+        match self {
+            Self::Branch(request) => request.id,
+            Self::Compaction(request) => request.id,
+        }
+    }
+
+    fn session_id(&self) -> SessionId {
+        match self {
+            Self::Branch(request) => request.session_id,
+            Self::Compaction(request) => request.session_id,
+        }
+    }
+
+    fn instructions(&self) -> (Option<&str>, usize) {
+        match self {
+            Self::Branch(request) => (
+                request.instructions.as_deref(),
+                MAX_BRANCH_SUMMARY_INSTRUCTIONS_BYTES,
+            ),
+            Self::Compaction(request) => (
+                request.instructions.as_deref(),
+                MAX_COMPACTION_INSTRUCTIONS_BYTES,
+            ),
+        }
+    }
+
+    fn terminal(&self, state: SummaryState) -> ServerResult {
+        match (self, state) {
+            (Self::Branch(_), SummaryState::Running) => {
+                ServerResult::BranchSummary(BranchSummaryStatus::Running)
+            }
+            (Self::Branch(_), SummaryState::Cancelled) => {
+                ServerResult::BranchSummary(BranchSummaryStatus::Cancelled)
+            }
+            (Self::Branch(_), SummaryState::Interrupted) => {
+                ServerResult::BranchSummary(BranchSummaryStatus::Interrupted)
+            }
+            (Self::Branch(_), SummaryState::Failed(message)) => {
+                ServerResult::BranchSummary(BranchSummaryStatus::Failed(message))
+            }
+            (Self::Compaction(_), SummaryState::Running) => {
+                ServerResult::Compaction(CompactionStatus::Running)
+            }
+            (Self::Compaction(_), SummaryState::Cancelled) => {
+                ServerResult::Compaction(CompactionStatus::Cancelled)
+            }
+            (Self::Compaction(_), SummaryState::Interrupted) => {
+                ServerResult::Compaction(CompactionStatus::Interrupted)
+            }
+            (Self::Compaction(_), SummaryState::Failed(message)) => {
+                ServerResult::Compaction(CompactionStatus::Failed(message))
+            }
+        }
+    }
+
+    fn replay(&self, store: &Store) -> quip_store::Result<Option<ServerResult>> {
+        match self {
+            Self::Branch(request) => Ok(store.replay_branch_summary(request)?.map(|session| {
+                ServerResult::BranchSummary(BranchSummaryStatus::Completed(Box::new(session)))
+            })),
+            Self::Compaction(request) => Ok(store
+                .replay_compaction(request)?
+                .map(ServerResult::Compaction)),
+        }
+    }
+
+    fn commit(
+        &self,
+        store: &mut Store,
+        prepared: PreparedSummary,
+    ) -> quip_store::Result<ServerResult> {
+        match (self, prepared) {
+            (Self::Branch(request), PreparedSummary::Branch(summary)) => {
+                let session =
+                    store.commit_branch_summary(request, summary.as_deref(), crate::now_ms())?;
+                Ok(ServerResult::BranchSummary(BranchSummaryStatus::Completed(
+                    Box::new(session),
+                )))
+            }
+            (Self::Compaction(request), PreparedSummary::Compaction(checkpoint)) => {
+                let state = store.commit_compaction(
+                    request,
+                    checkpoint.map(|payload| *payload),
+                    crate::now_ms(),
+                )?;
+                Ok(ServerResult::Compaction(state))
+            }
+            _ => Err(quip_store::StoreError::Corrupt(
+                "summary work differs from its request".into(),
+            )),
+        }
+    }
+}
+
+enum SummaryState {
+    Running,
+    Cancelled,
+    Interrupted,
+    Failed(String),
+}
 
 struct ActiveSummary {
     ephemeral: Option<Arc<EphemeralChat>>,
-    request: BranchSummaryRequest,
+    request: SummaryRequest,
     cancel: Cancellation,
     task: Id,
 }
@@ -40,7 +158,7 @@ impl BranchSummaries {
     pub(super) fn owns_session(&self, id: SessionId) -> bool {
         self.active
             .values()
-            .any(|active| active.request.session_id == id)
+            .any(|active| active.request.session_id() == id)
     }
 }
 
@@ -67,10 +185,10 @@ impl Supervisor {
         // The supervisor serializes cancel and commit. The task never mutates
         // the journal, so its completed text can still be discarded here.
         let status = if active.cancel.is_cancelled() {
-            BranchSummaryStatus::Cancelled
+            active.request.terminal(SummaryState::Cancelled)
         } else {
             match summary {
-                Err(error) => BranchSummaryStatus::Failed(error.message),
+                Err(error) => active.request.terminal(SummaryState::Failed(error.message)),
                 Ok(summary) => {
                     let request = active.request.clone();
                     let journal = active
@@ -78,17 +196,13 @@ impl Supervisor {
                         .as_ref()
                         .map_or(&self.journal, |chat| &chat.journal);
                     match journal
-                        .call(move |store| {
-                            store.commit_branch_summary(
-                                &request,
-                                summary.as_deref(),
-                                crate::now_ms(),
-                            )
-                        })
+                        .call(move |store| request.commit(store, summary))
                         .await
                     {
-                        Ok(session) => BranchSummaryStatus::Completed(Box::new(session)),
-                        Err(error) => BranchSummaryStatus::Failed(error.to_string()),
+                        Ok(status) => status,
+                        Err(error) => active
+                            .request
+                            .terminal(SummaryState::Failed(error.to_string())),
                     }
                 }
             }
@@ -117,37 +231,63 @@ impl Supervisor {
             BranchSummaryAction::Inspect(request) => (request, false, false),
             BranchSummaryAction::Cancel(request) => (request, false, true),
         };
-        if ephemeral
-            .as_ref()
-            .is_some_and(|chat| chat.id != request.session_id)
-        {
+        self.summary(SummaryRequest::Branch(request), start, cancel, ephemeral)
+            .await
+    }
+
+    pub(super) async fn compaction(
+        &mut self,
+        action: CompactionAction,
+        ephemeral: Option<Arc<EphemeralChat>>,
+    ) -> std::result::Result<ServerResult, ProtocolError> {
+        let (request, start, cancel) = match action {
+            CompactionAction::Start(request) => (request, true, false),
+            CompactionAction::Inspect(request) => (request, false, false),
+            CompactionAction::Cancel(request) => (request, false, true),
+        };
+        self.summary(
+            SummaryRequest::Compaction(request),
+            start,
+            cancel,
+            ephemeral,
+        )
+        .await
+    }
+
+    async fn summary(
+        &mut self,
+        request: SummaryRequest,
+        start: bool,
+        cancel: bool,
+        ephemeral: Option<Arc<EphemeralChat>>,
+    ) -> std::result::Result<ServerResult, ProtocolError> {
+        let session = request.session_id();
+        let id = request.id();
+        if ephemeral.as_ref().is_some_and(|chat| chat.id != session) {
             return Err(protocol(
                 ErrorCode::InvalidRequest,
-                "session binding does not match the branch summary",
+                "session binding does not match the summary request",
             ));
         }
-        if request
-            .instructions
-            .as_ref()
-            .is_some_and(|text| text.len() > MAX_BRANCH_SUMMARY_INSTRUCTIONS_BYTES)
-        {
+        let (instructions, limit) = request.instructions();
+        if instructions.is_some_and(|text| text.len() > limit || text.contains('\0')) {
             return Err(protocol(
                 ErrorCode::InvalidRequest,
-                "branch summary instructions exceed their byte limit",
+                "summary instructions exceed their byte limit or contain a NUL",
             ));
         }
-        if let Some(active) = self.branch_summaries.active.get(&request.id) {
+        if let Some(active) = self.branch_summaries.active.get(&id) {
             if active.ephemeral.as_ref().map(|c| c.id) != ephemeral.as_ref().map(|c| c.id) {
                 return Err(protocol(
                     ErrorCode::Conflict,
-                    "branch summary command ID is already in use",
+                    "summary command ID is already in use",
                 ));
             }
             check_identity(&active.request, &request)?;
             if cancel {
                 active.cancel.cancel();
             }
-            return Ok(ServerResult::BranchSummary(BranchSummaryStatus::Running));
+            return Ok(request.terminal(SummaryState::Running));
         }
         let history = ephemeral
             .as_ref()
@@ -156,40 +296,33 @@ impl Supervisor {
             .lock()
             .expect("branch summary history")
             .iter()
-            .find(|(existing, _)| existing.id == request.id)
+            .find(|(existing, _)| existing.id() == id)
         {
             check_identity(existing, &request)?;
-            return Ok(ServerResult::BranchSummary(status.clone()));
+            return Ok(status.clone());
         }
         let journal = ephemeral
             .as_ref()
             .map_or(&self.journal, |chat| &chat.journal)
             .clone();
         let lookup = request.clone();
-        if let Some(session) = journal
-            .call(move |store| store.replay_branch_summary(&lookup))
+        if let Some(receipt) = journal
+            .call(move |store| lookup.replay(store))
             .await
             .map_err(store_error)?
         {
-            return Ok(ServerResult::BranchSummary(BranchSummaryStatus::Completed(
-                Box::new(session),
-            )));
+            return Ok(receipt);
         }
         if !start {
-            return Ok(ServerResult::BranchSummary(
-                BranchSummaryStatus::Interrupted,
-            ));
+            return Ok(request.terminal(SummaryState::Interrupted));
         }
-        if self.branch_summaries.owns_session(request.session_id)
-            || self
-                .active
-                .values()
-                .any(|run| run.session_id == request.session_id)
+        if self.branch_summaries.owns_session(session)
+            || self.active.values().any(|run| run.session_id == session)
             || self.at_active_work_limit()
         {
             return Err(protocol(
                 ErrorCode::Busy,
-                "a branch summary or the active work limit prevents starting this summary",
+                "active work prevents starting this summary",
             ));
         }
 
@@ -199,26 +332,27 @@ impl Supervisor {
             .clone();
         let private = ephemeral.is_some();
         let policy = self.config.policy;
+        let options = self.config.request_options.clone();
         let managed = self
             .config
             .managed_inference
             .as_ref()
-            .map(|engine| engine.route(request.session_id));
+            .map(|engine| engine.route(session));
         let external = self.config.provider.clone();
         let external_permit = self.admission.clone();
         let cancellation = Cancellation::new();
         let token = cancellation.clone();
         let candidate = request.clone();
         let task = self.branch_summaries.tasks.spawn(async move {
-            let prepare = load_entries(&journal, &candidate);
-            let entries = tokio::select! {
+            let source = tokio::select! {
                 biased;
-                _ = token.cancelled() => return Ok(None),
-                result = prepare => result?,
+                _ = token.cancelled() => return Err(protocol(ErrorCode::Busy, "summary cancelled")),
+                result = load_source(&journal, &candidate, &options, policy) => result?,
             };
-            if entries.nodes.is_empty() {
-                return Ok(None);
-            }
+            let source = match source {
+                SummarySource::Unchanged(result) => return Ok(result),
+                source => source,
+            };
             let (provider, permit, gate, _assignment) = match managed {
                 Some(route) => (route.provider, route.permit, Some(route.gate), Some(route.assignment)),
                 None => (external, external_permit, None, None),
@@ -226,17 +360,17 @@ impl Supervisor {
             let provider = if private { provider.without_cache_store() } else { provider };
             let _permit = tokio::select! {
                 biased;
-                _ = token.cancelled() => return Ok(None),
+                _ = token.cancelled() => return Err(protocol(ErrorCode::Busy, "summary cancelled")),
                 result = permit.acquire_owned() => result.map_err(|_| protocol(ErrorCode::Busy, "inference admission closed"))?,
             };
             let _engine = gate.map(|gate| gate.acquire()).transpose().map_err(|message| protocol(ErrorCode::Busy, message))?;
             let summarization_cancel = compaction::Cancellation::default();
             let mut summarizer = OpenAiSummarizer(&provider);
-            let summary = compaction::summarize_abandoned_branch(
-                &entries.nodes,
+            let summary = summarize_source(
+                source,
                 &blobs,
                 policy,
-                candidate.instructions.as_deref(),
+                candidate.instructions().0,
                 &mut summarizer,
                 &summarization_cancel,
             );
@@ -249,17 +383,14 @@ impl Supervisor {
                 },
                 result = &mut summary => result,
             };
-            let mut result = result.map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()))?;
-            if entries.omitted_older && let Some(summary) = &mut result {
-                summary.push_str("\n\nEarlier entries from the abandoned branch fell outside the summary window.");
-            }
-            Ok(result)
+            result.map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()))
         });
         if let Some(chat) = &ephemeral {
             chat.set_active(true);
         }
+        let running = request.terminal(SummaryState::Running);
         self.branch_summaries.active.insert(
-            request.id,
+            id,
             ActiveSummary {
                 ephemeral,
                 request,
@@ -267,21 +398,127 @@ impl Supervisor {
                 task: task.id(),
             },
         );
-        Ok(ServerResult::BranchSummary(BranchSummaryStatus::Running))
+        Ok(running)
     }
 }
 
 fn check_identity(
-    existing: &BranchSummaryRequest,
-    request: &BranchSummaryRequest,
+    existing: &SummaryRequest,
+    request: &SummaryRequest,
 ) -> std::result::Result<(), ProtocolError> {
     if existing == request {
         Ok(())
     } else {
         Err(protocol(
             ErrorCode::Conflict,
-            "branch summary command ID was used with different arguments",
+            "summary command ID was used with different arguments",
         ))
+    }
+}
+
+enum SummarySource {
+    Branch(AbandonedEntries),
+    Compaction(Box<LoadedContext>),
+    Unchanged(PreparedSummary),
+}
+
+async fn load_source(
+    journal: &JournalHandle,
+    candidate: &SummaryRequest,
+    options: &RequestOptions,
+    policy: CompactionPolicy,
+) -> std::result::Result<SummarySource, ProtocolError> {
+    Ok(match candidate {
+        SummaryRequest::Branch(request) => {
+            let entries = load_entries(journal, request).await?;
+            if entries.nodes.is_empty() {
+                SummarySource::Unchanged(PreparedSummary::Branch(None))
+            } else {
+                SummarySource::Branch(entries)
+            }
+        }
+        SummaryRequest::Compaction(request) => {
+            let lookup = request.clone();
+            let (branch, already_compacted) = journal
+                .call(move |store| store.prepare_compaction(&lookup))
+                .await
+                .map_err(store_error)?;
+            if already_compacted || branch.head.is_none() {
+                return Ok(SummarySource::Unchanged(PreparedSummary::Compaction(None)));
+            }
+            let loaded = load_context(journal, branch.id, options)
+                .await
+                .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()))?;
+            if loaded.branch != branch {
+                return Err(protocol(
+                    ErrorCode::Conflict,
+                    "branch changed before compaction",
+                ));
+            }
+            if loaded.projection.issues.is_empty()
+                && compaction::estimate_messages_for_context(
+                    &loaded.projection.messages,
+                    policy.replay_thinking,
+                )
+                .tokens
+                    <= policy.keep_recent_tokens
+            {
+                SummarySource::Unchanged(PreparedSummary::Compaction(None))
+            } else {
+                SummarySource::Compaction(Box::new(loaded))
+            }
+        }
+    })
+}
+
+async fn summarize_source(
+    source: SummarySource,
+    blobs: &BlobStore,
+    policy: CompactionPolicy,
+    instructions: Option<&str>,
+    provider: &mut OpenAiSummarizer<'_>,
+    cancellation: &compaction::Cancellation,
+) -> std::result::Result<PreparedSummary, compaction::CompactionError> {
+    match source {
+        SummarySource::Branch(entries) => {
+            let mut result = compaction::summarize_abandoned_branch(
+                &entries.nodes,
+                blobs,
+                policy,
+                instructions,
+                provider,
+                cancellation,
+            )
+            .await?;
+            if entries.omitted_older
+                && let Some(summary) = &mut result
+            {
+                summary.push_str("\n\nEarlier entries from the abandoned branch fell outside the summary window.");
+            }
+            Ok(PreparedSummary::Branch(result))
+        }
+        SummarySource::Compaction(loaded) => {
+            let Some(plan) = compaction::plan_compaction(
+                &loaded.projection,
+                loaded.branch.context_revision,
+                policy,
+                fixed_costs(&loaded.projection),
+                CompactionReason::Manual,
+            )?
+            else {
+                return Ok(PreparedSummary::Compaction(None));
+            };
+            let checkpoint = compaction::prepare_checkpoint(
+                plan.with_blob_store(blobs).with_instructions(instructions),
+                provider,
+                cancellation,
+            )
+            .await?;
+            Ok(PreparedSummary::Compaction(Some(Box::new(
+                checkpoint.into_payload(),
+            ))))
+        }
+        SummarySource::Unchanged(result) => Ok(result),
     }
 }
 

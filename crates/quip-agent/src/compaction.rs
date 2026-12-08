@@ -378,6 +378,7 @@ pub struct CompactionPlan<'a> {
     previous_summary: &'a str,
     system_checkpoint: SystemPatch,
     blob_store: Option<&'a BlobStore>,
+    instructions: Option<&'a str>,
 }
 
 impl<'a> CompactionPlan<'a> {
@@ -391,6 +392,11 @@ impl<'a> CompactionPlan<'a> {
     /// messages and later chunks are not opened while constructing the plan.
     pub fn with_blob_store(mut self, blobs: &'a BlobStore) -> Self {
         self.blob_store = Some(blobs);
+        self
+    }
+
+    pub fn with_instructions(mut self, instructions: Option<&'a str>) -> Self {
+        self.instructions = instructions.filter(|text| !text.trim().is_empty());
         self
     }
 }
@@ -589,6 +595,7 @@ pub fn plan_compaction<'a>(
         previous_summary,
         system_checkpoint: projection.system.checkpoint(),
         blob_store: None,
+        instructions: None,
     }))
 }
 
@@ -695,7 +702,7 @@ pub async fn prepare_checkpoint_with_progress<P: SummaryProvider>(
         SummaryOptions {
             policy: plan.policy,
             system_prompt: SUMMARY_SYSTEM,
-            focus: None,
+            focus: plan.instructions,
             previous: plan.previous_summary,
             maximum_tokens: plan.maximum_summary_tokens,
         },

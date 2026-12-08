@@ -8,6 +8,7 @@ mod agents;
 mod blobs;
 mod branch_summary;
 mod commands;
+mod compact;
 mod ephemeral;
 mod error;
 mod goals;

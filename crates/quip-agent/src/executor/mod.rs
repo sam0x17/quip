@@ -19,7 +19,9 @@ pub use coordinated::{
     AgentFollowUpArgs, AgentListArgs, AgentTargetArgs, CoordinatedCall, CoordinatedFuture,
     CoordinatedResult, CoordinatedTools,
 };
-use model::{fixed_costs, has_partial, is_capacity};
+pub use journal::load_context;
+pub use model::fixed_costs;
+use model::{has_partial, is_capacity};
 use preview::Progress;
 pub use preview::{
     MAX_PREVIEW_TOOLS, PREVIEW_ARGUMENT_BYTES, PREVIEW_TEXT_BYTES, PREVIEW_THINKING_BYTES,
@@ -136,9 +138,9 @@ pub struct Executor {
     pub coordinated: Option<Arc<dyn CoordinatedTools>>,
 }
 
-struct LoadedContext {
-    branch: Branch,
-    projection: NativeProjection,
+pub struct LoadedContext {
+    pub branch: Branch,
+    pub projection: NativeProjection,
     initialized: bool,
 }
 
