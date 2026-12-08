@@ -5,6 +5,7 @@ use std::{io::IsTerminal, path::PathBuf, sync::Arc};
 
 mod asset_download;
 mod daemon_cli;
+mod goal_cli;
 mod migration_cli;
 mod model_cli;
 mod print;
@@ -108,6 +109,8 @@ enum Action {
         #[command(subcommand)]
         command: SessionAction,
     },
+    /// Manage persistent goals in a session.
+    Goal(goal_cli::GoalArgs),
     /// Inspect or control daemon-owned turns.
     Run {
         #[command(subcommand)]
@@ -274,6 +277,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         Action::Daemon { command } => daemon_cli::run(paths, command).await?,
         Action::Settings { command } => settings_cli::run(paths, command).await?,
         Action::Update(options) => update_cli::run(paths, options).await?,
+        Action::Goal(options) => goal_cli::run(paths, options).await?,
         Action::Migration { command } => migration_cli::run(paths, command)?,
         Action::Path => println!(
             "{}",
@@ -298,6 +302,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 Action::Daemon { .. }
                 | Action::Settings { .. }
                 | Action::Update(_)
+                | Action::Goal(_)
                 | Action::Migration { .. }
                 | Action::Model { .. }
                 | Action::Path
