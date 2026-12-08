@@ -1,5 +1,6 @@
 //! Daemon-owned turn supervision. Clients only submit work and observe records.
 
+mod branch_summary;
 pub(crate) mod goals;
 
 use crate::{
@@ -138,11 +139,14 @@ pub(crate) struct Supervisor {
     active: HashMap<RunId, ActiveRun>,
     goal_wake_at: Option<TimestampMs>,
     tasks: JoinSet<(RunLease, std::result::Result<(), String>)>,
+    branch_summaries: branch_summary::BranchSummaries,
     pub(crate) previews: LivePreviews,
 }
 
-pub(crate) type TaskCompletion =
-    std::result::Result<(RunLease, std::result::Result<(), String>), JoinError>;
+pub(crate) enum TaskCompletion {
+    Turn(std::result::Result<(RunLease, std::result::Result<(), String>), JoinError>),
+    BranchSummary(branch_summary::SummaryCompletion),
+}
 
 impl Supervisor {
     pub fn new(
@@ -170,16 +174,21 @@ impl Supervisor {
             active: HashMap::new(),
             goal_wake_at: None,
             tasks: JoinSet::new(),
+            branch_summaries: branch_summary::BranchSummaries::default(),
             previews: LivePreviews::default(),
         })
     }
 
     pub fn has_tasks(&self) -> bool {
-        !self.tasks.is_empty()
+        !self.tasks.is_empty() || !self.branch_summaries.tasks.is_empty()
     }
 
     pub fn has_owners(&self) -> bool {
         !self.active.is_empty() || self.has_tasks()
+    }
+
+    fn at_active_work_limit(&self) -> bool {
+        self.active.len() + self.branch_summaries.len() >= self.config.max_active_runs
     }
 
     pub fn has_browsers(&self) -> bool {
@@ -196,13 +205,25 @@ impl Supervisor {
         for active in self.active.values() {
             active.cancellation.cancel();
         }
+        self.branch_summaries.cancel_all();
     }
 
     pub async fn next_completion(&mut self) -> Option<TaskCompletion> {
-        self.tasks.join_next().await
+        tokio::select! {
+            result = self.tasks.join_next(), if !self.tasks.is_empty() => result.map(TaskCompletion::Turn),
+            result = self.branch_summaries.tasks.join_next_with_id(), if !self.branch_summaries.tasks.is_empty() => result.map(TaskCompletion::BranchSummary),
+            else => None,
+        }
     }
 
     pub async fn finished(&mut self, result: TaskCompletion) -> Result<()> {
+        let result = match result {
+            TaskCompletion::Turn(result) => result,
+            TaskCompletion::BranchSummary(result) => {
+                self.finish_branch_summary(result).await;
+                return Ok(());
+            }
+        };
         let (lease, failure) = match result {
             Ok((lease, result)) => (Some(lease), result.err()),
             Err(error) => (
@@ -267,6 +288,7 @@ impl Supervisor {
             ClientAction::ResumeTurn(request) => self.start(*request, true).await,
             ClientAction::CancelTurn(request) => self.cancel(*request).await,
             ClientAction::GoalCommand(request) => self.control_goal(*request).await,
+            ClientAction::BranchSummary(action) => self.branch_summary(*action).await,
             _ => Err(protocol(
                 ErrorCode::InvalidRequest,
                 "unsupported execution control",
@@ -299,7 +321,7 @@ impl Supervisor {
         {
             return Ok(ServerResult::Command(Box::new(outcome)));
         }
-        if self.active.len() >= self.config.max_active_runs {
+        if self.at_active_work_limit() {
             return Err(protocol(
                 ErrorCode::Busy,
                 "active-run limit reached; retry the same command ID",
@@ -324,6 +346,12 @@ impl Supervisor {
             }
             _ => unreachable!("validated execution command"),
         };
+        if self.branch_summaries.owns_session(session_id) {
+            return Err(protocol(
+                ErrorCode::Conflict,
+                "wait for this chat's branch summary before starting a turn",
+            ));
+        }
         // Validate the execution environment before durably accepting the prompt.
         let session = self
             .journal
@@ -550,9 +578,7 @@ impl Supervisor {
                 .reply
                 .send(Err(protocol(ErrorCode::Busy, "daemon is shutting down")));
         }
-        for active in self.active.values() {
-            active.cancellation.cancel();
-        }
+        self.cancel_all();
         let mut failure = None;
         while let Some(result) = self.next_completion().await {
             if let Err(error) = self.finished(result).await {
