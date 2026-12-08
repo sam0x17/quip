@@ -39,13 +39,21 @@ pub(crate) fn render_markdown(
     options: MarkdownOptions,
 ) -> Vec<Line<'static>> {
     let source = safe_text(text);
+    if source.trim().is_empty() {
+        return Vec::new();
+    }
     let width = usize::from(width.max(1));
     let renderer = Renderer {
         source: &source,
         options,
+        escapes: if options.preserve_source_markers {
+            escape_offsets(&source)
+        } else {
+            Vec::new()
+        },
     };
     let mut lines = match parse(&source) {
-        Some(nodes) => renderer.blocks(&nodes, width, style, 0..source.len(), true),
+        Some(nodes) => renderer.blocks(&nodes, width, style, true),
         None => wrap(vec![Span::styled(source, style)], width),
     };
     if lines.is_empty() {
@@ -96,22 +104,18 @@ fn parse(source: &str) -> Option<Vec<Node<'_>>> {
 struct Renderer<'a> {
     source: &'a str,
     options: MarkdownOptions,
+    escapes: Vec<usize>,
 }
 
 type Cells = Vec<Span<'static>>;
 type Rows = Vec<Line<'static>>;
 
 impl Renderer<'_> {
-    fn blocks(
-        &self,
-        nodes: &[Node<'_>],
-        width: usize,
-        style: Style,
-        bounds: Range<usize>,
-        outer: bool,
-    ) -> Rows {
+    fn blocks(&self, nodes: &[Node<'_>], width: usize, style: Style, outer: bool) -> Rows {
         let mut lines = Vec::new();
         let mut previous = None;
+        let mut trailing_comment = false;
+        let mut leading_comment = false;
         let mut index = 0;
         while index < nodes.len() && lines.len() < MAX_ROWS {
             let first = &nodes[index];
@@ -127,8 +131,11 @@ impl Renderer<'_> {
                 wrap(self.inline(&nodes[start..index], style), width)
             };
             if next.is_empty() {
+                leading_comment |= previous.is_none();
+                trailing_comment = true;
                 continue;
             }
+            trailing_comment = false;
             if let Some(prev) = previous {
                 let prev: &Node<'_> = prev;
                 let blank = self.blank_between(prev.range.end, first.range.start);
@@ -138,7 +145,7 @@ impl Renderer<'_> {
                 if blank || spaced {
                     lines.push(Line::default());
                 }
-            } else if outer && self.source[..first.range.start].contains('\n') {
+            } else if outer && !leading_comment && self.source[..first.range.start].contains('\n') {
                 lines.push(Line::default());
             }
             next.truncate(MAX_ROWS - lines.len());
@@ -147,7 +154,8 @@ impl Renderer<'_> {
         }
         if outer
             && lines.len() < MAX_ROWS
-            && previous.is_some_and(|last| self.blank_between(last.range.end, bounds.end))
+            && !trailing_comment
+            && previous.is_some_and(|last| self.blank_between(last.range.end, self.source.len()))
         {
             lines.push(Line::default());
         }
@@ -194,10 +202,9 @@ impl Renderer<'_> {
             Event::Start(Tag::BlockQuote(_)) => {
                 let quote = style.fg(MUTED).add_modifier(Modifier::ITALIC);
                 if width < 3 {
-                    return self.blocks(&node.children, width, quote, node.range.clone(), false);
+                    return self.blocks(&node.children, width, quote, false);
                 }
-                let mut lines =
-                    self.blocks(&node.children, width - 2, quote, node.range.clone(), false);
+                let mut lines = self.blocks(&node.children, width - 2, quote, false);
                 for line in &mut lines {
                     let border = if line.spans.is_empty() { "│" } else { "│ " };
                     line.spans.insert(0, Span::styled(border, style.fg(MUTED)));
@@ -253,9 +260,7 @@ impl Renderer<'_> {
                 }
                 Event::Text(_) => {
                     // Offset events skip the backslash in escaped punctuation and keep an entity's raw range.
-                    if self.options.preserve_source_markers
-                        && escaped(self.source, node.range.start)
-                    {
+                    if self.escapes.binary_search(&node.range.start).is_ok() {
                         push(cells, "\\", style);
                     }
                     let text = if *drop_space {
@@ -288,16 +293,26 @@ impl Renderer<'_> {
             }
         }
         let language = match kind {
-            CodeBlockKind::Fenced(info) => {
+            CodeBlockKind::Fenced(_) => {
+                let raw = self.source[node.range.clone()]
+                    .lines()
+                    .next()
+                    .unwrap_or_default();
+                let opening = raw.trim_start();
+                let marker = opening.bytes().next().unwrap_or(b'`');
+                let marker_len = opening.bytes().take_while(|&byte| byte == marker).count();
                 if node.range.end == self.source.len()
+                    && !self.source.ends_with('\n')
                     && let Some(tail) = content.trim_end_matches('\n').rsplit('\n').next()
-                    && is_partial_fence(tail, self.source, node.range.start)
+                    && !tail.is_empty()
+                    && tail.len() < marker_len
+                    && tail.bytes().all(|byte| byte == marker)
                 {
                     content.truncate(content.trim_end_matches('\n').len() - tail.len());
                 }
-                info.as_ref()
+                unescape_punctuation(opening[marker_len..].trim())
             }
-            CodeBlockKind::Indented => "",
+            CodeBlockKind::Indented => String::new(),
         };
         let border = style.fg(MUTED);
         let mut lines = wrap(vec![Span::styled(format!("```{language}"), border)], width);
@@ -372,13 +387,8 @@ impl Renderer<'_> {
                     pending = false;
                     self.list(&item.children[next_list], width, style, depth + 1)
                 } else {
-                    let mut body = self.blocks(
-                        &item.children[from..next_list],
-                        item_width,
-                        style,
-                        item.range.clone(),
-                        false,
-                    );
+                    let mut body =
+                        self.blocks(&item.children[from..next_list], item_width, style, false);
                     from = next_list;
                     for line in &mut body {
                         let lead = if pending {
@@ -425,14 +435,32 @@ fn wants_spacing(node: &Node<'_>) -> bool {
     is_block(node) && !matches!(node.event, Event::Start(Tag::List(_) | Tag::HtmlBlock))
 }
 
-fn escaped(source: &str, start: usize) -> bool {
-    source.as_bytes()[..start]
-        .iter()
-        .rev()
-        .take_while(|&&byte| byte == b'\\')
-        .count()
-        % 2
-        == 1
+fn escape_offsets(source: &str) -> Vec<usize> {
+    let mut chars = source.char_indices();
+    let mut offsets = Vec::new();
+    while let Some((_, ch)) = chars.next() {
+        if ch == '\\'
+            && let Some((offset, next)) = chars.clone().next()
+            && next.is_ascii_punctuation()
+        {
+            offsets.push(offset);
+            chars.next();
+        }
+    }
+    offsets
+}
+
+fn unescape_punctuation(source: &str) -> String {
+    let mut chars = source.chars().peekable();
+    let mut text = String::new();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && chars.peek().is_some_and(char::is_ascii_punctuation) {
+            text.extend(chars.next());
+        } else {
+            text.push(ch);
+        }
+    }
+    text
 }
 
 fn strip_comments(text: &str) -> String {
@@ -447,16 +475,6 @@ fn strip_comments(text: &str) -> String {
     }
     output.push_str(rest);
     output
-}
-
-fn is_partial_fence(tail: &str, source: &str, start: usize) -> bool {
-    let Some(fence) = source[start..].trim_start().chars().next() else {
-        return false;
-    };
-    let tail = tail.trim();
-    matches!(fence, '`' | '~')
-        && (1..=2).contains(&tail.len())
-        && tail.chars().all(|ch| ch == fence)
 }
 
 fn source_list_marker(raw: &str, ordered: bool) -> Option<&str> {
@@ -891,6 +909,26 @@ mod tests {
                 "last"
             ]
         );
+        let literal_language = "A\n\n```&#27;\nokay\n```";
+        assert_eq!(
+            plain(literal_language, 40, MarkdownOptions::default()),
+            ["A", "", "```&#27;", "  okay", "```"]
+        );
+        let longer_fence = "````rust\nfn a() {}\n```";
+        assert_eq!(
+            plain(longer_fence, 40, MarkdownOptions::default()),
+            ["```rust", "  fn a() {}", "```"]
+        );
+        let terminated_short_line = "```rust\nfn a() {}\n``\n";
+        assert_eq!(
+            plain(terminated_short_line, 40, MarkdownOptions::default()),
+            ["```rust", "  fn a() {}", "  ``", "```"]
+        );
+        let nested_fence = "> ```rust\n> fn a() {}\n> ``";
+        assert_eq!(
+            plain(nested_fence, 40, MarkdownOptions::default()),
+            ["│ ```rust", "│   fn a() {}", "│ ```"]
+        );
         let partial = "Here\n\n```rust\nfn main() {}\n``";
         assert_eq!(
             plain(partial, 40, MarkdownOptions::default()),
@@ -957,6 +995,9 @@ mod tests {
                 "A &amp; B"
             ]
         );
+        assert_eq!(plain("<!-- hi -->\n\nA", 25, options), ["A"]);
+        assert_eq!(plain("A\n\n<!-- hi -->", 25, options), ["A"]);
+        assert!(plain("   ", 25, options).is_empty());
         let html = "Hello <b>literal</b> and <span>example</span>\n\n<https://example.invalid>\n\n<script>\nhere\n</script>";
         assert_eq!(
             plain(html, 80, options),
