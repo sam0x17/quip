@@ -542,6 +542,7 @@ fn preview(node: &ConversationNode) -> Entry {
                 builder.content(content, Kind::Plain, Color::White, false);
             }
         }
+        NodePayload::ImportedMetadata(_) => {}
         NodePayload::ImportedOpaque { source_format, .. } => builder.section(
             "Imported entry",
             &format!(

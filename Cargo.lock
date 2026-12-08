@@ -1822,8 +1822,10 @@ dependencies = [
 name = "strapon-agent"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "base64 0.22.1",
  "serde",
  "serde_json",
+ "sha2",
  "strapon-models",
  "strapon-store",
  "strapon-tools",

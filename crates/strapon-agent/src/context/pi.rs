@@ -5,11 +5,17 @@
 //! make the import read-only. No filesystem access, ID rewriting, environment
 //! binding, attachment decoding, or database transaction happens here.
 
+#[path = "pi_convert.rs"]
+mod convert;
 #[path = "pi_projection.rs"]
 mod projection;
 #[path = "pi_replay.rs"]
 mod replay;
 
+pub use convert::{
+    PI_CONVERTER_VERSION, PiConversionError, PiConversionOptions, PreparedPiEntry,
+    PreparedPiImport, prepare_pi_import,
+};
 pub use projection::{PiContext, PiModel, PiProjection, PiSourceContribution};
 
 use super::{IssueKind, ProjectionError, ProjectionIssue};

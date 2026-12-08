@@ -118,6 +118,33 @@ pub struct SystemPatch {
     pub tools_removed: Vec<String>,
 }
 
+/// Context-neutral history retained when converting another session format.
+/// The exact original record stays with the import's source provenance.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum ImportedMetadata {
+    Model {
+        provider: String,
+        model: String,
+    },
+    Reasoning {
+        level: String,
+    },
+    Name {
+        name: Option<String>,
+    },
+    Label {
+        target: NodeId,
+        label: Option<String>,
+    },
+    Usage(TokenUsage),
+    Custom {
+        kind: String,
+    },
+    ExcludedShell,
+    EmptyBranchSummary,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum NodePayload {
@@ -154,6 +181,7 @@ pub enum NodePayload {
         content: Vec<ContentBlock>,
         display: bool,
     },
+    ImportedMetadata(ImportedMetadata),
     /// Unknown imported entries are preserved; the importer decides if execution is safe.
     ImportedOpaque {
         source_format: String,
