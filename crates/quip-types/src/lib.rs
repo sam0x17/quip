@@ -4,6 +4,7 @@
 //! the private environment store may cross the journal/client boundary.
 
 mod command;
+mod goal;
 mod ids;
 mod journal;
 mod lifecycle;
@@ -12,6 +13,7 @@ mod message;
 mod protocol;
 
 pub use command::*;
+pub use goal::*;
 pub use ids::*;
 pub use journal::*;
 pub use lifecycle::*;

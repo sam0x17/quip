@@ -365,6 +365,7 @@ fn apply_with_waiting(
                 ));
             }
             let chat = writable_session(c, run.session_id)?;
+            goals::require_settled_attempt(c, run.session_id)?;
             if chat.active_branch != run.branch_id {
                 return Err(StoreError::Conflict(
                     "select the run's branch before resuming it".into(),
@@ -701,6 +702,7 @@ fn begin_run(
     if live_run(c, session_id)?.is_some() {
         return Err(StoreError::Busy("session already has a live run".into()));
     }
+    goals::require_settled_attempt(c, session_id)?;
     if session_has_unknown(c, session_id)? {
         return Err(StoreError::Conflict(
             "reconcile unknown tool outcomes before starting another run".into(),
@@ -960,7 +962,7 @@ pub(super) fn has_unknown(c: &Connection, id: RunId) -> Result<bool> {
         |r| r.get(0),
     )?)
 }
-fn session_has_unknown(c: &Connection, id: SessionId) -> Result<bool> {
+pub(super) fn session_has_unknown(c: &Connection, id: SessionId) -> Result<bool> {
     Ok(c.query_row(
         "SELECT EXISTS(SELECT 1 FROM tools WHERE session_id = ?1 AND state = 'outcome_unknown')",
         [id.to_string()],

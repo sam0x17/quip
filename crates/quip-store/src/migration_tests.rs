@@ -1,9 +1,14 @@
-use crate::{Store, StoreError, schema};
-use quip_types::{BranchId, Command, CommandRequest, SessionId};
+use crate::{
+    BlobStore, GOAL_STATE_MEDIA_TYPE, PiImportRequest, PreparedImport, Store, StoreError, schema,
+};
+use quip_types::{
+    BlobRef, BranchId, Command, CommandId, CommandRequest, GoalCheckpoint, GoalId, GoalSlot,
+    GoalStatusKind, SessionId,
+};
 use rusqlite::Connection;
 use std::{
     fs,
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -138,6 +143,140 @@ fn a_new_journal_uses_the_current_schema_without_producing_a_backup() {
     assert!(backups(directory.path()).is_empty());
     schema::initialize_with_migrations(&mut database, Some(&path), &[V2]).unwrap();
     assert!(backups(directory.path()).is_empty());
+}
+
+#[test]
+fn goal_schema_upgrade_retains_existing_pi_records_and_receipts() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("journal.sqlite3");
+    let mut connection = Connection::open(&path).unwrap();
+    schema::initialize_with_migrations(
+        &mut connection,
+        Some(&path),
+        &[include_str!("pi_import/schema.sql")],
+    )
+    .unwrap();
+    assert_eq!(version(&connection), 2);
+    let mut original = Store {
+        connection,
+        path: Some(path.clone()),
+    };
+    let (session, request) = create_session();
+    let receipt = original.execute(&request, 1).unwrap();
+    let source_identity = "qwen-pi:goal-migration-fixture";
+    let pi_request = PiImportRequest {
+        command_id: CommandId::new(),
+        expected_revision: None,
+        cwd_override: None,
+    };
+    let prepared = || PreparedImport {
+        source_identity: source_identity.into(),
+        format_version: 3,
+        converter_version: 1,
+        source: BlobRef {
+            sha256: "ab".repeat(32),
+            byte_length: 64,
+            media_type: "application/x-ndjson".into(),
+        },
+        original_session_id: "pi-fixture".into(),
+        name: Some("Imported before goals".into()),
+        source_cwd: Some("/tmp".into()),
+        parent_session: None,
+        created_at: Some(2),
+        entries: Vec::new(),
+        reopened_head: None,
+        heads: Vec::new(),
+        issue_counts: Default::default(),
+        read_only: false,
+    };
+    let pi_receipt = original.import_pi(&pi_request, prepared(), 2).unwrap();
+    let cursor = original.last_event_sequence().unwrap();
+    drop(original);
+
+    let mut migrated = Store::open(&path).unwrap();
+    assert_eq!(version(&migrated.connection), 2);
+    assert!(backups(directory.path()).is_empty());
+    assert_eq!(migrated.last_event_sequence().unwrap(), cursor);
+    assert_eq!(migrated.replay_command(&request).unwrap(), Some(receipt));
+    let replayed = migrated.import_pi(&pi_request, prepared(), 3).unwrap();
+    assert!(!replayed.applied);
+    assert_eq!(replayed.revision, pi_receipt.revision);
+    assert!(migrated.active_goal(session).unwrap().is_none());
+    assert!(migrated.active_goals(None, 10).unwrap().is_empty());
+    assert!(migrated.goal_attempts(None, 10).unwrap().is_empty());
+
+    let (blobs, checkpoint) = goal_fixture(directory.path());
+    let goal = GoalId::new();
+    migrated
+        .execute_goal_operation(&blobs, CommandId::new(), &"create goal", 4, |tx| {
+            tx.create_goal(goal, session, GoalSlot::Active, checkpoint)?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(version(&migrated.connection), 3);
+    assert_eq!(migrated.last_event_sequence().unwrap(), cursor + 1);
+    assert_eq!(migrated.active_goal(session).unwrap().unwrap().id, goal);
+    assert_eq!(
+        migrated.latest_pi_import(source_identity).unwrap(),
+        Some(pi_receipt.revision.clone()),
+    );
+
+    let backup = backups(directory.path());
+    assert_eq!(backup.len(), 1);
+    let backup = schema::read_only(&backup[0]).unwrap();
+    assert_eq!(version(&backup), 2);
+    assert!(!table_exists(&backup, "goal_heads"));
+    let backup = Store {
+        connection: backup,
+        path: None,
+    };
+    assert_eq!(backup.last_event_sequence().unwrap(), cursor);
+    assert_eq!(
+        backup.latest_pi_import(source_identity).unwrap(),
+        Some(pi_receipt.revision),
+    );
+}
+
+#[test]
+fn first_goal_that_rolls_back_does_not_activate_schema_three() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("journal.sqlite3");
+    let mut store = Store::open(&path).unwrap();
+    let (session, request) = create_session();
+    store.execute(&request, 1).unwrap();
+    let before = store.last_event_sequence().unwrap();
+    let (blobs, checkpoint) = goal_fixture(directory.path());
+    let goal = GoalId::new();
+    let attempt = store.execute_goal_operation(&blobs, CommandId::new(), &"aborted", 2, |tx| {
+        tx.create_goal(goal, session, GoalSlot::Active, checkpoint)?;
+        Err(StoreError::Invalid("abort after first goal insert".into()))
+    });
+    assert!(matches!(attempt, Err(StoreError::Invalid(_))));
+    drop(store);
+
+    let reopened = Store::open(&path).unwrap();
+    assert_eq!(version(&reopened.connection), 1);
+    assert_eq!(reopened.last_event_sequence().unwrap(), before);
+    assert!(reopened.active_goal(session).unwrap().is_none());
+    assert!(!table_exists(&reopened.connection, "goal_heads"));
+    assert!(!table_exists(&reopened.connection, "pi_import_sources"));
+    assert_eq!(backups(directory.path()).len(), 1);
+}
+
+fn goal_fixture(directory: &Path) -> (BlobStore, GoalCheckpoint) {
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let blobs = BlobStore::open(directory.join("blobs")).unwrap();
+    let state = blobs
+        .put(b"{}".as_slice(), GOAL_STATE_MEDIA_TYPE, 2)
+        .unwrap();
+    let checkpoint = GoalCheckpoint {
+        controller_revision: 1,
+        status: GoalStatusKind::Running,
+        wake_at: Some(4),
+        attempt: None,
+        state,
+    };
+    (blobs, checkpoint)
 }
 
 fn open_v1(path: &Path) -> Store {

@@ -1,0 +1,645 @@
+//! Goal checkpoints and their corresponding run and mailbox mutations commit
+//! together. The controller and its authorization live in the runtime.
+
+mod queries;
+
+use crate::*;
+use queries::{active_goal, get_goal, next_queued_goal};
+
+pub const GOAL_STATE_MEDIA_TYPE: &str = "application/vnd.quip.goal-state+json";
+pub const GOAL_EVENT_MEDIA_TYPE: &str = "application/vnd.quip.goal-event+json";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GoalOperationExecution {
+    pub outcome: GoalOperationOutcome,
+    pub disposition: CommandDisposition,
+}
+
+pub struct GoalTransaction<'a> {
+    connection: &'a rusqlite::Transaction<'a>,
+    path: Option<&'a Path>,
+    blobs: &'a BlobStore,
+    now: TimestampMs,
+    unclaimed: Vec<RunLease>,
+    wrote_goal: bool,
+    failed: bool,
+}
+
+impl Store {
+    /// Apply an authenticated request, with its original canonical intent.
+    /// The callback reads current state under the write reservation and may
+    /// advance more than one goal (for example, cancel then promote).
+    ///
+    /// A historical receipt never calls the callback or authorizes dispatch.
+    /// A failed mutation poisons the transaction even if the callback catches
+    /// the error. Unreferenced prepared blobs may remain after an abort.
+    pub fn execute_goal_operation(
+        &mut self,
+        blobs: &BlobStore,
+        id: CommandId,
+        intent: &impl Serialize,
+        now: TimestampMs,
+        action: impl FnOnce(&mut GoalTransaction<'_>) -> Result<()>,
+    ) -> Result<GoalOperationExecution> {
+        let hash = intent_hash(intent)?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(outcome) = goal_receipt(&tx, id, &hash)? {
+            return Ok(GoalOperationExecution {
+                outcome,
+                disposition: CommandDisposition::Replayed,
+            });
+        }
+        sql_integer(now)?;
+        let before = last_sequence(&tx)?;
+        let mut goal_tx = GoalTransaction {
+            connection: &tx,
+            path: self.path.as_deref(),
+            blobs,
+            now,
+            unclaimed: Vec::new(),
+            wrote_goal: false,
+            failed: false,
+        };
+        action(&mut goal_tx)?;
+        if goal_tx.failed || !goal_tx.wrote_goal || !goal_tx.unclaimed.is_empty() {
+            return Err(StoreError::Invalid(
+                "goal operation must commit its goal changes together with every acquired run lease".into(),
+            ));
+        }
+        let outcome = GoalOperationOutcome {
+            command_id: id,
+            first_event: increment(before)?,
+            last_event: last_sequence(&tx)?,
+        };
+        tx.execute(
+            "INSERT INTO goal_operation_receipts(id, request_hash, first_event, last_event)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                id.to_string(),
+                hash,
+                sql_integer(outcome.first_event)?,
+                sql_integer(outcome.last_event)?
+            ],
+        )?;
+        tx.commit()?;
+        Ok(GoalOperationExecution {
+            outcome,
+            disposition: CommandDisposition::Applied,
+        })
+    }
+
+    /// Inspect a receipt before admission checks. Only execution can return
+    /// a newly applied disposition.
+    pub fn replay_goal_operation(
+        &self,
+        id: CommandId,
+        intent: &impl Serialize,
+    ) -> Result<Option<GoalOperationOutcome>> {
+        goal_receipt(&self.connection, id, &intent_hash(intent)?)
+    }
+}
+
+impl GoalTransaction<'_> {
+    pub fn get_goal(&self, id: GoalId) -> Result<GoalRecord> {
+        get_goal(self.connection, id)
+    }
+
+    pub fn active_goal(&self, session_id: SessionId) -> Result<Option<GoalRecord>> {
+        active_goal(self.connection, session_id)
+    }
+
+    pub fn next_queued_goal(&self, session_id: SessionId) -> Result<Option<GoalRecord>> {
+        next_queued_goal(self.connection, session_id)
+    }
+
+    pub fn get_session(&self, id: SessionId) -> Result<Session> {
+        session(self.connection, id)
+    }
+
+    pub fn get_branch(&self, id: BranchId) -> Result<Branch> {
+        branch(self.connection, id)
+    }
+
+    pub fn get_run(&self, id: RunId) -> Result<Run> {
+        run(self.connection, id)
+    }
+
+    pub fn get_tool(&self, id: ToolInvocationId) -> Result<ToolInvocation> {
+        tool(self.connection, id)
+    }
+
+    pub fn list_run_tools(
+        &self,
+        run_id: RunId,
+        after: Option<ToolInvocationId>,
+        limit: u32,
+    ) -> Result<Vec<ToolInvocation>> {
+        list_run_tools(self.connection, run_id, after, limit)
+    }
+
+    pub fn read_mail(
+        &self,
+        id: SessionId,
+        after: MailSequence,
+        limit: u32,
+    ) -> Result<Vec<MailItem>> {
+        read_mail(self.connection, id, after, limit)
+    }
+
+    pub fn mailbox_cursor(&self, id: SessionId) -> Result<MailboxCursor> {
+        mailbox(self.connection, id)
+    }
+
+    pub fn session_has_unknown_tool_effects(&self, id: SessionId) -> Result<bool> {
+        commands::session_has_unknown(self.connection, id)
+    }
+
+    pub fn replay_command(&self, request: &CommandRequest) -> Result<Option<CommandOutcome>> {
+        command_receipt(self.connection, request.id, &request_hash(request)?)
+    }
+
+    /// Confirm that this receipt names the exact user reconciliation of the
+    /// given invocation. A normal tool settlement is insufficient.
+    pub fn has_reconciliation(&self, id: CommandId, invocation: ToolInvocationId) -> Result<bool> {
+        let tool = self.get_tool(invocation)?;
+        let Some(outcome) = tool.outcome.filter(|_| tool.state == ToolState::Settled) else {
+            return Ok(false);
+        };
+        let request = CommandRequest {
+            id,
+            command: Command::ReconcileTool {
+                id: invocation,
+                outcome,
+            },
+        };
+        match self.replay_command(&request) {
+            Ok(receipt) => Ok(receipt.is_some()),
+            Err(StoreError::Conflict(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Related commands have their normal receipts. Any newly applied run
+    /// acquisition must become a goal attempt before this transaction commits.
+    pub fn execute_command(&mut self, request: &CommandRequest) -> Result<CommandExecution> {
+        let result = request_hash(request)
+            .and_then(|hash| execute_command(self.connection, request, &hash, self.now));
+        self.failed |= result.is_err();
+        let execution = result?;
+        if execution.disposition == CommandDisposition::Applied
+            && matches!(
+                request.command,
+                Command::BeginRun { .. } | Command::BeginTurn { .. } | Command::ResumeRun { .. }
+            )
+            && let CommandResult::Run(run) = &execution.outcome.result
+        {
+            self.unclaimed.push(run.lease());
+        }
+        Ok(execution)
+    }
+
+    /// Create revision one in a session's active slot or explicit queue.
+    pub fn create_goal(
+        &mut self,
+        id: GoalId,
+        session_id: SessionId,
+        slot: GoalSlot,
+        checkpoint: GoalCheckpoint,
+    ) -> Result<GoalRecord> {
+        let result = self.create(id, session_id, slot, checkpoint);
+        self.failed |= result.is_err();
+        result
+    }
+
+    /// Record a controller transition. A terminal goal releases its active
+    /// slot only after any attached attempt has settled.
+    pub fn checkpoint_goal(
+        &mut self,
+        id: GoalId,
+        expected: Revision,
+        checkpoint: GoalCheckpoint,
+        detail: BlobRef,
+    ) -> Result<GoalRecord> {
+        let result = self.checkpoint(id, expected, checkpoint, detail, false);
+        self.failed |= result.is_err();
+        result
+    }
+
+    /// A user-authorized reopen restores a completed goal to the active slot.
+    pub fn reopen_goal(
+        &mut self,
+        id: GoalId,
+        expected: Revision,
+        checkpoint: GoalCheckpoint,
+        detail: BlobRef,
+    ) -> Result<GoalRecord> {
+        let result = self.checkpoint(id, expected, checkpoint, detail, true);
+        self.failed |= result.is_err();
+        result
+    }
+
+    /// Move the oldest queued goal into a vacant active slot without changing
+    /// the goal controller's revision or reconstructing its state.
+    pub fn promote_goal(
+        &mut self,
+        id: GoalId,
+        expected: Revision,
+        wake_at: Option<TimestampMs>,
+    ) -> Result<GoalRecord> {
+        let result = self.promote(id, expected, wake_at);
+        self.failed |= result.is_err();
+        result
+    }
+
+    fn create(
+        &mut self,
+        id: GoalId,
+        session_id: SessionId,
+        slot: GoalSlot,
+        checkpoint: GoalCheckpoint,
+    ) -> Result<GoalRecord> {
+        let chat = session(self.connection, session_id)?;
+        if chat.archived {
+            return Err(StoreError::Conflict("session is archived".into()));
+        }
+        if slot == GoalSlot::History
+            || checkpoint.controller_revision != 1
+            || checkpoint.attempt.is_some()
+            || checkpoint.status.is_terminal()
+        {
+            return Err(StoreError::Invalid(
+                "invalid initial goal checkpoint".into(),
+            ));
+        }
+        validate_checkpoint(slot, &checkpoint)?;
+        verify_blob(self.blobs, &checkpoint.state, GOAL_STATE_MEDIA_TYPE)?;
+        if !schema_available(self.connection)? {
+            schema::activate_goals(self.connection, self.path)?;
+        }
+        if self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM goal_heads WHERE id = ?1)",
+            [id.to_string()],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Err(StoreError::Conflict(
+                "goal identifier already exists".into(),
+            ));
+        }
+        require_slot(self.connection, session_id, id, slot)?;
+        let queue_order = if slot == GoalSlot::Queued {
+            Some(increment(last_sequence(self.connection)?)?)
+        } else {
+            None
+        };
+        let goal = GoalRecord {
+            id,
+            session_id,
+            revision: 1,
+            slot,
+            queue_order,
+            checkpoint,
+        };
+        self.publish(goal, GoalRevisionKind::Created, None, None)
+    }
+
+    fn checkpoint(
+        &mut self,
+        id: GoalId,
+        expected: Revision,
+        checkpoint: GoalCheckpoint,
+        detail: BlobRef,
+        reopen: bool,
+    ) -> Result<GoalRecord> {
+        let previous = get_goal(self.connection, id)?;
+        check_revision(previous.revision, expected)?;
+        check_revision(
+            checkpoint.controller_revision,
+            increment(previous.checkpoint.controller_revision)?,
+        )?;
+        let slot = if reopen {
+            if previous.slot != GoalSlot::History
+                || previous.checkpoint.status != GoalStatusKind::Complete
+                || checkpoint.status.is_terminal()
+                || checkpoint.attempt.is_some()
+            {
+                return Err(StoreError::Invalid(
+                    "only a completed goal can be reopened".into(),
+                ));
+            }
+            GoalSlot::Active
+        } else if checkpoint.status.is_terminal() && checkpoint.attempt.is_none() {
+            if previous.slot == GoalSlot::History && checkpoint.status != previous.checkpoint.status
+            {
+                return Err(StoreError::Invalid(
+                    "historical goal status cannot be replaced".into(),
+                ));
+            }
+            GoalSlot::History
+        } else {
+            previous.slot
+        };
+        validate_checkpoint(slot, &checkpoint)?;
+        require_slot(self.connection, previous.session_id, id, slot)?;
+        if checkpoint.state.sha256 == previous.checkpoint.state.sha256 {
+            return Err(StoreError::Invalid(
+                "controller transition must publish a new state".into(),
+            ));
+        }
+        verify_blob(self.blobs, &checkpoint.state, GOAL_STATE_MEDIA_TYPE)?;
+        verify_blob(self.blobs, &detail, GOAL_EVENT_MEDIA_TYPE)?;
+        if checkpoint.status == GoalStatusKind::Complete
+            && self.session_has_unknown_tool_effects(previous.session_id)?
+        {
+            return Err(StoreError::Conflict(
+                "uncertain tool effects prevent goal completion".into(),
+            ));
+        }
+        let goal = GoalRecord {
+            revision: increment(previous.revision)?,
+            queue_order: previous.queue_order.filter(|_| slot == GoalSlot::Queued),
+            slot,
+            checkpoint,
+            ..previous.clone()
+        };
+        let kind = if reopen {
+            GoalRevisionKind::Reopened
+        } else {
+            GoalRevisionKind::Transition
+        };
+        self.publish(goal, kind, Some(detail), Some(&previous))
+    }
+
+    fn promote(
+        &mut self,
+        id: GoalId,
+        expected: Revision,
+        wake_at: Option<TimestampMs>,
+    ) -> Result<GoalRecord> {
+        let previous = get_goal(self.connection, id)?;
+        check_revision(previous.revision, expected)?;
+        if previous.slot != GoalSlot::Queued
+            || next_queued_goal(self.connection, previous.session_id)?.map(|goal| goal.id)
+                != Some(id)
+        {
+            return Err(StoreError::Conflict(
+                "goal is not at the head of the queue".into(),
+            ));
+        }
+        require_slot(self.connection, previous.session_id, id, GoalSlot::Active)?;
+        let goal = GoalRecord {
+            revision: increment(previous.revision)?,
+            slot: GoalSlot::Active,
+            queue_order: None,
+            checkpoint: GoalCheckpoint {
+                wake_at,
+                ..previous.checkpoint.clone()
+            },
+            ..previous.clone()
+        };
+        validate_checkpoint(goal.slot, &goal.checkpoint)?;
+        self.publish(goal, GoalRevisionKind::Promoted, None, Some(&previous))
+    }
+
+    fn publish(
+        &mut self,
+        goal: GoalRecord,
+        kind: GoalRevisionKind,
+        detail: Option<BlobRef>,
+        previous: Option<&GoalRecord>,
+    ) -> Result<GoalRecord> {
+        self.update_attempt(previous.and_then(|record| record.checkpoint.attempt), &goal)?;
+        let version = GoalRevision {
+            goal: goal.clone(),
+            kind,
+            detail,
+        };
+        let sequence = emit(
+            self.connection,
+            goal.session_id,
+            Event::GoalChanged(version.clone()),
+            self.now,
+        )?;
+        let lease = goal.checkpoint.attempt.map(|attempt| attempt.lease);
+        self.connection.execute(
+            "INSERT INTO goal_heads(id, session_id, revision, slot, status, queue_order, wake_at, attempt_run_id, attempt_epoch)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+                revision = excluded.revision, slot = excluded.slot, status = excluded.status,
+                queue_order = excluded.queue_order, wake_at = excluded.wake_at,
+                attempt_run_id = excluded.attempt_run_id, attempt_epoch = excluded.attempt_epoch",
+            params![
+                goal.id.to_string(), goal.session_id.to_string(), sql_integer(goal.revision)?,
+                slot_name(goal.slot), status_name(goal.checkpoint.status),
+                integer_option(goal.queue_order)?, integer_option(goal.checkpoint.wake_at)?,
+                lease.map(|lease| lease.run_id.to_string()),
+                integer_option(lease.map(|lease| lease.epoch))?,
+            ],
+        )?;
+        self.connection.execute(
+            "INSERT INTO goal_revisions(goal_id, revision, event_sequence, record) VALUES (?1, ?2, ?3, ?4)",
+            params![goal.id.to_string(), sql_integer(goal.revision)?, sql_integer(sequence)?, json(&version)?],
+        )?;
+        self.wrote_goal = true;
+        Ok(goal)
+    }
+
+    fn update_attempt(&mut self, before: Option<GoalAttempt>, goal: &GoalRecord) -> Result<()> {
+        match (before, goal.checkpoint.attempt) {
+            (None, Some(next)) => self.claim(next, goal),
+            (Some(old), None) => self.settle(old, goal),
+            (before, after) if before == after => Ok(()),
+            _ => Err(StoreError::Invalid(
+                "an outstanding attempt cannot be replaced".into(),
+            )),
+        }
+    }
+
+    fn claim(&mut self, attempt: GoalAttempt, goal: &GoalRecord) -> Result<()> {
+        let run = run(self.connection, attempt.lease.run_id)?;
+        let Some(fresh) = self
+            .unclaimed
+            .iter()
+            .position(|lease| *lease == attempt.lease)
+        else {
+            return Err(StoreError::Conflict(
+                "goal claim requires a freshly acquired run lease".into(),
+            ));
+        };
+        if run.session_id != goal.session_id
+            || run.lease() != attempt.lease
+            || run.state != RunState::Running
+            || goal.checkpoint.status != GoalStatusKind::Running
+        {
+            return Err(StoreError::Conflict(
+                "run is not executing this goal's attempt".into(),
+            ));
+        }
+        self.connection.execute(
+            "INSERT INTO goal_attempts(goal_id, session_id, run_id, epoch, item, started_revision)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                goal.id.to_string(),
+                goal.session_id.to_string(),
+                run.id.to_string(),
+                sql_integer(run.epoch)?,
+                sql_integer(attempt.item)?,
+                sql_integer(goal.revision)?,
+            ],
+        )?;
+        self.unclaimed.swap_remove(fresh);
+        Ok(())
+    }
+
+    fn settle(&mut self, attempt: GoalAttempt, goal: &GoalRecord) -> Result<()> {
+        let current = run(self.connection, attempt.lease.run_id)?;
+        if current.session_id != goal.session_id || current.epoch < attempt.lease.epoch {
+            return Err(StoreError::Corrupt(
+                "goal attempt refers to an unrelated run".into(),
+            ));
+        }
+        if current.epoch == attempt.lease.epoch
+            && matches!(current.state, RunState::Running | RunState::Waiting)
+        {
+            return Err(StoreError::Conflict(
+                "goal attempt is still executing".into(),
+            ));
+        }
+        let changed = self.connection.execute(
+            "UPDATE goal_attempts SET settled_revision = ?1
+             WHERE goal_id = ?2 AND run_id = ?3 AND epoch = ?4 AND item = ?5 AND settled_revision IS NULL",
+            params![
+                sql_integer(goal.revision)?, goal.id.to_string(), attempt.lease.run_id.to_string(),
+                sql_integer(attempt.lease.epoch)?, sql_integer(attempt.item)?,
+            ],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::Corrupt(
+                "outstanding goal attempt is missing".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn validate_checkpoint(slot: GoalSlot, checkpoint: &GoalCheckpoint) -> Result<()> {
+    let live = checkpoint.attempt.is_some();
+    if (slot == GoalSlot::History) != (checkpoint.status.is_terminal() && !live)
+        || live && slot != GoalSlot::Active
+        || checkpoint
+            .attempt
+            .is_some_and(|attempt| attempt.item == 0 || attempt.lease.epoch == 0)
+        || checkpoint.wake_at.is_some()
+            && (slot != GoalSlot::Active
+                || live
+                || !matches!(
+                    checkpoint.status,
+                    GoalStatusKind::Running | GoalStatusKind::Waiting
+                ))
+        || slot == GoalSlot::Active
+            && checkpoint.status == GoalStatusKind::Running
+            && !live
+            && checkpoint.wake_at.is_none()
+    {
+        return Err(StoreError::Invalid(
+            "goal status, slot, attempt, and wake time disagree".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn require_slot(c: &Connection, session_id: SessionId, id: GoalId, slot: GoalSlot) -> Result<()> {
+    if slot == GoalSlot::Active && active_goal(c, session_id)?.is_some_and(|goal| goal.id != id) {
+        return Err(StoreError::Conflict(
+            "session already has an active goal".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn require_settled_attempt(c: &Connection, session_id: SessionId) -> Result<()> {
+    if !schema_available(c)? {
+        return Ok(());
+    }
+    let pending = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM goal_heads
+         WHERE session_id = ?1 AND slot = 'active' AND attempt_run_id IS NOT NULL)",
+        [session_id.to_string()],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if pending {
+        return Err(StoreError::Busy(
+            "the previous goal attempt must settle first".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn check_revision(actual: Revision, expected: Revision) -> Result<()> {
+    if actual != expected {
+        return Err(StoreError::Conflict(format!(
+            "expected goal revision {expected}, received {actual}"
+        )));
+    }
+    Ok(())
+}
+
+fn verify_blob(blobs: &BlobStore, reference: &BlobRef, media_type: &str) -> Result<()> {
+    if reference.media_type != media_type || reference.byte_length == 0 {
+        return Err(StoreError::Invalid("invalid goal blob reference".into()));
+    }
+    blobs.open_reader(reference)?;
+    Ok(())
+}
+
+fn integer_option(value: Option<u64>) -> Result<Option<i64>> {
+    value.map(sql_integer).transpose()
+}
+
+fn goal_receipt(c: &Connection, id: CommandId, hash: &str) -> Result<Option<GoalOperationOutcome>> {
+    if !schema_available(c)? {
+        return Ok(None);
+    }
+    let row: Option<(String, u64, u64)> = c.query_row(
+        "SELECT request_hash, first_event, last_event FROM goal_operation_receipts WHERE id = ?1",
+        [id.to_string()],
+        |row| Ok((row.get(0)?, read_u64(row, 1)?, read_u64(row, 2)?)),
+    ).optional()?;
+    row.map(|(saved, first_event, last_event)| {
+        if saved != hash {
+            return Err(StoreError::Conflict(
+                "goal command ID was already used with another request".into(),
+            ));
+        }
+        Ok(GoalOperationOutcome {
+            command_id: id,
+            first_event,
+            last_event,
+        })
+    })
+    .transpose()
+}
+
+fn schema_available(c: &Connection) -> Result<bool> {
+    Ok(schema::version(c)? >= schema::GOAL_SCHEMA_VERSION)
+}
+
+fn slot_name(slot: GoalSlot) -> &'static str {
+    match slot {
+        GoalSlot::Active => "active",
+        GoalSlot::Queued => "queued",
+        GoalSlot::History => "history",
+    }
+}
+
+fn status_name(status: GoalStatusKind) -> &'static str {
+    match status {
+        GoalStatusKind::Running => "running",
+        GoalStatusKind::Waiting => "waiting",
+        GoalStatusKind::Paused => "paused",
+        GoalStatusKind::Blocked => "blocked",
+        GoalStatusKind::Complete => "complete",
+        GoalStatusKind::Cancelled => "cancelled",
+    }
+}

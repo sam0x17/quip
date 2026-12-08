@@ -213,6 +213,7 @@ pub struct JournalEvent {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Event {
+    GoalChanged(GoalRevision),
     SessionCreated(Session),
     SessionRenamed {
         name: String,

@@ -1,0 +1,553 @@
+use quip_store::{
+    BlobStore, CommandDisposition, GOAL_EVENT_MEDIA_TYPE, GOAL_STATE_MEDIA_TYPE,
+    GoalOperationExecution, GoalTransaction, MAX_RECORD_BYTES, Result, Store, StoreError,
+};
+use quip_types::*;
+use std::{fs::Permissions, os::unix::fs::PermissionsExt, path::PathBuf};
+
+struct Fixture {
+    _directory: tempfile::TempDir,
+    path: PathBuf,
+    blobs: BlobStore,
+    store: Store,
+    session: SessionId,
+    branch: BranchId,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let directory = tempfile::Builder::new()
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let path = directory.path().join("journal.sqlite3");
+        let blobs = BlobStore::open(directory.path().join("blobs")).unwrap();
+        let mut store = Store::open(&path).unwrap();
+        let session = SessionId::new();
+        let branch = BranchId::new();
+        store
+            .execute(
+                &CommandRequest::new(Command::CreateSession {
+                    id: session,
+                    branch_id: branch,
+                    parent_id: None,
+                    cwd: "/tmp".into(),
+                    name: "Goal fixture".into(),
+                    environment: None,
+                }),
+                1,
+            )
+            .unwrap();
+        Self {
+            _directory: directory,
+            path,
+            blobs,
+            store,
+            session,
+            branch,
+        }
+    }
+
+    fn operation(
+        &mut self,
+        now: TimestampMs,
+        action: impl FnOnce(&mut GoalTransaction<'_>) -> Result<()>,
+    ) -> Result<GoalOperationExecution> {
+        self.store
+            .execute_goal_operation(&self.blobs, CommandId::new(), &"fixture", now, action)
+    }
+
+    fn reopen(&mut self) {
+        self.store = Store::open(&self.path).unwrap();
+    }
+
+    fn create_goal(&mut self, slot: GoalSlot, now: TimestampMs) -> GoalRecord {
+        let id = GoalId::new();
+        let session = self.session;
+        let wake_at = (slot == GoalSlot::Active).then_some(now);
+        let state = checkpoint(&self.blobs, 1, GoalStatusKind::Running, wake_at, None);
+        self.operation(now, |tx| {
+            tx.create_goal(id, session, slot, state)?;
+            Ok(())
+        })
+        .unwrap();
+        self.store.get_goal(id).unwrap()
+    }
+
+    fn claim(&mut self, goal: GoalRecord, now: TimestampMs) -> GoalAttempt {
+        let (request, lease) = begin(self.session, self.branch);
+        let attempt = GoalAttempt { item: 1, lease };
+        let claimed = checkpoint(
+            &self.blobs,
+            goal.checkpoint.controller_revision + 1,
+            GoalStatusKind::Running,
+            None,
+            Some(attempt),
+        );
+        let detail = detail(&self.blobs, "claim");
+        self.operation(now, |tx| {
+            assert_eq!(
+                tx.execute_command(&request)?.disposition,
+                CommandDisposition::Applied
+            );
+            tx.checkpoint_goal(goal.id, goal.revision, claimed, detail)?;
+            Ok(())
+        })
+        .unwrap();
+        attempt
+    }
+}
+
+fn blob(blobs: &BlobStore, bytes: &[u8], media_type: &str) -> BlobRef {
+    blobs.put(bytes, media_type, bytes.len() as u64).unwrap()
+}
+
+fn detail(blobs: &BlobStore, label: &str) -> BlobRef {
+    blob(
+        blobs,
+        &serde_json::to_vec(label).unwrap(),
+        GOAL_EVENT_MEDIA_TYPE,
+    )
+}
+
+fn checkpoint(
+    blobs: &BlobStore,
+    revision: Revision,
+    status: GoalStatusKind,
+    wake_at: Option<TimestampMs>,
+    attempt: Option<GoalAttempt>,
+) -> GoalCheckpoint {
+    let serialized = serde_json::to_vec(&(revision, status, wake_at, attempt)).unwrap();
+    GoalCheckpoint {
+        controller_revision: revision,
+        status,
+        wake_at,
+        attempt,
+        state: blob(blobs, &serialized, GOAL_STATE_MEDIA_TYPE),
+    }
+}
+
+fn begin(session: SessionId, branch: BranchId) -> (CommandRequest, RunLease) {
+    let id = RunId::new();
+    let request = CommandRequest::new(Command::BeginTurn {
+        id,
+        session_id: session,
+        branch_id: branch,
+        expected_revision: 0,
+        user_node_id: NodeId::new(),
+        message: Message::text(Role::User, "Continue the goal"),
+    });
+    (
+        request,
+        RunLease {
+            run_id: id,
+            epoch: 1,
+        },
+    )
+}
+
+#[test]
+fn goal_receipts_replay_without_reexecuting_and_large_state_stays_out_of_events() {
+    let mut fixture = Fixture::new();
+    let goal = GoalId::new();
+    let request = CommandId::new();
+    let intent = (goal, fixture.session, "objective");
+    let mut state = checkpoint(&fixture.blobs, 1, GoalStatusKind::Running, Some(1), None);
+    let bytes = serde_json::to_vec(&"a".repeat(MAX_RECORD_BYTES + 100)).unwrap();
+    state.state = blob(&fixture.blobs, &bytes, GOAL_STATE_MEDIA_TYPE);
+    let first = fixture
+        .store
+        .execute_goal_operation(&fixture.blobs, request, &intent, 1, |tx| {
+            tx.create_goal(goal, fixture.session, GoalSlot::Active, state.clone())?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(first.disposition, CommandDisposition::Applied);
+    assert_eq!(first.outcome.first_event, first.outcome.last_event);
+
+    fixture.reopen();
+    let replay = fixture
+        .store
+        .execute_goal_operation(&fixture.blobs, request, &intent, 2, |_| {
+            panic!("a replay must not call back or reacquire a run")
+        })
+        .unwrap();
+    assert_eq!(replay.disposition, CommandDisposition::Replayed);
+    assert_eq!(replay.outcome, first.outcome);
+    assert!(matches!(
+        fixture
+            .store
+            .replay_goal_operation(request, &(goal, fixture.session, "changed")),
+        Err(StoreError::Conflict(_))
+    ));
+    let events = fixture
+        .store
+        .read_events(first.outcome.first_event - 1, 10)
+        .unwrap();
+    assert_eq!(events.len(), 1);
+    let Event::GoalChanged(version) = &events[0].event else {
+        panic!("expected a goal checkpoint")
+    };
+    assert_eq!(version.goal.checkpoint, state);
+    assert_eq!(version.kind, GoalRevisionKind::Created);
+    assert!(serde_json::to_vec(&events[0]).unwrap().len() < 2_048);
+    assert_eq!(
+        fixture
+            .blobs
+            .open_reader(&state.state)
+            .unwrap()
+            .metadata()
+            .unwrap()
+            .len(),
+        bytes.len() as u64
+    );
+}
+
+#[test]
+fn stale_checkpoint_rolls_back_run_receipt_even_when_a_callback_catches_the_error() {
+    let mut fixture = Fixture::new();
+    let goal = fixture.create_goal(GoalSlot::Active, 2);
+    let (start, lease) = begin(fixture.session, fixture.branch);
+    let attempted = checkpoint(
+        &fixture.blobs,
+        2,
+        GoalStatusKind::Running,
+        None,
+        Some(GoalAttempt { lease, item: 1 }),
+    );
+    let detail = detail(&fixture.blobs, "claim");
+    let cursor = fixture.store.last_event_sequence().unwrap();
+    let result = fixture.operation(3, |tx| {
+        tx.execute_command(&start)?;
+        let stale = tx.checkpoint_goal(
+            goal.id,
+            goal.revision + 1,
+            attempted.clone(),
+            detail.clone(),
+        );
+        assert!(matches!(stale, Err(StoreError::Conflict(_))));
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert_eq!(fixture.store.last_event_sequence().unwrap(), cursor);
+    assert_eq!(fixture.store.get_goal(goal.id).unwrap(), goal);
+    assert!(fixture.store.replay_command(&start).unwrap().is_none());
+    assert!(fixture.store.active_run(fixture.session).unwrap().is_none());
+
+    let claimed = fixture
+        .operation(3, |tx| {
+            tx.execute_command(&start)?;
+            tx.checkpoint_goal(goal.id, goal.revision, attempted, detail)?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        fixture.store.goal_attempts(None, 16).unwrap()[0].id,
+        goal.id
+    );
+    let events = fixture
+        .store
+        .read_events(claimed.outcome.first_event - 1, 16)
+        .unwrap();
+    assert!(matches!(&events[0].event, Event::RunChanged(run) if run.lease() == lease));
+    assert!(matches!(
+        &events.last().unwrap().event,
+        Event::GoalChanged(_)
+    ));
+}
+
+#[test]
+fn a_historical_run_receipt_cannot_authorize_a_goal_claim() {
+    let mut fixture = Fixture::new();
+    let goal = fixture.create_goal(GoalSlot::Active, 1);
+    let (start, lease) = begin(fixture.session, fixture.branch);
+    fixture.store.execute(&start, 2).unwrap();
+    let claimed = checkpoint(
+        &fixture.blobs,
+        2,
+        GoalStatusKind::Running,
+        None,
+        Some(GoalAttempt { lease, item: 1 }),
+    );
+    let detail = detail(&fixture.blobs, "stale");
+    let result = fixture.operation(3, |tx| {
+        assert_eq!(
+            tx.execute_command(&start)?.disposition,
+            CommandDisposition::Replayed
+        );
+        tx.checkpoint_goal(goal.id, goal.revision, claimed, detail)?;
+        Ok(())
+    });
+    assert!(matches!(result, Err(StoreError::Conflict(_))));
+    assert!(fixture.store.goal_attempts(None, 16).unwrap().is_empty());
+}
+
+#[test]
+fn settle_and_backoff_requires_the_attempt_run_to_stop_and_survives_reopen() {
+    let mut fixture = Fixture::new();
+    let goal = fixture.create_goal(GoalSlot::Active, 2);
+    let attempt = fixture.claim(goal.clone(), 3);
+    let wake_at = 1_004;
+    let waiting = checkpoint(
+        &fixture.blobs,
+        3,
+        GoalStatusKind::Waiting,
+        Some(wake_at),
+        None,
+    );
+    let detail = detail(&fixture.blobs, "settlement");
+    let result = fixture.operation(4, |tx| {
+        tx.checkpoint_goal(goal.id, 2, waiting.clone(), detail.clone())?;
+        Ok(())
+    });
+    assert!(matches!(result, Err(StoreError::Conflict(_))));
+    assert_eq!(
+        fixture.store.get_goal(goal.id).unwrap().checkpoint.attempt,
+        Some(attempt)
+    );
+    assert_eq!(fixture.store.next_goal_wake().unwrap(), None);
+
+    let settle = CommandRequest::new(Command::SetRunState {
+        lease: attempt.lease,
+        state: RunState::Completed,
+        reason: None,
+    });
+    fixture
+        .operation(4, |tx| {
+            tx.execute_command(&settle)?;
+            tx.checkpoint_goal(goal.id, 2, waiting.clone(), detail.clone())?;
+            Ok(())
+        })
+        .unwrap();
+    fixture.reopen();
+    assert_eq!(fixture.store.next_goal_wake().unwrap(), Some(wake_at));
+    assert!(fixture.store.goal_attempts(None, 16).unwrap().is_empty());
+    assert!(
+        fixture
+            .store
+            .ready_goals(wake_at - 1, None, 16)
+            .unwrap()
+            .is_empty()
+    );
+    let ready = fixture.store.ready_goals(wake_at, None, 1).unwrap();
+    assert_eq!(ready[0].id, goal.id);
+    assert_eq!(ready[0].checkpoint, waiting);
+    let after = GoalWakeCursor {
+        wake_at,
+        id: ready[0].id,
+    };
+    assert!(
+        fixture
+            .store
+            .ready_goals(wake_at, Some(after), 16)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        fixture.store.goal_revision(goal.id, 3).unwrap().detail,
+        Some(detail)
+    );
+}
+
+#[test]
+fn recovery_fences_the_old_epoch_but_preserves_durable_user_pause_and_exact_attempt() {
+    let mut fixture = Fixture::new();
+    let goal = fixture.create_goal(GoalSlot::Active, 2);
+    let attempt = fixture.claim(goal.clone(), 3);
+    let paused = checkpoint(
+        &fixture.blobs,
+        3,
+        GoalStatusKind::Paused,
+        None,
+        Some(attempt),
+    );
+    let paused_event = detail(&fixture.blobs, "pause");
+    let pause = CommandRequest::new(Command::RequestRunPause {
+        lease: attempt.lease,
+    });
+    fixture
+        .operation(4, |tx| {
+            tx.execute_command(&pause)?;
+            tx.checkpoint_goal(goal.id, 2, paused, paused_event)?;
+            Ok(())
+        })
+        .unwrap();
+
+    fixture.reopen();
+    let recovered = fixture.store.recover_interrupted(5).unwrap();
+    assert_eq!(recovered[0].epoch, attempt.lease.epoch + 1);
+    assert_eq!(recovered[0].state, RunState::Paused);
+    let early_resume = CommandRequest::new(Command::ResumeRun {
+        run_id: attempt.lease.run_id,
+        expected_epoch: recovered[0].epoch,
+    });
+    assert!(matches!(
+        fixture.store.execute(&early_resume, 5),
+        Err(StoreError::Busy(_))
+    ));
+    assert_eq!(
+        fixture.store.goal_attempts(None, 16).unwrap()[0]
+            .checkpoint
+            .attempt,
+        Some(attempt)
+    );
+    let paused = checkpoint(&fixture.blobs, 4, GoalStatusKind::Paused, None, None);
+    let settled_event = detail(&fixture.blobs, "paused recovery settlement");
+    fixture
+        .operation(6, |tx| {
+            tx.checkpoint_goal(goal.id, 3, paused, settled_event)?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        fixture
+            .store
+            .active_goal(fixture.session)
+            .unwrap()
+            .unwrap()
+            .checkpoint
+            .status,
+        GoalStatusKind::Paused
+    );
+    assert!(fixture.store.goal_attempts(None, 16).unwrap().is_empty());
+    assert!(
+        fixture
+            .store
+            .ready_goals(30_000, None, 16)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn finishing_releases_the_slot_and_promotes_the_oldest_queued_goal_atomically() {
+    let mut fixture = Fixture::new();
+    let active = fixture.create_goal(GoalSlot::Active, 2);
+    let queued = fixture.create_goal(GoalSlot::Queued, 3);
+    let later = fixture.create_goal(GoalSlot::Queued, 4);
+    let session = fixture.session;
+    let another = GoalId::new();
+    let runnable = checkpoint(&fixture.blobs, 1, GoalStatusKind::Running, Some(5), None);
+    assert!(matches!(
+        fixture.operation(5, |tx| {
+            tx.create_goal(another, session, GoalSlot::Active, runnable)?;
+            Ok(())
+        }),
+        Err(StoreError::Conflict(_))
+    ));
+    let complete = checkpoint(&fixture.blobs, 2, GoalStatusKind::Complete, None, None);
+    let complete_event = detail(&fixture.blobs, "complete");
+    let blocked = fixture.operation(5, |tx| {
+        tx.checkpoint_goal(active.id, 1, complete.clone(), complete_event.clone())?;
+        tx.promote_goal(later.id, 1, Some(5))?;
+        Ok(())
+    });
+    assert!(matches!(blocked, Err(StoreError::Conflict(_))));
+    assert_eq!(fixture.store.get_goal(active.id).unwrap(), active);
+
+    fixture
+        .operation(6, |tx| {
+            tx.checkpoint_goal(active.id, 1, complete, complete_event)?;
+            tx.promote_goal(queued.id, 1, Some(6))?;
+            Ok(())
+        })
+        .unwrap();
+    fixture.reopen();
+    assert_eq!(
+        fixture.store.get_goal(active.id).unwrap().slot,
+        GoalSlot::History
+    );
+    assert_eq!(
+        fixture.store.next_queued_goal(session).unwrap(),
+        Some(later)
+    );
+    let promoted = fixture.store.active_goal(session).unwrap().unwrap();
+    assert_eq!(promoted.id, queued.id);
+    assert_eq!(promoted.revision, queued.revision + 1);
+    assert_eq!(
+        promoted.checkpoint.controller_revision,
+        queued.checkpoint.controller_revision
+    );
+    assert_eq!(promoted.checkpoint.state, queued.checkpoint.state);
+    assert_eq!(
+        fixture.store.active_goals(None, 16).unwrap(),
+        vec![promoted]
+    );
+}
+
+#[test]
+fn uncertain_effects_block_completion_and_need_the_exact_reconciliation_receipt() {
+    let mut fixture = Fixture::new();
+    let goal = fixture.create_goal(GoalSlot::Active, 2);
+    let attempt = fixture.claim(goal.clone(), 3);
+    let tool = ToolInvocationId::new();
+    for command in [
+        Command::PrepareTool {
+            lease: attempt.lease,
+            id: tool,
+            call_id: "fixture".into(),
+            name: "fixture_write".into(),
+            arguments: serde_json::Value::Null,
+            effect: EffectKind::Mutating,
+        },
+        Command::StartTool {
+            lease: attempt.lease,
+            id: tool,
+        },
+        Command::MarkToolUncertain {
+            lease: attempt.lease,
+            id: tool,
+            reason: "lost receipt".into(),
+        },
+    ] {
+        fixture
+            .store
+            .execute(&CommandRequest::new(command), 4)
+            .unwrap();
+    }
+    let complete = checkpoint(&fixture.blobs, 3, GoalStatusKind::Complete, None, None);
+    let rejected = detail(&fixture.blobs, "premature completion");
+    assert!(matches!(
+        fixture.operation(5, |tx| {
+            tx.checkpoint_goal(goal.id, 2, complete, rejected)?;
+            Ok(())
+        }),
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(
+        fixture.store.get_goal(goal.id).unwrap().checkpoint.attempt,
+        Some(attempt)
+    );
+
+    let blocked = checkpoint(&fixture.blobs, 3, GoalStatusKind::Blocked, None, None);
+    let block_event = detail(&fixture.blobs, "await reconciliation");
+    fixture
+        .operation(6, |tx| {
+            assert!(tx.session_has_unknown_tool_effects(goal.session_id)?);
+            assert!(!tx.has_reconciliation(CommandId::new(), tool)?);
+            tx.checkpoint_goal(goal.id, 2, blocked, block_event)?;
+            Ok(())
+        })
+        .unwrap();
+
+    let reconciliation = CommandRequest::new(Command::ReconcileTool {
+        id: tool,
+        outcome: ToolOutcome {
+            content: vec![ContentBlock::text("Verified the file was changed")],
+            is_error: false,
+            structured_content: serde_json::Value::Null,
+        },
+    });
+    let resumed = checkpoint(&fixture.blobs, 4, GoalStatusKind::Running, Some(7), None);
+    let resumed_event = detail(&fixture.blobs, "confirmed tool effect");
+    fixture
+        .operation(7, |tx| {
+            tx.execute_command(&reconciliation)?;
+            assert!(tx.has_reconciliation(reconciliation.id, tool)?);
+            assert!(!tx.has_reconciliation(CommandId::new(), tool)?);
+            assert!(!tx.session_has_unknown_tool_effects(goal.session_id)?);
+            tx.checkpoint_goal(goal.id, 3, resumed, resumed_event)?;
+            Ok(())
+        })
+        .unwrap();
+}

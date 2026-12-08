@@ -5,9 +5,13 @@ use std::path::Path;
 const BASE_SCHEMA_VERSION: u32 = 1;
 // Each entry advances the version once. Keep shipped migrations in this list
 // so a store can open a journal written by any supported older release.
-const MIGRATIONS: &[&str] = &[include_str!("pi_import/schema.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("pi_import/schema.sql"),
+    include_str!("goals/schema.sql"),
+];
 pub const SCHEMA_VERSION: u32 = BASE_SCHEMA_VERSION + MIGRATIONS.len() as u32;
 pub(super) const PI_IMPORT_SCHEMA_VERSION: u32 = 2;
+pub(super) const GOAL_SCHEMA_VERSION: u32 = 3;
 const APPLICATION_ID: u32 = 0x5354_5250;
 const FORMAT: &str = "strapon-sqlite-journal";
 
@@ -86,6 +90,16 @@ pub(super) fn activate_pi_import(tx: &Transaction<'_>, path: Option<&Path>) -> R
         path,
         validate(tx, SCHEMA_VERSION)?,
         PI_IMPORT_SCHEMA_VERSION,
+        MIGRATIONS,
+    )
+}
+
+pub(super) fn activate_goals(tx: &Transaction<'_>, path: Option<&Path>) -> Result<()> {
+    apply_steps(
+        tx,
+        path,
+        validate(tx, SCHEMA_VERSION)?,
+        GOAL_SCHEMA_VERSION,
         MIGRATIONS,
     )
 }
