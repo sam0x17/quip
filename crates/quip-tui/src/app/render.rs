@@ -189,15 +189,10 @@ impl App {
         if !self.older {
             lines.extend(self.preview_rows(width));
         }
-        for status in self
-            .notices
-            .iter()
-            .map(String::as_str)
-            .chain(visible_status(&self.status).then_some(self.status.as_str()))
-        {
+        if visible_status(&self.status) {
             lines.push(Line::raw(""));
             lines.extend(
-                wrap_preview(status, width.saturating_sub(1))
+                wrap_preview(&self.status, width.saturating_sub(1))
                     .into_iter()
                     .map(|line| pad_line(line, role("dim"))),
             );
@@ -637,7 +632,12 @@ impl App {
                         .max(1),
                 ),
             ));
-            spans.push(Span::styled(safe_text(&right), role("dim")));
+            let occupied: usize = spans.iter().map(Span::width).sum();
+            let available = usize::from(width).saturating_sub(occupied);
+            spans.push(Span::styled(
+                truncate(&safe_text(&right), available, "..."),
+                role("dim"),
+            ));
             let row = clip_line(Line::from(spans), usize::from(width));
             lines.push(if selected {
                 row.style(role("selectedBg"))
