@@ -18,6 +18,8 @@ mod journal;
 #[cfg(feature = "server")]
 mod live;
 #[cfg(feature = "server")]
+pub mod migration;
+#[cfg(feature = "server")]
 mod preparation;
 #[cfg(feature = "server")]
 mod server;
