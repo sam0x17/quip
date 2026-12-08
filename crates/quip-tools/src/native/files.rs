@@ -77,7 +77,7 @@ pub(crate) fn read(
                 "byte limit exceeds the output capture limit".into(),
             ));
         }
-        let mut capture = OutputCapture::new(&ctx.limits, DisplayMode::Head)?;
+        let mut capture = OutputCapture::new(ctx, DisplayMode::Head)?;
         let mut remaining = requested;
         while remaining > 0 {
             check_read_budget(cancel, started, ctx)?;
@@ -97,7 +97,7 @@ pub(crate) fn read(
             .byte_offset
             .unwrap_or(0)
             .saturating_add(capture.captured_bytes());
-        return capture.finish(ctx, json!({"byte_offset": args.byte_offset.unwrap_or(0), "next_byte_offset": next, "source_bytes":length, "has_more":next < length}), false);
+        return capture.finish(json!({"byte_offset": args.byte_offset.unwrap_or(0), "next_byte_offset": next, "source_bytes":length, "has_more":next < length}), false);
     }
     if let Some(media_type) = image_type(reader.fill_buf()?) {
         if length > ctx.limits.max_file_bytes || length > ctx.limits.max_artifact_bytes {
@@ -130,7 +130,7 @@ pub(crate) fn read(
     let mut scanned = 0u64;
     let mut shown = 0usize;
     let mut in_shown_line = false;
-    let mut capture = OutputCapture::new(&ctx.limits, DisplayMode::Head)?;
+    let mut capture = OutputCapture::new(ctx, DisplayMode::Head)?;
     let mut exhausted = false;
     loop {
         check_read_budget(cancel, started, ctx)?;
@@ -181,7 +181,7 @@ pub(crate) fn read(
             "line offset {offset} is beyond the end of the source"
         )));
     }
-    let mut result = capture.finish(ctx, json!({"offset":offset,"lines_read":shown,"next_offset":offset.saturating_add(shown as u64),"source_bytes":length,"has_more":!exhausted && scanned < length}), false)?;
+    let mut result = capture.finish(json!({"offset":offset,"lines_read":shown,"next_offset":offset.saturating_add(shown as u64),"source_bytes":length,"has_more":!exhausted && scanned < length}), false)?;
     if result.structured_content["display_truncated"] == true {
         result.structured_content["next_offset"] = json!(
             offset.saturating_add(
@@ -369,7 +369,7 @@ pub(crate) fn edit(
         ));
     }
     budget.check()?;
-    let mut capture = OutputCapture::new(&ctx.limits, DisplayMode::Head)?;
+    let mut capture = OutputCapture::new(ctx, DisplayMode::Head)?;
     let new_normalized = normalize_lines(revised.strip_prefix('\u{feff}').unwrap_or(&revised));
     let diff = similar::TextDiff::configure()
         .timeout(
@@ -390,7 +390,7 @@ pub(crate) fn edit(
         })?;
     budget.check()?;
     let first_changed_line = changes[0]["line"].clone();
-    let mut result = capture.finish(ctx, json!({"changes":changes,"bytes_written":revised.len(),"first_changed_line":first_changed_line}), false)?;
+    let mut result = capture.finish(json!({"changes":changes,"bytes_written":revised.len(),"first_changed_line":first_changed_line}), false)?;
     let patch = match &result.content[0] {
         ContentBlock::Text { text } => text.clone(),
         _ => unreachable!("capture always begins with text"),

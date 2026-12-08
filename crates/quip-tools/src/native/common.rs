@@ -1,12 +1,13 @@
-use super::{Cancellation, ToolContext, ToolLimits};
+use super::{ArtifactSink, Cancellation, ToolContext, ToolLimits};
 use crate::{ToolError, ToolResult};
 use quip_types::ContentBlock;
 use serde_json::Value;
 use std::{
     collections::VecDeque,
     fs::File,
-    io::{Seek, Write},
+    io::{Cursor, Read, Seek, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 pub(crate) fn check_cancelled(cancellation: &Cancellation) -> Result<(), ToolError> {
@@ -58,9 +59,15 @@ pub(crate) enum DisplayMode {
     Tail,
 }
 
-/// Raw output is spooled to a private file; only a bounded display window is retained in RAM.
+enum CaptureBuffer {
+    File(File),
+    Memory(Cursor<Vec<u8>>),
+}
+
+/// Stage at most max_artifact_bytes of raw output under the sink's storage policy.
 pub(crate) struct OutputCapture {
-    file: File,
+    raw: CaptureBuffer,
+    artifacts: Arc<dyn ArtifactSink>,
     display: VecDeque<u8>,
     mode: DisplayMode,
     limits: ToolLimits,
@@ -70,12 +77,17 @@ pub(crate) struct OutputCapture {
 }
 
 impl OutputCapture {
-    pub(crate) fn new(limits: &ToolLimits, mode: DisplayMode) -> Result<Self, ToolError> {
+    pub(crate) fn new(context: &ToolContext, mode: DisplayMode) -> Result<Self, ToolError> {
         Ok(Self {
-            file: tempfile::tempfile()?,
+            raw: if context.artifacts.is_ephemeral() {
+                CaptureBuffer::Memory(Cursor::new(Vec::new()))
+            } else {
+                CaptureBuffer::File(tempfile::tempfile()?)
+            },
+            artifacts: context.artifacts.clone(),
             display: VecDeque::new(),
             mode,
-            limits: limits.clone(),
+            limits: context.limits.clone(),
             bytes: 0,
             limited: false,
             utf8: Utf8Validation::default(),
@@ -89,7 +101,10 @@ impl OutputCapture {
             .len()
             .min(usize::try_from(remaining).unwrap_or(usize::MAX));
         let kept = &bytes[..count];
-        self.file.write_all(kept)?;
+        match &mut self.raw {
+            CaptureBuffer::File(file) => file.write_all(kept)?,
+            CaptureBuffer::Memory(buffer) => buffer.write_all(kept)?,
+        }
         self.utf8.push(kept);
         self.bytes += count as u64;
         match self.mode {
@@ -132,7 +147,6 @@ impl OutputCapture {
 
     pub(crate) fn finish(
         mut self,
-        context: &ToolContext,
         mut structured_content: Value,
         is_error: bool,
     ) -> Result<ToolResult, ToolError> {
@@ -197,10 +211,19 @@ impl OutputCapture {
             || shortened_bytes
             || self.limited;
         let full_output = if truncated || invalid_utf8 {
-            self.file.rewind()?;
-            Some(context.artifacts.store(
+            let reader: &mut dyn Read = match &mut self.raw {
+                CaptureBuffer::File(file) => {
+                    file.rewind()?;
+                    file
+                }
+                CaptureBuffer::Memory(buffer) => {
+                    buffer.set_position(0);
+                    buffer
+                }
+            };
+            Some(self.artifacts.store(
                 "application/octet-stream",
-                &mut self.file,
+                reader,
                 self.limits.max_artifact_bytes,
             )?)
         } else {
