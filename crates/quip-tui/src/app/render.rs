@@ -73,7 +73,12 @@ impl App {
         let height = usize::from(height);
         self.scroll = self.scroll.min(document.len() - height);
         let start = document.len() - height - self.scroll;
-        let thumb_height = (height * height / document.len()).max(1);
+        if self.scroll == 0 {
+            return document.drain(start..start + height).collect();
+        }
+        let thumb_height = (height * height)
+            .div_ceil(document.len())
+            .clamp(height.min(2), height);
         let thumb_top = start * (height - thumb_height) / (document.len() - height);
         document
             .drain(start..start + height)
@@ -86,7 +91,7 @@ impl App {
                 spans.push(Span::raw(" ".repeat(width.saturating_sub(occupied + 1))));
                 let thumb = (thumb_top..thumb_top + thumb_height).contains(&index);
                 spans.push(Span::styled(
-                    if thumb { "▐" } else { "│" },
+                    if thumb { "█" } else { "│" },
                     Style::default().fg(if thumb { Color::Gray } else { Color::DarkGray }),
                 ));
                 Line::from(spans).style(style)
@@ -158,10 +163,7 @@ impl App {
         let surface = self.surface(width, height);
         let mut lines: Vec<_> = surface.document.into_iter().chain(surface.dock).collect();
         if let Some(session) = &self.session
-            && self
-                .branch
-                .as_ref()
-                .is_some_and(|branch| branch.head.is_some())
+            && !self.transcript.is_empty()
         {
             lines.push(Line::styled("To resume this session:", DIM));
             lines.push(Line::raw(format!("quip resume {}", session.id)));
@@ -171,16 +173,10 @@ impl App {
 
     fn footer(&self, width: u16) -> [Line<'static>; 2] {
         let width = usize::from(width);
-        let mut cwd = self
-            .session
-            .as_ref()
-            .map(|session| short_path(&session.cwd))
-            .or_else(|| {
-                std::env::current_dir()
-                    .ok()
-                    .map(|cwd| short_path(&cwd.to_string_lossy()))
-            })
-            .unwrap_or_default();
+        let mut cwd = self.session.as_ref().map_or_else(
+            || short_path(&self.launch_cwd.to_string_lossy()),
+            |session| short_path(&session.cwd),
+        );
         if let Some(branch) = &self.git_branch {
             cwd.push_str(&format!(" ({branch})"));
         }
@@ -254,11 +250,7 @@ impl App {
 
         [
             Line::styled(truncate(&safe_text(&cwd), width, "..."), DIM),
-            pair(
-                Line::styled(parts.join(" "), DIM),
-                Line::styled(safe_text(&model), DIM),
-                width,
-            ),
+            footer_stats(parts.join(" "), &safe_text(&model), width),
         ]
     }
 
@@ -289,45 +281,17 @@ impl App {
                 DIM,
             ));
         }
-        if !preview.thinking.trim().is_empty() {
-            lines.push(Line::raw(""));
-            let thinking = if self.thinking {
-                preview.thinking.trim()
-            } else {
-                "Thinking..."
-            };
-            lines.extend(
-                wrap_preview(thinking, width.saturating_sub(1))
-                    .into_iter()
-                    .map(|line| pad_line(line, DIM.add_modifier(Modifier::ITALIC))),
-            );
-        }
-        if !preview.text.trim().is_empty() {
-            lines.push(Line::raw(""));
-            lines.extend(
-                wrap_preview(preview.text.trim(), width.saturating_sub(1))
-                    .into_iter()
-                    .map(|line| pad_line(line, Style::default())),
-            );
-        }
+        lines.extend(self.transcript.assistant_preview_rows(
+            &preview.text,
+            &preview.thinking,
+            self.thinking,
+            width,
+        ));
         for tool in &preview.tools {
-            let args = serde_json::from_str::<serde_json::Value>(&tool.arguments).ok();
-            let path = args
-                .as_ref()
-                .and_then(|args| args["path"].as_str().or_else(|| args["command"].as_str()));
-            lines.push(Line::raw(""));
-            lines.push(Line::from(vec![
-                Span::raw(" "),
-                Span::styled(
-                    safe_text(&tool.name),
-                    Style::new().add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    path.map(|path| format!(" {}", safe_text(path)))
-                        .unwrap_or_default(),
-                    ACCENT,
-                ),
-            ]));
+            lines.extend(
+                self.transcript
+                    .tool_preview_rows(&tool.name, &tool.arguments, width),
+            );
         }
         lines
     }
@@ -617,6 +581,15 @@ fn header(width: u16, expanded: bool) -> Vec<Line<'static>> {
     );
     lines.push(Line::raw(""));
     lines
+}
+
+fn footer_stats(stats: String, model: &str, width: usize) -> Line<'static> {
+    let stats = truncate(&stats, width, "...");
+    let right = truncate(model, width.saturating_sub(stats.width() + 2), "");
+    if right.is_empty() {
+        return Line::styled(stats, DIM);
+    }
+    pair(Line::styled(stats, DIM), Line::styled(right, DIM), width)
 }
 
 fn pair(left: Line<'static>, right: Line<'static>, width: usize) -> Line<'static> {

@@ -15,7 +15,7 @@ use futures_util::StreamExt;
 use quip_runtime::RuntimePaths;
 use quip_types::*;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -153,7 +153,7 @@ struct App {
     model: Option<String>,
     usage: Option<TokenUsage>,
     totals: TokenUsage,
-    counted_messages: HashSet<NodeId>,
+    usage_tail: Option<NodeId>,
     profile: Option<DisplayProfile>,
     git_branch: Option<String>,
     picker_all: bool,
@@ -189,7 +189,7 @@ impl Default for App {
             model: None,
             usage: None,
             totals: TokenUsage::default(),
-            counted_messages: HashSet::new(),
+            usage_tail: None,
             profile: None,
             git_branch: None,
             picker_all: false,
@@ -224,7 +224,7 @@ impl App {
                 self.model = None;
                 self.usage = None;
                 self.totals = TokenUsage::default();
-                self.counted_messages.clear();
+                self.usage_tail = None;
                 self.git_branch = git_branch(Path::new(&session.cwd));
                 self.observe_messages(&nodes);
                 let draft = self.drafts.remove(&session.id).unwrap_or_default();
@@ -247,6 +247,16 @@ impl App {
                 older,
             } => {
                 if !older {
+                    if self
+                        .branch
+                        .as_ref()
+                        .is_some_and(|current| current.id != branch.id)
+                    {
+                        self.usage_tail = None;
+                        self.totals = TokenUsage::default();
+                        self.usage = None;
+                        self.model = None;
+                    }
                     self.observe_messages(&nodes);
                 }
                 self.branch = Some(branch);
@@ -336,18 +346,25 @@ impl App {
     }
 
     fn observe_messages(&mut self, nodes: &[ConversationNode]) {
-        for node in nodes {
-            if let NodePayload::Message(message) = &node.payload
-                && message.role == Role::Assistant
-                && let Some(usage) = &message.usage
-                && self.counted_messages.insert(node.id)
-            {
+        let start = self
+            .usage_tail
+            .and_then(|tail| nodes.iter().position(|node| node.id == tail))
+            .map_or(0, |index| index + 1);
+        for node in &nodes[start..] {
+            let usage = match &node.payload {
+                NodePayload::Message(message) => message.usage.as_ref(),
+                NodePayload::InterruptedAssistant { usage, .. } => usage.as_ref(),
+                NodePayload::ImportedMetadata(ImportedMetadata::Usage(usage)) => Some(usage),
+                _ => None,
+            };
+            if let Some(usage) = usage {
                 self.totals.input = self.totals.input.saturating_add(usage.input);
                 self.totals.output = self.totals.output.saturating_add(usage.output);
                 self.totals.cache_read = self.totals.cache_read.saturating_add(usage.cache_read);
                 self.totals.cache_write = self.totals.cache_write.saturating_add(usage.cache_write);
             }
         }
+        self.usage_tail = nodes.last().map(|node| node.id).or(self.usage_tail);
         for node in nodes.iter().rev() {
             if let NodePayload::Message(message) = &node.payload
                 && message.role == Role::Assistant

@@ -178,7 +178,6 @@ impl Transcript {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn assistant_preview_rows(
         &self,
         text: &str,
@@ -195,7 +194,6 @@ impl Transcript {
         rows.finish(width)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn tool_preview_rows(
         &self,
         name: &str,
@@ -241,7 +239,6 @@ impl Transcript {
         self.entries.len()
     }
 
-    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
