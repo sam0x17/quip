@@ -192,6 +192,35 @@ impl Store {
         get_revision(&self.connection, identity, revision)
     }
 
+    /// Recover a batch receipt from the journal without rereading a mutable
+    /// source. A prior import of the same digest may already have set a cwd.
+    pub fn replay_pi_import(
+        &self,
+        command_id: CommandId,
+        identity: &str,
+        sha256: &str,
+        format_version: u32,
+    ) -> Result<Option<PiImportOutcome>> {
+        if !schema_available(&self.connection)? {
+            return Ok(None);
+        }
+        let Some((_, revision)) = recorded_receipt(&self.connection, command_id)? else {
+            return Ok(None);
+        };
+        if revision.source_identity != identity
+            || revision.source.sha256 != sha256
+            || revision.format_version != format_version
+        {
+            return Err(StoreError::Conflict(
+                "import request ID was used with different input".into(),
+            ));
+        }
+        Ok(Some(PiImportOutcome {
+            revision,
+            applied: false,
+        }))
+    }
+
     pub fn pi_import_entry_mappings(
         &self,
         identity: &str,
@@ -412,6 +441,21 @@ fn import_receipt(
     id: CommandId,
     request_hash: &str,
 ) -> Result<Option<PiImportRevision>> {
+    let Some((stored, revision)) = recorded_receipt(connection, id)? else {
+        return Ok(None);
+    };
+    if stored != request_hash {
+        return Err(StoreError::Conflict(
+            "import request ID was used with different input".into(),
+        ));
+    }
+    Ok(Some(revision))
+}
+
+fn recorded_receipt(
+    connection: &Connection,
+    id: CommandId,
+) -> Result<Option<(String, PiImportRevision)>> {
     let receipt: Option<(String, String, u64)> = connection
         .query_row(
             "SELECT request_hash, identity, revision FROM pi_import_receipts WHERE id = ?1",
@@ -419,15 +463,11 @@ fn import_receipt(
             |row| Ok((row.get(0)?, row.get(1)?, read_u64(row, 2)?)),
         )
         .optional()?;
-    if let Some((stored, identity, revision)) = receipt {
-        if stored != request_hash {
-            return Err(StoreError::Conflict(
-                "import request ID was used with different input".into(),
-            ));
-        }
-        return get_revision(connection, &identity, revision).map(Some);
-    }
-    Ok(None)
+    receipt
+        .map(|(stored, identity, revision)| {
+            Ok((stored, get_revision(connection, &identity, revision)?))
+        })
+        .transpose()
 }
 
 fn insert_receipt(

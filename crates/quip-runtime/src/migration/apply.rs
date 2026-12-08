@@ -1,10 +1,11 @@
 use super::{
-    InventoryError, QwenPiSource, SourceDigest, changed_source, import_destination, parse_capture,
+    CapturedSession, InventoryError, QwenPiSource, SourceDigest, changed_source,
+    import_destination, parse_capture,
 };
 use crate::{EnvironmentStore, RuntimeError, RuntimePaths, StateGuard, now_ms};
 use quip_agent::context::pi::{
-    PI_CONVERTER_VERSION, PiConversionError, PiConversionOptions, PiImportLimits, PreparedPiImport,
-    prepare_incremental_pi_import,
+    PI_CONVERTER_VERSION, PiConversionError, PiConversionOptions, PiImportLimits, PiSession,
+    PreparedPiImport, prepare_incremental_pi_import,
 };
 use quip_store::{
     BlobStore, PiImportBranch, PiImportOutcome, PiImportRequest, PreparedImport,
@@ -49,6 +50,12 @@ pub enum SessionImportError {
     OverlappingSource,
     #[error("working directory must be an existing UTF-8 directory: {0:?}")]
     InvalidWorkingDirectory(PathBuf),
+    #[error("chat {0:?} and its SHA-256 must match a reviewed qwen-pi session")]
+    UnreviewedChat(PathBuf),
+    #[error("chat {0:?} already selects this source revision")]
+    DuplicateChat(PathBuf),
+    #[error("pending chat import has an invalid source, path, or position")]
+    InvalidChatBatch,
 }
 
 impl QwenPiSource {
@@ -59,56 +66,75 @@ impl QwenPiSource {
         paths: &RuntimePaths,
         request: &ImportSessionRequest<'_>,
     ) -> Result<PiImportOutcome, SessionImportError> {
-        if request.sha256.len() != 64
-            || !request
-                .sha256
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        {
-            return Err(SessionImportError::InvalidDigest);
-        }
+        check_digest(request.sha256)?;
         let cwd_override = request.cwd_override.map(working_directory).transpose()?;
-        let limits = PiImportLimits::default();
-        let (runtime, captured) = self.snapshot_session(request.path, limits)?;
-        let digest = SourceDigest::of(&captured);
-        if digest.sha256 != request.sha256 {
-            return Err(changed_source(request.path).into());
-        }
-        let capture = parse_capture(&runtime, request.path, &captured, digest, limits).map_err(
-            |problem| InventoryError::Source {
-                path: request.path.to_owned(),
-                problem,
-            },
-        )?;
-        drop(captured);
+        let (runtime, capture) = self.capture_import(request.path, request.sha256)?;
         let paths = import_destination(paths, &runtime, &self.config)?
             .ok_or(SessionImportError::OverlappingSource)?;
         let guard = StateGuard::acquire(&paths)?;
         let mut store = Store::open(guard.paths.database())?;
         let blobs = BlobStore::open(guard.paths.state.join("blobs"))?;
-        let source_identity = &capture.source.source_identity;
-        let mappings = match store.latest_pi_import(source_identity)? {
-            Some(prior) if prior.converter_version == PI_CONVERTER_VERSION => {
-                store.pi_import_entry_mappings(source_identity, prior.revision)?
-            }
-            _ => Vec::new(),
-        };
-        let prepared = prepare_incremental_pi_import(
-            &capture.session,
+        import_captured(
+            &mut store,
             &blobs,
-            &mappings,
-            PiConversionOptions::default(),
-        )?;
-        Ok(store.import_pi(
+            &capture.session,
             &PiImportRequest {
                 command_id: request.command_id,
                 expected_revision: request.expected_revision,
                 cwd_override,
             },
-            prepared_records(prepared)?,
-            now_ms(),
-        )?)
+        )
     }
+
+    pub(super) fn capture_import(
+        &self,
+        path: &Path,
+        expected_sha256: &str,
+    ) -> Result<(PathBuf, CapturedSession), SessionImportError> {
+        let limits = PiImportLimits::default();
+        let (runtime, bytes) = self.snapshot_session(path, limits)?;
+        let digest = SourceDigest::of(&bytes);
+        if digest.sha256 != expected_sha256 {
+            return Err(changed_source(path).into());
+        }
+        let capture = parse_capture(&runtime, path, &bytes, digest, limits).map_err(|problem| {
+            InventoryError::Source {
+                path: path.to_owned(),
+                problem,
+            }
+        })?;
+        Ok((runtime, capture))
+    }
+}
+
+pub(super) fn check_digest(digest: &str) -> Result<(), SessionImportError> {
+    if digest.len() == 64
+        && digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        Ok(())
+    } else {
+        Err(SessionImportError::InvalidDigest)
+    }
+}
+
+pub(super) fn import_captured(
+    store: &mut Store,
+    blobs: &BlobStore,
+    session: &PiSession,
+    request: &PiImportRequest,
+) -> Result<PiImportOutcome, SessionImportError> {
+    let identity = &session.provenance().source_identity;
+    let mappings = match store.latest_pi_import(identity)? {
+        Some(prior) if prior.converter_version == PI_CONVERTER_VERSION => {
+            store.pi_import_entry_mappings(identity, prior.revision)?
+        }
+        _ => Vec::new(),
+    };
+    let prepared =
+        prepare_incremental_pi_import(session, blobs, &mappings, PiConversionOptions::default())?;
+    Ok(store.import_pi(request, prepared_records(prepared)?, now_ms())?)
 }
 
 /// Bind an imported chat to a directory and the environment of the invoking
@@ -157,7 +183,7 @@ pub fn write_imported_jsonl(
     Ok(())
 }
 
-fn open_existing(guard: &StateGuard) -> Result<Store, SessionImportError> {
+pub(super) fn open_existing(guard: &StateGuard) -> Result<Store, SessionImportError> {
     let path = guard.paths.database();
     fs::symlink_metadata(&path)?;
     Ok(Store::open(path)?)
