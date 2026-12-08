@@ -4,7 +4,7 @@ mod oklab;
 mod system;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use std::{
     io::{self, Write},
     sync::RwLock,
@@ -12,7 +12,7 @@ use std::{
 };
 
 pub(super) type Rgb = [u8; 3];
-static STYLES: RwLock<Option<system::Styles>> = RwLock::new(None);
+static STYLES: RwLock<Option<TerminalStyles>> = RwLock::new(None);
 
 const INITIAL_WAIT: Duration = Duration::from_millis(100);
 const REPLY_GAP: Duration = Duration::from_millis(40);
@@ -26,8 +26,45 @@ pub(crate) fn role(name: &str) -> Style {
     STYLES
         .read()
         .ok()
-        .and_then(|styles| styles.as_ref().map(|styles| styles[index]))
+        .and_then(|styles| styles.as_ref()?.theme.as_ref().map(|theme| theme[index]))
         .unwrap_or_else(|| system::fallback(index))
+}
+
+#[derive(PartialEq, Eq)]
+struct TerminalStyles {
+    theme: Option<system::Styles>,
+    logo: [Style; 2],
+}
+
+pub(crate) fn logo() -> [Style; 2] {
+    STYLES
+        .read()
+        .ok()
+        .and_then(|styles| styles.as_ref().map(|styles| styles.logo))
+        .unwrap_or_else(|| logo_styles(None, false))
+}
+
+fn logo_styles(background: Option<Rgb>, truecolor: bool) -> [Style; 2] {
+    const DARK_TERMINAL: [Rgb; 2] = [[0xe4, 0x76, 0xff], [0xb7, 0x8a, 0xff]];
+    const LIGHT_TERMINAL: [Rgb; 2] = [[0xa6, 0x2e, 0xc4], [0x78, 0x40, 0xda]];
+    let colors = match background {
+        Some(background) => {
+            let contrast = |pair: [Rgb; 2]| {
+                system::contrast(pair[0], background).min(system::contrast(pair[1], background))
+            };
+            if contrast(DARK_TERMINAL) >= contrast(LIGHT_TERMINAL) {
+                DARK_TERMINAL
+            } else {
+                LIGHT_TERMINAL
+            }
+        }
+        None => [[0xd7, 0x5f, 0xd7], [0x87, 0x5f, 0xff]],
+    };
+    colors.map(|color| {
+        Style::new()
+            .fg(display_color(color, truecolor))
+            .add_modifier(Modifier::BOLD)
+    })
 }
 
 pub(crate) fn editor_border(thinking: &str) -> Style {
@@ -134,10 +171,13 @@ pub(crate) struct Probe {
 impl Probe {
     /// Run after entering raw mode so terminal replies arrive without line buffering.
     pub(crate) fn query() -> Self {
-        if let Ok(mut styles) = STYLES.write() {
-            *styles = None;
-        }
         let mut probe = Self::new(Instant::now(), supports_truecolor());
+        if let Ok(mut styles) = STYLES.write() {
+            *styles = Some(TerminalStyles {
+                theme: None,
+                logo: logo_styles(None, probe.truecolor),
+            });
+        }
         let stdout = io::stdout();
         let mut output = stdout.lock();
         let result = (|| {
@@ -230,15 +270,17 @@ impl Probe {
             return false;
         }
         self.changed = false;
-        let mut applied = false;
-        if let Some(styles) = system::solve(&self.reports, self.truecolor)
-            && let Ok(mut current) = STYLES.write()
+        let styles = TerminalStyles {
+            theme: system::solve(&self.reports, self.truecolor),
+            logo: logo_styles(self.reports.background, self.truecolor),
+        };
+        if let Ok(mut current) = STYLES.write()
             && current.as_ref() != Some(&styles)
         {
             *current = Some(styles);
-            applied = true;
+            return true;
         }
-        applied
+        false
     }
 }
 

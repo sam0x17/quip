@@ -3,14 +3,14 @@
 use super::{App, Screen};
 use crate::{
     goal::status_label,
-    palette::{editor_border, role},
+    palette::{editor_border, logo, role},
     transcript::{safe_text, wrap_preview},
 };
 use quip_types::{RunState, TurnPhase};
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
 };
 use std::path::Path;
@@ -661,17 +661,15 @@ fn header(width: u16, expanded: bool) -> Vec<Line<'static>> {
         ("ctrl+v", "to paste files on macOS, images, or text"),
         ("drop files", "to attach"),
     ];
+    let [logo_top, logo_tail] = logo();
     let mut lines = vec![
         Line::raw(""),
         Line::from(vec![
-            Span::styled(" /-\\  ", Style::new().fg(Color::Rgb(228, 138, 122))),
+            Span::styled(" /-\\  ", logo_top),
             Span::styled(version, role("dim")),
         ]),
     ];
-    let mut first = vec![Span::styled(
-        r" \_/\ ",
-        Style::new().fg(Color::Rgb(79, 142, 179)),
-    )];
+    let mut first = vec![Span::styled(r" \_/\ ", logo_tail)];
     if expanded {
         first.push(Span::styled("escape", role("dim")));
         first.push(Span::styled(" to interrupt", role("muted")));
