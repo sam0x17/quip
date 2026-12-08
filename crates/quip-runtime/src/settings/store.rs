@@ -4,6 +4,7 @@ use super::{
 };
 use quip_types::DaemonIdentity;
 use std::{
+    fs::File,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -13,6 +14,14 @@ const SETTINGS_FILE: &str = "settings.toml";
 const SETTINGS_LOCK: &str = "settings.lock";
 const APPLIED_FILE: &str = "applied-settings.json";
 const APPLIED_LOCK: &str = "applied-settings.lock";
+
+struct ModelDownloadLock(File);
+
+impl Drop for ModelDownloadLock {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
 
 /// A private configuration directory, pinned once it exists. Opening and
 /// reading a store never create files or directories.
@@ -43,8 +52,7 @@ impl SettingsStore {
         snapshot(&directory)
     }
 
-    /// Explicit initialization is the only settings operation that creates the
-    /// configuration directory. It never replaces an existing settings file.
+    /// Explicit initialization never replaces an existing settings file.
     pub fn initialize(&self, mut settings: Settings) -> SettingsResult<SettingsSnapshot> {
         settings.revision = 0;
         let document = settings.to_toml()?;
@@ -59,6 +67,16 @@ impl SettingsStore {
         require_absent()?;
         directory.write(SETTINGS_FILE, document.as_bytes(), require_absent)?;
         snapshot_from_document(directory.path(), document)
+    }
+
+    /// Hold this guard through model selection and download, including an override write.
+    pub fn lock_model_download(&self, model: &str) -> SettingsResult<impl Drop> {
+        if quip_models::catalog::catalog_entry(model).is_none() {
+            return Err(SettingsError::Invalid("unknown model in model storage"));
+        }
+        self.directory(true)?
+            .try_lock(&format!("model-{model}.lock"))
+            .map(ModelDownloadLock)
     }
 
     /// Updates only changed leaves in the original document, retaining comments
@@ -261,7 +279,7 @@ fn next_revision(revision: u64) -> SettingsResult<u64> {
 }
 
 fn merge_changes(existing: &mut Item, before: &Item, after: &Item) {
-    if before.to_string() == after.to_string() {
+    if same_values(before, after) {
         return;
     }
     if let (Some(existing), Some(before), Some(after)) = (
@@ -278,7 +296,7 @@ fn merge_changes(existing: &mut Item, before: &Item, after: &Item) {
             match (existing.get_mut(name), before.get(name)) {
                 (Some(existing), Some(before)) => merge_changes(existing, before, after_value),
                 (Some(existing), None) => replace_item(existing, after_value.clone()),
-                (None, Some(before)) if before.to_string() == after_value.to_string() => {}
+                (None, Some(before)) if same_values(before, after_value) => {}
                 _ => {
                     existing.insert(name, after_value.clone());
                 }
@@ -286,6 +304,18 @@ fn merge_changes(existing: &mut Item, before: &Item, after: &Item) {
         }
     } else {
         replace_item(existing, after.clone());
+    }
+}
+
+fn same_values(before: &Item, after: &Item) -> bool {
+    match (before.as_table_like(), after.as_table_like()) {
+        (Some(before), Some(after)) => {
+            before.len() == after.len()
+                && before
+                    .iter()
+                    .all(|(key, value)| after.get(key).is_some_and(|next| same_values(value, next)))
+        }
+        _ => before.to_string() == after.to_string(),
     }
 }
 

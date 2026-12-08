@@ -4,10 +4,10 @@ use quip_models::download::{
     Downloader,
 };
 use std::{
-    fs::{DirBuilder, File},
+    fs::{self, DirBuilder, File},
     io::{self, IsTerminal},
-    os::unix::fs::DirBuilderExt,
-    path::{Component, Path},
+    os::unix::fs::{DirBuilderExt, MetadataExt},
+    path::{Component, Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -17,11 +17,11 @@ pub(crate) async fn run(
     label: &str,
 ) -> Result<(), DownloadError> {
     let downloader = Downloader::new(DownloadOptions::default())?;
-    create_destination(destination)?;
     eprintln!(
-        "Preparing {} ({})",
+        "Preparing {} ({}) in {}",
         label,
-        HumanBytes(manifest.total_bytes())
+        HumanBytes(manifest.total_bytes()),
+        destination.display(),
     );
 
     let token = DownloadCancellation::new();
@@ -46,24 +46,31 @@ pub(crate) async fn run(
     result.map(|_| ())
 }
 
-fn create_destination(path: &Path) -> Result<(), DownloadError> {
+pub(crate) fn prepare_destination(path: &Path) -> Result<PathBuf, DownloadError> {
     if path.as_os_str().is_empty() || path.components().any(|part| part == Component::ParentDir) {
         return Err(DownloadError::UnsafeDestination(
             "expected a nonempty directory path without parent traversal",
         ));
     }
-    match DirBuilder::new().mode(0o700).create(path) {
-        Ok(()) => {
-            let parent = path
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            File::open(parent)?.sync_all()?;
-        }
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error.into()),
+    let path: PathBuf = path.components().collect();
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&path)?;
+    let metadata = fs::symlink_metadata(&path)?;
+    if !metadata.is_dir()
+        || metadata.uid() != rustix::process::geteuid().as_raw()
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err(DownloadError::UnsafeDestination(
+            "download destination must be a private directory owned by the current user",
+        ));
     }
-    Ok(())
+    let path = fs::canonicalize(path)?;
+    if let Some(parent) = path.parent() {
+        File::open(parent)?.sync_all()?;
+    }
+    Ok(path)
 }
 
 const LOG_INTERVAL: Duration = Duration::from_secs(10);
@@ -207,14 +214,14 @@ mod tests {
     fn opens_the_same_private_destination_without_discarding_existing_files() {
         let root = tempfile::tempdir().unwrap();
         let destination = root.path().join("model");
-        create_destination(&destination).unwrap();
+        prepare_destination(&destination).unwrap();
         assert_eq!(
             destination.metadata().unwrap().permissions().mode() & 0o077,
             0
         );
         let existing = destination.join("existing-artifact");
         std::fs::write(&existing, b"cached data").unwrap();
-        create_destination(&destination).unwrap();
+        prepare_destination(&destination).unwrap();
         assert_eq!(std::fs::read(&existing).unwrap(), b"cached data");
     }
 }

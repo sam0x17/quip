@@ -1,6 +1,22 @@
 use super::*;
 
 #[test]
+fn state_guard_releases_the_lock_while_a_duplicate_descriptor_is_open() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+    let guard = StateGuard::acquire(&paths).unwrap();
+    let inherited = guard._lock.file.try_clone().unwrap();
+    assert!(StateGuard::acquire(&paths).is_err());
+
+    drop(guard);
+    let next = StateGuard::acquire(&paths).unwrap();
+
+    drop(inherited);
+    assert!(StateGuard::acquire(&paths).is_err());
+    drop(next);
+}
+
+#[test]
 fn complete_marker_still_requires_lock_and_directory_sync_before_binding() {
     let root = tempfile::tempdir().unwrap();
     let mut lock = OpenOptions::new()

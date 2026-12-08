@@ -10,7 +10,11 @@ use quip_models::EndpointConfig;
 use quip_types::{DaemonIdentity, TimestampMs};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{fmt, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    path::{Component, Path, PathBuf},
+};
 
 pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
 pub const MAX_SETTINGS_BYTES: usize = 256 * 1024;
@@ -50,6 +54,8 @@ pub struct Settings {
     pub system_prompt: String,
     #[serde(default)]
     pub skills: SkillPreferences,
+    #[serde(default, skip_serializing_if = "ModelStorage::is_default")]
+    pub model_storage: ModelStorage,
 }
 
 impl Default for Settings {
@@ -60,6 +66,7 @@ impl Default for Settings {
             execution: ExecutionSettings::JournalOnly,
             system_prompt: String::new(),
             skills: SkillPreferences::default(),
+            model_storage: ModelStorage::default(),
         }
     }
 }
@@ -99,6 +106,80 @@ impl Default for ExternalQwenSettings {
             replay_thinking: true,
         }
     }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModelStorage {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub directory: Option<PathBuf>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub locations: BTreeMap<String, PathBuf>,
+}
+
+impl ModelStorage {
+    fn is_default(&self) -> bool {
+        self.directory.is_none() && self.locations.is_empty()
+    }
+
+    /// Return the override for a catalog model, or its directory under the shared model root.
+    pub fn destination(&self, config: &Path, model: &str) -> SettingsResult<PathBuf> {
+        if quip_models::catalog::catalog_entry(model).is_none() {
+            return Err(SettingsError::Invalid("unknown model in model storage"));
+        }
+        if let Some(path) = self.locations.get(model) {
+            return model_path(path);
+        }
+        let root = match &self.directory {
+            Some(path) => model_path(path)?,
+            None => config.join("models"),
+        };
+        Ok(root.join(model))
+    }
+
+    fn validate(&self) -> SettingsResult<()> {
+        if self
+            .locations
+            .keys()
+            .any(|model| quip_models::catalog::catalog_entry(model).is_none())
+        {
+            return Err(SettingsError::Invalid("unknown model in model storage"));
+        }
+        for path in self.directory.iter().chain(self.locations.values()) {
+            check_model_path(path)?;
+        }
+        Ok(())
+    }
+}
+
+fn check_model_path(path: &Path) -> SettingsResult<()> {
+    let text = path
+        .to_str()
+        .ok_or(SettingsError::Invalid("model paths must be UTF-8"))?;
+    if text.len() > 4096
+        || text.chars().any(char::is_control)
+        || !(path.is_absolute() || text.starts_with("~/"))
+        || path.components().any(|part| part == Component::ParentDir)
+    {
+        return Err(SettingsError::Invalid(
+            "model directories require an absolute or home-relative path without parent traversal",
+        ));
+    }
+    Ok(())
+}
+
+fn model_path(path: &Path) -> SettingsResult<PathBuf> {
+    check_model_path(path)?;
+    if path.is_absolute() {
+        return Ok(path.components().collect());
+    }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .ok_or(SettingsError::Invalid(
+            "home-relative model path requires HOME",
+        ))?;
+    Ok(home.join(path.strip_prefix("~").expect("home-relative path")))
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -219,6 +300,7 @@ impl Settings {
                 "custom prompt exceeds its limit or contains NUL",
             ));
         }
+        self.model_storage.validate()?;
         if self.skills.additional_dirs.len() > 128 || self.skills.disabled_skills.len() > 1024 {
             return Err(SettingsError::Invalid(
                 "skill preferences exceed their item limit",

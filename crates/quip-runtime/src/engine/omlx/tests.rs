@@ -36,8 +36,17 @@ fn fixture_command(prepared: &PreparedOmlx) -> Command {
     command
 }
 
-async fn start_mock(prepared: &PreparedOmlx) -> Result<OmlxEngine, OmlxError> {
-    OmlxEngine::start(prepared, fixture_command(prepared), Duration::from_secs(5)).await
+async fn start_mock(base: &Path) -> Result<OmlxEngine, OmlxError> {
+    // Other parallel tests can claim the ephemeral port after we release it.
+    for _ in 0..5 {
+        let prepared = prepared(base, spare_port());
+        let command = fixture_command(&prepared);
+        match OmlxEngine::start(&prepared, command, Duration::from_secs(5)).await {
+            Err(OmlxError::AddressInUse) => continue,
+            result => return result,
+        }
+    }
+    Err(OmlxError::AddressInUse)
 }
 
 #[test]
@@ -117,8 +126,7 @@ fn mock_server() {
 #[tokio::test]
 async fn stops_only_when_inference_has_drained_and_closes_admission_afterward() {
     let root = tempfile::tempdir().unwrap();
-    let prepared = prepared(root.path(), spare_port());
-    let mut engine = start_mock(&prepared).await.unwrap();
+    let mut engine = start_mock(root.path()).await.unwrap();
     assert!(engine.status().await.unwrap().unwrap().is_idle());
     let admission = engine.admission();
     let lease = admission.try_acquire(1).unwrap();
@@ -146,8 +154,7 @@ async fn stops_only_when_inference_has_drained_and_closes_admission_afterward() 
 #[tokio::test]
 async fn ordinary_stop_rejects_bad_or_foreign_status_force_stops_the_actual_child() {
     let root = tempfile::tempdir().unwrap();
-    let prepared = prepared(root.path(), spare_port());
-    let mut engine = start_mock(&prepared).await.unwrap();
+    let mut engine = start_mock(root.path()).await.unwrap();
     for mode in ["malformed", "too large"] {
         fs::write(root.path().join("fixture-mode"), mode).unwrap();
         assert!(matches!(
@@ -171,21 +178,27 @@ async fn startup_refuses_unowned_ports_wrong_pids_and_unpinned_versions() {
     let root = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = NonZeroU16::new(listener.local_addr().unwrap().port()).unwrap();
+    let occupied = prepared(root.path(), port);
     assert!(matches!(
-        start_mock(&prepared(root.path(), port)).await,
+        OmlxEngine::start(
+            &occupied,
+            fixture_command(&occupied),
+            Duration::from_secs(5)
+        )
+        .await,
         Err(OmlxError::AddressInUse)
     ));
     drop(listener);
 
     fs::write(root.path().join("fixture-mode"), "foreign").unwrap();
-    let foreign = start_mock(&prepared(root.path(), spare_port())).await;
+    let foreign = start_mock(root.path()).await;
     assert!(
         matches!(&foreign, Err(OmlxError::ForeignListener)),
         "unexpected result: {:?}",
         foreign.err()
     );
     fs::write(root.path().join("fixture-mode"), "other version").unwrap();
-    let other_version = start_mock(&prepared(root.path(), spare_port())).await;
+    let other_version = start_mock(root.path()).await;
     assert!(
         matches!(&other_version, Err(OmlxError::VersionMismatch)),
         "unexpected result: {:?}",
