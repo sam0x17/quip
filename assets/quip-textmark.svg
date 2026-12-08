@@ -4,8 +4,8 @@
   <defs>
     <linearGradient id="quip-textmark-bands" gradientUnits="userSpaceOnUse"
                     x1="0" y1="0" x2="0" y2="54">
-      <stop offset="50%" stop-color="#b96955"/>
-      <stop offset="50%" stop-color="#4381a8"/>
+      <stop offset="50%" stop-color="#d75fd7"/>
+      <stop offset="50%" stop-color="#875fff"/>
     </linearGradient>
   </defs>
   <path fill="url(#quip-textmark-bands)" fill-rule="evenodd" d="
@@ -15,14 +15,14 @@
     M16 27 L22.9 15.8 C23.3 15.2 23.7 15 24.4 15 H33.6
     C34.3 15 34.7 15.2 35.1 15.8 L42 27 H32.5 L37.4 35.3 35.2 39.1
     C34.8 39.8 34.4 40 33.7 40 H24.4 C23.6 40 23.2 39.8 22.8 39.1 Z"/>
-  <g fill="#4381a8">
+  <g fill="#875fff">
     <path d="
       M61 17 H71 V35.9 C71 40 72.7 42 76.4 42 H78
       C79.7 42 80.7 41.6 81.8 40.5 L83.5 38.8 C84.6 37.7 85 36.5 85 34.6
       V17 H95 V50.5 H86.4 L85.6 46.4 83.3 48.7 C81.6 50.4 79.5 51.1 76.8 51.1
       H74 C65.8 51.1 61 46.2 61 38 Z"/>
     <path d="M102.5 17 H112.5 V50.5 H102.5 Z"/>
-    <path fill="#b96955" d="M102.5 4.5 H113.3 V9.1 L110.8 13.3 H102.5 Z"/>
+    <path fill="#d75fd7" d="M102.5 4.5 H113.3 V9.1 L110.8 13.3 H102.5 Z"/>
     <path fill-rule="evenodd" d="
       M120 17 H128.6 L129.4 21.1 131.7 18.8 C133.4 17.1 135.7 16.3 138.3 16.3
       H140.8 C149.8 16.3 155.6 22 155.6 30.6 V35.1 C155.6 38.8 154.4 41.3 152 43.7

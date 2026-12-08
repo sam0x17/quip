@@ -4,8 +4,8 @@
   <defs>
     <linearGradient id="quip-icon-bands" gradientUnits="userSpaceOnUse"
                     x1="0" y1="0" x2="0" y2="54">
-      <stop offset="50%" stop-color="#b96955"/>
-      <stop offset="50%" stop-color="#4381a8"/>
+      <stop offset="50%" stop-color="#d75fd7"/>
+      <stop offset="50%" stop-color="#875fff"/>
     </linearGradient>
   </defs>
   <path fill="url(#quip-icon-bands)" fill-rule="evenodd" d="

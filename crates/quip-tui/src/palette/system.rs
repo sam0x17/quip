@@ -649,7 +649,7 @@ fn bell_weight(lightness: f64) -> f64 {
     (gaussian(lightness) - gaussian(0.0)) / (1.0 - gaussian(0.0))
 }
 
-fn contrast(a: Rgb, b: Rgb) -> f64 {
+pub(super) fn contrast(a: Rgb, b: Rgb) -> f64 {
     let luminance = |rgb: Rgb| {
         let [r, g, b] = rgb.map(oklab::linearize);
         0.2126 * r + 0.7152 * g + 0.0722 * b
