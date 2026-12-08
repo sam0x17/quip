@@ -125,6 +125,13 @@ reject concurrent changes to the underlying file. Saved settings apply when the
 daemon next starts. The custom prompt is limited to 64 KiB and is applied to
 existing chats when their next execution begins.
 
+In chat, `/settings` edits the system prompt and global skill discovery. The
+model catalog is visible in the panel. Choosing catalog weights, setting the
+resident instance count and idle timeout, and enabling Lightpanda require
+managed backend support. The panel saves settings before attempting a normal
+service restart. If a turn is active, reopen the panel to retry application
+after it finishes. Foreground daemons apply saved changes on restart.
+
 `daemon stop` and `daemon restart` refuse while work is active. Use `--force`
 to record a pause and wait for owned work to wind down. Restart preserves those
 paused runs for explicit resume. `daemon rollback` restores the previous
@@ -164,11 +171,13 @@ reference. Full text remains stored for model replay and print output.
 | Ctrl-C | Clear the draft |
 | Ctrl-C twice, Ctrl-D on an empty draft, or `/quit` | Detach the client while accepted work continues |
 
-Available commands are `/help`, `/rename NAME`, `/new`, `/resume [ID]`, `/pause`,
-`/run-resume`, `/session`, `/older`, `/latest`, and `/quit`. `/run-resume` retries
-an unfinished turn after its blockers are resolved. A new prompt cannot replace
-an unfinished turn. Goal loops, steering queues, `/settings`, model switching,
-MCP/browser tools, and the remaining Pi interface features are still pending.
+Available commands are `/help`, `/settings`, `/rename NAME`, `/new`,
+`/resume [ID]`, `/pause`, `/run-resume`, `/session`, `/older`, `/latest`, and
+`/quit`. `/run-resume` retries an unfinished turn after its blockers are resolved.
+A new prompt cannot replace an unfinished turn. Use `--tui-mode=regular` to keep
+the chat on the main terminal screen. The resume picker opens on that screen
+before entering the default fullscreen chat. Goal loops, steering queues, model
+switching, MCP/browser tools, and other Pi interface features remain pending.
 
 ### Print, piped input, and JSONL
 
