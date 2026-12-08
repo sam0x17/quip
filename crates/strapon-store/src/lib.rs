@@ -4,10 +4,12 @@
 //! audit events, and successful command receipts share a SQLite transaction.
 //! Callers publish wake notifications only after `execute` returns successfully.
 
+mod blobs;
 mod commands;
 mod error;
 mod schema;
 
+pub use blobs::{BlobStore, MAX_BLOB_RANGE_BYTES};
 pub use error::{Result, StoreError};
 pub use schema::SCHEMA_VERSION;
 
@@ -17,7 +19,7 @@ use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
 use strapon_types::*;
 
-/// Larger content needs blob references; this crate does not store blob bytes.
+/// Larger content needs references to bytes stored in [`BlobStore`].
 pub const MAX_RECORD_BYTES: usize = 1024 * 1024;
 /// Queries may return fewer rows than the requested item count. Continue from
 /// the last returned cursor; no row is skipped when a byte boundary is reached.
@@ -25,6 +27,19 @@ pub const MAX_PAGE_BYTES: usize = 2 * 1024 * 1024;
 
 pub struct Store {
     connection: Connection,
+}
+
+/// Whether this transaction applied a command or returned its historical receipt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandDisposition {
+    Applied,
+    Replayed,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommandExecution {
+    pub outcome: CommandOutcome,
+    pub disposition: CommandDisposition,
 }
 
 impl Store {
@@ -97,6 +112,17 @@ impl Store {
         request: &CommandRequest,
         now: TimestampMs,
     ) -> Result<CommandOutcome> {
+        Ok(self.execute_with_disposition(request, now)?.outcome)
+    }
+
+    /// Select the disposition under the same write transaction as receipt lookup
+    /// and command application. Only a freshly applied start may authorize tool
+    /// dispatch; a replayed start can describe a tool that has already settled.
+    pub fn execute_with_disposition(
+        &mut self,
+        request: &CommandRequest,
+        now: TimestampMs,
+    ) -> Result<CommandExecution> {
         let request_hash = request_hash(request)?;
         let tx = self
             .connection
@@ -114,7 +140,10 @@ impl Store {
                     "command ID was already used with another request".into(),
                 ));
             }
-            return Ok(serde_json::from_str(&outcome)?);
+            return Ok(CommandExecution {
+                outcome: serde_json::from_str(&outcome)?,
+                disposition: CommandDisposition::Replayed,
+            });
         }
         sql_integer(now)?;
         let before = last_sequence(&tx)?;
@@ -136,7 +165,10 @@ impl Store {
             params![request.id.to_string(), request_hash, json(&outcome)?],
         )?;
         tx.commit()?;
-        Ok(outcome)
+        Ok(CommandExecution {
+            outcome,
+            disposition: CommandDisposition::Applied,
+        })
     }
 
     pub fn get_session(&self, id: SessionId) -> Result<Session> {

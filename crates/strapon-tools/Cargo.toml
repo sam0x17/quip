@@ -14,7 +14,35 @@ include = ["src/**", "tests/**", "Cargo.toml", "README.md", "LICENSE"]
 [lints]
 workspace = true
 
+[[bin]]
+name = "strapon-tools-exec-helper"
+path = "src/bin/exec-helper.rs"
+required-features = ["native"]
+
+[dependencies]
+strapon-types = { path = "../strapon-types", version = "0.1.0-alpha.1" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["process"], optional = true }
+tokio-util = { version = "0.7.20", features = ["rt"], optional = true }
+tempfile = { workspace = true, optional = true }
+rustix = { workspace = true, features = ["fs"], optional = true }
+ignore = { version = "0.4.35", optional = true }
+globset = { version = "0.4.22", optional = true }
+regex = { version = "1.13.2", optional = true }
+similar = { version = "3.2.1", optional = true }
+
 [features]
 default = ["native"]
 sdk = []
-native = ["sdk"]
+native = ["sdk", "dep:tokio", "dep:tokio-util", "dep:tempfile", "dep:rustix", "dep:ignore", "dep:globset", "dep:regex", "dep:similar", "dep:libproc", "dep:sysctl"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libproc = { version = "0.15.0", optional = true }
+sysctl = { version = "0.7.1", optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["process"] }
+sha2.workspace = true

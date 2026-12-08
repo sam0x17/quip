@@ -108,6 +108,10 @@ pub struct ProcessIdentity {
 pub struct ToolOutcome {
     pub content: Vec<ContentBlock>,
     pub is_error: bool,
+    /// Exit/timeout/cancellation details and other machine-readable evidence.
+    /// These values are journaled without being injected into model context.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub structured_content: Value,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -137,7 +137,7 @@ async fn raw_reply(paths: &RuntimePaths, action: ClientAction) -> String {
 
 async fn execute(client: &mut Client, request: &CommandRequest) -> CommandOutcome {
     match ask(client, ClientAction::Execute(Box::new(request.clone()))).await {
-        ServerResult::Command(outcome) => outcome,
+        ServerResult::Command(outcome) => *outcome,
         other => panic!("expected command receipt, got {other:?}"),
     }
 }
@@ -434,6 +434,7 @@ async fn restart_recovers_started_tools_and_fences_the_previous_executor() {
     assert_eq!(last_event(&mut client).await, after_recovery);
 
     let outcome = ToolOutcome {
+        structured_content: serde_json::Value::Null,
         content: vec![ContentBlock::text("confirmed by fixture")],
         is_error: false,
     };
@@ -536,7 +537,7 @@ async fn unsupported_protocol_is_correlated_and_does_not_execute_the_command() {
         panic!("compatible request did not return a receipt");
     };
     assert_eq!(receipt.command_id, create.id);
-    assert_eq!(execute(&mut client, &create).await, receipt);
+    assert_eq!(execute(&mut client, &create).await, *receipt);
     drop(client);
     daemon.stop().await;
 }

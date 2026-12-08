@@ -214,7 +214,9 @@ fn dispatch(
             last_event: store.last_event_sequence()?,
             daemon_pid: std::process::id(),
         },
-        ClientAction::Execute(command) => ServerResult::Command(store.execute(&command, now_ms())?),
+        ClientAction::Execute(command) => {
+            ServerResult::Command(Box::new(store.execute(&command, now_ms())?))
+        }
         ClientAction::ListSessions { limit } => ServerResult::Sessions(store.list_sessions(limit)?),
         ClientAction::GetSession { session_id } => {
             ServerResult::Session(store.get_session(session_id)?)

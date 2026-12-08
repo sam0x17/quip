@@ -20,6 +20,9 @@ struct Arguments {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Internal process handoff used after a durable tool start and PID binding.
+    #[command(name = "__exec-gate", hide = true)]
+    ExecGate,
     /// Run the foreground daemon; user-service installation comes in a later milestone.
     Daemon {
         #[command(subcommand)]
@@ -84,16 +87,28 @@ enum SessionAction {
     },
 }
 
-#[tokio::main]
-async fn main() {
-    if let Err(error) = run().await {
+fn main() {
+    if let Err(error) = launch() {
         eprintln!("strapon: {error}");
         std::process::exit(1);
     }
 }
 
-async fn run() -> Result<(), Box<dyn std::error::Error>> {
+fn launch() -> Result<(), Box<dyn std::error::Error>> {
     let arguments = Arguments::parse();
+    // The process gate must work without HOME or a daemon connection, and must
+    // not start async worker threads before replacing its own process image.
+    if matches!(arguments.command, Some(Action::ExecGate)) {
+        strapon_tools::exec_shell_gate()?;
+        return Ok(());
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run(arguments))
+}
+
+async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
     let Some(action) = arguments.command else {
         Arguments::command().print_help()?;
         println!();
@@ -110,6 +125,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     match action {
+        Action::ExecGate => unreachable!("exec gate is handled before runtime startup"),
         Action::Daemon {
             command: DaemonAction::Run,
         } => {
@@ -139,7 +155,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .await?;
                     return Ok(());
                 }
-                Action::Daemon { .. } | Action::Path => unreachable!(),
+                Action::Daemon { .. } | Action::Path | Action::ExecGate => unreachable!(),
             };
             println!(
                 "{}",

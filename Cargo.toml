@@ -14,6 +14,8 @@ publish = false
 [workspace.dependencies]
 strapon-types = { path = "crates/strapon-types", version = "0.1.0-alpha.1" }
 strapon-store = { path = "crates/strapon-store", version = "0.1.0-alpha.1" }
+strapon-models = { path = "crates/strapon-models", version = "0.1.0-alpha.1" }
+strapon-tools = { path = "crates/strapon-tools", version = "0.1.0-alpha.1", default-features = false }
 strapon-runtime = { path = "crates/strapon-runtime", version = "0.1.0-alpha.1", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
@@ -26,6 +28,7 @@ clap = { version = "4.6.10", features = ["derive"] }
 tempfile = "3.27.0"
 fs2 = "0.4.3"
 rustix = { version = "1.1", features = ["process"] }
+time = { version = "0.3.55", features = ["parsing"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

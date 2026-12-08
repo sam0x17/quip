@@ -15,7 +15,10 @@ ID with a different body fails. JSON object key order does not affect this check
 array order does. Failed commands roll back and leave no receipt.
 
 A saved receipt acknowledges past work. It does not authorize a runtime to launch
-a tool again. Publish wake notifications only after a successful commit.
+a tool again. `execute_with_disposition` returns `Applied` or `Replayed`, decided
+within the same transaction; tool dispatch requires `Applied`. The `execute`
+wrapper returns only the original command outcome for protocol compatibility.
+Publish wake notifications only after a successful commit.
 
 The store enforces these boundaries:
 
@@ -54,9 +57,32 @@ limit can shorten a page. Continue branch history from the last returned node
 sequence. `list_sessions` currently returns a bounded recent window without a
 pagination cursor.
 
-Blob references can be recorded, but blob byte storage is not implemented here.
-Importing existing chats, projecting model context, and managing goal state also
-remain outside this crate's current scope.
+`BlobStore::open(blob_directory)` creates an owner-only directory beneath an
+existing private parent. `put(reader, media_type, max_bytes)` streams raw bytes
+through a bounded buffer and computes SHA256 itself. A same-directory temporary
+file is synced, renamed without replacing an existing digest, and followed by a
+directory sync before returning `BlobRef`. Reuse verifies the existing file's
+length and complete digest. A corrupt existing file is left untouched and causes
+an error. Invalid UTF-8 is preserved byte for byte.
+
+`put_with_cancel` checks a callback between reads and before activation; callers
+must interrupt a blocking reader themselves. Read errors, limit overflow, and
+cancellation remove the temporary file without publishing a new blob. Abrupt
+process death can leave an inactive `.partial-` file. Blob publication and journal
+commits are separate, so a later failed journal transaction can leave an
+unreferenced blob. No automatic deletion or garbage collection runs yet.
+
+`open_reader` verifies the complete file using bounded memory, then returns a
+read-only file at offset zero. `read_range` returns at most 1 MiB and verifies the
+whole blob first. Reuse a reader and seek when making repeated range reads. Files
+are immutable by convention; verification cannot prevent another process running
+as the same user from changing a returned file later. Digests must be exactly 64
+lowercase hexadecimal characters. Storage uses pinned directory descriptors and
+rejects symlink entries, foreign owners, hardlinked blob files, and permissions
+that grant group or other access.
+
+Importing existing chats, projecting model context, and managing goal state remain
+outside this crate's current scope.
 
 Run the focused checks with:
 
@@ -68,4 +94,5 @@ cargo clippy -p strapon-store --all-targets -- -D warnings
 The integration tests cover transactional rollback after injected failure, CAS
 races between connections, receipt replay, branch history, lease fencing, recovery
 of uncertain tool outcomes, mail consumption, query size limits, and refusal to
-modify foreign or newer databases.
+modify foreign or newer databases. Blob tests cover interrupted writes, byte
+preservation, deduplication, corruption, range bounds, and private file handling.

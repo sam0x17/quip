@@ -1,1 +1,14 @@
-//! Model transports, catalogs, and backend adapters for strapon.
+//! Bounded local-model transports and pinned capability profiles.
+#![doc = include_str!("../README.md")]
+
+mod assembler;
+pub mod catalog;
+mod provider;
+mod request;
+mod sse;
+mod token_count;
+mod types;
+
+pub use provider::{CompletionStream, EndpointConfig, OpenAiProvider, ProxyPolicy};
+pub use request::{CompletionRequest, ImageSource, RequestMessage, UserContent};
+pub use types::*;

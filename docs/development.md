@@ -45,10 +45,10 @@ cargo tree -p strapon-tools --no-default-features --features sdk --edges normal 
 Repeat the two checks with `cargo +1.89.0` when changing features or dependencies.
 The runtime's normal client dependency tree must exclude `strapon-store`,
 `strapon-agent`, and `strapon-models`. The SDK must also exclude
-`strapon-runtime` and the MCP client. CI verifies these trees and checks that
-only the requested root feature is enabled. Expand its dependency exclusions
-when native tools or MCP implementations gain dependencies; the SDK must stay
-usable without either implementation.
+`strapon-runtime`, the MCP client, and native search/process libraries. CI verifies
+these trees and checks that only the requested root feature is enabled. Keep the
+dependency exclusions current as native tools and MCP gain dependencies; the SDK
+must stay usable without either implementation.
 
 ## CI and packaging
 

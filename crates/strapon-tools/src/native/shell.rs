@@ -1,0 +1,700 @@
+use super::{Cancellation, DisplayMode, OutputCapture, ToolContext, check_cancelled};
+use crate::{BashArgs, ToolError, ToolResult};
+use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
+use serde_json::json;
+use std::{
+    collections::BTreeSet,
+    io,
+    os::unix::{ffi::OsStrExt, process::CommandExt, process::ExitStatusExt},
+    process::{Child, Command, ExitStatus, Stdio},
+    time::Duration,
+};
+use strapon_types::{ContentBlock, ProcessIdentity};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    process::{ChildStderr, ChildStdin, ChildStdout},
+    time::{Instant, interval, sleep_until},
+};
+
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
+const DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Owns an unreaped PID until its process group has been signaled. This matters:
+/// signaling after reaping could target a newly reused PID/process-group ID.
+struct OwnedProcess {
+    child: Child,
+    pid: Pid,
+    reaped: bool,
+    // EOF grants execution, so Drop must kill/reap while this stays open.
+    gate: Option<ChildStdin>,
+}
+
+#[derive(Default)]
+struct CleanupReport {
+    background_interrupted: bool,
+    inspection_failed: bool,
+}
+
+impl OwnedProcess {
+    fn new(mut child: Child) -> io::Result<Self> {
+        let Some(pid) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::other("child returned an invalid process ID"));
+        };
+        Ok(Self {
+            child,
+            pid,
+            reaped: false,
+            gate: None,
+        })
+    }
+
+    fn exited(&mut self) -> io::Result<bool> {
+        if self.reaped {
+            return Err(io::Error::from_raw_os_error(
+                rustix::io::Errno::CHILD.raw_os_error(),
+            ));
+        }
+        match waitid(
+            WaitId::Pid(self.pid),
+            WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+        ) {
+            // Darwin can return a pending stop event despite the EXITED filter.
+            // A stopped leader still needs a signal before blocking reaping.
+            Ok(status) => {
+                Ok(status
+                    .is_some_and(|status| status.exited() || status.killed() || status.dumped()))
+            }
+            Err(rustix::io::Errno::INTR) => Ok(false),
+            Err(rustix::io::Errno::CHILD) => {
+                // The caller must not install an external child reaper. If one
+                // nevertheless consumed this child, its PID is no longer ours.
+                self.reaped = true;
+                Err(rustix::io::Errno::CHILD.into())
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Darwin signals a snapshot of group members. Forks during that traversal
+    /// can miss one signal, so rescan/re-signal before releasing our PID reservation.
+    fn kill_group(&mut self) -> io::Result<CleanupReport> {
+        if self.reaped {
+            return Ok(CleanupReport::default());
+        }
+        let deadline = std::time::Instant::now() + CLEANUP_TIMEOUT;
+        let mut quiescent = None;
+        let mut report = CleanupReport::default();
+        loop {
+            // ECHILD disarms before any further signal. The runtime must own
+            // child reaping exclusively during the syscall gap that remains.
+            let leader_exited = self.exited()?;
+            let mut should_signal = true;
+            let inspection_error = match group_snapshot(self.pid) {
+                Ok(snapshot) => {
+                    let running = snapshot.iter().any(|member| member.runnable);
+                    report.background_interrupted |= running;
+                    if leader_exited && !running {
+                        // Two equal complete snapshots close the interval where
+                        // a member forks after enumeration, then becomes a zombie
+                        // before its state is read. Start identity also detects reuse.
+                        if quiescent.as_ref() == Some(&snapshot) {
+                            return Ok(report);
+                        }
+                        quiescent = Some(snapshot);
+                        // A signal here could kill an omitted child before the
+                        // next snapshot, hiding that background work was interrupted.
+                        should_signal = false;
+                    } else {
+                        quiescent = None;
+                    }
+                    None
+                }
+                Err(error) => {
+                    quiescent = None;
+                    // A signal after failed inspection may interrupt unseen work.
+                    // Preserve this uncertainty even if later snapshots succeed.
+                    report.inspection_failed = true;
+                    Some(error)
+                }
+            };
+            let signal_error = if should_signal {
+                match kill_process_group(self.pid, Signal::KILL) {
+                    Ok(()) | Err(rustix::io::Errno::SRCH) => None,
+                    Err(error) => Some(io::Error::from(error)),
+                }
+            } else {
+                None
+            };
+            if std::time::Instant::now() >= deadline {
+                return Err(inspection_error.or(signal_error).unwrap_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "process group did not become quiescent",
+                    )
+                }));
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+    }
+
+    fn reap(&mut self) -> io::Result<ExitStatus> {
+        if self.reaped {
+            return Err(rustix::io::Errno::CHILD.into());
+        }
+        match self.child.wait() {
+            Ok(status) => {
+                self.reaped = true;
+                Ok(status)
+            }
+            Err(error) => {
+                if error.raw_os_error() == Some(rustix::io::Errno::CHILD.raw_os_error()) {
+                    self.reaped = true;
+                }
+                Err(error)
+            }
+        }
+    }
+}
+
+impl Drop for OwnedProcess {
+    fn drop(&mut self) {
+        if !self.reaped {
+            if self.kill_group().is_err() && !self.reaped {
+                let _ = self.child.kill();
+            }
+            // A dropped execution future leaves no detached cleanup task. As
+            // with any SIGKILL, a kernel-uninterruptible child can delay wait.
+            let _ = self.reap();
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    Finished,
+    Cancelled,
+    TimedOut,
+    OutputLimit,
+    BindFailed,
+    CaptureFailed,
+}
+
+pub(crate) async fn bash(
+    args: BashArgs,
+    context: &ToolContext,
+    cancellation: Cancellation,
+) -> Result<ToolResult, ToolError> {
+    check_cancelled(&cancellation)?;
+    let timeout = timeout_duration(args.timeout, context.limits.max_execution_time)?;
+    let started = Instant::now();
+    let deadline = started
+        .checked_add(timeout)
+        .ok_or_else(|| ToolError::Invalid("shell timeout is too large".into()))?;
+    if args.command.contains('\0') || args.command.len() > 1024 * 1024 {
+        return Err(ToolError::Invalid(
+            "shell command contains NUL or exceeds 1 MiB".into(),
+        ));
+    }
+    if !context.shell.is_absolute() || !context.shell.is_file() {
+        return Err(ToolError::Invalid(
+            "shell must be an existing absolute executable path".into(),
+        ));
+    }
+    validate_environment(context)?;
+    let cwd = std::fs::canonicalize(&context.cwd)?;
+    if !context.exec_helper.is_absolute() || !context.exec_helper.is_file() {
+        return Err(ToolError::Invalid(
+            "execution helper must be an existing absolute executable path".into(),
+        ));
+    }
+    let gate_payload = super::encode_exec_gate(&context.shell, &args.command)?;
+    let mut capture = OutputCapture::new(&context.limits, DisplayMode::Tail)?;
+    let child = Command::new(&context.exec_helper)
+        .arg("__exec-gate")
+        .env_clear()
+        .envs(context.environment.iter().map(|(key, value)| (key, value)))
+        .env("PWD", &cwd)
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()?;
+    // Install ownership before converting stdio to async handles: registration
+    // can fail after spawn, and std::process::Child does not kill on drop.
+    let mut process = OwnedProcess::new(child)?;
+    let gate = process
+        .child
+        .stdin
+        .take()
+        .ok_or_else(|| ToolError::Uncertain("spawned shell has no start gate".into()))?;
+    process.gate = Some(
+        ChildStdin::from_std(gate)
+            .map_err(|_| ToolError::Uncertain("could not register execution gate stdin".into()))?,
+    );
+    let mut stdout = ChildStdout::from_std(
+        process
+            .child
+            .stdout
+            .take()
+            .ok_or_else(|| ToolError::Uncertain("spawned shell has no stdout pipe".into()))?,
+    )
+    .map_err(|_| ToolError::Uncertain("could not register shell stdout".into()))?;
+    let mut stderr = ChildStderr::from_std(
+        process
+            .child
+            .stderr
+            .take()
+            .ok_or_else(|| ToolError::Uncertain("spawned shell has no stderr pipe".into()))?,
+    )
+    .map_err(|_| ToolError::Uncertain("could not register shell stderr".into()))?;
+
+    let mut stop = match process_identity(process.pid) {
+        Ok(identity) => {
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => Stop::Cancelled,
+                _ = sleep_until(deadline) => Stop::TimedOut,
+                result = context.process_observer.spawned(identity) => {
+                    if result.is_ok() { Stop::Finished } else { Stop::BindFailed }
+                }
+            }
+        }
+        Err(_) => Stop::BindFailed,
+    };
+    if stop == Stop::Finished {
+        // The observer may itself cancel the token and still return Ok in the
+        // same poll. Do not release a command after that cancellation.
+        if cancellation.is_cancelled() {
+            stop = Stop::Cancelled;
+        } else if Instant::now() >= deadline {
+            stop = Stop::TimedOut;
+        }
+    }
+    if stop == Stop::Finished {
+        stop = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Stop::Cancelled,
+            _ = sleep_until(deadline) => Stop::TimedOut,
+            write = process.gate.as_mut().expect("gate is owned until release").write_all(&gate_payload) => {
+                if write.is_ok() { Stop::Finished } else { Stop::BindFailed }
+            }
+        };
+    }
+    if stop == Stop::Finished {
+        if cancellation.is_cancelled() {
+            stop = Stop::Cancelled;
+        } else if Instant::now() >= deadline {
+            stop = Stop::TimedOut;
+        }
+    }
+    if stop == Stop::Finished {
+        // A complete frame plus EOF grants execution. On cancellation the pipe
+        // stays in OwnedProcess until its Drop/cleanup has stopped the helper.
+        drop(process.gate.take());
+    }
+    let mut stdout_open = true;
+    let mut stderr_open = true;
+    let mut shell_exited = false;
+    let mut output_complete = true;
+    let mut stdout_chunk = [0_u8; 8192];
+    let mut stderr_chunk = [0_u8; 8192];
+    let mut poll = interval(POLL_INTERVAL);
+    if stop == Stop::Finished {
+        loop {
+            if shell_exited && !stdout_open && !stderr_open {
+                break;
+            }
+            tokio::select! {
+                _ = cancellation.cancelled() => { stop = Stop::Cancelled; break; }
+                _ = sleep_until(deadline) => { stop = Stop::TimedOut; break; }
+                _ = poll.tick() => {
+                    match process.exited() {
+                        Ok(exited) => shell_exited |= exited,
+                        Err(_) => { stop = Stop::CaptureFailed; break; }
+                    }
+                }
+                read = stdout.read(&mut stdout_chunk), if stdout_open => {
+                    match read {
+                        Ok(0) => stdout_open = false,
+                        Ok(length) => match capture.push(&stdout_chunk[..length]) {
+                            Ok(true) => {},
+                            Ok(false) => { stop = Stop::OutputLimit; break; },
+                            Err(_) => { stop = Stop::CaptureFailed; break; }
+                        },
+                        Err(_) => { stop = Stop::CaptureFailed; break; }
+                    }
+                }
+                read = stderr.read(&mut stderr_chunk), if stderr_open => {
+                    match read {
+                        Ok(0) => stderr_open = false,
+                        Ok(length) => match capture.push(&stderr_chunk[..length]) {
+                            Ok(true) => {},
+                            Ok(false) => { stop = Stop::OutputLimit; break; },
+                            Err(_) => { stop = Stop::CaptureFailed; break; }
+                        },
+                        Err(_) => { stop = Stop::CaptureFailed; break; }
+                    }
+                }
+            }
+        }
+    }
+
+    // Keep the unreaped group leader reserved until every signal is sent.
+    let cleanup = process.kill_group();
+    // A redirected background job can retain no pipe and outlive the leader.
+    // Cleaning it up is an interrupted effect, even if the leader exited zero.
+    let background_interrupted = stop == Stop::Finished
+        && cleanup
+            .as_ref()
+            .is_ok_and(|report| report.background_interrupted);
+    let group_inspection_failed = cleanup
+        .as_ref()
+        .is_ok_and(|report| report.inspection_failed);
+    let cleanup_failed = cleanup.is_err();
+    if cleanup_failed && !process.reaped {
+        let _ = process.child.kill();
+    }
+    let drain_deadline = Instant::now() + DRAIN_TIMEOUT;
+    while stdout_open || stderr_open {
+        tokio::select! {
+            _ = sleep_until(drain_deadline) => { output_complete = false; break; }
+            read = drain_one(&mut stdout, &mut stdout_chunk), if stdout_open => {
+                match read {
+                    Ok(0) => stdout_open = false,
+                    Ok(length) => {
+                        if capture.push(&stdout_chunk[..length]).is_err() { output_complete = false; break; }
+                    }
+                    Err(_) => { output_complete = false; stdout_open = false; }
+                }
+            }
+            read = drain_one(&mut stderr, &mut stderr_chunk), if stderr_open => {
+                match read {
+                    Ok(0) => stderr_open = false,
+                    Ok(length) => {
+                        if capture.push(&stderr_chunk[..length]).is_err() { output_complete = false; break; }
+                    }
+                    Err(_) => { output_complete = false; stderr_open = false; }
+                }
+            }
+        }
+    }
+    let status = process
+        .reap()
+        .map_err(|_| ToolError::Uncertain("could not reap the shell process".into()))?;
+    let exit_code = status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
+    output_complete &= !capture.is_limited() && stop != Stop::CaptureFailed;
+    let uncertain = stop != Stop::Finished
+        || cleanup_failed
+        || !output_complete
+        || background_interrupted
+        || group_inspection_failed;
+    let metadata = json!({
+        "exit_code": exit_code,
+        "wall_time_seconds": started.elapsed().as_secs_f64(),
+        "timed_out": stop == Stop::TimedOut,
+        "cancelled": stop == Stop::Cancelled,
+        "binding_failed": stop == Stop::BindFailed,
+        "capture_failed": stop == Stop::CaptureFailed,
+        "cleanup_failed": cleanup_failed,
+        "background_interrupted": background_interrupted,
+        "group_inspection_failed": group_inspection_failed,
+        "output_complete": output_complete,
+        "outcome_unknown": uncertain,
+        "shell_exited_before_stop": shell_exited,
+    });
+    let mut result = capture
+        .finish(context, metadata, !status.success() || uncertain)
+        .map_err(|_| {
+            ToolError::Uncertain(
+                "shell finished but its captured output could not be stored".into(),
+            )
+        })?;
+    let note = match stop {
+        Stop::Finished => None,
+        Stop::Cancelled => Some("Command cancelled; partial external effects may require reconciliation.".to_owned()),
+        Stop::TimedOut => Some(format!("Command timed out after {} seconds; partial external effects may require reconciliation.", timeout.as_secs_f64())),
+        Stop::OutputLimit => Some("Command stopped at its output capture limit; captured bytes are available, and external effects may require reconciliation.".to_owned()),
+        Stop::BindFailed => Some("The spawned process identity could not be recorded; its group was stopped before releasing the command.".to_owned()),
+        Stop::CaptureFailed => Some("Shell output capture failed; external effects require reconciliation.".to_owned()),
+    };
+    if let Some(note) = note {
+        result.content.push(ContentBlock::text(note));
+    }
+    if cleanup_failed {
+        result.content.push(ContentBlock::text("The process group could not be fully signaled; inspect the recorded process identity before continuing."));
+    }
+    if background_interrupted {
+        result.content.push(ContentBlock::text("Background work remained after the shell exited. Its owned process group was stopped; inspect partial effects before continuing."));
+    }
+    if group_inspection_failed {
+        result.content.push(ContentBlock::text("The shell exited, but remaining process-group activity could not be verified. Inspect the recorded process identity before continuing."));
+    }
+    if !output_complete && stop != Stop::OutputLimit {
+        result
+            .content
+            .push(ContentBlock::text("Captured output is incomplete."));
+    }
+    Ok(result)
+}
+
+async fn drain_one(reader: &mut (impl AsyncRead + Unpin), buffer: &mut [u8]) -> io::Result<usize> {
+    reader.read(buffer).await
+}
+
+fn timeout_duration(requested: Option<f64>, maximum: Duration) -> Result<Duration, ToolError> {
+    match requested {
+        None => Ok(maximum),
+        Some(value) => {
+            let duration = Duration::try_from_secs_f64(value).map_err(|_| {
+                ToolError::Invalid("timeout must be a finite positive number of seconds".into())
+            })?;
+            if duration.is_zero() || duration > maximum {
+                return Err(ToolError::Invalid(format!(
+                    "timeout must be positive and at most {} seconds",
+                    maximum.as_secs_f64(),
+                )));
+            }
+            Ok(duration)
+        }
+    }
+}
+
+fn validate_environment(context: &ToolContext) -> Result<(), ToolError> {
+    let mut names = BTreeSet::new();
+    for (name, value) in &context.environment {
+        let name = name.as_bytes();
+        if name.is_empty()
+            || name.contains(&b'=')
+            || name.contains(&0)
+            || value.as_bytes().contains(&0)
+            || !names.insert(name)
+        {
+            return Err(ToolError::Invalid(
+                "chat environment contains an invalid or duplicate variable".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn process_identity(pid: Pid) -> io::Result<ProcessIdentity> {
+    let (start_identity, boot_identity) = platform_identity(pid.as_raw_nonzero().get())?;
+    Ok(ProcessIdentity {
+        pid: pid.as_raw_nonzero().get() as u32,
+        start_identity,
+        boot_identity,
+        process_group: Some(pid.as_raw_nonzero().get() as u32),
+    })
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct GroupMember {
+    pid: u32,
+    start_identity: String,
+    runnable: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn group_snapshot(group: Pid) -> io::Result<Vec<GroupMember>> {
+    use std::io::Read;
+    let mut members = Vec::new();
+    for (index, entry) in std::fs::read_dir("/proc")?.enumerate() {
+        if index >= 100_000 {
+            return Err(io::Error::other("process inspection limit reached"));
+        }
+        let entry = entry?;
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|value| value.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        let Some(pid) = Pid::from_raw(pid) else {
+            continue;
+        };
+        if pid == group {
+            continue;
+        }
+        match rustix::process::getpgid(Some(pid)) {
+            Ok(actual) if actual == group => {}
+            Ok(_) | Err(rustix::io::Errno::SRCH) => continue,
+            Err(error) => return Err(error.into()),
+        }
+        let file = match std::fs::File::open(entry.path().join("stat")) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let mut stat = Vec::new();
+        if let Err(error) = file.take(16_385).read_to_end(&mut stat) {
+            if error.kind() == io::ErrorKind::NotFound {
+                continue;
+            }
+            return Err(error);
+        }
+        if stat.len() > 16_384 {
+            return Err(io::Error::other("process stat exceeds its limit"));
+        }
+        let stat = parse_linux_stat(&stat)?;
+        if stat.process_group == group.as_raw_nonzero().get() {
+            members.push(GroupMember {
+                pid: pid.as_raw_nonzero().get() as u32,
+                start_identity: stat.start_ticks.to_string(),
+                runnable: !matches!(stat.state, b'Z' | b'X'),
+            });
+        }
+    }
+    members.sort_unstable();
+    Ok(members)
+}
+
+#[cfg(target_os = "macos")]
+fn group_snapshot(group: Pid) -> io::Result<Vec<GroupMember>> {
+    use libproc::processes::{ProcFilter, pids_by_type};
+    let group = group.as_raw_nonzero().get() as u32;
+    let mut members = Vec::new();
+    for pid in pids_by_type(ProcFilter::ByProgramGroup { pgrpid: group })? {
+        if pid == 0 || pid == group {
+            continue;
+        }
+        // A member can disappear after listing. Retry an unresolved snapshot;
+        // never count unknown process state as evidence of completed cleanup.
+        match libproc::proc_pid::pidinfo::<libproc::bsd_info::BSDInfo>(pid as i32, 0) {
+            Ok(info) if info.pbi_pgid == group => members.push(GroupMember {
+                pid,
+                start_identity: format!("{}:{}", info.pbi_start_tvsec, info.pbi_start_tvusec),
+                runnable: info.pbi_status != 5, // Darwin sys/proc.h: SZOMB.
+            }),
+            Ok(_) => {}
+            Err(_) => {
+                return Err(io::Error::other(
+                    "process-group member identity is unavailable",
+                ));
+            }
+        }
+    }
+    members.sort_unstable();
+    Ok(members)
+}
+
+#[cfg(target_os = "linux")]
+fn platform_identity(pid: i32) -> io::Result<(String, String)> {
+    use std::io::Read;
+    let mut stat = Vec::new();
+    std::fs::File::open(format!("/proc/{pid}/stat"))?
+        .take(16_385)
+        .read_to_end(&mut stat)?;
+    if stat.len() > 16_384 {
+        return Err(io::Error::other("process stat exceeds its limit"));
+    }
+    let start = parse_linux_stat(&stat)?.start_ticks;
+    let mut boot = String::new();
+    std::fs::File::open("/proc/sys/kernel/random/boot_id")?
+        .take(129)
+        .read_to_string(&mut boot)?;
+    let boot = boot.trim();
+    if boot.is_empty() || boot.len() > 128 {
+        return Err(io::Error::other("boot identity is invalid"));
+    }
+    Ok((format!("linux-start-ticks:{start}"), boot.into()))
+}
+
+#[cfg(any(target_os = "linux", test))]
+struct LinuxStat {
+    state: u8,
+    process_group: i32,
+    start_ticks: u64,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_stat(raw: &[u8]) -> io::Result<LinuxStat> {
+    let tail = raw
+        .iter()
+        .rposition(|byte| *byte == b')')
+        .map(|end| &raw[end + 1..])
+        .ok_or_else(|| io::Error::other("process stat has no command boundary"))?;
+    let tail = std::str::from_utf8(tail)
+        .map_err(|_| io::Error::other("process stat fields are invalid"))?;
+    let fields: Vec<_> = tail.split_whitespace().take(20).collect();
+    if fields.len() < 20 || fields[0].len() != 1 {
+        return Err(io::Error::other("process stat fields are missing"));
+    }
+    Ok(LinuxStat {
+        state: fields[0].as_bytes()[0],
+        process_group: fields[2]
+            .parse()
+            .map_err(|_| io::Error::other("process group is invalid"))?,
+        start_ticks: fields[19]
+            .parse()
+            .map_err(|_| io::Error::other("process start identity is invalid"))?,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn platform_identity(pid: i32) -> io::Result<(String, String)> {
+    use sysctl::Sysctl;
+    let info = libproc::proc_pid::pidinfo::<libproc::bsd_info::BSDInfo>(pid, 0)
+        .map_err(|_| io::Error::other("process start identity is unavailable"))?;
+    let boot = sysctl::Ctl::new("kern.bootsessionuuid")
+        .and_then(|ctl| ctl.value_string())
+        .map_err(|_| io::Error::other("boot identity is unavailable"))?;
+    let boot = boot.trim();
+    if boot.is_empty() || boot.len() > 128 || info.pbi_start_tvsec == 0 {
+        return Err(io::Error::other("process identity is invalid"));
+    }
+    Ok((
+        format!(
+            "macos-start:{}:{}",
+            info.pbi_start_tvsec, info.pbi_start_tvusec
+        ),
+        boot.into(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn stopped_child_is_not_reported_as_exited() {
+        use super::*;
+
+        let child = Command::new("/bin/sh")
+            .args(["-c", "kill -STOP $$; exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut process = OwnedProcess::new(child).unwrap();
+        let stopped = waitid(
+            WaitId::Pid(process.pid),
+            WaitIdOptions::STOPPED | WaitIdOptions::NOWAIT,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(stopped.stopped());
+        let observation = process.exited().unwrap();
+        // Ensure this regression test can fail without leaving a stopped child.
+        kill_process_group(process.pid, Signal::KILL).unwrap();
+        process.reap().unwrap();
+        assert!(!observation, "a stop event is not a terminal process state");
+    }
+
+    #[test]
+    fn linux_stat_handles_parentheses_spaces_and_non_utf8_command_names() {
+        let raw =
+            b"123 (name (with) spaces \xff) S 1 123 123 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 987654 0";
+        let value = super::parse_linux_stat(raw).unwrap();
+        assert_eq!(value.state, b'S');
+        assert_eq!(value.process_group, 123);
+        assert_eq!(value.start_ticks, 987654);
+        assert!(super::parse_linux_stat(b"123 no command fields").is_err());
+    }
+}

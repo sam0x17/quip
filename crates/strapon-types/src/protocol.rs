@@ -60,7 +60,7 @@ pub enum ServerResult {
         last_event: EventSequence,
         daemon_pid: u32,
     },
-    Command(CommandOutcome),
+    Command(Box<CommandOutcome>),
     Sessions(Vec<Session>),
     Session(Session),
     Branch(Branch),

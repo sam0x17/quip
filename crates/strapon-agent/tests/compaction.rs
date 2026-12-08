@@ -1,0 +1,886 @@
+use std::collections::VecDeque;
+use std::future::pending;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::Duration;
+use strapon_agent::compaction::*;
+use strapon_agent::context::{NativeProjection, project_native};
+use strapon_types::*;
+
+fn nodes(payloads: Vec<NodePayload>) -> Vec<ConversationNode> {
+    let session = SessionId::new();
+    let branch = BranchId::new();
+    let mut previous = None;
+    payloads
+        .into_iter()
+        .map(|payload| {
+            let node = ConversationNode {
+                id: NodeId::new(),
+                session_id: session,
+                branch_id: branch,
+                parent: previous,
+                payload,
+                created_at: 1,
+            };
+            previous = Some(node.id);
+            node
+        })
+        .collect()
+}
+
+fn projection(messages: Vec<Message>) -> NativeProjection {
+    project_native(&nodes(
+        messages.into_iter().map(NodePayload::Message).collect(),
+    ))
+    .unwrap()
+}
+
+fn transcript(messages: &[Message]) -> String {
+    let mut cursor = TranscriptCursor::new(messages);
+    let mut result = String::new();
+    while let Some((chunk, next)) = cursor.preview(509).unwrap() {
+        result.push_str(&chunk);
+        cursor = next;
+    }
+    result
+}
+
+fn manual<'a>(projection: &'a NativeProjection, policy: CompactionPolicy) -> CompactionPlan<'a> {
+    plan_compaction(
+        projection,
+        41,
+        policy,
+        FixedContextCosts::default(),
+        CompactionReason::Manual,
+    )
+    .unwrap()
+    .unwrap()
+}
+
+struct RecordingProvider {
+    source: String,
+    offset: usize,
+    accepted: Vec<String>,
+    calls: usize,
+    capacity: usize,
+    previous: String,
+}
+
+impl SummaryProvider for RecordingProvider {
+    async fn summarize<'a>(
+        &'a mut self,
+        request: SummaryRequest<'a>,
+    ) -> Result<SummaryResponse, SummaryFailure> {
+        self.calls += 1;
+        assert!(
+            self.source[self.offset..].starts_with(request.transcript_segment),
+            "retry moved the source offset"
+        );
+        assert_eq!(request.previous_summary, self.previous);
+        assert_eq!(request.reasoning, SummaryReasoning::Off);
+        assert!(request.tools.is_empty());
+        assert!(
+            request.estimated_input_tokens.tokens + request.max_output_tokens
+                <= request.context_window
+        );
+        assert!(request.transcript_segment.len() <= MAX_CHUNK_BYTES);
+        if request.transcript_segment.len() > self.capacity {
+            return Err(SummaryFailure::Capacity("memory admission".into()));
+        }
+        self.offset += request.transcript_segment.len();
+        self.accepted.push(request.transcript_segment.to_owned());
+        self.previous = format!(
+            "Checkpoint {}: retain the goal and identifiers",
+            self.accepted.len()
+        );
+        Ok(SummaryResponse::text(&self.previous))
+    }
+}
+
+struct Scripted {
+    replies: VecDeque<Result<SummaryResponse, SummaryFailure>>,
+    requests: Vec<(String, String, u64)>,
+}
+
+impl Scripted {
+    fn new(replies: impl IntoIterator<Item = Result<SummaryResponse, SummaryFailure>>) -> Self {
+        Self {
+            replies: replies.into_iter().collect(),
+            requests: Vec::new(),
+        }
+    }
+}
+
+impl SummaryProvider for Scripted {
+    async fn summarize<'a>(
+        &'a mut self,
+        request: SummaryRequest<'a>,
+    ) -> Result<SummaryResponse, SummaryFailure> {
+        assert!(
+            request.estimated_input_tokens.tokens + request.max_output_tokens
+                <= request.context_window
+        );
+        self.requests.push((
+            request.transcript_segment.into(),
+            request.previous_summary.into(),
+            request.max_output_tokens,
+        ));
+        self.replies
+            .pop_front()
+            .expect("unexpected additional summary request")
+    }
+}
+
+#[test]
+fn policy_preserves_mac_defaults_and_scales_without_a_context_floor() {
+    let mac = CompactionPolicy::mac_qwen();
+    assert_eq!(
+        (
+            mac.context_window,
+            mac.reserve_tokens,
+            mac.keep_recent_tokens,
+            mac.output_tokens
+        ),
+        (1_048_576, 65_536, 16_384, 32_768)
+    );
+    assert_eq!(mac.trigger_tokens(), 983_040);
+    for capacity in [2, 16, 128, 512, 2_048, 4_096, 32_768, 65_536, 131_072] {
+        let policy = CompactionPolicy::for_capacity(capacity, 32_768).unwrap();
+        assert_eq!(policy.context_window, capacity);
+        assert!(policy.output_tokens <= policy.reserve_tokens);
+        assert!(policy.reserve_tokens < capacity);
+        assert!(policy.summary_retry_output_tokens < capacity);
+        assert!(policy.minimum_chunk_bytes <= capacity as usize);
+    }
+    let limited = CompactionPolicy::for_capacity(32_768, 800).unwrap();
+    assert_eq!(limited.summary_initial_output_tokens, 800);
+    assert_eq!(limited.summary_retry_output_tokens, 800);
+    assert!(CompactionPolicy::for_capacity(1, 100).is_err());
+    assert!(CompactionPolicy::for_capacity(1_000, 0).is_err());
+}
+
+#[test]
+fn estimates_label_their_method_and_include_all_fixed_costs() {
+    let mut projection = projection(vec![Message::text(Role::User, "history".repeat(100))]);
+    projection.system.content = "Original system instruction".into();
+    projection
+        .system
+        .sections
+        .push(("goal".into(), "Finish the declared goal".into()));
+    projection.system.tools.push(ToolDefinition {
+        name: "read".into(),
+        description: "Read an exact path".into(),
+        parameters: serde_json::json!({"type":"object","properties":{"path":{"type":"string"}}}),
+    });
+    let fixed = FixedContextCosts::from_system(&projection.system, 4_096, 800);
+    assert!(fixed.system_prompt > 32);
+    assert!(fixed.tool_schemas > 64);
+    assert_eq!(fixed.images, 4_096);
+    let plan = plan_compaction(
+        &projection,
+        7,
+        CompactionPolicy::mac_qwen(),
+        fixed,
+        CompactionReason::Manual,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        plan.estimated_tokens_before.tokens,
+        estimate_messages(&projection.messages).tokens + fixed.total()
+    );
+    assert_eq!(
+        plan.estimated_tokens_before.method,
+        EstimateMethod::ConservativeUtf8BytesPlusOneEighth
+    );
+    let impossible = FixedContextCosts {
+        images: u64::MAX,
+        ..fixed
+    };
+    assert_eq!(
+        plan_compaction(
+            &projection,
+            7,
+            CompactionPolicy::mac_qwen(),
+            impossible,
+            CompactionReason::Manual
+        )
+        .err(),
+        Some(CompactionError::FixedContextTooLarge)
+    );
+}
+
+#[test]
+fn lazy_cursor_preserves_unicode_and_streams_large_json_arguments() {
+    let arguments = serde_json::json!({"quoted\nkey": ["🙂\n\t\"\\\u{0001}".repeat(10_000), true, null, {"number": 42}]});
+    let message = Message {
+        role: Role::Assistant,
+        content: vec![ContentBlock::ToolCall {
+            call_id: "call-one".into(),
+            name: "write".into(),
+            arguments: arguments.clone(),
+        }],
+        tool_call_id: None,
+        model: None,
+        usage: None,
+    };
+    let messages = [message];
+    let expected_json = serde_json::to_string(&arguments).unwrap();
+    let expected = transcript(&messages);
+    assert!(expected.contains(&expected_json));
+    for limit in [4, 7, 31, 4_096] {
+        let mut cursor = TranscriptCursor::new(&messages);
+        let mut pieces = Vec::new();
+        while let Some((piece, next)) = cursor.preview(limit).unwrap() {
+            assert!(!piece.is_empty() && piece.len() <= limit);
+            pieces.push(piece);
+            cursor = next;
+        }
+        assert_eq!(pieces.concat(), expected);
+    }
+    assert!(
+        TranscriptCursor::new(&messages)
+            .preview(usize::MAX)
+            .unwrap()
+            .unwrap()
+            .0
+            .len()
+            <= MAX_CHUNK_BYTES
+    );
+}
+
+#[tokio::test]
+async fn capacity_bisection_covers_every_byte_and_carries_the_rolling_summary() {
+    let projection = projection(vec![Message::text(Role::User, "A🦊B\n".repeat(5_000))]);
+    let original = projection.clone();
+    let mut policy = CompactionPolicy::mac_qwen();
+    policy.chunk_bytes = 9_000;
+    policy.minimum_chunk_bytes = 512;
+    let plan = manual(&projection, policy);
+    let source = transcript(plan.messages_to_summarize());
+    let mut provider = RecordingProvider {
+        source: source.clone(),
+        offset: 0,
+        accepted: Vec::new(),
+        calls: 0,
+        capacity: 2_500,
+        previous: String::new(),
+    };
+    let result = prepare_checkpoint(plan, &mut provider, &Cancellation::default())
+        .await
+        .unwrap();
+    assert_eq!(provider.accepted.concat(), source);
+    assert_eq!(result.summarized_bytes, source.len() as u64);
+    assert_eq!(result.summary, provider.previous);
+    assert!(provider.calls > provider.accepted.len());
+    assert_eq!(result.source_revision, 41);
+    assert!(result.matches_revision(41));
+    assert!(!result.matches_revision(42));
+    assert_eq!(
+        projection, original,
+        "preparation must not change source history"
+    );
+}
+
+#[tokio::test]
+async fn an_existing_checkpoint_is_carried_once_and_system_state_is_preserved() {
+    let patch = SystemPatch {
+        text: Some("Keep the original system rules".into()),
+        ..SystemPatch::default()
+    };
+    let history = nodes(vec![
+        NodePayload::Message(Message::text(Role::User, "raw old history")),
+        NodePayload::Compaction {
+            summary: "Previous goal and decisions".into(),
+            first_kept: None,
+            source_revision: 9,
+            system_checkpoint: patch.clone(),
+        },
+        NodePayload::Message(Message::text(Role::User, "New work 🦊".repeat(1_000))),
+    ]);
+    let projection = project_native(&history).unwrap();
+    let plan = manual(&projection, CompactionPolicy::mac_qwen());
+    assert_eq!(plan.previous_summary(), "Previous goal and decisions");
+    let source = transcript(plan.messages_to_summarize());
+    assert!(!source.contains("Previous goal"));
+    assert!(!source.contains("raw old history"));
+    let mut provider = RecordingProvider {
+        source: source.clone(),
+        offset: 0,
+        accepted: Vec::new(),
+        calls: 0,
+        capacity: usize::MAX,
+        previous: plan.previous_summary().to_owned(),
+    };
+    let result = prepare_checkpoint(plan, &mut provider, &Cancellation::default())
+        .await
+        .unwrap();
+    assert_eq!(result.system_checkpoint.text, patch.text);
+    assert_eq!(result.summarized_bytes, source.len() as u64);
+}
+
+fn checkpoint_projection(summary: &str, tail: Vec<Message>) -> NativeProjection {
+    let mut payloads = vec![NodePayload::Compaction {
+        summary: summary.into(),
+        first_kept: None,
+        source_revision: 9,
+        system_checkpoint: SystemPatch::default(),
+    }];
+    payloads.extend(tail.into_iter().map(NodePayload::Message));
+    project_native(&nodes(payloads)).unwrap()
+}
+
+#[tokio::test]
+async fn reconstructed_checkpoint_fits_including_wrapper_and_output_reserve() {
+    let history = projection(vec![Message::text(Role::User, "history")]);
+    let mut policy = CompactionPolicy::for_capacity(4_096, 1_000).unwrap();
+    policy.reserve_tokens = policy.output_tokens;
+    let fixed = FixedContextCosts {
+        system_prompt: 2_500,
+        ..FixedContextCosts::default()
+    };
+    let plan = || {
+        plan_compaction(
+            &history,
+            41,
+            policy,
+            fixed,
+            CompactionReason::CapacityRecovery,
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let mut provider = Scripted::new([Ok(SummaryResponse::text("x".repeat(900)))]);
+    assert!(matches!(
+        prepare_checkpoint(plan(), &mut provider, &Cancellation::default()).await,
+        Err(CompactionError::SummaryTooLarge { .. })
+    ));
+    let plan = plan();
+    let maximum_bytes = (plan.maximum_summary_tokens * 8 / 9) as usize;
+    let mut provider = Scripted::new([Ok(SummaryResponse::text("x".repeat(maximum_bytes - 1)))]);
+    let prepared = prepare_checkpoint(plan, &mut provider, &Cancellation::default())
+        .await
+        .unwrap();
+    let rebuilt = project_native(&nodes(vec![prepared.into_payload()])).unwrap();
+    let input = estimate_messages(&rebuilt.messages).tokens + fixed.total();
+    assert!(input <= policy.trigger_tokens());
+    assert!(input + policy.output_tokens <= policy.context_window);
+}
+
+#[tokio::test]
+async fn prior_summary_can_exceed_new_output_cap_when_it_fits_the_request() {
+    let prior = "p".repeat(1_000);
+    let history = checkpoint_projection(&prior, vec![Message::text(Role::User, "new work")]);
+    let plan = plan_compaction(
+        &history,
+        41,
+        CompactionPolicy::for_capacity(4_096, 4_096).unwrap(),
+        FixedContextCosts::default(),
+        CompactionReason::CapacityRecovery,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(estimate_text(&prior).tokens > plan.maximum_summary_tokens);
+    assert_eq!(plan.previous_summary(), prior);
+    assert_eq!(plan.messages_to_summarize().len(), 1);
+    let mut provider = Scripted::new([Ok(SummaryResponse::text("Smaller checkpoint"))]);
+    let prepared = prepare_checkpoint(plan, &mut provider, &Cancellation::default())
+        .await
+        .unwrap();
+    assert_eq!(provider.requests[0].1, prior);
+    assert!(!provider.requests[0].0.contains(&prior));
+    assert_eq!(prepared.summary, "Smaller checkpoint");
+    assert!(prepared.matches_revision(41));
+    assert_eq!(prepared.first_kept, None);
+}
+
+#[tokio::test]
+async fn threshold_can_shrink_only_the_prior_checkpoint_and_retain_the_entire_tail() {
+    let prior = "p".repeat(6_000);
+    let history = checkpoint_projection(&prior, vec![Message::text(Role::User, "new work")]);
+    let policy = CompactionPolicy::for_capacity(16_384, 4_096).unwrap();
+    let fixed = FixedContextCosts {
+        system_prompt: 6_000,
+        ..FixedContextCosts::default()
+    };
+    let plan = plan_compaction(&history, 41, policy, fixed, CompactionReason::Threshold)
+        .unwrap()
+        .unwrap();
+    let ids = history.message_source_ids().collect::<Vec<_>>();
+    assert_eq!(plan.first_kept, Some(ids[1]));
+    assert_eq!(plan.messages_to_summarize().len(), 1);
+    assert_eq!(plan.previous_summary(), "");
+    let mut provider = Scripted::new([Ok(SummaryResponse::text("Smaller old summary"))]);
+    let prepared = prepare_checkpoint(plan, &mut provider, &Cancellation::default())
+        .await
+        .unwrap();
+    assert_eq!(prepared.first_kept, Some(ids[1]));
+    assert!(provider.requests[0].0.contains(&prior));
+    assert!(!provider.requests[0].0.contains("new work"));
+}
+
+#[tokio::test]
+async fn oversized_and_checkpoint_only_histories_stream_without_losing_prior_bytes() {
+    for prior in ["Small checkpoint".to_owned(), "Old goal 🦊\n".repeat(2_000)] {
+        for tail in [vec![], vec![Message::text(Role::User, "new work")]] {
+            for reason in [CompactionReason::Manual, CompactionReason::CapacityRecovery] {
+                if !tail.is_empty() && prior.len() < 1_000 {
+                    continue;
+                }
+                let history = checkpoint_projection(&prior, tail.clone());
+                let original = history.clone();
+                let plan = plan_compaction(
+                    &history,
+                    41,
+                    CompactionPolicy::for_capacity(4_096, 4_096).unwrap(),
+                    FixedContextCosts::default(),
+                    reason,
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(plan.previous_summary(), "");
+                let source = transcript(plan.messages_to_summarize());
+                assert!(source.contains(&prior));
+                let mut provider = RecordingProvider {
+                    source: source.clone(),
+                    offset: 0,
+                    accepted: Vec::new(),
+                    calls: 0,
+                    capacity: 512,
+                    previous: String::new(),
+                };
+                let prepared = prepare_checkpoint(plan, &mut provider, &Cancellation::default())
+                    .await
+                    .unwrap();
+                assert_eq!(provider.accepted.concat(), source);
+                assert_eq!(prepared.summarized_bytes, source.len() as u64);
+                assert!(prepared.matches_revision(41));
+                assert!(!prepared.matches_revision(42));
+                if reason == CompactionReason::CapacityRecovery {
+                    assert_eq!(prepared.first_kept, None);
+                }
+                assert_eq!(history, original);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn failed_recovery_preserves_the_existing_checkpoint() {
+    let history = checkpoint_projection(&"Old goal 🦊".repeat(2_000), vec![]);
+    let original = history.clone();
+    let plan = plan_compaction(
+        &history,
+        41,
+        CompactionPolicy::for_capacity(4_096, 4_096).unwrap(),
+        FixedContextCosts::default(),
+        CompactionReason::CapacityRecovery,
+    )
+    .unwrap()
+    .unwrap();
+    let failure = SummaryFailure::Transport("unavailable".into());
+    let mut provider = Scripted::new([Err(failure.clone())]);
+    let result = prepare_checkpoint(plan, &mut provider, &Cancellation::default()).await;
+    assert_eq!(result.unwrap_err(), CompactionError::Provider(failure));
+    assert_eq!(history, original);
+    assert_eq!(provider.requests.len(), 1);
+}
+
+fn tool_history(result: String) -> NativeProjection {
+    let call = Message {
+        role: Role::Assistant,
+        content: vec![ContentBlock::ToolCall {
+            call_id: "tool-1".into(),
+            name: "read".into(),
+            arguments: serde_json::json!({"path":"fixture"}),
+        }],
+        tool_call_id: None,
+        model: None,
+        usage: None,
+    };
+    let mut reply = Message::text(Role::Tool, result);
+    reply.tool_call_id = Some("tool-1".into());
+    projection(vec![
+        Message::text(Role::User, "Earlier goal and work".repeat(20)),
+        call,
+        reply,
+    ])
+}
+
+#[test]
+fn retention_keeps_whole_tool_groups_and_capacity_recovery_summarizes_giant_tail() {
+    let history = tool_history("small tool result".repeat(30));
+    let mut policy = CompactionPolicy::mac_qwen();
+    policy.keep_recent_tokens = 10;
+    let plan = manual(&history, policy);
+    let ids = history.message_source_ids().collect::<Vec<_>>();
+    assert_eq!(plan.first_kept, Some(ids[1]));
+    assert_eq!(plan.messages_to_summarize().len(), 1);
+    let giant = tool_history("oversized tool output 🦊".repeat(20_000));
+    let plan = plan_compaction(
+        &giant,
+        19,
+        CompactionPolicy::for_capacity(32_768, 32_768).unwrap(),
+        FixedContextCosts::default(),
+        CompactionReason::CapacityRecovery,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(plan.first_kept, None);
+    assert_eq!(plan.messages_to_summarize().len(), 3);
+    assert_eq!(plan.estimated_retained_tokens.tokens, 0);
+}
+
+#[test]
+fn pending_tool_calls_and_invalid_source_boundaries_are_never_summarized() {
+    let mut history = tool_history("result".into());
+    history.tool_groups.last_mut().unwrap().complete = false;
+    assert!(matches!(
+        plan_compaction(
+            &history,
+            1,
+            CompactionPolicy::mac_qwen(),
+            FixedContextCosts::default(),
+            CompactionReason::Manual
+        ),
+        Err(CompactionError::InvalidProjection(_))
+    ));
+    let mut history = tool_history("result".into());
+    history.sources[0].message_count = 2;
+    assert!(matches!(
+        plan_compaction(
+            &history,
+            1,
+            CompactionPolicy::mac_qwen(),
+            FixedContextCosts::default(),
+            CompactionReason::Manual
+        ),
+        Err(CompactionError::InvalidProjection(_))
+    ));
+}
+
+#[tokio::test]
+async fn truncation_retries_same_source_once_with_larger_actual_profile_output() {
+    let history = projection(vec![Message::text(Role::User, "history")]);
+    let short = SummaryResponse {
+        finish: SummaryFinish::Length,
+        content: vec![ContentBlock::text("partial")],
+    };
+    let mut provider = Scripted::new([Ok(short.clone()), Ok(SummaryResponse::text("complete"))]);
+    let result = prepare_checkpoint(
+        manual(
+            &history,
+            CompactionPolicy::for_capacity(32_768, 32_768).unwrap(),
+        ),
+        &mut provider,
+        &Cancellation::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.summary, "complete");
+    assert_eq!(
+        provider
+            .requests
+            .iter()
+            .map(|item| item.2)
+            .collect::<Vec<_>>(),
+        [4_096, 8_192]
+    );
+    assert_eq!(provider.requests[0].0, provider.requests[1].0);
+    assert_eq!(provider.requests[0].1, provider.requests[1].1);
+    let mut provider = Scripted::new([Ok(short.clone()), Ok(short.clone())]);
+    assert_eq!(
+        prepare_checkpoint(
+            manual(&history, CompactionPolicy::mac_qwen()),
+            &mut provider,
+            &Cancellation::default()
+        )
+        .await
+        .unwrap_err(),
+        CompactionError::TruncatedSummary
+    );
+    assert_eq!(provider.requests.len(), 2);
+    let mut provider = Scripted::new([Ok(short)]);
+    assert_eq!(
+        prepare_checkpoint(
+            manual(
+                &history,
+                CompactionPolicy::for_capacity(4_096, 800).unwrap()
+            ),
+            &mut provider,
+            &Cancellation::default()
+        )
+        .await
+        .unwrap_err(),
+        CompactionError::TruncatedSummary
+    );
+    assert_eq!(provider.requests[0].2, 800);
+    assert_eq!(provider.requests.len(), 1);
+}
+
+#[tokio::test]
+async fn invalid_summaries_never_produce_a_checkpoint() {
+    let history = projection(vec![Message::text(Role::User, "history")]);
+    let invalid = [
+        (
+            SummaryResponse::text(" \n\t "),
+            CompactionError::EmptySummary,
+        ),
+        (
+            SummaryResponse {
+                finish: SummaryFinish::Aborted,
+                content: vec![ContentBlock::text("partial")],
+            },
+            CompactionError::Cancelled,
+        ),
+        (
+            SummaryResponse {
+                finish: SummaryFinish::Stop,
+                content: vec![ContentBlock::ToolCall {
+                    call_id: "a".into(),
+                    name: "bash".into(),
+                    arguments: serde_json::json!({}),
+                }],
+            },
+            CompactionError::ToolCallingSummary,
+        ),
+        (
+            SummaryResponse {
+                finish: SummaryFinish::Stop,
+                content: vec![ContentBlock::Image {
+                    source: BlobRef {
+                        sha256: "aa".into(),
+                        byte_length: 1,
+                        media_type: "image/png".into(),
+                    },
+                }],
+            },
+            CompactionError::InvalidSummary,
+        ),
+    ];
+    for (reply, expected) in invalid {
+        let mut provider = Scripted::new([Ok(reply)]);
+        let error = prepare_checkpoint(
+            manual(&history, CompactionPolicy::mac_qwen()),
+            &mut provider,
+            &Cancellation::default(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, expected);
+        assert_eq!(provider.requests.len(), 1);
+    }
+    let mut provider = Scripted::new([Ok(SummaryResponse::text("x".repeat(40_000)))]);
+    assert!(matches!(
+        prepare_checkpoint(
+            manual(&history, CompactionPolicy::mac_qwen()),
+            &mut provider,
+            &Cancellation::default()
+        )
+        .await,
+        Err(CompactionError::SummaryTooLarge { .. })
+    ));
+    assert_eq!(provider.requests.len(), 1);
+}
+
+#[tokio::test]
+async fn truncated_tool_calls_and_nontext_content_are_rejected_without_retry() {
+    let history = projection(vec![Message::text(Role::User, "history")]);
+    for (block, error) in [
+        (
+            ContentBlock::ToolCall {
+                call_id: "a".into(),
+                name: "bash".into(),
+                arguments: serde_json::json!({}),
+            },
+            CompactionError::ToolCallingSummary,
+        ),
+        (
+            ContentBlock::Image {
+                source: BlobRef {
+                    sha256: "aa".into(),
+                    byte_length: 1,
+                    media_type: "image/png".into(),
+                },
+            },
+            CompactionError::InvalidSummary,
+        ),
+    ] {
+        let mut provider = Scripted::new([Ok(SummaryResponse {
+            finish: SummaryFinish::Length,
+            content: vec![ContentBlock::text("partial"), block],
+        })]);
+        let result = prepare_checkpoint(
+            manual(&history, CompactionPolicy::mac_qwen()),
+            &mut provider,
+            &Cancellation::default(),
+        )
+        .await;
+        assert_eq!(result.unwrap_err(), error);
+        assert_eq!(provider.requests.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn permanent_capacity_failure_is_bounded_at_the_unchanged_source_offset() {
+    let history = projection(vec![Message::text(Role::User, "x".repeat(20_000))]);
+    let mut policy = CompactionPolicy::mac_qwen();
+    policy.chunk_bytes = 16_384;
+    policy.minimum_chunk_bytes = 4_096;
+    let mut provider =
+        Scripted::new((0..3).map(|_| Err(SummaryFailure::Capacity("prefill rejected".into()))));
+    assert_eq!(
+        prepare_checkpoint(
+            manual(&history, policy),
+            &mut provider,
+            &Cancellation::default()
+        )
+        .await
+        .unwrap_err(),
+        CompactionError::CapacityExhausted {
+            chunk_bytes: 4_096,
+            attempts: 3
+        }
+    );
+    assert_eq!(
+        provider
+            .requests
+            .iter()
+            .map(|item| item.0.len())
+            .collect::<Vec<_>>(),
+        [16_384, 8_192, 4_096]
+    );
+    assert!(provider.requests[0].0.starts_with(&provider.requests[1].0));
+    assert!(provider.requests[1].0.starts_with(&provider.requests[2].0));
+}
+
+#[tokio::test]
+async fn outage_and_authentication_errors_do_not_loop() {
+    let history = projection(vec![Message::text(Role::User, "history")]);
+    for failure in [
+        SummaryFailure::Transport("unavailable".into()),
+        SummaryFailure::Authentication("unauthorized".into()),
+        SummaryFailure::InvalidRequest("bad request".into()),
+    ] {
+        let mut provider = Scripted::new([Err(failure.clone())]);
+        let result = tokio::time::timeout(
+            Duration::from_millis(500),
+            prepare_checkpoint(
+                manual(&history, CompactionPolicy::mac_qwen()),
+                &mut provider,
+                &Cancellation::default(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap_err(), CompactionError::Provider(failure));
+        assert_eq!(provider.requests.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn cancellation_before_request_and_between_chunks_returns_no_checkpoint() {
+    let history = projection(vec![Message::text(Role::User, "x".repeat(20_000))]);
+    let cancellation = Cancellation::default();
+    cancellation.cancel();
+    let mut provider = Scripted::new([]);
+    assert_eq!(
+        prepare_checkpoint(
+            manual(&history, CompactionPolicy::mac_qwen()),
+            &mut provider,
+            &cancellation
+        )
+        .await
+        .unwrap_err(),
+        CompactionError::Cancelled
+    );
+    assert!(provider.requests.is_empty());
+    let mut policy = CompactionPolicy::mac_qwen();
+    policy.chunk_bytes = 4_096;
+    let cancellation = Cancellation::default();
+    let mut provider = Scripted::new([Ok(SummaryResponse::text("first segment"))]);
+    let result = prepare_checkpoint_with_progress(
+        manual(&history, policy),
+        &mut provider,
+        &cancellation,
+        |_| cancellation.cancel(),
+    )
+    .await;
+    assert_eq!(result.unwrap_err(), CompactionError::Cancelled);
+    assert_eq!(provider.requests.len(), 1);
+}
+
+struct BlockedProvider {
+    entered: Arc<tokio::sync::Notify>,
+    dropped: Arc<AtomicBool>,
+}
+struct DropSignal(Arc<AtomicBool>);
+impl Drop for DropSignal {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+impl SummaryProvider for BlockedProvider {
+    async fn summarize<'a>(
+        &'a mut self,
+        _request: SummaryRequest<'a>,
+    ) -> Result<SummaryResponse, SummaryFailure> {
+        let _drop = DropSignal(self.dropped.clone());
+        self.entered.notify_one();
+        pending().await
+    }
+}
+
+#[tokio::test]
+async fn cancellation_interrupts_a_pending_summary_and_drops_its_future() {
+    let history = projection(vec![Message::text(Role::User, "history")]);
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let dropped = Arc::new(AtomicBool::new(false));
+    let mut provider = BlockedProvider {
+        entered: entered.clone(),
+        dropped: dropped.clone(),
+    };
+    let cancellation = Cancellation::default();
+    let preparation = prepare_checkpoint(
+        manual(&history, CompactionPolicy::mac_qwen()),
+        &mut provider,
+        &cancellation,
+    );
+    let trigger = async {
+        entered.notified().await;
+        cancellation.cancel();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_millis(500), async {
+        tokio::join!(preparation, trigger)
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap_err(), CompactionError::Cancelled);
+    assert!(dropped.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn long_compaction_has_resource_bounds_but_no_default_work_budget() {
+    let history = projection(vec![Message::text(Role::User, "x".repeat(20_000))]);
+    let mut policy = CompactionPolicy::mac_qwen();
+    policy.chunk_bytes = 128;
+    policy.minimum_chunk_bytes = 16;
+    let plan = manual(&history, policy);
+    let source = transcript(plan.messages_to_summarize());
+    let mut provider = RecordingProvider {
+        source: source.clone(),
+        offset: 0,
+        accepted: Vec::new(),
+        calls: 0,
+        capacity: 128,
+        previous: String::new(),
+    };
+    let result = prepare_checkpoint(plan, &mut provider, &Cancellation::default())
+        .await
+        .unwrap();
+    assert!(result.chunks > 64);
+    assert_eq!(result.summarized_bytes, source.len() as u64);
+    assert_eq!(provider.accepted.concat(), source);
+}

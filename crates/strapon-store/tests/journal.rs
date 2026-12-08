@@ -1,7 +1,9 @@
 use rusqlite::Connection;
 use serde_json::json;
 use std::sync::{Arc, Barrier};
-use strapon_store::{MAX_PAGE_BYTES, MAX_RECORD_BYTES, SCHEMA_VERSION, Store, StoreError};
+use strapon_store::{
+    CommandDisposition, MAX_PAGE_BYTES, MAX_RECORD_BYTES, SCHEMA_VERSION, Store, StoreError,
+};
 use strapon_types::*;
 
 fn execute(store: &mut Store, command: Command) -> CommandResult {
@@ -112,6 +114,7 @@ fn mail(from: SessionId, to: SessionId, text: &str) -> AgentMail {
 
 fn outcome(text: &str) -> ToolOutcome {
     ToolOutcome {
+        structured_content: serde_json::Value::Null,
         content: vec![ContentBlock::text(text)],
         is_error: false,
     }
@@ -454,7 +457,9 @@ fn restart_marks_started_unknown_and_leaves_prepared_unexecuted() {
         lease: run.lease(),
         id: started.id,
     });
-    let start_receipt = store.execute(&start_request, 20).unwrap();
+    let execution = store.execute_with_disposition(&start_request, 20).unwrap();
+    assert_eq!(execution.disposition, CommandDisposition::Applied);
+    let start_receipt = execution.outcome;
     assert_eq!(store.get_tool(started.id).unwrap().process, None);
     drop(store);
     let mut store = Store::open(&path).unwrap();
@@ -470,6 +475,9 @@ fn restart_marks_started_unknown_and_leaves_prepared_unexecuted() {
         store.get_tool(started.id).unwrap().state,
         ToolState::OutcomeUnknown
     );
+    let replay = store.execute_with_disposition(&start_request, 31).unwrap();
+    assert_eq!(replay.disposition, CommandDisposition::Replayed);
+    assert_eq!(replay.outcome, start_receipt);
     assert!(store.recover_interrupted(31).unwrap().is_empty());
     assert!(matches!(
         store.execute(
@@ -525,6 +533,9 @@ fn restart_marks_started_unknown_and_leaves_prepared_unexecuted() {
         },
     );
     assert_eq!(store.execute(&start_request, 999).unwrap(), start_receipt);
+    let replay = store.execute_with_disposition(&start_request, 999).unwrap();
+    assert_eq!(replay.disposition, CommandDisposition::Replayed);
+    assert_eq!(replay.outcome, start_receipt);
     assert_eq!(
         store.get_tool(started.id).unwrap().state,
         ToolState::Settled

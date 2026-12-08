@@ -1,0 +1,211 @@
+use std::fmt;
+use strapon_types::TokenUsage;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorKind {
+    Unsupported,
+    ContextOverflow,
+    MemoryAdmission,
+    Transport,
+    InvalidRequest,
+    Authentication,
+    RateLimited,
+    Cancelled,
+    Truncated,
+    UncertainResponse,
+    Protocol,
+    LimitExceeded,
+    Backend,
+}
+
+/// Transport and backend diagnostics are sanitized before entering this type.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelError {
+    pub kind: ErrorKind,
+    pub message: String,
+    pub status: Option<u16>,
+}
+
+impl ModelError {
+    pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+            status: None,
+        }
+    }
+}
+
+impl fmt::Display for ModelError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}: {}", self.kind, self.message)
+    }
+}
+impl std::error::Error for ModelError {}
+
+pub type Result<T> = std::result::Result<T, ModelError>;
+
+/// Capabilities must describe the configured backend, not just model metadata.
+#[derive(Clone, Debug)]
+pub struct ProviderProfile {
+    pub model: String,
+    pub max_output_tokens: u32,
+    pub supports_images: bool,
+    pub supports_tools: bool,
+    pub qwen_reasoning: bool,
+    pub stream_usage: bool,
+    pub require_done: bool,
+}
+
+impl ProviderProfile {
+    pub fn qwen_omlx(model: impl Into<String>) -> Self {
+        Self {
+            model: model.into(),
+            max_output_tokens: 32_768,
+            supports_images: true,
+            supports_tools: true,
+            qwen_reasoning: true,
+            stream_usage: true,
+            require_done: true,
+        }
+    }
+
+    /// Generic endpoints opt in explicitly to optional extensions.
+    pub fn generic(model: impl Into<String>, max_output_tokens: u32) -> Self {
+        Self {
+            model: model.into(),
+            max_output_tokens,
+            supports_images: false,
+            supports_tools: false,
+            qwen_reasoning: false,
+            stream_usage: false,
+            require_done: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct StreamLimits {
+    pub request_bytes: usize,
+    pub image_bytes: usize,
+    pub images: usize,
+    pub tool_calls: usize,
+    pub tool_argument_bytes: usize,
+    pub output_text_bytes: usize,
+    pub thinking_bytes: usize,
+    pub aggregate_bytes: usize,
+    pub sse_line_bytes: usize,
+    pub sse_event_bytes: usize,
+    pub max_events: usize,
+    /// Tokenize endpoints return token IDs even when only a count is needed.
+    pub token_count_response_bytes: usize,
+}
+
+impl Default for StreamLimits {
+    fn default() -> Self {
+        Self {
+            request_bytes: 64 * 1024 * 1024,
+            image_bytes: 16 * 1024 * 1024,
+            images: 16,
+            tool_calls: 128,
+            tool_argument_bytes: 1024 * 1024,
+            output_text_bytes: 8 * 1024 * 1024,
+            thinking_bytes: 8 * 1024 * 1024,
+            aggregate_bytes: 64 * 1024 * 1024,
+            sse_line_bytes: 2 * 1024 * 1024,
+            sse_event_bytes: 2 * 1024 * 1024,
+            max_events: 100_000,
+            token_count_response_bytes: 16 * 1024 * 1024,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: serde_json::Value,
+}
+
+pub(crate) fn valid_tool_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+pub(crate) fn valid_tool_call_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 256
+        && !value
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FinishReason {
+    Stop,
+    ToolCalls,
+    Length,
+    ContentFilter,
+    Other(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ModelEvent {
+    Text(String),
+    Thinking(String),
+    ToolCallFragment {
+        index: u32,
+        id: Option<String>,
+        name: Option<String>,
+        arguments: String,
+    },
+    Usage(TokenUsage),
+    /// A provider finish signal; executable output still requires stream validation.
+    Finish(FinishReason),
+}
+
+/// Visible partial output cannot be dispatched as executable assistant tools.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PartialResponse {
+    pub text: String,
+    pub thinking: String,
+    pub tool_calls: Vec<PartialToolCall>,
+    pub usage: TokenUsage,
+    pub finish_reason: Option<FinishReason>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PartialToolCall {
+    pub index: u32,
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AssistantResponse {
+    pub text: String,
+    pub thinking: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub usage: TokenUsage,
+    pub finish_reason: FinishReason,
+}
+
+/// Accuracy of the configured matching tokenizer endpoint's prompt contract.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenCountExactness {
+    /// Uses the backend's generation template for text and tool messages. This
+    /// is not an independent hardware-capacity or backend-version measurement.
+    BackendTextAndTools,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TokenCount {
+    pub input_tokens: u64,
+    /// Configured backend limit, which may exceed hardware admission capacity.
+    pub backend_max_model_len: Option<u64>,
+    pub exactness: TokenCountExactness,
+}
