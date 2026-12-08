@@ -249,7 +249,7 @@ impl App {
                 && !matches!(progress, Progress::Opening) =>
             {
                 let id = *id;
-                if self.send(actions, Action::CancelBranchSummary(id))
+                if self.send(actions, Action::CancelSummary(id))
                     && let Some(Summary::Running { cancelling, .. }) =
                         self.tree.as_mut().and_then(|tree| tree.summary.as_mut())
                 {
@@ -315,6 +315,7 @@ impl App {
             return;
         }
         match state {
+            SummaryUpdate::Finished(_) => unreachable!("finished applies to ordinary compaction"),
             SummaryUpdate::Running => *progress = Progress::Working,
             SummaryUpdate::Reconnecting => *progress = Progress::Reconnecting,
             SummaryUpdate::Opening => *progress = Progress::Opening,

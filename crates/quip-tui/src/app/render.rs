@@ -187,11 +187,19 @@ impl App {
             .as_ref()
             .is_some_and(|run| matches!(run.state, RunState::Running | RunState::Waiting));
         let mut dock = vec![Line::raw("")];
-        if working {
-            let message = match self.preview.as_ref().map(|preview| preview.phase) {
-                Some(TurnPhase::Compacting) => "Auto-compacting... (esc to cancel)",
-                _ => "Working",
-            };
+        let progress = self
+            .compaction
+            .as_ref()
+            .map(super::compaction::State::progress)
+            .or_else(|| {
+                working.then(
+                    || match self.preview.as_ref().map(|preview| preview.phase) {
+                        Some(TurnPhase::Compacting) => "Auto-compacting... (esc to cancel)",
+                        _ => "Working",
+                    },
+                )
+            });
+        if let Some(message) = progress {
             dock.push(clip_line(
                 super::tree::summary::progress_row(self.spinner(), message),
                 usize::from(width),

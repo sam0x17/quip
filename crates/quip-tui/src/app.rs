@@ -1,3 +1,4 @@
+mod compaction;
 mod completion;
 mod input;
 mod picker;
@@ -139,7 +140,7 @@ pub(crate) async fn run(
                 },
                 None => return Err(TuiError::Message("terminal client worker stopped".into())),
             },
-            _ = draw.tick(), if dirty || app.is_working() || app.branch_summary_working() || palette.needs_tick() || app.settings_pending() => {
+            _ = draw.tick(), if dirty || app.is_working() || app.branch_summary_working() || app.compaction.is_some() || palette.needs_tick() || app.settings_pending() => {
                 let mut exit = false;
                 let changed = palette.tick(|event| {
                     let (quit, redraw) = app.event(event, &actions);
@@ -152,7 +153,7 @@ pub(crate) async fn run(
                     dirty = true;
                 }
                 dirty |= app.poll_settings();
-                if dirty || app.is_working() || app.branch_summary_working() {
+                if dirty || app.is_working() || app.branch_summary_working() || app.compaction.is_some() {
                     if layout == TerminalMode::Regular {
                         let size = terminal.terminal.size()?;
                         terminal.draw_inline(size.width, size.height, app.inline_document(size.width, size.height))?;
@@ -249,6 +250,7 @@ struct App {
     settings_source: Option<Arc<dyn crate::settings::Source>>,
     settings: Option<settings::Modal>,
     tree: Option<tree::Picker>,
+    compaction: Option<compaction::State>,
     rename_dialog: Option<Editor>,
     editor: Editor,
     transcript: Transcript,
@@ -296,6 +298,7 @@ impl Default for App {
             settings_source: None,
             settings: None,
             tree: None,
+            compaction: None,
             rename_dialog: None,
             editor: Editor::new(),
             transcript: Transcript::new(),
@@ -673,6 +676,7 @@ impl App {
             }
             Update::TreeLabelSaved { node, branch } => self.tree_label_saved(*node, branch),
             Update::BranchSummary { id, state } => self.update_branch_summary(id, state),
+            Update::Compaction { id, state } => self.update_compaction(id, state),
             Update::Accepted => {
                 self.pending = false;
                 self.status.clear();
@@ -736,6 +740,7 @@ impl App {
                 }
             }
             Update::Error { message, draft } => {
+                self.compaction = None;
                 self.pending = false;
                 self.restoring_inputs = false;
                 self.switching = false;
@@ -886,6 +891,9 @@ impl App {
 
     fn submit(&mut self, actions: &mpsc::Sender<Action>, kind: QueuedInputKind) -> bool {
         if self.pending {
+            if self.compaction.is_some() && self.editor.text().trim() == "/quit" {
+                return true;
+            }
             self.status = "Waiting for the command receipt; your draft is preserved.".into();
             return false;
         }
@@ -1026,6 +1034,11 @@ impl App {
                 }
             }
             "/settings" | "/qwen-settings" => self.open_settings(),
+            "/compact" => {
+                if !self.start_compaction(argument, actions) {
+                    return false;
+                }
+            }
             "/tree" => self.open_tree(tree::Mode::Tree, actions),
             "/fork" => self.open_tree(tree::Mode::Fork, actions),
             "/clone" => self.clone_session(actions),
@@ -1286,6 +1299,33 @@ mod tests {
         assert!(app.picker_all);
         app.editor.set_text("λ parser").unwrap();
         assert_eq!(app.filtered_rows()[0].session.id, session.id);
+    }
+
+    #[test]
+    fn manual_compaction_cancels_its_request_and_preserves_new_draft_text() {
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(2);
+        app.editor.set_text("/compact  Keep λ  ").unwrap();
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        let Action::Compact(request) = rx.try_recv().unwrap() else {
+            panic!("expected a compaction request");
+        };
+        assert_eq!(request.instructions.as_deref(), Some("Keep λ"));
+        assert!(app.editor.is_empty());
+        app.editor.set_text("next draft").unwrap();
+
+        app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+        assert!(matches!(rx.try_recv(), Ok(Action::CancelSummary(id)) if id == request.id));
+        app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+        assert!(rx.try_recv().is_err());
+
+        app.update(Update::Compaction {
+            id: request.id,
+            state: network::SummaryUpdate::Cancelled,
+        });
+        assert_eq!(app.editor.text(), "next draft");
+        assert!(!app.pending);
+        assert!(app.compaction.is_none());
     }
 
     #[test]

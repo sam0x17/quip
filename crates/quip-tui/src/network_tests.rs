@@ -52,7 +52,7 @@ fn worker(paths: RuntimePaths) -> Worker {
         pending_attach: None,
         deferred_prompt: None,
         deferred_tree: None,
-        branch_summary: None,
+        summary: None,
         viewing_older: false,
     }
 }
@@ -353,13 +353,13 @@ async fn summary_inspects_after_a_lost_start_and_retries_a_lost_cancel() {
         let id = request.id;
         worker.handle(Action::SummarizeBranch(request)).await.unwrap();
         assert!(matches!(notices.recv().await, Some(Update::BranchSummary { id: received, state: SummaryUpdate::Reconnecting }) if received == id));
-        worker.poll_branch_summary().await.unwrap();
+        worker.poll_summary().await.unwrap();
         assert!(matches!(notices.recv().await, Some(Update::BranchSummary { id: received, state: SummaryUpdate::Running }) if received == id));
-        worker.handle(Action::CancelBranchSummary(id)).await.unwrap();
+        worker.handle(Action::CancelSummary(id)).await.unwrap();
         assert!(matches!(notices.recv().await, Some(Update::BranchSummary { id: received, state: SummaryUpdate::Reconnecting }) if received == id));
-        worker.poll_branch_summary().await.unwrap();
+        worker.poll_summary().await.unwrap();
         assert!(matches!(notices.recv().await, Some(Update::BranchSummary { id: received, state: SummaryUpdate::Cancelled }) if received == id));
-        assert!(worker.branch_summary.is_none());
+        assert!(worker.summary.is_none());
         assert!(worker.deferred_tree.is_none());
         server.await.unwrap();
     })

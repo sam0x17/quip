@@ -94,6 +94,10 @@ impl App {
         if self.screen == Screen::Picker {
             return self.picker_key(key, actions);
         }
+        if key.code == KeyCode::Esc && self.compaction.is_some() {
+            self.cancel_compaction(actions);
+            return false;
+        }
         if self.tree.is_some() && (!self.branch_summary_working() || key.code == KeyCode::Esc) {
             if control && !alt && key.code == KeyCode::Char('c') {
                 let now = Instant::now();
