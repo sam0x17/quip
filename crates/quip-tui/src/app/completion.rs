@@ -122,10 +122,10 @@ impl Menu {
             return;
         };
         self.start = before_cursor.len() - trimmed.len();
-        let needle = prefix.to_ascii_lowercase();
+        let needle = prefix.to_lowercase();
         let mut ranked: Vec<_> = (0..COMMANDS.len() + self.templates.len())
             .filter_map(|index| {
-                match_score(&needle, self.item(index).0).map(|score| (score, index))
+                match_score(&needle, &self.item(index).0.to_lowercase()).map(|score| (score, index))
             })
             .collect();
         ranked.sort_unstable();
@@ -292,7 +292,7 @@ mod tests {
             path: "fixture.md".into(),
         };
         let mut menu = Menu::default();
-        menu.set_templates(&[template("review-λ"), template("reload"), template("pause")]);
+        menu.set_templates(&[template("Review-λ"), template("reload"), template("pause")]);
         menu.refresh("/review");
         let rows = menu.render(100, Style::default(), Style::default());
         assert_eq!(rows.len(), 1);
@@ -301,7 +301,7 @@ mod tests {
                 .to_string()
                 .contains("<branch> — Review the changes")
         );
-        assert_eq!(menu.take_selection(), Some((0, "review-λ".into())));
+        assert_eq!(menu.take_selection(), Some((0, "Review-λ".into())));
         menu.refresh("/reload");
         assert_eq!(menu.matches.len(), 1);
         assert!(crate::prompt_template_name("/pause fixture").is_none());

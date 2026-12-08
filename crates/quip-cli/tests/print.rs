@@ -1175,7 +1175,9 @@ mod ephemeral;
 fn cli_prompts_expand_templates_once_and_preserve_unknown_and_builtin_commands() {
     for (input, query, expansion) in [
         ("/review \"two words\"", true, Some("/quit as literal text")),
-        ("/unknown arg", true, None),
+        ("  /unknown arg", true, None),
+        ("  /review branch", true, Some("resolved branch")),
+        ("/empty", true, Some(" \n  ")),
         ("/quit", false, None),
     ] {
         for print in [true, false] {
@@ -1200,13 +1202,17 @@ fn cli_prompts_expand_templates_once_and_preserve_unknown_and_builtin_commands()
                     assert!(matches!(
                         &request.action,
                         ClientAction::ExpandPromptTemplate { session_id, input: typed }
-                            if *session_id == fixture.session.id && typed == input
+                            if *session_id == fixture.session.id && typed == input.trim_start()
                     ));
                     reply(
                         &mut stream,
                         &request,
                         ServerResult::ExpandedPrompt(expansion.map(str::to_owned)),
                     );
+                }
+                if expansion.is_some_and(|text| text.trim().is_empty()) {
+                    assert_eq!(stream.read_line(&mut String::new()).unwrap(), 0);
+                    return;
                 }
                 let expected = Message::text(Role::User, expansion.unwrap_or(input));
                 let (mut stream, run, request) = fixture.turn(stream, expected);
@@ -1226,6 +1232,13 @@ fn cli_prompts_expand_templates_once_and_preserve_unknown_and_builtin_commands()
             });
             let output = command.output().unwrap();
             server.join().unwrap();
+            if expansion.is_some_and(|text| text.trim().is_empty()) {
+                assert!(!output.status.success());
+                assert!(
+                    String::from_utf8_lossy(&output.stderr).contains("expanded prompt is empty")
+                );
+                continue;
+            }
             assert!(
                 output.status.success(),
                 "{}",

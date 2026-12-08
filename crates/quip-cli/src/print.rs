@@ -262,12 +262,13 @@ pub(super) async fn prepare_turn(
     if branch.session_id != session.id || branch.id != session.active_branch {
         return Err("daemon returned a branch outside the selected chat".into());
     }
-    if quip_tui::prompt_template_name(&text).is_some() {
+    let input = text.trim_start();
+    if quip_tui::prompt_template_name(input).is_some() {
         let ServerResult::ExpandedPrompt(expansion) = request(
             client,
             ClientAction::ExpandPromptTemplate {
                 session_id: session.id,
-                input: text.clone(),
+                input: input.to_owned(),
             },
         )
         .await?
@@ -277,6 +278,9 @@ pub(super) async fn prepare_turn(
         if let Some(expanded) = expansion {
             if expanded.len() > MAX_STORED_TEXT_BYTES {
                 return Err("expanded prompt exceeds 4 MiB".into());
+            }
+            if expanded.trim().is_empty() {
+                return Err("expanded prompt is empty".into());
             }
             text = expanded;
         }
