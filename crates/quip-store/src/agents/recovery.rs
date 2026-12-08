@@ -1,0 +1,232 @@
+//! Repair coordinated calls whose journaled effects committed before their tool results.
+
+use super::*;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+const RECOVERED_DETAILS_BYTES: usize = 32 * 1024;
+
+pub(crate) fn recover_known_tools(c: &Connection, run: &Run, now: TimestampMs) -> Result<()> {
+    if !schema_available(c)? {
+        return Ok(());
+    }
+    let started: Vec<ToolInvocationId> = records(
+        c,
+        "SELECT json_quote(id) FROM tools WHERE run_id = ?1 AND state = 'started'
+         AND json_extract(record, '$.name') IN
+            ('agent_wait', 'agent_spawn', 'agent_send', 'agent_interrupt', 'agent_follow_up')
+         ORDER BY id",
+        [run.id.to_string()],
+    )?;
+    for id in started {
+        let mut invocation = tool(c, id)?;
+        let Some(outcome) = known_outcome(c, run, &invocation)? else {
+            continue;
+        };
+        invocation.state = ToolState::Settled;
+        invocation.outcome = Some(outcome);
+        put_tool(c, &invocation)?;
+        emit(c, run.session_id, Event::ToolChanged(invocation), now)?;
+    }
+    Ok(())
+}
+
+fn known_outcome(
+    c: &Connection,
+    run: &Run,
+    invocation: &ToolInvocation,
+) -> Result<Option<ToolOutcome>> {
+    if invocation.run_id != run.id
+        || invocation.session_id != run.session_id
+        || invocation.state != ToolState::Started
+        || invocation.outcome.is_some()
+        || invocation.result_node_id.is_some()
+    {
+        return Err(StoreError::Corrupt(
+            "coordinated invocation does not match its started record".into(),
+        ));
+    }
+    if invocation.name == "agent_wait" {
+        return Ok(
+            turns::recover_registered_wait(c, run, invocation)?.map(|wait| {
+                let mut details = json!({"waiting": true, "dependency": wait});
+                let content = vec![ContentBlock::text(details.to_string())];
+                details["agent_wait_registered"] = Value::Bool(true);
+                ToolOutcome {
+                    content,
+                    is_error: false,
+                    structured_content: details,
+                }
+            }),
+        );
+    }
+
+    let id = CommandId(invocation.id.0);
+    let row = c
+        .query_row(
+            "SELECT request_hash, outcome FROM agent_commands WHERE id = ?1",
+            [id.to_string()],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    let Some((saved_hash, encoded)) = row else {
+        return Ok(None);
+    };
+    check_record(&encoded)?;
+    let receipt: AgentOutcome = serde_json::from_str(&encoded)?;
+    if receipt.command_id != id {
+        return Err(StoreError::Corrupt(
+            "coordinated receipt ID does not match its row".into(),
+        ));
+    }
+    let Some(command) = original_command(run, invocation, &receipt.result) else {
+        return Ok(None);
+    };
+    let actor = AgentActor::Session {
+        id: run.session_id,
+        lease: run.lease(),
+    };
+    if saved_hash != intent_hash(&(actor, command))? {
+        return Ok(None);
+    }
+
+    let details = match &receipt.result {
+        AgentCommandResult::Mail(mail) => json!([mail.context, mail.item.sequence]),
+        AgentCommandResult::Agent(child) if encoded.len() > RECOVERED_DETAILS_BYTES => {
+            // The complete receipt remains in agent_commands. Keep recovery
+            // below message/record limits even for a long delegated objective.
+            json!({"command_id": id, "first_event": receipt.first_event,
+                "last_event": receipt.last_event, "agent_id": child.id, "state": child.state})
+        }
+        AgentCommandResult::Agent(_) => serde_json::to_value(&receipt)?,
+    };
+    Ok(Some(ToolOutcome {
+        content: vec![ContentBlock::text(details.to_string())],
+        is_error: false,
+        structured_content: details,
+    }))
+}
+
+fn original_command(
+    run: &Run,
+    invocation: &ToolInvocation,
+    result: &AgentCommandResult,
+) -> Option<AgentCommand> {
+    match (invocation.name.as_str(), result) {
+        ("agent_spawn", AgentCommandResult::Agent(child)) => {
+            let args: AgentSpawnArgs = arguments(invocation)?;
+            let id = SessionId(invocation.id.0);
+            let branch_id = BranchId(invocation.id.0);
+            let workspace = match child.workspace {
+                AgentWorkspace::Research => AgentWorkspaceChoice::Research,
+                AgentWorkspace::Shared => AgentWorkspaceChoice::Shared,
+                AgentWorkspace::Worktree { .. } => AgentWorkspaceChoice::Worktree,
+            };
+            let name = args.name.unwrap_or_else(|| "Agent".into());
+            if child.id != id
+                || child.parent_id != run.session_id
+                || child.branch_id != branch_id
+                || child.state != AgentState::Pending
+                || child.revision != 1
+                || child.objective != args.objective
+                || args
+                    .model
+                    .as_ref()
+                    .is_some_and(|model| model != &child.model)
+                || args
+                    .permissions
+                    .is_some_and(|permissions| permissions != child.permissions)
+                || args
+                    .workspace
+                    .is_some_and(|requested| requested != workspace)
+            {
+                return None;
+            }
+            Some(AgentCommand::Spawn(Box::new(SpawnAgent {
+                id,
+                parent_id: run.session_id,
+                branch_id,
+                parent_goal: None,
+                name,
+                objective: args.objective,
+                model: args.model,
+                permissions: child.permissions,
+                workspace: child.workspace.clone(),
+            })))
+        }
+        ("agent_interrupt", AgentCommandResult::Agent(child)) => {
+            let args: AgentTarget = arguments(invocation)?;
+            if child.id != args.agent_id
+                || child.parent_id != run.session_id
+                || child.state != AgentState::Paused
+            {
+                return None;
+            }
+            Some(AgentCommand::Update {
+                id: child.id,
+                expected_revision: child.revision.checked_sub(1)?,
+                state: AgentState::Paused,
+                reason: Some("requested pause".into()),
+                result: None,
+            })
+        }
+        ("agent_send", AgentCommandResult::Mail(mail)) => {
+            recover_send(run, invocation, mail, arguments(invocation)?)
+        }
+        ("agent_follow_up", AgentCommandResult::Mail(mail)) => {
+            let args: AgentFollowUp = arguments(invocation)?;
+            recover_send(
+                run,
+                invocation,
+                mail,
+                AgentSendArgs {
+                    recipient: args.agent_id,
+                    kind: MailKind::Redirect,
+                    body: args.objective,
+                    reply_to: None,
+                    attachments: Vec::new(),
+                },
+            )
+        }
+        _ => None,
+    }
+}
+
+fn recover_send(
+    run: &Run,
+    invocation: &ToolInvocation,
+    envelope: &AgentMailEnvelope,
+    args: AgentSendArgs,
+) -> Option<AgentCommand> {
+    let id = MailId(invocation.id.0);
+    let mail = AgentMail {
+        id,
+        from: run.session_id,
+        to: args.recipient,
+        reply_to: args.reply_to,
+        kind: args.kind,
+        body: args.body,
+        attachments: args.attachments,
+    };
+    (envelope.context.id == id
+        && envelope.context.origin == AgentMailOrigin::Agent
+        && envelope.item.mail == mail)
+        .then(|| AgentCommand::SendMail(Box::new(mail)))
+}
+
+fn arguments<T: DeserializeOwned>(invocation: &ToolInvocation) -> Option<T> {
+    serde_json::from_value(invocation.arguments.clone()).ok()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentTarget {
+    agent_id: AgentId,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentFollowUp {
+    agent_id: AgentId,
+    objective: String,
+}
