@@ -144,6 +144,16 @@ interrupt the wait, run `quip update --wait` to continue the queued update.
 Use `--install-path` for a development installation outside
 `~/.local/bin/quip`.
 
+### Prepare model files
+
+On Apple Silicon, `quip model download --destination DIRECTORY` stages the
+pinned abliterated Qwen snapshot. Pass `--model qwen4-standard` for the standard
+variant. Each takes about 62 GB. Choose a private directory with an existing
+parent and enough free space. The terminal shows aggregate progress, transfer
+rate, and ETA. Ctrl-C keeps verifiable partial downloads, and repeating the
+command with the same model and directory resumes them. The download command
+leaves the active model and service configuration unchanged.
+
 ### qwen-pi migration inventory
 
 Run `quip migration inventory` to see which chats, settings files, and model

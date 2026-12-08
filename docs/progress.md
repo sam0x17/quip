@@ -81,4 +81,6 @@ The terminal uses Pi's fullscreen transcript, editor area, footer, and resume pi
 
 This checkpoint passed 583 local unit and integration tests, strict Clippy, documentation tests, and a Rust 1.89 check. The local updater installed the CLI and daemon from the same verified binary and preserved both chats. The goal transition library validates completion evidence and handles retries and stalled work. The artifact downloader verifies SHA-256, resumes eligible partials, and reports aggregate progress. The daemon scheduler and setup do not yet call these libraries.
 
+The standalone model download command pins both Mac variants to immutable snapshots and verifies each file. A terminal fixture exercised cancellation, conditional range resume, and digest verification. The Apple Silicon oMLX adapter staged the 1M-context profile and passed authenticated startup and idle shutdown against the pinned oMLX build with a synthetic model. Full setup, daemon integration, and real-model qualification remain open.
+
 The next work adds durable import, goal scheduling, coordinated subagents, and the remaining interface parity. The release also requires managed installation and qualification of both inference backends.
