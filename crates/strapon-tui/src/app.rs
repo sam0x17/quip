@@ -117,7 +117,7 @@ impl Default for App {
             status: "Connecting to daemon...".into(),
             pending: false,
             scroll: 0,
-            thinking: false,
+            thinking: true,
             tools: false,
             older: false,
             drafts: HashMap::new(),

@@ -4,13 +4,13 @@ Status: implementation underway. Three Claude Fable Max cold reads and a follow-
 
 ## 1. Product and agreed scope
 
-Build an independent Rust coding-agent harness with a Pi-inspired terminal interface. Preserve the useful workflows exposed by qwen-pi, replace its TypeScript/Python/shell harness code, and add persistent goal loops and coordinated subagents. The repository is `~/workspace/strapon`, published as `sam0x17/strapon`, MIT licensed, with `sam0x17` as the crate author. No crates.io publication is authorized.
+Build an independent Rust coding-agent harness whose shared terminal screens match the pinned Pi interface. Strapon uses its own ASCII logo. Preserve the workflows exposed by qwen-pi, replace its TypeScript/Python/shell harness code, and add persistent goal loops and coordinated subagents. The repository is `~/workspace/strapon`, published as `sam0x17/strapon`, MIT licensed, with `sam0x17` as the crate author. No crates.io publication is authorized.
 
 Decisions supplied by the user:
 
 - All harness logic is Rust. Retain oMLX and Lightpanda as external engines. Retain the narrowly scoped Python Qwen4 cache fix as a pinned backend patch until upstream fixes it.
 - Support Apple Silicon macOS and x86_64 Linux with NVIDIA CUDA in the first complete release. Linux includes managed local inference; selecting its backend and model artifacts is an early feasibility gate. The user permits lower-bit quantization and a smaller measured context on the 24 GiB RTX 4090 host, retaining both Qwen variants. The Mac keeps its current 8-bit/1M profile.
-- Preserve current workflows; TypeScript extension compatibility is unnecessary. Provide a native Rust extension path.
+- Match the installed Pi 1.8.0 terminal interface and its interactions for shared workflows. Use the same conventions when adding goal and subagent screens. TypeScript extension compatibility is unnecessary. Provide a native Rust extension path.
 - Runs belong to a daemon and continue when a terminal closes. Goals continue until complete, blocked, paused, or cancelled. Restart recovery resumes eligible work.
 - `strapon resume` opens a cross-project picker with running chats first, including detached runs and their child agents.
 - Coordinated subagents are in the first release. Coding children use isolated Git worktrees by default, with explicit integration. Parent and child communicate in both directions during work.
@@ -66,7 +66,7 @@ Every row needs a scripted fixture or a recorded manual/live qualification befor
 | Interchange | Print/piped input, JSONL events, JSONL RPC, local HTML/JSONL export/import, copy, ephemeral sessions | Stdout contains records only; request correlation; cancellation/backpressure; no secret expansion in exports |
 | MCP | Lightpanda and configured local/remote MCP servers; list/enable/disable/status; capability discovery | Initialization, notifications, cancellation, timeout, reconnect, authentication failure |
 
-Do not copy upstream implementation by assumption. Inspect API behavior and licenses when porting; retain required notices for any derived code. Test behavior against the pinned baseline, not an evolving latest Pi release.
+Use the installed Pi 1.8.0 code and PTY output to verify interface behavior. Compare equivalent inputs at the same viewport size, including startup, multi-turn transcripts, editor, completion, picker, and tool visibility. Account for the ASCII logo and fixture-specific data when comparing captures. Retain required notices for code derived from the pinned MIT source.
 
 ## 4. One Cargo workspace
 

@@ -1,5 +1,7 @@
 # strapon-tui
 
+The terminal interface follows Pi 1.8.0. The pinned upstream license is retained in [src/PI-LICENSE](src/PI-LICENSE).
+
 Pi-inspired terminal client for strapon. Model and tool execution stays in the
 daemon; closing this interface detaches without stopping an accepted turn.
 

@@ -4,7 +4,10 @@ use ratatui::{
     style::{Color, Modifier, Style},
     text::Line,
 };
-use std::{collections::VecDeque, io::Write};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    io::Write,
+};
 use strapon_types::{ContentBlock, ConversationNode, NodeId, NodePayload, Role, TextBlobKind};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -18,6 +21,13 @@ const MAX_ROWS: usize = 4096;
 const TRUNCATED: &str = "\n[Preview truncated; full content remains in saved history.]";
 const HISTORY_NOTICE: &str = "[Earlier saved history is outside this view.]";
 const ROW_NOTICE: &str = "[Earlier display rows omitted; saved history is unchanged.]";
+const MESSAGE_TEXT: Color = Color::Rgb(222, 224, 225);
+const USER_BACKGROUND: Color = Color::Rgb(33, 59, 73);
+const THINKING_TEXT: Color = Color::Rgb(150, 160, 164);
+const TOOL_PENDING_BACKGROUND: Color = Color::Rgb(52, 56, 58);
+const TOOL_SUCCESS_BACKGROUND: Color = Color::Rgb(37, 65, 49);
+const TOOL_ERROR_BACKGROUND: Color = Color::Rgb(91, 40, 42);
+const TOOL_OUTPUT: Color = Color::Rgb(157, 165, 169);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -32,10 +42,14 @@ struct Section {
     body: String,
     kind: Kind,
     color: Color,
+    tool_call: Option<String>,
 }
 
 struct Entry {
     id: NodeId,
+    role: Option<Role>,
+    tool_result: Option<String>,
+    tool_error: bool,
     sections: Vec<Section>,
     bytes: usize,
 }
@@ -57,8 +71,8 @@ impl Default for Transcript {
             entries: VecDeque::new(),
             bytes: 0,
             earlier_history: false,
-            thinking: false,
-            tools: true,
+            thinking: true,
+            tools: false,
             cached_width: None,
             cached_rows: Vec::new(),
         }
@@ -132,16 +146,62 @@ impl Transcript {
         let width = width.max(1);
         if self.cached_width != Some(width) {
             let mut rows = Rows::default();
+            let results: BTreeMap<_, _> = self
+                .entries
+                .iter()
+                .filter_map(|entry| entry.tool_result.as_deref().map(|id| (id, entry)))
+                .collect();
+            let mut shown_results = BTreeSet::new();
             if self.earlier_history {
                 rows.wrapped(HISTORY_NOTICE, width, Style::default().fg(Color::DarkGray));
             }
             for entry in &self.entries {
+                if entry
+                    .tool_result
+                    .as_deref()
+                    .is_some_and(|id| shown_results.contains(id))
+                {
+                    continue;
+                }
+                let user_style = Style::default().fg(MESSAGE_TEXT).bg(USER_BACKGROUND);
+                let user_message = entry.role == Some(Role::User) && !entry.sections.is_empty();
+                if user_message {
+                    rows.push(Line::styled(" ".repeat(usize::from(width)), user_style));
+                }
                 for section in &entry.sections {
+                    if let Some(call_id) = section.tool_call.as_deref() {
+                        let result = results.get(call_id).copied();
+                        if result.is_some() {
+                            shown_results.insert(call_id);
+                        }
+                        rows.tool(&section.title, result, width, self.tools);
+                        continue;
+                    }
                     let shown = match section.kind {
                         Kind::Plain => true,
                         Kind::Reasoning => self.thinking,
                         Kind::Tool => self.tools,
                     };
+                    if section.kind == Kind::Reasoning {
+                        let text = if shown {
+                            section.body.trim()
+                        } else if section.title.is_empty() {
+                            ""
+                        } else {
+                            "Thinking..."
+                        };
+                        if !text.is_empty() {
+                            rows.message(
+                                text,
+                                width,
+                                Style::default()
+                                    .fg(THINKING_TEXT)
+                                    .add_modifier(Modifier::ITALIC),
+                                false,
+                            );
+                        }
+                        continue;
+                    }
                     if !section.title.is_empty() {
                         let title = if shown {
                             section.title.clone()
@@ -157,8 +217,31 @@ impl Transcript {
                         );
                     }
                     if shown && !section.body.is_empty() {
-                        rows.wrapped(&section.body, width, Style::default().fg(section.color));
+                        match entry.role {
+                            Some(Role::User) => {
+                                rows.message(&section.body, width, user_style, true);
+                            }
+                            Some(Role::Assistant) => {
+                                let body = section.body.trim();
+                                if !body.is_empty() {
+                                    rows.message(
+                                        body,
+                                        width,
+                                        Style::default().fg(section.color),
+                                        false,
+                                    );
+                                }
+                            }
+                            _ => rows.wrapped(
+                                &section.body,
+                                width,
+                                Style::default().fg(section.color),
+                            ),
+                        }
                     }
+                }
+                if user_message {
+                    rows.push(Line::styled(" ".repeat(usize::from(width)), user_style));
                 }
                 if !entry.sections.is_empty() {
                     rows.push(Line::raw(""));
@@ -187,17 +270,63 @@ impl Rows {
     }
 
     fn wrapped(&mut self, text: &str, width: u16, style: Style) {
+        self.wrapped_padded(text, usize::from(width), 0, style, false);
+    }
+
+    fn message(&mut self, text: &str, width: u16, style: Style, fill: bool) {
         let width = usize::from(width);
+        self.wrapped_padded(text, width, usize::from(width >= 4), style, fill);
+    }
+
+    fn tool(&mut self, title: &str, result: Option<&Entry>, width: u16, expanded: bool) {
+        let background = match result {
+            Some(entry) if entry.tool_error => TOOL_ERROR_BACKGROUND,
+            Some(_) => TOOL_SUCCESS_BACKGROUND,
+            None => TOOL_PENDING_BACKGROUND,
+        };
+        let style = Style::default().fg(MESSAGE_TEXT).bg(background);
+        self.push(Line::styled(" ".repeat(usize::from(width)), style));
+        self.message(title, width, style.add_modifier(Modifier::BOLD), true);
+        if expanded
+            && let Some(result) = result
+            && result
+                .sections
+                .iter()
+                .any(|section| !section.body.trim().is_empty())
+        {
+            self.push(Line::styled(" ".repeat(usize::from(width)), style));
+            for section in &result.sections {
+                let body = section.body.trim();
+                if !body.is_empty() {
+                    self.message(body, width, style.fg(TOOL_OUTPUT), true);
+                }
+            }
+        }
+        self.push(Line::styled(" ".repeat(usize::from(width)), style));
+    }
+
+    fn wrapped_padded(&mut self, text: &str, width: usize, pad: usize, style: Style, fill: bool) {
+        let content_width = width - pad * 2;
+        let mut emit = |body: &str, columns: usize| {
+            let mut line = String::with_capacity(body.len() + width);
+            line.push_str(&" ".repeat(pad));
+            line.push_str(body);
+            if fill {
+                line.push_str(&" ".repeat(width.saturating_sub(columns + pad)));
+            }
+            self.push(Line::styled(line, style));
+        };
         for logical in text.split('\n') {
             let mut line = String::new();
             let mut columns = 0;
             for grapheme in logical.graphemes(true) {
                 let grapheme_width = grapheme.width();
-                if columns > 0 && columns + grapheme_width > width {
-                    self.push(Line::styled(std::mem::take(&mut line), style));
+                if columns > 0 && columns + grapheme_width > content_width {
+                    emit(&line, columns);
+                    line.clear();
                     columns = 0;
                 }
-                if grapheme_width > width {
+                if grapheme_width > content_width {
                     // A two-column grapheme cannot fit in a one-column terminal.
                     line.push('\u{fffd}');
                     columns += 1;
@@ -206,7 +335,7 @@ impl Rows {
                     columns += grapheme_width;
                 }
             }
-            self.push(Line::styled(line, style));
+            emit(&line, columns);
         }
     }
 
@@ -292,6 +421,7 @@ impl Builder {
             body,
             kind,
             color,
+            tool_call: None,
         });
     }
 
@@ -384,13 +514,16 @@ impl Builder {
                     arguments,
                 } => {
                     pending_calls = pending_calls.saturating_sub(1);
+                    if !interrupted {
+                        let count = self.sections.len();
+                        self.section(&tool_title(name, arguments), "", Kind::Tool, MESSAGE_TEXT);
+                        if self.sections.len() > count && call_id.len() <= 1024 {
+                            self.sections[count].tool_call = Some(call_id.clone());
+                        }
+                        continue;
+                    }
                     let title = format!(
-                        "{}: {} [{}]",
-                        if interrupted {
-                            "Unexecuted tool fragment"
-                        } else {
-                            "Tool request"
-                        },
+                        "Unexecuted tool fragment: {} [{}]",
                         fragment(name),
                         fragment(call_id)
                     );
@@ -453,18 +586,22 @@ impl Builder {
         self.omitted |= blocks.len() > MAX_BLOCKS;
     }
 
-    fn finish(mut self, id: NodeId) -> Entry {
+    fn finish(mut self, id: NodeId, role: Option<Role>) -> Entry {
         if self.omitted {
             self.sections.push(Section {
                 title: String::new(),
                 body: TRUNCATED.trim_start_matches('\n').into(),
                 kind: Kind::Plain,
                 color: Color::DarkGray,
+                tool_call: None,
             });
             self.bytes += TRUNCATED.len();
         }
         Entry {
             id,
+            role,
+            tool_result: None,
+            tool_error: false,
             sections: self.sections,
             bytes: self.bytes,
         }
@@ -473,11 +610,12 @@ impl Builder {
 
 fn preview(node: &ConversationNode) -> Entry {
     let mut builder = Builder::new();
+    let mut role = None;
     match &node.payload {
         NodePayload::Message(message) => {
+            role = Some(message.role);
             let (title, kind, color) = match message.role {
-                Role::User => ("You".into(), Kind::Plain, Color::Cyan),
-                Role::Assistant => ("Assistant".into(), Kind::Plain, Color::White),
+                Role::User | Role::Assistant => (String::new(), Kind::Plain, MESSAGE_TEXT),
                 Role::Tool => (
                     format!(
                         "Tool result [{}]",
@@ -486,11 +624,11 @@ fn preview(node: &ConversationNode) -> Entry {
                     Kind::Tool,
                     Color::Yellow,
                 ),
-                Role::System => ("System instructions".into(), Kind::Plain, Color::DarkGray),
+                Role::System => (String::new(), Kind::Plain, Color::DarkGray),
             };
-            builder.section(&title, "", kind, color);
-            // System bodies can contain a large instruction inventory. Keep the
-            // event visible while leaving those bodies in the saved journal.
+            if !title.is_empty() {
+                builder.section(&title, "", kind, color);
+            }
             if message.role != Role::System {
                 builder.content(&message.content, kind, color, false);
             }
@@ -517,15 +655,7 @@ fn preview(node: &ConversationNode) -> Entry {
                 );
             }
         }
-        NodePayload::SystemPatch(_) => builder.section(
-            "System instructions updated",
-            "",
-            Kind::Plain,
-            Color::DarkGray,
-        ),
-        NodePayload::ContextEdit { .. } => {
-            builder.section("Context edited", "", Kind::Plain, Color::DarkGray);
-        }
+        NodePayload::SystemPatch(_) | NodePayload::ContextEdit { .. } => {}
         NodePayload::Compaction { summary, .. } => {
             builder.section("Context compacted", summary, Kind::Plain, Color::DarkGray);
         }
@@ -553,7 +683,36 @@ fn preview(node: &ConversationNode) -> Entry {
             Color::DarkGray,
         ),
     }
-    builder.finish(node.id)
+    let mut entry = builder.finish(node.id, role);
+    if let NodePayload::Message(message) = &node.payload
+        && message.role == Role::Tool
+    {
+        entry.tool_result = message
+            .tool_call_id
+            .as_ref()
+            .filter(|id| id.len() <= 1024)
+            .cloned();
+        entry.tool_error = matches!(message.content.first(), Some(ContentBlock::Text { text }) if text == "Tool reported an error:\n");
+    }
+    entry
+}
+
+fn tool_title(name: &str, arguments: &serde_json::Value) -> String {
+    let argument = |key| arguments.get(key).and_then(serde_json::Value::as_str);
+    if name == "bash" {
+        return argument("command")
+            .map(|command| format!("$ {}", fragment(command)))
+            .unwrap_or_else(|| "bash".into());
+    }
+    let target = match name {
+        "grep" | "find" => argument("pattern"),
+        _ => argument("path"),
+    };
+    let name = fragment(name);
+    target.map_or_else(
+        || name.clone(),
+        |target| format!("{name} {}", fragment(target)),
+    )
 }
 
 fn fragment(text: &str) -> String {
@@ -792,11 +951,10 @@ mod tests {
         ]);
         transcript.set_visibility(false, false);
         let collapsed = lines(&mut transcript, 120);
-        assert!(collapsed.contains("Reasoning [collapsed]"));
-        assert!(collapsed.contains("Tool request: read [call-1] [collapsed]"));
-        assert!(collapsed.contains("Tool result [call-1] [collapsed]"));
+        assert!(collapsed.contains("Thinking..."));
+        assert!(collapsed.contains("read requested-file"));
+        assert!(!collapsed.contains("Tool result"));
         assert!(!collapsed.contains("private reasoning body"));
-        assert!(!collapsed.contains("requested-file"));
         assert!(!collapsed.contains("tool output body"));
         assert!(collapsed.contains("final text"));
         transcript.set_visibility(true, true);
@@ -804,6 +962,33 @@ mod tests {
         assert!(expanded.contains("private reasoning body"));
         assert!(expanded.contains("requested-file"));
         assert!(expanded.contains("tool output body"));
+    }
+
+    #[test]
+    fn pi_chat_rows_omit_role_headings_and_internal_prompt_patches() {
+        let mut transcript = Transcript::new();
+        transcript.replace(&[
+            node(NodePayload::SystemPatch(SystemPatch {
+                text: Some("internal configuration".into()),
+                ..SystemPatch::default()
+            })),
+            node(NodePayload::Message(Message::text(Role::User, "Hello"))),
+            node(NodePayload::Message(Message::text(Role::Assistant, "Hi"))),
+        ]);
+        let rows = transcript.rows(12);
+        assert_eq!(
+            rows.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            [
+                "            ",
+                " Hello      ",
+                "            ",
+                "",
+                " Hi",
+                ""
+            ],
+        );
+        assert_eq!(rows[1].style.bg, Some(USER_BACKGROUND));
+        assert_eq!(rows[4].style.bg, None);
     }
 
     #[test]
@@ -833,7 +1018,7 @@ mod tests {
                 transcript.set_visibility(thinking, true);
                 let output = lines(&mut transcript, 80);
                 assert!(output.contains("THE ANSWER"));
-                assert!(output.contains("Tool request: read [call-1]"));
+                assert!(output.contains("read next"));
                 assert!(transcript.entries[0].bytes <= MAX_NODE_BYTES);
             }
         }
@@ -845,7 +1030,7 @@ mod tests {
         });
         let mut transcript = Transcript::new();
         transcript.append(&node(NodePayload::Message(assistant)));
-        assert!(lines(&mut transcript, 80).contains("Tool request: write [call-2]"));
+        assert!(lines(&mut transcript, 80).contains("write next"));
         let mut assistant = Message::text(
             Role::Assistant,
             format!("\x1b]{}", "x".repeat(MAX_SCAN_BYTES * 2)),
@@ -857,7 +1042,7 @@ mod tests {
         });
         let mut transcript = Transcript::new();
         transcript.append(&node(NodePayload::Message(assistant)));
-        assert!(lines(&mut transcript, 80).contains("Tool request: read [call-3]"));
+        assert!(lines(&mut transcript, 80).contains("read next"));
     }
 
     #[test]
@@ -931,6 +1116,7 @@ mod tests {
         ]);
         let mut transcript = Transcript::new();
         transcript.append(&node(NodePayload::Message(message)));
+        transcript.set_visibility(false, false);
         let hidden = lines(&mut transcript, 120);
         assert!(!hidden.contains("saved reasoning preview"));
         assert!(hidden.contains("Loaded skill: fix-slop"));
