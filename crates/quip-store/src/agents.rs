@@ -1,6 +1,7 @@
 //! Durable delegated session identities, policy snapshots, and lifecycle.
 
 mod mail;
+pub(super) mod recovery;
 pub(super) mod turns;
 pub(super) use mail::validate_context as validate_mail_context;
 
@@ -759,7 +760,7 @@ fn missing_agent(id: AgentId) -> StoreError {
     }
 }
 
-fn find_agent(c: &Connection, id: AgentId) -> Result<Option<AgentRecord>> {
+pub(super) fn find_agent(c: &Connection, id: AgentId) -> Result<Option<AgentRecord>> {
     if !schema_available(c)? {
         return Ok(None);
     }

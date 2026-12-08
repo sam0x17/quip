@@ -190,6 +190,22 @@ pub(crate) fn condition(c: &Connection, id: SessionId) -> Result<Option<AgentWai
     Ok(stored(c, id)?.map(|wait| wait.condition))
 }
 
+pub(in crate::agents) fn recover_registered_wait(
+    c: &Connection,
+    run: &Run,
+    tool: &ToolInvocation,
+) -> Result<Option<AgentWait>> {
+    let Some(wait) = last_registration(c, run.session_id)? else {
+        return Ok(None);
+    };
+    // A retired registration still proves that this exact call committed
+    // before recovery. Resuming must honor its original turn boundary.
+    Ok((wait.lease == run.lease()
+        && wait.invocation == tool.id
+        && serde_json::to_value(wait.condition)? == tool.arguments)
+        .then_some(wait.condition))
+}
+
 pub(super) fn stored(c: &Connection, id: SessionId) -> Result<Option<StoredWait>> {
     let Some(wait) = last_registration(c, id)? else {
         return Ok(None);

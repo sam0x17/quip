@@ -5,6 +5,7 @@ mod waits;
 use super::*;
 use serde::Deserialize;
 pub(crate) use waits::condition as wait_condition;
+pub(super) use waits::recover_registered_wait;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]

@@ -1253,3 +1253,217 @@ fn a_paused_ancestor_fences_a_child_and_terminal_status_wakes_a_wait_only_once()
             .is_none()
     );
 }
+
+#[test]
+fn restart_recovers_committed_coordinated_calls_without_redispatch() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let lease = fixture.run(root, fixture.branch);
+    let actor = AgentActor::Session { id: root, lease };
+    let spawn = tool_call(
+        &mut fixture,
+        lease,
+        "agent_spawn",
+        serde_json::json!({"name": "Reader", "workspace": "research", "objective": "Read the fixture."}),
+        EffectKind::Mutating,
+    );
+    let child = SessionId(spawn.0);
+    fixture
+        .operation(
+            actor,
+            &AgentRequest {
+                id: CommandId(spawn.0),
+                command: AgentCommand::Spawn(Box::new(SpawnAgent {
+                    id: child,
+                    parent_id: root,
+                    branch_id: BranchId(spawn.0),
+                    parent_goal: None,
+                    name: "Reader".into(),
+                    objective: "Read the fixture.".into(),
+                    model: None,
+                    permissions: RESEARCH,
+                    workspace: AgentWorkspace::Research,
+                })),
+            },
+        )
+        .unwrap();
+    let send = tool_call(
+        &mut fixture,
+        lease,
+        "agent_send",
+        serde_json::json!({"recipient": child, "kind": "update", "body": "Use fixture A."}),
+        EffectKind::Mutating,
+    );
+    let follow_up = tool_call(
+        &mut fixture,
+        lease,
+        "agent_follow_up",
+        serde_json::json!({"agent_id": child, "objective": "Check fixture B as well."}),
+        EffectKind::Mutating,
+    );
+    for (invocation, kind, body) in [
+        (send, MailKind::Update, "Use fixture A."),
+        (follow_up, MailKind::Redirect, "Check fixture B as well."),
+    ] {
+        fixture
+            .operation(
+                actor,
+                &AgentRequest {
+                    id: CommandId(invocation.0),
+                    command: AgentCommand::SendMail(Box::new(AgentMail {
+                        id: MailId(invocation.0),
+                        from: root,
+                        to: child,
+                        reply_to: None,
+                        kind,
+                        body: body.into(),
+                        attachments: Vec::new(),
+                    })),
+                },
+            )
+            .unwrap();
+    }
+    let interrupt = tool_call(
+        &mut fixture,
+        lease,
+        "agent_interrupt",
+        serde_json::json!({"agent_id": child}),
+        EffectKind::Mutating,
+    );
+    fixture
+        .operation(
+            actor,
+            &AgentRequest {
+                id: CommandId(interrupt.0),
+                command: AgentCommand::Update {
+                    id: child,
+                    expected_revision: 1,
+                    state: AgentState::Paused,
+                    reason: Some("requested pause".into()),
+                    result: None,
+                },
+            },
+        )
+        .unwrap();
+    let dependency = AgentWait::Child { agent_id: child };
+    let wait = tool_call(
+        &mut fixture,
+        lease,
+        "agent_wait",
+        serde_json::to_value(dependency).unwrap(),
+        EffectKind::Mutating,
+    );
+    assert!(
+        fixture
+            .store
+            .register_agent_wait(lease, wait, &dependency, 12)
+            .unwrap()
+    );
+
+    fixture.reopen();
+    let recovered = fixture.store.recover_interrupted(13).unwrap();
+    assert_eq!(recovered[0].state, RunState::Interrupted);
+    assert!(recovered[0].epoch > lease.epoch);
+    for id in [spawn, send, follow_up, interrupt, wait] {
+        let tool = fixture.store.get_tool(id).unwrap();
+        assert_eq!(tool.state, ToolState::Settled);
+        assert_eq!(tool.result_node_id, None);
+        assert!(!tool.outcome.unwrap().is_error);
+    }
+    let outcome = fixture.store.get_tool(wait).unwrap().outcome.unwrap();
+    assert_eq!(outcome.structured_content["agent_wait_registered"], true);
+    assert_eq!(
+        outcome.structured_content["dependency"],
+        serde_json::to_value(dependency).unwrap()
+    );
+    assert_eq!(fixture.store.agent_wait(root).unwrap(), Some(dependency));
+    assert_eq!(fixture.store.mailbox_cursor(child).unwrap().accepted, 2);
+    assert_eq!(
+        fixture.store.get_agent(child).unwrap().state,
+        AgentState::Paused
+    );
+    let event = fixture.store.last_event_sequence().unwrap();
+    assert!(fixture.store.recover_interrupted(14).unwrap().is_empty());
+    assert_eq!(fixture.store.last_event_sequence().unwrap(), event);
+}
+
+#[test]
+fn restart_requires_a_matching_executor_and_intent_even_when_the_receipt_id_matches() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let child = fixture.spawn(root).id;
+    let lease = fixture.run(root, fixture.branch);
+    let correct = AgentActor::Session { id: root, lease };
+    for (actor, body) in [
+        (AgentActor::User, "Requested update."),
+        (correct, "Different update."),
+    ] {
+        let id = tool_call(
+            &mut fixture,
+            lease,
+            "agent_send",
+            serde_json::json!({"recipient": child, "kind": "update", "body": "Requested update."}),
+            EffectKind::Mutating,
+        );
+        fixture
+            .operation(
+                actor,
+                &AgentRequest {
+                    id: CommandId(id.0),
+                    command: AgentCommand::SendMail(Box::new(AgentMail {
+                        id: MailId(id.0),
+                        from: root,
+                        to: child,
+                        reply_to: None,
+                        kind: MailKind::Update,
+                        body: body.into(),
+                        attachments: Vec::new(),
+                    })),
+                },
+            )
+            .unwrap();
+    }
+    let spawn = tool_call(
+        &mut fixture,
+        lease,
+        "agent_spawn",
+        serde_json::json!({"name": "Reader", "workspace": "research", "objective": "Read the fixture."}),
+        EffectKind::Mutating,
+    );
+    fixture
+        .operation(
+            AgentActor::User,
+            &AgentRequest {
+                id: CommandId(spawn.0),
+                command: AgentCommand::Spawn(Box::new(SpawnAgent {
+                    id: SessionId(spawn.0),
+                    parent_id: root,
+                    branch_id: BranchId(spawn.0),
+                    parent_goal: None,
+                    name: "Reader".into(),
+                    objective: "Read the fixture.".into(),
+                    model: None,
+                    permissions: RESEARCH,
+                    workspace: AgentWorkspace::Research,
+                })),
+            },
+        )
+        .unwrap();
+
+    fixture.reopen();
+    assert_eq!(
+        fixture.store.recover_interrupted(13).unwrap()[0].state,
+        RunState::Blocked
+    );
+    let tools = fixture
+        .store
+        .list_run_tools(lease.run_id, None, 10)
+        .unwrap();
+    assert_eq!(tools.len(), 3);
+    assert!(
+        tools
+            .iter()
+            .all(|tool| tool.state == ToolState::OutcomeUnknown)
+    );
+    assert_eq!(fixture.store.mailbox_cursor(child).unwrap().accepted, 2);
+}

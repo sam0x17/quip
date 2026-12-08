@@ -3,7 +3,8 @@
 use super::*;
 use quip_agent::goals::{
     ArtifactId, ArtifactVersion, AttemptDirective, CompletionContext, CompletionProposal,
-    CriterionCompletion, CriterionEvidence, EvidenceBasis, EvidenceId, ToolObservation,
+    ConsumedDependencyChange, ConsumedResult, CriterionCompletion, CriterionEvidence,
+    DependencyState, EvidenceBasis, EvidenceId, ToolObservation,
 };
 use serde::Deserialize;
 use std::{
@@ -81,7 +82,7 @@ pub(super) fn settle(
         .attempt()
         .ok_or_else(|| StoreError::Corrupt("goal controller is missing its attempt".into()))?;
     let mut progress = goal.work()[&attempt.item].progress.clone();
-    let observed = observe_tools(tx, run.id, &mut progress)?;
+    let observed = observe_tools(tx, goal.id(), run, &mut progress)?;
     if let Some(&invocation) = observed.unknown.first() {
         return Ok((
             progress,
@@ -103,9 +104,7 @@ pub(super) fn settle(
     if let Some(wait) = tx.agent_wait(run.session_id)? {
         let reason = match wait {
             AgentWait::Child { agent_id } => WaitReason::Child { session: agent_id },
-            AgentWait::Answer { correlation_id } => WaitReason::UserAnswer {
-                question: DependencyId(correlation_id.0.as_u128() as u64),
-            },
+            AgentWait::Answer { correlation_id } => WaitReason::AgentAnswer { correlation_id },
         };
         return Ok((progress, AttemptDirective::Wait(reason), None));
     }
@@ -140,13 +139,14 @@ pub(super) fn settle(
 
 fn observe_tools(
     tx: &GoalTransaction<'_>,
-    id: RunId,
+    goal: GoalId,
+    run: &Run,
     progress: &mut ProgressSnapshot,
 ) -> StoreResult<Observations> {
     let mut observed = Observations::default();
     let mut after = None;
     loop {
-        let tools = tx.list_run_tools(id, after, 128)?;
+        let tools = tx.list_run_tools(run.id, after, 128)?;
         if tools.is_empty() {
             break;
         }
@@ -164,6 +164,15 @@ fn observe_tools(
                 continue;
             };
             match tool.name.as_str() {
+                "agent_result" if !outcome.is_error => {
+                    observe_child_result(
+                        tx,
+                        goal,
+                        run.session_id,
+                        &outcome.structured_content,
+                        progress,
+                    )?;
+                }
                 "write" | "edit" if !outcome.is_error => {
                     let Some(version) = outcome
                         .structured_content
@@ -241,6 +250,64 @@ fn observe_tools(
         }
     }
     Ok(observed)
+}
+
+fn observe_child_result(
+    tx: &GoalTransaction<'_>,
+    goal: GoalId,
+    parent: SessionId,
+    outcome: &serde_json::Value,
+    progress: &mut ProgressSnapshot,
+) -> StoreResult<()> {
+    let Ok((id, state, _, result)) =
+        serde_json::from_value::<(AgentId, AgentState, Option<String>, Option<AgentResult>)>(
+            outcome.clone(),
+        )
+    else {
+        return Ok(());
+    };
+    let Some(child) = tx.coordinated_child(id)? else {
+        return Ok(());
+    };
+    if child.parent_id != parent
+        || child.parent_goal != Some(goal)
+        || child.state != state
+        || child.result != result
+    {
+        return Ok(());
+    }
+    let to = match state {
+        AgentState::Complete => DependencyState::Complete,
+        AgentState::Failed => DependencyState::Failed,
+        AgentState::Cancelled => DependencyState::Cancelled,
+        _ => return Ok(()),
+    };
+    let dependency = DependencyId(id.0.as_u128() as u64);
+    progress
+        .dependency_changes
+        .insert(ConsumedDependencyChange {
+            dependency,
+            from: DependencyState::Waiting,
+            to,
+        });
+    if let Some(result) = result.filter(|result| {
+        result.commit.is_some()
+            || result.diff.is_some()
+            || !result.checks.is_empty()
+            || !result.changed_paths.is_empty()
+    }) {
+        progress.results.insert(ConsumedResult {
+            dependency,
+            result: digest(&(
+                result.commit,
+                result.diff,
+                result.checks,
+                result.changed_paths,
+                result.unresolved,
+            ))?,
+        });
+    }
+    Ok(())
 }
 
 fn evaluate(

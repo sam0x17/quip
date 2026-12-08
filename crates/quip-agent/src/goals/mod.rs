@@ -7,7 +7,9 @@ mod completion;
 mod controller;
 mod progress;
 
-use quip_types::{CommandId, GoalId, Revision, RunLease, SessionId, TimestampMs, ToolInvocationId};
+use quip_types::{
+    CommandId, GoalId, MailId, Revision, RunLease, SessionId, TimestampMs, ToolInvocationId,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -70,6 +72,7 @@ pub enum Authority {
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum WaitReason {
     Child { session: SessionId },
+    AgentAnswer { correlation_id: MailId },
     UserAnswer { question: DependencyId },
     ModelQueue,
     EngineDisabled,

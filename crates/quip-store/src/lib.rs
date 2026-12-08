@@ -450,8 +450,11 @@ impl Store {
         )?;
         let mut changed = Vec::new();
         for mut run in runs {
-            let unknown = commands::mark_started_unknown(&tx, &run, now)?;
             let active = matches!(run.state, RunState::Running | RunState::Waiting);
+            if active {
+                agents::recovery::recover_known_tools(&tx, &run, now)?;
+            }
+            let unknown = commands::mark_started_unknown(&tx, &run, now)?;
             if active || unknown {
                 run.epoch = increment(run.epoch)?;
                 if active {

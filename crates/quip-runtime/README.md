@@ -19,6 +19,24 @@ stop a resumed epoch. Interrupted runs and uncertain effects remain inspectable
 after restart. `GetActiveRun` identifies a session's unfinished run directly;
 run IDs are not a substitute for chronological ordering.
 
+Coordinated agents use the same run leases, execution slots, and journal.
+Each coding child gets a Git worktree by default. Its parent must explicitly
+integrate a committed result. The journal retains the child's commit, checks,
+changed paths, and committed diff when available. Explicit `research` mode
+gives the child read access without shell or file writes.
+
+Parent and child agents exchange typed mail at safe turn boundaries. A wait
+releases the inference slot while the daemon tracks its dependency. A child
+can finish and wake its parent after both clients detach. User pause and
+cancellation survive restart as journaled decisions. The first registered
+child activates journal schema 4.
+
+The `[agents]` section of `~/.quip/settings.toml` sets `max_fan_out`,
+`max_depth`, and `default_workspace`. Defaults are four active children per
+parent, a depth of two, and `worktree`. `[agents.permissions]` sets `files`
+(`none`, `read`, or `read_write`), `shell`, `browser`, and `spawn`. The daemon
+applies these settings at startup. A child may request narrower permissions.
+
 Live previews carry bounded text, reasoning, and partial tool arguments for one
 execution lease. They are temporary display data; durable journal events remain
 authoritative. Full text and tool artifacts use content-addressed blob storage.
