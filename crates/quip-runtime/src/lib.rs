@@ -12,6 +12,8 @@ mod paths;
 #[cfg(feature = "client")]
 mod client;
 #[cfg(feature = "server")]
+pub mod engine;
+#[cfg(feature = "server")]
 mod execution;
 #[cfg(feature = "server")]
 mod journal;

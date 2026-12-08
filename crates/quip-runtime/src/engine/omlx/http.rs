@@ -1,0 +1,190 @@
+use super::{OMLX_VERSION, OmlxError, OmlxStatus};
+use reqwest::{Client, StatusCode, header::HeaderValue};
+use serde::{Deserialize, de::DeserializeOwned};
+use std::{net::SocketAddrV4, time::Duration};
+
+#[cfg(target_os = "macos")]
+use crate::service::{CommandRunner, ManagerCommand, SystemCommandRunner};
+
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_STATUS_BYTES: usize = 64 * 1024;
+
+pub(super) struct Control {
+    client: Client,
+    address: SocketAddrV4,
+    authorization: HeaderValue,
+}
+
+impl Control {
+    pub(super) fn new(address: SocketAddrV4, api_key: &str) -> Result<Self, OmlxError> {
+        let mut authorization = HeaderValue::from_str(&format!("Bearer {api_key}"))
+            .map_err(|_| OmlxError::Invalid("invalid oMLX control credential"))?;
+        authorization.set_sensitive(true);
+        let client = Client::builder()
+            .connect_timeout(CONTROL_TIMEOUT)
+            .timeout(CONTROL_TIMEOUT)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|_| OmlxError::Invalid("could not initialize oMLX status transport"))?;
+        Ok(Self {
+            client,
+            address,
+            authorization,
+        })
+    }
+
+    async fn get<T: DeserializeOwned>(
+        &self,
+        path: &'static str,
+        authenticated: bool,
+    ) -> Result<T, OmlxError> {
+        let request = self.client.get(format!("http://{}{path}", self.address));
+        let request = if authenticated {
+            request.header(reqwest::header::AUTHORIZATION, self.authorization.clone())
+        } else {
+            request
+        };
+        let mut response = request.send().await.map_err(|_| OmlxError::Unreachable)?;
+        match (path, response.status()) {
+            ("/health", StatusCode::SERVICE_UNAVAILABLE) => return Err(OmlxError::Starting),
+            (_, StatusCode::OK) => {}
+            _ => return Err(OmlxError::InvalidStatus),
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| OmlxError::Unreachable)? {
+            if bytes.len().saturating_add(chunk.len()) > MAX_STATUS_BYTES {
+                return Err(OmlxError::InvalidStatus);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        // Serde errors may quote malformed peer data. Control responses never
+        // get copied into operator diagnostics.
+        serde_json::from_slice(&bytes).map_err(|_| OmlxError::InvalidStatus)
+    }
+
+    async fn verify_health(&self, pid: u32) -> Result<(), OmlxError> {
+        let health: Health = self.get("/health", false).await?;
+        if health.pid != pid {
+            return Err(OmlxError::ForeignListener);
+        }
+        if health.status != "healthy" {
+            return Err(OmlxError::InvalidStatus);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn inspect(&self, pid: u32) -> Result<OmlxStatus, OmlxError> {
+        self.verify_listener(pid).await?;
+        self.verify_health(pid).await?;
+        let status: BackendStatus = self.get("/api/status", true).await?;
+        if status.version != OMLX_VERSION {
+            return Err(OmlxError::VersionMismatch);
+        }
+        if status.status != "ok"
+            || status.models_loaded > status.models_discovered
+            || status.models_loading > status.models_discovered
+        {
+            return Err(OmlxError::InvalidStatus);
+        }
+        self.verify_health(pid).await?;
+        Ok(OmlxStatus {
+            pid,
+            discovered_models: status.models_discovered,
+            loaded_models: status.models_loaded,
+            loading_models: status.models_loading,
+            active_requests: status.active_requests,
+            queued_requests: status.waiting_requests,
+            accounted_model_bytes: status.model_memory_used,
+        })
+    }
+
+    pub(super) async fn check_aliases(&self, aliases: &[String]) -> Result<(), OmlxError> {
+        let models: Models = self.get("/v1/models", true).await?;
+        if !aliases
+            .iter()
+            .all(|alias| models.data.iter().any(|model| &model.id == alias))
+        {
+            return Err(OmlxError::MissingAliases);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn verify_listener(&self, pid: u32) -> Result<(), OmlxError> {
+        // Cross-check the local socket table before sending our private key.
+        // /health alone only tells us what PID a listener claims to have.
+        let pid = pid.to_string();
+        let selected_address = format!("-i4TCP@{}", self.address);
+        let arguments = [
+            "-nP",
+            "-w",
+            "-a",
+            "-p",
+            &pid,
+            &selected_address,
+            "-sTCP:LISTEN",
+            "-Fpn",
+        ];
+        let result = SystemCommandRunner
+            .run(ManagerCommand {
+                program: "/usr/sbin/lsof".into(),
+                arguments: arguments.into_iter().map(Into::into).collect(),
+                environment: Vec::new(),
+                working_directory: "/".into(),
+                timeout: CONTROL_TIMEOUT,
+                max_output_bytes: 4096,
+            })
+            .await
+            .map_err(|_| OmlxError::ListenerUnverified)?;
+        if result.code == Some(1) && result.stdout.is_empty() {
+            return Err(OmlxError::Starting);
+        }
+        let process = format!("p{pid}");
+        let address = format!("n{}", self.address);
+        let mut fields = result.stdout.split(|byte| *byte == b'\n');
+        if result.code == Some(0)
+            && fields.next() == Some(process.as_bytes())
+            && fields.any(|field| field == address.as_bytes())
+        {
+            Ok(())
+        } else {
+            Err(OmlxError::ListenerUnverified)
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    async fn verify_listener(&self, _pid: u32) -> Result<(), OmlxError> {
+        // Real oMLX startup rejects these hosts before constructing Control.
+        // The portable lifecycle fixtures use their own child HTTP server.
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+struct Health {
+    pid: u32,
+    status: String,
+}
+
+#[derive(Deserialize)]
+struct BackendStatus {
+    status: String,
+    version: String,
+    models_discovered: u32,
+    models_loaded: u32,
+    models_loading: u32,
+    active_requests: u64,
+    waiting_requests: u64,
+    model_memory_used: u64,
+}
+
+#[derive(Deserialize)]
+struct Models {
+    data: Vec<Model>,
+}
+
+#[derive(Deserialize)]
+struct Model {
+    id: String,
+}

@@ -26,6 +26,7 @@ fs2 = { workspace = true, optional = true }
 quip-agent = { workspace = true, optional = true }
 quip-models = { workspace = true, optional = true }
 quip-tools = { workspace = true, features = ["native"], optional = true }
+reqwest = { version = "0.12.28", default-features = false, optional = true }
 base64 = { version = "0.22.1", optional = true }
 sha2 = { workspace = true, optional = true }
 toml_edit = { version = "0.23", features = ["serde"], optional = true }
@@ -33,7 +34,7 @@ toml_edit = { version = "0.23", features = ["serde"], optional = true }
 [features]
 default = ["client"]
 client = []
-server = ["client", "dep:quip-store", "dep:fs2", "dep:quip-agent", "dep:quip-models", "dep:quip-tools", "dep:base64", "dep:sha2", "dep:toml_edit", "tokio/process"]
+server = ["client", "dep:quip-store", "dep:fs2", "dep:quip-agent", "dep:quip-models", "dep:quip-tools", "dep:reqwest", "dep:base64", "dep:sha2", "dep:toml_edit", "tokio/process"]
 
 [dev-dependencies]
 tempfile.workspace = true

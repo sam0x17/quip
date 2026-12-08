@@ -1,0 +1,438 @@
+use super::OmlxError;
+use quip_models::catalog::catalog_entry;
+use rustix::fs::{Mode, OFlags, RenameFlags};
+use serde_json::{Value, json};
+use std::{
+    fmt,
+    fs::{self, File},
+    io::{self, Read, Write},
+    num::{NonZeroU16, NonZeroU32},
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+};
+
+const GIB: u64 = 1 << 30;
+const MINIMUM_MEMORY_GIB: u64 = 96;
+const OS_RESERVE_GIB: u64 = 16;
+const INSTANCE_BUDGET_GIB: u64 = 64;
+const MAX_INSTANCES: u32 = 16;
+
+const PRIVATE_DIRECTORY: Mode = Mode::from_bits_retain(0o700);
+const PRIVATE_FILE: Mode = Mode::from_bits_retain(0o600);
+const OPEN_DIRECTORY: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::CLOEXEC)
+    .union(OFlags::NOFOLLOW);
+
+/// Selected Qwen catalog model and native oMLX server settings.
+pub struct OmlxConfig {
+    pub model_id: String,
+    pub weights: PathBuf,
+    pub port: NonZeroU16,
+    pub instances: NonZeroU32,
+    /// Zero disables oMLX's native idle timeout.
+    pub idle_timeout_seconds: u32,
+}
+
+/// Private, staged configuration for one server generation.
+pub struct PreparedOmlx {
+    pub(super) base: PathBuf,
+    pub(super) model_directory: PathBuf,
+    pub(super) aliases: Vec<String>,
+    pub(super) port: NonZeroU16,
+    pub(super) api_key: String,
+}
+
+impl fmt::Debug for PreparedOmlx {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PreparedOmlx")
+            .field("base", &self.base)
+            .field("model_directory", &self.model_directory)
+            .field("aliases", &self.aliases)
+            .field("port", &self.port)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PreparedOmlx {
+    pub fn base_path(&self) -> &Path {
+        &self.base
+    }
+
+    pub fn aliases(&self) -> &[String] {
+        &self.aliases
+    }
+
+    pub fn port(&self) -> NonZeroU16 {
+        self.port
+    }
+}
+
+impl OmlxConfig {
+    /// Publish a fresh generation directory under an existing private state directory.
+    /// The caller verifies the catalog revision's weights before staging. The
+    /// instance directories point to those weights without modifying them.
+    pub fn stage(&self, base: &Path, host_memory_bytes: u64) -> Result<PreparedOmlx, OmlxError> {
+        let model = catalog_entry(&self.model_id).ok_or(OmlxError::Invalid(
+            "unknown oMLX model from the Qwen catalog",
+        ))?;
+        if self.idle_timeout_seconds != 0 && !(60..=31_536_000).contains(&self.idle_timeout_seconds)
+        {
+            return Err(OmlxError::Invalid(
+                "the oMLX idle timeout must be zero or 60 through 31536000 seconds",
+            ));
+        }
+        if self.instances.get() > MAX_INSTANCES {
+            return Err(OmlxError::Invalid(
+                "oMLX supports up to 16 configured instances",
+            ));
+        }
+        let required_gib = OS_RESERVE_GIB + INSTANCE_BUDGET_GIB * u64::from(self.instances.get());
+        if host_memory_bytes < required_gib.max(MINIMUM_MEMORY_GIB) * GIB {
+            return Err(OmlxError::Invalid(
+                "the oMLX configuration requires at least 96 GiB RAM, including a 16 GiB OS reserve and 64 GiB per instance",
+            ));
+        }
+
+        if !self.weights.is_absolute() || !base.is_absolute() {
+            return Err(OmlxError::Invalid(
+                "oMLX weight and generation paths must be absolute",
+            ));
+        }
+        let weights = fs::canonicalize(&self.weights)?;
+        if !weights.is_dir() || !weights.join("config.json").is_file() {
+            return Err(OmlxError::Invalid(
+                "the selected oMLX weights must contain config.json",
+            ));
+        }
+        let generation_name = base.file_name().ok_or(OmlxError::Invalid(
+            "oMLX requires a distinct generation directory",
+        ))?;
+        let parent_path = fs::canonicalize(
+            base.parent()
+                .ok_or(OmlxError::Invalid("oMLX requires a generation parent"))?,
+        )?;
+        let parent = File::from(
+            rustix::fs::open(&parent_path, OPEN_DIRECTORY, Mode::empty())
+                .map_err(io::Error::from)?,
+        );
+        let metadata = parent.metadata()?;
+        if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o077 != 0 {
+            return Err(OmlxError::Invalid(
+                "the oMLX generation parent must be private and owned by the current user",
+            ));
+        }
+
+        let base = parent_path.join(generation_name);
+        let model_directory = base.join("models");
+        let model_path = model_directory.to_str().ok_or(OmlxError::Invalid(
+            "the oMLX model discovery path must be valid UTF-8",
+        ))?;
+        let mut entropy = [0_u8; 32];
+        File::open("/dev/urandom")?.read_exact(&mut entropy)?;
+        let api_key: String = entropy.iter().map(|byte| format!("{byte:02x}")).collect();
+
+        // Build privately first. The published generation is immutable from the
+        // installer's perspective and a concurrent stage can never overwrite it.
+        let staging_name = format!(".quip-omlx-{}", quip_types::CommandId::new());
+        rustix::fs::mkdirat(&parent, &staging_name, PRIVATE_DIRECTORY).map_err(io::Error::from)?;
+        let result: Result<Vec<String>, OmlxError> = (|| {
+            let stage = File::from(
+                rustix::fs::openat(&parent, &staging_name, OPEN_DIRECTORY, Mode::empty())
+                    .map_err(io::Error::from)?,
+            );
+            rustix::fs::mkdirat(&stage, "models", PRIVATE_DIRECTORY).map_err(io::Error::from)?;
+            let models = File::from(
+                rustix::fs::openat(&stage, "models", OPEN_DIRECTORY, Mode::empty())
+                    .map_err(io::Error::from)?,
+            );
+
+            let profile = model.mac_profile;
+            let reasoning = profile.default_reasoning;
+            let sampling = reasoning.sampling();
+            let mut options = serde_json::Map::new();
+            let mut aliases = Vec::with_capacity(self.instances.get() as usize);
+            for slot in 1..=self.instances.get() {
+                let instance = format!("{}-instance-{slot}", model.id);
+                let alias = if slot == 1 {
+                    profile.model_alias.to_owned()
+                } else {
+                    format!("{}-{slot}", profile.model_alias)
+                };
+                rustix::fs::symlinkat(&weights, &models, &instance).map_err(io::Error::from)?;
+                options.insert(
+                    instance,
+                    json!({
+                        "model_alias": alias,
+                        "is_default": slot == 1,
+                        "is_pinned": false,
+                        "ttl_seconds": null,
+                        "trust_remote_code": true,
+                        "max_context_window": profile.context_tokens,
+                        "max_tokens": profile.max_output_tokens,
+                        "temperature": sampling.temperature,
+                        "top_p": sampling.top_p,
+                        "top_k": sampling.top_k,
+                        "min_p": 0.0,
+                        "repetition_penalty": 1.0,
+                        "mtp_enabled": profile.mtp_enabled,
+                        "mtp_adaptive_max_depth": 3,
+                        "qwen4_ple_ssd_offload": false,
+                        "turboquant_kv_enabled": false,
+                        "chat_template_kwargs": {"reasoning_effort": reasoning.as_str()},
+                    }),
+                );
+                aliases.push(alias);
+            }
+
+            write_json(
+                &stage,
+                "model_settings.json",
+                &json!({"version": 3, "models": options}),
+            )?;
+            let timeout = NonZeroU32::new(self.idle_timeout_seconds);
+            write_json(
+                &stage,
+                "settings.json",
+                &json!({
+                    "server": {"host": "127.0.0.1", "port": self.port.get(), "log_level": "info"},
+                    "model": {"model_dirs": [model_path], "model_fallback": false},
+                    "scheduler": {"max_concurrent_requests": profile.inference_slots, "prefill_priority": "context"},
+                    "memory": {"prefill_memory_guard": true, "memory_guard_tier": "aggressive"},
+                    "idle_timeout": {"idle_timeout_seconds": timeout},
+                    "cache": {"enabled": true, "hot_cache_max_size": "0", "ssd_cache_max_size": "64GB"},
+                    "auth": {"api_key": api_key, "skip_api_key_verification": false, "allow_unauthenticated_inference": false},
+                    "huggingface": {"hf_cache_enabled": false},
+                    "sampling": {"max_context_window": profile.context_tokens, "max_tokens": profile.max_output_tokens},
+                }),
+            )?;
+            models.sync_all()?;
+            stage.sync_all()?;
+            rustix::fs::renameat_with(
+                &parent,
+                &staging_name,
+                &parent,
+                generation_name,
+                RenameFlags::NOREPLACE,
+            )
+            .map_err(io::Error::from)?;
+            parent.sync_all()?;
+            Ok(aliases)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_dir_all(parent_path.join(staging_name));
+        }
+        Ok(PreparedOmlx {
+            aliases: result?,
+            base,
+            model_directory,
+            port: self.port,
+            api_key,
+        })
+    }
+}
+
+fn write_json(parent: &File, name: &str, value: &Value) -> Result<(), OmlxError> {
+    let mut file = File::from(
+        rustix::fs::openat(
+            parent,
+            name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            PRIVATE_FILE,
+        )
+        .map_err(io::Error::from)?,
+    );
+    serde_json::to_writer_pretty(&mut file, value)?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quip_models::catalog::DEFAULT_MODEL_ID;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
+
+    fn private_state(root: &Path) -> PathBuf {
+        let state = root.join("engine generations");
+        fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
+        state
+    }
+
+    fn fixture(root: &Path) -> OmlxConfig {
+        let weights = root.join("downloaded Qwen weights");
+        fs::create_dir(&weights).unwrap();
+        fs::write(weights.join("config.json"), b"{}\n").unwrap();
+        OmlxConfig {
+            model_id: DEFAULT_MODEL_ID.into(),
+            weights,
+            port: NonZeroU16::new(8200).unwrap(),
+            instances: NonZeroU32::new(1).unwrap(),
+            idle_timeout_seconds: 900,
+        }
+    }
+
+    fn read_json(path: PathBuf) -> Value {
+        serde_json::from_reader(File::open(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn staged_instances_share_weights_and_preserve_the_pinned_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let state = private_state(root.path());
+        let mut config = fixture(root.path());
+        config.instances = NonZeroU32::new(3).unwrap();
+        let weights = fs::canonicalize(&config.weights).unwrap();
+        // Existing installations and Hugging Face caches can expose aliases.
+        config.weights = root.path().join("existing cache link");
+        symlink(&weights, &config.weights).unwrap();
+
+        let prepared = config.stage(&state.join("first"), 256 * GIB).unwrap();
+        assert_eq!(prepared.port(), config.port);
+        assert_eq!(
+            prepared.aliases(),
+            ["local-qwen4", "local-qwen4-2", "local-qwen4-3"]
+        );
+        assert_eq!(
+            fs::metadata(prepared.base_path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&prepared.model_directory)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(fs::read_dir(&prepared.model_directory).unwrap().count(), 3);
+        for name in ["model_settings.json", "settings.json"] {
+            assert_eq!(
+                fs::metadata(prepared.base.join(name)).unwrap().mode() & 0o777,
+                0o600
+            );
+        }
+
+        let settings = read_json(prepared.base.join("settings.json"));
+        assert_eq!(settings["server"]["host"], "127.0.0.1");
+        assert_eq!(settings["server"]["port"], 8200);
+        assert_eq!(
+            settings["model"]["model_dirs"],
+            json!([prepared.model_directory])
+        );
+        assert_eq!(settings["model"]["model_fallback"], false);
+        assert_eq!(settings["auth"]["api_key"], prepared.api_key);
+        assert_eq!(settings["auth"]["skip_api_key_verification"], false);
+        assert_eq!(settings["auth"]["allow_unauthenticated_inference"], false);
+        assert_eq!(settings["idle_timeout"]["idle_timeout_seconds"], 900);
+        assert_eq!(settings["memory"]["prefill_memory_guard"], true);
+        assert_eq!(settings["memory"]["memory_guard_tier"], "aggressive");
+        assert_eq!(settings["scheduler"]["max_concurrent_requests"], 1);
+        assert_eq!(settings["cache"]["ssd_cache_max_size"], "64GB");
+        assert_eq!(settings["huggingface"]["hf_cache_enabled"], false);
+        assert!(!format!("{prepared:?}").contains(&prepared.api_key));
+
+        let settings = read_json(prepared.base.join("model_settings.json"));
+        assert_eq!(settings["version"], 3);
+        for (index, alias) in prepared.aliases().iter().enumerate() {
+            let id = format!("{}-instance-{}", config.model_id, index + 1);
+            assert_eq!(
+                fs::read_link(prepared.model_directory.join(&id)).unwrap(),
+                weights
+            );
+            let slot = &settings["models"][id];
+            assert_eq!(slot["model_alias"], *alias);
+            assert_eq!(slot["is_default"], index == 0);
+            assert_eq!(slot["is_pinned"], false);
+            assert!(slot["ttl_seconds"].is_null());
+            assert_eq!(slot["max_context_window"], 1_048_576);
+            assert_eq!(slot["max_tokens"], 32_768);
+            assert_eq!(slot["mtp_enabled"], false);
+            assert_eq!(slot["chat_template_kwargs"]["reasoning_effort"], "high");
+        }
+        assert_eq!(fs::read(weights.join("config.json")).unwrap(), b"{}\n");
+    }
+
+    #[test]
+    fn refuses_invalid_profiles_and_untrusted_generation_destinations() {
+        let root = tempfile::tempdir().unwrap();
+        let state = private_state(root.path());
+        let base = state.join("first");
+        let mut config = fixture(root.path());
+        for bytes in [0, 96 * GIB - 1] {
+            assert!(matches!(
+                config.stage(&base, bytes),
+                Err(OmlxError::Invalid(_))
+            ));
+        }
+        config.instances = NonZeroU32::new(2).unwrap();
+        assert!(matches!(
+            config.stage(&base, 128 * GIB),
+            Err(OmlxError::Invalid(_))
+        ));
+        config.instances = NonZeroU32::new(1).unwrap();
+        config.idle_timeout_seconds = 59;
+        assert!(matches!(
+            config.stage(&base, 96 * GIB),
+            Err(OmlxError::Invalid(_))
+        ));
+        config.idle_timeout_seconds = 60;
+        config.model_id = "../foreign-model".into();
+        assert!(matches!(
+            config.stage(&base, 96 * GIB),
+            Err(OmlxError::Invalid(_))
+        ));
+        config.model_id = DEFAULT_MODEL_ID.into();
+        assert!(matches!(
+            config.stage(Path::new("first"), 96 * GIB),
+            Err(OmlxError::Invalid(_))
+        ));
+        let public = root.path().join("public");
+        fs::create_dir(&public).unwrap();
+        fs::set_permissions(&public, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(
+            config.stage(&public.join("first"), 96 * GIB),
+            Err(OmlxError::Invalid(_))
+        ));
+        fs::remove_file(config.weights.join("config.json")).unwrap();
+        assert!(matches!(
+            config.stage(&base, 96 * GIB),
+            Err(OmlxError::Invalid(_))
+        ));
+        assert!(fs::read_dir(state).unwrap().next().is_none());
+        assert!(fs::read_dir(public).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn disabled_idle_is_null_and_staging_never_replaces_a_generation() {
+        let root = tempfile::tempdir().unwrap();
+        let state = private_state(root.path());
+        let mut config = fixture(root.path());
+        config.model_id = "qwen4-standard".into();
+        config.idle_timeout_seconds = 0;
+        let base = state.join("first");
+        let first = config.stage(&base, 96 * GIB).unwrap();
+        let settings = read_json(first.base.join("settings.json"));
+        assert!(settings["idle_timeout"]["idle_timeout_seconds"].is_null());
+        assert!(
+            first
+                .model_directory
+                .join("qwen4-standard-instance-1")
+                .exists()
+        );
+
+        assert!(
+            matches!(config.stage(&base, 96 * GIB), Err(OmlxError::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists)
+        );
+        assert_eq!(read_json(first.base.join("settings.json")), settings);
+        let second = config.stage(&state.join("second"), 96 * GIB).unwrap();
+        assert_ne!(first.api_key, second.api_key);
+        assert_eq!(fs::read_dir(state).unwrap().count(), 2);
+    }
+}

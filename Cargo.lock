@@ -1439,6 +1439,7 @@ dependencies = [
  "quip-store",
  "quip-tools",
  "quip-types",
+ "reqwest",
  "rustix",
  "serde",
  "serde_json",

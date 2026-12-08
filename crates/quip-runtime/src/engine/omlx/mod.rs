@@ -1,0 +1,373 @@
+//! Managed subprocess adapter for the pinned Apple Silicon oMLX profile.
+//!
+//! Lifecycle methods act on a retained child handle. The listen address and
+//! reported PID corroborate that child's identity during control requests.
+
+mod config;
+mod http;
+
+#[cfg(test)]
+mod tests;
+
+pub use config::{OmlxConfig, PreparedOmlx};
+
+use http::Control;
+use quip_models::EndpointConfig;
+use rustix::{
+    fs::{Mode, OFlags},
+    process::{Pid, Signal, geteuid, kill_process},
+};
+use std::{
+    fs::File,
+    io,
+    net::{Ipv4Addr, SocketAddrV4, TcpListener},
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::Path,
+    process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    process::{Child, Command},
+    sync::{OwnedRwLockReadGuard, RwLock},
+    time::{sleep, timeout},
+};
+
+pub const OMLX_VERSION: &str = "0.8.5";
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
+const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(20);
+
+#[derive(Debug, thiserror::Error)]
+pub enum OmlxError {
+    #[error("managed oMLX requires native Apple Silicon macOS")]
+    UnsupportedPlatform,
+    #[error("{0}")]
+    Invalid(&'static str),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error("could not encode the managed oMLX profile")]
+    Json(#[from] serde_json::Error),
+    #[error("oMLX did not respond to its local control request")]
+    Unreachable,
+    #[error("oMLX is still starting")]
+    Starting,
+    #[error("oMLX returned incomplete or invalid control data")]
+    InvalidStatus,
+    #[error("the oMLX listener does not belong to this managed child")]
+    ForeignListener,
+    #[error("could not verify which process owns the managed oMLX listener")]
+    ListenerUnverified,
+    #[error("the managed oMLX listen address is already in use")]
+    AddressInUse,
+    #[error("the server does not report the pinned oMLX version")]
+    VersionMismatch,
+    #[error("oMLX did not report all configured model aliases")]
+    MissingAliases,
+    #[error("oMLX exited while starting")]
+    StartupExit,
+    #[error("timed out waiting for the managed oMLX child to become ready")]
+    StartupTimeout,
+    #[error("inference admission is closed")]
+    AdmissionClosed,
+    #[error("oMLX has admitted, active, queued, or loading inference")]
+    Busy,
+    #[error("timed out stopping the managed oMLX child")]
+    ShutdownTimeout,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct OmlxStatus {
+    pub pid: u32,
+    pub discovered_models: u32,
+    pub loaded_models: u32,
+    pub loading_models: u32,
+    pub active_requests: u64,
+    pub queued_requests: u64,
+    /// Backend model-pool accounting, excluding other process memory.
+    pub accounted_model_bytes: u64,
+}
+
+impl OmlxStatus {
+    pub fn is_idle(self) -> bool {
+        self.active_requests == 0 && self.queued_requests == 0 && self.loading_models == 0
+    }
+}
+
+struct AdmissionState {
+    open: AtomicBool,
+    transition: Arc<RwLock<()>>,
+    address: SocketAddrV4,
+    api_key: String,
+    aliases: Vec<String>,
+}
+
+/// Use one lease for the entire model operation, including any queued work,
+/// token counting, or compaction requests that must prevent a normal stop.
+#[derive(Clone)]
+pub struct OmlxAdmission(Arc<AdmissionState>);
+
+pub struct OmlxLease {
+    _guard: OwnedRwLockReadGuard<()>,
+    admission: OmlxAdmission,
+    slot: usize,
+}
+
+impl OmlxAdmission {
+    pub fn aliases(&self) -> &[String] {
+        &self.0.aliases
+    }
+
+    pub fn try_acquire(&self, slot: usize) -> Result<OmlxLease, OmlxError> {
+        if slot >= self.0.aliases.len() {
+            return Err(OmlxError::Invalid("oMLX slot does not exist"));
+        }
+        let guard = self
+            .0
+            .transition
+            .clone()
+            .try_read_owned()
+            .map_err(|_| OmlxError::AdmissionClosed)?;
+        if !self.0.open.load(Ordering::Acquire) {
+            return Err(OmlxError::AdmissionClosed);
+        }
+        Ok(OmlxLease {
+            _guard: guard,
+            admission: self.clone(),
+            slot,
+        })
+    }
+}
+
+impl OmlxLease {
+    pub fn alias(&self) -> &str {
+        &self.admission.0.aliases[self.slot]
+    }
+
+    /// Construct a transport using this lease's endpoint and private key.
+    /// Keep the lease alive until the reply stream or token count settles.
+    pub fn endpoint_config(&self) -> quip_models::Result<EndpointConfig> {
+        let address = self.admission.0.address;
+        EndpointConfig::new(&format!("http://{address}/v1/chat/completions"))?
+            .with_api_key(&self.admission.0.api_key)
+            .with_tokenizer_endpoint(&format!("http://{address}/v1/tokenize"))
+    }
+}
+
+/// Own this handle for the lifetime of the daemon. Drop is emergency cleanup.
+/// Use `stop(false)` for an idle-checked shutdown.
+pub struct OmlxEngine {
+    child: Child,
+    pid: u32,
+    control: Control,
+    admission: OmlxAdmission,
+}
+
+impl PreparedOmlx {
+    /// Start a dedicated patched oMLX from an explicitly provisioned virtualenv.
+    /// The Python path is kept as supplied so a venv's executable symlink keeps
+    /// its intended package environment.
+    pub async fn launch(&self, python: &Path) -> Result<OmlxEngine, OmlxError> {
+        if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            return Err(OmlxError::UnsupportedPlatform);
+        }
+        let command = self.command(python)?;
+        OmlxEngine::start(self, command, STARTUP_TIMEOUT).await
+    }
+
+    fn command(&self, python: &Path) -> Result<Command, OmlxError> {
+        let bin = python
+            .parent()
+            .filter(|path| path.is_absolute())
+            .ok_or(OmlxError::Invalid("oMLX Python needs an absolute path"))?;
+        let metadata = python.metadata()?;
+        if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+            return Err(OmlxError::Invalid("oMLX Python is not an executable file"));
+        }
+        let path = std::env::join_paths([bin, Path::new("/usr/bin"), Path::new("/bin")])
+            .map_err(|_| OmlxError::Invalid("unsupported oMLX Python directory"))?;
+        let log = open_log(&self.base)?;
+        let mut command = Command::new(python);
+        command
+            .args(["-I", "-B", "-u", "-c", include_str!("compat.py"), "serve"])
+            .arg("--base-path")
+            .arg(&self.base)
+            .arg("--model-dir")
+            .arg(&self.model_directory)
+            .args(["--host", "127.0.0.1", "--port"])
+            .arg(self.port.to_string())
+            .arg("--no-hf-cache")
+            .current_dir(&self.base)
+            .env_clear()
+            .env("HOME", &self.base)
+            .env("PATH", path)
+            .env("HF_HUB_OFFLINE", "1")
+            .env("TOKENIZERS_PARALLELISM", "false")
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log.try_clone()?))
+            .stderr(Stdio::from(log));
+        Ok(command)
+    }
+}
+
+impl OmlxEngine {
+    async fn start(
+        prepared: &PreparedOmlx,
+        mut command: Command,
+        startup_timeout: Duration,
+    ) -> Result<Self, OmlxError> {
+        let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, prepared.port.get());
+        match TcpListener::bind(address) {
+            Ok(probe) => drop(probe),
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
+                return Err(OmlxError::AddressInUse);
+            }
+            Err(error) => return Err(error.into()),
+        }
+        let control = Control::new(address, &prepared.api_key)?;
+        let child = command.kill_on_drop(true).spawn()?;
+        let pid = child.id().ok_or(OmlxError::StartupExit)?;
+        let mut engine = Self {
+            child,
+            pid,
+            control,
+            admission: OmlxAdmission(Arc::new(AdmissionState {
+                open: AtomicBool::new(false),
+                transition: Arc::new(RwLock::new(())),
+                address,
+                api_key: prepared.api_key.clone(),
+                aliases: prepared.aliases.clone(),
+            })),
+        };
+        let readiness = timeout(startup_timeout, engine.wait_until_ready())
+            .await
+            .unwrap_or(Err(OmlxError::StartupTimeout));
+        if let Err(error) = readiness {
+            // A rejected activation finishes reaping before returning so a
+            // caller can stage a replacement without an old child starting up.
+            timeout(SHUTDOWN_TIMEOUT, engine.child.kill())
+                .await
+                .map_err(|_| OmlxError::ShutdownTimeout)??;
+            return Err(error);
+        }
+        engine.admission.0.open.store(true, Ordering::Release);
+        Ok(engine)
+    }
+
+    async fn wait_until_ready(&mut self) -> Result<(), OmlxError> {
+        loop {
+            match self.status().await {
+                Ok(Some(status)) => {
+                    if status.discovered_models != self.admission.aliases().len() as u32 {
+                        return Err(OmlxError::MissingAliases);
+                    }
+                    self.control.check_aliases(self.admission.aliases()).await?;
+                    return self
+                        .check_live()
+                        .and_then(|running| running.then_some(()).ok_or(OmlxError::StartupExit));
+                }
+                Ok(None) => return Err(OmlxError::StartupExit),
+                Err(OmlxError::Unreachable | OmlxError::Starting) => {
+                    sleep(STARTUP_POLL_INTERVAL).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    pub fn admission(&self) -> OmlxAdmission {
+        self.admission.clone()
+    }
+
+    /// Read status without issuing a model request or affecting idle unload.
+    pub async fn status(&mut self) -> Result<Option<OmlxStatus>, OmlxError> {
+        if !self.check_live()? {
+            return Ok(None);
+        }
+        let status = self.control.inspect(self.pid).await;
+        self.check_live()?.then_some(status).transpose()
+    }
+
+    pub async fn stop(&mut self, force: bool) -> Result<(), OmlxError> {
+        let _barrier = if force {
+            None
+        } else {
+            let gate = self.admission.0.transition.clone();
+            let guard = gate.try_write_owned().map_err(|_| OmlxError::Busy)?;
+            if self.status().await?.is_some_and(|status| !status.is_idle()) {
+                return Err(OmlxError::Busy);
+            }
+            Some(guard)
+        };
+        self.admission.0.open.store(false, Ordering::Release);
+        if !self.check_live()? {
+            return Ok(());
+        }
+        // No other code can reap this child. If it exits now, its PID cannot
+        // recycle until the owned Child handle observes termination.
+        let pid = i32::try_from(self.pid)
+            .ok()
+            .and_then(Pid::from_raw)
+            .ok_or(OmlxError::Invalid("invalid owned oMLX process ID"))?;
+        match kill_process(pid, Signal::TERM) {
+            Ok(()) | Err(rustix::io::Errno::SRCH) => {}
+            Err(error) => return Err(io::Error::from(error).into()),
+        }
+        match timeout(SHUTDOWN_TIMEOUT, self.child.wait()).await {
+            Ok(result) => {
+                result?;
+                Ok(())
+            }
+            Err(_) if force => {
+                self.child.start_kill()?;
+                timeout(SHUTDOWN_TIMEOUT, self.child.wait())
+                    .await
+                    .map_err(|_| OmlxError::ShutdownTimeout)??;
+                Ok(())
+            }
+            Err(_) => Err(OmlxError::ShutdownTimeout),
+        }
+    }
+
+    fn check_live(&mut self) -> Result<bool, OmlxError> {
+        let running = self.child.try_wait()?.is_none();
+        if !running {
+            self.admission.0.open.store(false, Ordering::Release);
+        }
+        Ok(running)
+    }
+}
+
+impl Drop for OmlxEngine {
+    fn drop(&mut self) {
+        self.admission.0.open.store(false, Ordering::Release);
+    }
+}
+
+fn open_log(base: &Path) -> Result<File, OmlxError> {
+    let log = File::from(
+        rustix::fs::open(
+            base.join("omlx.log"),
+            OFlags::WRONLY
+                | OFlags::APPEND
+                | OFlags::CREATE
+                | OFlags::NOFOLLOW
+                | OFlags::CLOEXEC
+                | OFlags::NONBLOCK,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(io::Error::from)?,
+    );
+    let metadata = log.metadata()?;
+    if !metadata.is_file()
+        || metadata.uid() != geteuid().as_raw()
+        || metadata.permissions().mode() & 0o077 != 0
+        || metadata.nlink() != 1
+    {
+        return Err(OmlxError::Invalid("oMLX log is not an owner-only file"));
+    }
+    Ok(log)
+}
