@@ -9,12 +9,12 @@ use super::{PiEntryKind, PiLeaf, PiSession, replay, string};
 use crate::context::{IssueKind, project_native};
 use content::{ContentConverter, ContentError, system_patch, token_usage};
 use graph::Graph;
-use quip_store::{BlobStore, MAX_RECORD_BYTES, StoreError};
+use quip_store::{BlobStore, MAX_RECORD_BYTES, PiImportEntryMapping, StoreError};
 use quip_types::*;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fmt::Write,
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -118,6 +118,40 @@ pub fn prepare_pi_import(
     existing_ids: &BTreeMap<String, NodeId>,
     options: PiConversionOptions,
 ) -> Result<PreparedPiImport, PiConversionError> {
+    prepare_with_ids(session, blobs, options, |graph, _| {
+        graph
+            .session
+            .entries()
+            .iter()
+            .map(|entry| {
+                existing_ids
+                    .get(&entry.id)
+                    .copied()
+                    .unwrap_or_else(NodeId::new)
+            })
+            .collect()
+    })
+}
+
+/// Reuse immutable records from the preceding revision only when their source
+/// records, ancestry, and referenced native IDs still match.
+pub fn prepare_incremental_pi_import(
+    session: &PiSession,
+    blobs: &BlobStore,
+    previous: &[PiImportEntryMapping],
+    options: PiConversionOptions,
+) -> Result<PreparedPiImport, PiConversionError> {
+    prepare_with_ids(session, blobs, options, |graph, records| {
+        incremental_ids(graph, records, previous)
+    })
+}
+
+fn prepare_with_ids(
+    session: &PiSession,
+    blobs: &BlobStore,
+    options: PiConversionOptions,
+    ids: impl FnOnce(&Graph<'_>, &[(String, usize)]) -> Vec<NodeId>,
+) -> Result<PreparedPiImport, PiConversionError> {
     let graph = Graph::new(session);
     let original_session_id = string(session.header(), "id").expect("parsed session header");
     let identity = &session.provenance().source_identity;
@@ -130,19 +164,6 @@ pub fn prepare_pi_import(
             .any(|entry| entry.id.len() > MAX_SOURCE_ID_BYTES)
     {
         return Err(PiConversionError::IdentityLimit);
-    }
-    let node_ids: Vec<_> = session
-        .entries()
-        .iter()
-        .map(|entry| {
-            existing_ids
-                .get(&entry.id)
-                .copied()
-                .unwrap_or_else(NodeId::new)
-        })
-        .collect();
-    if node_ids.iter().copied().collect::<BTreeSet<_>>().len() != node_ids.len() {
-        return Err(PiConversionError::DuplicateNode);
     }
     let source_text = session.original_text();
     let source = blobs.put(
@@ -175,6 +196,10 @@ pub fn prepare_pi_import(
             (digest, line.len())
         })
         .collect();
+    let node_ids = ids(&graph, &source_records);
+    if node_ids.iter().copied().collect::<BTreeSet<_>>().len() != node_ids.len() {
+        return Err(PiConversionError::DuplicateNode);
+    }
     let converter = EntryConverter {
         graph: &graph,
         ids: &node_ids,
@@ -257,6 +282,66 @@ pub fn prepare_pi_import(
         issue_counts,
         validation_limit_reached,
     })
+}
+
+fn incremental_ids(
+    graph: &Graph<'_>,
+    records: &[(String, usize)],
+    previous: &[PiImportEntryMapping],
+) -> Vec<NodeId> {
+    let entries = graph.session.entries();
+    if previous.is_empty() {
+        return entries.iter().map(|_| NodeId::new()).collect();
+    }
+    let previous: BTreeMap<_, _> = previous
+        .iter()
+        .map(|entry| (entry.source_id.as_str(), entry))
+        .collect();
+    let mut reusable = vec![None; entries.len()];
+    let mut dependents = vec![Vec::new(); entries.len()];
+    for (index, entry) in entries.iter().enumerate() {
+        let reference_field = match entry.kind {
+            PiEntryKind::Label | PiEntryKind::ContextEdit => Some("targetId"),
+            PiEntryKind::BranchSummary => Some("fromId"),
+            PiEntryKind::Compaction => Some("firstKeptEntryId"),
+            _ => None,
+        };
+        let reference = reference_field.and_then(|field| string(&entry.raw, field));
+        let target = reference.and_then(|id| graph.resolve(id).ok());
+        if let Some(parent) = graph.parent(index) {
+            dependents[parent].push(index);
+        }
+        if let Some(target) = target {
+            dependents[target].push(index);
+        }
+        let reference_removed =
+            target.is_none() && reference.is_some_and(|id| previous.contains_key(id));
+        if let Some(prior) = previous.get(entry.id.as_str())
+            && prior.source_parent_id == entry.parent_id
+            && prior.source_sha256 == records[index].0
+            && !reference_removed
+        {
+            reusable[index] = Some(prior.node_id);
+        }
+    }
+    // Labels and branch summaries can refer to a different branch or a later
+    // source line. Invalidate dependents from changed records across the tree.
+    let mut pending: VecDeque<_> = reusable
+        .iter()
+        .enumerate()
+        .filter_map(|(index, id)| id.is_none().then_some(index))
+        .collect();
+    while let Some(changed) = pending.pop_front() {
+        for &dependent in &dependents[changed] {
+            if reusable[dependent].take().is_some() {
+                pending.push_back(dependent);
+            }
+        }
+    }
+    reusable
+        .into_iter()
+        .map(|id| id.unwrap_or_else(NodeId::new))
+        .collect()
 }
 
 /// Check both the reopening path and the other branch tips. `project_native`

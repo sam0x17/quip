@@ -169,6 +169,13 @@ enum SessionAction {
         #[arg(long)]
         revision: Option<u64>,
     },
+    /// Select an existing branch without starting a turn.
+    SelectBranch {
+        id: SessionId,
+        branch: BranchId,
+        #[arg(long)]
+        revision: Option<Revision>,
+    },
     /// Append a user message without starting inference.
     Append {
         id: SessionId,
@@ -212,8 +219,11 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
 
 async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
     let chat = chat_target(&arguments)?;
-    if let Some(Action::Migration { command }) = &arguments.command {
-        return migration_cli::run(command);
+    if let Some(Action::Migration {
+        command: migration_cli::MigrationAction::Inventory(source),
+    }) = &arguments.command
+    {
+        return migration_cli::inventory(source);
     }
     let paths = match (arguments.state_dir, arguments.config_dir) {
         (Some(state), Some(config)) => RuntimePaths::new(state, config)?,
@@ -243,6 +253,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         Action::Daemon { command } => daemon_cli::run(paths, command).await?,
         Action::Settings { command } => settings_cli::run(paths, command).await?,
         Action::Update(options) => update_cli::run(paths, options).await?,
+        Action::Migration { command } => migration_cli::run(paths, command)?,
         Action::Path => println!(
             "{}",
             serde_json::json!({"state": paths.state, "config": paths.config})
@@ -512,6 +523,21 @@ async fn session_action(
                 session_id: id,
                 expected_revision,
                 name,
+            })))
+        }
+        SessionAction::SelectBranch {
+            id,
+            branch,
+            revision,
+        } => {
+            let expected_revision = match revision {
+                Some(revision) => revision,
+                None => get_session(client, id).await?.metadata_revision,
+            };
+            ClientAction::Execute(Box::new(CommandRequest::new(Command::SelectBranch {
+                session_id: id,
+                expected_revision,
+                branch_id: branch,
             })))
         }
         SessionAction::Append { id, text } | SessionAction::Prompt { id, text } => {
