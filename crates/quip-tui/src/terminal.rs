@@ -53,6 +53,16 @@ impl TerminalGuard {
         }
     }
 
+    pub fn activate_fullscreen(&mut self) -> Result<(), TuiError> {
+        let size = self.terminal.size()?;
+        self.draw_inline(size.width, size.height, Vec::new())?;
+        self.mode = TerminalMode::Fullscreen;
+        let mut output = io::stdout();
+        execute!(output, EnterAlternateScreen, EnableMouseCapture, Hide)?;
+        self.terminal = Terminal::new(CrosstermBackend::new(output))?;
+        Ok(())
+    }
+
     pub fn draw_inline(
         &mut self,
         width: u16,

@@ -348,7 +348,7 @@ impl App {
     fn picker(&mut self, width: u16, height: u16) -> (Vec<Line<'static>>, (u16, u16)) {
         let view = self.editor.display(width.saturating_sub(2).max(1), 1);
         let query = view.lines.first().cloned().unwrap_or_default();
-        let input = Line::from(vec![Span::styled("> ", role("accent")), Span::raw(query)]);
+        let input = Line::raw(format!("> {query}"));
         if self.picker_rename.is_some() {
             let mut lines = vec![
                 Line::raw(""),
@@ -389,29 +389,41 @@ impl App {
                 } else {
                     "○ Current Folder"
                 },
-                if cwd_scope {
-                    role("accent")
-                } else {
-                    role("dim")
-                },
+                role(if cwd_scope { "accent" } else { "muted" }),
             ),
-            Span::styled(" | ", role("dim")),
+            Span::styled(" | ", role("muted")),
             Span::styled(
                 if cwd_scope { "○ All" } else { "◉ All" },
-                if cwd_scope {
-                    role("dim")
-                } else {
-                    role("accent")
-                },
+                role(if cwd_scope { "muted" } else { "accent" }),
             ),
-            Span::styled("  Name: ", role("dim")),
+            Span::raw("  "),
+            Span::styled("Name: ", role("muted")),
             Span::styled(
                 if self.picker_named { "Named" } else { "All" },
                 role("accent"),
             ),
-            Span::styled("  Sort: ", role("dim")),
+            Span::raw("  "),
+            Span::styled("Sort: ", role("muted")),
             Span::styled(self.picker_sort.label(), role("accent")),
         ]);
+        let path = if self.picker_paths { "on" } else { "off" };
+        let mut key_spans = vec![
+            Span::styled("ctrl+s", role("dim")),
+            Span::styled(" sort · ", role("muted")),
+            Span::styled("ctrl+n", role("dim")),
+            Span::styled(" named · ", role("muted")),
+            Span::styled("ctrl+d", role("dim")),
+            Span::styled(" delete · ", role("muted")),
+            Span::styled("ctrl+p", role("dim")),
+            Span::styled(format!(" path ({path})"), role("muted")),
+        ];
+        if self.session.is_some() {
+            key_spans.extend([
+                Span::styled(" · ", role("muted")),
+                Span::styled("ctrl+r", role("dim")),
+                Span::styled(" rename", role("muted")),
+            ]);
+        }
         let mut lines = vec![
             Line::raw(""),
             rule(width, role("accent")),
@@ -421,22 +433,14 @@ impl App {
                 right,
                 usize::from(width),
             ),
-            Line::styled(
-                "tab scope · re:<pattern> regex · \"phrase\" exact",
-                role("dim"),
-            ),
-            Line::styled(
-                format!(
-                    "ctrl+s sort · ctrl+n named · ctrl+d delete · ctrl+p path ({}){}",
-                    if self.picker_paths { "on" } else { "off" },
-                    if self.session.is_some() {
-                        " · ctrl+r rename"
-                    } else {
-                        ""
-                    },
+            Line::from(vec![
+                Span::styled("tab", role("dim")),
+                Span::styled(
+                    " scope · re:<pattern> regex · \"phrase\" exact",
+                    role("muted"),
                 ),
-                role("dim"),
-            ),
+            ]),
+            Line::from(key_spans),
             Line::raw(""),
             input,
             Line::raw(""),

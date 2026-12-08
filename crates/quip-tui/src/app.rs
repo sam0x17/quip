@@ -56,10 +56,15 @@ pub(crate) async fn run(
         _ => None,
     };
     drop(client);
-    let mut terminal = TerminalGuard::enter(terminal_mode)?;
+    let standalone_picker = matches!(mode, LaunchMode::Resume { session: None });
+    let mut layout = if standalone_picker {
+        TerminalMode::Regular
+    } else {
+        terminal_mode
+    };
+    let mut terminal = TerminalGuard::enter(layout)?;
     let (actions, action_rx) = mpsc::channel(16);
     let (updates, mut update_rx) = mpsc::channel(8);
-    let standalone_picker = matches!(mode, LaunchMode::Resume { session: None });
     let worker = tokio::spawn(network::work(paths.clone(), mode, action_rx, updates));
     struct Worker(tokio::task::JoinHandle<()>);
     impl Drop for Worker {
@@ -104,7 +109,14 @@ pub(crate) async fn run(
                 None => break,
             },
             update = update_rx.recv() => match update {
-                Some(update) => { app.update(update); dirty = true; },
+                Some(update) => {
+                    if matches!(update, Update::Attached { .. }) && layout != terminal_mode {
+                        terminal.activate_fullscreen()?;
+                        layout = terminal_mode;
+                    }
+                    app.update(update);
+                    dirty = true;
+                },
                 None => return Err(TuiError::Message("terminal client worker stopped".into())),
             },
             _ = draw.tick(), if dirty || app.is_working() || palette.needs_tick() || app.settings_pending() => {
@@ -121,7 +133,7 @@ pub(crate) async fn run(
                 }
                 dirty |= app.poll_settings();
                 if dirty || app.is_working() {
-                    if terminal_mode == TerminalMode::Regular {
+                    if layout == TerminalMode::Regular {
                         let size = terminal.terminal.size()?;
                         terminal.draw_inline(size.width, size.height, app.inline_document(size.width, size.height))?;
                     } else {
