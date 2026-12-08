@@ -63,28 +63,70 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
     ("agents", "Inspect coordinated agents and their mail"),
 ];
 
+pub(crate) fn is_builtin(name: &str) -> bool {
+    COMMANDS.iter().any(|(command, _)| *command == name)
+        || matches!(name, "help" | "pause" | "run-resume" | "older" | "latest")
+}
+
 #[derive(Default)]
 pub(super) struct Menu {
     start: usize,
     matches: Vec<usize>,
     selected: usize,
+    templates: Vec<(String, String)>,
 }
 
 impl Menu {
+    pub(super) fn set_templates(&mut self, templates: &[quip_types::PromptTemplateInfo]) {
+        self.close();
+        self.templates = templates
+            .iter()
+            .filter(|template| {
+                crate::prompt_template_name(&format!("/{}", template.name))
+                    == Some(template.name.as_str())
+            })
+            .map(|template| {
+                let description = crate::transcript::safe_text(&template.description);
+                let hint = template
+                    .argument_hint
+                    .as_deref()
+                    .map(crate::transcript::safe_text);
+                let description = match hint.filter(|hint| !hint.is_empty()) {
+                    Some(hint) if !description.is_empty() => format!("{hint} — {description}"),
+                    Some(hint) => hint,
+                    None => description,
+                };
+                (
+                    template.name.clone(),
+                    description.split_whitespace().collect::<Vec<_>>().join(" "),
+                )
+            })
+            .collect();
+    }
+
+    fn item(&self, index: usize) -> (&str, &str) {
+        if let Some(command) = COMMANDS.get(index) {
+            *command
+        } else {
+            let (name, desc) = &self.templates[index - COMMANDS.len()];
+            (name, desc)
+        }
+    }
+
     pub(super) fn refresh(&mut self, before_cursor: &str) {
         let trimmed = before_cursor.trim_start();
         let Some(prefix) = trimmed.strip_prefix('/').filter(|prefix| {
-            prefix.len() <= 32 && !before_cursor.contains('\n') && !prefix.contains([' ', '/'])
+            prefix.len() <= 255 && !before_cursor.contains('\n') && !prefix.contains([' ', '/'])
         }) else {
             self.close();
             return;
         };
         self.start = before_cursor.len() - trimmed.len();
         let needle = prefix.to_ascii_lowercase();
-        let mut ranked: Vec<(i64, usize)> = COMMANDS
-            .iter()
-            .enumerate()
-            .filter_map(|(index, (name, _))| match_score(&needle, name).map(|score| (score, index)))
+        let mut ranked: Vec<_> = (0..COMMANDS.len() + self.templates.len())
+            .filter_map(|index| {
+                match_score(&needle, self.item(index).0).map(|score| (score, index))
+            })
             .collect();
         ranked.sort_unstable();
         self.matches = ranked.into_iter().map(|(_, index)| index).collect();
@@ -113,10 +155,10 @@ impl Menu {
         };
     }
 
-    pub(super) fn take_selection(&mut self) -> Option<(usize, &'static str)> {
+    pub(super) fn take_selection(&mut self) -> Option<(usize, String)> {
         let index = self.matches.get(self.selected).copied()?;
         self.close();
-        Some((self.start, COMMANDS[index].0))
+        Some((self.start, self.item(index).0.to_owned()))
     }
 
     pub(super) fn render(&self, width: u16, accent: Style, muted: Style) -> Vec<Line<'static>> {
@@ -124,7 +166,7 @@ impl Menu {
         let column = self
             .matches
             .iter()
-            .map(|&index| COMMANDS[index].0.width() + 2)
+            .map(|&index| self.item(index).0.width() + 2)
             .max()
             .unwrap_or_default()
             .clamp(12, 32)
@@ -140,7 +182,7 @@ impl Menu {
             .skip(first)
             .take(VISIBLE_ITEMS)
             .map(|(row, index)| {
-                let (name, description) = COMMANDS[*index];
+                let (name, description) = self.item(*index);
                 let selected = row == self.selected;
                 let indent = if selected { "→ " } else { "  " };
                 let show_description = width > 40 && width.saturating_sub(column + 4) > 10;
@@ -242,6 +284,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn template_menu_describes_arguments_and_preserves_built_ins() {
+        let template = |name: &str| quip_types::PromptTemplateInfo {
+            name: name.into(),
+            description: "Review the changes".into(),
+            argument_hint: Some("<branch>".into()),
+            path: "fixture.md".into(),
+        };
+        let mut menu = Menu::default();
+        menu.set_templates(&[template("review-λ"), template("reload"), template("pause")]);
+        menu.refresh("/review");
+        let rows = menu.render(100, Style::default(), Style::default());
+        assert_eq!(rows.len(), 1);
+        assert!(
+            rows[0]
+                .to_string()
+                .contains("<branch> — Review the changes")
+        );
+        assert_eq!(menu.take_selection(), Some((0, "review-λ".into())));
+        menu.refresh("/reload");
+        assert_eq!(menu.matches.len(), 1);
+        assert!(crate::prompt_template_name("/pause fixture").is_none());
+        assert_eq!(
+            crate::prompt_template_name("/review-λ\u{feff}fixture"),
+            Some("review-λ")
+        );
+        menu.set_templates(&[]);
+        menu.refresh("/review");
+        assert!(!menu.open());
+    }
+
+    #[test]
     fn command_order_padding_and_selection_follow_the_pi_capture() {
         let mut menu = Menu::default();
         menu.refresh("/");
@@ -262,14 +335,14 @@ mod tests {
             ]
         );
         menu.move_selection(false, false);
-        assert_eq!(menu.take_selection(), Some((0, "agents")));
+        assert_eq!(menu.take_selection(), Some((0, "agents".into())));
 
         menu.refresh("  /res");
         assert_eq!(
             menu.render(100, Style::default(), Style::default())[0].to_string(),
             "→ resume      Resume another session"
         );
-        assert_eq!(menu.take_selection(), Some((2, "resume")));
+        assert_eq!(menu.take_selection(), Some((2, "resume".into())));
         menu.refresh("/settings unrelated");
         assert!(!menu.open());
         menu.refresh("old\n/res");

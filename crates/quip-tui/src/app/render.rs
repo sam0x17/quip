@@ -7,7 +7,7 @@ use crate::{
     palette::{editor_border, logo, role},
     transcript::{safe_text, wrap_preview},
 };
-use quip_types::{QueuedInputKind, RunState, TurnPhase};
+use quip_types::{QueuedInputKind, ResourceInventory, RunState, TurnPhase};
 use ratatui::{
     Frame,
     layout::Rect,
@@ -214,7 +214,7 @@ impl App {
     }
 
     fn document(&mut self, width: u16) -> Vec<Line<'static>> {
-        let mut lines = header(width, self.tools);
+        let mut lines = header(width, self.tools, &self.resources);
         lines.extend_from_slice(self.transcript.rows(width));
         if !self.older {
             lines.extend(self.preview_rows(width));
@@ -780,7 +780,7 @@ fn rule(width: u16, style: Style) -> Line<'static> {
     Line::styled("─".repeat(usize::from(width)), style)
 }
 
-fn header(width: u16, expanded: bool) -> Vec<Line<'static>> {
+fn header(width: u16, expanded: bool, resources: &ResourceInventory) -> Vec<Line<'static>> {
     let version = format!("v{}", env!("CARGO_PKG_VERSION"));
     let intro =
         "Quip can explain its own features and look up its docs. Ask it how to use or extend Quip.";
@@ -849,6 +849,46 @@ fn header(width: u16, expanded: bool) -> Vec<Line<'static>> {
                 role("dim"),
             ),
         ]));
+    }
+    if expanded {
+        for (label, entries, style) in [
+            (
+                "[Context]",
+                resources
+                    .instructions
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                role("muted"),
+            ),
+            (
+                "[Prompts]",
+                resources
+                    .templates
+                    .iter()
+                    .map(|t| t.path.as_str())
+                    .collect(),
+                role("muted"),
+            ),
+            (
+                "[Resource diagnostics]",
+                resources.diagnostics.iter().map(String::as_str).collect(),
+                role("warning"),
+            ),
+        ] {
+            if entries.is_empty() {
+                continue;
+            }
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(label, role("accent")));
+            for entry in entries {
+                lines.extend(
+                    wrap_preview(entry, width.saturating_sub(1))
+                        .into_iter()
+                        .map(|line| pad_line(line, style)),
+                );
+            }
+        }
     }
     lines.push(Line::raw(""));
     lines.extend(

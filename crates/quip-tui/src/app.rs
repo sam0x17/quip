@@ -1,4 +1,4 @@
-mod completion;
+pub(crate) mod completion;
 mod input;
 mod picker;
 pub(crate) mod render;
@@ -276,6 +276,7 @@ struct App {
     totals: TokenUsage,
     usage_tail: Option<NodeId>,
     profile: Option<DisplayProfile>,
+    resources: ResourceInventory,
     git_branch: Option<String>,
     picker_all: bool,
     picker_named: bool,
@@ -323,6 +324,7 @@ impl Default for App {
             totals: TokenUsage::default(),
             usage_tail: None,
             profile: None,
+            resources: ResourceInventory::default(),
             git_branch: None,
             picker_all: false,
             picker_named: false,
@@ -516,6 +518,8 @@ impl App {
                     self.editor = Editor::new();
                 }
                 self.ephemeral = ephemeral;
+                self.resources = ResourceInventory::default();
+                self.input.menu.set_templates(&[]);
                 self.input.menu.close();
                 let keep_summary_draft = self.branch_summary_working()
                     && self
@@ -625,6 +629,36 @@ impl App {
                     {
                         self.finish_picker_rename();
                     }
+                }
+            }
+            Update::Resources {
+                session_id,
+                inventory,
+                reloaded,
+            } => {
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.id == session_id)
+                {
+                    let menu_open = self.input.menu.open();
+                    self.input.menu.set_templates(&inventory.templates);
+                    if menu_open {
+                        self.refresh_completion();
+                    }
+                    if reloaded {
+                        self.pending = false;
+                        self.status = if let Some(diagnostic) = inventory.diagnostics.first() {
+                            format!("Resource reload: {}", safe_text(diagnostic))
+                        } else {
+                            format!(
+                                "Reloaded {} context files and {} prompt templates.",
+                                inventory.instructions.len(),
+                                inventory.templates.len()
+                            )
+                        };
+                    }
+                    self.resources = inventory;
                 }
             }
             Update::Picker(rows) => {
@@ -893,7 +927,13 @@ impl App {
         if text.trim().is_empty() {
             return false;
         }
-        if text.trim_start().starts_with('/') {
+        let template = crate::prompt_template_name(text.trim_start()).is_some_and(|name| {
+            self.resources
+                .templates
+                .iter()
+                .any(|template| template.name == name)
+        });
+        if text.trim_start().starts_with('/') && !template {
             return self.command(text.trim_start(), actions);
         }
         let (Some(session), Some(branch)) = (self.session.clone(), self.branch.clone()) else {
@@ -969,6 +1009,17 @@ impl App {
             .map_or((text, ""), |(a, b)| (a, b.trim()));
         match command {
             "/quit" => return true,
+            "/reload" => {
+                let Some(session) = &self.session else {
+                    self.status = "Open a chat before reloading its resources.".into();
+                    return false;
+                };
+                if !self.send(actions, Action::ReloadResources(session.id)) {
+                    return false;
+                }
+                self.pending = true;
+                self.status = "Reloading resources...".into();
+            }
             "/agents" => {
                 let action = match agents::Action::parse(argument) {
                     Ok(action) => action,
@@ -1337,6 +1388,47 @@ mod tests {
         app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
         assert!(rx.try_recv().is_err());
         assert_eq!(app.editor.text(), "still needed");
+    }
+
+    #[test]
+    fn a_loaded_template_uses_the_chat_queue_and_reload_refreshes_completion() {
+        let mut app = attached();
+        let id = app.session.as_ref().unwrap().id;
+        let inventory = ResourceInventory {
+            instructions: vec!["/project/AGENTS.md".into()],
+            templates: vec![PromptTemplateInfo {
+                name: "review".into(),
+                description: "Review changes".into(),
+                argument_hint: Some("<branch>".into()),
+                path: "/project/.pi/prompts/review.md".into(),
+            }],
+            diagnostics: vec!["fixture warning".into()],
+        };
+        app.update(Update::Resources {
+            session_id: id,
+            inventory,
+            reloaded: false,
+        });
+        app.run = Some(running(&app));
+        let (tx, mut rx) = mpsc::channel(2);
+        app.editor.set_text("/review feature").unwrap();
+        app.key(key(KeyCode::Enter, KeyModifiers::ALT), &tx);
+        assert!(
+            matches!(rx.try_recv().unwrap(), Action::QueueInput {kind: QueuedInputKind::FollowUp, text, ..} if text == "/review feature")
+        );
+        app.update(Update::Accepted);
+        app.editor.set_text("/reload").unwrap();
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(matches!(rx.try_recv().unwrap(), Action::ReloadResources(s) if s == id));
+        app.update(Update::Resources {
+            session_id: id,
+            inventory: Default::default(),
+            reloaded: true,
+        });
+        app.editor.set_text("/review now").unwrap();
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(app.status.contains("Unknown command"));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

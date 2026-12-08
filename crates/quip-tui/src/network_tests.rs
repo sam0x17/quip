@@ -69,6 +69,44 @@ fn fixture() -> (tempfile::TempDir, RuntimePaths, UnixListener) {
 }
 
 #[tokio::test]
+async fn template_queue_retries_frozen_expansion_and_restores_original_draft_on_rejection() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let id = session.id;
+        let original = "/review feature";
+        let body = "/quit";
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let request = read_request(&mut stream).await;
+            assert!(matches!(&request.action, ClientAction::ExpandPromptTemplate { session_id, input } if *session_id == id && input == original));
+            reply(&mut stream, &request, ServerResult::ExpandedPrompt(Some(body.into()))).await;
+            let first = read_request(&mut stream).await;
+            let ClientAction::Execute(first) = first.action else { panic!("expected queue mutation") };
+            drop(stream);
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let retry = read_request(&mut stream).await;
+            assert!(matches!(&retry.action, ClientAction::Execute(command) if command == &first));
+            assert!(matches!(&first.command, Command::QueueInput {input, ..} if input.text == body && input.kind == QueuedInputKind::FollowUp));
+            reply_result(&mut stream, &retry, Err(ProtocolError { code: ErrorCode::Conflict, message: "branch changed".into() })).await;
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(session.clone());
+        worker.branch = Some(branch.clone());
+        worker.handle(Action::QueueInput {session_id: id, branch_id: branch.id, lease: RunLease {run_id: RunId::new(), epoch: 1}, kind: QueuedInputKind::FollowUp, text: original.into() }).await.unwrap();
+        assert!(worker.pending.is_some());
+        worker.finish_pending().await.unwrap();
+        assert!(matches!(rx.recv().await, Some(Update::Status(_))));
+        assert!(matches!(rx.recv().await, Some(Update::Error {draft:Some(draft), ..}) if draft == original));
+        server.await.unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn reconnect_after_a_failed_switch_binds_before_sending_ephemeral_content() {
     let (_directory, paths, listener) = fixture();
     let id = SessionId::new();
@@ -180,7 +218,7 @@ async fn child_guidance_retries_the_same_user_mail_after_disconnect() {
         });
         let mut worker = worker(paths);
         worker
-            .attach_agent_guidance(&child, "Use the newest fixture λ.".into())
+            .attach_agent_guidance(&child, "Use the newest fixture λ.".into(), None)
             .await
             .unwrap();
         assert!(matches!(
@@ -203,7 +241,12 @@ async fn disconnected_mutation_reuses_the_exact_durable_command() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let (_directory, paths, listener) = fixture();
         let (session, branch) = session();
-        let pending = prompt_pending(session.clone(), branch.clone(), "preserve λ input".into());
+        let pending = prompt_pending(
+            session.clone(),
+            branch.clone(),
+            "preserve λ input".into(),
+            None,
+        );
         let ClientAction::StartTurn(request) = &pending.action else {
             panic!()
         };
@@ -541,14 +584,15 @@ async fn initial_prompt_survives_lost_attachment_after_session_creation() {
             reply(&mut stream, &request, ServerResult::Command(Box::new(CommandOutcome { command_id: created.id, first_event: 1, last_event: 1, result: CommandResult::Session(session.clone()) }))).await;
             let request = read_request(&mut stream).await; assert!(matches!(request.action, ClientAction::BindSession { session_id } if session_id == session.id)); drop(stream);
             let (stream,_) = listener.accept().await.unwrap(); let mut stream = BufReader::new(stream);
-            for expected in 0..5 {
+            for expected in 0..6 {
                 let request = read_request(&mut stream).await;
                 let result = match (&request.action,expected) {
                     (ClientAction::BindSession {..},0) => ServerResult::BoundSession { session: session.clone(), ephemeral: false },
                     (ClientAction::GetBranch {..},1) => ServerResult::Branch(branch.clone()),
                     (ClientAction::ReadBranch {..},2) => ServerResult::Nodes(Vec::new()),
                     (ClientAction::GetActiveRun {..},3) => ServerResult::ActiveRun(None),
-                    (ClientAction::GetQueuedInputs {..},4) => ServerResult::QueuedInputs(Vec::new()),
+                    (ClientAction::GetSessionResources {..},4) => ServerResult::SessionResources(Default::default()),
+                    (ClientAction::GetQueuedInputs {..},5) => ServerResult::QueuedInputs(Vec::new()),
                     _ => panic!("unexpected attach request {request:?}"),
                 }; reply(&mut stream,&request,result).await;
             }
@@ -682,7 +726,7 @@ async fn large_prompt_upload_preserves_all_bytes_and_references_the_blob() {
             stream.get_mut().write_all(&bytes).await.unwrap();
         });
         let mut worker = worker(paths);
-        worker.pending = Some(prompt_pending(session, branch, text.clone()));
+        worker.pending = Some(prompt_pending(session, branch, text.clone(), None));
         worker.finish_pending().await.unwrap();
         let pending = worker.pending.as_ref().unwrap();
         let ClientAction::StartTurn(request) = &pending.action else {

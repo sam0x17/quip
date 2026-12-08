@@ -27,6 +27,7 @@ pub(crate) enum Action {
     Attach(SessionId),
     Picker,
     CheckEphemeral,
+    ReloadResources(SessionId),
     ReadTree {
         session_id: SessionId,
         after: Option<NodeId>,
@@ -123,6 +124,11 @@ pub(crate) enum Update {
     Run(Option<Run>),
     Preview(TurnPreview),
     Picker(Vec<PickerRow>),
+    Resources {
+        session_id: SessionId,
+        inventory: ResourceInventory,
+        reloaded: bool,
+    },
     ActiveEphemeral(Vec<SessionId>),
     GoalCard {
         session_id: SessionId,
@@ -201,26 +207,39 @@ enum After {
     },
     TreeLabel,
     Upload {
+        preview: String,
         session: Box<Session>,
         branch: Branch,
         draft: String,
     },
 }
 
-fn prompt_pending(session: Session, branch: Branch, text: String) -> Pending {
+fn prompt_pending(
+    session: Session,
+    branch: Branch,
+    draft: String,
+    expanded: Option<String>,
+) -> Pending {
+    let text = expanded.as_deref().unwrap_or(&draft);
     if text.len() > 256 * 1024 {
+        let mut end = text.len().min(MAX_TEXT_BLOB_PREVIEW_BYTES);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
         return Pending {
             action: ClientAction::StoreTextBlob {
                 base64: base64::engine::general_purpose::STANDARD.encode(text.as_bytes()),
             },
             after: After::Upload {
+                preview: text[..end].to_owned(),
                 session: Box::new(session),
                 branch,
-                draft: text,
+                draft,
             },
         };
     }
-    start_pending(session, branch, Message::text(Role::User, &text), text)
+    let message = Message::text(Role::User, text);
+    start_pending(session, branch, message, draft)
 }
 
 fn start_pending(session: Session, branch: Branch, message: Message, draft: String) -> Pending {
@@ -381,6 +400,76 @@ impl Worker {
         result
     }
 
+    async fn resources(&mut self, session_id: SessionId, reloaded: bool) {
+        let inventory = match self
+            .ask(ClientAction::GetSessionResources { session_id })
+            .await
+        {
+            Ok(ServerResult::SessionResources(resources)) => resources,
+            result => {
+                let diagnostic = match result {
+                    Ok(_) => "unexpected resource inventory response".into(),
+                    Err(error) => error.to_string(),
+                };
+                ResourceInventory {
+                    diagnostics: vec![diagnostic],
+                    ..Default::default()
+                }
+            }
+        };
+        self.emit(Update::Resources {
+            session_id,
+            inventory,
+            reloaded,
+        })
+        .await;
+    }
+
+    async fn expand_template(
+        &mut self,
+        session_id: SessionId,
+        branch_id: BranchId,
+        draft: &str,
+        required: bool,
+    ) -> Result<Option<String>, TuiError> {
+        if self
+            .attached
+            .as_ref()
+            .is_none_or(|session| session.id != session_id || session.active_branch != branch_id)
+        {
+            return Err(TuiError::Message(
+                "The active chat or branch changed before submission.".into(),
+            ));
+        }
+        let input = draft.trim_start();
+        if crate::prompt_template_name(input).is_none() {
+            return Ok(None);
+        }
+        match self
+            .ask(ClientAction::ExpandPromptTemplate {
+                session_id,
+                input: input.to_owned(),
+            })
+            .await?
+        {
+            ServerResult::ExpandedPrompt(Some(text))
+                if text.len() <= MAX_STORED_TEXT_BYTES && !text.trim().is_empty() =>
+            {
+                Ok(Some(text))
+            }
+            ServerResult::ExpandedPrompt(Some(_)) => Err(TuiError::Message(
+                "Expanded template is empty or exceeds 4 MiB.".into(),
+            )),
+            ServerResult::ExpandedPrompt(None) if !required => Ok(None),
+            ServerResult::ExpandedPrompt(None) => Err(TuiError::Message(
+                "This template is no longer available. Use /reload to refresh commands.".into(),
+            )),
+            _ => Err(TuiError::Message(
+                "Unexpected prompt expansion response.".into(),
+            )),
+        }
+    }
+
     async fn emit(&self, update: Update) {
         let _ = self.updates.send(update).await;
     }
@@ -425,6 +514,15 @@ impl Worker {
             }
             Action::Attach(id) => self.attach(id).await?,
             Action::Picker => self.picker().await?,
+            Action::ReloadResources(id) => {
+                if self
+                    .attached
+                    .as_ref()
+                    .is_some_and(|session| session.id == id)
+                {
+                    self.resources(id, true).await;
+                }
+            }
             Action::CheckEphemeral => {
                 let mut client = connect(&self.paths).await?;
                 let sessions = picker::list_ephemeral(&mut client).await?;
@@ -513,6 +611,16 @@ impl Worker {
                 branch,
                 text,
             } => {
+                let expanded = match self
+                    .expand_template(session.id, branch.id, &text, true)
+                    .await
+                {
+                    Ok(expanded) => expanded,
+                    Err(error) => {
+                        self.error(error, Some(text)).await;
+                        return Ok(());
+                    }
+                };
                 let assignment = if self.agent_card.is_some()
                     && self
                         .attached
@@ -524,9 +632,9 @@ impl Worker {
                     self.own_agent(&session).await
                 };
                 match assignment {
-                    Ok(Some(_)) => self.attach_agent_guidance(&session, text).await?,
+                    Ok(Some(_)) => self.attach_agent_guidance(&session, text, expanded).await?,
                     Ok(None) => {
-                        self.pending = Some(prompt_pending(session, branch, text));
+                        self.pending = Some(prompt_pending(session, branch, text, expanded));
                         self.finish_pending().await?;
                     }
                     Err(error) => self.error(error, Some(text)).await,
@@ -539,6 +647,16 @@ impl Worker {
                 kind,
                 text,
             } => {
+                let expanded = match self
+                    .expand_template(session_id, branch_id, &text, true)
+                    .await
+                {
+                    Ok(expanded) => expanded,
+                    Err(error) => {
+                        self.error(error, Some(text)).await;
+                        return Ok(());
+                    }
+                };
                 self.pending = Some(Pending {
                     action: ClientAction::Execute(Box::new(CommandRequest::new(
                         Command::QueueInput {
@@ -548,7 +666,7 @@ impl Worker {
                             input: QueuedInput {
                                 id: NodeId::new(),
                                 kind,
-                                text: text.clone(),
+                                text: expanded.unwrap_or_else(|| text.clone()),
                             },
                         },
                     ))),
@@ -793,6 +911,7 @@ impl Worker {
             return Ok(());
         }
         if let After::Upload {
+            preview,
             session,
             branch,
             draft,
@@ -806,14 +925,10 @@ impl Worker {
                 .await;
                 return Ok(());
             };
-            let mut end = draft.len().min(16 * 1024);
-            while !draft.is_char_boundary(end) {
-                end -= 1;
-            }
             let mut message = Message::text(Role::User, "");
             message.content = vec![ContentBlock::TextBlob {
                 source,
-                preview: draft[..end].to_owned(),
+                preview,
                 kind: TextBlobKind::Text,
             }];
             self.pending = Some(start_pending(*session, branch, message, draft));
@@ -970,6 +1085,7 @@ impl Worker {
             run: self.run.clone(),
         })
         .await;
+        self.resources(id, false).await;
         self.input_queue = None;
         self.refresh_input_queue(session.id, session.active_branch)
             .await?;
@@ -994,11 +1110,20 @@ impl Worker {
             .is_some_and(|(session_id, _)| *session_id == id)
             && let Some((_, text)) = self.deferred_prompt.take()
         {
-            self.pending = Some(prompt_pending(
-                self.attached.clone().expect("attached session"),
-                self.branch.clone().expect("attached branch"),
-                text,
-            ));
+            match self
+                .expand_template(id, session.active_branch, &text, false)
+                .await
+            {
+                Ok(expanded) => {
+                    self.pending = Some(prompt_pending(
+                        session,
+                        self.branch.clone().expect("attached branch"),
+                        text,
+                        expanded,
+                    ));
+                }
+                Err(error) => self.error(error, Some(text)).await,
+            }
         }
         Ok(())
     }

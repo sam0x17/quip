@@ -69,3 +69,16 @@ pub async fn run_with_settings(
 ) -> Result<(), TuiError> {
     app::run(paths, mode, terminal, Some(source)).await
 }
+
+/// Identify a slash command that a prompt template can provide.
+pub fn prompt_template_name(input: &str) -> Option<&str> {
+    let name = input
+        .strip_prefix('/')?
+        .split(|ch: char| (ch.is_whitespace() && ch != '\u{0085}') || ch == '\u{feff}')
+        .next()?;
+    (!name.is_empty()
+        && !name.contains('/')
+        && !name.chars().any(char::is_control)
+        && !app::completion::is_builtin(name))
+    .then_some(name)
+}
