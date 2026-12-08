@@ -18,6 +18,13 @@ foreground daemon with `quip daemon run --endpoint URL`. For a persistent
 service, save the execution profile with `quip settings`, then run
 `quip daemon install` and `quip daemon start`.
 
+`quip start`, `quip stop`, and `quip restart` are aliases for the
+corresponding `quip daemon` commands. To control only the managed inference
+engine, use `quip engine start`, `quip engine stop`, or `quip engine restart`.
+`quip engine status` reports the backend, automatic loading status, and
+inference activity available to the daemon. You can also inspect a configured
+external backend with `quip engine status`.
+
 `quip agents SESSION_ID` manages the session's delegated agents. Run
 `quip agents SESSION_ID spawn 'Review the parser' --workspace research` for a
 read-only assignment. Coding assignments use an isolated Git worktree by

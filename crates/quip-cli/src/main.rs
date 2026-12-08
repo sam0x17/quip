@@ -7,6 +7,7 @@ mod agent_cli;
 mod asset_download;
 mod daemon_cli;
 mod doctor_cli;
+mod engine_cli;
 mod goal_cli;
 mod mcp_cli;
 mod migration_cli;
@@ -91,6 +92,25 @@ enum Action {
     Daemon {
         #[command(subcommand)]
         command: DaemonAction,
+    },
+    /// Enable and start the installed Quip service.
+    Start,
+    /// Stop the installed Quip service.
+    Stop {
+        /// Pause active work before stopping the service.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Restart the installed Quip service.
+    Restart {
+        /// Pause active work before restarting the service.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Inspect or control the daemon's inference engine.
+    Engine {
+        #[command(subcommand)]
+        command: engine_cli::EngineAction,
     },
     /// Install and start the managed local Quip runtime on Apple Silicon.
     Setup(setup_cli::SetupArgs),
@@ -346,6 +366,12 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         Action::Resume { .. } | Action::Continue => unreachable!("chat handled above"),
         Action::ExecGate => unreachable!("exec gate is handled before runtime startup"),
         Action::Daemon { command } => daemon_cli::run(paths, command).await?,
+        Action::Start => daemon_cli::run(paths, DaemonAction::Start).await?,
+        Action::Stop { force } => daemon_cli::run(paths, DaemonAction::Stop { force }).await?,
+        Action::Restart { force } => {
+            daemon_cli::run(paths, DaemonAction::Restart { force }).await?
+        }
+        Action::Engine { command } => engine_cli::run(paths, command).await?,
         Action::Doctor { json } => doctor_cli::run(&paths, json).await?,
         Action::Setup(args) => setup_cli::run(paths, args).await?,
         Action::Settings { command } => settings_cli::run(paths, command).await?,
@@ -375,6 +401,10 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                     return Ok(());
                 }
                 Action::Daemon { .. }
+                | Action::Start
+                | Action::Stop { .. }
+                | Action::Restart { .. }
+                | Action::Engine { .. }
                 | Action::Doctor { .. }
                 | Action::Setup(_)
                 | Action::Settings { .. }
@@ -818,6 +848,27 @@ mod tests {
         assert!(read_input([0xff].as_slice()).await.is_err());
         let oversized = vec![b'x'; MAX_INPUT_BYTES + 1];
         assert!(read_input(oversized.as_slice()).await.is_err());
+    }
+
+    #[test]
+    fn runtime_lifecycle_aliases_parse_force_for_stop_and_restart() {
+        let start = Arguments::try_parse_from(["quip", "start"]).unwrap();
+        assert!(matches!(start.command, Some(Action::Start)));
+        assert!(chat_target(&start).unwrap().is_none());
+        assert!(Arguments::try_parse_from(["quip", "start", "--force"]).is_err());
+
+        for (flag, expected) in [(None, false), (Some("--force"), true)] {
+            for verb in ["stop", "restart"] {
+                let args =
+                    Arguments::try_parse_from(["quip", verb].into_iter().chain(flag)).unwrap();
+                assert!(chat_target(&args).unwrap().is_none());
+                assert!(match (verb, args.command) {
+                    ("stop", Some(Action::Stop { force }))
+                    | ("restart", Some(Action::Restart { force })) => force == expected,
+                    _ => false,
+                });
+            }
+        }
     }
 
     #[test]
