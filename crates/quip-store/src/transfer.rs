@@ -324,6 +324,22 @@ impl<R: BufRead> Decoder<R> {
         }
         self.bytes += read as u64;
         self.records += 1;
+        if self.records == 1 {
+            // A newer format may add header fields that the strict header
+            // rejects, so the version is read first.
+            #[derive(Deserialize)]
+            struct Probe<'a> {
+                #[serde(rename = "type", borrow)]
+                kind: &'a str,
+                format_version: u64,
+            }
+            if let Ok(probe) = serde_json::from_slice::<Probe<'_>>(&self.line)
+                && probe.kind == "quip_session"
+                && probe.format_version != u64::from(SESSION_EXPORT_VERSION)
+            {
+                return Err(unsupported_format(probe.format_version));
+            }
+        }
         let record: Record = serde_json::from_slice(&self.line).map_err(|error| {
             invalid(format!(
                 "export record {} is not valid: {error}",
@@ -594,12 +610,15 @@ impl References {
     }
 }
 
+fn unsupported_format(version: u64) -> StoreError {
+    invalid(format!(
+        "export format {version} is not supported; this build reads format {SESSION_EXPORT_VERSION}"
+    ))
+}
+
 fn validate_header(header: &Header) -> Result<()> {
     if header.format_version != SESSION_EXPORT_VERSION {
-        return Err(invalid(format!(
-            "export format {} is not supported; this build reads format {SESSION_EXPORT_VERSION}",
-            header.format_version
-        )));
+        return Err(unsupported_format(header.format_version.into()));
     }
     let session = &header.session;
     let counts = &header.counts;

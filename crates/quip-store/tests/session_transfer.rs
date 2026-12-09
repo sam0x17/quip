@@ -951,6 +951,34 @@ fn limits_are_enforced_before_reading_unbounded_input() {
         matches!(&inspected, Err(StoreError::Invalid(message)) if message.contains("not supported")),
         "{inspected:?}"
     );
+    // A newer format with a header field this build does not know still
+    // reports its version rather than a malformed record.
+    let extended = rewrite(&bytes, |index, record| {
+        if index == 0 {
+            record["format_version"] = json!(SESSION_EXPORT_VERSION + 1);
+            record["compression"] = json!("none");
+            record["session"]["origin"] = json!("elsewhere");
+        }
+    });
+    let inspected = inspect_session_export(&extended[..]);
+    assert!(
+        matches!(&inspected, Err(StoreError::Invalid(message))
+            if message == &format!(
+                "export format {} is not supported; this build reads format {SESSION_EXPORT_VERSION}",
+                SESSION_EXPORT_VERSION + 1
+            )),
+        "{inspected:?}"
+    );
+    // The current format still rejects an unknown header field.
+    let unknown = rewrite(&bytes, |index, record| {
+        if index == 0 {
+            record["compression"] = json!("none");
+        }
+    });
+    assert!(matches!(
+        inspect_session_export(&unknown[..]),
+        Err(StoreError::Invalid(message)) if message.contains("record 1")
+    ));
     assert!(matches!(
         inspect_session_export(&b"{\"type\":\"session\",\"version\":3}\n"[..]),
         Err(StoreError::Invalid(_))
