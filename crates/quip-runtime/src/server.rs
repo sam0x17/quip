@@ -207,7 +207,10 @@ async fn serve_inner(
             .map_err(RuntimeError::State)?;
         let plan = options.managed_omlx.take().map(EnginePlan::Omlx)
             .or_else(|| options.managed_llama.take().map(EnginePlan::Llama));
-        let (engine, execution) = EngineController::initialize(&paths, plan, options.execution.take()).await?;
+        let (engine, mut execution) = EngineController::initialize(&paths, plan, options.execution.take()).await?;
+        if let Some(config) = &mut execution {
+            config.apply_capacity_receipt(&paths.state);
+        }
         let mut engine = Some(engine);
         let mut engine_change: Option<EngineChange> = None;
         let display_profile = execution.as_ref().map(|config| {

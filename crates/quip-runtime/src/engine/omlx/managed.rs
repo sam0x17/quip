@@ -150,6 +150,7 @@ impl ManagedOmlxPlan {
             profile.max_output_tokens,
         )?;
         execution.configure_chat_models("oMLX", [self.catalog.id]);
+        execution.capacity_target = crate::capacity::CapacityTarget::omlx(&self.managed);
         execution.max_active_runs = self.managed.max_active_runs;
         self.settings
             .apply_execution_preferences(&mut execution, self.managed.replay_thinking);

@@ -1,7 +1,7 @@
 //! Pi's /session report. Its snapshot stays in this client's transcript.
 
 use super::{Line, Modifier, Rows, Span, Style, Transcript, safe_text};
-use quip_types::{Session, SessionId, SessionStats};
+use quip_types::{ChatModelState, Session, SessionId, SessionStats};
 
 pub(super) struct SessionInfo {
     id: SessionId,
@@ -9,6 +9,15 @@ pub(super) struct SessionInfo {
     file: String,
     cwd: String,
     stats: SessionStats,
+    context: Option<ContextReport>,
+}
+
+/// The chat's requested and effective context ceilings when the report ran.
+struct ContextReport {
+    requested: Option<u64>,
+    effective: u64,
+    limit: u64,
+    reason: String,
 }
 
 impl Transcript {
@@ -17,14 +26,24 @@ impl Transcript {
         session: &Session,
         file: &str,
         stats: SessionStats,
+        models: Option<&ChatModelState>,
     ) {
         let single_line = |text: &str| safe_text(text).replace('\n', " ");
+        let context = models
+            .filter(|state| state.context_limit > 0)
+            .map(|state| ContextReport {
+                requested: state.preferences.context_tokens,
+                effective: state.display.context_tokens,
+                limit: state.context_limit,
+                reason: single_line(&state.context_reason),
+            });
         self.push_notice(super::NoticeContent::Session(SessionInfo {
             id: session.id,
             name: single_line(&session.name),
             file: single_line(file),
             cwd: single_line(&session.cwd),
             stats,
+            context,
         }));
     }
 }
@@ -110,6 +129,28 @@ impl SessionInfo {
             rows.push(Line::raw(""));
             heading(rows, "Cost");
             field(rows, "Total: ", &format!("${:.3}", self.stats.cost_usd));
+        }
+        if let Some(context) = &self.context {
+            rows.push(Line::raw(""));
+            heading(rows, "Context");
+            let chat = match context.requested {
+                None => format!(
+                    "{} tokens (max; follows the effective ceiling)",
+                    number(context.effective)
+                ),
+                Some(requested) if requested > context.effective => format!(
+                    "{} tokens (requested {}; clamped to the effective ceiling)",
+                    number(context.effective),
+                    number(requested)
+                ),
+                Some(_) => format!("{} tokens (requested in /model)", number(context.effective)),
+            };
+            field(rows, "Chat ceiling: ", &chat);
+            field(
+                rows,
+                "Effective ceiling: ",
+                &format!("{} tokens ({})", number(context.limit), context.reason),
+            );
         }
     }
 }

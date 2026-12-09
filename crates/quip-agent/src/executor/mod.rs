@@ -17,7 +17,7 @@ pub use browser::{
 };
 pub use coordinated::{
     AgentFollowUpArgs, AgentListArgs, AgentTargetArgs, CoordinatedCall, CoordinatedFuture,
-    CoordinatedResult, CoordinatedTools,
+    CoordinatedResult, CoordinatedTools, coordinated_tool_definitions,
 };
 pub use journal::load_context;
 pub use model::{ImageSizes, context_costs};
@@ -111,6 +111,9 @@ pub struct InferenceRoute {
     pub permit: Arc<Semaphore>,
     pub gate: Option<Arc<dyn InferenceGate>>,
     pub reasoning: Option<ReasoningLevel>,
+    /// Per-chat context ceiling, bounded by the backend generation profile.
+    /// `None` uses the executor's configured maximum.
+    pub context_tokens: Option<u64>,
     pub revoked: Cancellation,
     pub assignment: Box<dyn Send>,
 }
@@ -465,12 +468,25 @@ impl Executor {
                 }
                 let mut policy = self.policy;
                 policy.replay_thinking = self.request_options.replay_thinking;
+                policy = match policy
+                    .with_ceiling(route.as_ref().and_then(|route| route.context_tokens))
+                {
+                    Ok(policy) => policy,
+                    Err(error) => {
+                        drop(permit);
+                        return self.block(lease, error.to_string()).await;
+                    }
+                };
                 let costs = context_costs(
                     &loaded.projection,
                     &self.blobs,
                     provider.profile().image_tokens,
                     &mut image_sizes,
                 );
+                if let Some(reason) = policy.ceiling_shortfall(self.policy, costs.fixed) {
+                    drop(permit);
+                    return self.block(lease, reason).await;
+                }
                 let mut options = self.request_options.clone();
                 if let Some(route) = &route {
                     options.reasoning = route.reasoning;

@@ -44,6 +44,8 @@ Inside a chat, use `/rename`, `/tree`, `/fork`, and `/clone` to manage its histo
 
 Open **Agent permissions and coordination** in `/settings` to change file, shell, browser, and subagent access for all chats. Saved permissions take effect on the next tool call. The same panel sets the maximum number of active children per agent (default 4), the maximum nesting depth (default 2), and the workspace for new subagents.
 
+Use `/model` to change a chat's model, reasoning effort and context ceiling in one panel. `/effort` opens it on the effort row, and `/effort high` sets the level directly. Each chat uses the largest context the daemon allows unless you choose a smaller ceiling. That limit is the smallest of the model limit, the backend limit and a capacity measurement for this host, when one has been recorded. `quip doctor` reports the limit and why it has that value.
+
 Quip compacts context automatically as a chat fills up. In an idle chat, use `/compact` to summarize older messages now. You can tell it what to preserve, for example `/compact keep the failing tests and the attempted fixes`. The original messages and tool results stay in the transcript. A summary keeps text but not images, so automatic compaction never summarizes the message you just sent if it has images. If that message is too large to fit beside a summary, the turn stops and asks you to send fewer images.
 
 The development daemon also runs on x86_64 Linux with an existing Qwen-compatible endpoint. The macOS migration command supports explicit qwen-pi service cutover and rollback. Additional Pi interface controls are under development. [Development guide](docs/development.md) · [Implementation progress](docs/progress.md) · [Reviewed plan](docs/implementation-plan.md)

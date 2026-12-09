@@ -1,8 +1,16 @@
 use super::*;
 use crate::engine::EngineRoutes;
-use quip_agent::executor::{InferenceFuture, InferenceRoute, InferenceRouter};
+use quip_agent::{
+    compaction::{self, FixedContextCosts},
+    context::SystemState,
+    executor::{InferenceFuture, InferenceRoute, InferenceRouter, coordinated_tool_definitions},
+};
 use quip_models::catalog::{QWEN_REASONING_LEVELS, catalog_entry};
 use std::collections::HashSet;
+
+/// Smaller ceilings cannot hold Quip's system prompt, tool schemas and output
+/// reserve with room left for a conversation.
+pub(crate) const MINIMUM_CONTEXT_CHOICE: u64 = compaction::MINIMUM_CONTEXT_CEILING;
 
 pub(super) fn chat_model(id: &str, provider: &str, reasoning: bool) -> ChatModel {
     ChatModel {
@@ -32,6 +40,72 @@ impl ExecutionConfig {
             .map(|id| chat_model(id, provider, self.provider.profile().qwen_reasoning))
             .collect();
     }
+
+    /// A lower bound on the tokens every persistent chat's requests spend
+    /// before conversation history: the base and custom prompts, the native
+    /// tool schemas and the coordinated-agent tool schemas. Project
+    /// instructions, skill indexes, browser and MCP tools add to this per
+    /// chat; a turn whose ceiling cannot hold them stops with a message
+    /// naming a size that can.
+    fn fixed_context_estimate(&self, tools: &NativeTools) -> u64 {
+        let mut definitions = tools.definitions();
+        definitions.extend(coordinated_tool_definitions());
+        let system = SystemState {
+            content: self.base_system_prompt.clone(),
+            sections: vec![("custom".into(), self.custom_system_prompt.clone())],
+            tools: definitions,
+        };
+        FixedContextCosts::from_system(&system, 0, 0).total()
+    }
+}
+
+/// Per-chat ceilings offered for one backend. The last entry is the
+/// effective daemon ceiling and stands for automatic sizing.
+#[derive(Clone)]
+pub(super) struct ContextChoices {
+    limit: u64,
+    choices: Arc<[u64]>,
+    reason: Arc<str>,
+    hint: &'static str,
+}
+
+impl ContextChoices {
+    pub(super) fn new(config: &ExecutionConfig, tools: &NativeTools) -> Self {
+        let limit = config.policy.context_window;
+        Self {
+            limit,
+            choices: context_choices(
+                limit,
+                config.fixed_context_estimate(tools),
+                config.policy.provider_max_output_tokens,
+            )
+            .into(),
+            reason: config.capacity.reason().into(),
+            hint: config.capacity.raise_hint(),
+        }
+    }
+
+    /// A stored request above a later, smaller ceiling is clamped rather than
+    /// discarded, so it applies again if the ceiling returns.
+    fn effective(&self, requested: Option<u64>) -> u64 {
+        requested.map_or(self.limit, |tokens| tokens.min(self.limit))
+    }
+}
+
+/// Powers of two from the smallest usable ceiling below `limit`, then `limit`.
+/// A ceiling is usable when the fixed request cost and the compaction policy's
+/// output reserve fit inside it.
+pub(crate) fn context_choices(limit: u64, fixed_tokens: u64, max_output_tokens: u64) -> Vec<u64> {
+    let mut choices: Vec<u64> =
+        std::iter::successors(Some(MINIMUM_CONTEXT_CHOICE), |tokens| tokens.checked_mul(2))
+            .take_while(|tokens| *tokens < limit)
+            .filter(|tokens| {
+                CompactionPolicy::for_capacity(*tokens, max_output_tokens)
+                    .is_ok_and(|policy| policy.trigger_tokens() >= fixed_tokens)
+            })
+            .collect();
+    choices.push(limit);
+    choices
 }
 
 #[derive(Clone)]
@@ -39,7 +113,7 @@ pub(super) struct ChatInference {
     journal: JournalHandle,
     models: Arc<[ChatModel]>,
     default_reasoning: Option<ReasoningLevel>,
-    context_tokens: u64,
+    context: ContextChoices,
     provider: OpenAiProvider,
     admission: Arc<Semaphore>,
     managed: Option<Arc<EngineRoutes>>,
@@ -71,7 +145,7 @@ impl ChatInference {
         let display = DisplayProfile {
             model: model.id.clone(),
             thinking: reasoning.map_or("off", ReasoningLevel::as_str).into(),
-            context_tokens: self.context_tokens,
+            context_tokens: self.context.effective(preferences.context_tokens),
             automatic_compaction: true,
         };
         ChatModelState {
@@ -79,6 +153,11 @@ impl ChatInference {
             preferences,
             models: self.models.to_vec(),
             display,
+            context_limit: self.context.limit,
+            context_choices: self.context.choices.to_vec(),
+            context_reason: self.context.reason.to_string(),
+            context_hint: self.context.hint.into(),
+            default_thinking: self.default_reasoning,
         }
     }
 
@@ -86,6 +165,94 @@ impl ChatInference {
         self.journal
             .call(move |store| store.chat_model_preferences(id))
             .await
+    }
+
+    /// The effective ceiling a summary or turn in this chat must respect, or
+    /// `None` when the chat follows the daemon's ceiling.
+    pub(super) async fn context_ceiling(&self, id: SessionId) -> quip_store::Result<Option<u64>> {
+        let preferences = self.preferences(id).await?;
+        Ok(preferences
+            .context_tokens
+            .map(|_| self.context.effective(preferences.context_tokens)))
+    }
+
+    fn apply(
+        &self,
+        preferences: &mut ChatModelPreferences,
+        change: ChatModelChange,
+        nested: bool,
+    ) -> std::result::Result<(), ProtocolError> {
+        match change {
+            ChatModelChange::Model(id) => {
+                if !self.models.iter().any(|model| model.id == id) {
+                    return Err(protocol(
+                        ErrorCode::InvalidRequest,
+                        "model is unavailable on this inference backend",
+                    ));
+                }
+                preferences.model = Some(id);
+            }
+            ChatModelChange::Thinking(level) => {
+                let (selected, _) = self.selection(preferences);
+                if !selected.thinking_levels.contains(&level) {
+                    return Err(protocol(
+                        ErrorCode::InvalidRequest,
+                        "thinking level is unavailable for the current model",
+                    ));
+                }
+                preferences.thinking = Some(level);
+            }
+            ChatModelChange::Context(None) => preferences.context_tokens = None,
+            ChatModelChange::Context(Some(tokens)) => {
+                if !self.context.choices.contains(&tokens) {
+                    let choices = self
+                        .context
+                        .choices
+                        .iter()
+                        .map(u64::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(protocol(
+                        ErrorCode::InvalidRequest,
+                        format!(
+                            "context ceiling {tokens} is unavailable; choose one of {choices} tokens"
+                        ),
+                    ));
+                }
+                // The effective ceiling itself means automatic sizing, so a
+                // later measurement can raise or lower it.
+                preferences.context_tokens = (tokens != self.context.limit).then_some(tokens);
+            }
+            ChatModelChange::Scope(scope) => {
+                let ids: HashSet<_> = scope.iter().collect();
+                if ids.len() != scope.len()
+                    || ids.len() > self.models.len()
+                    || !ids.iter().all(|id| {
+                        self.models
+                            .iter()
+                            .any(|model| model.id.as_str() == id.as_str())
+                    })
+                {
+                    return Err(protocol(
+                        ErrorCode::InvalidRequest,
+                        "model scope contains duplicate or unavailable models",
+                    ));
+                }
+                preferences.scoped_models = scope;
+            }
+            ChatModelChange::Batch(changes) => {
+                if nested || changes.is_empty() || changes.len() > MAX_CHAT_MODEL_BATCH {
+                    return Err(protocol(
+                        ErrorCode::InvalidRequest,
+                        "a chat model batch needs one to eight non-batch changes",
+                    ));
+                }
+                for change in changes {
+                    self.apply(preferences, change, true)?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -112,13 +279,17 @@ impl InferenceRouter for ChatInference {
                         },
                         permit: self.admission.clone(),
                         gate: None,
+                        reasoning,
+                        context_tokens: None,
                         revoked: Cancellation::new(),
                         assignment: Box::new(()),
-                        reasoning,
                     }
                 }
             };
             route.reasoning = reasoning;
+            route.context_tokens = preferences
+                .context_tokens
+                .map(|_| self.context.effective(preferences.context_tokens));
             Ok(Some(route))
         })
     }
@@ -130,7 +301,7 @@ impl Supervisor {
             journal: journal.clone(),
             models: self.config.chat_models.clone(),
             default_reasoning: self.config.request_options.reasoning,
-            context_tokens: self.config.policy.context_window,
+            context: self.context_choices.clone(),
             provider: self.config.provider.clone(),
             admission: self.admission.clone(),
             managed: self.config.engine_routes.clone(),
@@ -158,45 +329,7 @@ impl Supervisor {
             if update.expected_revision != preferences.revision {
                 return Err(protocol(ErrorCode::Conflict, "chat model settings changed"));
             }
-            match update.change {
-                ChatModelChange::Model(id) => {
-                    if !models.models.iter().any(|model| model.id == id) {
-                        return Err(protocol(
-                            ErrorCode::InvalidRequest,
-                            "model is unavailable on this inference backend",
-                        ));
-                    }
-                    preferences.model = Some(id);
-                }
-                ChatModelChange::Thinking(level) => {
-                    let (selected, _) = models.selection(&preferences);
-                    if !selected.thinking_levels.contains(&level) {
-                        return Err(protocol(
-                            ErrorCode::InvalidRequest,
-                            "thinking level is unavailable for the current model",
-                        ));
-                    }
-                    preferences.thinking = Some(level);
-                }
-                ChatModelChange::Scope(scope) => {
-                    let ids: HashSet<_> = scope.iter().collect();
-                    if ids.len() != scope.len()
-                        || ids.len() > models.models.len()
-                        || !ids.iter().all(|id| {
-                            models
-                                .models
-                                .iter()
-                                .any(|model| model.id.as_str() == id.as_str())
-                        })
-                    {
-                        return Err(protocol(
-                            ErrorCode::InvalidRequest,
-                            "model scope contains duplicate or unavailable models",
-                        ));
-                    }
-                    preferences.scoped_models = scope;
-                }
-            }
+            models.apply(&mut preferences, update.change, false)?;
             preferences = journal
                 .call(move |store| {
                     store.set_chat_model_preferences(session_id, preferences, crate::now_ms())
@@ -207,5 +340,75 @@ impl Supervisor {
         Ok(ServerResult::ChatModels(
             models.state(session_id, preferences),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn context_choices_start_at_the_usable_floor_and_end_at_the_limit() {
+        assert_eq!(
+            context_choices(1_048_576, 10_000, 32_768),
+            [16_384, 32_768, 65_536, 131_072, 262_144, 524_288, 1_048_576]
+        );
+        // A limit that is not a power of two is still offered, as automatic sizing.
+        assert_eq!(
+            context_choices(200_000, 10_000, 32_768),
+            [16_384, 32_768, 65_536, 131_072, 200_000]
+        );
+        // 8K is never offered, even when the fixed cost would fit.
+        assert_eq!(context_choices(32_768, 1_000, 4_096), [16_384, 32_768]);
+        // Large prompts raise the floor past ceilings that cannot hold them.
+        assert_eq!(
+            context_choices(262_144, 40_000, 32_768),
+            [65_536, 131_072, 262_144]
+        );
+        // A limit below the floor remains the only choice.
+        assert_eq!(context_choices(8_192, 10_000, 1_024), [8_192]);
+    }
+
+    #[test]
+    fn the_native_prompt_and_tools_fit_the_smallest_choice() {
+        let config = ExecutionConfig::qwen(
+            "http://127.0.0.1:1/v1/chat/completions",
+            "fixture",
+            std::env::current_exe().unwrap(),
+            1_048_576,
+            32_768,
+        )
+        .unwrap();
+        let fixed = config.fixed_context_estimate(&NativeTools::new());
+        let schemas = |tools| {
+            FixedContextCosts::from_system(
+                &SystemState {
+                    content: String::new(),
+                    sections: Vec::new(),
+                    tools,
+                },
+                0,
+                0,
+            )
+            .tool_schemas
+        };
+        let native = schemas(NativeTools::new().definitions());
+        let coordinated = schemas(coordinated_tool_definitions());
+        assert!(
+            native > 1_000 && coordinated > 500,
+            "{native} {coordinated}"
+        );
+        assert!(
+            fixed > native + coordinated,
+            "every persistent chat carries both tool sets: {fixed}"
+        );
+        // Quip's prompt and tools are about 10K tokens: 8K is never usable.
+        assert!((8_192..12_288).contains(&fixed), "{fixed}");
+        let choices = ContextChoices::new(&config, &NativeTools::new());
+        assert_eq!(choices.choices.first(), Some(&MINIMUM_CONTEXT_CHOICE));
+        assert_eq!(choices.choices.last(), Some(&1_048_576));
+        assert_eq!(choices.effective(None), 1_048_576);
+        assert_eq!(choices.effective(Some(65_536)), 65_536);
+        assert_eq!(choices.effective(Some(2_097_152)), 1_048_576);
     }
 }

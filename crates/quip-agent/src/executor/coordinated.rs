@@ -72,6 +72,14 @@ struct WorkspaceTarget {
 
 const WAIT_MARKER: &str = "agent_wait_registered";
 
+/// Schemas a persistent chat's coordinated-agent tools add to every request.
+pub fn coordinated_tool_definitions() -> Vec<ToolDefinition> {
+    ModelTool::ALL
+        .into_iter()
+        .map(ModelTool::definition)
+        .collect()
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum ModelTool {
     Spawn,

@@ -158,6 +158,25 @@ pub struct CompactionPolicy {
     pub minimum_chunk_bytes: usize,
 }
 
+/// The smallest per-chat context ceiling Quip offers. Smaller windows cannot
+/// hold its system prompt, tool schemas and output reserve with room left
+/// for a conversation.
+pub const MINIMUM_CONTEXT_CEILING: u64 = 16_384;
+
+/// The smallest power of two from [`MINIMUM_CONTEXT_CEILING`] below `maximum`
+/// whose compaction trigger holds `fixed_tokens`, or `maximum` itself.
+pub fn smallest_ceiling(fixed_tokens: u64, maximum: u64, provider_max_output_tokens: u64) -> u64 {
+    std::iter::successors(Some(MINIMUM_CONTEXT_CEILING), |tokens| {
+        tokens.checked_mul(2)
+    })
+    .take_while(|tokens| *tokens < maximum)
+    .find(|tokens| {
+        CompactionPolicy::for_capacity(*tokens, provider_max_output_tokens)
+            .is_ok_and(|policy| policy.trigger_tokens() >= fixed_tokens)
+    })
+    .unwrap_or(maximum)
+}
+
 impl CompactionPolicy {
     pub fn for_capacity(
         context_window: u64,
@@ -193,6 +212,42 @@ impl CompactionPolicy {
 
     pub fn mac_qwen() -> Self {
         Self::for_capacity(1_048_576, 32_768).expect("valid built-in policy")
+    }
+
+    /// Rebuild the policy for a smaller per-chat context ceiling. A ceiling at
+    /// or above this policy's window leaves it unchanged; the configured
+    /// window is never raised.
+    pub fn with_ceiling(self, ceiling: Option<u64>) -> Result<Self, CompactionError> {
+        match ceiling {
+            Some(ceiling) if ceiling < self.context_window => {
+                let mut policy = Self::for_capacity(ceiling, self.provider_max_output_tokens)?;
+                policy.replay_thinking = self.replay_thinking;
+                Ok(policy)
+            }
+            _ => Ok(self),
+        }
+    }
+
+    /// Explain why this per-chat policy, lowered from `maximum`, cannot hold
+    /// the fixed system prompt and tool schemas below its compaction trigger,
+    /// naming the smallest ceiling that can. Compaction never removes those
+    /// costs, so such a chat cannot run until its ceiling is raised.
+    pub fn ceiling_shortfall(self, maximum: Self, fixed: FixedContextCosts) -> Option<String> {
+        let needed = fixed.system_prompt.saturating_add(fixed.tool_schemas);
+        if self.context_window >= maximum.context_window || needed <= self.trigger_tokens() {
+            return None;
+        }
+        let suggested = smallest_ceiling(
+            needed,
+            maximum.context_window,
+            maximum.provider_max_output_tokens,
+        );
+        Some(format!(
+            "the chat's {}-token context ceiling cannot hold its system prompt and tool schemas \
+             (about {needed} tokens) below the compaction trigger; choose {suggested} tokens or \
+             more in /model",
+            self.context_window
+        ))
     }
 
     pub fn trigger_tokens(self) -> u64 {

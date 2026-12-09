@@ -1,7 +1,7 @@
 use super::*;
 use quip_agent::{
     bridge::OpenAiSummarizer,
-    compaction::{self, CompactionReason},
+    compaction::{self, CompactionReason, FixedContextCosts},
     executor::{ImageSizes, InferenceRouter, LoadedContext, context_costs, load_context},
 };
 use quip_store::Store;
@@ -339,6 +339,15 @@ impl Supervisor {
         let token = cancellation.clone();
         let candidate = request.clone();
         let task = self.branch_summaries.tasks.spawn(async move {
+            // Summaries respect the chat's own context ceiling, like its turns.
+            let ceiling = inference
+                .context_ceiling(session)
+                .await
+                .map_err(store_error)?;
+            let maximum = policy;
+            let policy = policy
+                .with_ceiling(ceiling)
+                .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()))?;
             let source = tokio::select! {
                 biased;
                 _ = token.cancelled() => return Err(protocol(ErrorCode::Busy, "summary cancelled")),
@@ -346,6 +355,15 @@ impl Supervisor {
             };
             let source = match source {
                 SummarySource::Unchanged(result) => return Ok(result),
+                SummarySource::Compaction(loaded) => {
+                    // The shortfall compares only the system prompt and tool
+                    // schemas; images belong to messages that compaction frees.
+                    let fixed = FixedContextCosts::from_system(&loaded.projection.system, 0, 0);
+                    if let Some(reason) = policy.ceiling_shortfall(maximum, fixed) {
+                        return Err(protocol(ErrorCode::InvalidRequest, reason));
+                    }
+                    SummarySource::Compaction(loaded)
+                }
                 source => source,
             };
             let route = tokio::select! {

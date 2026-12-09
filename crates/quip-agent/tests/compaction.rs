@@ -303,6 +303,72 @@ fn policy_preserves_mac_defaults_and_scales_without_a_context_floor() {
 }
 
 #[test]
+fn per_chat_ceilings_only_lower_the_configured_window() {
+    let mut mac = CompactionPolicy::mac_qwen();
+    mac.replay_thinking = false;
+    assert_eq!(mac.with_ceiling(None).unwrap(), mac);
+    assert_eq!(mac.with_ceiling(Some(1_048_576)).unwrap(), mac);
+    assert_eq!(mac.with_ceiling(Some(4_194_304)).unwrap(), mac);
+    let chat = mac.with_ceiling(Some(65_536)).unwrap();
+    assert_eq!(
+        (
+            chat.context_window,
+            chat.trigger_tokens(),
+            chat.output_tokens,
+            chat.provider_max_output_tokens,
+        ),
+        (65_536, 49_152, 8_192, 32_768)
+    );
+    assert!(!chat.replay_thinking, "replay preference must survive");
+    assert!(mac.with_ceiling(Some(1)).is_err());
+}
+
+#[test]
+fn ceiling_shortfalls_name_the_smallest_ceiling_that_holds_fixed_costs() {
+    use quip_agent::compaction::{FixedContextCosts, MINIMUM_CONTEXT_CEILING, smallest_ceiling};
+    assert_eq!(MINIMUM_CONTEXT_CEILING, 16_384);
+    assert_eq!(smallest_ceiling(10_000, 1_048_576, 32_768), 16_384);
+    assert_eq!(smallest_ceiling(13_000, 1_048_576, 32_768), 32_768);
+    assert_eq!(smallest_ceiling(40_000, 1_048_576, 32_768), 65_536);
+    // Without a smaller fit, only the maximum remains.
+    assert_eq!(smallest_ceiling(30_000, 32_768, 32_768), 32_768);
+    assert_eq!(smallest_ceiling(1_000, 8_192, 4_096), 8_192);
+
+    let maximum = CompactionPolicy::mac_qwen();
+    let chat = maximum.with_ceiling(Some(16_384)).unwrap();
+    let fixed = |system_prompt, tool_schemas, images| FixedContextCosts {
+        system_prompt,
+        tool_schemas,
+        images,
+        other: 0,
+    };
+    assert_eq!(chat.trigger_tokens(), 12_288);
+    assert_eq!(
+        chat.ceiling_shortfall(maximum, fixed(4_000, 8_288, 0)),
+        None
+    );
+    // Images leave with the messages that carry them, so they do not count.
+    assert_eq!(
+        chat.ceiling_shortfall(maximum, fixed(4_000, 6_000, 50_000)),
+        None
+    );
+    assert_eq!(
+        chat.ceiling_shortfall(maximum, fixed(6_000, 8_000, 0))
+            .as_deref(),
+        Some(
+            "the chat's 16384-token context ceiling cannot hold its system prompt and tool \
+             schemas (about 14000 tokens) below the compaction trigger; choose 32768 tokens or \
+             more in /model"
+        )
+    );
+    // The daemon's own window is not a chat choice; it compacts as before.
+    assert_eq!(
+        maximum.ceiling_shortfall(maximum, fixed(900_000, 100_000, 0)),
+        None
+    );
+}
+
+#[test]
 fn estimates_label_their_method_and_include_all_fixed_costs() {
     let mut projection = projection(vec![Message::text(Role::User, "history".repeat(100))]);
     projection.system.content = "Original system instruction".into();

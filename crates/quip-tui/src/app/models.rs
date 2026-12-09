@@ -1,17 +1,26 @@
 //! Chat-local model controls based on Pi 1.8.0's selectors and shortcuts.
 //! See ../../PI-LICENSE for the upstream MIT notice.
+//!
+//! `/model` opens one panel for the model, its reasoning effort, and the
+//! chat's context ceiling. `/effort` opens the same panel on the effort row.
 
-use super::{App, completion::match_score, input::dialog_key};
+use super::{App, completion::match_score, input::dialog_key, render::format_tokens};
 use crate::{editor::Editor, network::Action, palette::role, transcript::safe_text};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use quip_types::{
     ChatModel, ChatModelChange, ChatModelState, ChatModelUpdate, DisplayProfile, ReasoningLevel,
     SessionId,
 };
-use ratatui::text::{Line, Span};
+use ratatui::{
+    style::Modifier,
+    text::{Line, Span},
+};
 use tokio::sync::mpsc;
+use unicode_width::UnicodeWidthStr;
 
 const VISIBLE_ITEMS: usize = 10;
+/// Rows the panel draws besides its model list, plus the surrounding dock.
+const PANEL_CHROME_ROWS: u16 = 19;
 
 #[derive(Default)]
 pub(super) struct Controls {
@@ -19,10 +28,13 @@ pub(super) struct Controls {
     pub(super) modal: Option<Modal>,
     requested: Option<Request>,
     saving: bool,
+    /// The pending thinking change came from `/effort`, so report it as effort.
+    effort_alias: bool,
 }
 
 pub(super) enum Request {
     Model(String),
+    Effort(String),
     Thinking(String),
     Scope,
     CycleModel { backwards: bool },
@@ -36,9 +48,31 @@ pub(super) struct Modal {
 }
 
 enum Mode {
-    Model { scoped: bool },
+    Panel(Panel),
     Thinking,
     Scope { enabled: Vec<String> },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Focus {
+    List,
+    Effort,
+    Context,
+}
+
+/// Drafts for the unified panel. Nothing is saved until Enter, and a row the
+/// user has not changed keeps following the chat's saved value.
+struct Panel {
+    scoped: bool,
+    focus: Focus,
+    /// The model the user moved to in the list when it differs from the
+    /// chat's model. `None` follows the chat's model, including a switch
+    /// saved by another client while the panel is open.
+    model: Option<String>,
+    effort: ReasoningLevel,
+    effort_changed: bool,
+    context: usize,
+    context_changed: bool,
 }
 
 enum Effect {
@@ -58,6 +92,10 @@ struct Item {
 impl Controls {
     pub(super) fn profile(&self) -> Option<&DisplayProfile> {
         Some(&self.state.as_ref()?.display)
+    }
+
+    pub(super) fn state(&self) -> Option<&ChatModelState> {
+        self.state.as_deref()
     }
 
     pub(super) fn reasoning_visible(&self) -> bool {
@@ -103,11 +141,12 @@ impl App {
             return;
         };
         let scoped = !state.preferences.scoped_models.is_empty();
+        let effort_request = matches!(request, Request::Effort(_));
         let change = match request {
             Request::Model(query) => {
                 let pool = model_pool(state, scoped);
                 if query.is_empty() {
-                    self.open_model_modal(Mode::Model { scoped }, "");
+                    self.open_panel(Focus::List, "");
                     return;
                 }
                 let mut matches = pool.into_iter().filter(|model| exact_model(&query, model));
@@ -115,15 +154,20 @@ impl App {
                 if let Some(model) = exact {
                     ChatModelChange::Model(model.id.clone())
                 } else {
-                    self.open_model_modal(Mode::Model { scoped }, &query);
+                    self.open_panel(Focus::List, &query);
                     return;
                 }
+            }
+            Request::Effort(query) if query.is_empty() => {
+                self.open_panel(Focus::Effort, "");
+                return;
             }
             Request::Thinking(query) if query.is_empty() => {
                 self.open_model_modal(Mode::Thinking, "");
                 return;
             }
-            Request::Thinking(query) => {
+            Request::Effort(query) | Request::Thinking(query) => {
+                let noun = if effort_request { "effort" } else { "thinking" };
                 let levels = thinking_levels(state);
                 let Some(level) = levels
                     .iter()
@@ -135,10 +179,14 @@ impl App {
                         .map(|level| level.as_str())
                         .collect::<Vec<_>>();
                     self.status = if levels.is_empty() {
-                        "Current model does not support thinking.".into()
+                        if effort_request {
+                            "Current model does not support reasoning effort.".into()
+                        } else {
+                            "Current model does not support thinking.".into()
+                        }
                     } else {
                         format!(
-                            "Unknown thinking level \"{}\". Available levels: {}.",
+                            "Unknown {noun} level \"{}\". Available levels: {}.",
                             safe_text(&query),
                             levels.join(", ")
                         )
@@ -183,6 +231,19 @@ impl App {
             }
         };
         self.set_chat_model(actions, change);
+        self.models.effort_alias = effort_request && self.models.saving;
+    }
+
+    fn open_panel(&mut self, focus: Focus, query: &str) {
+        let Some(state) = &self.models.state else {
+            return;
+        };
+        let panel = Panel::new(state, focus);
+        self.open_model_modal(Mode::Panel(panel), query);
+        // A search query already moved the selection to its best match.
+        if let (Some(modal), Some(state)) = (&mut self.models.modal, &self.models.state) {
+            modal.choose_highlighted(state);
+        }
     }
 
     fn open_model_modal(&mut self, mode: Mode, query: &str) {
@@ -231,17 +292,36 @@ impl App {
             return;
         }
         let was_saving = self.models.saving;
+        let previous_revision = self
+            .models
+            .state
+            .as_ref()
+            .map(|state| state.preferences.revision);
         if let Some(state) = state {
             self.models.state = Some(state);
         }
         if let (Some(modal), Some(state)) = (&mut self.models.modal, &self.models.state) {
             modal.update(state, change.as_ref(), was_saving, error.is_some());
         }
+        // Only an acknowledgment settles the pending wording; a refresh from
+        // another client can arrive first.
+        let effort_alias = change.is_some() && std::mem::take(&mut self.models.effort_alias);
         if change.is_some() {
             self.models.saving = false;
         }
         if let Some(error) = error {
-            if change.is_some() || self.models.requested.take().is_some() {
+            let revised = self
+                .models
+                .state
+                .as_ref()
+                .is_some_and(|state| Some(state.preferences.revision) != previous_revision);
+            if change.is_some() && revised && self.models.modal.is_some() {
+                // Another client saved first. Keep the drafts so the user can
+                // review the refreshed values and apply again.
+                self.status =
+                    "Chat model settings changed in another client. Review and press Enter to apply."
+                        .into();
+            } else if change.is_some() || self.models.requested.take().is_some() {
                 self.status = safe_text(&error);
             }
             return;
@@ -256,7 +336,25 @@ impl App {
             }
             Some(ChatModelChange::Thinking(_)) => {
                 self.models.modal = None;
-                self.status = format!("Thinking level: {}", safe_text(&state.display.thinking));
+                let noun = if effort_alias {
+                    "Effort"
+                } else {
+                    "Thinking level"
+                };
+                self.status = format!("{noun}: {}", safe_text(&state.display.thinking));
+            }
+            Some(ChatModelChange::Context(_)) => {
+                self.models.modal = None;
+                self.status = format!("Context ceiling: {}", context_summary(state));
+            }
+            Some(ChatModelChange::Batch(_)) => {
+                self.models.modal = None;
+                self.status = format!(
+                    "Model: {} · effort {} · context {}",
+                    safe_text(&state.display.model),
+                    safe_text(&state.display.thinking),
+                    context_summary(state)
+                );
             }
             Some(ChatModelChange::Scope(_)) => {
                 self.status = "Model scope saved for this chat.".into();
@@ -278,6 +376,7 @@ impl App {
             return;
         };
         let previous = modal.scope_draft().map(<[String]>::to_vec);
+        let panel = matches!(modal.mode, Mode::Panel(_));
         match modal.key(key, state, self.models.saving) {
             Effect::Stay => {}
             Effect::Close => {
@@ -288,6 +387,8 @@ impl App {
             }
             Effect::Change(change) => {
                 self.set_chat_model(actions, change);
+                // The panel labels thinking as effort.
+                self.models.effort_alias = panel && self.models.saving;
                 if !self.models.saving
                     && let Some(previous) = previous
                     && let Some(Modal {
@@ -316,12 +417,154 @@ impl App {
             && !text.contains(['\r', '\n'])
             && modal.search.insert(text).is_ok()
         {
+            let before = modal.highlighted_id(state);
             modal.search_changed(state);
+            if modal.highlighted_id(state) != before {
+                modal.choose_highlighted(state);
+            }
+            if let Mode::Panel(panel) = &mut modal.mode {
+                panel.focus = Focus::List;
+            }
         }
     }
 
     pub(super) fn effective_profile(&self) -> Option<&DisplayProfile> {
         self.models.profile().or(self.profile.as_ref())
+    }
+}
+
+impl Panel {
+    fn new(state: &ChatModelState, focus: Focus) -> Self {
+        Self {
+            scoped: !state.preferences.scoped_models.is_empty(),
+            focus,
+            model: None,
+            effort: parse_level(&state.display.thinking).unwrap_or_default(),
+            effort_changed: false,
+            context: current_context_index(state),
+            context_changed: false,
+        }
+    }
+
+    /// Follow values saved elsewhere unless the user already edited them.
+    fn refresh(&mut self, state: &ChatModelState) {
+        if state.preferences.scoped_models.is_empty() {
+            self.scoped = false;
+        }
+        if self.model.as_ref().is_some_and(|id| {
+            *id == state.display.model || !state.models.iter().any(|model| model.id == *id)
+        }) {
+            self.model = None;
+        }
+        if !self.context_changed {
+            self.context = current_context_index(state);
+        }
+        self.context = self
+            .context
+            .min(state.context_choices.len().saturating_sub(1));
+    }
+
+    /// The model the effort and context rows apply to and Enter saves.
+    fn target<'a>(&self, state: &'a ChatModelState) -> Option<&'a ChatModel> {
+        self.model
+            .as_ref()
+            .and_then(|id| state.models.iter().find(|model| model.id == *id))
+            .or_else(|| current_model(state))
+    }
+
+    /// The level shown for `model`: the user's draft clamped to its levels,
+    /// or the level the daemon would choose after switching to it.
+    fn effort_for(&self, state: &ChatModelState, model: &ChatModel) -> Option<ReasoningLevel> {
+        if self.effort_changed {
+            clamp_level(self.effort, &model.thinking_levels)
+        } else {
+            resolved_level(state, model)
+        }
+    }
+
+    fn has_context(state: &ChatModelState) -> bool {
+        !state.context_choices.is_empty() && state.context_limit > 0
+    }
+
+    fn step_effort(&mut self, state: &ChatModelState, model: Option<&ChatModel>, forward: bool) {
+        let Some(model) = model else {
+            return;
+        };
+        let levels = &model.thinking_levels;
+        let Some(current) = self.effort_for(state, model) else {
+            return;
+        };
+        let index = levels
+            .iter()
+            .position(|level| *level == current)
+            .unwrap_or(0);
+        let next = if forward {
+            (index + 1).min(levels.len() - 1)
+        } else {
+            index.saturating_sub(1)
+        };
+        if levels[next] != current {
+            self.effort = levels[next];
+            self.effort_changed = true;
+        }
+    }
+
+    fn step_context(&mut self, state: &ChatModelState, forward: bool) {
+        let count = state.context_choices.len();
+        if count == 0 {
+            return;
+        }
+        let next = if forward {
+            (self.context + 1).min(count - 1)
+        } else {
+            self.context.saturating_sub(1)
+        };
+        if next != self.context {
+            self.context = next;
+            self.context_changed = true;
+        }
+    }
+
+    fn automatic_context(&mut self, state: &ChatModelState) {
+        // Mark the draft even when the slider already shows the ceiling: a
+        // stored request above a lowered ceiling looks the same until cleared.
+        if !state.context_choices.is_empty() {
+            self.context = state.context_choices.len() - 1;
+            self.context_changed = true;
+        }
+    }
+
+    /// The rows the user changed, in an order the daemon can validate: the
+    /// model before the effort that depends on it. Untouched rows send
+    /// nothing, so they keep following the daemon's defaults.
+    fn changes(&self, state: &ChatModelState) -> Vec<ChatModelChange> {
+        let mut changes = Vec::new();
+        let Some(model) = self.target(state) else {
+            return changes;
+        };
+        if model.id != state.display.model {
+            changes.push(ChatModelChange::Model(model.id.clone()));
+        }
+        // The saved preference survives a model switch, so a level the daemon
+        // would choose anyway needs no change.
+        if self.effort_changed
+            && let Some(level) = clamp_level(self.effort, &model.thinking_levels)
+            && Some(level) != resolved_level(state, model)
+        {
+            changes.push(ChatModelChange::Thinking(level));
+        }
+        if self.context_changed
+            && Self::has_context(state)
+            && let Some(&tokens) = state.context_choices.get(self.context)
+        {
+            // Compare with the stored request, not its clamped value: choosing
+            // max after the ceiling fell below a saved choice clears it.
+            let requested = (tokens != state.context_limit).then_some(tokens);
+            if requested != state.preferences.context_tokens {
+                changes.push(ChatModelChange::Context(requested));
+            }
+        }
+        changes
     }
 }
 
@@ -341,7 +584,9 @@ impl Modal {
                 .position(|item| match &item.value {
                     ChatModelChange::Model(id) => id == &state.display.model,
                     ChatModelChange::Thinking(level) => level.as_str() == state.display.thinking,
-                    ChatModelChange::Scope(_) => false,
+                    ChatModelChange::Scope(_)
+                    | ChatModelChange::Context(_)
+                    | ChatModelChange::Batch(_) => false,
                 })
                 .unwrap_or(0)
         } else {
@@ -369,12 +614,59 @@ impl Modal {
         {
             *enabled = scope_selection(state);
         }
-        self.selected = self.selected.min(self.items(state).len().saturating_sub(1));
+        if let Mode::Panel(panel) = &mut self.mode {
+            panel.refresh(state);
+        }
+        let items = self.items(state);
+        // A chosen model that the refreshed list no longer shows, such as
+        // after another client narrowed the scope, is not saved unseen.
+        if let Mode::Panel(panel) = &mut self.mode
+            && panel
+                .model
+                .as_ref()
+                .is_some_and(|id| !items.iter().any(|item| model_id(item) == Some(id)))
+        {
+            panel.model = None;
+        }
+        // Keep the selection on the panel's model by ID: a refresh can
+        // reorder the list or switch the chat's model.
+        let target = match &self.mode {
+            Mode::Panel(panel) => panel.target(state).map(|model| &model.id),
+            _ => None,
+        };
+        self.selected = target
+            .and_then(|id| items.iter().position(|item| model_id(item) == Some(id)))
+            .unwrap_or_else(|| self.selected.min(items.len().saturating_sub(1)));
+    }
+
+    /// The model ID at the selected list row.
+    fn highlighted_id(&self, state: &ChatModelState) -> Option<String> {
+        self.items(state)
+            .get(self.selected)
+            .and_then(model_id)
+            .cloned()
+    }
+
+    /// Record the selected row as the panel's model choice. Choosing the
+    /// chat's own model returns the panel to following it.
+    fn choose_highlighted(&mut self, state: &ChatModelState) {
+        let id = self.highlighted_id(state);
+        if let Mode::Panel(panel) = &mut self.mode {
+            panel.model = id.filter(|id| *id != state.display.model);
+        }
+    }
+
+    /// The model the panel's effort and context rows apply to.
+    fn panel_target<'a>(&self, state: &'a ChatModelState) -> Option<&'a ChatModel> {
+        match &self.mode {
+            Mode::Panel(panel) => panel.target(state),
+            _ => None,
+        }
     }
 
     fn items(&self, state: &ChatModelState) -> Vec<Item> {
         let mut items: Vec<_> = match &self.mode {
-            Mode::Model { scoped } => model_pool(state, *scoped)
+            Mode::Panel(panel) => model_pool(state, panel.scoped)
                 .into_iter()
                 .map(|model| model_item(model, model.id == state.display.model))
                 .collect(),
@@ -392,12 +684,7 @@ impl Modal {
             Mode::Thinking => thinking_levels(state)
                 .iter()
                 .map(|level| {
-                    let description = match level {
-                        ReasoningLevel::Off => "No reasoning",
-                        ReasoningLevel::Low => "Light reasoning",
-                        ReasoningLevel::High => "Deep reasoning",
-                        ReasoningLevel::Xhigh => "Extra-high reasoning",
-                    };
+                    let description = level_description(*level);
                     Item {
                         value: ChatModelChange::Thinking(*level),
                         label: level.as_str().into(),
@@ -434,15 +721,8 @@ impl Modal {
         if saving {
             return Effect::Stay;
         }
-        if key.code == KeyCode::Tab
-            && !ctrl
-            && !alt
-            && !state.preferences.scoped_models.is_empty()
-            && let Mode::Model { scoped } = &mut self.mode
-        {
-            *scoped = !*scoped;
-            self.select_current(state);
-            return Effect::Stay;
+        if matches!(self.mode, Mode::Panel(_)) {
+            return self.panel_key(key, state);
         }
         let items = self.items(state);
         let count = items.len();
@@ -457,11 +737,7 @@ impl Modal {
                 return Effect::Stay;
             }
             KeyCode::PageUp | KeyCode::PageDown if count > 0 => {
-                self.selected = if key.code == KeyCode::PageUp {
-                    selected.saturating_sub(VISIBLE_ITEMS)
-                } else {
-                    (selected + VISIBLE_ITEMS).min(count - 1)
-                };
+                self.selected = page(selected, count, key.code == KeyCode::PageUp);
                 return Effect::Stay;
             }
             _ => {}
@@ -488,12 +764,117 @@ impl Modal {
                     .map_or(Effect::Stay, |item| Effect::Change(item.value))
             };
         }
+        self.edit_search(key, state);
+        Effect::Stay
+    }
+
+    fn panel_key(&mut self, key: KeyEvent, state: &ChatModelState) -> Effect {
+        let before = self.highlighted_id(state);
+        let effect = self.panel_action(key, state);
+        if self.highlighted_id(state) != before {
+            self.choose_highlighted(state);
+        }
+        effect
+    }
+
+    fn panel_action(&mut self, key: KeyEvent, state: &ChatModelState) -> Effect {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let count = self.items(state).len();
+        let selected = self.selected.min(count.saturating_sub(1));
+        let target = self.panel_target(state).cloned();
+        let has_context = Panel::has_context(state);
+        let Mode::Panel(panel) = &mut self.mode else {
+            unreachable!("panel keys require the panel");
+        };
+        // The panel is one vertical list: models, then effort, then context.
+        let rows = if has_context {
+            vec![Focus::Effort, Focus::Context]
+        } else {
+            vec![Focus::Effort]
+        };
+        let next_row = |focus: Focus, forward: bool| -> Option<Focus> {
+            let index = rows.iter().position(|row| *row == focus)?;
+            if forward {
+                rows.get(index + 1).copied()
+            } else {
+                index.checked_sub(1).map(|index| rows[index])
+            }
+        };
+        match key.code {
+            KeyCode::Tab if !ctrl && !alt => {
+                if panel.focus == Focus::List && !state.preferences.scoped_models.is_empty() {
+                    panel.scoped = !panel.scoped;
+                    self.select_current(state);
+                } else {
+                    panel.focus = match panel.focus {
+                        Focus::List => rows[0],
+                        focus => next_row(focus, true).unwrap_or(Focus::List),
+                    };
+                }
+            }
+            KeyCode::BackTab if !ctrl && !alt => {
+                panel.focus = match panel.focus {
+                    Focus::List => *rows.last().expect("effort row"),
+                    focus => next_row(focus, false).unwrap_or(Focus::List),
+                };
+            }
+            KeyCode::Up if !ctrl && !alt => match panel.focus {
+                Focus::List if selected == 0 || count == 0 => {
+                    panel.focus = *rows.last().expect("effort row");
+                }
+                Focus::List => self.selected = selected - 1,
+                focus => panel.focus = next_row(focus, false).unwrap_or(Focus::List),
+            },
+            KeyCode::Down if !ctrl && !alt => match panel.focus {
+                Focus::List if count == 0 || selected + 1 >= count => panel.focus = rows[0],
+                Focus::List => self.selected = selected + 1,
+                focus => {
+                    panel.focus = next_row(focus, true).unwrap_or_else(|| {
+                        self.selected = 0;
+                        Focus::List
+                    });
+                }
+            },
+            KeyCode::PageUp | KeyCode::PageDown if count > 0 => {
+                panel.focus = Focus::List;
+                self.selected = page(selected, count, key.code == KeyCode::PageUp);
+            }
+            KeyCode::Left | KeyCode::Right if !ctrl && !alt && panel.focus == Focus::Effort => {
+                panel.step_effort(state, target.as_ref(), key.code == KeyCode::Right);
+            }
+            KeyCode::Left | KeyCode::Right if !ctrl && !alt && panel.focus == Focus::Context => {
+                panel.step_context(state, key.code == KeyCode::Right);
+            }
+            KeyCode::Home if panel.focus == Focus::Context => panel.automatic_context(state),
+            KeyCode::Home | KeyCode::End if panel.focus == Focus::Effort => {}
+            KeyCode::Enter => {
+                let mut changes = panel.changes(state);
+                return match changes.len() {
+                    0 => Effect::Close,
+                    1 => Effect::Change(changes.remove(0)),
+                    _ => Effect::Change(ChatModelChange::Batch(changes)),
+                };
+            }
+            _ => {
+                let previous = self.search.text().to_owned();
+                self.edit_search(key, state);
+                if self.search.text() != previous
+                    && let Mode::Panel(panel) = &mut self.mode
+                {
+                    panel.focus = Focus::List;
+                }
+            }
+        }
+        Effect::Stay
+    }
+
+    fn edit_search(&mut self, key: KeyEvent, state: &ChatModelState) {
         let previous = self.search.text().to_owned();
         dialog_key(&mut self.search, key, true);
         if self.search.text() != previous {
             self.search_changed(state);
         }
-        Effect::Stay
     }
 
     fn rows(
@@ -502,17 +883,25 @@ impl Modal {
         width: u16,
         height: u16,
     ) -> (Vec<Line<'static>>, (u16, u16)) {
+        let panel = match &self.mode {
+            Mode::Panel(panel) => Some(panel),
+            _ => None,
+        };
         let (title, context, hint) = match &self.mode {
-            Mode::Model { scoped } => (
+            Mode::Panel(panel) => (
                 "Select Model",
-                if *scoped {
+                if panel.scoped {
                     "Scoped models · tab to show all"
                 } else if !state.preferences.scoped_models.is_empty() {
                     "All models · tab for scoped models"
                 } else {
                     "Models available from this daemon"
                 },
-                "↑↓ navigate · enter select · escape cancel",
+                if panel.focus == Focus::List {
+                    "↑↓ navigate · enter apply · escape cancel"
+                } else {
+                    "←→ adjust · ↑↓ navigate · enter apply · escape cancel"
+                },
             ),
             Mode::Thinking => (
                 "Thinking Level",
@@ -540,22 +929,44 @@ impl Modal {
         ];
         let cursor = (view.cursor.0.saturating_add(2), 3);
         let items = self.items(state);
-        let limit = usize::from(height.saturating_sub(10)).clamp(1, VISIBLE_ITEMS);
+        let chrome = if panel.is_some() {
+            PANEL_CHROME_ROWS
+        } else {
+            10
+        };
+        let limit = usize::from(height.saturating_sub(chrome)).clamp(1, VISIBLE_ITEMS);
         let total = items.len();
         let selected = self.selected.min(total.saturating_sub(1));
+        // The panel marks only the model its rows apply to, which may be
+        // hidden by the search.
+        let marked = match panel {
+            Some(panel) => panel.target(state).and_then(|target| {
+                items
+                    .iter()
+                    .position(|item| model_id(item) == Some(&target.id))
+            }),
+            None => Some(selected),
+        };
+        let list_focused = panel.is_none_or(|panel| panel.focus == Focus::List);
         let start = selected
             .saturating_sub(limit / 2)
             .min(total.saturating_sub(limit));
         for (index, item) in items.iter().enumerate().skip(start).take(limit) {
-            let select = if selected == index { "→ " } else { "  " };
+            // While a panel row has focus, a quieter marker keeps the model
+            // that row applies to identifiable without color.
+            let select = match (marked == Some(index), list_focused) {
+                (true, true) => Span::styled("→ ", accent),
+                (true, false) => Span::styled("› ", muted),
+                _ => Span::raw("  "),
+            };
             let mark = if item.marked { "✓ " } else { "  " };
             let mark = Span::styled(mark, accent);
             rows.push(Line::from(vec![
-                Span::styled(select, accent),
+                select,
                 mark,
                 Span::styled(
                     safe_text(&item.label),
-                    if selected == index {
+                    if marked == Some(index) {
                         accent
                     } else {
                         role("text")
@@ -577,10 +988,298 @@ impl Modal {
                 muted,
             ));
         }
+        if let Some(panel) = panel {
+            rows.push(Line::raw(""));
+            self.panel_rows(panel, state, width, &mut rows);
+        }
         rows.push(Line::raw(""));
         rows.push(Line::styled(format!(" {hint}"), muted));
         (rows, cursor)
     }
+
+    fn panel_rows(
+        &self,
+        panel: &Panel,
+        state: &ChatModelState,
+        width: u16,
+        rows: &mut Vec<Line<'static>>,
+    ) {
+        let muted = role("muted");
+        let accent = role("accent");
+        let selected_style = accent.add_modifier(Modifier::BOLD);
+        let width = usize::from(width);
+        let cursor =
+            |focus: Focus| Span::styled(if panel.focus == focus { "→ " } else { "  " }, accent);
+        let label = |text: &'static str, focus: Focus| {
+            Span::styled(
+                format!("{text:<9}"),
+                if panel.focus == focus {
+                    accent
+                } else {
+                    role("text")
+                },
+            )
+        };
+        let model = panel.target(state);
+        let mut effort = vec![cursor(Focus::Effort), label("Effort", Focus::Effort)];
+        match model.and_then(|model| panel.effort_for(state, model).map(|level| (model, level))) {
+            Some((model, chosen)) => {
+                for (index, level) in model.thinking_levels.iter().enumerate() {
+                    if index > 0 {
+                        effort.push(Span::styled(" · ", muted));
+                    }
+                    effort.push(if *level == chosen {
+                        Span::styled(format!("●{}", level.as_str()), selected_style)
+                    } else {
+                        Span::styled(level.as_str().to_owned(), muted)
+                    });
+                }
+            }
+            None => effort.push(Span::styled("not supported by this model", muted)),
+        }
+        rows.push(Line::from(effort));
+        if Panel::has_context(state) {
+            let mut slider = vec![cursor(Focus::Context), label("Context", Focus::Context)];
+            slider.extend(context_slider(
+                state,
+                panel.context,
+                width.saturating_sub(11),
+            ));
+            rows.push(Line::from(slider));
+        }
+        rows.push(Line::raw(""));
+        let detail = match panel.focus {
+            Focus::List => model.map(|model| {
+                format!(
+                    "Model Name: {}. Enter applies the model, effort and context together.",
+                    model.name
+                )
+            }),
+            Focus::Effort => model.map(|model| {
+                format!(
+                    "Reasoning effort for {}. Shift+Tab cycles it in the chat.",
+                    model.id
+                )
+            }),
+            Focus::Context => Some(
+                "Home selects max, which follows the effective ceiling. Lower ceilings compact this chat sooner."
+                    .into(),
+            ),
+        };
+        let mut notes: Vec<String> = detail.into_iter().collect();
+        if Panel::has_context(state) {
+            let mut note = format!(
+                "Effective ceiling {} tokens ({}).",
+                grouped(state.context_limit),
+                state.context_reason
+            );
+            if !state.context_hint.is_empty() {
+                note.push(' ');
+                note.push_str(&state.context_hint);
+            }
+            notes.push(note);
+        }
+        for note in notes {
+            for line in wrap(&safe_text(&note), width.saturating_sub(4).max(16)) {
+                rows.push(Line::styled(format!("  {line}"), muted));
+            }
+        }
+    }
+}
+
+fn page(selected: usize, count: usize, up: bool) -> usize {
+    if up {
+        selected.saturating_sub(VISIBLE_ITEMS)
+    } else {
+        (selected + VISIBLE_ITEMS).min(count - 1)
+    }
+}
+
+/// Tick labels joined by rules, the chosen one marked. Narrow terminals show
+/// a window around the choice with ellipses.
+fn context_slider(state: &ChatModelState, chosen: usize, width: usize) -> Vec<Span<'static>> {
+    let muted = role("muted");
+    let selected = role("accent").add_modifier(Modifier::BOLD);
+    let last = state.context_choices.len().saturating_sub(1);
+    let labels: Vec<String> = state
+        .context_choices
+        .iter()
+        .enumerate()
+        .map(|(index, tokens)| {
+            let mark = if index == chosen { "●" } else { "" };
+            let max = if index == last { " (max)" } else { "" };
+            format!("{mark}{}{max}", format_tokens(*tokens))
+        })
+        .collect();
+    let fits = |start: usize, end: usize| {
+        let ticks: usize = labels[start..=end].iter().map(|label| label.width()).sum();
+        let rules = (end - start) * 3;
+        let ellipses = usize::from(start > 0) * 4 + usize::from(end < last) * 4;
+        ticks + rules + ellipses <= width
+    };
+    let chosen = chosen.min(last);
+    let (mut start, mut end) = (chosen, chosen);
+    loop {
+        let grown = if end < last && fits(start, end + 1) {
+            end += 1;
+            true
+        } else {
+            false
+        };
+        let grown = if start > 0 && fits(start - 1, end) {
+            start -= 1;
+            true
+        } else {
+            grown
+        };
+        if !grown {
+            break;
+        }
+    }
+    let mut spans = Vec::new();
+    if start > 0 {
+        spans.push(Span::styled("… ─ ", muted));
+    }
+    for (index, label) in labels.iter().enumerate().take(end + 1).skip(start) {
+        if index > start {
+            spans.push(Span::styled(" ─ ", muted));
+        }
+        spans.push(if index == chosen {
+            Span::styled(label.clone(), selected)
+        } else {
+            Span::styled(label.clone(), muted)
+        });
+    }
+    if end < last {
+        spans.push(Span::styled(" ─ …", muted));
+    }
+    spans
+}
+
+fn grouped(value: u64) -> String {
+    let digits = value.to_string();
+    let mut text = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            text.push(',');
+        }
+        text.push(digit);
+    }
+    text
+}
+
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        if !line.is_empty() && line.width() + 1 + word.width() > width {
+            lines.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+/// "66k" or "max (1.0M)" for status lines, in the footer's token format.
+fn context_summary(state: &ChatModelState) -> String {
+    let tokens = format_tokens(state.display.context_tokens);
+    if state.preferences.context_tokens.is_none() {
+        format!("max ({tokens})")
+    } else {
+        tokens
+    }
+}
+
+/// The slider position for the saved request; max (automatic) is the last tick.
+fn current_context_index(state: &ChatModelState) -> usize {
+    let choices = &state.context_choices;
+    let last = choices.len().saturating_sub(1);
+    match state.preferences.context_tokens {
+        None => last,
+        Some(_) => {
+            let effective = state.display.context_tokens;
+            choices
+                .iter()
+                .rposition(|tokens| *tokens <= effective)
+                .unwrap_or(0)
+        }
+    }
+}
+
+fn level_rank(level: ReasoningLevel) -> u8 {
+    match level {
+        ReasoningLevel::Off => 0,
+        ReasoningLevel::Low => 1,
+        ReasoningLevel::High => 2,
+        ReasoningLevel::Xhigh => 3,
+    }
+}
+
+fn level_description(level: ReasoningLevel) -> &'static str {
+    match level {
+        ReasoningLevel::Off => "No reasoning",
+        ReasoningLevel::Low => "Light reasoning",
+        ReasoningLevel::High => "Deep reasoning",
+        ReasoningLevel::Xhigh => "Extra-high reasoning",
+    }
+}
+
+fn parse_level(text: &str) -> Option<ReasoningLevel> {
+    [
+        ReasoningLevel::Off,
+        ReasoningLevel::Low,
+        ReasoningLevel::High,
+        ReasoningLevel::Xhigh,
+    ]
+    .into_iter()
+    .find(|level| level.as_str() == text)
+}
+
+/// The requested level if the model offers it, else the strongest offered
+/// level below it, else the weakest offered level.
+fn clamp_level(level: ReasoningLevel, levels: &[ReasoningLevel]) -> Option<ReasoningLevel> {
+    if levels.contains(&level) {
+        return Some(level);
+    }
+    levels
+        .iter()
+        .copied()
+        .filter(|candidate| level_rank(*candidate) <= level_rank(level))
+        .max_by_key(|candidate| level_rank(*candidate))
+        .or_else(|| {
+            levels
+                .iter()
+                .copied()
+                .min_by_key(|candidate| level_rank(*candidate))
+        })
+}
+
+/// The level the daemon selects for `model` from the chat's saved
+/// preference and the daemon default, as in its own model selection.
+fn resolved_level(state: &ChatModelState, model: &ChatModel) -> Option<ReasoningLevel> {
+    let levels = &model.thinking_levels;
+    if model.id == state.display.model
+        && let Some(level) =
+            parse_level(&state.display.thinking).filter(|level| levels.contains(level))
+    {
+        return Some(level);
+    }
+    state
+        .preferences
+        .thinking
+        .filter(|level| levels.contains(level))
+        .or_else(|| {
+            state
+                .default_thinking
+                .filter(|level| levels.contains(level))
+        })
+        .or_else(|| levels.first().copied())
 }
 
 fn current_model(state: &ChatModelState) -> Option<&ChatModel> {

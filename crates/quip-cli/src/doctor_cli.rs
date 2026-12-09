@@ -1,6 +1,7 @@
 use quip_runtime::{
     AppliedSettings, Client, CredentialMode, ExecutionSettings, RuntimeError, RuntimePaths,
     Settings, SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore,
+    capacity::{CapacityTarget, grouped},
     engine::omlx::{OmlxError, provision},
     lifecycle_status,
     service::{
@@ -8,7 +9,7 @@ use quip_runtime::{
         SystemCommandRunner,
     },
 };
-use quip_types::{DaemonIdentity, ErrorCode, LifecycleStatus};
+use quip_types::{ClientAction, DaemonIdentity, ErrorCode, LifecycleStatus, ServerResult};
 use serde::Serialize;
 use std::{
     env,
@@ -112,7 +113,14 @@ pub(crate) async fn run(
         inspect_daemon(paths),
         inspect_service(paths, executable.clone())
     );
-    let identity = report_daemon(&mut report, daemon);
+    let live_context = daemon
+        .as_ref()
+        .ok()
+        .and_then(|daemon| daemon.as_ref()?.context_tokens);
+    let identity = report_daemon(
+        &mut report,
+        daemon.map(|daemon| daemon.map(|live| live.status)),
+    );
     let installed = report_service(&mut report, service);
     if cfg!(target_os = "linux") && installed {
         let home = env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
@@ -133,6 +141,7 @@ pub(crate) async fn run(
         &executable,
         identity.as_ref(),
         credential_mode,
+        live_context,
     );
 
     report.write(json, io::stdout().lock())?;
@@ -216,7 +225,14 @@ fn check_tools(report: &mut Report, executable: &Path) {
     }
 }
 
-async fn inspect_daemon(paths: &RuntimePaths) -> Result<Option<LifecycleStatus>, &'static str> {
+/// The running daemon's lifecycle status and, when it executes turns, the
+/// daemon-wide context ceiling it applied at startup.
+struct LiveDaemon {
+    status: LifecycleStatus,
+    context_tokens: Option<u64>,
+}
+
+async fn inspect_daemon(paths: &RuntimePaths) -> Result<Option<LiveDaemon>, &'static str> {
     tokio::time::timeout(Duration::from_secs(4), async {
         let mut client = match Client::connect(paths).await {
             Ok(client) => client,
@@ -234,7 +250,16 @@ async fn inspect_daemon(paths: &RuntimePaths) -> Result<Option<LifecycleStatus>,
         if status.identity.state_dir != paths.state || status.identity.config_dir != paths.config {
             return Err("The running daemon uses a different state or config directory.");
         }
-        Ok(Some(status))
+        let context_tokens = match client.request(ClientAction::GetDisplayProfile).await {
+            Ok(ServerResult::DisplayProfile(profile)) => {
+                profile.map(|profile| profile.context_tokens)
+            }
+            _ => None,
+        };
+        Ok(Some(LiveDaemon {
+            status,
+            context_tokens,
+        }))
     })
     .await
     .map_err(|_| "The daemon status request timed out.")?
@@ -411,6 +436,7 @@ fn check_settings(
     executable: &Path,
     identity: Option<&DaemonIdentity>,
     credential_mode: CredentialMode,
+    live_context: Option<u64>,
 ) {
     let store = match SettingsStore::open(&paths.config) {
         Ok(store) => store,
@@ -459,8 +485,49 @@ fn check_settings(
             executable,
             credential_mode,
         );
+        check_context(report, &snapshot.settings, paths, live_context);
         check_lightpanda(report, &snapshot.settings);
     }
+}
+
+/// Report the requested and effective context ceilings and why they differ.
+/// The daemon resolves its ceiling when it starts, so a running daemon can
+/// still use an older value than the saved settings and receipts produce.
+fn check_context(
+    report: &mut Report,
+    settings: &Settings,
+    paths: &RuntimePaths,
+    live_context: Option<u64>,
+) {
+    let Some(target) = CapacityTarget::for_settings(settings) else {
+        return;
+    };
+    let capacity = target.resolve(&paths.state);
+    let mut status = if capacity.ignored.is_some() {
+        Status::Notice
+    } else {
+        Status::Ok
+    };
+    let applies = if live_context == Some(capacity.limit) {
+        "the running daemon uses"
+    } else {
+        "the next daemon start uses"
+    };
+    let mut detail = format!(
+        "Requested {} tokens; {applies} an effective ceiling of {} tokens ({}).",
+        grouped(capacity.configured),
+        grouped(capacity.limit),
+        capacity.cause()
+    );
+    if let Some(live) = live_context.filter(|live| *live != capacity.limit) {
+        status = Status::Notice;
+        detail.push_str(&format!(
+            " The running daemon uses {} tokens; it reads settings and capacity receipts when it starts.",
+            grouped(live)
+        ));
+    }
+    detail.push_str(" Chats can choose a lower ceiling in /model.");
+    report.record("context", status, detail);
 }
 
 fn check_lightpanda(report: &mut Report, settings: &Settings) {

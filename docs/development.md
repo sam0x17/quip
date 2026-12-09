@@ -181,6 +181,22 @@ configuration for an external endpoint. `quip doctor --json` emits the same
 report for scripts. Failed checks exit with status 1. Notices such as a fresh
 configuration or a stopped daemon exit with status 0 when all other checks pass.
 
+The doctor's `context` check reports the context ceiling requested by the
+saved backend settings, the effective ceiling, and why they differ. The
+effective ceiling is the smallest of the model limit, the backend's launch
+limit, and a capacity measurement for this host. Without a measurement, the
+configured limit applies. Measurements are receipts in the private state
+directory under `capacity/`, one per backend and model. Each records the
+largest stable context, its date, and the profile it applies to: a digest
+of the platform, memory, processor and GPU models, the backend release, the
+model weights, the instance count and PLE offload. The daemon ignores a
+receipt for a different host or profile, or one below the 16,384-token
+minimum, and the doctor reports a notice. The daemon reads settings and
+receipts when it starts. When the running daemon uses a different ceiling,
+the doctor reports a notice with both values. Quip does not run capacity
+measurements yet; until a probe writes a receipt, the configured limit is
+unmeasured.
+
 `quip start`, `quip stop`, and `quip restart` use the same service controls as
 their `quip daemon` counterparts. Stop and restart refuse while work is active.
 Use `--force` to record a pause and wait for owned work to wind down. Restart
@@ -536,7 +552,7 @@ installed version and source revision with a link to the commit history.
 `/pi-settings` opens the same appearance settings as `/appearance`.
 
 `/hotkeys` and `/help` show the keyboard shortcuts in the transcript.
-Available commands also include `/settings`, `/goal`, `/tree`,
+Available commands also include `/settings`, `/model`, `/effort`, `/goal`, `/tree`,
 `/fork`, `/clone`, `/new`, `/delete`,
 `/resume [ID]`, `/pause`, `/run-resume`, `/session`, `/older`, `/latest`, and
 `/quit`. `/run-resume` retries an unfinished turn after its blockers are resolved.
@@ -548,6 +564,40 @@ chat keeps pending input across terminal closure and daemon restart.
 An ephemeral chat keeps it in memory for the lifetime of the chat.
 Use `/run-resume` to continue a paused or interrupted turn.
 
+`/model` opens one panel for the chat's model, reasoning effort and context
+ceiling. Type to search the model list. When the chat has a saved model scope,
+Tab switches between scoped and all models. Down past the last model, or Tab
+without a scope, reaches the **Effort** row and then the **Context** slider.
+The effort row lists the levels of the highlighted model. Left and Right
+change the focused row, and Home on the slider selects max. Enter saves the
+rows you changed together as one change. An effort row you did not change
+saves no level, so after a model switch the daemon picks the level as it does
+for Ctrl+P. Esc closes the panel without saving. If another client saves
+first, the panel stays open with the refreshed values. Rows you did not
+change, including the model, follow the other client's save, and Enter
+applies only your changes. `/model ID` switches directly when the ID matches
+one model. `/effort` opens the same panel on the effort row, and
+`/effort LEVEL` sets the level directly. `/thinking` keeps Pi's thinking
+selector. Ctrl+P and Shift+Tab still cycle models and levels.
+
+Each chat uses the daemon's effective context ceiling unless you choose a
+smaller one. The slider offers powers of two up to the ceiling, labeled in the
+footer's token format (66k for 65,536). It starts at 16,384 tokens or at the
+smallest size whose compaction trigger holds the base and custom prompts, the
+native and coordinated-agent tool schemas, and the output reserve. Project
+instructions, skills, browser and MCP tools add to that cost per chat. When a
+chosen ceiling cannot hold them, the turn stops before calling the model, and
+`/compact` fails before summarizing. Both name the smallest ceiling that fits.
+Choose it in `/model`, then use `/run-resume`. The last position, max, follows
+the daemon ceiling when it changes. A smaller ceiling starts automatic
+compaction sooner in that chat and also bounds `/compact`. If the daemon's
+ceiling later falls below a saved choice, the chat uses the ceiling until it
+rises again. The footer shows the chat's ceiling. `/session` adds the
+effective daemon ceiling and why it has that value. The panel says what would
+raise the daemon ceiling: a larger `context_tokens` in the backend settings, a
+new capacity measurement, or nothing when it is the model's own limit. The
+daemon applies either change when it restarts.
+
 Use `/compact [INSTRUCTIONS]` in an idle chat to summarize older context
 while keeping recent messages and the original transcript. Optional
 instructions guide the summary. Press Esc during compaction to cancel.
@@ -556,7 +606,7 @@ Use `--tui-mode=regular` to keep the chat on the main terminal screen.
 The resume picker opens on that screen
 before entering the default fullscreen chat. `quip resume` opens the All view
 when another project has a running or waiting chat. Use Tab to switch scopes.
-Model switching and in-chat MCP server controls are in development.
+In-chat MCP server controls are in development.
 
 ### Print, piped input, and JSONL
 
