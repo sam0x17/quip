@@ -23,15 +23,8 @@ pub(super) const DELEGATED_WORKING: &str = "A delegated agent in this chat is st
 pub(super) const CANCELLED: &str = "Delete cancelled.";
 const ACTIVE: &str = "Cannot delete the currently active session";
 
-/// The chat's name for confirmations and notices.
-pub(super) fn chat_label(session: &Session) -> String {
-    let name = safe_text(session.name.trim());
-    if name.is_empty() {
-        "Untitled chat".into()
-    } else {
-        name
-    }
-}
+/// Columns of a first prompt that stand in for a missing chat name.
+const PROMPT_LABEL: usize = 40;
 
 /// Only `y` or `Y` with no modifier other than Shift confirms.
 fn confirms(key: &KeyEvent) -> bool {
@@ -40,6 +33,36 @@ fn confirms(key: &KeyEvent) -> bool {
 }
 
 impl App {
+    /// The chat's name for confirmations and notices. An unnamed chat goes by
+    /// its first prompt, as its picker row does.
+    pub(super) fn chat_label(&self, session: &Session) -> String {
+        let name = safe_text(session.name.trim());
+        if !name.is_empty() {
+            return name;
+        }
+        let attached = self
+            .session
+            .as_ref()
+            .is_some_and(|current| current.id == session.id);
+        let prompt = self
+            .rows
+            .iter()
+            .find(|row| row.session.id == session.id)
+            .and_then(|row| row.first_prompt.as_deref())
+            .or_else(|| attached.then(|| self.transcript.first_prompt()).flatten())
+            .map(|prompt| {
+                safe_text(prompt)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .filter(|prompt| !prompt.is_empty());
+        match prompt {
+            Some(prompt) => truncate(&prompt, PROMPT_LABEL, "…"),
+            None => "Untitled chat".into(),
+        }
+    }
+
     pub(super) fn open_delete_dialog(&mut self, argument: &str) -> bool {
         if !argument.is_empty() {
             self.status =
@@ -196,7 +219,7 @@ impl App {
             Line::raw(""),
             Line::from(vec![
                 Span::styled(" Name  ", muted),
-                Span::raw(chat_label(target)),
+                Span::raw(self.chat_label(target)),
             ]),
             Line::from(vec![
                 Span::styled(" ID    ", muted),
@@ -224,6 +247,7 @@ impl App {
     /// keys and no name; Quip names the chat, so only the name shortens to
     /// fit, and the keys keep their own row.
     pub(super) fn picker_delete_hint(
+        &self,
         session: &Session,
         ephemeral: bool,
         width: usize,
@@ -234,7 +258,7 @@ impl App {
             ("Delete chat ", "?")
         };
         let room = width.saturating_sub(before.width() + after.width());
-        let label = truncate(&chat_label(session), room.max(1), "…");
+        let label = truncate(&self.chat_label(session), room.max(1), "…");
         let question = truncate(&format!("{before}{label}{after}"), width, "…");
         let (key, text) = (role("dim"), role("muted"));
         [

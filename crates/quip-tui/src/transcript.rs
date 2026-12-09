@@ -285,6 +285,20 @@ impl Transcript {
         self.entries.is_empty()
     }
 
+    /// The first prompt's text, when the window starts where the chat does.
+    pub(crate) fn first_prompt(&self) -> Option<&str> {
+        if self.earlier_history {
+            return None;
+        }
+        self.entries
+            .iter()
+            .find(|entry| matches!(entry.kind, EntryKind::User))?
+            .sections
+            .iter()
+            .map(|section| section.body.as_str())
+            .find(|body| !body.trim().is_empty())
+    }
+
     pub(crate) fn contains_node(&self, id: NodeId) -> bool {
         self.entries.iter().any(|entry| entry.id == id)
     }

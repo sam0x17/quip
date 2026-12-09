@@ -929,7 +929,7 @@ impl App {
                 self.finish_picker_rename();
             }
             Update::Deleted(session) => {
-                let notice = format!("Deleted chat {}.", delete::chat_label(&session));
+                let notice = format!("Deleted chat {}.", self.chat_label(&session));
                 self.forget_deleted_chat(&session, &notice);
             }
             Update::Branch(branch) => self.branch = Some(branch),

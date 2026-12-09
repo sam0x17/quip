@@ -687,8 +687,7 @@ impl App {
         let deleting = self.picker_delete.as_ref().map(|(session, _)| session.id);
         let (first_hint, second_hint) = if let Some((session, ephemeral)) = &self.picker_delete {
             // Pi's confirmation header, with Quip's default-No keys.
-            let [question, keys] =
-                Self::picker_delete_hint(session, *ephemeral, usize::from(width));
+            let [question, keys] = self.picker_delete_hint(session, *ephemeral, usize::from(width));
             (question, clip_line(keys, usize::from(width)))
         } else {
             (

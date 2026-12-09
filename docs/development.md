@@ -783,7 +783,8 @@ for the selected row in the header, with the keys on the row below so a long
 name cannot hide them. The picker refuses the attached chat, delegated agent
 rows, and rows that are still working. A picker delete removes the row and
 keeps the search text, scope, and nearest selection. After `/delete`, Quip
-returns to the picker and shows `Deleted chat NAME.` If another client deletes
+returns to the picker and shows `Deleted chat NAME.` An unnamed chat goes by
+its first prompt, as its picker row does. If another client deletes
 the attached chat, Quip returns to the picker too and closes any search,
 settings, or import question that was open over it.
 

@@ -708,7 +708,7 @@ fn an_ephemeral_picker_row_warns_that_it_cannot_be_restored() {
     // A long name shortens; the warning and the keys stay whole.
     let mut long = scratch.clone();
     long.name = "Refactor the session transfer importer and its staging cleanup paths".into();
-    let [question, keys] = App::picker_delete_hint(&long, true, 80);
+    let [question, keys] = app.picker_delete_hint(&long, true, 80);
     let question: String = question.spans.iter().map(|span| &*span.content).collect();
     assert_eq!(
         question,
@@ -788,4 +788,55 @@ fn a_failed_picker_reload_or_attach_drops_the_delete_notice() {
     assert!(app.picker_notice.is_none());
     app.update(Update::Picker(Vec::new()));
     assert!(app.status.starts_with("Search chats."), "{}", app.status);
+}
+
+#[test]
+fn an_unnamed_chat_is_named_by_its_first_prompt() {
+    let (tx, mut rx) = mpsc::channel(4);
+    let mut app = attached();
+    let current = app.session.clone().unwrap();
+    let unnamed = other_chat(&app, "");
+    let mut unnamed_row = row(unnamed.clone());
+    unnamed_row.first_prompt =
+        Some("first   chat\nprompt that runs on past the forty column label".into());
+    app.update(Update::Picker(vec![row(current), unnamed_row]));
+    app.picker_all = true;
+    app.selected = app
+        .filtered_rows()
+        .iter()
+        .position(|row| row.session.id == unnamed.id)
+        .unwrap();
+    app.key(key(KeyCode::Char('d'), KeyModifiers::CONTROL), &tx);
+    let label = "first chat prompt that runs on past the…";
+    let text = screen(&mut app, 100, 30);
+    assert!(text.contains(&format!("Delete chat {label}?\n")), "{text}");
+    app.key(key(KeyCode::Char('y'), KeyModifiers::NONE), &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::Delete { .. })));
+    let mut deleted = unnamed;
+    deleted.archived = true;
+    app.update(Update::Deleted(deleted));
+    assert_eq!(app.status, format!("Deleted chat {label}."));
+
+    // The attached chat's dialog uses its first prompt from the transcript.
+    let mut app = attached();
+    let mut session = app.session.clone().unwrap();
+    session.name.clear();
+    let branch = app.branch.clone().unwrap();
+    app.update(Update::Attached {
+        ephemeral: false,
+        session: Box::new(session.clone()),
+        branch: branch.clone(),
+        nodes: vec![ConversationNode {
+            id: NodeId::new(),
+            session_id: session.id,
+            branch_id: branch.id,
+            parent: None,
+            payload: NodePayload::Message(Message::text(Role::User, "Plan the release")),
+            created_at: 1,
+        }],
+        run: None,
+    });
+    open(&mut app, &tx);
+    let text = screen(&mut app, 100, 30);
+    assert!(text.contains("Name  Plan the release"), "{text}");
 }
