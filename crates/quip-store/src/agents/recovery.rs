@@ -1,10 +1,15 @@
-//! Repair coordinated calls whose journaled effects committed before their tool results.
+//! Settle coordinated calls that were in flight when the daemon stopped. A
+//! call's effect and its receipt commit in one transaction, so the receipt
+//! says whether it applied.
 
 use super::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 const RECOVERED_DETAILS_BYTES: usize = 32 * 1024;
+
+const NOT_APPLIED: &str =
+    "Not applied: Quip stopped before this call committed. Repeat it if it is still needed.";
 
 pub(crate) fn recover_known_tools(c: &Connection, run: &Run, now: TimestampMs) -> Result<()> {
     if !schema_available(c)? {
@@ -47,18 +52,17 @@ fn known_outcome(
         ));
     }
     if invocation.name == "agent_wait" {
-        return Ok(
-            turns::recover_registered_wait(c, run, invocation)?.map(|wait| {
-                let mut details = json!({"waiting": true, "dependency": wait});
-                let content = vec![ContentBlock::text(details.to_string())];
-                details["agent_wait_registered"] = Value::Bool(true);
-                ToolOutcome {
-                    content,
-                    is_error: false,
-                    structured_content: details,
-                }
-            }),
-        );
+        let Some(wait) = turns::recover_registered_wait(c, run, invocation)? else {
+            return Ok(Some(not_applied()));
+        };
+        let mut details = json!({"waiting": true, "dependency": wait});
+        let content = vec![ContentBlock::text(details.to_string())];
+        details["agent_wait_registered"] = Value::Bool(true);
+        return Ok(Some(ToolOutcome {
+            content,
+            is_error: false,
+            structured_content: details,
+        }));
     }
 
     let id = CommandId(invocation.id.0);
@@ -70,7 +74,7 @@ fn known_outcome(
         )
         .optional()?;
     let Some((saved_hash, encoded)) = row else {
-        return Ok(None);
+        return Ok(changed_nothing(invocation).then(not_applied));
     };
     check_record(&encoded)?;
     let receipt: AgentOutcome = serde_json::from_str(&encoded)?;
@@ -105,6 +109,27 @@ fn known_outcome(
         is_error: false,
         structured_content: details,
     }))
+}
+
+/// Without a receipt the command never committed. A worktree spawn may still
+/// have created its checkout before registering, so it stays unknown; so does
+/// a spawn that left its workspace to the settings at the time.
+fn changed_nothing(invocation: &ToolInvocation) -> bool {
+    invocation.name != "agent_spawn"
+        || arguments::<AgentSpawnArgs>(invocation).is_none_or(|args| {
+            matches!(
+                args.workspace,
+                Some(AgentWorkspaceChoice::Research | AgentWorkspaceChoice::Shared)
+            )
+        })
+}
+
+fn not_applied() -> ToolOutcome {
+    ToolOutcome {
+        content: vec![ContentBlock::text(NOT_APPLIED)],
+        is_error: true,
+        structured_content: Value::Null,
+    }
 }
 
 fn original_command(

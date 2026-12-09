@@ -308,10 +308,13 @@ fn tools_paginate_within_the_run_without_filtering_states() {
         expected[1..]
     );
 
+    // Pausing fences the started read-only call; it has no effect to
+    // reconcile, so it settles as interrupted instead of unknown.
     set_state(&mut store, &run, RunState::Paused);
     let paused_tools = store.list_run_tools(run.id, None, 100).unwrap();
     assert_eq!(paused_tools.len(), 3);
-    assert_eq!(paused_tools[2].state, ToolState::OutcomeUnknown);
+    assert_eq!(paused_tools[2].state, ToolState::Settled);
+    assert!(paused_tools[2].outcome.as_ref().unwrap().is_error);
 }
 
 #[test]

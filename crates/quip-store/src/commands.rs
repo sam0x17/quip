@@ -1130,6 +1130,9 @@ pub(super) fn session_has_unknown(c: &Connection, id: SessionId) -> Result<bool>
         |r| r.get(0),
     )?)
 }
+/// Fence the run's started tools. A read-only tool has no effect to reconcile,
+/// so it settles as interrupted; any other tool's outcome is unknown.
+/// Returns whether any tool was started.
 pub(super) fn mark_started_unknown(c: &Connection, run: &Run, now: TimestampMs) -> Result<bool> {
     let mut stmt =
         c.prepare("SELECT id FROM tools WHERE run_id = ?1 AND state = 'started' ORDER BY id")?;
@@ -1142,9 +1145,21 @@ pub(super) fn mark_started_unknown(c: &Connection, run: &Run, now: TimestampMs) 
             .parse()
             .map_err(|_| StoreError::Corrupt("invalid tool invocation ID".into()))?;
         let mut tool = tool(c, id)?;
-        tool.state = ToolState::OutcomeUnknown;
+        if tool.effect == EffectKind::ReadOnly {
+            tool.state = ToolState::Settled;
+            tool.outcome = Some(ToolOutcome {
+                content: vec![ContentBlock::text(INTERRUPTED_READ_ONLY)],
+                is_error: true,
+                structured_content: serde_json::Value::Null,
+            });
+        } else {
+            tool.state = ToolState::OutcomeUnknown;
+        }
         put_tool(c, &tool)?;
         emit(c, tool.session_id, Event::ToolChanged(tool), now)?;
     }
     Ok(changed)
 }
+
+const INTERRUPTED_READ_ONLY: &str =
+    "Interrupted before it finished. It has no side effects; run it again if needed.";

@@ -735,10 +735,13 @@ continues. Examples are `Not sent: Builder has 256 unread messages (limit 256).
 journal fails for any other reason, the daemon looks up the receipt. If there
 is one, the call's result comes from it; if not, the result is `Not sent:
 <error>. Nothing was changed.` A call that a stopped turn never dispatched
-settles as `Not run: the turn was stopped before this call ran.` Two cases can
-still need reconciliation: a worktree child whose checkout exists but whose
-registration did not commit, and a `git_integrate` or `git_worktree` call whose
-Git command may have run.
+settles as `Not run: the turn was stopped before this call ran.` After a
+restart, a call that was in flight gets its result from its receipt, or settles
+as `Not applied` when it has none. Two cases can still need reconciliation: a
+worktree child whose checkout may exist but whose registration did not commit
+(after a restart this includes a spawn that left its workspace to the
+settings), and a `git_integrate` or `git_worktree` call whose Git command may
+have run.
 
 ### Terminal controls
 
@@ -818,8 +821,9 @@ of showing a restore command. The daemon archives the root chat together with
 its delegated agent chats. It refuses while any of them is running or waiting
 for inference, runs a `!` shell command, or compacts or summarizes a branch.
 Paused, blocked, and interrupted runs are cancelled in the same transaction:
-the run epoch advances and started tools become `outcome_unknown`, so they are
-never replayed. Unfinished agents and goals are cancelled and journaled. An
+the run epoch advances and started tools with side effects become
+`outcome_unknown`, so they are never replayed; started read-only tools settle
+as interrupted. Unfinished agents and goals are cancelled and journaled. An
 archived chat leaves the picker and `quip session list`, rejects new commands,
 and cannot be attached until it is restored. It also starts no extension
 processes; one that was already open exits after its idle timeout. Restoring
@@ -960,7 +964,12 @@ MCP servers control their own storage.
 After a daemon crash, use `quip run uncertain-effects` to list the run and
 invocation IDs of tools with an unknown outcome. Check the external effect,
 then run `quip run reconcile-effect RUN_ID TOOL_ID succeeded` or use `failed`.
-Quip records the outcome without running the tool again.
+Quip records the outcome without running the tool again. Restart recovery
+settles what it can know. A read-only tool that was running settles as
+`Interrupted before it finished. It has no side effects; run it again if
+needed.` An agent coordination call with a receipt gets its committed result.
+One without a receipt settles as `Not applied: Quip stopped before this call
+committed. Repeat it if it is still needed.` Neither blocks the chat.
 
 ### Session and run inspection
 

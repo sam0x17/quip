@@ -1611,3 +1611,164 @@ fn mail_to_a_cancelled_agent_is_refused_with_text() {
         "{error:?}"
     );
 }
+
+const NOT_APPLIED: &str =
+    "Not applied: Quip stopped before this call committed. Repeat it if it is still needed.";
+
+fn settled_error(fixture: &Fixture, id: ToolInvocationId) -> String {
+    let tool = fixture.store.get_tool(id).unwrap();
+    assert_eq!(tool.state, ToolState::Settled, "{}", tool.name);
+    let outcome = tool.outcome.unwrap();
+    assert!(outcome.is_error, "{}", tool.name);
+    let [ContentBlock::Text { text }] = &outcome.content[..] else {
+        panic!("expected one text block: {outcome:?}");
+    };
+    text.clone()
+}
+
+#[test]
+fn coordination_call_without_receipt_is_settled_not_applied() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let child = fixture.spawn(root);
+    let lease = fixture.run(root, fixture.branch);
+    // Each call started, but the daemon stopped before its command committed.
+    let calls = [
+        (
+            "agent_send",
+            serde_json::json!({"recipient": child.id, "kind": "update", "body": "Use fixture A."}),
+        ),
+        (
+            "agent_follow_up",
+            serde_json::json!({"agent_id": child.id, "objective": "Check fixture B."}),
+        ),
+        ("agent_interrupt", serde_json::json!({"agent_id": child.id})),
+        (
+            "agent_wait",
+            serde_json::to_value(AgentWait::Child { agent_id: child.id }).unwrap(),
+        ),
+        (
+            "agent_spawn",
+            serde_json::json!({"objective": "Read the fixture.", "workspace": "research"}),
+        ),
+        (
+            "agent_spawn",
+            serde_json::json!({"objective": "Edit in place.", "workspace": "shared"}),
+        ),
+    ]
+    .map(|(name, arguments)| tool_call(&mut fixture, lease, name, arguments, EffectKind::Mutating));
+
+    fixture.reopen();
+    let recovered = fixture.store.recover_interrupted(13).unwrap();
+    assert_eq!(recovered[0].state, RunState::Interrupted);
+    for id in calls {
+        assert_eq!(settled_error(&fixture, id), NOT_APPLIED);
+    }
+    assert!(
+        !fixture
+            .store
+            .session_has_unknown_tool_effects(root)
+            .unwrap()
+    );
+    assert_eq!(fixture.store.mailbox_cursor(child.id).unwrap().accepted, 0);
+    assert_eq!(
+        fixture.store.get_agent(child.id).unwrap().state,
+        AgentState::Pending
+    );
+    assert_eq!(fixture.store.list_agents(root, None, 10).unwrap().len(), 1);
+    assert_eq!(fixture.store.agent_wait(root).unwrap(), None);
+}
+
+#[test]
+fn worktree_spawn_without_receipt_stays_unknown() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    fixture.spawn(root);
+    let lease = fixture.run(root, fixture.branch);
+    // The checkout may exist on disk although registration never committed,
+    // and a spawn without a workspace may have defaulted to a worktree.
+    let calls = [
+        serde_json::json!({"objective": "Edit in isolation.", "workspace": "worktree"}),
+        serde_json::json!({"objective": "Use the default workspace."}),
+    ]
+    .map(|arguments| {
+        tool_call(
+            &mut fixture,
+            lease,
+            "agent_spawn",
+            arguments,
+            EffectKind::Mutating,
+        )
+    });
+
+    fixture.reopen();
+    let recovered = fixture.store.recover_interrupted(13).unwrap();
+    assert_eq!(recovered[0].state, RunState::Blocked);
+    for id in calls {
+        let tool = fixture.store.get_tool(id).unwrap();
+        assert_eq!(tool.state, ToolState::OutcomeUnknown);
+        assert_eq!(tool.outcome, None);
+    }
+}
+
+#[test]
+fn interrupted_read_only_tool_is_settled_not_unknown() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let lease = fixture.run(root, fixture.branch);
+    let read = tool_call(
+        &mut fixture,
+        lease,
+        "read",
+        serde_json::json!({"path": "fixture.txt"}),
+        EffectKind::ReadOnly,
+    );
+
+    fixture.reopen();
+    let recovered = fixture.store.recover_interrupted(13).unwrap();
+    assert_eq!(recovered[0].state, RunState::Interrupted);
+    assert!(recovered[0].epoch > lease.epoch);
+    assert_eq!(
+        settled_error(&fixture, read),
+        "Interrupted before it finished. It has no side effects; run it again if needed."
+    );
+    assert!(
+        !fixture
+            .store
+            .session_has_unknown_tool_effects(root)
+            .unwrap()
+    );
+
+    // A run stopped while a read runs settles it the same way.
+    let run = fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::ResumeRun {
+                run_id: lease.run_id,
+                expected_epoch: recovered[0].epoch,
+            }),
+            14,
+        )
+        .unwrap();
+    let CommandResult::Run(run) = run.result else {
+        panic!("expected resumed run");
+    };
+    let listing = tool_call(
+        &mut fixture,
+        run.lease(),
+        "ls",
+        serde_json::json!({}),
+        EffectKind::ReadOnly,
+    );
+    run_state(&mut fixture, run.lease(), RunState::Blocked);
+    assert_eq!(
+        settled_error(&fixture, listing),
+        "Interrupted before it finished. It has no side effects; run it again if needed."
+    );
+    assert!(
+        !fixture
+            .store
+            .session_has_unknown_tool_effects(root)
+            .unwrap()
+    );
+}
