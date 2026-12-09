@@ -347,6 +347,24 @@ fn a_deleted_chat_leaves_no_state_and_its_notice_survives_the_picker() {
 }
 
 #[test]
+fn a_deleted_chat_closes_transcript_search_so_the_picker_gets_keys() {
+    let (tx, _rx) = mpsc::channel(4);
+    let mut app = attached();
+    app.fullscreen = true;
+    let search = KeyModifiers::CONTROL.union(KeyModifiers::SHIFT);
+    app.key(key(KeyCode::Char('f'), search), &tx);
+    assert!(app.search.is_some());
+    let mut session = app.session.clone().unwrap();
+    session.archived = true;
+    session.metadata_revision += 1;
+    app.update(Update::Session(session));
+    assert!(app.search.is_none());
+    app.update(Update::Picker(Vec::new()));
+    app.key(key(KeyCode::Char('q'), KeyModifiers::NONE), &tx);
+    assert_eq!(app.editor.text(), "q");
+}
+
+#[test]
 fn another_client_deleting_the_chat_returns_to_the_picker() {
     let mut app = attached();
     let mut session = app.session.clone().unwrap();
