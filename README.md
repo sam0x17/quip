@@ -2,7 +2,7 @@
 
 A local coding agent written in Rust, with a Pi-inspired terminal interface and daemon-owned sessions.
 
-The daemon runs chats and goals after you close the terminal. Quip includes file, search and shell tools, a per-chat Lightpanda browser, configurable MCP servers, automatic context compaction, and on-demand loading of installed Codex and Claude skills.
+The daemon runs chats and goals after you close the terminal. Quip includes file, search and shell tools, a per-chat Lightpanda browser, configurable MCP servers, native Rust extensions, automatic context compaction, and on-demand loading of installed Codex and Claude skills.
 
 ## Run on a Mac
 
@@ -43,6 +43,8 @@ Attach files at launch with `quip "@notes for review.md" @screenshot.png "Compar
 Inside a chat, use `/rename`, `/tree`, `/fork`, and `/clone` to manage its history. Use `/goal` to start or inspect ongoing work and `/agents` to see delegated tasks or send a reply. Coding agents use separate Git worktrees by default. While a turn runs, Enter steers after its current tool group, Alt+Enter queues a follow-up, and Alt+Up brings queued text back into the editor. Use Ctrl-X or `/copy` to copy the last assistant reply. Double Ctrl-C detaches the terminal. Type `/hotkeys` for the keyboard shortcuts.
 
 Open **Agent permissions and coordination** in `/settings` to change file, shell, browser, and subagent access for all chats. Saved permissions take effect on the next tool call. The same panel sets the maximum number of active children per agent (default 4), the maximum nesting depth (default 2), and the workspace for new subagents.
+
+Native extensions add model tools, slash commands, and transcript panels. Add one under `[extensions.NAME]` in `~/.quip/settings.toml`, then turn it on with `quip extension enable NAME`. [Native extensions](docs/development.md#native-extensions) explains the settings, and [hello-extension](examples/hello-extension) is a small example.
 
 Quip compacts context automatically as a chat fills up. In an idle chat, use `/compact` to summarize older messages now. You can tell it what to preserve, for example `/compact keep the failing tests and the attempted fixes`. The original messages and tool results stay in the transcript.
 
