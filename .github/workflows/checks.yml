@@ -70,6 +70,41 @@ jobs:
         run: cargo check -p quip-runtime --no-default-features --features client --all-targets --locked
       - name: Tools SDK-only check
         run: cargo check -p quip-tools --no-default-features --features sdk --all-targets --locked
+      - name: Tools check without the SDK
+        run: cargo check -p quip-tools --no-default-features --all-targets --locked
+      - name: Example extension SDK-only build and dependency boundary
+        run: |
+          cargo build -p quip-hello-extension --locked
+          python3 - <<'PY'
+          import subprocess
+
+          output = subprocess.check_output([
+              "cargo", "tree", "-p", "quip-hello-extension", "--edges", "normal",
+              "--prefix", "none", "--format", "{p} features=[{f}]", "--locked", "--color", "never",
+          ], text=True)
+          rows = output.splitlines()
+          if not rows or rows[0].split()[0] != "quip-hello-extension":
+              raise SystemExit("example extension dependency tree is missing its root")
+          forbidden = {
+              "quip-runtime", "quip-agent", "quip-store", "quip-models", "rmcp", "tokio",
+              "ignore", "globset", "regex", "libproc", "sysctl", "yaml-rust2",
+          }
+          tools_found = False
+          for row in rows:
+              package, separator, features = row.removesuffix(" (*)").rpartition(" features=[")
+              if not separator or not features.endswith("]") or not package.split():
+                  raise SystemExit(f"Unrecognized dependency row: {row!r}")
+              name = package.split()[0]
+              if name in forbidden:
+                  raise SystemExit(f"example extension includes forbidden dependency: {name}")
+              if name == "quip-tools":
+                  tools_found = True
+                  if features != "sdk]":
+                      raise SystemExit(f"example extension must enable only quip-tools/sdk: {row}")
+          if not tools_found:
+              raise SystemExit("example extension dependency tree is missing quip-tools")
+          print("quip-hello-extension: SDK-only dependency boundary passed")
+          PY
       - name: TUI isolated build and dependency boundary
         run: |
           cargo build -p quip-tui --all-targets --locked

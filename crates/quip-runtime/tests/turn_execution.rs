@@ -28,6 +28,8 @@ mod agents;
 mod browser;
 #[path = "turn_execution/chat_models.rs"]
 mod chat_models;
+#[path = "turn_execution/extensions.rs"]
+mod extensions;
 #[path = "turn_execution/goals.rs"]
 mod goals;
 #[path = "turn_execution/live.rs"]
