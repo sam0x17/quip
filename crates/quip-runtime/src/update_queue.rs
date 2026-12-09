@@ -240,7 +240,11 @@ impl UpdateQueue {
 
     fn write(&self, before: Option<&[u8]>, latest: Approval, pending: bool) -> Result<()> {
         let record = Record {
-            version: VERSION,
+            version: if latest.install_path.is_some() {
+                VERSION
+            } else {
+                1
+            },
             state: self.state.clone(),
             config: self.config.path().to_owned(),
             latest,
@@ -287,7 +291,9 @@ impl UpdateClaim<'_> {
             Approval {
                 id: self.candidate.id,
                 sha256: self.candidate.sha256,
-                install_path: self.candidate.install_path,
+                // A rollback may restore an older CLI. Only an outstanding
+                // approval needs the destination in the version-2 record.
+                install_path: None,
             },
             false,
         )
