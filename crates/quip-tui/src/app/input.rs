@@ -72,10 +72,6 @@ impl App {
             match modal.key(key) {
                 super::settings::Effect::Stay => {}
                 super::settings::Effect::Close => self.settings = None,
-                super::settings::Effect::Appearance => {
-                    self.settings = None;
-                    let _ = self.editor.set_text("/pi-settings");
-                }
             }
             return false;
         }

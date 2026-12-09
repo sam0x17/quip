@@ -111,6 +111,20 @@ pub struct SessionCard {
     pub agent: Option<AgentCard>,
 }
 
+/// Counts each recorded message in the session once, across every branch.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SessionStats {
+    pub total_messages: u64,
+    pub user_messages: u64,
+    pub assistant_messages: u64,
+    pub tool_calls: u64,
+    pub tool_results: u64,
+    /// Input is the full prompt volume. Cache reads and writes are subsets of it.
+    pub usage: TokenUsage,
+    /// Sum of recorded provider charges, when present in imported history.
+    pub cost_usd: f64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TreeEntryKind {
@@ -262,6 +276,9 @@ pub enum ClientAction {
         session_id: SessionId,
     },
     SetChatModels(ChatModelUpdate),
+    GetSessionStats {
+        session_id: SessionId,
+    },
     GetSessionCard {
         session_id: SessionId,
     },
@@ -411,6 +428,7 @@ pub enum ServerResult {
     DisplayProfile(Option<DisplayProfile>),
     ChatModels(ChatModelState),
     SessionCard(SessionCard),
+    SessionStats(SessionStats),
     GoalCard(Option<GoalCard>),
     SessionTree(Box<SessionTreePage>),
     SessionNode(Box<ConversationNode>),

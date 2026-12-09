@@ -34,7 +34,6 @@ const IDLE_TITLE: &str = "Idle seconds before unloading (0 keeps models loaded)"
 pub(super) enum Effect {
     Stay,
     Close,
-    Appearance,
 }
 
 pub(super) struct Outcome {
@@ -51,6 +50,9 @@ pub(super) struct Modal {
     original: Draft,
     draft: Draft,
     selected: usize,
+    main_selection: usize,
+    hit_rows: Vec<(usize, usize)>,
+    pub(super) body_origin: i64,
     mode: Mode,
     external_alias: Option<String>,
     error: Option<String>,
@@ -74,15 +76,8 @@ enum Mode {
     Model,
     Instances,
     Unavailable(&'static str, &'static str),
-    Toggle(BooleanSetting),
+    Appearance,
     Edit(Box<Edit>),
-}
-
-#[derive(Clone, Copy)]
-enum BooleanSetting {
-    Lightpanda,
-    Codex,
-    Claude,
 }
 
 #[derive(Clone, Copy)]
@@ -136,11 +131,23 @@ impl Modal {
             max_instances,
             session,
             selected: 0,
+            main_selection: 0,
+            hit_rows: Vec::new(),
+            body_origin: 0,
             mode: Mode::Main,
             external_alias: profile.map(|profile| profile.model.clone()),
             error: None,
             result: None,
         })
+    }
+
+    pub(super) fn open_appearance(&mut self) {
+        self.selected = 9;
+        self.show(Mode::Appearance);
+    }
+
+    pub(super) fn changed_appearance(&self) -> Option<quip_runtime::settings::Appearance> {
+        (self.draft.appearance != self.original.appearance).then_some(self.draft.appearance)
     }
 
     pub(super) fn pending(&self) -> bool {
@@ -177,6 +184,17 @@ impl Modal {
         Some(outcome)
     }
 
+    pub(super) fn click(&mut self, row: u16) -> Effect {
+        let Ok(relative) = usize::try_from(i64::from(row) - self.body_origin) else {
+            return Effect::Stay;
+        };
+        if let Some(&(_, index)) = self.hit_rows.iter().find(|(y, _)| *y == relative) {
+            self.selected = index;
+            return self.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        }
+        Effect::Stay
+    }
+
     pub(super) fn key(&mut self, key: KeyEvent) -> Effect {
         let controls = key.modifiers;
         let cancel = key.code == KeyCode::Esc
@@ -209,10 +227,10 @@ impl Modal {
             _ => 0,
         };
         let size = match self.mode {
-            Mode::Main => 11,
+            Mode::Main => 12,
             Mode::Model => self.model_choice_count(),
             Mode::Instances => self.max_instances.unwrap_or_default() as usize,
-            Mode::Toggle(_) => 2,
+            Mode::Appearance => 3,
             Mode::Unavailable(..) => 1,
             Mode::Edit(_) => unreachable!(),
         };
@@ -220,6 +238,22 @@ impl Modal {
             .selected
             .saturating_add_signed(step)
             .min(size.saturating_sub(1));
+        // Keep focus on a checkbox after changing it, including on repeated Space.
+        if choose || (key.code == KeyCode::Char(' ') && controls.is_empty()) {
+            let toggle = match (&self.mode, self.selected) {
+                (Mode::Main, 3) => self.draft.lightpanda.as_mut(),
+                (Mode::Main, 5) => Some(&mut self.draft.skills_enabled),
+                (Mode::Main, 6) => Some(&mut self.draft.codex_skills),
+                (Mode::Main, 7) => Some(&mut self.draft.claude_skills),
+                (Mode::Appearance, 0) => Some(&mut self.draft.appearance.hide_thinking),
+                (Mode::Appearance, 1) => Some(&mut self.draft.appearance.expand_tool_output),
+                _ => None,
+            };
+            if let Some(value) = toggle {
+                *value = !*value;
+                return Effect::Stay;
+            }
+        }
         if !choose {
             return Effect::Stay;
         }
@@ -239,20 +273,15 @@ impl Modal {
                         "Idle unloading is controlled by the external inference backend.",
                     ),
                 )),
-                3 if self.draft.lightpanda.is_some() => {
-                    self.show(Mode::Toggle(BooleanSetting::Lightpanda))
-                }
                 3 => self.show(Mode::Unavailable(
                     "Enable Lightpanda web search and browsing",
                     "Configure the Lightpanda executable in settings.toml.",
                 )),
                 4 => self.edit(Field::Prompt),
-                5 => self.show(Mode::Toggle(BooleanSetting::Codex)),
-                6 => self.show(Mode::Toggle(BooleanSetting::Claude)),
-                7 => self.edit(Field::Directories),
-                8 => self.save(),
-                9 => return Effect::Appearance,
-                10 => return Effect::Close,
+                8 => self.edit(Field::Directories),
+                9 => self.open_appearance(),
+                10 => self.save(),
+                11 => return Effect::Close,
                 _ => unreachable!(),
             },
             Mode::Model if self.draft.managed_omlx.is_some() => {
@@ -275,15 +304,7 @@ impl Modal {
                     NonZeroU32::new(self.selected as u32 + 1).unwrap();
                 self.accept_edit(candidate);
             }
-            Mode::Toggle(setting) => {
-                let enabled = self.selected == 0;
-                match setting {
-                    BooleanSetting::Lightpanda => self.draft.lightpanda = Some(enabled),
-                    BooleanSetting::Codex => self.draft.codex_skills = enabled,
-                    BooleanSetting::Claude => self.draft.claude_skills = enabled,
-                }
-                self.show(Mode::Main);
-            }
+            Mode::Appearance => self.show(Mode::Main),
             Mode::Unavailable(..) => self.show(Mode::Main),
             Mode::Edit(_) => unreachable!(),
         }
@@ -306,8 +327,25 @@ impl Modal {
     }
 
     fn show(&mut self, mode: Mode) {
+        if matches!(self.mode, Mode::Main) {
+            self.main_selection = self.selected;
+        }
+        self.selected = match mode {
+            Mode::Main => self.main_selection,
+            Mode::Model if self.draft.managed_omlx.is_some() => self
+                .models
+                .iter()
+                .position(|model| Some(model.id) == self.model_alias())
+                .unwrap_or(0),
+            Mode::Instances => self
+                .draft
+                .managed_omlx
+                .map_or(0, |m| m.instances.get() as usize - 1)
+                .min(self.max_instances.unwrap_or(1).saturating_sub(1) as usize),
+            _ => 0,
+        };
         self.mode = mode;
-        self.selected = 0;
+        self.hit_rows.clear();
     }
 
     fn open_instance_picker(&mut self) {
@@ -482,13 +520,6 @@ impl Modal {
         } else {
             format!("{} characters", prompt.chars().count())
         };
-        let enabled = |source| {
-            if self.draft.skills_enabled && source {
-                "enabled"
-            } else {
-                "disabled"
-            }
-        };
         let (instances, idle) = match self.draft.managed_omlx {
             Some(managed) => {
                 let limit = self
@@ -516,22 +547,23 @@ impl Modal {
             format!("Unload after idle: {idle}"),
             self.draft.lightpanda.map_or_else(
                 || "Lightpanda: not configured".into(),
-                |value| format!("Lightpanda: {}", if value { "enabled" } else { "disabled" }),
+                |enabled| checkbox("Lightpanda browsing", enabled),
             ),
             format!("System prompt additions: {prompt}"),
-            format!("Codex skills: {}", enabled(self.draft.codex_skills)),
-            format!("Claude skills: {}", enabled(self.draft.claude_skills)),
+            checkbox("Skill discovery", self.draft.skills_enabled),
+            checkbox("Codex skills", self.draft.codex_skills),
+            checkbox("Claude skills", self.draft.claude_skills),
             format!(
                 "Additional skill directories: {}",
                 self.draft.additional_skill_dirs.len()
             ),
+            "Appearance".into(),
             if dirty {
                 "Save and apply changes"
             } else {
                 "Apply saved settings / reload resources"
             }
             .into(),
-            "Pi appearance and session preferences".into(),
             if dirty {
                 "Discard changes and close"
             } else {
@@ -542,12 +574,13 @@ impl Modal {
     }
 
     pub(super) fn rows(
-        &self,
+        &mut self,
         width: u16,
         height: u16,
         accent: Style,
         muted: Style,
     ) -> (Vec<Line<'static>>, Option<(u16, u16)>) {
+        self.hit_rows.clear();
         let mut rows = vec![Line::raw("")];
         let mut cursor = None;
         if let Some(save) = &self.result {
@@ -587,7 +620,7 @@ impl Modal {
             }
         } else {
             match &self.mode {
-                Mode::Main | Mode::Model | Mode::Instances | Mode::Toggle(_) => {
+                Mode::Main | Mode::Model | Mode::Instances | Mode::Appearance => {
                     let options = match &self.mode {
                         Mode::Main => {
                             let title = if self.original == self.draft {
@@ -602,13 +635,7 @@ impl Modal {
                                 width,
                                 accent.add_modifier(Modifier::BOLD),
                             );
-                            push_text(
-                                &mut rows,
-                                &self.path.to_string_lossy(),
-                                " ",
-                                width,
-                                accent.add_modifier(Modifier::BOLD),
-                            );
+                            push_text(&mut rows, &self.path.to_string_lossy(), " ", width, muted);
                             self.main_options()
                         }
                         Mode::Model => {
@@ -639,53 +666,60 @@ impl Modal {
                                 .map(|count| count.to_string())
                                 .collect()
                         }
-                        Mode::Toggle(setting) => {
-                            let title = match setting {
-                                BooleanSetting::Lightpanda => {
-                                    "Enable Lightpanda web search and browsing"
-                                }
-                                BooleanSetting::Codex => {
-                                    "Discover global Codex skills; full instructions load only when used"
-                                }
-                                BooleanSetting::Claude => {
-                                    "Discover global Claude skills; full instructions load only when used"
-                                }
-                            };
+                        Mode::Appearance => {
                             push_text(
                                 &mut rows,
-                                title,
+                                "Appearance",
                                 " ",
                                 width,
                                 accent.add_modifier(Modifier::BOLD),
                             );
-                            vec!["Enabled".into(), "Disabled".into()]
+                            vec![
+                                checkbox("Show thinking", !self.draft.appearance.hide_thinking),
+                                checkbox(
+                                    "Expand tool output",
+                                    self.draft.appearance.expand_tool_output,
+                                ),
+                                "Back to settings".into(),
+                            ]
                         }
                         _ => unreachable!(),
                     };
                     rows.push(Line::raw(""));
-                    let visible = usize::from(height)
-                        .saturating_sub(rows.len() + 6)
-                        .clamp(1, 10);
-                    let start = self
-                        .selected
-                        .saturating_sub(visible / 2)
-                        .min(options.len().saturating_sub(visible));
-                    for (index, option) in options.iter().enumerate().skip(start).take(visible) {
-                        let (marker, style) = if index == self.selected {
-                            (" → ", accent)
+                    let selection_is_checkbox = options[self.selected].starts_with(['☐', '☑']);
+                    let footer = if selection_is_checkbox {
+                        let escape = if matches!(self.mode, Mode::Main) {
+                            "cancel"
                         } else {
-                            ("   ", Style::default())
+                            "back"
                         };
-                        push_text(&mut rows, option, marker, width, style);
-                    }
-                    if options.len() > visible {
-                        rows.push(Line::styled(
-                            format!("  ({}/{})", self.selected + 1, options.len()),
+                        hint(
+                            &[("↑↓", "move"), ("space/enter", "toggle"), ("esc", escape)],
                             muted,
-                        ));
-                    }
+                        )
+                    } else {
+                        hint(SELECT_HINT, muted)
+                    };
+                    // Reserve space for the position, controls, bottom padding and any error.
+                    let error_height = self.error.as_ref().map_or(0, |error| {
+                        let mut lines = Vec::new();
+                        push_text(&mut lines, error, " ", width, muted);
+                        1 + lines.len()
+                    });
+                    let available = usize::from(height)
+                        .saturating_sub(rows.len() + 4 + error_height)
+                        .max(1);
+                    self.hit_rows = push_choices(
+                        &mut rows,
+                        &options,
+                        self.selected,
+                        width,
+                        available,
+                        accent,
+                        muted,
+                    );
                     rows.push(Line::raw(""));
-                    rows.push(hint(SELECT_HINT, muted));
+                    rows.push(footer);
                 }
                 Mode::Unavailable(title, explanation) => {
                     push_text(&mut rows, title, " ", width, accent);
@@ -793,6 +827,99 @@ fn push_text(rows: &mut Vec<Line<'static>>, text: &str, prefix: &str, width: u16
     }
 }
 
+fn checkbox(label: &str, checked: bool) -> String {
+    format!("{}  {label}", if checked { '☑' } else { '☐' })
+}
+
+fn push_choices(
+    rows: &mut Vec<Line<'static>>,
+    options: &[String],
+    selected: usize,
+    width: u16,
+    available: usize,
+    accent: Style,
+    muted: Style,
+) -> Vec<(usize, usize)> {
+    let mut hits = Vec::new();
+    let label_width = options
+        .iter()
+        .filter_map(|option| option.split_once(": ").map(|(label, _)| label.width()))
+        .max()
+        .unwrap_or(0);
+    let draw_option = |index: usize| {
+        let (marker, style) = if index == selected {
+            (" ▸ ", accent.add_modifier(Modifier::BOLD))
+        } else {
+            ("   ", Style::default())
+        };
+        let text = safe_text(&options[index]);
+        if let Some((label, value)) = text.split_once(": ")
+            && !value.contains('\n')
+            && marker.width() + label_width + 3 + value.width() < usize::from(width)
+        {
+            return vec![Line::from(vec![
+                Span::styled(marker, style),
+                Span::styled(label.to_owned(), style),
+                Span::raw(" ".repeat(label_width.saturating_sub(label.width()) + 3)),
+                Span::styled(value.to_owned(), muted),
+            ])];
+        }
+        let mut lines = Vec::new();
+        push_text(&mut lines, &text, marker, width, style);
+        lines
+    };
+    // Start with the focused item, then fit its neighbours using their wrapped heights.
+    let mut first = selected;
+    let mut last = selected;
+    let mut choices = std::collections::VecDeque::from([draw_option(selected)]);
+    let mut used = choices[0].len();
+    while used < available {
+        let prefer_up = selected - first <= last - selected;
+        let mut grew = false;
+        for above in [prefer_up, !prefer_up] {
+            let candidate = if above {
+                first.checked_sub(1)
+            } else {
+                (last + 1 < options.len()).then_some(last + 1)
+            };
+            let Some(index) = candidate else { continue };
+            let lines = draw_option(index);
+            if used + 1 + lines.len() > available {
+                continue;
+            }
+            used += 1 + lines.len();
+            if above {
+                first = index;
+                choices.push_front(lines);
+            } else {
+                last = index;
+                choices.push_back(lines);
+            }
+            grew = true;
+            break;
+        }
+        if !grew {
+            break;
+        }
+    }
+    for (i, option) in choices.into_iter().enumerate() {
+        if i > 0 {
+            rows.push(Line::default());
+        }
+        for line in option.into_iter().take(available) {
+            hits.push((rows.len(), first + i));
+            rows.push(line);
+        }
+    }
+    if first != 0 || last + 1 != options.len() {
+        rows.push(Line::styled(
+            format!("   {} / {}", selected + 1, options.len()),
+            muted,
+        ));
+    }
+    hits
+}
+
 fn padded_text(text: String, style: Style) -> Line<'static> {
     match text.strip_prefix(' ') {
         Some(content) => Line::from(vec![
@@ -892,14 +1019,19 @@ mod tests {
     }
 
     fn select(modal: &mut Modal, index: usize) {
-        for _ in 0..index {
-            assert_eq!(modal.key(key(KeyCode::Down)), Effect::Stay);
+        let step = if index < modal.selected {
+            KeyCode::Up
+        } else {
+            KeyCode::Down
+        };
+        for _ in 0..index.abs_diff(modal.selected) {
+            assert_eq!(modal.key(key(step)), Effect::Stay);
         }
         assert_eq!(modal.key(key(KeyCode::Enter)), Effect::Stay);
     }
 
     #[test]
-    fn picker_has_pi_geometry_and_catalog_does_not_override_external_alias() {
+    fn settings_separates_rows_and_preserves_the_external_alias() {
         let (host, mut modal) = fixture(false);
         let (rows, cursor) = modal.rows(100, 32, Style::default(), Style::default());
         assert!(cursor.is_none());
@@ -907,13 +1039,12 @@ mod tests {
             .into_iter()
             .map(|line| line.to_string())
             .collect::<Vec<_>>();
-        assert_eq!(text.len(), 18);
-        assert_eq!(text[0], "");
         assert_eq!(text[1], " Quip settings");
         assert_eq!(text[2], " /quip-test-config/settings.toml");
-        assert_eq!(text[4], " → External model: local-qwen4");
-        assert_eq!(text[14], "  (1/11)");
-        assert_eq!(text[16], " ↑↓ navigate  enter select  escape/ctrl+c cancel");
+        assert!(text[4].starts_with(" ▸ External model") && text[4].ends_with("local-qwen4"));
+        assert_eq!(text[5], "");
+        assert!(text[6].contains("Separate model instances"));
+        assert!(text.iter().any(|row| row.contains("☑  Codex skills")));
         select(&mut modal, 0);
         assert_eq!(modal.model_options().len(), 3);
         modal.key(key(KeyCode::Enter));
@@ -957,7 +1088,7 @@ mod tests {
         select(&mut modal, 1);
         let (rows, _) = modal.rows(100, 32, Style::default(), Style::default());
         let labels: Vec<_> = rows.into_iter().map(|line| line.to_string()).collect();
-        assert_eq!(&labels[3..6], [" → 1", "   2", "   3"]);
+        assert_eq!(&labels[3..8], [" ▸ 1", "", "   2", "", "   3"]);
         select(&mut modal, 8);
         assert_eq!(modal.draft.managed_omlx.unwrap().instances.get(), 3);
 
@@ -987,15 +1118,13 @@ mod tests {
         select(&mut modal, 4);
         modal.key(key(KeyCode::Enter));
         assert_eq!(modal.draft.system_prompt, host.initial.system_prompt);
-        select(&mut modal, 7);
+        select(&mut modal, 8);
         modal.paste("relative/prompt");
         modal.key(key(KeyCode::Enter));
         assert!(modal.error.is_some());
         assert!(modal.draft.additional_skill_dirs.is_empty());
         modal.key(key(KeyCode::Esc));
-        select(&mut modal, 5);
-        modal.key(key(KeyCode::Down));
-        modal.key(key(KeyCode::Enter));
+        select(&mut modal, 6);
         assert!(!modal.draft.codex_skills);
         assert!(host.session.saved.lock().unwrap().is_empty());
         assert_eq!(modal.key(key(KeyCode::Esc)), Effect::Close);
@@ -1007,14 +1136,12 @@ mod tests {
         modal.original.lightpanda = Some(true);
         modal.draft.lightpanda = Some(true);
         select(&mut modal, 3);
-        assert!(matches!(
-            modal.mode,
-            Mode::Toggle(BooleanSetting::Lightpanda)
-        ));
-        modal.key(key(KeyCode::Down));
-        modal.key(key(KeyCode::Enter));
+        assert!(matches!(modal.mode, Mode::Main));
+        assert_eq!(modal.selected, 3);
         assert_eq!(modal.draft.lightpanda, Some(false));
-        assert_eq!(modal.main_options()[3], "Lightpanda: disabled");
+        assert_eq!(modal.main_options()[3], "☐  Lightpanda browsing");
+        modal.key(key(KeyCode::Char(' ')));
+        assert_eq!(modal.main_options()[3], "☑  Lightpanda browsing");
         assert_eq!(modal.original.lightpanda, Some(true));
     }
 
@@ -1100,7 +1227,7 @@ mod tests {
         for fail in [false, true] {
             let (host, mut modal) = fixture(fail);
             modal.draft.codex_skills = false;
-            select(&mut modal, 8);
+            select(&mut modal, 10);
             assert!(modal.pending());
             let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), async {
                 loop {

@@ -1019,6 +1019,44 @@ fn interrupted_history_requires_own_lease_and_preserves_only_safe_diagnostics() 
         store.read_branch(session.active_branch, None, 100).unwrap()[0],
         *node
     );
+    execute(
+        &mut store,
+        Command::AppendNode {
+            session_id: session.id,
+            branch_id: session.active_branch,
+            expected_revision: 2,
+            id: NodeId::new(),
+            payload: NodePayload::InterruptedAssistant {
+                run_id: run.id,
+                content: vec![ContentBlock::text("tool requires reconciliation")],
+                model: None,
+                usage: None,
+                reason: "tool effect requires reconciliation".into(),
+                partial_response: json!({"kind":"tool_uncertainty","tool_id":ToolInvocationId::new()}),
+            },
+            lease: Some(run.lease()),
+            consume_mail: None,
+        },
+    );
+    let stats = store
+        .session_stats(session.id, &quip_store::BlobStore::in_memory())
+        .unwrap();
+    assert_eq!(
+        (
+            stats.total_messages,
+            stats.assistant_messages,
+            stats.tool_calls
+        ),
+        (2, 1, 1)
+    );
+    assert_eq!(
+        (
+            stats.usage.input,
+            stats.usage.cache_read,
+            stats.usage.cache_write
+        ),
+        (12, 7, 2)
+    );
     let paused = state(&mut store, &run, RunState::Paused);
     for lease in [run.lease(), paused.lease()] {
         let mut late = make_request();
@@ -1029,7 +1067,7 @@ fn interrupted_history_requires_own_lease_and_preserves_only_safe_diagnostics() 
         } = &mut late.command
         {
             *actual = Some(lease);
-            *expected_revision = 2;
+            *expected_revision = 3;
         }
         assert!(matches!(
             store.execute(&late, 22),
@@ -1045,7 +1083,7 @@ fn interrupted_history_requires_own_lease_and_preserves_only_safe_diagnostics() 
     } = &mut missing_lease.command
     {
         *lease = None;
-        *expected_revision = 2;
+        *expected_revision = 3;
     }
     assert!(matches!(
         store.execute(&missing_lease, 23),

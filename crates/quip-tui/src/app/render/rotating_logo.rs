@@ -177,25 +177,28 @@ fn encode_cell<const W: usize, const H: usize>(
 ) -> (Ink, char) {
     let mut dots = 0;
     let mut counts = [0_u8; 7];
+    let mut above_tail = false;
     let masks = cells.masks();
     for (dy, masks_y) in masks.iter().enumerate() {
+        let dot_y = masks.len() * y + dy;
         for (dx, &mask) in masks_y.iter().enumerate() {
-            let ink = image[masks.len() * y + dy][2 * x + dx];
+            let ink = image[dot_y][2 * x + dx];
             if ink != Ink::Empty {
                 dots |= mask;
                 counts[ink as usize] += 1;
+                above_tail |= dot_y < H / 2;
             }
         }
     }
     if dots == 0 {
         return (Ink::Empty, ' ');
     }
-    // There is one foreground per cell. Vote on material before lighting so
-    // the join between two violet surfaces cannot turn the tail blue early.
+    // The SVG's blue tail starts halfway down. A terminal cell can include
+    // both the tip of the violet shoulder and dots on the tail below it.
     let violet = [Ink::VioletWall, Ink::VioletRim, Ink::Violet];
     let blue = [Ink::BlueWall, Ink::BlueRim, Ink::Blue];
     let weight = |inks: &[Ink; 3]| inks.iter().map(|&ink| counts[ink as usize]).sum::<u8>();
-    let material = if weight(&blue) > weight(&violet) {
+    let material = if !above_tail && weight(&blue) > weight(&violet) {
         blue
     } else {
         violet
@@ -255,4 +258,36 @@ fn styled<const R: usize>(
                 .map(|(ink, text)| Span::styled(text.as_str(), styles[*ink as usize])),
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_violet_shoulder_stays_violet_throughout_both_rotations() {
+        fn check<const R: usize>(frames: &[Frame<R>; FRAME_COUNT], cells: Cells) {
+            let masks = cells.masks();
+            for (step, frame) in frames.iter().enumerate() {
+                for (y, runs) in frame.iter().enumerate() {
+                    let shoulder = masks
+                        .iter()
+                        .enumerate()
+                        .take_while(|(dy, _)| y * masks.len() + dy < R * masks.len() / 2)
+                        .fold(0, |bits, (_, [left, right])| bits | left | right);
+                    for (ink, text) in runs {
+                        if matches!(ink, Ink::Blue | Ink::BlueWall | Ink::BlueRim) {
+                            assert!(
+                                text.chars().all(|ch| cells.dots(ch) & shoulder == 0),
+                                "blue dot on the shoulder in frame {step}, row {y}: {text}"
+                            );
+                        }
+                    }
+                }
+            }
+            assert!(frames[0].iter().flatten().any(|(ink, _)| *ink == Ink::Blue));
+        }
+        check(&FRAMES, Cells::Braille);
+        check(&COMPACT_FRAMES, Cells::Quadrants);
+    }
 }

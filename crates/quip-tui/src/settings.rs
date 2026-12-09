@@ -15,6 +15,7 @@ pub struct Draft {
     pub lightpanda: Option<bool>,
     pub managed_omlx: Option<ManagedOmlxDraft>,
     pub system_prompt: String,
+    pub appearance: quip_runtime::settings::Appearance,
     pub skills_enabled: bool,
     pub codex_skills: bool,
     pub claude_skills: bool,

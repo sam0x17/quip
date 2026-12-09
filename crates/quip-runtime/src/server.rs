@@ -948,6 +948,9 @@ fn dispatch(
         ClientAction::GetActiveRun { session_id } => {
             ServerResult::ActiveRun(store.active_run(session_id)?)
         }
+        ClientAction::GetSessionStats { session_id } => {
+            ServerResult::SessionStats(store.session_stats(session_id, blobs)?)
+        }
         ClientAction::GetSessionCard { session_id } => {
             let mut card = store.session_card(session_id)?;
             card.goal = goals::session_card_goal(store, blobs, session_id)?;
