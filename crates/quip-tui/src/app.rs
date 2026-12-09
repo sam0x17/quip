@@ -98,6 +98,12 @@ pub(crate) async fn run(
         },
         ..App::default()
     };
+    // Resolve display preferences before the first frame, including on resume.
+    if let (Some(source), Some(paths)) = (&app.settings_source, &app.paths)
+        && let Ok(snapshot) = source.open(paths)
+    {
+        app.apply_appearance(snapshot.draft.appearance);
+    }
     let mut palette = Probe::query();
     let mut events = EventStream::new();
     let mut interrupts = signal(SignalKind::interrupt())?;
@@ -390,6 +396,12 @@ impl App {
         });
     }
 
+    fn apply_appearance(&mut self, appearance: quip_runtime::settings::Appearance) {
+        self.thinking = !appearance.hide_thinking;
+        self.tools = appearance.expand_tool_output;
+        self.transcript.set_visibility(self.thinking, self.tools);
+    }
+
     fn settings_pending(&self) -> bool {
         self.settings.as_ref().is_some_and(settings::Modal::pending)
     }
@@ -405,7 +417,11 @@ impl App {
             self.profile = Some(profile);
         }
         if outcome.close {
+            let appearance = modal.changed_appearance();
             self.settings = None;
+            if let Some(appearance) = appearance {
+                self.apply_appearance(appearance);
+            }
             self.notice(safe_text(&outcome.message));
         }
         true
@@ -508,6 +524,26 @@ impl App {
                     tree.paste(&text);
                 } else {
                     self.insert(&text);
+                }
+                (false, true)
+            }
+            Event::Mouse(mouse) if self.settings.is_some() => {
+                use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton};
+                let modal = self.settings.as_mut().unwrap();
+                let effect = match mouse.kind {
+                    MouseEventKind::Down(MouseButton::Left) => modal.click(mouse.row),
+                    MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                        let code = if mouse.kind == MouseEventKind::ScrollUp {
+                            KeyCode::Up
+                        } else {
+                            KeyCode::Down
+                        };
+                        modal.key(KeyEvent::new(code, KeyModifiers::NONE))
+                    }
+                    _ => return (false, false),
+                };
+                if effect == settings::Effect::Close {
+                    self.settings = None;
                 }
                 (false, true)
             }
@@ -1079,6 +1115,12 @@ impl App {
                 }
             }
             "/settings" | "/qwen-settings" => self.open_settings(),
+            "/appearance" => {
+                self.open_settings();
+                if let Some(modal) = &mut self.settings {
+                    modal.open_appearance();
+                }
+            }
             "/compact" => {
                 if !self.start_compaction(argument, actions) {
                     return false;

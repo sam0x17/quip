@@ -61,6 +61,8 @@ pub struct Settings {
     pub system_prompt: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_editor: Option<String>,
+    #[serde(default, skip_serializing_if = "Appearance::is_default")]
+    pub appearance: Appearance,
     #[serde(default)]
     pub skills: SkillPreferences,
     #[serde(default, skip_serializing_if = "AgentSettings::is_default")]
@@ -91,6 +93,7 @@ impl Default for Settings {
             execution: ExecutionSettings::JournalOnly,
             system_prompt: String::new(),
             external_editor: None,
+            appearance: Appearance::default(),
             skills: SkillPreferences::default(),
             agents: AgentSettings::default(),
             model_storage: ModelStorage::default(),
@@ -99,6 +102,19 @@ impl Default for Settings {
             lightpanda_executable: None,
             lightpanda_idle_timeout_seconds: lightpanda_idle_seconds(),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Appearance {
+    pub hide_thinking: bool,
+    pub expand_tool_output: bool,
+}
+
+impl Appearance {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
     }
 }
 

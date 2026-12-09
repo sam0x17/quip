@@ -156,17 +156,15 @@ impl App {
                 cursor: Some((view.cursor.0 + 2, 5)),
             };
         }
-        if let Some(modal) = &self.settings {
+        if let Some(modal) = &mut self.settings {
             let border = role("border");
-            let (body, cursor) = modal.rows(
-                width,
-                height.saturating_sub(5),
-                role("accent"),
-                role("muted"),
-            );
+            let (body, cursor) =
+                modal.rows(width, height.saturating_sub(5), logo()[0], role("muted"));
             let mut dock = vec![Line::raw(""), rule(width, border)];
             dock.extend(body);
             dock.push(rule(width, border));
+            // Two footer rows follow the dock; two rows precede the modal body.
+            modal.body_origin = i64::from(height) - dock.len() as i64;
             dock.extend(self.footer(width));
             return Surface {
                 document,

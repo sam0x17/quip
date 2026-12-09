@@ -125,7 +125,14 @@ reject concurrent changes to the underlying file. Saved settings apply when the
 daemon next starts. The custom prompt is limited to 64 KiB and is applied to
 existing chats when their next execution begins.
 
-In chat, `/settings` edits the system prompt and global skill discovery. With
+In chat, `/settings` edits the system prompt and global skill discovery.
+Use the arrow keys to move and Space or Enter to toggle a checkbox. Fullscreen
+mode also accepts clicks. Choose **Save and apply changes** to save the draft.
+**Appearance** (also available as `/appearance`) sets the defaults for showing
+thinking blocks and expanding tool output. Ctrl-T and Ctrl-O toggle those views
+in the current client.
+
+With
 managed oMLX, it also selects the model, sets the RAM-limited instance count,
 and sets the idle unload interval in seconds. Use `0` to keep models loaded
 while the daemon runs. When you select a model whose weights are missing,

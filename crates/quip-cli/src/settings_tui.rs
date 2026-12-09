@@ -57,6 +57,7 @@ impl Source for SettingsSource {
                 .as_ref()
                 .map(|_| original.lightpanda),
             system_prompt: original.system_prompt.clone(),
+            appearance: original.appearance,
             skills_enabled: original.skills.enabled,
             codex_skills: original.skills.codex,
             claude_skills: original.skills.claude,
@@ -111,6 +112,21 @@ impl Session for EditSession {
                 .as_ref()
                 .map(|draft| self.candidate(draft))
                 .transpose()?;
+            if let Some(candidate) = &settings
+                && candidate.appearance != self.original.appearance
+                && *candidate
+                    == (Settings {
+                        appearance: candidate.appearance,
+                        ..self.original.clone()
+                    })
+            {
+                control.begin_apply()?;
+                self.persist(settings).await?;
+                return Ok(Applied {
+                    message: "Appearance saved.".into(),
+                    profile: None,
+                });
+            }
             let only_lightpanda = settings.as_ref().is_some_and(|candidate| {
                 candidate.lightpanda != self.original.lightpanda
                     && *candidate
@@ -298,6 +314,8 @@ impl EditSession {
             settings.lightpanda = enabled;
         }
         settings.system_prompt.clone_from(&draft.system_prompt);
+        settings.appearance = draft.appearance;
+        settings.skills.enabled = draft.skills_enabled;
         settings.skills.codex = draft.codex_skills;
         settings.skills.claude = draft.claude_skills;
         settings
