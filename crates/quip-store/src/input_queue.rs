@@ -156,6 +156,7 @@ pub(super) fn enqueue(
         return Err(StoreError::Invalid("invalid queued attachment".into()));
     }
     commands::unused(c, "nodes", &input.id.to_string())?;
+    user_shell::require_unreserved(c, input.id)?;
     commands::unused(c, "queued_inputs", &input.id.to_string())?;
     let record = json(input)?;
     let (count, bytes): (u32, i64) = c.query_row(

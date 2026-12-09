@@ -99,11 +99,21 @@ pub struct McpServerStatus {
     pub last_error: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionShellActivity {
+    Running,
+    Finished,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionCard {
     pub active_run: Option<Run>,
     pub first_prompt: Option<String>,
     pub message_count: u64,
+    /// Shell-only chats can be resumed without exposing commands or output in the picker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<SessionShellActivity>,
     /// The active goal, or the most recently updated historical goal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<GoalCard>,
@@ -219,6 +229,75 @@ pub enum CompactionStatus {
     AlreadyCompacted,
     Failed(String),
     Interrupted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserShellRequest {
+    pub id: CommandId,
+    pub session_id: SessionId,
+    pub branch_id: BranchId,
+    pub command: String,
+    pub exclude_from_context: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserShellScope {
+    pub session_id: SessionId,
+    pub branch_id: BranchId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum UserShellAction {
+    Start(UserShellRequest),
+    Active(UserShellScope),
+    Inspect {
+        scope: UserShellScope,
+        id: CommandId,
+    },
+    Cancel {
+        scope: UserShellScope,
+        id: CommandId,
+    },
+}
+
+impl UserShellRequest {
+    pub fn scope(&self) -> UserShellScope {
+        UserShellScope {
+            session_id: self.session_id,
+            branch_id: self.branch_id,
+        }
+    }
+}
+
+impl UserShellAction {
+    pub fn scope(&self) -> UserShellScope {
+        match self {
+            Self::Start(request) => request.scope(),
+            Self::Active(scope) | Self::Inspect { scope, .. } | Self::Cancel { scope, .. } => {
+                *scope
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum UserShellStatus {
+    Running,
+    Completed { exit_code: i32 },
+    Cancelled,
+    Failed(String),
+    Interrupted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserShellRecord {
+    pub request: UserShellRequest,
+    pub status: UserShellStatus,
+    pub output: String,
+    pub truncated: bool,
+    pub artifact: Option<BlobRef>,
 }
 
 /// Base64 of NUL-terminated Unix environment entries. Values can be non-UTF-8.
@@ -383,6 +462,7 @@ pub enum ClientAction {
         session_id: SessionId,
         node_id: NodeId,
     },
+    UserShell(Box<UserShellAction>),
     BranchSummary(Box<BranchSummaryAction>),
     Compact(Box<CompactionAction>),
     ReadEvents {
@@ -432,6 +512,7 @@ pub enum ServerResult {
     GoalCard(Option<GoalCard>),
     SessionTree(Box<SessionTreePage>),
     SessionNode(Box<ConversationNode>),
+    UserShell(Option<Box<UserShellRecord>>),
     BranchSummary(BranchSummaryStatus),
     Compaction(CompactionStatus),
     Status {

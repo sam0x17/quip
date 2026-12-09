@@ -19,6 +19,7 @@ mod pi_import;
 mod schema;
 mod session_stats;
 mod session_tree;
+mod user_shell;
 
 pub use agents::turns::{AgentTurnClaim, AgentTurnTrigger};
 pub use agents::{AgentActor, AgentExecution, AgentPolicy};
@@ -183,12 +184,19 @@ impl Store {
     /// Summarize a session without walking each branch or reloading any blobs.
     pub fn session_card(&self, id: SessionId) -> Result<SessionCard> {
         let active_run = self.active_run(id)?;
-        let message_count = self.connection.query_row(
-            "SELECT COUNT(*) FROM nodes
-             WHERE session_id = ?1 AND json_extract(record, '$.payload.type') = 'message'",
+        let (message_count, saved_shell): (u64, bool) = self.connection.query_row(
+            "SELECT COUNT(*) FILTER (WHERE kind = 'message'),
+                    COUNT(*) FILTER (WHERE kind = 'user_shell') > 0
+             FROM (SELECT json_extract(record, '$.payload.type') AS kind
+                   FROM nodes WHERE session_id = ?1)",
             [id.to_string()],
-            |row| read_u64(row, 0),
+            |row| Ok((read_u64(row, 0)?, row.get(1)?)),
         )?;
+        let shell = if user_shell::running_in_session(&self.connection, id)? {
+            Some(SessionShellActivity::Running)
+        } else {
+            saved_shell.then_some(SessionShellActivity::Finished)
+        };
         let record = self
             .connection
             .query_row(
@@ -225,6 +233,7 @@ impl Store {
             active_run,
             first_prompt,
             message_count,
+            shell,
             goal: None,
             agent: self.agent_card(id)?,
         })
@@ -466,6 +475,7 @@ impl Store {
                 changed.push(run);
             }
         }
+        user_shell::recover(&tx, now)?;
         tx.commit()?;
         Ok(changed)
     }

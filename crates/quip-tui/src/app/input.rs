@@ -185,6 +185,9 @@ impl App {
         }
         let menu_was_active = self.input.menu.active();
         match key.code {
+            KeyCode::Esc if self.is_working() => self.pause(actions),
+            KeyCode::Esc if self.running_shell().is_some() => self.cancel_shell(actions),
+            KeyCode::Esc if self.editor.text().trim_start().starts_with('!') => self.editor.clear(),
             KeyCode::Esc => self.pause(actions),
             KeyCode::BackTab if !control && !alt => {
                 self.request_chat_model(actions, super::models::Request::CycleThinking);

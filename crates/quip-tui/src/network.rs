@@ -3,6 +3,7 @@
 mod agents;
 mod goals;
 mod picker;
+mod shell;
 mod tree;
 
 pub(crate) use picker::PickerRow;
@@ -56,6 +57,11 @@ pub(crate) enum Action {
     SummarizeBranch(BranchSummaryRequest),
     Compact(CompactionRequest),
     CancelSummary(CommandId),
+    RunShell(UserShellRequest),
+    CancelShell {
+        scope: UserShellScope,
+        id: CommandId,
+    },
     Submit {
         session: Session,
         branch: Branch,
@@ -163,6 +169,11 @@ pub(crate) enum Update {
         draft: Option<String>,
     },
     Clipboard(String),
+    Shell(Box<UserShellRecord>),
+    ShellProblem {
+        request: UserShellRequest,
+        message: String,
+    },
     TreeLabelSaved {
         node: Box<ConversationNode>,
         branch: Branch,
@@ -328,6 +339,7 @@ pub(crate) async fn work(
         launch_prefix: None,
         deferred_tree: None,
         summary: None,
+        shell: None,
         viewing_older: false,
     };
     let initial = match mode {
@@ -357,13 +369,14 @@ pub(crate) async fn work(
             biased;
             action = actions.recv() => match action { Some(action) => worker.handle(action).await, None => break },
             _ = tick.tick() => {
-                if worker.summary.is_some() {
+                let result = if worker.summary.is_some() {
                     worker.poll_summary().await
                 } else if worker.pending.is_some() {
                     worker.finish_pending().await
                 } else {
                     worker.refresh().await
-                }
+                };
+                if result.is_ok() { worker.poll_shell().await } else { result }
             },
         };
         if let Err(error) = result {
@@ -397,6 +410,7 @@ struct Worker {
     launch_prefix: Option<(SessionId, String)>,
     deferred_tree: Option<(SessionId, TreeMutation, Option<String>)>,
     summary: Option<tree::SummaryJob>,
+    shell: Option<shell::Job>,
     viewing_older: bool,
 }
 
@@ -595,6 +609,12 @@ impl Worker {
     }
 
     async fn handle(&mut self, action: Action) -> Result<(), TuiError> {
+        if let Action::RunShell(request) = action {
+            return self.start_shell(request).await;
+        }
+        if let Action::CancelShell { scope, id } = action {
+            return self.cancel_shell(scope, id).await;
+        }
         if let Action::CancelSummary(id) = action {
             return self.cancel_summary(id).await;
         }
@@ -716,6 +736,9 @@ impl Worker {
                 let entry = self.tree_entry(session_id, node_id).await?;
                 let text = match entry.payload {
                     NodePayload::Message(message) => self.tree_text(message.content).await?,
+                    NodePayload::UserShell(shell) => {
+                        Some(format!("$ {}\n{}", shell.command, shell.output))
+                    }
                     NodePayload::CustomMessage { content, .. } => self.tree_text(content).await?,
                     NodePayload::InterruptedAssistant {
                         content, reason, ..
@@ -761,7 +784,9 @@ impl Worker {
             }
             Action::SummarizeBranch(request) => self.start_branch_summary(request).await?,
             Action::Compact(request) => self.start_compaction(request).await?,
-            Action::CancelSummary(_) => unreachable!("handled before action admission"),
+            Action::RunShell(_) | Action::CancelShell { .. } | Action::CancelSummary(_) => {
+                unreachable!("handled before action admission")
+            }
             Action::Submit {
                 session,
                 branch,
@@ -1241,6 +1266,7 @@ impl Worker {
         let nodes = self.history(branch.id, None).await?;
         self.attached = Some(session.clone());
         self.branch = Some(branch.clone());
+        self.shell = None;
         self.run = None;
         self.goal_card = None;
         self.agent_card = None;

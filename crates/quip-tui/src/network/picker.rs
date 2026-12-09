@@ -10,6 +10,7 @@ pub(crate) struct PickerRow {
     pub ephemeral: bool,
     pub session: Session,
     pub run: Option<Run>,
+    pub shell: Option<SessionShellActivity>,
     pub goal: Option<GoalCard>,
     pub first_prompt: Option<String>,
     pub message_count: u64,
@@ -47,6 +48,7 @@ impl PickerRow {
             ephemeral: false,
             session,
             run: None,
+            shell: None,
             goal: None,
             first_prompt: None,
             message_count: 0,
@@ -60,6 +62,9 @@ impl PickerRow {
     }
 
     fn session_rank(&self) -> u8 {
+        if self.shell == Some(SessionShellActivity::Running) {
+            return 0;
+        }
         let run_rank = match self.run.as_ref().map(|run| run.state) {
             Some(RunState::Running) => 0,
             Some(RunState::Waiting) => 1,
@@ -162,6 +167,7 @@ impl Worker {
                     Ok(ServerResult::SessionCard(card)) => {
                         row.run = card.active_run;
                         row.goal = card.goal;
+                        row.shell = card.shell;
                         row.first_prompt = card.first_prompt;
                         row.message_count = card.message_count;
                         row.coordination.agent = card.agent;
@@ -199,6 +205,7 @@ impl Worker {
                 !cards
                     || row.message_count > 0
                     || row.run.is_some()
+                    || row.shell.is_some()
                     || row.goal.is_some()
                     || row.coordination.agent.is_some()
                     || row.coordination.child_count > 0

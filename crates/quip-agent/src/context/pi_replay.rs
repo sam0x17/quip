@@ -1,6 +1,7 @@
 use super::string;
 use crate::context::{
-    BRANCH_PREFIX, BRANCH_SUFFIX, COMPACTION_PREFIX, COMPACTION_SUFFIX, system::OrderedValues,
+    BRANCH_PREFIX, BRANCH_SUFFIX, COMPACTION_PREFIX, COMPACTION_SUFFIX, shell_text,
+    system::OrderedValues,
 };
 use serde_json::{Map, Value, json};
 
@@ -49,23 +50,8 @@ fn user_message(content: Value, original: &Value) -> Value {
 }
 
 fn bash_text(message: &Value) -> String {
-    let mut text = format!("Ran `{}`\n", string(message, "command").unwrap_or_default());
-    match string(message, "output").filter(|output| !output.is_empty()) {
-        Some(output) => text.push_str(&format!("```\n{output}\n```")),
-        None => text.push_str("(no output)"),
-    }
-    if message["cancelled"].as_bool() == Some(true) {
-        text.push_str("\n\n(command cancelled)");
-    } else if let Some(code) = message
-        .get("exitCode")
-        .filter(|value| !value.is_null() && value.as_i64() != Some(0))
-    {
-        text.push_str(&format!("\n\nCommand exited with code {code}"));
-    }
-    if message["truncated"].as_bool() == Some(true) {
-        let note = if let Some(path) =
-            string(message, "fullOutputPath").filter(|value| !value.is_empty())
-        {
+    let note = (message["truncated"].as_bool() == Some(true)).then(|| {
+        if let Some(path) = string(message, "fullOutputPath").filter(|value| !value.is_empty()) {
             format!("Output truncated. Full output: {path}")
         } else if let Some(error) =
             string(message, "fullOutputError").filter(|value| !value.is_empty())
@@ -73,10 +59,17 @@ fn bash_text(message: &Value) -> String {
             format!("Output truncated. Could not save the full output: {error}")
         } else {
             "Output truncated".into()
-        };
-        text.push_str(&format!("\n\n[{note}]"));
-    }
-    text
+        }
+    });
+    shell_text(
+        string(message, "command").unwrap_or_default(),
+        string(message, "output").unwrap_or_default(),
+        message["cancelled"].as_bool() == Some(true),
+        message
+            .get("exitCode")
+            .filter(|value| !value.is_null() && value.as_i64() != Some(0)),
+        note.as_deref(),
+    )
 }
 
 pub(super) fn system_state(messages: &[Value]) -> (Option<Value>, Vec<Value>, String) {

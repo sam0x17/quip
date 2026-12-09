@@ -56,6 +56,7 @@ fn worker(paths: RuntimePaths) -> Worker {
         launch_prefix: None,
         deferred_tree: None,
         summary: None,
+        shell: None,
         viewing_older: false,
     }
 }
@@ -439,6 +440,88 @@ async fn reply_result(
     let mut bytes = serde_json::to_vec(&response).unwrap();
     bytes.push(b'\n');
     stream.get_mut().write_all(&bytes).await.unwrap();
+}
+
+#[tokio::test]
+async fn shell_lost_start_reuses_its_exact_request_and_cancel_survives_reconnection() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_dir, paths, listener) = fixture();
+        let (session, branch) = session();
+        let request = UserShellRequest { id: CommandId::new(), session_id: session.id, branch_id: branch.id,
+            command: "echo fire-once".into(), exclude_from_context: true };
+        let scope = request.scope();
+        let id = request.id;
+        let record = UserShellRecord { request: request.clone(), status: UserShellStatus::Running,
+            output: "seen".into(), truncated: false, artifact: None };
+        let server = tokio::spawn(async move {
+            let mut conn = BufReader::new(listener.accept().await.unwrap().0);
+            let req = read_request(&mut conn).await;
+            assert!(matches!(req.action, ClientAction::UserShell(action) if *action == UserShellAction::Start(record.request.clone())));
+            drop(conn);
+            let mut conn = BufReader::new(listener.accept().await.unwrap().0);
+            let retried = read_request(&mut conn).await;
+            assert!(matches!(&retried.action, ClientAction::UserShell(action) if **action == UserShellAction::Start(record.request.clone())));
+            reply(&mut conn, &retried, ServerResult::UserShell(Some(Box::new(record.clone())))).await;
+            let cancel = read_request(&mut conn).await;
+            assert!(matches!(&cancel.action, ClientAction::UserShell(action) if **action == (UserShellAction::Cancel { scope, id })));
+            drop(conn);
+            let mut conn = BufReader::new(listener.accept().await.unwrap().0);
+            let retry = read_request(&mut conn).await;
+            assert!(matches!(&retry.action, ClientAction::UserShell(action) if **action == (UserShellAction::Cancel { scope, id })));
+            reply(&mut conn, &retry, ServerResult::UserShell(Some(Box::new(UserShellRecord {
+                status: UserShellStatus::Cancelled, ..record
+            })))).await;
+        });
+        let (updates, mut rx) = mpsc::channel(8);
+        let mut w = worker(paths);
+        w.attached = Some(session);
+        w.updates = updates;
+        w.handle(Action::RunShell(request)).await.unwrap();
+        w.poll_shell().await.unwrap();
+        assert!(matches!(rx.recv().await, Some(Update::Status(_))));
+        assert!(matches!(rx.recv().await, Some(Update::Shell(record)) if record.output == "seen"));
+        w.handle(Action::CancelShell { scope, id }).await.unwrap();
+        w.poll_shell().await.unwrap();
+        assert!(matches!(rx.recv().await, Some(Update::Status(_))));
+        assert!(matches!(rx.recv().await, Some(Update::Shell(record)) if record.status == UserShellStatus::Cancelled));
+        assert!(w.shell.is_none());
+        server.await.unwrap();
+    }).await.expect("shell reconnect should finish");
+}
+
+#[tokio::test]
+async fn shell_discovers_a_detached_process_and_cancels_by_its_original_id() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_dir, paths, listener) = fixture();
+        let (session, branch) = session();
+        let request = UserShellRequest { id: CommandId::new(), session_id: session.id, branch_id: branch.id,
+            command: "sleep 10".into(), exclude_from_context: false };
+        let scope = request.scope();
+        let id = request.id;
+        let server = tokio::spawn(async move {
+            let mut conn = BufReader::new(listener.accept().await.unwrap().0);
+            let active = read_request(&mut conn).await;
+            assert!(matches!(&active.action, ClientAction::UserShell(action) if **action == UserShellAction::Active(scope)));
+            let record = UserShellRecord { request, status: UserShellStatus::Running,
+                output: "resumed".into(), truncated: false, artifact: None };
+            reply(&mut conn, &active, ServerResult::UserShell(Some(Box::new(record.clone())))).await;
+            let cancel = read_request(&mut conn).await;
+            assert!(matches!(&cancel.action, ClientAction::UserShell(action) if **action == (UserShellAction::Cancel { scope, id })));
+            reply(&mut conn, &cancel, ServerResult::UserShell(Some(Box::new(UserShellRecord {
+                status: UserShellStatus::Cancelled, ..record
+            })))).await;
+        });
+        let (updates, mut rx) = mpsc::channel(8);
+        let mut w = worker(paths);
+        w.attached = Some(session);
+        w.updates = updates;
+        w.poll_shell().await.unwrap();
+        assert!(matches!(rx.recv().await, Some(Update::Shell(record)) if record.output == "resumed"));
+        w.handle(Action::CancelShell { scope, id }).await.unwrap();
+        assert!(matches!(rx.recv().await, Some(Update::Shell(record)) if record.status == UserShellStatus::Cancelled));
+        assert!(w.shell.is_none());
+        server.await.unwrap();
+    }).await.expect("shell discovery should finish");
 }
 
 #[tokio::test]

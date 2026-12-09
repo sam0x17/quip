@@ -20,6 +20,7 @@ pub(super) const GOAL_SCHEMA_VERSION: u32 = 3;
 pub(super) const AGENT_SCHEMA_VERSION: u32 = 4;
 pub(super) const EPHEMERAL_EFFECT_SCHEMA_VERSION: u32 = 5;
 pub(super) const INPUT_QUEUE_SCHEMA_VERSION: u32 = 6;
+pub(super) const USER_SHELL_SCHEMA_VERSION: u32 = 7;
 pub(super) const CHAT_MODELS_SCHEMA_VERSION: u32 = 8;
 const APPLICATION_ID: u32 = 0x5354_5250;
 const FORMAT: &str = "strapon-sqlite-journal";
@@ -149,6 +150,16 @@ pub(super) fn activate_chat_models(tx: &Transaction<'_>, path: Option<&Path>) ->
         path,
         validate(tx, SCHEMA_VERSION)?,
         CHAT_MODELS_SCHEMA_VERSION,
+        MIGRATIONS,
+    )
+}
+
+pub(super) fn activate_user_shell(tx: &Transaction<'_>, path: Option<&Path>) -> Result<()> {
+    apply_steps(
+        tx,
+        path,
+        validate(tx, SCHEMA_VERSION)?,
+        USER_SHELL_SCHEMA_VERSION,
         MIGRATIONS,
     )
 }
@@ -338,9 +349,8 @@ mod tests {
 
     #[test]
     fn chat_models_upgrade_the_user_shell_journal() {
-        const USER_SHELL_VERSION: u32 = 7;
         let mut connection = Connection::open_in_memory().unwrap();
-        let legacy_count = (USER_SHELL_VERSION - BASE_SCHEMA_VERSION) as usize;
+        let legacy_count = (USER_SHELL_SCHEMA_VERSION - BASE_SCHEMA_VERSION) as usize;
         initialize_with_migrations(&mut connection, None, &MIGRATIONS[..legacy_count]).unwrap();
         let mut store = Store {
             connection,
@@ -370,7 +380,10 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(version(&store.connection).unwrap(), USER_SHELL_VERSION);
+        assert_eq!(
+            version(&store.connection).unwrap(),
+            USER_SHELL_SCHEMA_VERSION
+        );
         assert_eq!(
             store.chat_model_preferences(session_id).unwrap().revision,
             0

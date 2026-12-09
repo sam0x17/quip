@@ -114,6 +114,12 @@ pub async fn load_context(
         }
         before = page.last().map(|node| node.id);
         for node in page {
+            if node.payload.is_excluded_user_shell() {
+                if first_kept == Some(node.id) {
+                    break 'pages;
+                }
+                continue;
+            }
             bytes = serialized_size(&node, options.max_text_bytes.saturating_sub(bytes))
                 .and_then(|length| bytes.checked_add(length))
                 .ok_or_else(|| {

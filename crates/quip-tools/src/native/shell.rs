@@ -1,3 +1,4 @@
+use super::shell_guard::ShellGuard;
 use super::{Cancellation, DisplayMode, OutputCapture, ToolContext, check_cancelled};
 use crate::{BashArgs, ToolError, ToolResult};
 use quip_types::{ContentBlock, ProcessIdentity};
@@ -29,6 +30,7 @@ pub(super) struct OwnedProcess {
     reaped: bool,
     // EOF grants execution, so Drop must kill/reap while this stays open.
     gate: Option<ChildStdin>,
+    guard: Option<ShellGuard>,
 }
 
 #[derive(Default)]
@@ -49,6 +51,7 @@ impl OwnedProcess {
             pid,
             reaped: false,
             gate: None,
+            guard: None,
         })
     }
 
@@ -64,6 +67,20 @@ impl OwnedProcess {
             .take()
             .ok_or_else(|| io::Error::other("child has no stdout pipe"))?;
         Ok((ChildStdin::from_std(stdin)?, ChildStdout::from_std(stdout)?))
+    }
+
+    pub(super) fn group(&self) -> Pid {
+        self.guard.as_ref().map_or(self.pid, |guard| guard.group)
+    }
+
+    fn signal_group(&mut self) -> io::Result<()> {
+        if let Some(guard) = &mut self.guard {
+            return guard.kill_group();
+        }
+        match kill_process_group(self.pid, Signal::KILL) {
+            Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     fn exited(&mut self) -> io::Result<bool> {
@@ -96,7 +113,14 @@ impl OwnedProcess {
     /// Darwin signals a snapshot of group members. Forks during that traversal
     /// can miss one signal, so rescan/re-signal before releasing our PID reservation.
     fn kill_group(&mut self, force: bool) -> io::Result<CleanupReport> {
-        self.kill_group_with(force, group_snapshot, std::time::Instant::now)
+        // waitid below inspects the command itself, including its zombie state.
+        // Darwin cannot return BSDInfo for an exited, unreaped command.
+        let command = self.pid;
+        self.kill_group_with(
+            force,
+            |group| group_snapshot(group, command),
+            std::time::Instant::now,
+        )
     }
 
     fn kill_group_with(
@@ -118,7 +142,7 @@ impl OwnedProcess {
             // child reaping exclusively during the syscall gap that remains.
             let leader_exited = self.exited()?;
             let mut should_signal = true;
-            let inspection_error = match inspect(self.pid) {
+            let inspection_error = match inspect(self.group()) {
                 Ok(snapshot) => {
                     let running = snapshot.iter().any(|member| member.runnable);
                     report.background_interrupted |= running;
@@ -160,10 +184,7 @@ impl OwnedProcess {
                 // A signal after failed inspection may interrupt unseen work.
                 // Preserve that uncertainty even if later snapshots succeed.
                 report.inspection_failed |= inspection_error.is_some();
-                match kill_process_group(self.pid, Signal::KILL) {
-                    Ok(()) | Err(rustix::io::Errno::SRCH) => None,
-                    Err(error) => Some(io::Error::from(error)),
-                }
+                self.signal_group().err()
             } else {
                 None
             };
@@ -225,6 +246,7 @@ pub(crate) async fn bash(
     args: BashArgs,
     context: &ToolContext,
     cancellation: Cancellation,
+    guarded: bool,
 ) -> Result<ToolResult, ToolError> {
     check_cancelled(&cancellation)?;
     let timeout = timeout_duration(args.timeout, context.limits.max_execution_time)?;
@@ -238,8 +260,8 @@ pub(crate) async fn bash(
             "shell must be an existing absolute executable path".into(),
         ));
     }
-    let frame = super::encode_exec_gate(&context.shell, &args.command)?;
-    execute_gated(frame, context, cancellation, timeout).await
+    let frame = super::encode_exec_gate(&context.shell, &args.command, guarded)?;
+    execute_gated(frame, context, cancellation, timeout, guarded).await
 }
 
 pub(super) async fn execute_gated(
@@ -247,6 +269,7 @@ pub(super) async fn execute_gated(
     context: &ToolContext,
     cancellation: Cancellation,
     timeout: Duration,
+    guarded: bool,
 ) -> Result<ToolResult, ToolError> {
     check_cancelled(&cancellation)?;
     let started = Instant::now();
@@ -261,6 +284,14 @@ pub(super) async fn execute_gated(
         ));
     }
     let mut capture = OutputCapture::new(context, DisplayMode::Tail)?;
+    let guard = if guarded {
+        Some(ShellGuard::start(&context.exec_helper, &cancellation, deadline).await?)
+    } else {
+        None
+    };
+    let group = guard
+        .as_ref()
+        .map_or(0, |guard| guard.group.as_raw_nonzero().get());
     let child = Command::new(&context.exec_helper)
         .arg("__exec-gate")
         .env_clear()
@@ -270,11 +301,12 @@ pub(super) async fn execute_gated(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .process_group(0)
+        .process_group(group)
         .spawn()?;
     // Install ownership before converting stdio to async handles: registration
     // can fail after spawn, and std::process::Child does not kill on drop.
     let mut process = OwnedProcess::new(child)?;
+    process.guard = guard;
     let gate = process
         .child
         .stdin
@@ -301,7 +333,7 @@ pub(super) async fn execute_gated(
     )
     .map_err(|_| ToolError::Uncertain("could not register shell stderr".into()))?;
 
-    let mut stop = match process_identity(process.pid) {
+    let mut stop = match process_identity(process.pid, process.group()) {
         Ok(identity) => {
             tokio::select! {
                 biased;
@@ -340,8 +372,20 @@ pub(super) async fn execute_gated(
             stop = Stop::TimedOut;
         }
     }
+    if stop == Stop::Finished && guarded {
+        // EOF can also mean the daemon died. A guarded shell needs this
+        // explicit grant after its complete frame before EOF may release it.
+        stop = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Stop::Cancelled,
+            _ = sleep_until(deadline) => Stop::TimedOut,
+            write = process.gate.as_mut().expect("owned execution gate").write_all(&[super::gate::SHELL_GRANT]) => {
+                if write.is_ok() { Stop::Finished } else { Stop::BindFailed }
+            }
+        };
+    }
     if stop == Stop::Finished {
-        // A complete frame plus EOF grants execution. On cancellation the pipe
+        // A complete, authorized frame plus EOF grants execution. On cancellation the pipe
         // stays in OwnedProcess until its Drop/cleanup has stopped the helper.
         drop(process.gate.take());
     }
@@ -369,7 +413,7 @@ pub(super) async fn execute_gated(
                 read = stdout.read(&mut stdout_chunk), if stdout_open => {
                     match read {
                         Ok(0) => stdout_open = false,
-                        Ok(length) => match capture.push(&stdout_chunk[..length]) {
+                        Ok(length) => match capture_shell_output(&mut capture, context, &stdout_chunk[..length]) {
                             Ok(true) => {},
                             Ok(false) => { stop = Stop::OutputLimit; break; },
                             Err(_) => { stop = Stop::CaptureFailed; break; }
@@ -380,7 +424,7 @@ pub(super) async fn execute_gated(
                 read = stderr.read(&mut stderr_chunk), if stderr_open => {
                     match read {
                         Ok(0) => stderr_open = false,
-                        Ok(length) => match capture.push(&stderr_chunk[..length]) {
+                        Ok(length) => match capture_shell_output(&mut capture, context, &stderr_chunk[..length]) {
                             Ok(true) => {},
                             Ok(false) => { stop = Stop::OutputLimit; break; },
                             Err(_) => { stop = Stop::CaptureFailed; break; }
@@ -492,6 +536,16 @@ pub(super) async fn execute_gated(
     Ok(result)
 }
 
+fn capture_shell_output(
+    capture: &mut OutputCapture,
+    context: &ToolContext,
+    bytes: &[u8],
+) -> Result<bool, ToolError> {
+    let keep_going = capture.push(bytes)?;
+    context.process_observer.output(bytes);
+    Ok(keep_going)
+}
+
 async fn drain_one(reader: &mut (impl AsyncRead + Unpin), buffer: &mut [u8]) -> io::Result<usize> {
     reader.read(buffer).await
 }
@@ -532,13 +586,13 @@ fn validate_environment(context: &ToolContext) -> Result<(), ToolError> {
     Ok(())
 }
 
-fn process_identity(pid: Pid) -> io::Result<ProcessIdentity> {
+fn process_identity(pid: Pid, group: Pid) -> io::Result<ProcessIdentity> {
     let (start_identity, boot_identity) = platform_identity(pid.as_raw_nonzero().get())?;
     Ok(ProcessIdentity {
         pid: pid.as_raw_nonzero().get() as u32,
         start_identity,
         boot_identity,
-        process_group: Some(pid.as_raw_nonzero().get() as u32),
+        process_group: Some(group.as_raw_nonzero().get() as u32),
     })
 }
 
@@ -550,12 +604,16 @@ struct GroupMember {
 }
 
 #[cfg(target_os = "linux")]
-fn group_snapshot(group: Pid) -> io::Result<Vec<GroupMember>> {
-    linux_group_snapshot(group, std::path::Path::new("/proc"))
+fn group_snapshot(group: Pid, command: Pid) -> io::Result<Vec<GroupMember>> {
+    linux_group_snapshot(group, command, std::path::Path::new("/proc"))
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn linux_group_snapshot(group: Pid, proc_root: &std::path::Path) -> io::Result<Vec<GroupMember>> {
+fn linux_group_snapshot(
+    group: Pid,
+    command: Pid,
+    proc_root: &std::path::Path,
+) -> io::Result<Vec<GroupMember>> {
     use std::io::Read;
     let mut members = Vec::new();
     for (index, entry) in std::fs::read_dir(proc_root)?.enumerate() {
@@ -573,7 +631,7 @@ fn linux_group_snapshot(group: Pid, proc_root: &std::path::Path) -> io::Result<V
         let Some(pid) = Pid::from_raw(pid) else {
             continue;
         };
-        if pid == group {
+        if pid == group || pid == command {
             continue;
         }
         // Kernel threads can have group zero. Rustix getpgid assumes a positive
@@ -606,12 +664,12 @@ fn linux_group_snapshot(group: Pid, proc_root: &std::path::Path) -> io::Result<V
 }
 
 #[cfg(target_os = "macos")]
-fn group_snapshot(group: Pid) -> io::Result<Vec<GroupMember>> {
+fn group_snapshot(group: Pid, command: Pid) -> io::Result<Vec<GroupMember>> {
     use libproc::processes::{ProcFilter, pids_by_type};
     let group = group.as_raw_nonzero().get() as u32;
     let mut members = Vec::new();
     for pid in pids_by_type(ProcFilter::ByProgramGroup { pgrpid: group })? {
-        if pid == 0 || pid == group {
+        if pid == 0 || pid == group || pid == command.as_raw_nonzero().get() as u32 {
             continue;
         }
         // A member can disappear after listing. Retry an unresolved snapshot;
@@ -824,7 +882,7 @@ mod tests {
             .unwrap();
         }
         let group = Pid::from_raw(100).unwrap();
-        let members = linux_group_snapshot(group, proc_root.path()).unwrap();
+        let members = linux_group_snapshot(group, group, proc_root.path()).unwrap();
         assert_eq!(members.len(), 3);
         assert_eq!(members[0].pid, 101);
         assert_eq!(members[0].start_identity, "11");
@@ -842,17 +900,17 @@ mod tests {
         // A process can disappear between enumerating and opening its stat file.
         // That incomplete snapshot cannot prove that no descendants remain.
         std::fs::create_dir(proc_root.path().join("103")).unwrap();
-        assert!(linux_group_snapshot(group, proc_root.path()).is_err());
+        assert!(linux_group_snapshot(group, group, proc_root.path()).is_err());
         // A malformed stat file also cannot prove quiescence.
         std::fs::write(proc_root.path().join("103/stat"), b"invalid").unwrap();
-        assert!(linux_group_snapshot(group, proc_root.path()).is_err());
+        assert!(linux_group_snapshot(group, group, proc_root.path()).is_err());
         // A readable process in the middle of exit can have an unknown group.
         std::fs::write(
             proc_root.path().join("103/stat"),
             b"103 (exiting) Z 1 -1 100 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 13 0\n",
         )
         .unwrap();
-        assert!(linux_group_snapshot(group, proc_root.path()).is_err());
+        assert!(linux_group_snapshot(group, group, proc_root.path()).is_err());
     }
 
     #[test]

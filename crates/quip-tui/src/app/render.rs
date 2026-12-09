@@ -11,7 +11,7 @@ use crate::{
     palette::{editor_border, logo, role},
     transcript::{safe_text, wrap_preview},
 };
-use quip_types::{QueuedInputKind, ResourceInventory, RunState, TurnPhase};
+use quip_types::{QueuedInputKind, ResourceInventory, RunState, SessionShellActivity, TurnPhase};
 use ratatui::{
     Frame,
     layout::Rect,
@@ -250,6 +250,12 @@ impl App {
         lines.extend_from_slice(self.transcript.rows(width));
         if !self.older {
             lines.extend(self.preview_rows(width));
+            for shell in &self.shells {
+                lines.extend(
+                    self.transcript
+                        .shell_preview_rows(shell, self.spinner(), width),
+                );
+            }
         }
         if visible_status(&self.status) {
             lines.push(Line::raw(""));
@@ -442,6 +448,9 @@ impl App {
     }
 
     fn border_style(&self) -> Style {
+        if self.editor.text().trim_start().starts_with('!') {
+            return role("bashMode");
+        }
         editor_border(
             self.effective_profile()
                 .map_or("off", |profile| &profile.thinking),
@@ -622,6 +631,7 @@ impl App {
                 row.first_prompt
                     .as_deref()
                     .or(objective)
+                    .or_else(|| row.shell.map(|_| "Shell command"))
                     .unwrap_or("(empty session)")
             } else {
                 &row.session.name
@@ -703,7 +713,7 @@ impl App {
             } else {
                 state
             };
-            let right = match &row.goal {
+            let mut right = match &row.goal {
                 Some(goal) => {
                     let status = status_label(goal.status);
                     let run_state = if state.trim_start() == status {
@@ -715,6 +725,9 @@ impl App {
                 }
                 None => format!("{right}{state}"),
             };
+            if row.shell == Some(SessionShellActivity::Running) {
+                right.push_str(" shell running");
+            }
             let right = if let Some((agent, label)) = agent.zip(agent_state) {
                 format!("agent {label} · {} · {right}", agent.model)
             } else {

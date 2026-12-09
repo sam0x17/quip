@@ -411,8 +411,14 @@ impl Git {
         let mut context = self.context.clone();
         context.cwd = cwd.to_owned();
         let frame = super::super::gate::encode_argv_gate(&self.program, &self.argv(args))?;
-        super::super::shell::execute_gated(frame, &context, self.cancellation.clone(), timeout)
-            .await
+        super::super::shell::execute_gated(
+            frame,
+            &context,
+            self.cancellation.clone(),
+            timeout,
+            false,
+        )
+        .await
     }
 }
 

@@ -92,6 +92,9 @@ enum Action {
     #[cfg(target_os = "macos")]
     #[command(name = "__clipboard-read", hide = true)]
     ClipboardRead { name: Option<String> },
+    /// Own the process group of an interactive shell until its daemon disconnects.
+    #[command(name = "__shell-guard", hide = true)]
+    ShellGuard,
     /// Run or manage the per-user daemon.
     Daemon {
         #[command(subcommand)]
@@ -325,6 +328,10 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
         quip_tools::exec_shell_gate()?;
         return Ok(());
     }
+    if matches!(arguments.command, Some(Action::ShellGuard)) {
+        quip_tools::run_shell_guard()?;
+        return Ok(());
+    }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
@@ -377,7 +384,9 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         Action::ClipboardRead { .. } => {
             unreachable!("clipboard read is handled before runtime startup")
         }
-        Action::ExecGate => unreachable!("exec gate is handled before runtime startup"),
+        Action::ExecGate | Action::ShellGuard => {
+            unreachable!("exec gate is handled before runtime startup")
+        }
         Action::Daemon { command } => daemon_cli::run(paths, command).await?,
         Action::Start => daemon_cli::run(paths, DaemonAction::Start).await?,
         Action::Stop { force } => daemon_cli::run(paths, DaemonAction::Stop { force }).await?,
@@ -431,6 +440,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 | Action::Model { .. }
                 | Action::Path
                 | Action::ExecGate
+                | Action::ShellGuard
                 | Action::Resume { .. }
                 | Action::Continue => unreachable!(),
             };

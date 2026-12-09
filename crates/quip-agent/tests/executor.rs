@@ -639,6 +639,152 @@ impl FakeServer {
 }
 
 #[tokio::test]
+async fn user_shell_context_survives_resume_and_fork_without_private_results() {
+    let server = FakeServer::start(vec![answer("Completed."), answer("Fork completed.")]).await;
+    let mut fixture = Fixture::with_storage(server.endpoint.clone(), true, true);
+    fixture.executor.request_options.max_text_bytes = 32 * 1024;
+    let visible = UserShellResult {
+        command: "list-visible".into(),
+        output: "shared observation 雪".into(),
+        exit_code: Some(7),
+        cancelled: false,
+        exclude_from_context: false,
+        truncated: true,
+    };
+    let cancelled = UserShellResult {
+        command: "cancel-visible".into(),
+        output: String::new(),
+        exit_code: Some(130),
+        cancelled: true,
+        exclude_from_context: false,
+        truncated: false,
+    };
+    let private = UserShellResult {
+        command: "private-command".into(),
+        output: format!("private-output{}", "\u{1}".repeat(8 * 1024)),
+        exit_code: Some(0),
+        cancelled: false,
+        exclude_from_context: true,
+        truncated: false,
+    };
+    for result in [visible, cancelled, private.clone()] {
+        fixture.append(NodePayload::UserShell(result));
+    }
+
+    let database = fixture.root.path().join("sessions.sqlite3");
+    let resumed = {
+        let mut store = fixture.journal.store.lock().unwrap();
+        store
+            .execute(
+                &CommandRequest::new(Command::SetRunState {
+                    lease: fixture.run.lease(),
+                    state: RunState::Paused,
+                    reason: None,
+                }),
+                1_001,
+            )
+            .unwrap();
+        *store = Store::open(database).unwrap();
+        let paused = store.get_run(fixture.run.id).unwrap();
+        let resumed = store
+            .execute(
+                &CommandRequest::new(Command::ResumeRun {
+                    run_id: paused.id,
+                    expected_epoch: paused.epoch,
+                }),
+                1_002,
+            )
+            .unwrap();
+        let CommandResult::Run(run) = resumed.result else {
+            panic!("resume must return the new run lease");
+        };
+        run
+    };
+    assert!(matches!(
+        fixture
+            .executor
+            .execute(resumed.lease(), Cancellation::new())
+            .await
+            .unwrap(),
+        TurnOutcome::Completed
+    ));
+
+    let fork_run = {
+        let mut store = fixture.journal.store.lock().unwrap();
+        let source = store.get_session(resumed.session_id).unwrap();
+        let branch = store.get_branch(resumed.branch_id).unwrap();
+        let session_id = SessionId::new();
+        let branch_id = BranchId::new();
+        store
+            .execute(
+                &CommandRequest::new(Command::ForkSession {
+                    source_session_id: source.id,
+                    expected_revision: source.metadata_revision,
+                    expected_context_revision: branch.context_revision,
+                    target: SessionForkTarget::ActiveLeaf,
+                    id: session_id,
+                    branch_id,
+                }),
+                1_003,
+            )
+            .unwrap();
+        assert!(
+            store
+                .read_branch(branch_id, None, 100)
+                .unwrap()
+                .iter()
+                .any(|node| { node.payload == NodePayload::UserShell(private.clone()) })
+        );
+        let fork = store.get_branch(branch_id).unwrap();
+        let result = store
+            .execute(
+                &CommandRequest::new(Command::BeginTurn {
+                    id: RunId::new(),
+                    session_id,
+                    branch_id,
+                    expected_revision: fork.context_revision,
+                    user_node_id: NodeId::new(),
+                    message: Message::text(Role::User, "Continue from this fork."),
+                }),
+                1_004,
+            )
+            .unwrap();
+        let CommandResult::Run(run) = result.result else {
+            panic!("fork must have its own run");
+        };
+        run
+    };
+    assert!(matches!(
+        fixture
+            .executor
+            .execute(fork_run.lease(), Cancellation::new())
+            .await
+            .unwrap(),
+        TurnOutcome::Completed
+    ));
+
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 2);
+    for request in requests {
+        let messages = request["messages"].as_array().unwrap();
+        for expected in [
+            "Ran `list-visible`\n```\nshared observation 雪\n```\n\nCommand exited with code 7\n\n[Output truncated]",
+            "Ran `cancel-visible`\n(no output)\n\n(command cancelled)",
+        ] {
+            assert!(
+                messages.iter().any(|message| {
+                    message["role"] == "user" && message["content"][0]["text"] == expected
+                }),
+                "missing shell result {expected:?} in {messages:?}"
+            );
+        }
+        let wire = request.to_string();
+        assert!(!wire.contains("private-command"));
+        assert!(!wire.contains("private-output"));
+    }
+}
+
+#[tokio::test]
 async fn tool_round_trip_persists_file_effects_results_and_final_answer() {
     let server = FakeServer::start(vec![
         tool_reply(
