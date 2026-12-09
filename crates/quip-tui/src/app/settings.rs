@@ -688,8 +688,13 @@ impl Modal {
                     rows.push(Line::raw(""));
                     let selection_is_checkbox = options[self.selected].starts_with(['☐', '☑']);
                     let footer = if selection_is_checkbox {
+                        let escape = if matches!(self.mode, Mode::Main) {
+                            "cancel"
+                        } else {
+                            "back"
+                        };
                         hint(
-                            &[("↑↓", "move"), ("space/enter", "toggle"), ("esc", "back")],
+                            &[("↑↓", "move"), ("space/enter", "toggle"), ("esc", escape)],
                             muted,
                         )
                     } else {
@@ -836,14 +841,31 @@ fn push_choices(
     muted: Style,
 ) -> Vec<(usize, usize)> {
     let mut hits = Vec::new();
+    let label_width = options
+        .iter()
+        .filter_map(|option| option.split_once(": ").map(|(label, _)| label.width()))
+        .max()
+        .unwrap_or(0);
     let draw_option = |index: usize| {
         let (marker, style) = if index == selected {
             (" ▸ ", accent.add_modifier(Modifier::BOLD))
         } else {
             ("   ", Style::default())
         };
+        let text = safe_text(&options[index]);
+        if let Some((label, value)) = text.split_once(": ")
+            && !value.contains('\n')
+            && marker.width() + label_width + 3 + value.width() < usize::from(width)
+        {
+            return vec![Line::from(vec![
+                Span::styled(marker, style),
+                Span::styled(label.to_owned(), style),
+                Span::raw(" ".repeat(label_width.saturating_sub(label.width()) + 3)),
+                Span::styled(value.to_owned(), muted),
+            ])];
+        }
         let mut lines = Vec::new();
-        push_text(&mut lines, &options[index], marker, width, style);
+        push_text(&mut lines, &text, marker, width, style);
         lines
     };
     // Start with the focused item, then fit its neighbours using their wrapped heights.
@@ -1019,7 +1041,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(text[1], " Quip settings");
         assert_eq!(text[2], " /quip-test-config/settings.toml");
-        assert_eq!(text[4], " ▸ External model: local-qwen4");
+        assert!(text[4].starts_with(" ▸ External model") && text[4].ends_with("local-qwen4"));
         assert_eq!(text[5], "");
         assert!(text[6].contains("Separate model instances"));
         assert!(text.iter().any(|row| row.contains("☑  Codex skills")));
