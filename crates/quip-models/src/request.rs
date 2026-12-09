@@ -2,6 +2,7 @@ use crate::{
     ErrorKind, ModelError, ProviderProfile, ProviderProtocol, Result, StreamLimits, ToolCall,
     catalog::{ReasoningLevel, Sampling},
     types::{valid_tool_call_id, valid_tool_name},
+    vision,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use quip_types::ToolDefinition;
@@ -218,36 +219,49 @@ pub(crate) fn encode_request(
     limits: &StreamLimits,
 ) -> Result<Vec<u8>> {
     encode_bounded(
-        &prepare_wire(request, profile, limits)?,
+        &prepare_wire(request, profile, limits, &mut ImageParts::Send)?,
         limits.request_bytes,
     )
 }
 
-/// Count text and tools with the backend's generation template. The oMLX
-/// tokenizer omits image expansion. llama.cpp's projector count is unqualified.
+/// Images left out of a tokenizer request, with their estimated prompt tokens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OmittedImages {
+    pub(crate) count: usize,
+    pub(crate) tokens: u64,
+}
+
+/// How request preparation treats image inputs.
+enum ImageParts {
+    /// Send each image as a data URL part.
+    Send,
+    /// Leave image parts out and add up each image's estimated prompt tokens.
+    Estimate(OmittedImages),
+}
+
+/// Count text and tools with the backend's generation template. Neither
+/// tokenizer route is used for images: oMLX rejects image parts, and
+/// llama.cpp's projector count is unqualified. Image parts are left out of the
+/// body, and the profile's vision-token estimate for each one is returned
+/// separately. The Qwen4 template renders an image part as its own
+/// `<|vision_start|><|image_pad|><|vision_end|>` segment, which the estimate
+/// already includes. The remaining text counts the same, except that oMLX
+/// joins a message's text-only parts with newlines.
 pub(crate) fn encode_tokenize_request(
     request: &CompletionRequest,
     profile: &ProviderProfile,
     limits: &StreamLimits,
-) -> Result<Vec<u8>> {
-    if request.messages.iter().any(|message| match message {
-        RequestMessage::User { content } => content
-            .iter()
-            .any(|part| matches!(part, UserContent::Image(_))),
-        RequestMessage::Tool { images, .. } => !images.is_empty(),
-        _ => false,
-    }) {
-        return Err(ModelError::new(
-            ErrorKind::Unsupported,
-            "exact token counting does not support image inputs",
-        ));
-    }
+) -> Result<(Vec<u8>, OmittedImages)> {
+    let mut image_parts = ImageParts::Estimate(OmittedImages::default());
+    let prepared = prepare_wire(request, profile, limits, &mut image_parts)?;
+    let ImageParts::Estimate(omitted) = image_parts else {
+        unreachable!("tokenizer preparation estimates images")
+    };
     if profile.protocol == ProviderProtocol::LlamaCpp {
         // /v1/chat/completions/input_tokens calls the same OAI chat parser as
         // generation and returns JSON even when the request specifies stream.
-        return encode_request(request, profile, limits);
+        return Ok((encode_bounded(&prepared, limits.request_bytes)?, omitted));
     }
-    let prepared = prepare_wire(request, profile, limits)?;
     let wire = TokenizeWireRequest {
         model: prepared.model,
         messages: prepared.messages,
@@ -263,13 +277,14 @@ pub(crate) fn encode_tokenize_request(
             }
         }),
     };
-    encode_bounded(&wire, limits.request_bytes)
+    Ok((encode_bounded(&wire, limits.request_bytes)?, omitted))
 }
 
 fn prepare_wire<'a>(
     request: &'a CompletionRequest,
     profile: &'a ProviderProfile,
     limits: &StreamLimits,
+    image_parts: &mut ImageParts,
 ) -> Result<WireRequest<'a>> {
     if request.messages.is_empty() || profile.model.is_empty() {
         return Err(invalid("a model and at least one message are required"));
@@ -335,6 +350,7 @@ fn prepare_wire<'a>(
             }
             RequestMessage::User { content } => {
                 let mut parts = Vec::new();
+                let mut omitted = false;
                 for part in content {
                     budget.charge(32)?;
                     match part {
@@ -344,12 +360,20 @@ fn prepare_wire<'a>(
                         }
                         UserContent::Text(_) => {}
                         UserContent::Image(image) => {
-                            parts.push(prepare_image(image, profile, limits, &mut budget)?);
+                            match image_part(image, profile, limits, &mut budget, image_parts)? {
+                                Some(part) => parts.push(part),
+                                None => omitted = true,
+                            }
                         }
                     }
                 }
                 if parts.is_empty() {
-                    return Err(invalid("user messages must contain text or an image"));
+                    if !omitted {
+                        return Err(invalid("user messages must contain text or an image"));
+                    }
+                    // Keep the turn: an image-only message still renders its
+                    // role markers.
+                    parts.push(WireUserContent::Text { text: "".into() });
                 }
                 messages.push(WireMessage::User { content: parts });
             }
@@ -446,9 +470,19 @@ fn prepare_wire<'a>(
                         }
                         for image in images {
                             budget.charge(32)?;
-                            parts.push(prepare_image(image, profile, limits, &mut budget)?);
+                            parts.extend(image_part(
+                                image,
+                                profile,
+                                limits,
+                                &mut budget,
+                                image_parts,
+                            )?);
                         }
-                        WireToolContent::Parts(parts)
+                        if parts.is_empty() {
+                            WireToolContent::Text("")
+                        } else {
+                            WireToolContent::Parts(parts)
+                        }
                     };
                     ordered_replies.push((
                         position,
@@ -477,7 +511,13 @@ fn prepare_wire<'a>(
                 }
                 for image in images {
                     budget.charge(32)?;
-                    tool_images.push(prepare_image(image, profile, limits, &mut budget)?);
+                    tool_images.extend(image_part(
+                        image,
+                        profile,
+                        limits,
+                        &mut budget,
+                        image_parts,
+                    )?);
                 }
             }
         }
@@ -549,12 +589,30 @@ impl PreparationBudget {
     }
 }
 
-fn prepare_image<'a>(
+/// The wire part for an image, or `None` when the request leaves images out.
+fn image_part<'a>(
     image: &ImageSource,
     profile: &ProviderProfile,
     limits: &StreamLimits,
     budget: &mut PreparationBudget,
-) -> Result<WireUserContent<'a>> {
+    mode: &mut ImageParts,
+) -> Result<Option<WireUserContent<'a>>> {
+    match mode {
+        ImageParts::Send => prepare_image(image, profile, limits, budget).map(Some),
+        ImageParts::Estimate(omitted) => {
+            let tokens = estimate_image(image, profile, limits, budget)?;
+            omitted.count += 1;
+            omitted.tokens = omitted.tokens.saturating_add(tokens);
+            Ok(None)
+        }
+    }
+}
+
+fn admit_image(
+    profile: &ProviderProfile,
+    limits: &StreamLimits,
+    budget: &mut PreparationBudget,
+) -> Result<()> {
     if !profile.supports_images {
         return Err(invalid("the endpoint has no configured image support"));
     }
@@ -562,6 +620,43 @@ fn prepare_image<'a>(
         return Err(exceeded("too many images in one request"));
     }
     budget.images += 1;
+    Ok(())
+}
+
+/// Validate an image as `prepare_image` would and return its estimated prompt
+/// tokens for this profile. The bytes are not encoded or sent.
+fn estimate_image(
+    image: &ImageSource,
+    profile: &ProviderProfile,
+    limits: &StreamLimits,
+    budget: &mut PreparationBudget,
+) -> Result<u64> {
+    admit_image(profile, limits, budget)?;
+    let dimensions = match image {
+        ImageSource::Inline { media_type, bytes } => {
+            validate_media_type(media_type)?;
+            if bytes.is_empty() || bytes.len() > limits.image_bytes {
+                return Err(exceeded(
+                    "image exceeds the configured byte limit or is empty",
+                ));
+            }
+            vision::read_image_dimensions(io::Cursor::new(bytes))
+        }
+        ImageSource::DataUrl(url) => {
+            let decoded = decode_data_url(url, limits)?;
+            vision::read_image_dimensions(io::Cursor::new(decoded))
+        }
+    };
+    Ok(profile.image_tokens.image_tokens(dimensions))
+}
+
+fn prepare_image<'a>(
+    image: &ImageSource,
+    profile: &ProviderProfile,
+    limits: &StreamLimits,
+    budget: &mut PreparationBudget,
+) -> Result<WireUserContent<'a>> {
+    admit_image(profile, limits, budget)?;
     let url = match image {
         ImageSource::Inline { media_type, bytes } => {
             validate_media_type(media_type)?;
@@ -580,33 +675,39 @@ fn prepare_image<'a>(
             // Charge before parsing or decoding: supplied URLs cannot allocate
             // an additional unbounded image buffer during preparation.
             budget.charge(url.len())?;
-            let (header, encoded) = url
-                .strip_prefix("data:")
-                .and_then(|value| value.split_once(','))
-                .ok_or_else(|| invalid("images require a base64 data URL"))?;
-            let media_type = header
-                .strip_suffix(";base64")
-                .ok_or_else(|| invalid("images require a base64 data URL"))?;
-            validate_media_type(media_type)?;
-            let maximum_encoded = base64::encoded_len(limits.image_bytes, true)
-                .ok_or_else(|| exceeded("image limit is too large"))?;
-            if encoded.is_empty() || encoded.len() > maximum_encoded {
-                return Err(exceeded(
-                    "image exceeds the configured byte limit or is empty",
-                ));
-            }
-            let decoded = STANDARD
-                .decode(encoded)
-                .map_err(|_| invalid("image data URL has invalid base64"))?;
-            if decoded.len() > limits.image_bytes {
-                return Err(exceeded("image exceeds the configured byte limit"));
-            }
+            decode_data_url(url, limits)?;
             url.clone()
         }
     };
     Ok(WireUserContent::ImageUrl {
         image_url: WireImageUrl { url },
     })
+}
+
+/// Validate a base64 image data URL and return its decoded bytes.
+fn decode_data_url(url: &str, limits: &StreamLimits) -> Result<Vec<u8>> {
+    let (header, encoded) = url
+        .strip_prefix("data:")
+        .and_then(|value| value.split_once(','))
+        .ok_or_else(|| invalid("images require a base64 data URL"))?;
+    let media_type = header
+        .strip_suffix(";base64")
+        .ok_or_else(|| invalid("images require a base64 data URL"))?;
+    validate_media_type(media_type)?;
+    let maximum_encoded = base64::encoded_len(limits.image_bytes, true)
+        .ok_or_else(|| exceeded("image limit is too large"))?;
+    if encoded.is_empty() || encoded.len() > maximum_encoded {
+        return Err(exceeded(
+            "image exceeds the configured byte limit or is empty",
+        ));
+    }
+    let decoded = STANDARD
+        .decode(encoded)
+        .map_err(|_| invalid("image data URL has invalid base64"))?;
+    if decoded.len() > limits.image_bytes {
+        return Err(exceeded("image exceeds the configured byte limit"));
+    }
+    Ok(decoded)
 }
 
 fn validate_media_type(value: &str) -> Result<()> {
@@ -707,15 +808,12 @@ mod tests {
     }
 
     fn encoded(request: &CompletionRequest) -> Value {
-        serde_json::from_slice(
-            &encode_request(
-                request,
-                &ProviderProfile::qwen_omlx("local-qwen4"),
-                &StreamLimits::default(),
-            )
-            .unwrap(),
-        )
-        .unwrap()
+        encoded_with(request, &ProviderProfile::qwen_omlx("local-qwen4"))
+    }
+
+    fn encoded_with(request: &CompletionRequest, profile: &ProviderProfile) -> Value {
+        serde_json::from_slice(&encode_request(request, profile, &StreamLimits::default()).unwrap())
+            .unwrap()
     }
 
     fn tool_call(id: &str) -> ToolCall {
@@ -783,15 +881,14 @@ mod tests {
             RequestMessage::user("Continue"),
         ]);
         let inference = encoded(&request);
-        let count: Value = serde_json::from_slice(
-            &encode_tokenize_request(
-                &request,
-                &ProviderProfile::qwen_omlx("local-qwen4"),
-                &StreamLimits::default(),
-            )
-            .unwrap(),
+        let (body, omitted) = encode_tokenize_request(
+            &request,
+            &ProviderProfile::qwen_omlx("local-qwen4"),
+            &StreamLimits::default(),
         )
         .unwrap();
+        assert_eq!(omitted, OmittedImages::default());
+        let count: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(
             count,
             json!({
@@ -830,7 +927,8 @@ mod tests {
                     &ProviderProfile::qwen_omlx("local-qwen4"),
                     &StreamLimits::default(),
                 )
-                .unwrap(),
+                .unwrap()
+                .0,
             )
             .unwrap();
             let expected = if level == ReasoningLevel::Off {
@@ -858,46 +956,192 @@ mod tests {
                 &ProviderProfile::generic("generic", 1024),
                 &StreamLimits::default(),
             )
-            .unwrap(),
+            .unwrap()
+            .0,
         )
         .unwrap();
         assert!(generic.get("chat_template_kwargs").is_none());
     }
 
+    /// A PNG signature and IHDR declaring the given size. Nothing decodes pixels.
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(&[8, 2, 0, 0, 0]);
+        bytes
+    }
+
+    fn image_parts(value: &Value) -> usize {
+        value["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|message| message["content"].as_array())
+            .flatten()
+            .filter(|part| part["type"] == "image_url")
+            .count()
+    }
+
     #[test]
-    fn token_count_refuses_user_and_tool_images_instead_of_silently_undercounting() {
-        for messages in [
-            vec![RequestMessage::User {
-                content: vec![
-                    UserContent::Text("Look".into()),
-                    UserContent::Image(image()),
-                ],
-            }],
-            vec![
-                assistant(vec![tool_call("call1")]),
+    fn token_count_omits_user_and_tool_images_and_estimates_them_separately() {
+        let screenshot = || ImageSource::Inline {
+            media_type: "image/png".into(),
+            bytes: png(1920, 1080),
+        };
+        let photo = ImageSource::DataUrl(format!(
+            "data:image/png;base64,{}",
+            STANDARD.encode(png(4000, 3000))
+        ));
+        let request = CompletionRequest {
+            messages: vec![
+                RequestMessage::User {
+                    content: vec![
+                        UserContent::Text("Look".into()),
+                        UserContent::Image(screenshot()),
+                    ],
+                },
+                // An image-only message keeps its turn with an empty text part.
+                RequestMessage::User {
+                    content: vec![UserContent::Image(screenshot())],
+                },
+                RequestMessage::Assistant {
+                    text: String::new(),
+                    thinking: None,
+                    tool_calls: vec![tool_call("call1"), tool_call("call2")],
+                },
                 RequestMessage::Tool {
                     call_id: "call1".into(),
                     content: "Image result".into(),
-                    images: vec![image()],
+                    images: vec![photo.clone(), image()],
+                },
+                RequestMessage::Tool {
+                    call_id: "call2".into(),
+                    content: String::new(),
+                    images: vec![screenshot()],
                 },
             ],
+            ..Default::default()
+        };
+        // 1920 x 1080 is 2,042 tokens on every profile and unreadable bytes
+        // cost the profile's largest image. 4000 x 3000 depends on the
+        // backend's downscale.
+        for (profile, photo_tokens, unknown) in [
+            (ProviderProfile::qwen_omlx("local-qwen4"), 3_074, 4_098),
+            (ProviderProfile::qwen_llama_cpp("managed"), 2_069, 2_118),
+            (
+                ProviderProfile {
+                    supports_tools: true,
+                    supports_images: true,
+                    ..ProviderProfile::generic("generic", 1024)
+                },
+                11_752,
+                16_386,
+            ),
         ] {
-            let request = CompletionRequest {
-                messages,
-                ..Default::default()
+            let (body, omitted) =
+                encode_tokenize_request(&request, &profile, &StreamLimits::default()).unwrap();
+            assert_eq!(
+                omitted,
+                OmittedImages {
+                    count: 5,
+                    tokens: 3 * 2_042 + photo_tokens + unknown,
+                },
+                "{:?}",
+                profile.protocol
+            );
+            let counted: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(image_parts(&counted), 0);
+            assert!(!String::from_utf8(body).unwrap().contains("base64"));
+            let sent = encoded_with(&request, &profile);
+            assert_eq!(image_parts(&sent), 5);
+            // Every text part the backend receives is counted, in order.
+            let texts = |value: &Value| {
+                value["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|message| match &message["content"] {
+                        Value::Array(parts) => parts
+                            .iter()
+                            .filter(|part| part["type"] == "text")
+                            .map(|part| part["text"].as_str().unwrap())
+                            .collect::<Vec<_>>()
+                            .join("|"),
+                        Value::String(text) => text.clone(),
+                        _ => String::new(),
+                    })
+                    .collect::<Vec<_>>()
             };
-            for profile in [
-                ProviderProfile::qwen_omlx("local-qwen4"),
-                ProviderProfile::generic("generic", 1024),
-            ] {
-                assert_eq!(
-                    encode_tokenize_request(&request, &profile, &StreamLimits::default())
-                        .unwrap_err()
-                        .kind,
-                    ErrorKind::Unsupported
-                );
-            }
+            assert_eq!(texts(&counted), texts(&sent), "{:?}", profile.protocol);
+            assert_eq!(
+                counted["messages"][1]["content"],
+                json!([{"type":"text","text":""}])
+            );
         }
+    }
+
+    #[test]
+    fn token_count_validates_omitted_images_like_generation() {
+        let message = |image| CompletionRequest {
+            messages: vec![RequestMessage::User {
+                content: vec![UserContent::Image(image)],
+            }],
+            ..Default::default()
+        };
+        let profile = ProviderProfile::qwen_omlx("local-qwen4");
+        for (image, kind) in [
+            (
+                ImageSource::Inline {
+                    media_type: "image/svg+xml".into(),
+                    bytes: vec![1],
+                },
+                ErrorKind::InvalidRequest,
+            ),
+            (
+                ImageSource::Inline {
+                    media_type: "image/png".into(),
+                    bytes: Vec::new(),
+                },
+                ErrorKind::LimitExceeded,
+            ),
+            (
+                ImageSource::DataUrl("data:image/png;base64,***".into()),
+                ErrorKind::InvalidRequest,
+            ),
+        ] {
+            assert_eq!(
+                encode_tokenize_request(&message(image), &profile, &StreamLimits::default())
+                    .unwrap_err()
+                    .kind,
+                kind
+            );
+        }
+        let limits = StreamLimits {
+            images: 1,
+            ..Default::default()
+        };
+        let mut two = message(image());
+        let RequestMessage::User { content } = &mut two.messages[0] else {
+            unreachable!()
+        };
+        content.push(UserContent::Image(image()));
+        assert_eq!(
+            encode_tokenize_request(&two, &profile, &limits)
+                .unwrap_err()
+                .kind,
+            ErrorKind::LimitExceeded
+        );
+        assert_eq!(
+            encode_tokenize_request(
+                &message(image()),
+                &ProviderProfile::generic("text-only", 1024),
+                &StreamLimits::default()
+            )
+            .unwrap_err()
+            .kind,
+            ErrorKind::InvalidRequest
+        );
     }
 
     #[test]

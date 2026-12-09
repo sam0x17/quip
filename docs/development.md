@@ -56,16 +56,17 @@ match the backend's rendered chat template. Without it, context sizing uses a
 conservative estimate. Tokenization can load model weights and shares inference
 admission with generation and compaction.
 
-The tokenizer route cannot count images, so an image in context switches the
-whole request to the estimate. Each image is charged the Qwen4 vision tokens
-for the width and height in its stored header, plus two delimiter tokens. An
-external endpoint, saved or given with `--endpoint`, may not downscale like the oMLX
-server. It is charged the largest of the oMLX, unscaled processor, and
-llama.cpp counts: 11,752 tokens for a 4000 x 3000 photo instead of oMLX's
-3,074. An unreadable header costs the profile's largest image (16,386 tokens
-for an unmanaged endpoint). Unlike Pi, which resizes
-images to at most 2000 x 2000 pixels before sending them, Quip sends stored
-images unchanged and leaves resizing to the server.
+Tokenizer routes accept only text. When images are in context, Quip counts the
+request with its image parts removed and adds an estimate for each image. Each
+image is charged the Qwen4 vision tokens for the width and height in its stored
+header, plus two delimiter tokens. Without a tokenizer, the same image estimate
+is added to the text estimate. An external endpoint, saved or given with
+`--endpoint`, may not downscale like the oMLX server. It is charged the largest
+of the oMLX, unscaled processor, and llama.cpp counts: 11,752 tokens for a
+4000 x 3000 photo instead of oMLX's 3,074. An unreadable header costs the
+profile's largest image (16,386 tokens for an unmanaged endpoint). Unlike Pi,
+which resizes images to at most 2000 x 2000 pixels before sending them, Quip
+sends stored images unchanged and leaves resizing to the server.
 
 Compaction charges each image to the message that carries it. Summarizing older
 turns therefore frees their images, and only images in retained messages count

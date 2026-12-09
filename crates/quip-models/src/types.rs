@@ -226,6 +226,10 @@ pub enum TokenCountExactness {
     /// Uses the backend's generation template for text and tool messages. This
     /// is not an independent hardware-capacity or backend-version measurement.
     BackendTextAndTools,
+    /// The backend counted text and tools with every image part removed, and
+    /// each image added the profile's vision-token estimate for its header
+    /// dimensions. The image share has not been confirmed by a backend.
+    BackendTextAndToolsWithEstimatedImages,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

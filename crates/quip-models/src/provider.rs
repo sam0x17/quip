@@ -1,6 +1,6 @@
 use crate::{
     AssistantResponse, CompletionRequest, ErrorKind, ModelError, ModelEvent, PartialResponse,
-    ProviderProfile, ProviderProtocol, Result, StreamLimits, TokenCount,
+    ProviderProfile, ProviderProtocol, Result, StreamLimits, TokenCount, TokenCountExactness,
     assembler::Assembler,
     request::{encode_request, encode_tokenize_request},
     sse::{SseDecoder, SseError, SseEvent},
@@ -226,8 +226,10 @@ impl OpenAiProvider {
     }
 
     /// Count the same prepared text/tool prompt with the configured backend
-    /// tokenizer. Images return `Unsupported` before making any HTTP request.
-    /// The returned backend limit still needs hardware admission checks.
+    /// tokenizer. The tokenizer never receives image bytes: each image is left
+    /// out of the counted body and adds the profile's vision-token estimate,
+    /// and the result is labeled with that exactness. The returned backend
+    /// limit still needs hardware admission checks.
     pub async fn count_tokens(&self, request: &CompletionRequest) -> Result<TokenCount> {
         let endpoint = self.config.tokenizer_endpoint.clone().ok_or_else(|| {
             ModelError::new(
@@ -246,7 +248,7 @@ impl OpenAiProvider {
                 "tokenizer response limit must be nonzero",
             ));
         }
-        let body = encode_tokenize_request(request, &self.profile, &self.limits)?;
+        let (body, images) = encode_tokenize_request(request, &self.profile, &self.limits)?;
         let mut request = self
             .client
             .post(endpoint)
@@ -306,10 +308,15 @@ impl OpenAiProvider {
             }
             bytes.extend_from_slice(&chunk);
         }
-        match self.profile.protocol {
+        let mut count = match self.profile.protocol {
             ProviderProtocol::OpenAi => decode_count(&bytes),
             ProviderProtocol::LlamaCpp => decode_llama_count(&bytes),
+        }?;
+        if images.count > 0 {
+            count.input_tokens = count.input_tokens.saturating_add(images.tokens);
+            count.exactness = TokenCountExactness::BackendTextAndToolsWithEstimatedImages;
         }
+        Ok(count)
     }
 
     /// Dropping this future or the returned stream cancels its network work.

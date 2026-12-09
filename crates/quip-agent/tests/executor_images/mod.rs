@@ -673,6 +673,42 @@ async fn the_request_image_limit_summarizes_older_turns_and_keeps_the_newest_ima
 }
 
 #[tokio::test]
+async fn backend_token_counts_cover_text_when_an_image_is_in_context() {
+    let server = ScriptedServer::start(Some(5)).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let policy = CompactionPolicy::for_capacity(32_768, 4_096).unwrap();
+    fixture.executor.policy = policy;
+    // About 34,000 estimated tokens of text, which the backend counts as five.
+    fixture.append(NodePayload::Message(Message::text(
+        Role::Assistant,
+        "x".repeat(30_000),
+    )));
+    let source = screenshot(&fixture, 0);
+    fixture.append(user_image("What changed on screen?", source));
+    let projection = project_native(&fixture.history()).unwrap();
+    let estimate = compaction::estimate_messages_for_context(&projection.messages, true).tokens;
+    assert!(estimate > policy.trigger_tokens());
+
+    let outcome = run(&fixture).await;
+    assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+    assert_eq!(
+        compactions(&fixture),
+        0,
+        "the byte estimate must not compact"
+    );
+    let requests = server.finish();
+    assert_eq!(requests.len(), 2);
+    assert!(is_count(&requests[0]));
+    assert!(sent_images(&requests[0]).is_empty());
+    assert!(!requests[0].to_string().contains("base64"));
+    assert_eq!(sent_images(&requests[1]).len(), 1);
+    assert_eq!(
+        requests[0]["messages"].as_array().unwrap().len(),
+        requests[1]["messages"].as_array().unwrap().len()
+    );
+}
+
+#[tokio::test]
 async fn capacity_recovery_retries_with_the_newest_image_prompt_unsummarized() {
     let server = FakeServer::start(vec![
         capacity_error(),
