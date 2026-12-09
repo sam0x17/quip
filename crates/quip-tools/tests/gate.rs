@@ -147,14 +147,14 @@ fn losing_the_owner_pipe_stops_the_reserved_group_and_its_descendants() {
     guard.stdout.take().unwrap().read_exact(&mut group).unwrap();
     let group = i32::from_be_bytes(group);
     assert!(group > 0 && group != guard.id() as i32);
-    let mut shell = Command::new("/bin/sh")
+    let shell = Command::new("/bin/sh")
         .arg("-c")
         .arg(r#"/bin/sh -c 'echo ready > armed; sleep 2; echo escaped > survivor' & wait"#)
         .env_clear()
         .current_dir(root.path())
         .process_group(group)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
@@ -165,7 +165,9 @@ fn losing_the_owner_pipe_stops_the_reserved_group_and_its_descendants() {
     }
     // This is the exact notification the guard receives after SIGKILL.
     drop(guard.stdin.take());
+    // The grandchild also holds stdout. A surviving writer would finish its
+    // delayed side effect before wait_with_output could observe EOF.
+    assert_eq!(shell.wait_with_output().unwrap().status.signal(), Some(9));
     assert!(guard.wait().unwrap().success());
-    assert_eq!(shell.wait().unwrap().signal(), Some(9));
     assert!(!root.path().join("survivor").exists());
 }
