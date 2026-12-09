@@ -1,5 +1,5 @@
 use super::OmlxError;
-use quip_models::catalog::catalog_entry;
+use quip_models::catalog::{catalog_entry, reasoning_sampling};
 use rustix::fs::{Mode, OFlags, RenameFlags};
 use serde_json::{Value, json};
 use std::{
@@ -154,7 +154,7 @@ impl OmlxConfig {
 
             let profile = model.mac_profile;
             let reasoning = profile.default_reasoning;
-            let sampling = reasoning.sampling();
+            let sampling = reasoning_sampling(reasoning);
             let mut options = serde_json::Map::new();
             let mut aliases = Vec::with_capacity(self.instances.get() as usize);
             for slot in 1..=self.instances.get() {

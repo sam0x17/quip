@@ -217,6 +217,8 @@ pub enum ClientAction {
     Status,
     GetMcpStatus,
     GetDisplayProfile,
+    GetChatModels { session_id: SessionId },
+    SetChatModels(ChatModelUpdate),
     GetSessionCard {
         session_id: SessionId,
     },
@@ -359,6 +361,7 @@ pub enum ServerResult {
     Lifecycle(LifecycleStatus),
     McpStatuses(Vec<McpServerStatus>),
     DisplayProfile(Option<DisplayProfile>),
+    ChatModels(ChatModelState),
     SessionCard(SessionCard),
     GoalCard(Option<GoalCard>),
     SessionTree(Box<SessionTreePage>),

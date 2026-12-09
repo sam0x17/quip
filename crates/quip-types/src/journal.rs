@@ -246,6 +246,7 @@ pub enum Event {
     AgentMailLinked(AgentMailContext),
     GoalChanged(GoalRevision),
     SessionCreated(Session),
+    ChatModelsChanged,
     SessionRenamed {
         name: String,
         metadata_revision: Revision,

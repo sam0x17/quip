@@ -13,41 +13,22 @@ pub use linux_download::{
 };
 pub use mac_download::mac_download_manifest;
 
-/// The four reasoning levels supported by the pinned Qwen4 profile.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ReasoningLevel {
-    Off,
-    Low,
-    #[default]
-    High,
-    Xhigh,
-}
+pub use quip_types::ReasoningLevel;
 
-impl ReasoningLevel {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Low => "low",
-            Self::High => "high",
-            Self::Xhigh => "xhigh",
-        }
-    }
-
-    /// Pi merges per-level overrides over the base sampling parameters, so
-    /// reasoning off retains the base `top_k = 20`.
-    pub const fn sampling(self) -> Sampling {
-        match self {
-            Self::Off => Sampling {
-                temperature: 0.7,
-                top_p: 0.8,
-                top_k: Some(20),
-            },
-            Self::Low | Self::High | Self::Xhigh => Sampling {
-                temperature: 1.0,
-                top_p: 0.95,
-                top_k: Some(20),
-            },
-        }
+/// Pi merges per-level overrides over the base sampling parameters, so
+/// reasoning off retains the base top_k.
+pub const fn reasoning_sampling(level: ReasoningLevel) -> Sampling {
+    match level {
+        ReasoningLevel::Off => Sampling {
+            temperature: 0.7,
+            top_p: 0.8,
+            top_k: Some(20),
+        },
+        ReasoningLevel::Low | ReasoningLevel::High | ReasoningLevel::Xhigh => Sampling {
+            temperature: 1.0,
+            top_p: 0.95,
+            top_k: Some(20),
+        },
     }
 }
 
@@ -261,7 +242,7 @@ mod tests {
             ["off", "low", "high", "xhigh"]
         );
         assert_eq!(
-            ReasoningLevel::Off.sampling(),
+            reasoning_sampling(ReasoningLevel::Off),
             Sampling {
                 temperature: 0.7,
                 top_p: 0.8,
@@ -274,7 +255,7 @@ mod tests {
             ReasoningLevel::Xhigh,
         ] {
             assert_eq!(
-                level.sampling(),
+                reasoning_sampling(level),
                 Sampling {
                     temperature: 1.0,
                     top_p: 0.95,

@@ -1,6 +1,6 @@
 use crate::{
     ErrorKind, ModelError, ProviderProfile, ProviderProtocol, Result, StreamLimits, ToolCall,
-    catalog::{ReasoningLevel, Sampling},
+    catalog::{ReasoningLevel, Sampling, reasoning_sampling},
     types::{valid_tool_call_id, valid_tool_name},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -289,7 +289,7 @@ fn prepare_wire<'a>(
     };
     let sampling = request
         .sampling
-        .or_else(|| reasoning.map(ReasoningLevel::sampling));
+        .or_else(|| reasoning.map(reasoning_sampling));
     if let Some(sampling) = sampling {
         validate_sampling(sampling)?;
     }
