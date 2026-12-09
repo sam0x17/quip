@@ -790,6 +790,11 @@ quip session archive CHAT_ID      # Same as /delete; add --json for the receipt
 quip session unarchive CHAT_ID    # Restore the chat and its agent chats
 ```
 
+The first deletion advances the journal to schema 11 and saves a verified
+backup of the previous schema. A build from before chat deletion refuses that
+journal by its schema version. Use a schema 11 binary when rolling back a daemon
+that has deleted a chat, or restore the backup.
+
 Pi's hosted-service commands explain their local replacements instead of
 reporting that they are unavailable. `/share` says that Quip does not host
 shared chats and points to `/export` for an HTML page or a JSONL file another

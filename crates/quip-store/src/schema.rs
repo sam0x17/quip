@@ -15,6 +15,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("chat_models.sql"),
     include_str!("pi_import/reconversion.sql"),
     include_str!("transfer/schema.sql"),
+    include_str!("archive.sql"),
 ];
 pub const SCHEMA_VERSION: u32 = BASE_SCHEMA_VERSION + MIGRATIONS.len() as u32;
 pub(super) const PI_IMPORT_SCHEMA_VERSION: u32 = 2;
@@ -26,6 +27,7 @@ pub(super) const USER_SHELL_SCHEMA_VERSION: u32 = 7;
 pub(super) const CHAT_MODELS_SCHEMA_VERSION: u32 = 8;
 pub(super) const PI_RECONVERSION_SCHEMA_VERSION: u32 = 9;
 pub(super) const SESSION_TRANSFER_SCHEMA_VERSION: u32 = 10;
+pub(super) const ARCHIVE_SCHEMA_VERSION: u32 = 11;
 const APPLICATION_ID: u32 = 0x5354_5250;
 const FORMAT: &str = "strapon-sqlite-journal";
 
@@ -124,6 +126,16 @@ pub(super) fn activate_session_transfer(tx: &Transaction<'_>, path: Option<&Path
         path,
         validate(tx, SCHEMA_VERSION)?,
         SESSION_TRANSFER_SCHEMA_VERSION,
+        MIGRATIONS,
+    )
+}
+
+pub(super) fn activate_archive(tx: &Transaction<'_>, path: Option<&Path>) -> Result<()> {
+    apply_steps(
+        tx,
+        path,
+        validate(tx, SCHEMA_VERSION)?,
+        ARCHIVE_SCHEMA_VERSION,
         MIGRATIONS,
     )
 }
@@ -442,11 +454,12 @@ mod tests {
             "legacy-shell-receipt",
         );
     }
-    /// A journal at the schema the previous release ships (9) holds a deleted
-    /// chat and a per-chat context ceiling, neither of which needs a schema
-    /// step. The first chat import takes it to schema 10 with one backup.
+    /// A journal at the schema the previous release ships (9) gets a per-chat
+    /// context ceiling, which needs no schema step. The first deletion takes it
+    /// to schema 11 with one backup, so a schema 9 build refuses it instead of
+    /// failing on the deletion event. A later import needs no further step.
     #[test]
-    fn chat_import_upgrades_a_schema_9_journal_with_deleted_chats() {
+    fn deleting_a_chat_upgrades_a_schema_9_journal_once() {
         use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::tempdir().unwrap();
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -485,6 +498,13 @@ mod tests {
         };
         let kept = create(&mut store, "Kept chat");
         let deleted = create(&mut store, "Deleted chat");
+        let backups = || -> Vec<String> {
+            std::fs::read_dir(directory.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.contains(".pre-v"))
+                .collect()
+        };
         let ceiling = store
             .set_chat_model_preferences(
                 kept.id,
@@ -509,10 +529,17 @@ mod tests {
             panic!("expected the deleted chat");
         };
         assert!(deleted.archived);
-        assert_eq!(
-            version(&store.connection).unwrap(),
-            PI_RECONVERSION_SCHEMA_VERSION
-        );
+        assert_eq!(version(&store.connection).unwrap(), ARCHIVE_SCHEMA_VERSION);
+        let saved = backups();
+        assert_eq!(saved.len(), 1, "{saved:?}");
+        assert!(saved[0].starts_with("journal.sqlite3.pre-v9-"), "{saved:?}");
+        assert!(matches!(
+            validate(&store.connection, PI_RECONVERSION_SCHEMA_VERSION),
+            Err(StoreError::UnsupportedSchema {
+                found: ARCHIVE_SCHEMA_VERSION,
+                supported: PI_RECONVERSION_SCHEMA_VERSION,
+            })
+        ));
 
         // A deleted chat can still be exported, and its import is a new chat.
         let mut bytes = Vec::new();
@@ -529,20 +556,8 @@ mod tests {
             .import_session_export(&bytes[..], &blobs, request(), 5)
             .unwrap();
         assert!(applied && !imported.archived && imported.id != deleted.id);
-        assert_eq!(
-            version(&store.connection).unwrap(),
-            SESSION_TRANSFER_SCHEMA_VERSION
-        );
-        let backups: Vec<_> = std::fs::read_dir(directory.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|name| name.contains(".pre-v"))
-            .collect();
-        assert_eq!(backups.len(), 1, "{backups:?}");
-        assert!(
-            backups[0].starts_with("journal.sqlite3.pre-v9-"),
-            "{backups:?}"
-        );
+        assert_eq!(version(&store.connection).unwrap(), ARCHIVE_SCHEMA_VERSION);
+        assert_eq!(backups(), saved);
 
         assert!(store.get_session(deleted.id).unwrap().archived);
         let archived = store.list_archived_sessions_page(None, 10).unwrap();
@@ -562,5 +577,47 @@ mod tests {
             .unwrap();
         assert!(!applied);
         assert_eq!(again.id, imported.id);
+    }
+
+    /// A refused deletion leaves the journal at its schema.
+    #[test]
+    fn a_refused_deletion_takes_no_schema_step() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        let released = (PI_RECONVERSION_SCHEMA_VERSION - BASE_SCHEMA_VERSION) as usize;
+        initialize_with_migrations(&mut connection, None, &MIGRATIONS[..released]).unwrap();
+        let mut store = Store {
+            connection,
+            path: None,
+        };
+        let id = SessionId::new();
+        store
+            .execute(
+                &CommandRequest::new(Command::CreateSession {
+                    id,
+                    branch_id: BranchId::new(),
+                    parent_id: None,
+                    cwd: "/project".into(),
+                    name: "Chat".into(),
+                    environment: None,
+                }),
+                1,
+            )
+            .unwrap();
+        for command in [
+            Command::ArchiveSession {
+                session_id: id,
+                expected_revision: 99,
+            },
+            Command::UnarchiveSession {
+                session_id: id,
+                expected_revision: 0,
+            },
+        ] {
+            assert!(store.execute(&CommandRequest::new(command), 2).is_err());
+            assert_eq!(
+                version(&store.connection).unwrap(),
+                PI_RECONVERSION_SCHEMA_VERSION
+            );
+        }
     }
 }

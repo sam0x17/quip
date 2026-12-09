@@ -175,8 +175,15 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if matches!(request.command, Command::QueueInput { .. }) {
-            schema::activate_input_queue(&tx, self.path.as_deref())?;
+        match request.command {
+            Command::QueueInput { .. } => {
+                schema::activate_input_queue(&tx, self.path.as_deref())?;
+            }
+            // A refused deletion rolls the step back with the rest.
+            Command::ArchiveSession { .. } | Command::UnarchiveSession { .. } => {
+                schema::activate_archive(&tx, self.path.as_deref())?;
+            }
+            _ => {}
         }
         let execution = execute_command(&tx, request, &hash, now)?;
         tx.commit()?;
