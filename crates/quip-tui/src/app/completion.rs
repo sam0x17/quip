@@ -1,6 +1,9 @@
 //! Pi 1.8.0 command menu behavior and built-in command strings.
 //! See ../PI-LICENSE for the upstream MIT notice.
 
+mod paths;
+
+use crate::editor::{EditError, Editor};
 use ratatui::{
     style::Style,
     text::{Line, Span},
@@ -74,6 +77,7 @@ pub(super) struct Menu {
     matches: Vec<usize>,
     selected: usize,
     templates: Vec<(String, String)>,
+    paths: Option<paths::Search>,
 }
 
 impl Menu {
@@ -104,7 +108,7 @@ impl Menu {
             .collect();
     }
 
-    fn item(&self, index: usize) -> (&str, &str) {
+    fn command(&self, index: usize) -> (&str, &str) {
         if let Some(command) = COMMANDS.get(index) {
             *command
         } else {
@@ -114,18 +118,19 @@ impl Menu {
     }
 
     pub(super) fn refresh(&mut self, before_cursor: &str) {
+        self.close();
         let trimmed = before_cursor.trim_start();
         let Some(prefix) = trimmed.strip_prefix('/').filter(|prefix| {
             prefix.len() <= 255 && !before_cursor.contains('\n') && !prefix.contains([' ', '/'])
         }) else {
-            self.close();
             return;
         };
         self.start = before_cursor.len() - trimmed.len();
         let needle = prefix.to_lowercase();
         let mut ranked: Vec<_> = (0..COMMANDS.len() + self.templates.len())
             .filter_map(|index| {
-                match_score(&needle, &self.item(index).0.to_lowercase()).map(|score| (score, index))
+                match_score(&needle, &self.command(index).0.to_lowercase())
+                    .map(|score| (score, index))
             })
             .collect();
         ranked.sort_unstable();
@@ -133,17 +138,85 @@ impl Menu {
         self.selected = 0;
     }
 
+    pub(super) fn refresh_paths(
+        &mut self,
+        before_cursor: &str,
+        cwd: &std::path::Path,
+        forced: bool,
+        explicit_tab: bool,
+    ) {
+        let line = before_cursor.rsplit('\n').next().unwrap_or("");
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('/') && !trimmed.contains(char::is_whitespace) {
+            return;
+        }
+        if let Some(prefix) = paths::prefix(line, forced).filter(|prefix| prefix.len() <= 4096) {
+            self.start = before_cursor.len() - prefix.len();
+            self.paths = Some(paths::Search::new(prefix, cwd, forced, explicit_tab));
+        }
+    }
+
+    pub(super) async fn wait_for_paths(&mut self, before_cursor: &str) -> bool {
+        let items = match self
+            .paths
+            .as_mut()
+            .and_then(|search| search.pending.as_mut())
+        {
+            Some(pending) => pending.await,
+            None => std::future::pending().await,
+        };
+        let Some(search) = &mut self.paths else {
+            return false;
+        };
+        if items.is_empty() || before_cursor.get(self.start..) != Some(search.prefix.as_str()) {
+            self.close();
+            return false;
+        }
+        search.pending = None;
+        search.column = items
+            .iter()
+            .map(|item| item.label.width() + 2)
+            .max()
+            .unwrap_or_default();
+        search.items = items;
+        search.insert_single && search.items.len() == 1
+    }
+
+    pub(super) fn forced_paths(&self) -> bool {
+        self.paths.as_ref().is_some_and(|search| search.forced)
+    }
+
+    fn count(&self) -> usize {
+        self.paths
+            .as_ref()
+            .map_or(self.matches.len(), |search| search.items.len())
+    }
+
+    fn item(&self, row: usize) -> (&str, &str) {
+        if let Some(search) = &self.paths {
+            let item = &search.items[row];
+            (&item.label, &item.description)
+        } else {
+            self.command(self.matches[row])
+        }
+    }
+
     pub(super) fn open(&self) -> bool {
-        !self.matches.is_empty()
+        self.count() != 0
+    }
+
+    pub(super) fn active(&self) -> bool {
+        self.open() || self.paths.is_some()
     }
 
     pub(super) fn close(&mut self) {
         self.matches.clear();
+        self.paths = None;
         self.selected = 0;
     }
 
     pub(super) fn move_selection(&mut self, down: bool, page: bool) {
-        let count = self.matches.len();
+        let count = self.count();
         if count == 0 {
             return;
         }
@@ -155,34 +228,60 @@ impl Menu {
         };
     }
 
-    pub(super) fn take_selection(&mut self) -> Option<(usize, String)> {
-        let index = self.matches.get(self.selected).copied()?;
+    /// Enter submits command names. Accepting a path keeps editing the draft.
+    pub(super) fn apply(&mut self, editor: &mut Editor) -> Result<bool, EditError> {
+        if let Some(search) = self.paths.take() {
+            let Some(item) = search.items.get(self.selected) else {
+                return Ok(false);
+            };
+            if editor.text().get(self.start..editor.cursor()) != Some(search.prefix.as_str()) {
+                return Ok(false);
+            }
+            let quoted_prefix = search.prefix.trim_start_matches('@').starts_with('"');
+            let consume_quote = quoted_prefix && item.value.ends_with('"');
+            let inside_quote = item.directory && item.value.ends_with('"');
+            let mut value = item.value.clone();
+            if !item.directory && search.prefix.starts_with('@') {
+                value.push(' ');
+            }
+            editor.complete(self.start, &value, consume_quote, inside_quote)?;
+            return Ok(false);
+        }
+        let Some(&index) = self.matches.get(self.selected) else {
+            return Ok(false);
+        };
+        let value = format!("/{} ", self.command(index).0);
         self.close();
-        Some((self.start, self.item(index).0.to_owned()))
+        editor.complete(self.start, &value, false, false)?;
+        Ok(true)
     }
 
     pub(super) fn render(&self, width: u16, accent: Style, muted: Style) -> Vec<Line<'static>> {
         let width = usize::from(width);
+        let count = self.count();
         let column = self
-            .matches
-            .iter()
-            .map(|&index| self.item(index).0.width() + 2)
-            .max()
-            .unwrap_or_default()
+            .paths
+            .as_ref()
+            .map_or_else(
+                || {
+                    (0..count)
+                        .map(|row| self.item(row).0.width() + 2)
+                        .max()
+                        .unwrap_or_default()
+                },
+                |search| search.column,
+            )
             .clamp(12, 32)
             .min(width.saturating_sub(6).max(1));
         let first = self
             .selected
             .saturating_sub(VISIBLE_ITEMS / 2)
-            .min(self.matches.len().saturating_sub(VISIBLE_ITEMS));
-        let mut rows: Vec<_> = self
-            .matches
-            .iter()
-            .enumerate()
+            .min(count.saturating_sub(VISIBLE_ITEMS));
+        let mut rows: Vec<_> = (0..count)
             .skip(first)
             .take(VISIBLE_ITEMS)
-            .map(|(row, index)| {
-                let (name, description) = self.item(*index);
+            .map(|row| {
+                let (name, description) = self.item(row);
                 let selected = row == self.selected;
                 let indent = if selected { "→ " } else { "  " };
                 let show_description = width > 40 && width.saturating_sub(column + 4) > 10;
@@ -209,8 +308,8 @@ impl Menu {
                 }
             })
             .collect();
-        if self.matches.len() > VISIBLE_ITEMS {
-            let hint = format!("  ({}/{})", self.selected + 1, self.matches.len());
+        if count > VISIBLE_ITEMS {
+            let hint = format!("  ({}/{})", self.selected + 1, count);
             rows.push(Line::styled(truncate(&hint, width), muted));
         }
         rows
@@ -283,6 +382,13 @@ fn score_alignment(name: &str, positions: impl IntoIterator<Item = usize>) -> i6
 mod tests {
     use super::*;
 
+    fn apply_command(menu: &mut Menu, draft: &str) -> String {
+        let mut editor = Editor::new();
+        editor.set_text(draft).unwrap();
+        assert!(menu.apply(&mut editor).unwrap());
+        editor.take()
+    }
+
     #[test]
     fn template_menu_describes_arguments_and_preserves_built_ins() {
         let template = |name: &str| quip_types::PromptTemplateInfo {
@@ -301,7 +407,7 @@ mod tests {
                 .to_string()
                 .contains("<branch> — Review the changes")
         );
-        assert_eq!(menu.take_selection(), Some((0, "Review-λ".into())));
+        assert_eq!(apply_command(&mut menu, "/review"), "/Review-λ ");
         menu.refresh("/reload");
         assert_eq!(menu.matches.len(), 1);
         assert!(crate::prompt_template_name("/pause fixture").is_none());
@@ -312,6 +418,58 @@ mod tests {
         menu.set_templates(&[]);
         menu.refresh("/review");
         assert!(!menu.open());
+    }
+
+    #[tokio::test]
+    async fn path_selection_replaces_only_the_prefix_and_preserves_the_quoted_caret() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("café notes")).unwrap();
+        std::fs::write(root.path().join("café notes/日本.txt"), []).unwrap();
+        let mut menu = Menu::default();
+        let mut editor = Editor::new();
+        editor.set_text("line one\nreview @\"café\" END").unwrap();
+        for _ in 0..5 {
+            editor.left();
+        }
+        let before = &editor.text()[..editor.cursor()];
+        menu.refresh_paths(before, root.path(), true, true);
+        assert!(menu.wait_for_paths(before).await);
+        assert!(!menu.apply(&mut editor).unwrap());
+        assert_eq!(editor.text(), "line one\nreview @\"café notes/\" END");
+        assert_eq!(&editor.text()[editor.cursor()..], "\" END");
+        editor.insert("日").unwrap();
+        let before = &editor.text()[..editor.cursor()];
+        menu.refresh_paths(before, root.path(), false, false);
+        assert!(!menu.wait_for_paths(before).await);
+        assert!(menu.open());
+        assert!(!menu.apply(&mut editor).unwrap());
+        assert_eq!(
+            editor.text(),
+            "line one\nreview @\"café notes/日本.txt\" END"
+        );
+        assert_eq!(&editor.text()[editor.cursor()..], "END");
+        editor.undo();
+        assert_eq!(editor.text(), "line one\nreview @\"café notes/日\" END");
+    }
+
+    #[tokio::test]
+    async fn tab_shows_multiple_choices_and_drops_results_from_an_edited_prefix() {
+        let root = tempfile::tempdir().unwrap();
+        for name in ["one.txt", "other.txt"] {
+            std::fs::write(root.path().join(name), []).unwrap();
+        }
+        let mut menu = Menu::default();
+        menu.refresh_paths("look o", root.path(), true, true);
+        assert!(!menu.wait_for_paths("look o").await);
+        assert_eq!(menu.count(), 2);
+        menu.move_selection(true, false);
+        let mut editor = Editor::new();
+        editor.set_text("look o").unwrap();
+        assert!(!menu.apply(&mut editor).unwrap());
+        assert_eq!(editor.text(), "look other.txt");
+        menu.refresh_paths("see @one", root.path(), true, true);
+        assert!(!menu.wait_for_paths("see changed").await);
+        assert!(!menu.active());
     }
 
     #[test]
@@ -335,14 +493,14 @@ mod tests {
             ]
         );
         menu.move_selection(false, false);
-        assert_eq!(menu.take_selection(), Some((0, "agents".into())));
+        assert_eq!(apply_command(&mut menu, "/"), "/agents ");
 
         menu.refresh("  /res");
         assert_eq!(
             menu.render(100, Style::default(), Style::default())[0].to_string(),
             "→ resume      Resume another session"
         );
-        assert_eq!(menu.take_selection(), Some((2, "resume".into())));
+        assert_eq!(apply_command(&mut menu, "  /res"), "  /resume ");
         menu.refresh("/settings unrelated");
         assert!(!menu.open());
         menu.refresh("old\n/res");

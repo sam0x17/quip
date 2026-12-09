@@ -118,7 +118,13 @@ pub(crate) async fn run(
         tokio::select! {
             _ = tokio::time::sleep(next_logo_frame), if app.logo_visible => {},
             _ = interrupts.recv() => break,
-            _ = app.input.wait_for_close_hint() => {
+            insert_single = app.input.menu.wait_for_paths(&app.editor.text()[..app.editor.cursor()]) => {
+                if insert_single {
+                    app.complete_selection();
+                }
+                dirty = true;
+            }
+            _ = input::Input::wait_for_close_hint(app.input.close_hint_until) => {
                 app.input.close_hint_until = None;
                 dirty = true;
             }

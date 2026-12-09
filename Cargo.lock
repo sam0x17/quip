@@ -1911,6 +1911,7 @@ dependencies = [
  "base64 0.22.1",
  "crossterm",
  "futures-util",
+ "ignore",
  "image",
  "objc2-app-kit",
  "objc2-foundation",
