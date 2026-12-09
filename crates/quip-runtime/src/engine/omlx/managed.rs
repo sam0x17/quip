@@ -9,7 +9,9 @@ use crate::{
 };
 use fs2::FileExt;
 use quip_agent::executor::InferenceGate;
-use quip_models::{OpenAiProvider, ProviderProfile, StreamLimits, catalog::CatalogEntry};
+use quip_models::{
+    EndpointConfig, OpenAiProvider, ProviderProfile, StreamLimits, catalog::CatalogEntry,
+};
 use quip_types::{CommandId, SessionId};
 use rustix::fs::{Mode, OFlags};
 use std::{
@@ -71,7 +73,7 @@ impl ManagedOmlxPlan {
     }
 
     pub(crate) async fn start(
-        self,
+        &self,
         paths: &RuntimePaths,
     ) -> RuntimeResult<(ExecutionConfig, OmlxEngine)> {
         if paths.config != self.config_dir {
@@ -128,23 +130,28 @@ impl ManagedOmlxPlan {
         drop(process_lease);
         let admission = engine.admission();
         let first = admission.try_acquire(0).map_err(engine_error)?;
+        let mut execution = self.execution(first.endpoint_config().map_err(engine_error)?)?;
+        execution.managed_inference = Some(ManagedInference::new(
+            admission.clone(),
+            execution.provider.clone(),
+            self.catalog.mac_profile.max_output_tokens,
+        )?);
+        Ok((execution, engine))
+    }
+
+    pub(crate) fn execution(&self, endpoint: EndpointConfig) -> RuntimeResult<ExecutionConfig> {
         let profile = self.catalog.mac_profile;
         let mut execution = ExecutionConfig::qwen_with_endpoint(
-            first.endpoint_config().map_err(engine_error)?,
-            first.alias(),
-            self.exec_helper,
+            endpoint,
+            profile.model_alias,
+            self.exec_helper.clone(),
             u64::from(profile.context_tokens),
             profile.max_output_tokens,
         )?;
-        execution.managed_inference = Some(ManagedInference::new(
-            admission,
-            execution.provider.clone(),
-            profile.max_output_tokens,
-        )?);
         execution.max_active_runs = self.managed.max_active_runs;
         self.settings
             .apply_execution_preferences(&mut execution, self.managed.replay_thinking);
-        Ok((execution, engine))
+        Ok(execution)
     }
 }
 
@@ -311,6 +318,17 @@ impl ManagedInference {
             gate,
             assigned: Arc::new(AtomicUsize::new(0)),
         }]))
+    }
+
+    pub(crate) fn activity(&self) -> (u64, u64) {
+        self.0.iter().fold((0, 0), |(active, queued), slot| {
+            let active_here = 1 - slot.permit.available_permits() as u64;
+            let assigned = slot.assigned.load(Ordering::Relaxed) as u64;
+            (
+                active + active_here,
+                queued + assigned.saturating_sub(active_here),
+            )
+        })
     }
 
     pub(crate) fn route(&self, session: SessionId) -> ManagedRoute {

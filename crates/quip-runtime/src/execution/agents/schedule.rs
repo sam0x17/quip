@@ -4,7 +4,7 @@ use super::*;
 use quip_store::{AgentTurnClaim, AgentTurnTrigger};
 
 impl Supervisor {
-    pub(in crate::execution) fn notify_agent_scheduler(&self) {
+    pub(crate) fn notify_agent_scheduler(&self) {
         self.coordination.signal();
     }
 
@@ -43,6 +43,9 @@ impl Supervisor {
 
     pub(crate) async fn schedule_agents(&mut self) -> Result<()> {
         self.stop_ineligible_children().await?;
+        if !self.engine_available() {
+            return Ok(());
+        }
         let mut after = None;
         loop {
             let page = self

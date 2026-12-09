@@ -2,13 +2,15 @@
 
 mod control;
 mod evidence;
+#[cfg(test)]
+mod tests;
 
 use super::*;
 use control::{close_run, promote, require_owner};
 use quip_agent::goals::{
-    Authority, BlockReason, Criterion, CriterionId, DependencyId, Digest, Goal, GoalCommand,
-    GoalCriteria, GoalError, GoalEvent, GoalOwner, GoalStatus, PauseReason, ProgressSnapshot,
-    WaitReason, WorkAvailability, WorkItemId, WorkRegistration,
+    AttemptDirective, Authority, BlockReason, Criterion, CriterionId, DependencyId, Digest, Goal,
+    GoalCommand, GoalCriteria, GoalError, GoalEvent, GoalOwner, GoalStatus, PauseReason,
+    ProgressSnapshot, WaitReason, WorkAvailability, WorkItemId, WorkRegistration,
 };
 use quip_store::{
     GOAL_EVENT_MEDIA_TYPE, GOAL_STATE_MEDIA_TYPE, GoalTransaction, Store, StoreError,
@@ -40,11 +42,11 @@ impl Supervisor {
                 self.settle_goal(goal.id, attempt.lease).await?;
             }
         }
-        self.refresh_goal_wake().await.map_err(runtime_error)
+        self.wake_engine_goals().await
     }
 
     pub fn goal_deadline(&self) -> Option<TimestampMs> {
-        if !self.at_active_work_limit() {
+        if !self.engine_available() || !self.at_active_work_limit() {
             self.goal_wake_at
         } else {
             None
@@ -60,6 +62,17 @@ impl Supervisor {
         let Some(record) = page.into_iter().next() else {
             return self.refresh_goal_wake().await.map_err(runtime_error);
         };
+        if !self.engine_available() {
+            self.observe_before_claim(
+                record,
+                WorkAvailability::Waiting {
+                    reason: WaitReason::EngineDisabled,
+                },
+            )
+            .await
+            .map_err(runtime_error)?;
+            return self.refresh_goal_wake().await.map_err(runtime_error);
+        }
         let session = self
             .journal
             .get_session(record.session_id)
@@ -113,6 +126,20 @@ impl Supervisor {
     }
 
     async fn block_before_claim(&self, previous: GoalRecord, reason: String) -> StoreResult<()> {
+        self.observe_before_claim(
+            previous,
+            WorkAvailability::Blocked {
+                reason: dependency(reason),
+            },
+        )
+        .await
+    }
+
+    async fn observe_before_claim(
+        &self,
+        previous: GoalRecord,
+        availability: WorkAvailability,
+    ) -> StoreResult<()> {
         let blobs = self.blobs.clone();
         self.journal
             .call(move |store| {
@@ -121,7 +148,7 @@ impl Supervisor {
                     .execute_goal_operation(
                         &blobs,
                         CommandId::new(),
-                        &(previous.id, previous.revision, "admission_blocked"),
+                        &(previous.id, previous.revision, "observe_admission"),
                         now,
                         |tx| {
                             let record = tx.get_goal(previous.id)?;
@@ -144,9 +171,7 @@ impl Supervisor {
                                 GoalCommand::Observe {
                                     item,
                                     progress,
-                                    availability: WorkAvailability::Blocked {
-                                        reason: dependency(reason),
-                                    },
+                                    availability,
                                 },
                                 now,
                             )?;
@@ -166,6 +191,7 @@ impl Supervisor {
             ));
         }
         let blobs = self.blobs.clone();
+        let engine_available = self.engine_available();
         let (outcome, cancel) = self
             .journal
             .call(move |store| {
@@ -178,7 +204,7 @@ impl Supervisor {
                     Err(StoreError::NotFound { .. }) => {}
                     Err(error) => return Err(error),
                 }
-                control::apply(store, &blobs, &request)
+                control::apply(store, &blobs, &request, engine_available)
             })
             .await
             .map_err(store_error)?;
@@ -197,10 +223,35 @@ impl Supervisor {
 
     pub(super) async fn settle_goal(&mut self, id: GoalId, lease: RunLease) -> Result<()> {
         let blobs = self.blobs.clone();
+        let engine_available = self.engine_available();
         self.journal
-            .call(move |store| settle(store, &blobs, id, lease))
+            .call(move |store| settle(store, &blobs, id, lease, engine_available))
             .await
             .map_err(runtime_error)?;
+        self.refresh_goal_wake().await.map_err(runtime_error)
+    }
+
+    pub(crate) async fn wake_engine_goals(&mut self) -> Result<()> {
+        if self.engine_available() {
+            let mut cursor = None;
+            loop {
+                let blobs = self.blobs.clone();
+                cursor = self
+                    .journal
+                    .call(move |store| {
+                        let page = store.active_goals(cursor, 64)?;
+                        for record in &page {
+                            wake_engine_goal(store, &blobs, record)?;
+                        }
+                        Ok(page.last().map(|record| record.id))
+                    })
+                    .await
+                    .map_err(runtime_error)?;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+        }
         self.refresh_goal_wake().await.map_err(runtime_error)
     }
 
@@ -309,6 +360,10 @@ pub(crate) fn get_goal(
             require_owner(&record, session)?;
             let goal = read_goal(blobs, &record)?;
             let reason = match goal.status(crate::now_ms()) {
+                GoalStatus::Waiting {
+                    reason: WaitReason::EngineDisabled,
+                    ..
+                } => Some(ENGINE_DISABLED_RUN_REASON.into()),
                 GoalStatus::Waiting { reason, .. } => Some(format!("{reason:?}")),
                 GoalStatus::Paused { reason } => Some(format!("{reason:?}")),
                 GoalStatus::Blocked { block } => Some(format!("{block:?}")),
@@ -457,7 +512,13 @@ fn claim(
     Ok(spawn)
 }
 
-fn settle(store: &mut Store, blobs: &BlobStore, id: GoalId, lease: RunLease) -> StoreResult<()> {
+fn settle(
+    store: &mut Store,
+    blobs: &BlobStore,
+    id: GoalId,
+    lease: RunLease,
+    engine_available: bool,
+) -> StoreResult<()> {
     let now = crate::now_ms();
     let previous = store.get_goal(id)?;
     if previous
@@ -497,7 +558,15 @@ fn settle(store: &mut Store, blobs: &BlobStore, id: GoalId, lease: RunLease) -> 
             if matches!(goal.status(now), GoalStatus::Cancelled) && !run.state.is_terminal() {
                 close_run(tx, &run)?;
             }
-            let (progress, directive, proof) = evidence::settle(tx, blobs, &goal, &run)?;
+            let (progress, directive, proof) =
+                evidence::settle(tx, blobs, &goal, &run, engine_available)?;
+            // A restart can publish a new route before the old executor
+            // reaches the journal. Preserve the wait verdict and wake it here.
+            let engine_restored = engine_available
+                && matches!(
+                    directive,
+                    AttemptDirective::Wait(WaitReason::EngineDisabled)
+                );
             let transition = goal
                 .apply(
                     Authority::Controller,
@@ -510,7 +579,7 @@ fn settle(store: &mut Store, blobs: &BlobStore, id: GoalId, lease: RunLease) -> 
                     now,
                 )
                 .map_err(goal_error)?;
-            if let Some(proof) = proof {
+            let record = if let Some(proof) = proof {
                 #[derive(Serialize)]
                 struct SettlementAudit {
                     transition: GoalEvent,
@@ -520,14 +589,84 @@ fn settle(store: &mut Store, blobs: &BlobStore, id: GoalId, lease: RunLease) -> 
                     transition: transition.event,
                     proof,
                 };
-                publish(tx, blobs, &record, &goal, false, &audit, now)?;
+                publish(tx, blobs, &record, &goal, false, &audit, now)?
             } else {
-                publish(tx, blobs, &record, &goal, false, &transition.event, now)?;
+                publish(tx, blobs, &record, &goal, false, &transition.event, now)?
+            };
+            let session = record.session_id;
+            if engine_restored {
+                release_engine_waiters(tx, blobs, record, &mut goal, now)?;
             }
-            promote(tx, record.session_id, now)?;
+            promote(tx, session, now)?;
             Ok(())
         })
         .map(|_| ())
+}
+
+fn wake_engine_goal(store: &mut Store, blobs: &BlobStore, record: &GoalRecord) -> StoreResult<()> {
+    if record.checkpoint.status.is_terminal() {
+        return Ok(());
+    }
+    let mut goal = read_goal(blobs, record)?;
+    if !goal
+        .work()
+        .values()
+        .any(|item| waits_for_engine(&item.availability))
+    {
+        return Ok(());
+    }
+    let now = crate::now_ms();
+    store.execute_goal_operation(
+        blobs,
+        CommandId::new(),
+        &(record.id, record.revision, "engine_wake"),
+        now,
+        |tx| release_engine_waiters(tx, blobs, record.clone(), &mut goal, now),
+    )?;
+    Ok(())
+}
+
+fn waits_for_engine(availability: &WorkAvailability) -> bool {
+    matches!(
+        availability,
+        WorkAvailability::Waiting {
+            reason: WaitReason::EngineDisabled
+        }
+    )
+}
+
+fn release_engine_waiters(
+    tx: &mut GoalTransaction<'_>,
+    blobs: &BlobStore,
+    mut record: GoalRecord,
+    goal: &mut Goal,
+    now: TimestampMs,
+) -> StoreResult<()> {
+    if record.checkpoint.status.is_terminal() {
+        return Ok(());
+    }
+    let waiting: Vec<_> = goal
+        .work()
+        .values()
+        .filter(|item| waits_for_engine(&item.availability))
+        .map(|item| (item.id, item.progress.clone()))
+        .collect();
+    for (item, progress) in waiting {
+        record = mutate(
+            tx,
+            blobs,
+            &record,
+            goal,
+            Authority::Controller,
+            GoalCommand::Observe {
+                item,
+                progress,
+                availability: WorkAvailability::Ready,
+            },
+            now,
+        )?;
+    }
+    Ok(())
 }
 
 fn dependency(mut detail: String) -> BlockReason {

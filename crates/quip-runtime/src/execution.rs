@@ -44,6 +44,7 @@ pub struct ExecutionConfig {
     pub skill_limits: DiscoveryLimits,
     pub lightpanda: Option<LightpandaConfig>,
     pub(crate) managed_inference: Option<crate::engine::omlx::ManagedInference>,
+    pub(crate) engine_routes: Option<Arc<crate::engine::EngineRoutes>>,
     pub agents: AgentSettings,
 }
 
@@ -126,6 +127,7 @@ impl ExecutionConfig {
             skill_limits: DiscoveryLimits { max_index_bytes: 64 * 1024, ..DiscoveryLimits::default() },
             lightpanda: None,
             managed_inference: None,
+            engine_routes: None,
             agents: AgentSettings::default(),
         })
     }
@@ -240,6 +242,13 @@ impl Supervisor {
             branch_summaries: branch_summary::BranchSummaries::default(),
             previews: LivePreviews::default(),
         })
+    }
+
+    fn engine_available(&self) -> bool {
+        self.config
+            .engine_routes
+            .as_ref()
+            .is_none_or(|routes| routes.is_available())
     }
 
     pub fn has_tasks(&self) -> bool {
@@ -630,24 +639,7 @@ impl Supervisor {
         } else {
             None
         };
-        let (provider, admission, inference_gate, slot_assignment) =
-            match &self.config.managed_inference {
-                Some(managed) => {
-                    let route = managed.route(run.session_id);
-                    (
-                        route.provider,
-                        route.permit,
-                        Some(route.gate),
-                        Some(route.assignment),
-                    )
-                }
-                None => (
-                    self.config.provider.clone(),
-                    self.admission.clone(),
-                    None,
-                    None,
-                ),
-            };
+        let provider = self.config.provider.clone();
         let directory = tool_context.cwd.clone();
         let shared_writer = child.as_ref().is_some_and(|child| {
             matches!(child.workspace, AgentWorkspace::Shared)
@@ -686,8 +678,14 @@ impl Supervisor {
             provider,
             tools: self.tools.clone(),
             blobs: blobs.clone(),
-            admission,
-            inference_gate,
+            admission: self.admission.clone(),
+            inference_gate: None,
+            inference_router: self
+                .config
+                .engine_routes
+                .as_ref()
+                .map(|routes| routes.clone() as Arc<dyn quip_agent::executor::InferenceRouter>),
+            private: ephemeral.is_some(),
             tool_context,
             policy: self.config.policy,
             request_options: self.config.request_options.clone(),
@@ -709,7 +707,6 @@ impl Supervisor {
         let cancellation = Cancellation::new();
         let token = cancellation.clone();
         let task = self.tasks.spawn(async move {
-            let _slot_assignment = slot_assignment;
             let result = async {
                 let discovery =
                     crate::preparation::readonly(preparation_admission, &token, move |cancelled| {

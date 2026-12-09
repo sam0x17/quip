@@ -77,6 +77,7 @@ pub(super) fn settle(
     blobs: &BlobStore,
     goal: &Goal,
     run: &Run,
+    engine_available: bool,
 ) -> StoreResult<(ProgressSnapshot, AttemptDirective, Option<Audit>)> {
     let attempt = goal
         .attempt()
@@ -91,6 +92,13 @@ pub(super) fn settle(
         ));
     }
     if run.state == RunState::Blocked {
+        if run.reason.as_deref() == Some(ENGINE_DISABLED_RUN_REASON) {
+            return Ok((
+                progress,
+                AttemptDirective::Wait(WaitReason::EngineDisabled),
+                None,
+            ));
+        }
         return Ok((
             progress,
             AttemptDirective::ObserveBlocked(dependency(
@@ -107,6 +115,13 @@ pub(super) fn settle(
             AgentWait::Answer { correlation_id } => WaitReason::AgentAnswer { correlation_id },
         };
         return Ok((progress, AttemptDirective::Wait(reason), None));
+    }
+    if run.state == RunState::Interrupted && !engine_available {
+        return Ok((
+            progress,
+            AttemptDirective::Wait(WaitReason::EngineDisabled),
+            None,
+        ));
     }
     if run.state == RunState::Completed
         && let Some(node) = tx.completed_goal_message(goal.id(), attempt.lease)?

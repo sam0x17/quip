@@ -1,0 +1,161 @@
+use super::*;
+use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+
+struct Fixture {
+    _directory: tempfile::TempDir,
+    store: Store,
+    blobs: BlobStore,
+    session: SessionId,
+    goal: GoalId,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let directory = tempfile::Builder::new()
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let mut store = Store::in_memory().unwrap();
+        let blobs = BlobStore::open(directory.path().join("blobs")).unwrap();
+        let session = SessionId::new();
+        store
+            .execute(
+                &CommandRequest::new(Command::CreateSession {
+                    id: session,
+                    branch_id: BranchId::new(),
+                    parent_id: None,
+                    cwd: directory.path().to_str().unwrap().into(),
+                    name: "Engine test".into(),
+                    environment: None,
+                }),
+                1,
+            )
+            .unwrap();
+        let id = CommandId::new();
+        control::apply(
+            &mut store,
+            &blobs,
+            &GoalRequest {
+                id,
+                session_id: session,
+                command: GoalUserCommand::Create {
+                    spec: GoalSpec {
+                        objective: "Verify goal recovery.".into(),
+                        criteria: Vec::new(),
+                    },
+                },
+            },
+            true,
+        )
+        .unwrap();
+        Self {
+            _directory: directory,
+            store,
+            blobs,
+            session,
+            goal: GoalId(id.0),
+        }
+    }
+
+    fn view(&self) -> GoalView {
+        get_goal(&self.store, &self.blobs, self.session, Some(self.goal))
+            .unwrap()
+            .unwrap()
+    }
+
+    fn claim(&mut self) -> Run {
+        let record = self.store.get_goal(self.goal).unwrap();
+        claim(&mut self.store, &self.blobs, &record)
+            .unwrap()
+            .unwrap()
+            .0
+    }
+
+    fn revoke(&mut self, engine_restored: bool) -> Run {
+        let run = self.claim();
+        self.store
+            .execute(
+                &CommandRequest::new(Command::SetRunState {
+                    lease: run.lease(),
+                    state: RunState::Blocked,
+                    reason: Some(ENGINE_DISABLED_RUN_REASON.into()),
+                }),
+                crate::now_ms(),
+            )
+            .unwrap();
+        settle(
+            &mut self.store,
+            &self.blobs,
+            self.goal,
+            run.lease(),
+            engine_restored,
+        )
+        .unwrap();
+        run
+    }
+
+    fn control(&mut self, command: GoalUserCommand, engine_available: bool) {
+        control::apply(
+            &mut self.store,
+            &self.blobs,
+            &GoalRequest {
+                id: CommandId::new(),
+                session_id: self.session,
+                command,
+            },
+            engine_available,
+        )
+        .unwrap();
+    }
+}
+
+fn target(view: &GoalView) -> GoalTarget {
+    GoalTarget {
+        id: view.record.id,
+        revision: view.record.revision,
+    }
+}
+
+#[test]
+fn starting_the_engine_preserves_an_explicitly_paused_goal() {
+    let mut fixture = Fixture::new();
+    let run = fixture.revoke(false);
+    let waiting = fixture.view();
+    assert_eq!(waiting.record.checkpoint.status, GoalStatusKind::Waiting);
+    assert_eq!(waiting.reason.as_deref(), Some(ENGINE_DISABLED_RUN_REASON));
+    assert_eq!(waiting.work_items[0].consecutive_unchanged, 0);
+    assert_eq!(fixture.store.next_goal_wake().unwrap(), None);
+    fixture.control(
+        GoalUserCommand::Pause {
+            target: target(&waiting),
+        },
+        false,
+    );
+
+    let paused = fixture.view();
+    wake_engine_goal(&mut fixture.store, &fixture.blobs, &paused.record).unwrap();
+    let paused = fixture.view();
+    assert_eq!(paused.record.checkpoint.status, GoalStatusKind::Paused);
+    assert_eq!(fixture.store.next_goal_wake().unwrap(), None);
+
+    fixture.control(
+        GoalUserCommand::Resume {
+            target: target(&paused),
+            retry_item: None,
+        },
+        true,
+    );
+    let resumed = fixture.claim();
+    assert_eq!(resumed.id, run.id);
+    assert!(resumed.epoch > run.epoch);
+}
+
+#[test]
+fn engine_restart_before_settlement_keeps_the_goal_eligible() {
+    let mut fixture = Fixture::new();
+    let run = fixture.revoke(true);
+    let view = fixture.view();
+    assert_eq!(view.record.checkpoint.status, GoalStatusKind::Running);
+    assert_eq!(view.work_items[0].consecutive_unchanged, 0);
+    assert_eq!(fixture.claim().id, run.id);
+}
