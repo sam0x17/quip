@@ -21,6 +21,13 @@ fn screen(app: &mut App, width: u16, height: u16) -> String {
         .join("\n")
 }
 
+/// The picker header's delete outcome and its kind.
+fn flash(app: &App) -> Option<(&str, FlashKind)> {
+    app.picker_flash
+        .as_ref()
+        .map(|flash| (flash.text.as_str(), flash.kind))
+}
+
 fn open(app: &mut App, actions: &mpsc::Sender<Action>) {
     app.editor.set_text("/delete").unwrap();
     app.key(key(KeyCode::Enter, KeyModifiers::NONE), actions);
@@ -527,12 +534,18 @@ fn picker_ctrl_d_confirms_with_y_and_cancels_on_any_other_key() {
     select(&mut app, current.id);
     app.key(ctrl_d, &tx);
     assert!(app.picker_delete.is_none());
-    assert_eq!(app.status, "Cannot delete the currently active session");
+    assert_eq!(
+        flash(&app),
+        Some((
+            "Cannot delete the currently active session",
+            FlashKind::Error
+        ))
+    );
 
     select(&mut app, child.id);
     app.key(ctrl_d, &tx);
     assert!(app.picker_delete.is_none());
-    assert_eq!(app.status, DELEGATED);
+    assert_eq!(flash(&app), Some((DELEGATED, FlashKind::Error)));
 
     select(&mut app, other.id);
     for cancel in [
@@ -556,7 +569,7 @@ fn picker_ctrl_d_confirms_with_y_and_cancels_on_any_other_key() {
             app.picker_delete.is_none(),
             "{cancel:?} kept the confirmation"
         );
-        assert_eq!(app.status, "Delete cancelled.");
+        assert_eq!(flash(&app), Some((CANCELLED, FlashKind::Cancelled)));
         assert!(app.screen == super::super::Screen::Picker);
         assert!(app.editor.is_empty());
         assert!(rx.try_recv().is_err(), "{cancel:?} deleted the chat");
@@ -571,6 +584,9 @@ fn picker_ctrl_d_confirms_with_y_and_cancels_on_any_other_key() {
     assert_eq!(session.id, other.id);
     assert!(!ephemeral);
     assert!(app.pending);
+    assert_eq!(flash(&app), Some(("Deleting chat…", FlashKind::Working)));
+    let text = screen(&mut app, 100, 30);
+    assert!(text.contains("\nDeleting chat…\n"), "{text}");
 
     let mut deleted = other.clone();
     deleted.archived = true;
@@ -578,8 +594,21 @@ fn picker_ctrl_d_confirms_with_y_and_cancels_on_any_other_key() {
     // The attached chat is untouched; the row and its delegated child leave.
     assert_eq!(app.session.as_ref().map(|s| s.id), Some(current.id));
     assert_eq!(app.rows.len(), 1);
-    assert_eq!(app.status, "Deleted chat Old plans.");
+    assert_eq!(
+        flash(&app),
+        Some(("Deleted chat Old plans.", FlashKind::Done))
+    );
     assert!(!app.pending);
+    // The header shows the result once, and the transcript behind the
+    // picker does not repeat it.
+    let text = screen(&mut app, 100, 30);
+    assert_eq!(text.matches("Deleted chat Old plans.").count(), 1, "{text}");
+    // It expires as Pi's header status does.
+    app.picker_flash.as_mut().unwrap().until = Some(std::time::Instant::now());
+    assert!(app.poll_flash());
+    let text = screen(&mut app, 100, 30);
+    assert!(!text.contains("Deleted chat"), "{text}");
+    assert!(text.contains("tab scope"), "{text}");
     // No picker reload follows a row delete, so nothing waits for one.
     assert!(app.picker_notice.is_none());
     app.update(Update::Picker(vec![row(current)]));
@@ -674,8 +703,10 @@ fn the_picker_names_the_work_that_blocks_a_delete() {
             .unwrap();
         app.key(key(KeyCode::Char('d'), KeyModifiers::CONTROL), &tx);
         assert!(app.picker_delete.is_none());
-        assert_eq!(app.status, expected);
-        assert!(!app.status.contains("Esc"), "{}", app.status);
+        assert_eq!(flash(&app), Some((expected, FlashKind::Error)));
+        assert!(!expected.contains("Esc"));
+        let text = screen(&mut app, 100, 30);
+        assert_eq!(text.matches(expected).count(), 1, "{text}");
     }
     assert!(rx.try_recv().is_err());
 }
@@ -741,7 +772,7 @@ fn paste_and_drop_cancel_the_picker_confirmation_without_touching_the_query() {
         assert!(app.picker_delete.is_some());
         app.event(Event::Paste(text.into()), &tx);
         assert!(app.picker_delete.is_none(), "{text} kept the confirmation");
-        assert_eq!(app.status, "Delete cancelled.");
+        assert_eq!(flash(&app), Some((CANCELLED, FlashKind::Cancelled)));
         assert_eq!(app.editor.text(), "old");
         assert!(app.attachments.paste.is_none());
         assert!(app.screen == super::super::Screen::Picker);
@@ -815,7 +846,10 @@ fn an_unnamed_chat_is_named_by_its_first_prompt() {
     let mut deleted = unnamed;
     deleted.archived = true;
     app.update(Update::Deleted(deleted));
-    assert_eq!(app.status, format!("Deleted chat {label}."));
+    assert_eq!(
+        flash(&app),
+        Some((format!("Deleted chat {label}.").as_str(), FlashKind::Done))
+    );
 
     // The attached chat's dialog uses its first prompt from the transcript.
     let mut app = attached();
@@ -839,4 +873,33 @@ fn an_unnamed_chat_is_named_by_its_first_prompt() {
     open(&mut app, &tx);
     let text = screen(&mut app, 100, 30);
     assert!(text.contains("Name  Plan the release"), "{text}");
+}
+
+#[test]
+fn a_refused_picker_delete_shows_red_in_the_header() {
+    let (tx, mut rx) = mpsc::channel(4);
+    let mut app = attached();
+    let current = app.session.clone().unwrap();
+    let other = other_chat(&app, "Old plans");
+    app.update(Update::Picker(vec![row(current), row(other.clone())]));
+    app.picker_all = true;
+    app.selected = app
+        .filtered_rows()
+        .iter()
+        .position(|row| row.session.id == other.id)
+        .unwrap();
+    app.key(key(KeyCode::Char('d'), KeyModifiers::CONTROL), &tx);
+    app.key(key(KeyCode::Char('y'), KeyModifiers::NONE), &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::Delete { .. })));
+    let refusal = "This chat is still summarizing. Wait for it to finish, then delete it.";
+    app.update(Update::Error {
+        message: refusal.into(),
+        draft: None,
+    });
+    assert!(!app.pending);
+    assert!(app.picker_delete.is_none());
+    assert_eq!(flash(&app), Some((refusal, FlashKind::Error)));
+    let text = screen(&mut app, 100, 30);
+    assert_eq!(text.matches(refusal).count(), 1, "{text}");
+    assert_eq!(app.rows.len(), 2);
 }

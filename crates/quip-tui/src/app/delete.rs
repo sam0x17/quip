@@ -5,7 +5,11 @@ use super::{Action, App, render::truncate};
 use crate::{palette::role, transcript::safe_text};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use quip_types::{RunState, Session};
-use ratatui::text::{Line, Span};
+use ratatui::{
+    style::Style,
+    text::{Line, Span},
+};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use unicode_width::UnicodeWidthStr;
 
@@ -25,6 +29,37 @@ const ACTIVE: &str = "Cannot delete the currently active session";
 
 /// Columns of a first prompt that stand in for a missing chat name.
 const PROMPT_LABEL: usize = 40;
+
+/// A picker delete's outcome in the header's first hint row, shown once as
+/// Pi shows it: a refusal in red for three seconds, a result for two.
+pub(super) struct Flash {
+    pub(super) text: String,
+    pub(super) kind: FlashKind,
+    until: Option<Instant>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FlashKind {
+    Error,
+    Done,
+    /// A deletion in flight, shown until its result replaces it.
+    Working,
+    Cancelled,
+}
+
+impl Flash {
+    pub(super) fn style(&self) -> Style {
+        role(match self.kind {
+            FlashKind::Error => "error",
+            FlashKind::Done => "accent",
+            FlashKind::Working | FlashKind::Cancelled => "muted",
+        })
+    }
+
+    fn live(&self, now: Instant) -> bool {
+        self.until.is_none_or(|until| now < until)
+    }
+}
 
 /// Only `y` or `Y` with no modifier other than Shift confirms.
 fn confirms(key: &KeyEvent) -> bool {
@@ -98,8 +133,44 @@ impl App {
 
     pub(super) fn cancel_delete(&mut self) {
         self.delete_dialog = None;
-        self.picker_delete = None;
-        self.status = CANCELLED.into();
+        if self.picker_delete.take().is_some() {
+            self.flash(CANCELLED, FlashKind::Cancelled);
+        } else {
+            self.status = CANCELLED.into();
+        }
+    }
+
+    /// Show a picker delete's outcome in the header.
+    pub(super) fn flash(&mut self, text: impl Into<String>, kind: FlashKind) {
+        let lasts = match kind {
+            FlashKind::Error => Some(Duration::from_secs(3)),
+            FlashKind::Done | FlashKind::Cancelled => Some(Duration::from_secs(2)),
+            FlashKind::Working => None,
+        };
+        self.picker_flash = Some(Flash {
+            text: text.into(),
+            kind,
+            until: lasts.map(|lasts| Instant::now() + lasts),
+        });
+    }
+
+    /// The header's flash while it lasts and the picker shows.
+    pub(super) fn live_flash(&self) -> Option<&Flash> {
+        self.picker_flash
+            .as_ref()
+            .filter(|flash| self.screen == super::Screen::Picker && flash.live(Instant::now()))
+    }
+
+    /// Forget an expired flash. Returns true when the header must redraw.
+    pub(super) fn poll_flash(&mut self) -> bool {
+        let expired = self
+            .picker_flash
+            .as_ref()
+            .is_some_and(|flash| !flash.live(Instant::now()));
+        if expired {
+            self.picker_flash = None;
+        }
+        expired
     }
 
     /// Keys while the `/delete` dialog is open. Returns true to detach.
@@ -158,18 +229,20 @@ impl App {
                 .run
                 .as_ref()
                 .is_some_and(|run| matches!(run.state, RunState::Running | RunState::Waiting));
-        self.status = if current {
-            ACTIVE.into()
+        let refusal = if current {
+            ACTIVE
         } else if session.parent_id.is_some() {
-            DELEGATED.into()
+            DELEGATED
         } else if working {
-            PICKER_WORKING.into()
+            PICKER_WORKING
         } else if row.coordination.active_descendants > 0 {
-            DELEGATED_WORKING.into()
+            DELEGATED_WORKING
         } else {
+            self.picker_flash = None;
             self.picker_delete = Some((session, ephemeral));
-            String::new()
+            return;
         };
+        self.flash(refusal, FlashKind::Error);
     }
 
     pub(super) fn picker_delete_key(&mut self, key: KeyEvent, actions: &mpsc::Sender<Action>) {
@@ -182,7 +255,7 @@ impl App {
         }
         if self.send(actions, Action::Delete { session, ephemeral }) {
             self.pending = true;
-            self.status = "Deleting chat…".into();
+            self.flash("Deleting chat…", FlashKind::Working);
         } else {
             self.picker_delete = None;
         }

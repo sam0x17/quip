@@ -202,7 +202,7 @@ pub(crate) async fn run(
                 },
                 None => return Err(TuiError::Message("terminal client worker stopped".into())),
             },
-            _ = draw.tick(), if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() || palette.needs_tick() || app.settings_pending() => {
+            _ = draw.tick(), if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() || palette.needs_tick() || app.settings_pending() || app.picker_flash.is_some() => {
                 let mut exit = false;
                 let changed = palette.tick(|event| {
                     let (quit, redraw) = app.event(event, &actions);
@@ -215,6 +215,7 @@ pub(crate) async fn run(
                     dirty = true;
                 }
                 dirty |= app.poll_settings(&actions);
+                dirty |= app.poll_flash();
                 if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() {
                     if layout == TerminalMode::Regular {
                         let size = terminal.terminal.size()?;
@@ -423,6 +424,8 @@ struct App {
     picker_delete: Option<(Session, bool)>,
     /// Shown instead of the picker's search hint when the picker next opens.
     picker_notice: Option<String>,
+    /// A picker delete's outcome, shown for a moment in the picker header.
+    picker_flash: Option<delete::Flash>,
     started: Instant,
     logo_frame: usize,
     logo_visible: bool,
@@ -491,6 +494,7 @@ impl Default for App {
             picker_rename: None,
             picker_delete: None,
             picker_notice: None,
+            picker_flash: None,
             started: Instant::now(),
             logo_frame: 0,
             logo_visible: false,
@@ -815,6 +819,7 @@ impl App {
                 self.delete_dialog = None;
                 self.picker_delete = None;
                 self.picker_notice = None;
+                self.picker_flash = None;
                 if self.session.is_some() || self.screen == Screen::Picker {
                     self.transcript.clear_notices();
                     if !keep_summary_draft {
@@ -1174,7 +1179,13 @@ impl App {
             Update::Error { message, draft } => {
                 self.compaction = None;
                 self.delete_dialog = None;
-                self.picker_delete = None;
+                if self.picker_delete.take().is_some() && self.screen == Screen::Picker {
+                    // Pi shows a failed picker delete in red in the header.
+                    self.pending = false;
+                    self.switching = false;
+                    self.flash(safe_text(&message), delete::FlashKind::Error);
+                    return;
+                }
                 // A failed picker reload after a delete must not leave its
                 // notice behind for a later, unrelated picker.
                 self.picker_notice = None;
@@ -1319,11 +1330,16 @@ impl App {
         self.picker_delete = None;
         self.pending = false;
         self.switching = false;
-        self.status = notice.to_owned();
         // Leaving the attached chat reloads the picker, which would replace
         // the notice. A picker row delete keeps the picker, its query, scope,
-        // and nearest selection, as Pi does, so no reload follows it.
-        self.picker_notice = left.then(|| notice.to_owned());
+        // and nearest selection, as Pi does, so no reload follows it, and
+        // its result shows for a moment in the header.
+        if left {
+            self.status = notice.to_owned();
+            self.picker_notice = Some(notice.to_owned());
+        } else {
+            self.flash(notice, delete::FlashKind::Done);
+        }
     }
 
     fn update_session_metadata(&mut self, session: Session) {

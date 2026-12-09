@@ -351,7 +351,9 @@ impl App {
                 );
             }
         }
-        if visible_status(&self.status) {
+        // The picker draws the status under its list; the transcript behind
+        // it must not repeat it.
+        if visible_status(&self.status) && self.screen != Screen::Picker {
             lines.push(Line::raw(""));
             lines.extend(
                 wrap_preview(&self.status, width.saturating_sub(1))
@@ -685,10 +687,19 @@ impl App {
             ]);
         }
         let deleting = self.picker_delete.as_ref().map(|(session, _)| session.id);
-        let (first_hint, second_hint) = if let Some((session, ephemeral)) = &self.picker_delete {
+        let confirming = self.picker_delete.as_ref().filter(|_| !self.pending);
+        let (first_hint, second_hint) = if let Some((session, ephemeral)) = confirming {
             // Pi's confirmation header, with Quip's default-No keys.
             let [question, keys] = self.picker_delete_hint(session, *ephemeral, usize::from(width));
             (question, clip_line(keys, usize::from(width)))
+        } else if let Some(flash) = self.live_flash() {
+            (
+                Line::styled(
+                    truncate(&flash.text, usize::from(width), "…"),
+                    flash.style(),
+                ),
+                Line::raw(""),
+            )
         } else {
             (
                 Line::from(vec![
