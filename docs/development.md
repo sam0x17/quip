@@ -743,7 +743,8 @@ any run of spaces or a line wrap, so a phrase can span rows. A match that is
 off screen scrolls to one third of the way down. Selecting a match also stops
 the view from following new output, even when the match is already on screen.
 The draft stays unchanged. Esc or Ctrl-Shift-F closes the search and keeps the
-current scroll position. Search also closes when the client suspends or opens
+current scroll position. As in Pi, the search field ignores Ctrl-C, so close
+the search before pressing Ctrl-C to clear the draft or Ctrl-C twice to detach. Search also closes when the client suspends or opens
 the external editor.
 
 While you are scrolled up in fullscreen, or after search selects a match, new
