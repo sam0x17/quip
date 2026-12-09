@@ -1,3 +1,4 @@
+mod attachments;
 mod compaction;
 pub(crate) mod completion;
 mod input;
@@ -17,7 +18,7 @@ use crate::{
 };
 use crossterm::event::{Event, EventStream, KeyEventKind, MouseEventKind};
 use futures_util::StreamExt;
-use quip_runtime::RuntimePaths;
+use quip_runtime::{RuntimePaths, prompt::UserPrompt};
 use quip_types::*;
 use std::{
     collections::{HashMap, HashSet},
@@ -106,7 +107,8 @@ pub(crate) async fn run(
     let mut expiry = tokio::time::interval(Duration::from_secs(1));
     expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut dirty = true;
-    loop {
+    let mut paste_read: Option<attachments::Read> = None;
+    'ui: loop {
         let (frame, next_logo_frame) = logo_timing(app.started.elapsed());
         if app.logo_visible && app.logo_frame != frame {
             app.logo_frame = frame;
@@ -117,6 +119,28 @@ pub(crate) async fn run(
             _ = interrupts.recv() => break,
             _ = app.input.wait_for_close_hint() => {
                 app.input.close_hint_until = None;
+                dirty = true;
+            }
+            result = async { paste_read.as_mut().expect("active paste").future.as_mut().await }, if paste_read.is_some() => {
+                let read = paste_read.take().expect("completed paste");
+                if app.session.as_ref().is_some_and(|s| s.id == read.target) {
+                    match result {
+                        Ok(pasted) => {
+                            app.status.clear();
+                            if !app.finish_paste(read.target, pasted) {
+                                app.attachments.discard_submits();
+                            }
+                        }
+                        Err(error) => {
+                            app.attachments.discard_submits();
+                            if let Some(text) = read.dropped_text { app.insert(&text); }
+                            app.status = safe_text(&error);
+                        }
+                    }
+                } else {
+                    app.attachments.cancel();
+                }
+                app.attachments.reading = false;
                 dirty = true;
             }
             _ = expiry.tick(), if app.screen == Screen::Picker && !app.pending && !app.switching && app.rows.iter().any(|row| row.ephemeral) => {
@@ -173,6 +197,27 @@ pub(crate) async fn run(
                     dirty = false;
                 }
             },
+        }
+        if !app.attachments.reading {
+            paste_read = None;
+            while app.attachments.paste.is_none()
+                && !app.input.edit_external
+                && let Some(event) = app.attachments.next_event()
+            {
+                let (exit, changed) = app.event(event, &actions);
+                if exit {
+                    break 'ui;
+                }
+                dirty |= changed;
+            }
+        }
+        if let Some(paste) = app.attachments.paste.take()
+            && let Some(session) = &app.session
+        {
+            app.attachments.reading = true;
+            app.status = "Reading attachment…".into();
+            paste_read = Some(attachments::Read::start(session.id, paste));
+            dirty = true;
         }
         if std::mem::take(&mut app.input.edit_external) {
             match app.prepare_external_editor() {
@@ -272,6 +317,7 @@ impl PickerSort {
 }
 
 struct App {
+    attachments: attachments::Attachments,
     ephemeral: bool,
     input: input::Input,
     paths: Option<RuntimePaths>,
@@ -323,6 +369,7 @@ struct App {
 impl Default for App {
     fn default() -> Self {
         Self {
+            attachments: Default::default(),
             ephemeral: false,
             input: input::Input::default(),
             paths: None,
@@ -485,6 +532,22 @@ impl App {
     }
 
     fn event(&mut self, event: Event, actions: &mpsc::Sender<Action>) -> (bool, bool) {
+        if self.attachments.reading && matches!(event, Event::Key(_) | Event::Paste(_)) {
+            let cancel = matches!(&event, Event::Key(key) if key.kind != KeyEventKind::Release
+                && (key.code == crossterm::event::KeyCode::Esc || (key.code == crossterm::event::KeyCode::Char('c')
+                    && key.modifiers == crossterm::event::KeyModifiers::CONTROL)));
+            if !cancel {
+                if let Err(error) = self.attachments.queue(event) {
+                    self.status = error.into();
+                }
+                return (false, true);
+            }
+            self.attachments.cancel();
+            self.status = "Paste cancelled.".into();
+            if matches!(&event, Event::Key(key) if key.code == crossterm::event::KeyCode::Esc) {
+                return (false, true);
+            }
+        }
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => (self.key(key, actions), true),
             Event::Paste(text) => {
@@ -508,6 +571,12 @@ impl App {
                     && tree.summary_progress().is_none()
                 {
                     tree.paste(&text);
+                } else if self.screen == Screen::Chat
+                    && self.session.is_some()
+                    && !self.switching
+                    && let Some(paths) = attachments::dropped_paths(&text)
+                {
+                    self.attachments.paste = Some(attachments::Paste::Drop { text, paths });
                 } else {
                     self.insert(&text);
                 }
@@ -743,7 +812,18 @@ impl App {
             Update::TreeLabelSaved { node, branch } => self.tree_label_saved(*node, branch),
             Update::BranchSummary { id, state } => self.update_branch_summary(id, state),
             Update::Compaction { id, state } => self.update_compaction(id, state),
+            Update::SubmittingAttachments(id, files) => {
+                self.attachments.submitted = Some((id, files));
+            }
             Update::Accepted => {
+                self.attachments.submitted = None;
+                if let Some(session) = &self.session {
+                    let keep = self.attachments.selected(session.id, self.editor.text());
+                    self.attachments.forget(session.id);
+                    if !keep.is_empty() {
+                        self.attachments.restore(session.id, keep);
+                    }
+                }
                 self.pending = false;
                 self.status.clear();
             }
@@ -751,6 +831,16 @@ impl App {
                 self.input_queue = Some((branch_id, items));
             }
             Update::RestoredInputs(items) => {
+                if let Some(session) = &self.session {
+                    self.attachments.restore(
+                        session.id,
+                        items
+                            .iter()
+                            .flat_map(|i| i.attachments.iter().cloned())
+                            .map(quip_runtime::prompt::Attachment::stored)
+                            .collect(),
+                    );
+                }
                 self.pending = false;
                 self.restoring_inputs = false;
                 if items.is_empty() {
@@ -807,6 +897,11 @@ impl App {
             }
             Update::Error { message, draft } => {
                 self.compaction = None;
+                if draft.is_some()
+                    && let Some((id, files)) = self.attachments.submitted.take()
+                {
+                    self.attachments.restore(id, files);
+                }
                 self.pending = false;
                 self.restoring_inputs = false;
                 self.switching = false;
@@ -893,8 +988,14 @@ impl App {
     fn save_draft(&mut self) -> bool {
         if let Some(session) = &self.session {
             let text = self.editor.text();
-            if text.is_empty() || text.starts_with("/new") || text.starts_with("/resume") {
+            let opens_chat = matches!(text.split_whitespace().next(), Some("/new" | "/resume"))
+                && !UserPrompt::starts_with_attachment(
+                    text.trim_start(),
+                    &self.attachments.selected(session.id, text),
+                );
+            if text.is_empty() || opens_chat {
                 self.drafts.remove(&session.id);
+                self.attachments.forget(session.id);
                 return true;
             }
             let other_bytes: usize = self
@@ -980,19 +1081,32 @@ impl App {
         if text.trim().is_empty() {
             return false;
         }
-        let template = crate::prompt_template_name(text.trim_start()).is_some_and(|name| {
-            self.resources
-                .templates
-                .iter()
-                .any(|template| template.name == name)
-        });
-        if text.trim_start().starts_with('/') && !template {
-            return self.command(text.trim_start(), actions);
+        let files = self
+            .session
+            .as_ref()
+            .map(|session| self.attachments.selected(session.id, &text))
+            .unwrap_or_default();
+        let input = text.trim_start();
+        if input.starts_with('/') && !UserPrompt::starts_with_attachment(input, &files) {
+            let template = crate::prompt_template_name(input).is_some_and(|name| {
+                self.resources
+                    .templates
+                    .iter()
+                    .any(|template| template.name == name)
+            });
+            if !template {
+                return self.command(input, actions);
+            }
         }
         let (Some(session), Some(branch)) = (self.session.clone(), self.branch.clone()) else {
             self.status = "Attach or create a chat before sending a prompt.".into();
             return false;
         };
+        if let Err(error) = UserPrompt::new(text.clone(), files.clone()).validate_limits() {
+            self.status = error.to_string();
+            return false;
+        }
+        let submitted = (!files.is_empty()).then(|| (session.id, files.clone()));
         let action = if let Some(run) = &self.run
             && self.agent.is_none()
             && !run.state.is_terminal()
@@ -1009,16 +1123,19 @@ impl App {
                 lease: run.lease(),
                 kind,
                 text: text.clone(),
+                attachments: files,
             }
         } else {
             Action::Submit {
                 session,
                 branch,
                 text: text.clone(),
+                attachments: files,
             }
         };
         let queueing = matches!(action, Action::QueueInput { .. });
         if self.send(actions, action) {
+            self.attachments.submitted = submitted;
             self.editor.record_history(&text);
             self.editor.take();
             self.pending = true;
@@ -1437,6 +1554,81 @@ mod tests {
     }
 
     #[test]
+    fn slow_paste_preserves_input_order_and_can_be_cancelled_before_submit() {
+        let mut app = attached();
+        let (actions, mut received) = mpsc::channel(4);
+        app.attachments.reading = true;
+        app.event(Event::Paste("later text".into()), &actions);
+        app.event(
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            &actions,
+        );
+        assert!(app.editor.is_empty());
+        assert!(received.try_recv().is_err());
+        let target = app.session.as_ref().unwrap().id;
+        app.attachments.reading = false;
+        assert!(app.finish_paste(target, attachments::Pasted::Text("first ".into())));
+        while let Some(event) = app.attachments.next_event() {
+            app.event(event, &actions);
+        }
+        assert!(
+            matches!(received.try_recv(), Ok(Action::Submit { text, .. }) if text == "first later text")
+        );
+
+        app.attachments.reading = true;
+        app.event(
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            &actions,
+        );
+        app.event(
+            Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            &actions,
+        );
+        assert!(!app.attachments.reading && app.attachments.next_event().is_none());
+        assert!(received.try_recv().is_err());
+
+        app.attachments.reading = true;
+        app.editor.set_text("unfinished paste").unwrap();
+        let interrupt = Event::Key(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(!app.event(interrupt.clone(), &actions).0);
+        assert!(!app.attachments.reading && app.editor.is_empty());
+        assert!(app.input.close_hint_until.is_some());
+        assert!(app.event(interrupt, &actions).0);
+        assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn attached_path_at_the_start_of_the_draft_can_match_a_command_name() {
+        let mut app = attached();
+        let id = app.session.as_ref().unwrap().id;
+        let (tx, mut rx) = mpsc::channel(2);
+        let file = quip_runtime::prompt::Attachment::text("/new".into(), "contents".into());
+        assert!(app.finish_paste(
+            id,
+            attachments::Pasted::Files("/new".into(), vec![file.clone()])
+        ));
+        assert!(app.save_draft());
+        assert_eq!(app.drafts[&id], "/new");
+        assert!(!app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx));
+        let Action::Submit {
+            text, attachments, ..
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("expected the attached file to be submitted");
+        };
+        assert_eq!(text, "/new");
+        assert!(attachments == vec![file]);
+
+        app.update(Update::Accepted);
+        app.editor.set_text("/new").unwrap();
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::New { prompt: None, .. })
+        ));
+    }
+
+    #[test]
     fn submitting_preserves_exact_multiline_input_and_current_revision() {
         let mut app = attached();
         let (tx, mut rx) = mpsc::channel(2);
@@ -1446,6 +1638,7 @@ mod tests {
             session,
             branch,
             text,
+            ..
         } = rx.try_recv().unwrap()
         else {
             panic!()

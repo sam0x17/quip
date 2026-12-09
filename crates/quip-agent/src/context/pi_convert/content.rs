@@ -269,13 +269,7 @@ fn call_id(value: &Value) -> Result<&str, ContentError> {
 }
 
 fn image_matches(mime: &str, bytes: &[u8]) -> bool {
-    match mime {
-        "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
-        "image/jpeg" => bytes.starts_with(b"\xff\xd8\xff"),
-        "image/gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
-        "image/webp" => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"),
-        _ => false,
-    }
+    quip_types::image_media_type(bytes) == Some(mime)
 }
 
 #[cfg(test)]

@@ -58,6 +58,10 @@ impl Store {
         };
         let outcome = if let Some(input) = queued {
             let branch = branch(&tx, run.branch_id)?;
+            let mut message = Message::text(Role::User, input.expanded.unwrap_or(input.text));
+            message
+                .content
+                .extend(input.attachments.iter().map(InputAttachment::block));
             commands::apply(
                 &tx,
                 &Command::AppendNode {
@@ -65,7 +69,7 @@ impl Store {
                     branch_id: run.branch_id,
                     expected_revision: branch.context_revision,
                     id: input.id,
-                    payload: NodePayload::Message(Message::text(Role::User, input.text)),
+                    payload: NodePayload::Message(message),
                     lease: Some(lease),
                     consume_mail: None,
                 },
@@ -121,8 +125,35 @@ pub(super) fn enqueue(
             "send user guidance to a coordinated child through its mailbox".into(),
         ));
     }
-    if input.text.trim().is_empty() || input.text.contains('\0') {
+    if std::iter::once(&input.text)
+        .chain(&input.expanded)
+        .any(|text| text.trim().is_empty() || text.contains('\0'))
+    {
         return Err(StoreError::Invalid("queued input must contain text".into()));
+    }
+    if input.attachments.len() > MAX_PROMPT_IMAGES
+        || input.attachments.iter().any(|item| {
+            item.label.is_empty()
+                || item.label.len() > 4096
+                || item.label.chars().any(char::is_control)
+                || !item.selected_by(&input.text)
+                || !matches!(
+                    item.source.media_type.as_str(),
+                    "text/plain" | "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+                )
+                || item.source.sha256.len() != 64
+                || !item.source.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+                || item.source.byte_length > MAX_UPLOAD_IMAGE_BYTES as u64
+                || item.source.byte_length == 0
+        })
+        || input
+            .attachments
+            .iter()
+            .map(|item| item.source.byte_length)
+            .sum::<u64>()
+            > MAX_PROMPT_IMAGE_BYTES as u64
+    {
+        return Err(StoreError::Invalid("invalid queued attachment".into()));
     }
     commands::unused(c, "nodes", &input.id.to_string())?;
     commands::unused(c, "queued_inputs", &input.id.to_string())?;
@@ -280,6 +311,8 @@ mod tests {
                 branch_id,
                 lease,
                 input: QueuedInput {
+                    attachments: Vec::new(),
+                    expanded: None,
                     id: NodeId::new(),
                     kind,
                     text: text.into(),
@@ -287,7 +320,20 @@ mod tests {
             })
         };
         let follow_up = queue(QueuedInputKind::FollowUp, "follow up");
-        let steer = queue(QueuedInputKind::Steering, "steering");
+        let mut steer = queue(QueuedInputKind::Steering, "steering");
+        let attachment = InputAttachment {
+            label: "steering".into(),
+            source: BlobRef {
+                sha256: "38".repeat(32),
+                byte_length: 16,
+                media_type: "image/png".into(),
+            },
+        };
+        let Command::QueueInput { input, .. } = &mut steer.command else {
+            unreachable!()
+        };
+        input.attachments.push(attachment.clone());
+        input.expanded = Some("attached image".into());
         store.execute(&follow_up, 3).unwrap();
         let receipt = store.execute(&steer, 4).unwrap();
         drop(store);
@@ -331,9 +377,8 @@ mod tests {
         );
         let history = store.read_branch(branch_id, None, 100).unwrap();
         assert_eq!(history.len(), 2);
-        assert_eq!(
-            history[0].payload,
-            NodePayload::Message(Message::text(Role::User, "steering"))
-        );
+        let mut expected = Message::text(Role::User, "attached image");
+        expected.content.push(attachment.block());
+        assert_eq!(history[0].payload, NodePayload::Message(expected));
     }
 }

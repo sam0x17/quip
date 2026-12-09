@@ -38,9 +38,9 @@ struct Arguments {
     /// Choose how chat uses the terminal screen.
     #[arg(long, global = true, value_enum, default_value = "fullscreen")]
     tui_mode: TuiMode,
-    /// Initial prompt for a new chat, or the prompt to submit in print mode.
-    #[arg(value_name = "PROMPT")]
-    prompt: Option<String>,
+    /// Initial prompt and any @file attachments. Quote paths or prompts containing spaces.
+    #[arg(value_name = "PROMPT_OR_@FILE")]
+    prompt: Vec<String>,
     /// Submit one prompt, print the final assistant answer, and exit.
     #[arg(short = 'p', long)]
     print: bool,
@@ -87,6 +87,10 @@ enum Action {
     /// Internal process handoff used after a durable tool start and PID binding.
     #[command(name = "__exec-gate", hide = true)]
     ExecGate,
+    /// Read AppKit clipboard contents for the terminal client.
+    #[cfg(target_os = "macos")]
+    #[command(name = "__clipboard-read", hide = true)]
+    ClipboardRead { name: Option<String> },
     /// Run or manage the per-user daemon.
     Daemon {
         #[command(subcommand)]
@@ -290,6 +294,11 @@ fn main() {
 
 fn launch() -> Result<(), Box<dyn std::error::Error>> {
     let arguments = Arguments::parse();
+    #[cfg(target_os = "macos")]
+    if let Some(Action::ClipboardRead { name }) = &arguments.command {
+        quip_tui::write_macos_clipboard(name.as_deref())?;
+        return Ok(());
+    }
     // The process gate must work without HOME or a daemon connection, and must
     // not start async worker threads before replacing its own process image.
     if matches!(arguments.command, Some(Action::ExecGate)) {
@@ -344,6 +353,10 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
     let action = arguments.command.expect("administrative subcommand");
     match action {
         Action::Resume { .. } | Action::Continue => unreachable!("chat handled above"),
+        #[cfg(target_os = "macos")]
+        Action::ClipboardRead { .. } => {
+            unreachable!("clipboard read is handled before runtime startup")
+        }
         Action::ExecGate => unreachable!("exec gate is handled before runtime startup"),
         Action::Daemon { command } => daemon_cli::run(paths, command).await?,
         Action::Doctor { json } => doctor_cli::run(&paths, json).await?,
@@ -361,6 +374,8 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         action => {
             let mut client = Client::connect(&paths).await?;
             let request = match action {
+                #[cfg(target_os = "macos")]
+                Action::ClipboardRead { .. } => unreachable!("handled before runtime startup"),
                 Action::Status => ClientAction::Status,
                 Action::Events { after, limit } => ClientAction::ReadEvents { after, limit },
                 Action::Session { command } => session_action(command, &paths, &mut client).await?,
@@ -425,7 +440,7 @@ fn chat_target(arguments: &Arguments) -> Result<Option<ChatTarget>, Box<dyn std:
         }
         Some(Action::Continue) if alias.is_none() => Ok(Some(ChatTarget::Continue)),
         Some(_) if alias.is_some() => Err("choose a chat alias or a subcommand, not both".into()),
-        Some(_) if arguments.print || arguments.json || arguments.prompt.is_some() => {
+        Some(_) if arguments.print || arguments.json || !arguments.prompt.is_empty() => {
             Err("prompt, --print, and --json apply to chat commands only".into())
         }
         Some(_) => Ok(None),
@@ -435,11 +450,35 @@ fn chat_target(arguments: &Arguments) -> Result<Option<ChatTarget>, Box<dyn std:
 async fn run_chat(
     paths: RuntimePaths,
     target: ChatTarget,
-    explicit_prompt: Option<String>,
+    arguments: Vec<String>,
     print_requested: bool,
     json: bool,
     terminal_mode: quip_tui::TerminalMode,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let mut paths_to_read = Vec::new();
+    let mut explicit = None;
+    for argument in arguments {
+        if let Some(path) = argument.strip_prefix('@').filter(|path| !path.is_empty()) {
+            paths_to_read.push(PathBuf::from(path));
+        } else if explicit.replace(argument).is_some() {
+            return Err(
+                "quote the initial prompt as one argument; list each @file separately".into(),
+            );
+        }
+    }
+    // Capture attachments before creating a session. Paths are never opened by the daemon.
+    let cwd = std::env::current_dir()?;
+    let mut content = tokio::task::spawn_blocking(move || {
+        quip_runtime::prompt::UserPrompt::with_files(&paths_to_read, &cwd)
+    })
+    .await??;
+    if let Some(text) = explicit {
+        content.append_invocation(&text);
+    }
+    if content.text.len() > MAX_INPUT_BYTES {
+        return Err("combined prompt exceeds 4 MiB; supply a file for the agent to read".into());
+    }
+    let explicit_prompt = (!content.text.is_empty()).then_some(content);
     let stdin_is_terminal = std::io::stdin().is_terminal();
     let print_mode =
         print_requested || json || !stdin_is_terminal || !std::io::stdout().is_terminal();
@@ -449,7 +488,12 @@ async fn run_chat(
         } else {
             read_input(tokio::io::stdin()).await?
         };
-        let prompt = combine_prompt(explicit_prompt, input)?;
+        let mut prompt = explicit_prompt.unwrap_or_default();
+        prompt.prepend_stdin(&input);
+        if prompt.text.trim().is_empty() {
+            return Err("print mode needs a prompt argument or UTF-8 input on stdin".into());
+        }
+        prompt.validate_limits()?;
         let selection = match target {
             ChatTarget::New | ChatTarget::Ephemeral => print::SessionSelection::New {
                 ephemeral: target == ChatTarget::Ephemeral,
@@ -522,25 +566,6 @@ async fn read_input(
     }
     String::from_utf8(bytes)
         .map_err(|_| "piped input must be UTF-8; supply a file for binary content".into())
-}
-
-fn combine_prompt(
-    explicit: Option<String>,
-    input: String,
-) -> Result<String, Box<dyn std::error::Error>> {
-    let prompt = match (explicit, input.is_empty()) {
-        // Pi prepends piped input without inserting an extra separator.
-        (Some(prompt), false) => format!("{input}{prompt}"),
-        (Some(prompt), true) => prompt,
-        (None, _) => input,
-    };
-    if prompt.trim().is_empty() {
-        return Err("print mode needs a prompt argument or UTF-8 input on stdin".into());
-    }
-    if prompt.len() > MAX_INPUT_BYTES {
-        return Err("combined prompt exceeds 4 MiB; supply a file for the agent to read".into());
-    }
-    Ok(prompt)
 }
 
 async fn run_action(
@@ -685,7 +710,7 @@ async fn session_action(
         }
         SessionAction::Prompt { id, text } => {
             let (session, _) = print::bind(client, id).await?;
-            let turn = print::prepare_turn(client, &session, RunId::new(), text).await?;
+            let turn = print::prepare_turn(client, &session, RunId::new(), text.into()).await?;
             ClientAction::StartTurn(Box::new(turn))
         }
         SessionAction::Append { id, text } => {
@@ -799,15 +824,9 @@ mod tests {
     #[tokio::test]
     async fn piped_input_preserves_order_and_rejects_invalid_or_oversized_bytes() {
         let input = read_input("data\n".as_bytes()).await.unwrap();
-        assert_eq!(
-            combine_prompt(Some("analyze this".into()), input).unwrap(),
-            "data\nanalyze this"
-        );
-        assert_eq!(
-            combine_prompt(None, "standalone".into()).unwrap(),
-            "standalone"
-        );
-        assert!(combine_prompt(None, " \n".into()).is_err());
+        let mut prompt = quip_runtime::prompt::UserPrompt::from("analyze this");
+        prompt.prepend_stdin(&input);
+        assert_eq!(prompt.text, "data\nanalyze this");
         assert!(read_input([0xff].as_slice()).await.is_err());
         let oversized = vec![b'x'; MAX_INPUT_BYTES + 1];
         assert!(read_input(oversized.as_slice()).await.is_err());

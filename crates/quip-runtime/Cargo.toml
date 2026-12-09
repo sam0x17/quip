@@ -38,8 +38,8 @@ plist = { version = "1.10.5", optional = true }
 
 [features]
 default = ["client"]
-client = []
-server = ["client", "dep:quip-store", "dep:fs2", "dep:quip-agent", "dep:quip-models", "dep:quip-tools", "dep:reqwest", "dep:sha2", "dep:toml_edit", "dep:sysctl", "dep:flate2", "dep:tar", "dep:ar", "dep:lzma-rust2", "dep:plist", "tokio/process"]
+client = ["dep:sha2"]
+server = ["client", "dep:quip-store", "dep:fs2", "dep:quip-agent", "dep:quip-models", "dep:quip-tools", "dep:reqwest", "dep:toml_edit", "dep:sysctl", "dep:flate2", "dep:tar", "dep:ar", "dep:lzma-rust2", "dep:plist", "tokio/process"]
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 sysctl = { version = "0.7.1", optional = true }

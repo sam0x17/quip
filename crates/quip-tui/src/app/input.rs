@@ -141,6 +141,12 @@ impl App {
         if control && !alt && key.code == KeyCode::Char('d') && self.editor.is_empty() {
             return true;
         }
+        if control && !alt && key.code == KeyCode::Char('v') {
+            if self.session.is_some() && !self.switching {
+                self.attachments.paste = Some(super::attachments::Paste::Clipboard);
+            }
+            return false;
+        }
         let input_kind = if alt {
             QueuedInputKind::FollowUp
         } else {

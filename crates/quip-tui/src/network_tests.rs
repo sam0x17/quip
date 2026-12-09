@@ -1,4 +1,5 @@
 use super::*;
+use base64::Engine;
 use std::os::unix::fs::PermissionsExt;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -51,6 +52,7 @@ fn worker(paths: RuntimePaths) -> Worker {
         pending: None,
         pending_attach: None,
         deferred_prompt: None,
+        launch_prefix: None,
         deferred_tree: None,
         summary: None,
         viewing_older: false,
@@ -74,14 +76,21 @@ async fn template_queue_retries_frozen_expansion_and_restores_original_draft_on_
         let (_directory, paths, listener) = fixture();
         let (session, branch) = session();
         let id = session.id;
-        let original = "/review feature";
+        let prefix = "<file name=\"/tmp/start.txt\">launch file</file>\n";
+        let invocation = "/review /tmp/fixture.txt";
+        let original = format!("{prefix}{invocation}");
+        let restored = original.clone();
         let body = "/quit";
+        let file = Attachment::text("/tmp/fixture.txt".into(), "content λ".into());
+        let item = file.item.clone();
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(socket);
-            let request = read_request(&mut stream).await;
-            assert!(matches!(&request.action, ClientAction::ExpandPromptTemplate { session_id, input } if *session_id == id && input == original));
-            reply(&mut stream, &request, ServerResult::ExpandedPrompt(Some(body.into()))).await;
+            reply_to_template(&mut stream, id, invocation, body).await;
+            let upload = read_request(&mut stream).await;
+            let expected = base64::engine::general_purpose::STANDARD.encode("content λ");
+            assert!(matches!(&upload.action, ClientAction::StoreTextBlob { base64 } if base64 == &expected));
+            reply(&mut stream, &upload, ServerResult::StoredBlob(item.source.clone())).await;
             let first = read_request(&mut stream).await;
             let ClientAction::Execute(first) = first.action else { panic!("expected queue mutation") };
             drop(stream);
@@ -89,18 +98,30 @@ async fn template_queue_retries_frozen_expansion_and_restores_original_draft_on_
             let mut stream = BufReader::new(socket);
             let retry = read_request(&mut stream).await;
             assert!(matches!(&retry.action, ClientAction::Execute(command) if command == &first));
-            assert!(matches!(&first.command, Command::QueueInput {input, ..} if input.text == body && input.kind == QueuedInputKind::FollowUp));
+            let Command::QueueInput { input, .. } = &first.command else { panic!("expected queued input") };
+            assert_eq!(input.text, restored);
+            assert_eq!(input.expanded, Some(format!("{prefix}{body}")));
+            assert_eq!(input.attachments, [item]);
+            assert_eq!(input.kind, QueuedInputKind::FollowUp);
             reply_result(&mut stream, &retry, Err(ProtocolError { code: ErrorCode::Conflict, message: "branch changed".into() })).await;
         });
         let mut worker = worker(paths);
         let (updates, mut rx) = mpsc::channel(8);
         worker.updates = updates;
         worker.attached = Some(session.clone());
+        worker.launch_prefix = Some((id, prefix.into()));
         worker.branch = Some(branch.clone());
-        worker.handle(Action::QueueInput {session_id: id, branch_id: branch.id, lease: RunLease {run_id: RunId::new(), epoch: 1}, kind: QueuedInputKind::FollowUp, text: original.into() }).await.unwrap();
-        assert!(worker.pending.is_some());
+        worker.handle(Action::QueueInput {
+            session_id: id,
+            branch_id: branch.id,
+            lease: RunLease { run_id: RunId::new(), epoch: 1 },
+            kind: QueuedInputKind::FollowUp,
+            text: original.clone(),
+            attachments: vec![file],
+        }).await.unwrap();
         worker.finish_pending().await.unwrap();
         assert!(matches!(rx.recv().await, Some(Update::Status(_))));
+        worker.finish_pending().await.unwrap();
         assert!(matches!(rx.recv().await, Some(Update::Error {draft:Some(draft), ..}) if draft == original));
         server.await.unwrap();
     }).await.unwrap();
@@ -150,22 +171,73 @@ async fn reconnect_after_a_failed_switch_binds_before_sending_ephemeral_content(
 }
 
 #[tokio::test]
+async fn incorrect_private_upload_receipt_restores_the_typed_template_without_starting_a_turn() {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let session_id = session.id;
+        let bound = session.clone();
+        let original = "/review [image 1]";
+        let image = Attachment::image("[image 1]".into(), b"\x89PNG\r\n\x1a\nfixture".to_vec()).unwrap();
+        let mut incorrect = image.item.source.clone();
+        incorrect.sha256 = "0".repeat(64);
+
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let bind = read_request(&mut stream).await;
+            assert!(matches!(bind.action, ClientAction::BindSession { session_id: id } if id == session_id));
+            reply(&mut stream, &bind, ServerResult::BoundSession { session: bound, ephemeral: true }).await;
+            reply_to_template(&mut stream, session_id, original, "inspect").await;
+            let upload = read_request(&mut stream).await;
+            assert!(matches!(&upload.action, ClientAction::StoreImageBlob { .. }));
+            reply(&mut stream, &upload, ServerResult::StoredBlob(incorrect)).await;
+            let mut trailing = String::new();
+            assert_eq!(stream.read_line(&mut trailing).await.unwrap(), 0);
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(4);
+        worker.updates = updates;
+        worker.attached = Some(session.clone());
+        worker.private_scope = Some(session.id);
+        worker.handle(Action::Submit {
+            session, branch, text: original.into(), attachments: vec![image],
+        }).await.unwrap();
+        assert!(worker.pending.is_none());
+        assert!(matches!(rx.recv().await, Some(Update::Error { message, draft: Some(draft) })
+            if draft == original && message.contains("incorrect attachment receipt")));
+        drop(worker);
+        server.await.unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn child_guidance_retries_the_same_user_mail_after_disconnect() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let (_directory, paths, listener) = fixture();
-        let (mut child, _) = session();
+        let (mut child, branch) = session();
         let parent = SessionId::new();
         child.parent_id = Some(parent);
         child.root_id = parent;
         let child_id = child.id;
+        let prefix = "<file>launch payload</file>\n";
+        let draft = "/review [image 1]";
+        let body = "Use the newest fixture λ.";
+        let image = Attachment::image("[image 1]".into(), b"\x89PNG\r\n\x1a\nfixture".to_vec()).unwrap();
+        let image_ref = image.item.source.clone();
         let server = tokio::spawn(async move {
             let mut first = None;
             for _ in 0..2 {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut stream = BufReader::new(stream);
-                let mut line = String::new();
-                stream.read_line(&mut line).await.unwrap();
-                let frame: ClientRequest = serde_json::from_str(&line).unwrap();
+                if first.is_none() {
+                    reply_to_template(&mut stream, child_id, draft, body).await;
+                    let upload = read_request(&mut stream).await;
+                    let expected = base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\nfixture");
+                    assert!(matches!(&upload.action, ClientAction::StoreImageBlob { base64 } if base64 == &expected));
+                    reply(&mut stream, &upload, ServerResult::StoredBlob(image_ref.clone())).await;
+                }
+                let frame = read_request(&mut stream).await;
                 let ClientAction::AgentCommand(request) = frame.action else {
                     panic!("guidance must be mail");
                 };
@@ -181,7 +253,8 @@ async fn child_guidance_retries_the_same_user_mail_after_disconnect() {
                 };
                 assert_eq!(message.recipient, child_id);
                 assert_eq!(message.kind, MailKind::Redirect);
-                assert_eq!(message.body, "Use the newest fixture λ.");
+                assert_eq!(message.body, format!("{prefix}{body}"));
+                assert_eq!(message.attachments.as_slice(), std::slice::from_ref(&image_ref));
                 let mail_id = MailId(request.id.0);
                 let response = ServerResponse {
                     version: PROTOCOL_VERSION,
@@ -205,7 +278,7 @@ async fn child_guidance_retries_the_same_user_mail_after_disconnect() {
                                     reply_to: None,
                                     kind: message.kind,
                                     body: message.body,
-                                    attachments: Vec::new(),
+                                    attachments: message.attachments,
                                 },
                             },
                         })),
@@ -217,10 +290,17 @@ async fn child_guidance_retries_the_same_user_mail_after_disconnect() {
             }
         });
         let mut worker = worker(paths);
-        worker
-            .attach_agent_guidance(&child, "Use the newest fixture λ.".into(), None)
-            .await
-            .unwrap();
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(child.clone());
+        worker.launch_prefix = Some((child_id, prefix.into()));
+        worker.agent_card = Some(AgentCard {
+            objective: "review".into(), state: AgentState::Running, model: "fixture".into(), updated_at: 1,
+        });
+        worker.handle(Action::Submit {
+            session: child, branch, text: format!("{prefix}{draft}"), attachments: vec![image],
+        }).await.unwrap();
+        worker.finish_pending().await.unwrap();
         assert!(matches!(
             worker.pending.as_ref().map(|p| &p.after),
             Some(After::Agent {
@@ -230,6 +310,9 @@ async fn child_guidance_retries_the_same_user_mail_after_disconnect() {
         ));
         worker.finish_pending().await.unwrap();
         assert!(worker.pending.is_none());
+        assert!(matches!(rx.recv().await, Some(Update::Status(_))));
+        assert!(matches!(rx.recv().await, Some(Update::Accepted)));
+        assert!(matches!(rx.recv().await, Some(Update::AgentNotice(_))));
         server.await.unwrap();
     })
     .await
@@ -244,9 +327,10 @@ async fn disconnected_mutation_reuses_the_exact_durable_command() {
         let pending = prompt_pending(
             session.clone(),
             branch.clone(),
-            "preserve λ input".into(),
+            &"preserve λ input".into(),
             None,
-        );
+        )
+        .unwrap();
         let ClientAction::StartTurn(request) = &pending.action else {
             panic!()
         };
@@ -306,6 +390,26 @@ async fn disconnected_mutation_reuses_the_exact_durable_command() {
     })
     .await
     .expect("receipt retry must finish");
+}
+
+async fn reply_to_template(
+    stream: &mut BufReader<tokio::net::UnixStream>,
+    session: SessionId,
+    draft: &str,
+    body: &str,
+) {
+    let request = read_request(stream).await;
+    let ClientAction::ExpandPromptTemplate { session_id, input } = &request.action else {
+        panic!("expected a template expansion");
+    };
+    assert_eq!(*session_id, session);
+    assert_eq!(input, draft);
+    reply(
+        stream,
+        &request,
+        ServerResult::ExpandedPrompt(Some(body.into())),
+    )
+    .await;
 }
 
 async fn read_request(stream: &mut BufReader<tokio::net::UnixStream>) -> ClientRequest {
@@ -574,35 +678,94 @@ async fn goal_busy_rejection_returns_the_unchanged_draft() {
 }
 
 #[tokio::test]
-async fn initial_prompt_survives_lost_attachment_after_session_creation() {
+async fn initial_template_with_files_survives_reconnect_and_rejected_expansion() {
     tokio::time::timeout(Duration::from_secs(5), async {
-        let (_directory, paths, listener) = fixture(); let (session, branch) = session(); let expected_id = session.id;
-        let command = CommandRequest::new(Command::CreateSession { id: session.id, branch_id: branch.id, parent_id: None, cwd: session.cwd.clone(), name: session.name.clone(), environment: None });
-        let server = tokio::spawn(async move {
-            let (stream,_) = listener.accept().await.unwrap(); let mut stream = BufReader::new(stream);
-            let request = read_request(&mut stream).await; let ClientAction::Execute(ref created) = request.action else { panic!() };
-            reply(&mut stream, &request, ServerResult::Command(Box::new(CommandOutcome { command_id: created.id, first_event: 1, last_event: 1, result: CommandResult::Session(session.clone()) }))).await;
-            let request = read_request(&mut stream).await; assert!(matches!(request.action, ClientAction::BindSession { session_id } if session_id == session.id)); drop(stream);
-            let (stream,_) = listener.accept().await.unwrap(); let mut stream = BufReader::new(stream);
-            for expected in 0..6 {
-                let request = read_request(&mut stream).await;
-                let result = match (&request.action,expected) {
-                    (ClientAction::BindSession {..},0) => ServerResult::BoundSession { session: session.clone(), ephemeral: false },
-                    (ClientAction::GetBranch {..},1) => ServerResult::Branch(branch.clone()),
-                    (ClientAction::ReadBranch {..},2) => ServerResult::Nodes(Vec::new()),
-                    (ClientAction::GetActiveRun {..},3) => ServerResult::ActiveRun(None),
-                    (ClientAction::GetSessionResources {..},4) => ServerResult::SessionResources(Default::default()),
-                    (ClientAction::GetQueuedInputs {..},5) => ServerResult::QueuedInputs(Vec::new()),
-                    _ => panic!("unexpected attach request {request:?}"),
-                }; reply(&mut stream,&request,result).await;
-            }
+        let (_directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let id = session.id;
+        let prefix = "<file name=\"/tmp/launch.txt\">initial λ</file>\n";
+        let mut prompt = UserPrompt::from(prefix);
+        prompt.append_invocation("/review first");
+        let corrected = format!("{prefix}/review second");
+        let command = CommandRequest::new(Command::CreateSession {
+            id, branch_id: branch.id, parent_id: None, cwd: session.cwd.clone(),
+            name: session.name.clone(), environment: None,
         });
-        let mut worker = worker(paths); worker.pending = Some(Pending { action: ClientAction::Execute(Box::new(command)), after: After::Create { prompt: Some("initial λ task\n".into()) } });
-        assert!(worker.finish_pending().await.is_err()); assert_eq!(worker.pending_attach,Some(expected_id)); assert_eq!(worker.deferred_prompt,Some((expected_id,"initial λ task\n".into())));
-        worker.refresh().await.unwrap(); assert!(worker.deferred_prompt.is_none());
-        let ClientAction::StartTurn(request) = &worker.pending.as_ref().unwrap().action else { panic!() }; let Command::BeginTurn { session_id,message,.. } = &request.command else { panic!() };
-        assert_eq!(*session_id,expected_id); assert_eq!(message,&Message::text(Role::User,"initial λ task\n")); server.await.unwrap();
-    }).await.expect("attachment retry must finish");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let request = read_request(&mut stream).await;
+            let ClientAction::Execute(ref created) = request.action else { panic!() };
+            reply(&mut stream, &request, ServerResult::Command(Box::new(CommandOutcome {
+                command_id: created.id, first_event: 1, last_event: 1,
+                result: CommandResult::Session(session.clone()),
+            }))).await;
+            let request = read_request(&mut stream).await;
+            assert!(matches!(request.action, ClientAction::BindSession { session_id } if session_id == id));
+            drop(stream);
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            for step in 0..6 {
+                let request = read_request(&mut stream).await;
+                let result = match (&request.action, step) {
+                    (ClientAction::BindSession { .. }, 0) => ServerResult::BoundSession { session: session.clone(), ephemeral: false },
+                    (ClientAction::GetBranch { .. }, 1) => ServerResult::Branch(branch.clone()),
+                    (ClientAction::ReadBranch { .. }, 2) => ServerResult::Nodes(Vec::new()),
+                    (ClientAction::GetActiveRun { .. }, 3) => ServerResult::ActiveRun(None),
+                    (ClientAction::GetSessionResources { .. }, 4) => ServerResult::SessionResources(Default::default()),
+                    (ClientAction::GetQueuedInputs { .. }, 5) => ServerResult::QueuedInputs(Vec::new()),
+                    _ => panic!("unexpected attach request {request:?}"),
+                };
+                reply(&mut stream, &request, result).await;
+            }
+            let request = read_request(&mut stream).await;
+            assert!(matches!(&request.action, ClientAction::ExpandPromptTemplate { input, .. } if input == "/review first"));
+            reply_result(&mut stream, &request, Err(ProtocolError {
+                code: ErrorCode::Conflict, message: "template unavailable".into(),
+            })).await;
+            reply_to_template(&mut stream, id, "/review second", "expanded body").await;
+            let request = read_request(&mut stream).await;
+            let ClientAction::StartTurn(ref start) = request.action else { panic!() };
+            let Command::BeginTurn { ref message, session_id, .. } = start.command else { panic!() };
+            assert_eq!(session_id, id);
+            assert_eq!(*message, Message::text(Role::User, format!("{prefix}expanded body")));
+            reply_result(&mut stream, &request, Err(ProtocolError {
+                code: ErrorCode::Conflict, message: "branch changed".into(),
+            })).await;
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(32);
+        worker.updates = updates;
+        worker.pending = Some(Pending {
+            action: ClientAction::Execute(Box::new(command)),
+            after: After::Create { prompt: Some(prompt.clone()) },
+        });
+        assert!(worker.finish_pending().await.is_err());
+        assert_eq!(worker.pending_attach, Some(id));
+        assert_eq!(worker.deferred_prompt, Some((id, prompt.clone())));
+        worker.refresh().await.unwrap();
+        assert!(worker.deferred_prompt.is_none());
+        loop {
+            if let Update::Error { draft, .. } = rx.recv().await.unwrap() {
+                assert_eq!(draft.as_deref(), Some(prompt.text.as_str()));
+                break;
+            }
+        }
+        for (session, draft) in [
+            (SessionId::new(), corrected.clone()),
+            (id, corrected.replace("initial λ", "edited file")),
+        ] {
+            assert!(worker.editor_prompt(session, draft, Vec::new()).template_input().is_none());
+        }
+        worker.handle(Action::Submit {
+            session: worker.attached.clone().unwrap(),
+            branch: worker.branch.clone().unwrap(),
+            text: corrected.clone(),
+            attachments: Vec::new(),
+        }).await.unwrap();
+        assert!(matches!(rx.recv().await, Some(Update::Error {draft: Some(draft), ..}) if draft == corrected));
+        server.await.unwrap();
+    }).await.expect("attachment and template retry must finish");
 }
 
 #[tokio::test]
@@ -688,25 +851,26 @@ async fn external_branch_selection_discards_previous_branch_run() {
 }
 
 #[tokio::test]
-async fn large_prompt_upload_preserves_all_bytes_and_references_the_blob() {
+async fn large_template_upload_preserves_expanded_bytes_and_keeps_the_editor_draft() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let (_directory, paths, listener) = fixture();
         let (session, branch) = session();
         let text = format!("{}\nlast line", "λ🙂".repeat(100_000));
+        let id = session.id;
+        let draft = "/large";
         let expected = text.clone();
-        let length = text.len() as u64;
-        let source = BlobRef {
-            sha256: "a".repeat(64),
-            byte_length: length,
-            media_type: "text/plain".into(),
-        };
+        let (_, uploads) = UserPrompt::from(text.clone()).prepare().unwrap();
+        let source = uploads[0].reference.clone();
+        assert_eq!(
+            source.sha256,
+            "787733ec0e279bde9191d5669b467c1fbc6b88488420a127bfad03e6ea8bb527"
+        );
         let returned = source.clone();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(stream);
-            let mut line = String::new();
-            stream.read_line(&mut line).await.unwrap();
-            let request: ClientRequest = serde_json::from_str(&line).unwrap();
+            reply_to_template(&mut stream, id, draft, &expected).await;
+            let request = read_request(&mut stream).await;
             let ClientAction::StoreTextBlob { base64 } = request.action else {
                 panic!()
             };
@@ -726,8 +890,16 @@ async fn large_prompt_upload_preserves_all_bytes_and_references_the_blob() {
             stream.get_mut().write_all(&bytes).await.unwrap();
         });
         let mut worker = worker(paths);
-        worker.pending = Some(prompt_pending(session, branch, text.clone(), None));
-        worker.finish_pending().await.unwrap();
+        worker.attached = Some(session.clone());
+        worker
+            .handle(Action::Submit {
+                session,
+                branch,
+                text: draft.into(),
+                attachments: Vec::new(),
+            })
+            .await
+            .unwrap();
         let pending = worker.pending.as_ref().unwrap();
         let ClientAction::StartTurn(request) = &pending.action else {
             panic!()
@@ -755,7 +927,7 @@ async fn large_prompt_upload_preserves_all_bytes_and_references_the_blob() {
         assert_eq!(*kind, TextBlobKind::Text);
         assert!(preview.len() <= 16 * 1024);
         assert!(text.starts_with(preview));
-        assert!(matches!(&pending.after, After::Submit { draft } if draft == &text));
+        assert!(matches!(&pending.after, After::Submit { draft: original } if original == draft));
         server.await.unwrap();
     })
     .await

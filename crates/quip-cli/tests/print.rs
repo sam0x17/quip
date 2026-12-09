@@ -828,11 +828,10 @@ fn large_piped_prompt_uploads_before_submission_and_keeps_exact_utf8() {
                 .unwrap(),
             expected.as_bytes()
         );
-        let source = BlobRef {
-            sha256: "d".repeat(64),
-            byte_length: expected.len() as u64,
-            media_type: "text/plain".into(),
-        };
+        let (_, uploads) = quip_runtime::prompt::UserPrompt::from(expected.clone())
+            .prepare()
+            .unwrap();
+        let source = uploads[0].reference.clone();
         reply(
             &mut stream,
             &request,
@@ -1246,4 +1245,97 @@ fn cli_prompts_expand_templates_once_and_preserve_unknown_and_builtin_commands()
             );
         }
     }
+}
+
+#[test]
+fn positional_files_and_piped_data_survive_template_expansion() {
+    let fixture = Fixture::new();
+    let directory = fixture.directory.path().canonicalize().unwrap();
+    let image = b"\x89PNG\r\n\x1a\nfixture";
+    std::fs::write(directory.join("notes λ.md"), "/quit as file content").unwrap();
+    std::fs::write(directory.join("view.png"), image).unwrap();
+    let mut command = fixture.base_command();
+    command
+        .current_dir(&directory)
+        .args([
+            "--print",
+            "--session",
+            &fixture.session.id.to_string(),
+            "@notes λ.md",
+            "@view.png",
+            "/review local",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let server = std::thread::spawn(move || {
+        let mut stream = accept(&fixture.listener);
+        fixture.bind(&mut stream);
+        fixture.branch(&mut stream);
+        let request = read(&mut stream);
+        assert!(matches!(
+            &request.action,
+            ClientAction::ExpandPromptTemplate { input, session_id }
+                if input == "/review local" && *session_id == fixture.session.id
+        ));
+        reply(
+            &mut stream,
+            &request,
+            ServerResult::ExpandedPrompt(Some("/quit as template content".into())),
+        );
+        let request = read(&mut stream);
+        let ClientAction::StoreImageBlob { base64 } = &request.action else {
+            panic!("expected the image upload before the turn");
+        };
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(base64)
+                .unwrap(),
+            image
+        );
+        let reference = quip_runtime::prompt::Attachment::image("test".into(), image.to_vec())
+            .unwrap()
+            .item
+            .source;
+        reply(
+            &mut stream,
+            &request,
+            ServerResult::StoredBlob(reference.clone()),
+        );
+        let body = format!(
+            "stdin data\n<file name=\"{0}/notes λ.md\">\n/quit as file content\n</file>\n<file name=\"{0}/view.png\"></file>\n/quit as template content",
+            directory.display()
+        );
+        let mut expected = Message::text(Role::User, body);
+        expected
+            .content
+            .push(ContentBlock::Image { source: reference });
+        let (mut stream, run, request) = fixture.turn(stream, expected);
+        let ClientAction::StartTurn(command) = &request.action else {
+            unreachable!()
+        };
+        reply(&mut stream, &request, receipt(command.id, &run));
+        let request = read(&mut stream);
+        assert_events(&request);
+        reply(
+            &mut stream,
+            &request,
+            ServerResult::Events(vec![ended(&run, 12, RunState::Completed)]),
+        );
+    });
+    let mut child = ChildGuard(Some(command.spawn().unwrap()));
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"stdin data\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    server.join().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
