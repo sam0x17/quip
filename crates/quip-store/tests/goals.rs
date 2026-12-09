@@ -555,3 +555,40 @@ fn uncertain_effects_block_completion_and_need_the_exact_reconciliation_receipt(
         })
         .unwrap();
 }
+
+#[test]
+fn deleting_a_chat_waits_for_its_goal_turn_and_requires_its_goals_cancelled() {
+    let mut fixture = Fixture::new();
+    let archive = |fixture: &mut Fixture| {
+        let session = fixture.store.get_session(fixture.session).unwrap();
+        fixture.store.execute(
+            &CommandRequest::new(Command::ArchiveSession {
+                session_id: fixture.session,
+                expected_revision: session.metadata_revision,
+            }),
+            10,
+        )
+    };
+    // A deleted chat must not hold a goal the scheduler could wake.
+    let goal = fixture.create_goal(GoalSlot::Active, 2);
+    assert!(matches!(
+        archive(&mut fixture),
+        Err(StoreError::Conflict(message)) if message == "Cancel this chat's goals before deleting it."
+    ));
+
+    // A goal turn whose run has stopped still holds its attempt until the
+    // controller settles it.
+    let attempt = fixture.claim(goal, 3);
+    let settle = CommandRequest::new(Command::SetRunState {
+        lease: attempt.lease,
+        state: RunState::Completed,
+        reason: None,
+    });
+    fixture.store.execute(&settle, 4).unwrap();
+    assert!(matches!(
+        archive(&mut fixture),
+        Err(StoreError::Busy(message))
+            if message == "This chat's goal turn is still finishing. Try again in a moment."
+    ));
+    assert!(!fixture.store.get_session(fixture.session).unwrap().archived);
+}
