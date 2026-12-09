@@ -32,13 +32,16 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "share",
-        "Share session via a Radius artifact or a GitHub gist",
+        "Explain how to share a chat without hosted sharing",
     ),
-    ("bug", "<description> — Report a bug to the Quip developers"),
+    ("bug", "Explain how to report a Quip bug"),
     ("copy", "Copy last agent message to clipboard"),
     ("name", "Set session display name"),
     ("session", "Show session info and stats"),
-    ("changelog", "Show changelog entries"),
+    (
+        "changelog",
+        "Show the installed Quip version and where to read changes",
+    ),
     ("hotkeys", "Show all keyboard shortcuts"),
     ("fork", "Create a new fork from a previous user message"),
     (
@@ -46,8 +49,8 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
         "Duplicate the current session at the current position",
     ),
     ("trust", "Save project trust decision for future sessions"),
-    ("login", "<provider> — Configure provider authentication"),
-    ("logout", "Remove provider authentication"),
+    ("login", "Explain how Quip configures endpoint credentials"),
+    ("logout", "Explain how to remove endpoint credentials"),
     ("new", "Start a new session"),
     ("compact", "Manually compact the session context"),
     ("resume", "Resume another session"),
@@ -65,6 +68,7 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
         "qwen-settings",
         "Shared Qwen model, memory, browser, prompt, and skill settings",
     ),
+    ("pi-settings", "Alias for /appearance"),
     ("appearance", "Change transcript display preferences"),
     ("goal", "Start, inspect, or control a persistent goal"),
     ("agents", "Inspect coordinated agents and their mail"),
@@ -493,7 +497,7 @@ mod tests {
                 "  tree           Navigate session tree (switch branches)",
                 "  thinking       <level> — Set thinking level",
                 "  scoped-models  Enable/disable models for Ctrl+P cycling",
-                "  (1/30)",
+                "  (1/31)",
             ]
         );
         menu.move_selection(false, false);

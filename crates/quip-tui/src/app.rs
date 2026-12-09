@@ -6,6 +6,7 @@ mod input;
 mod models;
 mod picker;
 pub(crate) mod render;
+mod service;
 mod settings;
 mod shell;
 mod tree;
@@ -1498,7 +1499,7 @@ impl App {
                 self.request_chat_model(actions, models::Request::Scope);
             }
             "/scoped-models" => self.status = "Usage: /scoped-models".into(),
-            "/appearance" => {
+            "/appearance" | "/pi-settings" => {
                 self.open_settings();
                 if let Some(modal) = &mut self.settings {
                     modal.open_appearance();
@@ -1512,6 +1513,11 @@ impl App {
             "/tree" => self.open_tree(tree::Mode::Tree, actions),
             "/fork" => self.open_tree(tree::Mode::Fork, actions),
             "/clone" => self.clone_session(actions),
+            "/share" => self.explain(service::SHARE),
+            "/bug" => self.explain(service::BUG),
+            "/login" => self.explain(service::LOGIN),
+            "/logout" => self.explain(service::LOGOUT),
+            "/changelog" => self.show_changelog(),
             "/help" | "/hotkeys" => {
                 self.status.clear();
                 self.scroll = 0;

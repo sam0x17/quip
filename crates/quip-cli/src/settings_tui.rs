@@ -18,6 +18,15 @@ use std::{io, path::PathBuf, sync::Arc, time::Duration};
 pub(crate) struct SettingsSource;
 
 impl Source for SettingsSource {
+    fn source_revision(&self, paths: &RuntimePaths) -> Option<String> {
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from)?;
+        let launcher = crate::update_cli::default_install_entry(&home).ok()?;
+        let installation =
+            crate::source_update::Installation::detect(&launcher, &paths.config).ok()??;
+        let running = std::env::current_exe().ok()?;
+        installation.revision_of(&running).map(str::to_owned)
+    }
+
     fn external_editor(&self, paths: &RuntimePaths) -> Result<Option<String>, String> {
         let store = SettingsStore::open(&paths.config).map_err(|error| error.to_string())?;
         match store.load() {

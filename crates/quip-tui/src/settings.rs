@@ -41,6 +41,12 @@ pub trait Source: Send + Sync {
     fn external_editor(&self, _paths: &RuntimePaths) -> Result<Option<String>, String> {
         Ok(None)
     }
+
+    /// The source revision of the running Quip build, when its installation
+    /// records one (a Cargo Git install tracking the official repository).
+    fn source_revision(&self, _paths: &RuntimePaths) -> Option<String> {
+        None
+    }
 }
 
 pub struct Snapshot {

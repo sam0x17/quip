@@ -498,6 +498,14 @@ quip session archive CHAT_ID      # Same as /delete; add --json for the receipt
 quip session unarchive CHAT_ID    # Restore the chat and its agent chats
 ```
 
+Pi's hosted-service commands explain their local replacements instead of
+reporting that they are unavailable. `/share` says that Quip does not host
+shared chats and points to `/copy` until chat export exists. `/bug` asks for `quip doctor` output in a GitHub
+issue. `/login` and `/logout` describe endpoint credentials in
+`[execution.auth]`, since Quip has no provider login. `/changelog` shows the
+installed version and source revision with a link to the commit history.
+`/pi-settings` opens the same appearance settings as `/appearance`.
+
 `/hotkeys` and `/help` show the keyboard shortcuts in the transcript.
 Available commands also include `/settings`, `/goal`, `/tree`,
 `/fork`, `/clone`, `/new`, `/delete`,
