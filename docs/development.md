@@ -109,8 +109,11 @@ TOML
 
 Stop the foreground daemon before starting the user service. The service uses
 launchd in the macOS GUI login session or the systemd user manager on Linux.
-Linux logout behavior depends on whether the user manager stays active. The
-service starts the Quip daemon and connects to the configured endpoint.
+On Linux, systemd stops the user manager and the Quip daemon at logout unless
+user lingering is on. `quip setup` and `quip doctor` check it with
+`loginctl show-user`. When it is off, they print `loginctl enable-linger`;
+Quip never enables it. The service starts the Quip daemon and connects to the
+configured endpoint.
 Engine installation and ownership are separate milestones.
 
 For an authenticated service, add `[execution.auth]` with `kind = "file"`
@@ -168,7 +171,10 @@ and restart refuse while inference requests are active or queued, or while a
 model is loading. Pass `--force` to interrupt Quip's inference for the operation.
 
 `quip engine status` reports the inference backend, automatic loading status,
-and available activity. External endpoints support inspection through this
+and available activity. For managed llama.cpp, `loaded_models` counts a model
+with weights in memory and `sleeping_models` counts a resident model process
+without weights. Both are zero when the model process has exited, as it does
+after an idle unload. External endpoints support inspection through this
 command. `quip daemon status` reports the service registration and lifecycle.
 `quip status` reports the daemon and its durable event cursor.
 

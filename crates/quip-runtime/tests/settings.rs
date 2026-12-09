@@ -416,6 +416,75 @@ fn omitted_agent_defaults_survive_unrelated_edits_and_accept_a_permission_change
 }
 
 #[test]
+fn linux_capacities_follow_the_shipped_default_unless_saved_explicitly() {
+    use quip_runtime::settings::ManagedLlamaSettings;
+    let capacity = |settings: &Settings| match &settings.execution {
+        ExecutionSettings::ManagedLlamaCpp(managed) => {
+            (managed.context_tokens, managed.output_tokens)
+        }
+        _ => panic!("expected managed Linux"),
+    };
+    let execution_keys = |toml: &str| {
+        let document: toml_edit::DocumentMut = toml.parse().unwrap();
+        document["execution"]
+            .as_table()
+            .unwrap()
+            .iter()
+            .map(|(key, _)| key.to_owned())
+            .collect::<Vec<_>>()
+    };
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let created = store
+        .initialize(Settings {
+            execution: ExecutionSettings::ManagedLlamaCpp(ManagedLlamaSettings::default()),
+            ..Settings::default()
+        })
+        .unwrap();
+    // New installations save no capacity the user did not choose.
+    let keys = execution_keys(&created.toml);
+    assert!(!keys.contains(&"context_tokens".to_owned()), "{keys:?}");
+    assert!(!keys.contains(&"output_tokens".to_owned()), "{keys:?}");
+    assert_eq!(capacity(&created.settings), (32_768, 1_024));
+
+    // Earlier releases saved the old default explicitly. Typed updates, which
+    // setup also uses, keep it and its comment.
+    let legacy = created.toml.replace(
+        "[execution]\n",
+        "[execution]\ncontext_tokens = 8192 # saved by setup\noutput_tokens = 1024\n",
+    );
+    let legacy = store.update_document(&created.stamp, &legacy).unwrap();
+    assert_eq!(capacity(&legacy.settings), (8_192, 1_024));
+    let mut settings = legacy.settings.clone();
+    settings.system_prompt = "unrelated edit".into();
+    let updated = store.update(&legacy.stamp, settings).unwrap();
+    assert!(
+        updated
+            .toml
+            .contains("context_tokens = 8192 # saved by setup")
+    );
+    assert!(updated.toml.contains("output_tokens = 1024"));
+    assert_eq!(capacity(&updated.settings), (8_192, 1_024));
+
+    // Removing the value, as the setup notice explains, adopts the default.
+    let adopted = updated
+        .toml
+        .replace("context_tokens = 8192 # saved by setup\n", "");
+    let adopted = store.update_document(&updated.stamp, &adopted).unwrap();
+    assert_eq!(capacity(&adopted.settings), (32_768, 1_024));
+
+    // An explicit choice equal to today's default stays in the file.
+    let pinned = adopted
+        .toml
+        .replace("[execution]\n", "[execution]\ncontext_tokens = 32768\n");
+    let pinned = store.update_document(&adopted.stamp, &pinned).unwrap();
+    let mut settings = pinned.settings.clone();
+    settings.system_prompt = "another edit".into();
+    let updated = store.update(&pinned.stamp, settings).unwrap();
+    assert!(updated.toml.contains("context_tokens = 32768"));
+}
+
+#[test]
 fn malformed_or_unsupported_documents_leave_the_previous_file_unchanged() {
     let fixture = Fixture::new();
     let store = fixture.store();

@@ -24,7 +24,7 @@ On x86_64 Linux with a 24 GiB GeForce RTX 4090, driver 570.124.06 or newer, and 
 cargo install --locked --git https://github.com/sam0x17/quip quip-cli && quip setup --linux-candidate
 ```
 
-Setup installs a private llama.cpp CUDA environment and a systemd user service. The default Q3_K_M weights and F16 projector total 30.6 GB. The candidate starts at 8,192 context tokens, 1,024 output tokens and one inference slot. GPU inference, the largest usable context and idle reloading still need real-hardware qualification. [Linux feasibility and measurements](docs/linux-feasibility.md)
+Setup installs a private llama.cpp CUDA environment and a systemd user service. The default Q3_K_M weights and F16 projector total 30.6 GB. The candidate defaults to 32,768 context tokens, 1,024 output tokens and one inference slot. After the idle timeout, Quip unloads the model so its llama.cpp process exits and frees the GPU. The next request loads it again. systemd stops the service at logout unless user lingering is on. Setup and `quip doctor` report it and print `loginctl enable-linger`; Quip never enables it. GPU inference, the largest usable context and idle unloading still need real-hardware qualification. [Linux feasibility and measurements](docs/linux-feasibility.md)
 
 ## Chat
 

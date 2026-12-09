@@ -771,6 +771,72 @@ async fn llama_preserves_media_in_its_tool_reply_before_backend_file_collection(
     );
 }
 
+/// The pinned llama.cpp chat parser copies `tool_call_id` and each tool call's
+/// `id` into strings, so a JSON null makes it fail the request with HTTP 500.
+/// Quip keeps IDs as validated strings and rejects a missing one before sending.
+#[tokio::test]
+async fn llama_tool_ids_are_never_null_and_missing_ids_fail_before_any_request() {
+    let (config, server) = fake_server(
+        200,
+        "text/event-stream",
+        vec![
+            delta(json!({"content":"ok"}), json!("stop")),
+            b"data: [DONE]\n\n".to_vec(),
+        ],
+    )
+    .await;
+    llama_provider(config)
+        .complete(llama_replay())
+        .await
+        .unwrap();
+    let wire = server.await.unwrap();
+    let messages = wire["messages"].as_array().unwrap();
+    let calls: Vec<_> = messages[2]["tool_calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|call| call["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(calls, ["B", "A"]);
+    // Each reply carries its call's ID, in call order, so the template resolves both.
+    let replies: Vec<_> = messages[3..]
+        .iter()
+        .map(|reply| reply["tool_call_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(replies, calls);
+
+    // Nothing listens on port 1, so a transport error would show an attempted request.
+    let closed = EndpointConfig::new("http://127.0.0.1:1/v1/chat/completions")
+        .unwrap()
+        .with_tokenizer_endpoint("http://127.0.0.1:1/v1/chat/completions/input_tokens")
+        .unwrap();
+    assert_ne!(
+        llama_provider(closed.clone())
+            .complete(llama_replay())
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::InvalidRequest
+    );
+    for (call, reply) in [("", ""), ("B", "")] {
+        let mut req = llama_replay();
+        let RequestMessage::Assistant { tool_calls, .. } = &mut req.messages[2] else {
+            unreachable!()
+        };
+        tool_calls[0].id = call.into();
+        req.messages[4] = RequestMessage::tool(reply, "first");
+        let provider = llama_provider(closed.clone());
+        assert_eq!(
+            provider.complete(req.clone()).await.unwrap_err().kind,
+            ErrorKind::InvalidRequest
+        );
+        assert_eq!(
+            provider.count_tokens(&req).await.unwrap_err().kind,
+            ErrorKind::InvalidRequest
+        );
+    }
+}
+
 #[tokio::test]
 async fn llama_rejects_wrong_count_dialects_malformed_and_oversized_counts() {
     for (body, kind) in [

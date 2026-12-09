@@ -640,6 +640,10 @@ fn validate_name(value: &str) -> Result<()> {
     Ok(())
 }
 
+/// A missing ID fails here, before any request. The pinned llama.cpp parser
+/// returns HTTP 500 for a null ID, and synthesizing one would mean pairing tool
+/// results with calls by position, which can attach a result to the wrong call.
+/// Stored calls already carry IDs: llama.cpp assigns one to every streamed call.
 fn validate_call_id(value: &str) -> Result<()> {
     if !valid_tool_call_id(value) {
         return Err(invalid(

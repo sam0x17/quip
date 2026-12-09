@@ -1,6 +1,7 @@
 //! Managed llama.cpp router with one lazily loaded model.
 
 mod gpu;
+mod idle;
 #[cfg(test)]
 mod tests;
 
@@ -47,6 +48,8 @@ pub struct LlamaConfig {
     pub model_id: String,
     pub context_tokens: u32,
     pub output_tokens: u32,
+    /// Unload the model this long after Quip's last inference ends. Zero keeps
+    /// it loaded while the router runs.
     pub idle_timeout_seconds: u32,
     /// An existing, empty, owner-only directory for this generation.
     pub working_directory: PathBuf,
@@ -98,10 +101,20 @@ pub enum LlamaError {
 pub struct LlamaEngine {
     child: Child,
     gate: Arc<LlamaGate>,
-    control: Control,
+    control: Arc<Control>,
     model_id: String,
     endpoint: EndpointConfig,
     stopping: bool,
+    idle: Option<IdleTask>,
+}
+
+/// Aborting the controller also releases requests waiting on its unload.
+struct IdleTask(tokio::task::JoinHandle<()>);
+
+impl Drop for IdleTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 pub struct LlamaShutdownPermit {
@@ -115,6 +128,7 @@ struct LlamaGate {
     address: SocketAddrV4,
     pid: u32,
     check_gpu: LlamaGpuCheck,
+    activity: Arc<idle::Activity>,
 }
 
 impl InferenceGate for LlamaGate {
@@ -129,11 +143,14 @@ impl InferenceGate for LlamaGate {
         {
             return Err("the managed llama.cpp listener is unavailable".into());
         }
-        Ok(Box::new(guard))
+        Ok(Box::new((guard, self.activity.lease())))
     }
 
     fn check_dispatch(&self) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
         Box::pin(async move {
+            // Admission is checked against the GPU as it will be after an
+            // in-progress idle unload has ended the model process.
+            self.activity.settled().await;
             if !self.accepting.load(Ordering::Acquire)
                 || !owns_listener(self.pid, self.address).unwrap_or(false)
             {
@@ -178,7 +195,7 @@ impl LlamaEngine {
             ))
             .map_err(|_| LlamaError::Invalid("invalid llama.cpp tokenizer endpoint"))?
             .with_api_key(&api_key);
-        let control = Control::new(address, api_key)?;
+        let control = Arc::new(Control::new(address, api_key)?);
         command.arg("--port").arg(address.port().to_string());
 
         drop(reservation);
@@ -192,11 +209,13 @@ impl LlamaEngine {
                 address,
                 pid,
                 check_gpu,
+                activity: idle::Activity::new(),
             }),
             control,
             model_id: config.model_id,
             endpoint,
             stopping: false,
+            idle: None,
         };
         let ready = timeout(STARTUP_TIMEOUT, engine.wait_for_ready())
             .await
@@ -206,6 +225,19 @@ impl LlamaEngine {
             return Err(error);
         }
         engine.gate.accepting.store(true, Ordering::Release);
+        if config.idle_timeout_seconds > 0 {
+            let router = idle::Router {
+                control: engine.control.clone(),
+                model_id: engine.model_id.clone(),
+                owned: Arc::new(move || owns_listener(pid, address).unwrap_or(false)),
+            };
+            engine.idle = Some(IdleTask(tokio::spawn(idle::run(
+                engine.gate.activity.clone(),
+                engine.gate.transition.clone(),
+                router,
+                Duration::from_secs(u64::from(config.idle_timeout_seconds)),
+            ))));
+        }
         Ok(engine)
     }
 
@@ -241,6 +273,7 @@ impl LlamaEngine {
     pub async fn wait_for_exit(&mut self) -> Result<(), LlamaError> {
         let result = self.child.wait().await;
         self.gate.accepting.store(false, Ordering::Release);
+        self.idle = None;
         result?;
         Ok(())
     }
@@ -255,17 +288,12 @@ impl LlamaEngine {
             return Err(LlamaError::ListenerUnverified);
         }
         let state = self.control.model_state(&self.model_id).await?;
-        let (active_requests, queued_requests) = if state == ModelState::Loaded {
+        let requests = if state == ModelState::Loaded {
             self.control.requests(&self.model_id).await?
         } else {
             (0, 0)
         };
-        Ok(Some(quip_types::EngineActivity {
-            loaded_models: u32::from(state == ModelState::Loaded),
-            loading_models: u32::from(state == ModelState::Loading),
-            active_requests,
-            queued_requests,
-        }))
+        Ok(Some(model_activity(state, requests)))
     }
 
     pub(crate) async fn stop_owned(&mut self) -> Result<(), LlamaError> {
@@ -275,6 +303,8 @@ impl LlamaEngine {
 
     pub async fn prepare_stop(&mut self) -> Result<LlamaShutdownPermit, LlamaError> {
         let gate = self.gate.clone();
+        // Let an idle unload finish instead of reporting it as busy work.
+        gate.activity.settled().await;
         let guard = gate
             .transition
             .clone()
@@ -311,6 +341,8 @@ impl LlamaEngine {
     }
 
     async fn terminate(&mut self, force: bool) -> Result<(), LlamaError> {
+        // Stopping the router stops its model child, so idle release ends here.
+        self.idle = None;
         if !self.running()? {
             return Ok(());
         }
@@ -429,19 +461,16 @@ impl LlamaConfig {
 
         symlink(parent, root.join("weights"))?;
         symlink(projector, root.join("projector.gguf"))?;
-        let idle = if self.idle_timeout_seconds == 0 {
-            -1
-        } else {
-            i64::from(self.idle_timeout_seconds)
-        };
         let compute = if device.is_some() {
             "device = CUDA0\nfit-target = 1024\n"
         } else {
             "device = none\nngl = 0\n"
         };
+        // Sleep keeps the child process and its CUDA context resident. Quip's
+        // idle controller unloads the model through the router instead.
         let preset = format!(
             "version = 1\n[{}]\nmodel = weights/{weight_name}\nmmproj = projector.gguf\n\
-             ctx-size = {}\npredict = {}\nsleep-idle-seconds = {idle}\n\
+             ctx-size = {}\npredict = {}\nsleep-idle-seconds = -1\n\
              lazy-mode = auto\nspec-type = none\n{compute}",
             self.model_id, self.context_tokens, self.output_tokens,
         );
@@ -551,6 +580,26 @@ impl Control {
         })
     }
 
+    async fn unload(&self, model_id: &str) -> Result<(), LlamaError> {
+        let response = self
+            .client
+            .post(format!("http://{}/models/unload", self.address))
+            .bearer_auth(&self.api_key)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(serde_json::json!({ "model": model_id }).to_string())
+            .send()
+            .await
+            .map_err(|_| LlamaError::Unreachable)?;
+        match response.status() {
+            StatusCode::OK => Ok(()),
+            // The router rejects an unload for a model that is not running.
+            // The caller reads the model state again in either case.
+            StatusCode::BAD_REQUEST => Ok(()),
+            StatusCode::SERVICE_UNAVAILABLE => Err(LlamaError::Starting),
+            _ => Err(LlamaError::InvalidStatus),
+        }
+    }
+
     async fn get(&self, route: &str) -> Result<Vec<u8>, LlamaError> {
         let mut response = self
             .client
@@ -597,13 +646,25 @@ impl Control {
     }
 }
 
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 enum ModelState {
     Unloaded,
     Loading,
     Loaded,
     Sleeping,
+}
+
+/// Sleeping and unloaded both hold no weights. Only a sleeping model keeps its
+/// server process, CUDA context and part of its VRAM.
+fn model_activity(state: ModelState, requests: (u64, u64)) -> quip_types::EngineActivity {
+    quip_types::EngineActivity {
+        loaded_models: u32::from(state == ModelState::Loaded),
+        loading_models: u32::from(state == ModelState::Loading),
+        sleeping_models: u32::from(state == ModelState::Sleeping),
+        active_requests: requests.0,
+        queued_requests: requests.1,
+    }
 }
 
 fn model_state(bytes: &[u8], model_id: &str) -> Result<ModelState, LlamaError> {

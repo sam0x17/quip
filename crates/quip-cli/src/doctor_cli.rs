@@ -4,7 +4,8 @@ use quip_runtime::{
     engine::omlx::{OmlxError, provision},
     lifecycle_status,
     service::{
-        ManagerState, ServiceError, ServiceManager, ServiceSpec, ServiceStatus, SystemCommandRunner,
+        CommandRunner, ManagerState, ServiceError, ServiceManager, ServiceSpec, ServiceStatus,
+        SystemCommandRunner,
     },
 };
 use quip_types::{DaemonIdentity, ErrorCode, LifecycleStatus};
@@ -113,6 +114,11 @@ pub(crate) async fn run(
     );
     let identity = report_daemon(&mut report, daemon);
     let installed = report_service(&mut report, service);
+    if cfg!(target_os = "linux") && installed {
+        let home = env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
+        let uid = rustix::process::geteuid().as_raw();
+        check_linger(&mut report, &SystemCommandRunner, uid, &home).await;
+    }
     let credential_mode = if identity
         .as_ref()
         .map_or(installed, |daemon| daemon.service_id.is_some())
@@ -384,6 +390,21 @@ fn report_service(
     service.installed
 }
 
+/// Read lingering without changing it. Enabling it is the user's choice.
+async fn check_linger(report: &mut Report, runner: &dyn CommandRunner, uid: u32, home: &Path) {
+    match quip_runtime::service::linger(runner, uid, home)
+        .await
+        .notice()
+    {
+        None => report.record(
+            "service_linger",
+            Status::Ok,
+            "User lingering is on. systemd keeps the Quip daemon running after logout.",
+        ),
+        Some(notice) => report.record("service_linger", Status::Notice, notice),
+    }
+}
+
 fn check_settings(
     report: &mut Report,
     paths: &RuntimePaths,
@@ -566,4 +587,81 @@ fn check_backend(
         }
     };
     report.record("backend", status, detail);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quip_runtime::service::{CommandFuture, CommandOutput, ManagerCommand};
+    use std::{ffi::OsString, sync::Mutex};
+
+    /// Answers `loginctl` and records every invocation.
+    struct FakeRunner {
+        reply: Option<&'static str>,
+        seen: Mutex<Vec<Vec<OsString>>>,
+    }
+
+    impl CommandRunner for FakeRunner {
+        fn run(&self, command: ManagerCommand) -> CommandFuture<'_> {
+            self.seen.lock().unwrap().push(command.arguments);
+            let reply = self.reply;
+            Box::pin(async move {
+                let stdout = reply.ok_or_else(|| {
+                    ServiceError::Io(io::Error::new(io::ErrorKind::NotFound, "no loginctl"))
+                })?;
+                Ok(CommandOutput {
+                    code: Some(0),
+                    stdout: stdout.into(),
+                    stderr: Vec::new(),
+                })
+            })
+        }
+    }
+
+    async fn linger_check(reply: Option<&'static str>) -> (Status, String, Vec<Vec<OsString>>) {
+        let runner = FakeRunner {
+            reply,
+            seen: Mutex::default(),
+        };
+        let mut report = Report {
+            version: "test",
+            os: "linux",
+            architecture: "x86_64",
+            checks: Vec::new(),
+        };
+        check_linger(&mut report, &runner, 1000, Path::new("/home/fixture")).await;
+        let [check] = report.checks.as_slice() else {
+            panic!("expected one check")
+        };
+        assert_eq!(check.name, "service_linger");
+        (
+            check.status,
+            check.detail.clone(),
+            runner.seen.into_inner().unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn doctor_reports_lingering_and_only_prints_the_enable_command() {
+        let (status, detail, seen) = linger_check(Some("Linger=yes\n")).await;
+        assert!(status == Status::Ok, "{detail}");
+        assert!(detail.contains("after logout"), "{detail}");
+        assert_eq!(
+            seen,
+            [["show-user", "1000", "--property=Linger"]
+                .map(OsString::from)
+                .to_vec()]
+        );
+
+        for reply in [Some("Linger=no\n"), None] {
+            let (status, detail, seen) = linger_check(reply).await;
+            // Missing lingering is advice, not a failed installation.
+            assert!(status == Status::Notice, "{detail}");
+            assert!(detail.contains("`loginctl enable-linger`"), "{detail}");
+            assert!(detail.contains("log out"), "{detail}");
+            // Doctor never runs enable-linger itself.
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0][0], "show-user");
+        }
+    }
 }
