@@ -6,6 +6,8 @@ mod input;
 mod models;
 mod picker;
 pub(crate) mod render;
+mod scroll;
+mod search;
 mod service;
 mod settings;
 mod shell;
@@ -34,6 +36,9 @@ use tokio::{
     signal::unix::{Signal, SignalKind, signal},
     sync::mpsc,
 };
+
+/// Transcript rows per mouse wheel event.
+const WHEEL_ROWS: isize = 3;
 
 pub(crate) async fn run(
     paths: RuntimePaths,
@@ -105,6 +110,7 @@ pub(crate) async fn run(
         },
         ..App::default()
     };
+    app.fullscreen = layout == TerminalMode::Fullscreen;
     // Resolve display preferences before the first frame, including on resume.
     if let (Some(source), Some(paths)) = (&app.settings_source, &app.paths)
         && let Ok(snapshot) = source.open(paths)
@@ -186,6 +192,7 @@ pub(crate) async fn run(
                     if matches!(update, Update::Attached { .. }) && layout != terminal_mode {
                         terminal.activate_fullscreen()?;
                         layout = terminal_mode;
+                        app.fullscreen = layout == TerminalMode::Fullscreen;
                     }
                     app.update(update);
                     app.apply_requested_chat_model(&actions);
@@ -240,6 +247,7 @@ pub(crate) async fn run(
             dirty = true;
         }
         if std::mem::take(&mut app.input.suspend) {
+            app.before_terminal_stop();
             drop(events);
             terminal.suspend()?;
             crate::terminal::stop_job().await?;
@@ -250,6 +258,7 @@ pub(crate) async fn run(
         if std::mem::take(&mut app.input.edit_external) {
             match app.prepare_external_editor() {
                 Ok(edit) => {
+                    app.before_terminal_stop();
                     drop(events);
                     terminal.suspend()?;
                     println!(
@@ -380,7 +389,8 @@ struct App {
     pending: bool,
     input_queue: Option<(BranchId, Vec<QueuedInputPreview>)>,
     restoring_inputs: bool,
-    scroll: usize,
+    /// The fullscreen transcript viewport.
+    scroll: scroll::Scroll,
     thinking: bool,
     tools: bool,
     older: bool,
@@ -407,6 +417,11 @@ struct App {
     started: Instant,
     logo_frame: usize,
     logo_visible: bool,
+    /// The live layout: the standalone picker stays on the main screen
+    /// until it attaches, even when the chat will be fullscreen.
+    fullscreen: bool,
+    search: Option<search::Search>,
+    view: render::TranscriptView,
 }
 
 impl Default for App {
@@ -439,7 +454,7 @@ impl Default for App {
             pending: false,
             input_queue: None,
             restoring_inputs: false,
-            scroll: 0,
+            scroll: scroll::Scroll::default(),
             thinking: true,
             tools: false,
             older: false,
@@ -466,6 +481,9 @@ impl Default for App {
             started: Instant::now(),
             logo_frame: 0,
             logo_visible: false,
+            fullscreen: false,
+            search: None,
+            view: render::TranscriptView::default(),
         }
     }
 }
@@ -600,6 +618,7 @@ impl App {
         {
             self.input.close_hint_until = None;
             self.input.suspend = true;
+            self.before_terminal_stop();
             return (false, true);
         }
         if self.attachments.reading && matches!(event, Event::Key(_) | Event::Paste(_)) {
@@ -625,7 +644,9 @@ impl App {
                 if self.restoring_inputs {
                     return (false, had_hint);
                 }
-                if let Some(editor) = &mut self.rename_dialog {
+                if let Some(search) = &mut self.search {
+                    search.paste(&text);
+                } else if let Some(editor) = &mut self.rename_dialog {
                     if !self.pending {
                         if text.contains(['\n', '\r']) {
                             self.status = "Enter the chat name on one line.".into();
@@ -660,40 +681,63 @@ impl App {
                 }
                 (false, true)
             }
-            Event::Mouse(mouse) if self.settings.is_some() => {
-                use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton};
-                let modal = self.settings.as_mut().unwrap();
-                let effect = match mouse.kind {
-                    MouseEventKind::Down(MouseButton::Left) => modal.click(mouse.row),
-                    MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                        let code = if mouse.kind == MouseEventKind::ScrollUp {
-                            KeyCode::Up
-                        } else {
-                            KeyCode::Down
-                        };
-                        modal.key(KeyEvent::new(code, KeyModifiers::NONE))
-                    }
-                    _ => return (false, false),
-                };
-                if effect == settings::Effect::Close {
-                    self.settings = None;
+            Event::Mouse(mouse) => {
+                let (consumed, hover) = self
+                    .search
+                    .as_mut()
+                    .map_or((false, false), |search| search.mouse(mouse));
+                if consumed {
+                    return (false, true);
                 }
-                (false, true)
+                (false, self.mouse(mouse) || hover)
             }
-            Event::Mouse(mouse) => match mouse.kind {
-                MouseEventKind::ScrollUp => {
-                    self.scroll = self.scroll.saturating_add(3);
-                    (false, true)
-                }
-                MouseEventKind::ScrollDown => {
-                    self.scroll = self.scroll.saturating_sub(3);
-                    (false, true)
-                }
-                _ => (false, false),
-            },
             Event::Resize(_, _) => (false, true),
             _ => (false, false),
         }
+    }
+
+    /// Pi closes transcript search before the terminal leaves fullscreen for
+    /// a suspend or an external editor.
+    fn before_terminal_stop(&mut self) {
+        self.search = None;
+    }
+
+    /// Settings modal clicks and wheel, then the jump button and transcript
+    /// wheel scrolling. Returns whether the screen needs a redraw.
+    fn mouse(&mut self, mouse: crossterm::event::MouseEvent) -> bool {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton};
+        if let Some(modal) = &mut self.settings {
+            let effect = match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) => modal.click(mouse.row),
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                    let code = if mouse.kind == MouseEventKind::ScrollUp {
+                        KeyCode::Up
+                    } else {
+                        KeyCode::Down
+                    };
+                    modal.key(KeyEvent::new(code, KeyModifiers::NONE))
+                }
+                _ => return false,
+            };
+            if effect == settings::Effect::Close {
+                self.settings = None;
+            }
+            return true;
+        }
+        if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+            && let Some((row, columns)) = &self.view.jump_button
+            && mouse.row == *row
+            && columns.contains(&mouse.column)
+        {
+            self.scroll.scroll_to_end();
+            return true;
+        }
+        match mouse.kind {
+            MouseEventKind::ScrollUp => self.scroll.scroll_by(-WHEEL_ROWS),
+            MouseEventKind::ScrollDown => self.scroll.scroll_by(WHEEL_ROWS),
+            _ => return false,
+        }
+        true
     }
 
     fn is_working(&self) -> bool {
@@ -757,7 +801,7 @@ impl App {
                 self.transcript.replace(&nodes);
                 self.preview = None;
                 self.screen = Screen::Chat;
-                self.scroll = 0;
+                self.scroll.scroll_to_end();
                 self.older = false;
                 self.pending = false;
                 self.status = "Attached. /quit detaches; Esc pauses active work.".into();
@@ -768,6 +812,15 @@ impl App {
                 nodes,
                 older,
             } => {
+                // New nodes on the live branch leave a scrolled or held view
+                // where it is, as in Pi. Another branch or history page
+                // starts at its end.
+                let live = !older
+                    && !self.older
+                    && self
+                        .branch
+                        .as_ref()
+                        .is_some_and(|current| current.id == branch.id);
                 if !older {
                     if self
                         .branch
@@ -788,7 +841,9 @@ impl App {
                 self.branch = Some(branch);
                 self.transcript.replace(&nodes);
                 self.older = older;
-                self.scroll = 0;
+                if !live {
+                    self.scroll.scroll_to_end();
+                }
                 if older {
                     self.status = "Older history page. /older continues backward; /latest returns to the live tail.".into();
                 }
@@ -824,7 +879,7 @@ impl App {
                     };
                     self.transcript
                         .show_session_stats(session, &file, stats, self.models.state());
-                    self.scroll = 0;
+                    self.scroll.scroll_to_end();
                 }
             }
             Update::Renamed(session) => {
@@ -1016,7 +1071,7 @@ impl App {
             Update::GoalNotice(message) | Update::AgentNotice(message) => {
                 self.pending = false;
                 self.status.clear();
-                self.scroll = 0;
+                self.scroll.scroll_to_end();
                 self.notice(safe_text(&message));
             }
             Update::GoalCard { session_id, goal } => {
@@ -1151,7 +1206,7 @@ impl App {
             self.ephemeral = false;
             self.git_branch = None;
             self.older = false;
-            self.scroll = 0;
+            self.scroll.scroll_to_end();
         }
         if self
             .picker_rename
@@ -1384,7 +1439,7 @@ impl App {
             self.editor.record_history(&text);
             self.editor.take();
             self.pending = true;
-            self.scroll = 0;
+            self.scroll.scroll_to_end();
             self.status = if queueing {
                 "Queueing prompt..."
             } else if self.agent.is_some() {
@@ -1470,7 +1525,7 @@ impl App {
                 };
                 if matches!(action, goal::Action::Help) {
                     self.status.clear();
-                    self.scroll = 0;
+                    self.scroll.scroll_to_end();
                     self.notice(goal::HELP.into());
                 } else {
                     let Some(session_id) = self.session.as_ref().map(|session| session.id) else {
@@ -1522,7 +1577,7 @@ impl App {
             "/changelog" => self.show_changelog(),
             "/help" | "/hotkeys" => {
                 self.status.clear();
-                self.scroll = 0;
+                self.scroll.scroll_to_end();
                 self.transcript.show_hotkeys();
             }
             "/copy" if argument.is_empty() => {
@@ -1656,7 +1711,7 @@ fn git_branch(cwd: &Path) -> Option<String> {
 mod tests {
     use super::*;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use ratatui::{Terminal, backend::TestBackend};
+    use ratatui::{Terminal, backend::TestBackend, style::Modifier};
 
     #[test]
     fn logo_holds_the_front_face_then_wraps_after_one_turn() {
@@ -2902,6 +2957,10 @@ mod tests {
                 .join("\n");
             assert!(table.contains("Keyboard Shortcuts") && table.contains("Navigation"));
             assert!(table.contains("Ctrl+X") && table.contains("Ctrl+G"));
+            if width == 140 {
+                assert!(table.contains("Fullscreen") && table.contains("Search transcript"));
+                assert!(table.contains("Ctrl+Home") && table.contains("Jump to previous"));
+            }
             assert!(lines.iter().all(|line| line.width() <= usize::from(width)));
         }
         app.editor.set_text("λ unfinished").unwrap();
@@ -3009,6 +3068,563 @@ mod tests {
             assert!(!contents.contains('\x07'));
             assert!(!contents.contains("secret"));
         }
+    }
+
+    fn message(app: &App, role: Role, text: &str) -> ConversationNode {
+        let branch = app.branch.as_ref().unwrap();
+        ConversationNode {
+            id: NodeId::new(),
+            parent: None,
+            session_id: branch.session_id,
+            branch_id: branch.id,
+            created_at: 1,
+            payload: NodePayload::Message(Message::text(role, text)),
+        }
+    }
+
+    /// A fullscreen chat of `turns` prompts and three-line replies, drawn once.
+    fn fullscreen_chat(turns: usize, width: u16, height: u16) -> (App, Terminal<TestBackend>) {
+        let mut app = attached();
+        app.fullscreen = true;
+        let nodes = chat_nodes(&app, turns);
+        let branch = app.branch.clone().unwrap();
+        app.update(Update::History {
+            branch,
+            nodes,
+            older: false,
+        });
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        (app, terminal)
+    }
+
+    fn chat_nodes(app: &App, turns: usize) -> Vec<ConversationNode> {
+        (0..turns)
+            .flat_map(|turn| {
+                [
+                    message(app, Role::User, &format!("Prompt {turn:02} about opal")),
+                    message(
+                        app,
+                        Role::Assistant,
+                        &format!("Reply {turn:02} line one\n\nReply {turn:02} line two"),
+                    ),
+                ]
+            })
+            .collect()
+    }
+
+    fn screen(terminal: &Terminal<TestBackend>) -> Vec<String> {
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    fn redraw(app: &mut App, terminal: &mut Terminal<TestBackend>) {
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+    }
+
+    fn type_text(app: &mut App, text: &str, actions: &mpsc::Sender<Action>) {
+        for ch in text.chars() {
+            app.key(key(KeyCode::Char(ch), KeyModifiers::NONE), actions);
+        }
+    }
+
+    fn wheel(kind: MouseEventKind, column: u16, row: u16) -> Event {
+        Event::Mouse(crossterm::event::MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    const SEARCH: KeyModifiers = KeyModifiers::CONTROL.union(KeyModifiers::SHIFT);
+
+    #[test]
+    fn transcript_search_opens_only_in_fullscreen_and_leaves_the_draft_alone() {
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(4);
+        app.editor.set_text("draft text").unwrap();
+        app.editor.home();
+        let toggle = key(KeyCode::Char('f'), SEARCH);
+        assert!(!app.key(toggle, &tx));
+        assert!(app.search.is_none());
+        assert_eq!((app.editor.text(), app.editor.cursor()), ("draft text", 0));
+        // Regular mode keeps Ctrl+F as cursor right.
+        app.key(key(KeyCode::Char('f'), KeyModifiers::CONTROL), &tx);
+        assert_eq!(app.editor.cursor(), 1);
+
+        app.fullscreen = true;
+        app.key(toggle, &tx);
+        assert!(app.search.is_some());
+        type_text(&mut app, "opal", &tx);
+        app.event(Event::Paste("\r\nx\ty".into()), &tx);
+        for _ in 0..2 {
+            assert!(!app.key(key(KeyCode::Char('c'), KeyModifiers::CONTROL), &tx));
+        }
+        assert!(!app.key(key(KeyCode::Char('d'), KeyModifiers::CONTROL), &tx));
+        for code in [KeyCode::Enter, KeyCode::Up, KeyCode::Home] {
+            app.key(key(code, KeyModifiers::NONE), &tx);
+        }
+        assert!(rx.try_recv().is_err());
+        assert_eq!((app.editor.text(), app.editor.cursor()), ("draft text", 1));
+        let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
+        redraw(&mut app, &mut terminal);
+        assert!(screen(&terminal)[2].contains("│ opalx    y"));
+
+        app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+        assert!(app.search.is_none());
+        app.key(toggle, &tx);
+        assert!(app.search.is_some());
+        app.key(toggle, &tx);
+        assert!(app.search.is_none());
+        assert_eq!((app.editor.text(), app.editor.cursor()), ("draft text", 1));
+    }
+
+    #[test]
+    fn transcript_search_draws_its_panel_over_highlighted_matches() {
+        let (mut app, mut terminal) = fullscreen_chat(12, 60, 20);
+        let (tx, _rx) = mpsc::channel(4);
+        app.key(key(KeyCode::Char('f'), SEARCH), &tx);
+        type_text(&mut app, "opal", &tx);
+        redraw(&mut app, &mut terminal);
+        let rows = screen(&terminal);
+        // The 32-column panel sits one cell from the top and right edges.
+        // Selecting a match stops following, so the scrollbar shows.
+        assert_eq!(
+            &rows[0],
+            &format!(" Prompt 10 about opal{}│", " ".repeat(38))
+        );
+        assert!(rows[1].ends_with("┌──────────────────────────────┐│"));
+        assert!(rows[2].ends_with("│ opal                   11/12 ││"));
+        assert!(rows[3].ends_with("└──── ↑ Shift+Enter · ↓ Enter ─┘│"));
+        assert_eq!(rows[1].chars().position(|ch| ch == '┌'), Some(27));
+        // The visible top match is selected; later ones are underlined.
+        let buffer = terminal.backend().buffer();
+        let current = Modifier::BOLD | Modifier::REVERSED;
+        assert!((17..21).all(|x| buffer[(x, 0)].modifier.contains(current)));
+        assert!(rows[8].starts_with(" Prompt 11 about opal "));
+        assert!((17..21).all(|x| {
+            let modifier = buffer[(x, 8)].modifier;
+            modifier.contains(Modifier::UNDERLINED) && !modifier.contains(Modifier::REVERSED)
+        }));
+        assert!(buffer[(16, 8)].modifier.is_empty());
+        // Navigating to the next match keeps it on screen.
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        redraw(&mut app, &mut terminal);
+        assert!(screen(&terminal)[2].ends_with("12/12 ││"));
+        assert_eq!(app.scroll.top(), 90);
+        let buffer = terminal.backend().buffer();
+        assert!((17..21).all(|x| buffer[(x, 8)].modifier.contains(current)));
+    }
+
+    #[test]
+    fn transcript_search_highlights_leave_the_scrollbar_alone() {
+        let (mut app, mut terminal) = fullscreen_chat(3, 60, 20);
+        app.transcript
+            .append(&message(&app, Role::User, &"opal".repeat(40)));
+        app.transcript
+            .append(&message(&app, Role::Assistant, "Reply\n\nReply"));
+        redraw(&mut app, &mut terminal);
+        let (tx, _rx) = mpsc::channel(4);
+        app.key(key(KeyCode::Char('f'), SEARCH), &tx);
+        type_text(&mut app, "opal", &tx);
+        // The wheel still scrolls the transcript while search is open.
+        app.event(wheel(MouseEventKind::ScrollUp, 5, 8), &tx);
+        redraw(&mut app, &mut terminal);
+        assert_eq!(app.scroll.end() - app.scroll.top(), 3);
+        let rows = screen(&terminal);
+        let buffer = terminal.backend().buffer();
+        let row = rows
+            .iter()
+            .position(|row| row.starts_with(" alopal"))
+            .unwrap() as u16;
+        assert!((57..59).all(|x| buffer[(x, row)].modifier.contains(Modifier::UNDERLINED)));
+        for y in 4..14 {
+            let cell = &buffer[(59, y)];
+            assert!(["█", "│"].contains(&cell.symbol()), "{rows:#?}");
+            assert!(
+                !cell
+                    .modifier
+                    .intersects(Modifier::UNDERLINED | Modifier::REVERSED)
+            );
+        }
+    }
+
+    #[test]
+    fn transcript_search_labels_navigate_on_click() {
+        let (mut app, mut terminal) = fullscreen_chat(12, 60, 20);
+        let (tx, _rx) = mpsc::channel(4);
+        app.key(key(KeyCode::Char('f'), SEARCH), &tx);
+        type_text(&mut app, "opal", &tx);
+        redraw(&mut app, &mut terminal);
+        let rows = screen(&terminal);
+        let previous = rows[3].chars().position(|ch| ch == '↑').unwrap() as u16;
+        let next = rows[3].chars().position(|ch| ch == '↓').unwrap() as u16;
+        let left = MouseEventKind::Down(crossterm::event::MouseButton::Left);
+        assert_eq!(
+            app.event(wheel(MouseEventKind::Moved, previous, 3), &tx),
+            (false, true)
+        );
+        assert_eq!(app.event(wheel(left, previous, 3), &tx), (false, true));
+        redraw(&mut app, &mut terminal);
+        assert!(screen(&terminal)[2].contains(" 10/12 │"));
+        assert!(
+            terminal.backend().buffer()[(previous, 3)]
+                .modifier
+                .contains(Modifier::UNDERLINED)
+        );
+        // Like Pi, navigation applies once per frame.
+        app.event(wheel(left, next, 3), &tx);
+        app.event(wheel(left, next, 3), &tx);
+        redraw(&mut app, &mut terminal);
+        assert!(screen(&terminal)[2].contains(" 11/12 │"));
+        app.event(wheel(left, next, 3), &tx);
+        redraw(&mut app, &mut terminal);
+        assert!(screen(&terminal)[2].contains(" 12/12 │"));
+        // Leaving a label clears its hover; other clicks fall through.
+        assert_eq!(
+            app.event(wheel(MouseEventKind::Moved, 2, 10), &tx),
+            (false, true)
+        );
+        assert_eq!(app.event(wheel(left, 2, 10), &tx), (false, false));
+    }
+
+    #[test]
+    fn suspending_closes_transcript_search() {
+        let (mut app, _terminal) = fullscreen_chat(1, 60, 20);
+        let (tx, _rx) = mpsc::channel(4);
+        app.key(key(KeyCode::Char('f'), SEARCH), &tx);
+        assert!(app.search.is_some());
+        app.event(
+            Event::Key(key(KeyCode::Char('z'), KeyModifiers::CONTROL)),
+            &tx,
+        );
+        assert!(app.input.suspend);
+        assert!(app.search.is_none());
+    }
+
+    #[test]
+    fn fullscreen_pages_and_ends_scroll_the_transcript_but_not_the_draft() {
+        let (mut app, mut terminal) = fullscreen_chat(12, 60, 20);
+        let (tx, _rx) = mpsc::channel(4);
+        // 104 rows in a 14-row viewport: the last page starts at row 90.
+        assert_eq!((app.scroll.top(), app.scroll.end()), (90, 90));
+        app.editor.set_text("hello world").unwrap();
+        // Pages overlap by four rows.
+        app.key(key(KeyCode::PageUp, KeyModifiers::NONE), &tx);
+        assert_eq!(app.scroll.top(), 80);
+        redraw(&mut app, &mut terminal);
+        assert_eq!(app.scroll.top(), 80);
+        app.key(key(KeyCode::Home, KeyModifiers::NONE), &tx);
+        assert_eq!((app.editor.cursor(), app.scroll.top()), (0, 80));
+        app.key(key(KeyCode::End, KeyModifiers::NONE), &tx);
+        assert_eq!((app.editor.cursor(), app.scroll.top()), (11, 80));
+        app.key(key(KeyCode::PageDown, KeyModifiers::NONE), &tx);
+        assert_eq!((app.scroll.top(), app.scroll.following()), (90, true));
+        app.key(key(KeyCode::Home, KeyModifiers::CONTROL), &tx);
+        redraw(&mut app, &mut terminal);
+        assert_eq!((app.scroll.top(), app.scroll.following()), (0, false));
+        // The top stays the top through later frames.
+        redraw(&mut app, &mut terminal);
+        app.key(key(KeyCode::PageUp, KeyModifiers::NONE), &tx);
+        redraw(&mut app, &mut terminal);
+        assert_eq!(app.scroll.top(), 0);
+        app.key(key(KeyCode::End, KeyModifiers::CONTROL), &tx);
+        redraw(&mut app, &mut terminal);
+        assert_eq!((app.scroll.top(), app.scroll.following()), (90, true));
+        assert_eq!(
+            (app.editor.text(), app.editor.cursor()),
+            ("hello world", 11)
+        );
+        // Search keeps the same viewport keys.
+        app.key(key(KeyCode::Char('f'), SEARCH), &tx);
+        app.key(key(KeyCode::PageUp, KeyModifiers::NONE), &tx);
+        assert_eq!(app.scroll.top(), 80);
+        app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+        // Ctrl+PageUp still pages the draft, and regular mode keeps its step.
+        app.editor.set_text("1\n2\n3\n4\n5\n6\n7").unwrap();
+        redraw(&mut app, &mut terminal);
+        let top = app.scroll.top();
+        app.key(key(KeyCode::PageUp, KeyModifiers::CONTROL), &tx);
+        assert_eq!(app.scroll.top(), top);
+        assert!(app.editor.cursor() < app.editor.text().len());
+        app.fullscreen = false;
+        app.key(key(KeyCode::PageUp, KeyModifiers::NONE), &tx);
+        assert_eq!(app.scroll.top(), top - 12);
+        let cursor = app.editor.cursor();
+        app.key(key(KeyCode::Up, KeyModifiers::CONTROL), &tx);
+        assert_eq!(app.scroll.top(), top - 12);
+        assert!(app.editor.cursor() < cursor);
+    }
+
+    #[test]
+    fn the_open_completion_menu_keeps_fullscreen_page_keys() {
+        let (mut app, mut terminal) = fullscreen_chat(12, 60, 20);
+        let (tx, _rx) = mpsc::channel(4);
+        app.key(key(KeyCode::Char('/'), KeyModifiers::NONE), &tx);
+        assert!(app.input.menu.open());
+        redraw(&mut app, &mut terminal);
+        let selected = |app: &App| {
+            app.completion_rows(60, role("accent"), role("muted"))
+                .iter()
+                .map(ToString::to_string)
+                .find(|row| row.starts_with('→'))
+                .unwrap()
+        };
+        let first = selected(&app);
+        let top = app.scroll.top();
+        // Like Pi's `Editor.capturesViewportInput`, the menu pages instead
+        // of the transcript.
+        app.key(key(KeyCode::PageDown, KeyModifiers::NONE), &tx);
+        assert_ne!(selected(&app), first);
+        app.key(key(KeyCode::PageUp, KeyModifiers::NONE), &tx);
+        assert_eq!(selected(&app), first);
+        redraw(&mut app, &mut terminal);
+        assert_eq!((app.scroll.top(), app.scroll.following()), (top, true));
+        // With the menu closed, PageUp scrolls the transcript again.
+        app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+        assert!(!app.input.menu.open());
+        app.key(key(KeyCode::PageUp, KeyModifiers::NONE), &tx);
+        assert!(app.scroll.top() < top);
+    }
+
+    #[test]
+    fn scrolled_fullscreen_offers_a_jump_to_latest_button() {
+        let (mut app, mut terminal) = fullscreen_chat(12, 60, 20);
+        let (tx, _rx) = mpsc::channel(4);
+        assert!(app.view.jump_button.is_none());
+        app.key(key(KeyCode::PageUp, KeyModifiers::NONE), &tx);
+        redraw(&mut app, &mut terminal);
+        // Centered on the last transcript row, left of the scrollbar.
+        let label = " ↓ Jump to latest message · Ctrl+End ";
+        let rows = screen(&terminal);
+        let row: Vec<char> = rows[13].chars().collect();
+        assert_eq!(row[11..48].iter().collect::<String>(), label);
+        assert_eq!(&rows[13][..11], " Reply 10 l");
+        assert_eq!(row[59], '│');
+        assert_eq!(app.view.jump_button, Some((13, 11..48)));
+        let left = MouseEventKind::Down(crossterm::event::MouseButton::Left);
+        assert_eq!(app.event(wheel(left, 10, 13), &tx), (false, false));
+        assert_eq!(app.scroll.top(), 80);
+        assert_eq!(app.event(wheel(left, 11, 13), &tx), (false, true));
+        assert!(app.scroll.following());
+        redraw(&mut app, &mut terminal);
+        assert_eq!(app.scroll.top(), 90);
+        assert!(app.view.jump_button.is_none());
+        assert!(!screen(&terminal)[13].contains("Jump to latest"));
+        // A narrow terminal clips the label before the scrollbar.
+        let mut narrow = Terminal::new(TestBackend::new(30, 20)).unwrap();
+        app.key(key(KeyCode::PageUp, KeyModifiers::NONE), &tx);
+        redraw(&mut app, &mut narrow);
+        let (row, columns) = app.view.jump_button.clone().unwrap();
+        assert_eq!(columns, 0..29);
+        assert!(screen(&narrow)[usize::from(row)].starts_with(" ↓ Jump to latest message · C"));
+    }
+
+    #[test]
+    fn fullscreen_prompt_jumps_move_the_nearest_prompt_to_the_top() {
+        let (mut app, mut terminal) = fullscreen_chat(12, 60, 20);
+        let (tx, _rx) = mpsc::channel(4);
+        // Each turn marks the user message's padding row and the reply.
+        assert_eq!(&app.view.prompts[18..], &[81, 84, 89, 92, 97, 100]);
+        let control = KeyModifiers::CONTROL;
+        let mut jump = |code, modifiers, top| {
+            app.key(key(code, modifiers), &tx);
+            redraw(&mut app, &mut terminal);
+            assert_eq!(app.scroll.top(), top);
+            (app.scroll.following(), screen(&terminal)[1].clone())
+        };
+        let (_, second) = jump(KeyCode::Up, control, 89);
+        assert!(second.starts_with(" Prompt 10 about opal "));
+        jump(KeyCode::Up, control | KeyModifiers::SHIFT, 84);
+        jump(KeyCode::Up, control, 81);
+        jump(KeyCode::Down, control | KeyModifiers::SHIFT, 84);
+        assert!(!jump(KeyCode::Down, control, 89).0);
+        // A prompt below the last page lands on the last page and follows.
+        assert!(jump(KeyCode::Down, control, 90).0);
+        jump(KeyCode::Down, control, 90);
+        jump(KeyCode::Home, control, 0);
+        jump(KeyCode::Up, control, 0);
+        jump(KeyCode::Down, control, 9);
+    }
+
+    #[test]
+    fn prompt_jumps_stop_at_a_streaming_reply_without_tool_calls() {
+        let (mut app, mut terminal) = fullscreen_chat(12, 60, 20);
+        let (tx, _rx) = mpsc::channel(4);
+        let marks = app.view.prompts.len();
+        let run = running(&app);
+        app.run = Some(run.clone());
+        let mut preview = TurnPreview {
+            lease: run.lease(),
+            stream_id: "live".into(),
+            revision: 1,
+            phase: TurnPhase::Generating,
+            text: (1..=20)
+                .map(|line| format!("Streaming line {line:02}"))
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+            thinking: String::new(),
+            tools: Vec::new(),
+            usage: TokenUsage::default(),
+            truncated: false,
+        };
+        app.preview = Some(preview.clone());
+        redraw(&mut app, &mut terminal);
+        assert_eq!(app.view.prompts.len(), marks + 1);
+        let streaming = *app.view.prompts.last().unwrap();
+        app.key(key(KeyCode::Up, KeyModifiers::CONTROL), &tx);
+        redraw(&mut app, &mut terminal);
+        assert_eq!(app.scroll.top(), streaming);
+        assert!(screen(&terminal)[1].starts_with(" Streaming line 01 "));
+        // A streaming tool call removes the mark, as in Pi.
+        preview.tools.push(PreviewToolCall {
+            index: 0,
+            call_id: "call-1".into(),
+            name: "read".into(),
+            arguments: "{\"path\":\"a.txt\"}".into(),
+        });
+        app.preview = Some(preview);
+        redraw(&mut app, &mut terminal);
+        assert_eq!(app.view.prompts.len(), marks);
+    }
+
+    #[test]
+    fn scrolled_transcript_stays_put_while_rows_arrive() {
+        let (mut app, mut terminal) = fullscreen_chat(12, 60, 20);
+        let (tx, _rx) = mpsc::channel(4);
+        app.key(key(KeyCode::PageUp, KeyModifiers::NONE), &tx);
+        redraw(&mut app, &mut terminal);
+        let before = screen(&terminal);
+        assert_eq!(app.scroll.top(), 80);
+        app.transcript
+            .append(&message(&app, Role::User, "A later prompt"));
+        redraw(&mut app, &mut terminal);
+        assert_eq!(app.scroll.top(), 80);
+        assert_eq!(&screen(&terminal)[..14], &before[..14]);
+        assert!(!app.scroll.following());
+        // Rows that arrive between a page key and its frame do not shorten
+        // the page.
+        app.key(key(KeyCode::PageUp, KeyModifiers::NONE), &tx);
+        app.transcript
+            .append(&message(&app, Role::Assistant, "Another reply"));
+        redraw(&mut app, &mut terminal);
+        assert_eq!(app.scroll.top(), 70);
+        // With search open the selection is retained without moving the view.
+        app.key(key(KeyCode::Char('f'), SEARCH), &tx);
+        type_text(&mut app, "opal", &tx);
+        redraw(&mut app, &mut terminal);
+        let top = app.scroll.top();
+        app.transcript
+            .append(&message(&app, Role::User, "Another opal"));
+        redraw(&mut app, &mut terminal);
+        assert_eq!(app.scroll.top(), top);
+        // Following output keeps following.
+        app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+        app.key(key(KeyCode::End, KeyModifiers::CONTROL), &tx);
+        redraw(&mut app, &mut terminal);
+        let end = app.scroll.end();
+        app.transcript
+            .append(&message(&app, Role::Assistant, "Newest reply"));
+        redraw(&mut app, &mut terminal);
+        assert!(app.scroll.following());
+        assert!(app.scroll.end() > end);
+        assert_eq!(app.scroll.top(), app.scroll.end());
+        assert!(app.view.jump_button.is_none());
+    }
+
+    #[test]
+    fn live_history_updates_leave_a_scrolled_view_alone() {
+        let (mut app, mut terminal) = fullscreen_chat(12, 60, 20);
+        let (tx, _rx) = mpsc::channel(4);
+        app.key(key(KeyCode::PageUp, KeyModifiers::NONE), &tx);
+        redraw(&mut app, &mut terminal);
+        assert_eq!(app.scroll.top(), 80);
+        // The daemon resends the live branch after each committed node.
+        let branch = app.branch.clone().unwrap();
+        let mut nodes = chat_nodes(&app, 12);
+        nodes.push(message(&app, Role::Assistant, "Committed reply"));
+        app.update(Update::History {
+            branch: branch.clone(),
+            nodes: nodes.clone(),
+            older: false,
+        });
+        redraw(&mut app, &mut terminal);
+        assert_eq!((app.scroll.top(), app.scroll.following()), (80, false));
+        // An older page starts at its end, and so does the return to the tail.
+        app.update(Update::History {
+            branch: branch.clone(),
+            nodes: nodes[..4].to_vec(),
+            older: true,
+        });
+        assert!(app.scroll.following());
+        app.scroll.scroll_by(-1);
+        app.update(Update::History {
+            branch,
+            nodes,
+            older: false,
+        });
+        assert!(app.scroll.following());
+    }
+
+    #[test]
+    fn searching_while_following_holds_the_view_like_pi() {
+        let (mut app, mut terminal) = fullscreen_chat(12, 60, 20);
+        let (tx, _rx) = mpsc::channel(4);
+        let previous = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        // Wrapping to a match that reveals onto the last page stops
+        // following, as Pi's `scrollTo(row, { disableFollow: true })` does.
+        app.key(key(KeyCode::Char('f'), SEARCH), &tx);
+        type_text(&mut app, "opal", &tx);
+        app.key(key(KeyCode::Home, KeyModifiers::CONTROL), &tx);
+        redraw(&mut app, &mut terminal);
+        assert!(screen(&terminal)[2].contains(" 1/12 │"));
+        app.key(key(KeyCode::Char('g'), previous), &tx);
+        redraw(&mut app, &mut terminal);
+        assert!(screen(&terminal)[2].contains(" 12/12 │"));
+        assert_eq!((app.scroll.top(), app.scroll.following()), (90, false));
+        assert!(app.view.jump_button.is_some());
+        // Closing search leaves the view alone; Ctrl+End follows again.
+        app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+        redraw(&mut app, &mut terminal);
+        assert!(!app.scroll.following());
+        app.key(key(KeyCode::End, KeyModifiers::CONTROL), &tx);
+        redraw(&mut app, &mut terminal);
+        assert!(app.scroll.following());
+        assert!(app.view.jump_button.is_none());
+        // A match already on the last page is selected without scrolling,
+        // yet the view stops following and offers the jump button.
+        app.key(key(KeyCode::Char('f'), SEARCH), &tx);
+        type_text(&mut app, "Prompt 11", &tx);
+        redraw(&mut app, &mut terminal);
+        assert!(screen(&terminal)[2].contains(" 1/1 │"));
+        assert_eq!((app.scroll.top(), app.scroll.following()), (90, false));
+        assert!(app.view.jump_button.is_some());
+        // The scrollbar thumb moves as rows arrive; the text stays put.
+        let text = |terminal: &Terminal<TestBackend>| {
+            screen(terminal)[4..14]
+                .iter()
+                .map(|row| row.chars().take(59).collect::<String>())
+                .collect::<Vec<_>>()
+        };
+        let before = text(&terminal);
+        app.transcript
+            .append(&message(&app, Role::Assistant, "Streaming more output"));
+        redraw(&mut app, &mut terminal);
+        assert_eq!(app.scroll.top(), 90);
+        assert!(app.scroll.end() > 90);
+        assert_eq!(text(&terminal), before);
+        // Scrolling down to the new end follows output again.
+        app.key(key(KeyCode::PageDown, KeyModifiers::NONE), &tx);
+        redraw(&mut app, &mut terminal);
+        assert!(app.scroll.following());
+        assert!(app.view.jump_button.is_none());
     }
 
     #[test]

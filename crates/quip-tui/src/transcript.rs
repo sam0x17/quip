@@ -136,6 +136,7 @@ pub(crate) struct Transcript {
     theme: TranscriptTheme,
     cached_width: Option<u16>,
     cached_rows: Vec<Line<'static>>,
+    cached_prompts: Vec<usize>,
 }
 
 impl Default for Transcript {
@@ -150,6 +151,7 @@ impl Default for Transcript {
             theme: TranscriptTheme::default(),
             cached_width: None,
             cached_rows: Vec::new(),
+            cached_prompts: Vec::new(),
         }
     }
 }
@@ -369,10 +371,17 @@ impl Transcript {
                 }
                 self.render_notices(&mut rows, width, Some(entry.id));
             }
-            self.cached_rows = rows.finish(width);
+            (self.cached_rows, self.cached_prompts) = rows.finish_with_marks(width);
             self.cached_width = Some(width);
         }
         &self.cached_rows
+    }
+
+    /// Rows from the last `rows` call where Pi places an OSC 133 prompt
+    /// mark: the first row of each user message and of each assistant
+    /// message without tool calls. Fullscreen prompt jumps stop there.
+    pub(crate) fn prompt_rows(&self) -> &[usize] {
+        &self.cached_prompts
     }
 
     fn tool_results(&self) -> (HashMap<(usize, usize), usize>, HashSet<usize>) {
@@ -418,13 +427,16 @@ impl Entry {
             EntryKind::User => {
                 let style = rows.theme.user;
                 rows.blank(base);
+                let first = rows.pushed;
                 rows.blank(style);
+                rows.mark(first);
                 for section in &self.sections {
                     rows.markdown(&section.body, width, style, true);
                 }
                 rows.blank(style);
             }
             EntryKind::Assistant | EntryKind::Diagnostic => {
+                let first = rows.pushed;
                 let mut needs_spacer = true;
                 let mut sections = self.sections.iter().peekable();
                 while let Some(section) = sections.next() {
@@ -513,8 +525,10 @@ impl Entry {
                 }
                 // Pi renders the assistant's whole message before its tool cards,
                 // even when the provider interleaves calls and text in one response.
+                let mut tool_calls = false;
                 for (index, section) in self.sections.iter().enumerate() {
                     if let Kind::Tool(call) = &section.kind {
+                        tool_calls = true;
                         render_tool(
                             rows,
                             width,
@@ -525,6 +539,9 @@ impl Entry {
                             tools,
                         );
                     }
+                }
+                if matches!(self.kind, EntryKind::Assistant) && !tool_calls {
+                    rows.mark(first);
                 }
             }
             EntryKind::Custom { collapsed } => {
@@ -577,6 +594,10 @@ struct Rows {
     rows: VecDeque<Line<'static>>,
     omitted: bool,
     theme: TranscriptTheme,
+    /// Rows pushed so far, including any dropped from the front.
+    pushed: usize,
+    /// Pushed-row positions where a prompt starts.
+    marks: Vec<usize>,
 }
 
 impl Rows {
@@ -589,6 +610,7 @@ impl Rows {
 
     fn push(&mut self, line: Line<'static>) {
         self.rows.push_back(line);
+        self.pushed += 1;
         if self.rows.len() > MAX_ROWS {
             self.rows.pop_front();
             self.omitted = true;
@@ -627,12 +649,21 @@ impl Rows {
         );
         self.push(Line::raw(""));
         self.push(Line::raw(""));
-        let bindings = include_str!("transcript/hotkeys.md");
-        #[cfg(target_os = "macos")]
-        let bindings = bindings.replace("Alt+", "Option+");
-        #[cfg(target_os = "macos")]
-        let bindings = bindings.as_str();
-        self.markdown(bindings, width, Style::default(), false);
+        let mut bindings = include_str!("transcript/hotkeys.md").to_owned();
+        if cfg!(target_os = "macos") {
+            bindings = bindings.replace("Alt+", "Option+");
+        }
+        if crate::terminal::windows_keybindings() {
+            // Pi 1.8.0 binds fewer fullscreen keys on Windows and WSL.
+            for (key, windows) in [
+                ("Ctrl+Up/Ctrl+Shift+Up", "Ctrl+Up"),
+                ("Ctrl+Down/Ctrl+Shift+Down", "Ctrl+Down"),
+                ("Ctrl+Shift+F", "Ctrl+F"),
+            ] {
+                bindings = bindings.replace(key, windows);
+            }
+        }
+        self.markdown(&bindings, width, Style::default(), false);
         self.push(Line::raw(""));
         self.push(border);
     }
@@ -744,18 +775,39 @@ impl Rows {
         }
     }
 
-    fn finish(mut self, width: u16) -> Vec<Line<'static>> {
+    /// Mark a prompt at `row`, a value of `pushed` taken before rendering it.
+    fn mark(&mut self, row: usize) {
+        if row < self.pushed {
+            self.marks.push(row);
+        }
+    }
+
+    fn finish(self, width: u16) -> Vec<Line<'static>> {
+        self.finish_with_marks(width).0
+    }
+
+    fn finish_with_marks(mut self, width: u16) -> (Vec<Line<'static>>, Vec<usize>) {
+        let mut dropped = self.pushed - self.rows.len();
+        let mut shift = 0;
         if self.omitted {
             // One row keeps the cache bound stable even on very narrow terminals.
             // The terminal will clip the notice to its available columns.
             if self.rows.len() == MAX_ROWS {
                 self.rows.pop_front();
+                dropped += 1;
             }
             let notice = clip_columns(ROW_NOTICE, usize::from(width));
             self.rows
                 .push_front(Line::styled(notice, Style::default().fg(Color::DarkGray)));
+            shift = 1;
         }
-        self.rows.into_iter().collect()
+        let marks = self
+            .marks
+            .iter()
+            .filter(|&&row| row >= dropped)
+            .map(|row| row - dropped + shift)
+            .collect();
+        (self.rows.into_iter().collect(), marks)
     }
 }
 
@@ -1403,6 +1455,71 @@ mod tests {
                 assert!(rows.iter().any(|row| row.to_string().contains("e\u{301}")));
                 assert!(rows.iter().any(|row| row.to_string().contains("👩‍💻")));
             }
+        }
+    }
+
+    #[test]
+    fn prompt_rows_mark_user_messages_and_tool_free_assistant_replies() {
+        let user = Message::text(Role::User, "First prompt");
+        let mut calling = Message::text(Role::Assistant, "Looking.");
+        calling.content.push(ContentBlock::ToolCall {
+            call_id: "read-1".into(),
+            name: "read".into(),
+            arguments: serde_json::json!({"path":"note.txt"}),
+        });
+        let reply = Message::text(Role::Assistant, "Final answer");
+        let mut transcript = Transcript::new();
+        transcript.replace(&[
+            node(NodePayload::Message(user)),
+            node(NodePayload::Message(calling)),
+            node(NodePayload::Message(reply)),
+            node(NodePayload::Message(Message::text(
+                Role::User,
+                "Second prompt",
+            ))),
+        ]);
+        let rows: Vec<String> = transcript
+            .rows(40)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let marks = transcript.prompt_rows().to_vec();
+        assert_eq!(marks.len(), 3, "{rows:#?}");
+        // The user's mark is its padded first row, directly above the text.
+        assert!(rows[marks[0]].trim().is_empty());
+        assert_eq!(rows[marks[0] + 1].trim(), "First prompt");
+        // The assistant reply's mark is its leading spacer.
+        assert!(rows[marks[1]].trim().is_empty());
+        assert_eq!(rows[marks[1] + 1].trim(), "Final answer");
+        assert_eq!(rows[marks[2] + 1].trim(), "Second prompt");
+        assert!(!marks.iter().any(|&row| rows[row + 1].contains("Looking.")));
+        assert!(marks.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn prompt_rows_follow_the_row_cap_and_its_notice() {
+        let mut rows = Rows::default();
+        for index in 0..MAX_ROWS + 10 {
+            let first = rows.pushed;
+            rows.push(Line::raw(format!("row {index}")));
+            if index % 1000 == 0 {
+                rows.mark(first);
+            }
+        }
+        rows.mark(rows.pushed);
+        let (lines, marks) = rows.finish_with_marks(80);
+        assert_eq!(lines.len(), MAX_ROWS);
+        assert!(
+            lines[0]
+                .to_string()
+                .starts_with("[Earlier display rows omitted")
+        );
+        // Row 0 and the cap's overflow were dropped; a mark past the end is ignored.
+        assert_eq!(marks.len(), 4);
+        for row in marks {
+            let text = lines[row].to_string();
+            let index: usize = text.trim_start_matches("row ").parse().unwrap();
+            assert_eq!(index % 1000, 0, "{text}");
         }
     }
 

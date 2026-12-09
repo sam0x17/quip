@@ -12,7 +12,7 @@ impl App {
     /// Answer a command with a transcript notice instead of a status line.
     pub(super) fn explain(&mut self, message: &str) {
         self.status.clear();
-        self.scroll = 0;
+        self.scroll.scroll_to_end();
         self.notice(message.to_owned());
     }
 

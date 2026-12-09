@@ -500,7 +500,10 @@ reference. Full text remains stored for model replay and print output.
 | Alt-Up | Restore queued messages to the editor |
 | Tab | Complete a slash command |
 | Ctrl-T / Ctrl-O | Toggle reasoning / tool display |
-| Page Up / Page Down | Scroll the transcript |
+| Page Up / Page Down | Scroll the transcript. Fullscreen pages keep four rows of overlap. While the completion menu is open, they move its selection instead |
+| Ctrl-Home / Ctrl-End | Fullscreen only: scroll to the top or bottom of the transcript |
+| Ctrl-Up / Ctrl-Down | Fullscreen only: move the previous or next prompt to the top. Ctrl-Shift-Up and Ctrl-Shift-Down do the same except on WSL |
+| Ctrl-Shift-F | Fullscreen only: search the transcript. On WSL, use Ctrl-F |
 | Esc | Interrupt an active turn or return from the picker to an attached chat |
 | Ctrl-C | Clear the draft and show “Press Ctrl+C again to close” for 500 ms |
 | Ctrl-C twice, Ctrl-D on an empty draft, or `/quit` | Detach the client while accepted work continues |
@@ -509,6 +512,26 @@ Ctrl-G uses `external_editor` from `~/.quip/settings.toml`, then `$VISUAL`,
 `$EDITOR`, or `nano`. Include arguments when the editor needs to wait for the
 file to close, as in `external_editor = "code --wait"`. Saving and exiting
 returns the text to the draft for review before submission.
+
+Transcript search follows Pi 1.8. Its panel opens at the top right of the
+fullscreen chat and shows the selected match number and the match count. Enter
+or Ctrl-G selects the next match and Shift-Enter or Ctrl-Shift-G the previous
+one. Both wrap around, and you can also click the arrows at the bottom of the
+panel. Matching is literal and ignores case. Whitespace in the query matches
+any run of spaces or a line wrap, so a phrase can span rows. A match that is
+off screen scrolls to one third of the way down. Selecting a match also stops
+the view from following new output, even when the match is already on screen.
+The draft stays unchanged. Esc or Ctrl-Shift-F closes the search and keeps the
+current scroll position. Search also closes when the client suspends or opens
+the external editor.
+
+While you are scrolled up in fullscreen, or after search selects a match, new
+output and committed messages do not move the view. The scrollbar and a
+**Jump to latest message** button on the last transcript row stay visible
+until the view follows output again. Click the button, press Ctrl-End, or
+scroll down to the end to return to the newest output. Prompt jumps stop at
+each user prompt and at each reply without tool calls, including one that is
+still streaming.
 
 `/rename` opens a blank chat-name field. Enter saves the name and Esc cancels.
 You can also supply the name inline with `/rename NAME`. Use `/copy` to copy
