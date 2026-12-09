@@ -319,6 +319,16 @@ fn a_deleted_chat_leaves_no_state_and_its_notice_survives_the_picker() {
     app.input_queue = Some((session.active_branch, Vec::new()));
     app.editor.set_text("unsent words").unwrap();
     app.rows = vec![row(session.clone()), row(other.clone())];
+    let extension = ExtensionCommandInfo {
+        extension: "hello".into(),
+        name: "hello".into(),
+        description: "Greet someone".into(),
+        argument_hint: None,
+    };
+    app.extension_commands = vec![extension.clone()];
+    app.input.menu.set_extension_commands(&[extension]);
+    app.extension_issues = vec!["Extension broken".into()];
+    app.extension_running = Some("hello".into());
     open(&mut app, &tx);
     app.key(key(KeyCode::Char('y'), KeyModifiers::NONE), &tx);
     assert!(matches!(rx.try_recv().unwrap(), Action::Delete { .. }));
@@ -334,6 +344,11 @@ fn a_deleted_chat_leaves_no_state_and_its_notice_survives_the_picker() {
     assert!(!app.drafts.contains_key(&session.id));
     assert_eq!(app.drafts[&other.id], "kept draft");
     assert!(app.attachments.selected(session.id, "[a.txt]").is_empty());
+    assert!(app.extension_commands.is_empty() && app.extension_issues.is_empty());
+    assert!(app.extension_running.is_none());
+    app.input.menu.refresh("/hello");
+    assert!(!app.input.menu.open());
+    app.input.menu.close();
     assert_eq!(app.rows.len(), 1);
     assert_eq!(app.status, "Deleted chat A chat.");
 

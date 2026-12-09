@@ -1259,6 +1259,10 @@ impl App {
             self.usage_tail = None;
             self.resources = ResourceInventory::default();
             self.input.menu.set_templates(&[]);
+            self.extension_commands.clear();
+            self.extension_issues.clear();
+            self.extension_running = None;
+            self.input.menu.set_extension_commands(&[]);
             self.input.menu.close();
             self.transcript.replace(&[]);
             self.transcript.clear_notices();
