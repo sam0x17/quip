@@ -675,9 +675,13 @@ impl App {
                     if !self.pending {
                         self.cancel_delete();
                     }
-                } else if self.models.modal.is_some() {
+                } else if self.models.modal.is_some() && self.screen != Screen::Picker {
                     self.paste_model_search(&text);
-                } else if let Some(modal) = &mut self.settings {
+                } else if let Some(modal) = self
+                    .settings
+                    .as_mut()
+                    .filter(|_| self.screen != Screen::Picker)
+                {
                     modal.paste(&text);
                 } else if let Some(tree) = &mut self.tree
                     && tree.summary_progress().is_none()
@@ -719,7 +723,11 @@ impl App {
     /// wheel scrolling. Returns whether the screen needs a redraw.
     fn mouse(&mut self, mouse: crossterm::event::MouseEvent) -> bool {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton};
-        if let Some(modal) = &mut self.settings {
+        if let Some(modal) = self
+            .settings
+            .as_mut()
+            .filter(|_| self.screen != Screen::Picker)
+        {
             let effect = match mouse.kind {
                 MouseEventKind::Down(MouseButton::Left) => modal.click(mouse.row),
                 MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
@@ -1280,11 +1288,15 @@ impl App {
             self.git_branch = None;
             self.older = false;
             self.scroll.scroll_to_end();
-            // The picker replaces the transcript, so a search or an import
-            // question over it would otherwise keep every key away from the
-            // picker without being drawn. The worker drops a staged import.
+            // The picker replaces the transcript, so a search, an import
+            // question, or settings over it would otherwise be hidden. The
+            // worker drops a staged import. A settings save in flight keeps
+            // its modal, which closes itself when the save finishes.
             self.search = None;
             self.import_prompt = None;
+            if !self.settings_pending() {
+                self.settings = None;
+            }
         }
         if self
             .picker_rename

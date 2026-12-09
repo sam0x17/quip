@@ -83,11 +83,13 @@ impl App {
             self.status = "Opening chat; your draft is preserved.".into();
             return false;
         }
-        if self.models.modal.is_some() {
+        // The picker draws over both modals, so it also takes their keys.
+        let picker = self.screen == Screen::Picker;
+        if self.models.modal.is_some() && !picker {
             self.model_key(key, actions);
             return false;
         }
-        if let Some(modal) = &mut self.settings {
+        if let Some(modal) = self.settings.as_mut().filter(|_| !picker) {
             match modal.key(key) {
                 super::settings::Effect::Stay => {}
                 super::settings::Effect::Close => self.settings = None,

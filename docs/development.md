@@ -766,7 +766,8 @@ for the selected row. The picker refuses the attached chat, delegated agent
 rows, and rows that are still working. A picker delete removes the row and
 keeps the search text, scope, and nearest selection. After `/delete`, Quip
 returns to the picker and shows `Deleted chat NAME.` If another client deletes
-the attached chat, Quip returns to the picker too.
+the attached chat, Quip returns to the picker too and closes any search,
+settings, or import question that was open over it.
 
 Deleting a durable chat is archival and reversible; Quip never purges one. An
 ephemeral chat is the exception: it exists only in the daemon's memory, so

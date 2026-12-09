@@ -992,13 +992,19 @@ fn padded_text(text: String, style: Style) -> Line<'static> {
     }
 }
 
+/// A modal over a fixture settings file, for other tests of the app.
+#[cfg(test)]
+pub(super) fn test_modal() -> Modal {
+    tests::fixture(false).1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::settings::{Applied, ManagedOmlxDraft, SaveFuture};
     use std::sync::Mutex;
 
-    struct Host {
+    pub(super) struct Host {
         initial: Draft,
         max_instances: Option<u32>,
         session: Arc<HostSession>,
@@ -1055,7 +1061,7 @@ mod tests {
         }
     }
 
-    fn fixture(fail: bool) -> (Host, Modal) {
+    pub(super) fn fixture(fail: bool) -> (Host, Modal) {
         let paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
         let host = Host {
             initial: Draft {

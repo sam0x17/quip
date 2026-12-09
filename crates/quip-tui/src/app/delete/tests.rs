@@ -450,6 +450,32 @@ fn a_deleted_chat_closes_an_import_question_hidden_by_the_picker() {
 }
 
 #[test]
+fn a_deleted_chat_closes_settings_so_the_picker_gets_keys() {
+    let (tx, mut rx) = mpsc::channel(4);
+    let mut app = attached();
+    let other = other_chat(&app, "other");
+    let third = other_chat(&app, "third");
+    app.settings = Some(super::super::settings::test_modal());
+    let mut session = app.session.clone().unwrap();
+    session.archived = true;
+    session.metadata_revision += 1;
+    app.update(Update::Session(session));
+    assert!(app.settings.is_none());
+    app.update(Update::Picker(vec![row(other), row(third)]));
+    app.picker_all = true;
+    app.key(key(KeyCode::Down, KeyModifiers::NONE), &tx);
+    assert_eq!(app.selected, 1);
+
+    // Keys and pastes follow the drawing order even if a modal outlives its chat.
+    app.settings = Some(super::super::settings::test_modal());
+    app.key(key(KeyCode::Char('q'), KeyModifiers::NONE), &tx);
+    app.event(Event::Paste("rs".into()), &tx);
+    assert_eq!(app.editor.text(), "qrs");
+    assert!(app.settings.is_some());
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
 fn another_client_deleting_the_chat_returns_to_the_picker() {
     let mut app = attached();
     let mut session = app.session.clone().unwrap();
