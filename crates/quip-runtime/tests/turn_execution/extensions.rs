@@ -642,3 +642,49 @@ async fn chats_without_extensions_list_no_commands_quietly() {
     );
     daemon.stop().await;
 }
+
+#[tokio::test]
+async fn deleted_chats_start_no_extension_processes() {
+    let fixture = Fixture::new();
+    configure(&fixture, true, &[], 60);
+    let (_provider, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let archive = CommandRequest::new(Command::ArchiveSession {
+        session_id: session.id,
+        expected_revision: session.metadata_revision,
+    });
+    let CommandResult::Session(deleted) =
+        command(ask(&mut client, ClientAction::Execute(Box::new(archive))).await).result
+    else {
+        panic!("expected the deleted chat");
+    };
+    assert!(deleted.archived);
+    let restore = format!(
+        "This chat was deleted. Restore it with quip session unarchive {}.",
+        session.id
+    );
+    let listing = ClientAction::ListExtensionCommands {
+        session_id: session.id,
+        reload: true,
+    };
+    for action in [listing, hello(&session, "Ada")] {
+        let refused = bounded(client.request(action)).await;
+        let Err(RuntimeError::Remote(error)) = refused else {
+            panic!("expected a refusal, got {refused:?}");
+        };
+        assert_eq!(error.code, ErrorCode::NotFound);
+        assert_eq!(error.message, restore);
+    }
+    assert_eq!(statuses(&mut client).await[0].running_sessions, 0);
+
+    // Restoring the chat makes its extensions available again.
+    let restored = CommandRequest::new(Command::UnarchiveSession {
+        session_id: session.id,
+        expected_revision: deleted.metadata_revision,
+    });
+    command(ask(&mut client, ClientAction::Execute(Box::new(restored))).await);
+    let outcome = run(&mut client, &session, "Ada").await;
+    assert!(outcome.output.contains("Ada"), "{outcome:?}");
+    daemon.stop().await;
+}

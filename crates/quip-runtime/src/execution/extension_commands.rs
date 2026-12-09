@@ -124,6 +124,21 @@ impl Supervisor {
         if session.parent_id.is_some() {
             return Err(Unavailable::Child);
         }
+        // A deleted chat rejects new work until it is restored, so it never
+        // starts an extension process. One already open exits when idle.
+        if session.archived {
+            return Err(Unavailable::Error(protocol(
+                ErrorCode::NotFound,
+                if ephemeral.is_some() {
+                    "This chat was deleted.".to_owned()
+                } else {
+                    format!(
+                        "This chat was deleted. Restore it with quip session unarchive {}.",
+                        session.id
+                    )
+                },
+            )));
+        }
         let prepared = self
             .prepare_scoped_execution(session, ephemeral)
             .map_err(Unavailable::Diagnostic)?;
