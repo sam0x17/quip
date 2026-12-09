@@ -67,6 +67,17 @@ for an unmanaged endpoint). Unlike Pi, which resizes
 images to at most 2000 x 2000 pixels before sending them, Quip sends stored
 images unchanged and leaves resizing to the server.
 
+Compaction charges each image to the message that carries it. Summarizing older
+turns therefore frees their images, and only images in retained messages count
+against the room left for a summary. A summary cannot carry an image, so when
+the last message in context is user input with images, automatic compaction
+keeps it. It shrinks the summary budget to make room, but not below the
+summary's initial output limit (4,096 tokens on the Mac and 32K profiles). If
+the message still does not fit, the run blocks with an explanation instead of
+answering a summary of it. A request over a request size limit, such as 16
+images or 32 MiB of images, summarizes everything before its newest message or
+tool group, then retries once.
+
 The CLI defaults to model `local-qwen4`, a 1,048,576-token context, and a
 32,768-token output ceiling. These are the existing Mac profile's settings.
 Use `--model`, `--context-tokens`, and `--output-tokens` for another supported

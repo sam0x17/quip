@@ -1,7 +1,7 @@
 use super::*;
 use quip_agent::{
     compaction::{self, CompactionReason},
-    executor::fixed_costs,
+    executor::{ImageSizes, context_costs},
 };
 use quip_models::vision::ImageTokenProfile;
 
@@ -12,18 +12,28 @@ const IMAGE_BYTES: usize = 3 * 1024 * 1024 + 512 * 1024;
 /// A PNG whose IHDR declares the given size, padded with a filler IDAT chunk.
 /// The fake provider never decodes pixels.
 fn png(width: u32, height: u32) -> Vec<u8> {
+    png_file(width, height, IMAGE_BYTES, 0)
+}
+
+/// A PNG of `total` bytes. `seed` makes otherwise identical files distinct.
+fn png_file(width: u32, height: u32, total: usize, seed: usize) -> Vec<u8> {
     let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
     bytes.extend_from_slice(&13_u32.to_be_bytes());
     bytes.extend_from_slice(b"IHDR");
     bytes.extend_from_slice(&width.to_be_bytes());
     bytes.extend_from_slice(&height.to_be_bytes());
     bytes.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
-    let filler = IMAGE_BYTES - bytes.len() - 12;
+    let filler = total - bytes.len() - 12;
     bytes.extend_from_slice(&(filler as u32).to_be_bytes());
     bytes.extend_from_slice(b"IDAT");
-    bytes.extend((0..filler).map(|index| (index % 251) as u8));
+    bytes.extend((0..filler).map(|index| ((index + seed) % 251) as u8));
     bytes.extend_from_slice(&[0; 4]);
     bytes
+}
+
+/// A distinct 1 KiB file declaring a 1920 x 1080 screenshot (2,042 tokens).
+fn screenshot(fixture: &Fixture, seed: usize) -> BlobRef {
+    store(fixture, &png_file(1920, 1080, 1024, seed), "image/png")
 }
 
 /// A JPEG with a large EXIF segment before a 4000 x 3000 baseline frame header.
@@ -70,6 +80,25 @@ fn tool_image(call_id: &str, source: BlobRef) -> Message {
 }
 
 fn queue_image(fixture: &Fixture, label: &str, source: BlobRef) {
+    queue_input(
+        fixture,
+        &format!("Compare {label} with the first result."),
+        vec![(label.into(), source)],
+    );
+}
+
+/// Queue a follow-up that names each attachment after `text`. The executor
+/// appends it after the current final answer.
+fn queue_turn(fixture: &Fixture, text: &str, attachments: Vec<(String, BlobRef)>) {
+    let mut text = text.to_owned();
+    for (label, _) in &attachments {
+        text.push(' ');
+        text.push_str(label);
+    }
+    queue_input(fixture, &text, attachments);
+}
+
+fn queue_input(fixture: &Fixture, text: &str, attachments: Vec<(String, BlobRef)>) {
     let mut store = fixture.journal.store.lock().unwrap();
     store
         .execute(
@@ -80,12 +109,12 @@ fn queue_image(fixture: &Fixture, label: &str, source: BlobRef) {
                 input: QueuedInput {
                     id: NodeId::new(),
                     kind: QueuedInputKind::FollowUp,
-                    text: format!("Compare {label} with the first result."),
+                    text: text.into(),
                     expanded: None,
-                    attachments: vec![InputAttachment {
-                        label: label.into(),
-                        source,
-                    }],
+                    attachments: attachments
+                        .into_iter()
+                        .map(|(label, source)| InputAttachment { label, source })
+                        .collect(),
                 },
             }),
             1_000,
@@ -109,15 +138,117 @@ fn sent_images(request: &Value) -> Vec<usize> {
         .as_array()
         .unwrap()
         .iter()
-        .filter_map(|message| message["content"].as_array())
+        .flat_map(message_images)
+        .collect()
+}
+
+fn message_images(message: &Value) -> Vec<usize> {
+    message["content"]
+        .as_array()
+        .into_iter()
         .flatten()
         .filter_map(|part| part["image_url"]["url"].as_str())
         .map(str::len)
         .collect()
 }
 
+fn message_text(message: &Value) -> String {
+    match &message["content"] {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|part| part["text"].as_str())
+            .collect(),
+        _ => String::new(),
+    }
+}
+
+/// Summary requests turn reasoning off and declare no tools.
+fn is_summary(request: &Value) -> bool {
+    request["reasoning_effort"] == "off" && request.get("tools").is_none()
+}
+
+fn is_count(request: &Value) -> bool {
+    request.get("add_generation_prompt").is_some()
+}
+
+/// Answers every request until finished: token counts get `count`, summary
+/// requests a short summary, and generation requests a short answer.
+struct ScriptedServer {
+    endpoint: EndpointConfig,
+    requests: Arc<Mutex<Vec<Value>>>,
+    task: JoinHandle<()>,
+}
+
+impl ScriptedServer {
+    async fn start(count: Option<u64>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut endpoint =
+            EndpointConfig::new(&format!("http://{address}/v1/chat/completions")).unwrap();
+        if count.is_some() {
+            endpoint = endpoint
+                .with_tokenizer_endpoint(&format!("http://{address}/tokenize"))
+                .unwrap();
+        }
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (mut stream, request) = read_request(stream).await;
+                let (content_type, bytes) = if is_count(&request) {
+                    let tokens = count.expect("counting was not configured");
+                    let body = json!({"count": tokens, "tokens": vec![1; tokens as usize]});
+                    ("application/json", body.to_string().into_bytes())
+                } else if is_summary(&request) {
+                    (
+                        "text/event-stream",
+                        answer("Earlier turns compared screenshots.").bytes,
+                    )
+                } else {
+                    ("text/event-stream", answer("The screenshot matches.").bytes)
+                };
+                recorded.lock().unwrap().push(request);
+                stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len()).as_bytes()).await.unwrap();
+                stream.write_all(&bytes).await.unwrap();
+            }
+        });
+        Self {
+            endpoint,
+            requests,
+            task,
+        }
+    }
+
+    fn finish(self) -> Vec<Value> {
+        self.task.abort();
+        std::mem::take(&mut *self.requests.lock().unwrap())
+    }
+}
+
+async fn run(fixture: &Fixture) -> TurnOutcome {
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+}
+
+fn compactions(fixture: &Fixture) -> usize {
+    fixture
+        .history()
+        .iter()
+        .filter(|node| matches!(node.payload, NodePayload::Compaction { .. }))
+        .count()
+}
+
 #[test]
-fn fixed_costs_charge_vision_tokens_for_prompt_tool_and_queued_images() {
+fn context_costs_charge_vision_tokens_to_prompt_tool_and_queued_image_messages() {
     let fixture = Fixture::new(offline());
     let screen = store(&fixture, &png(1920, 1080), "image/png");
     let photo = store(&fixture, &jpeg_4000x3000(), "image/jpeg");
@@ -177,23 +308,57 @@ fn fixed_costs_charge_vision_tokens_for_prompt_tool_and_queued_images() {
     // 4000 x 3000 photo to 2048 x 1536, or 3,074 tokens; an unmanaged backend
     // may keep 4000 x 3008, or 11,752 tokens. The unreadable and missing
     // images cost the profile's largest single image.
+    let images_at = |kinds: &[(usize, u64)]| {
+        let mut expected = vec![0; projection.messages.len()];
+        for &(index, tokens) in kinds {
+            expected[index] = tokens;
+        }
+        expected
+    };
+    // Messages: the fixture prompt, the screenshot prompt, the tool call, the
+    // tool result with two images, the answer, the queued screenshot, and the
+    // prompt whose blob is missing.
+    assert_eq!(projection.messages.len(), 7);
+    let mut sizes = ImageSizes::default();
     for (images, expected) in [
         (
             ImageTokenProfile::Qwen4Omlx,
-            2_042 + 3_074 + 4_098 + 2_042 + 4_098,
+            images_at(&[(1, 2_042), (3, 3_074 + 4_098), (5, 2_042), (6, 4_098)]),
         ),
         (
             ImageTokenProfile::Qwen4LlamaCpp,
-            2_042 + 2_069 + 2_118 + 2_042 + 2_118,
+            images_at(&[(1, 2_042), (3, 2_069 + 2_118), (5, 2_042), (6, 2_118)]),
         ),
         (
             ImageTokenProfile::Qwen4Conservative,
-            2_042 + 11_752 + 16_386 + 2_042 + 16_386,
+            images_at(&[(1, 2_042), (3, 11_752 + 16_386), (5, 2_042), (6, 16_386)]),
         ),
     ] {
-        let fixed = fixed_costs(&projection, blobs, images);
-        assert_eq!(fixed.images, expected, "{images:?}");
+        let costs = context_costs(&projection, blobs, images, &mut sizes);
+        assert_eq!(costs.message_images, expected, "{images:?}");
+        assert_eq!(costs.fixed.images, 0, "images belong to their messages");
+        assert_eq!(
+            costs.total(),
+            costs.fixed.total() + expected.iter().sum::<u64>()
+        );
     }
+    // Each size is read once per run: later requests reuse it even if the
+    // blob became unreadable, while a fresh run falls back to the bound.
+    std::fs::remove_file(fixture.root.path().join("blobs").join(&screen.sha256)).unwrap();
+    let cached = context_costs(&projection, blobs, ImageTokenProfile::Qwen4Omlx, &mut sizes);
+    assert_eq!(cached.message_images[1], 2_042);
+    let fresh = context_costs(
+        &projection,
+        blobs,
+        ImageTokenProfile::Qwen4Omlx,
+        &mut ImageSizes::default(),
+    );
+    assert_eq!(fresh.message_images[1], 4_098);
+    let text = project_native(&fixture.history()[..2]).unwrap();
+    assert_eq!(
+        context_costs(&text, blobs, ImageTokenProfile::Qwen4Omlx, &mut sizes).message_images,
+        [0]
+    );
 }
 
 #[test]
@@ -226,16 +391,22 @@ fn a_multi_mebibyte_image_fits_both_one_million_and_32k_token_contexts() {
             ImageTokenProfile::Qwen4LlamaCpp,
             ImageTokenProfile::Qwen4Conservative,
         ] {
-            let fixed = fixed_costs(&projection, &fixture.executor.blobs, images);
-            assert!(fixed.images <= images.unknown_image_tokens(), "{name}");
-            assert!(fixed.images < 20_000, "{name} {images:?}");
+            let costs = context_costs(
+                &projection,
+                &fixture.executor.blobs,
+                images,
+                &mut ImageSizes::default(),
+            );
+            let image_tokens = costs.message_images.iter().sum::<u64>();
+            assert!(image_tokens <= images.unknown_image_tokens(), "{name}");
+            assert!(image_tokens < 20_000, "{name} {images:?}");
             for policy in [
                 CompactionPolicy::mac_qwen(),
                 CompactionPolicy::for_capacity(32_768, 4_096).unwrap(),
             ] {
                 let input = compaction::estimate_messages_for_context(&projection.messages, true)
                     .tokens
-                    .saturating_add(fixed.total());
+                    .saturating_add(costs.total());
                 assert!(
                     input <= policy.trigger_tokens(),
                     "{name} {images:?} needs {input} of {} tokens",
@@ -246,7 +417,7 @@ fn a_multi_mebibyte_image_fits_both_one_million_and_32k_token_contexts() {
                         &projection,
                         revision,
                         policy,
-                        fixed,
+                        costs.clone(),
                         CompactionReason::Threshold,
                     )
                     .unwrap()
@@ -370,4 +541,164 @@ async fn tool_result_images_dispatch_with_the_follow_up_request() {
     let requests = server.finish().await;
     assert_eq!(requests.len(), 1);
     assert_eq!(sent_images(&requests[0]).len(), 1);
+}
+
+#[tokio::test]
+async fn repeated_image_turns_on_a_32k_context_keep_every_newest_image() {
+    const TURNS: usize = 12;
+    for per_turn in [1, 2, 4] {
+        let server = ScriptedServer::start(None).await;
+        let mut fixture = Fixture::new(server.endpoint.clone());
+        fixture.executor.policy = CompactionPolicy::for_capacity(32_768, 4_096).unwrap();
+        // The fixture's prompt and native tools cost about 3,900 tokens. Grow
+        // them to the roughly 10,000 a daemon's full tool set costs, so four
+        // screenshots no longer fit the default summary budget's leftover.
+        fixture.executor.custom_system_prompt = "Keep answers short. ".repeat(275);
+        for turn in 0..TURNS {
+            let attachments = (0..per_turn)
+                .map(|index| {
+                    let seed = turn * per_turn + index;
+                    (format!("shot-{seed}.png"), screenshot(&fixture, seed))
+                })
+                .collect();
+            queue_turn(&fixture, &format!("Turn {turn}: compare"), attachments);
+        }
+        let outcome = run(&fixture).await;
+        assert!(
+            matches!(outcome, TurnOutcome::Completed),
+            "{per_turn} images per turn: {outcome:?}"
+        );
+        let requests = server.finish();
+        let generations = requests
+            .iter()
+            .filter(|request| !is_summary(request))
+            .collect::<Vec<_>>();
+        // The fixture's own prompt, then one request per queued turn.
+        assert_eq!(generations.len(), TURNS + 1, "{per_turn} images per turn");
+        for (turn, request) in generations[1..].iter().enumerate() {
+            let newest = request["messages"].as_array().unwrap().last().unwrap();
+            assert_eq!(newest["role"], "user");
+            assert!(
+                message_text(newest).starts_with(&format!("Turn {turn}:")),
+                "{per_turn} images per turn: turn {turn} was summarized away"
+            );
+            assert_eq!(
+                message_images(newest).len(),
+                per_turn,
+                "turn {turn} must send its own images"
+            );
+        }
+        assert!(
+            requests.iter().any(is_summary),
+            "{per_turn} images per turn never compacted"
+        );
+        assert!(compactions(&fixture) > 0);
+    }
+}
+
+#[tokio::test]
+async fn an_image_prompt_too_large_to_keep_beside_a_summary_blocks_unsummarized() {
+    let server = ScriptedServer::start(None).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    fixture.executor.policy = CompactionPolicy::for_capacity(32_768, 4_096).unwrap();
+    // Twelve screenshots need about 26,000 tokens, more than the 24,576-token
+    // threshold before any history or tools.
+    let attachments = (0..12)
+        .map(|seed| (format!("shot-{seed}.png"), screenshot(&fixture, seed)))
+        .collect();
+    queue_turn(&fixture, "Compare", attachments);
+    let outcome = run(&fixture).await;
+    let TurnOutcome::Blocked { reason } = outcome else {
+        panic!("expected a block, got {outcome:?}");
+    };
+    assert!(
+        reason.starts_with("the newest message and its images need about"),
+        "{reason}"
+    );
+    assert!(reason.ends_with("send fewer images"), "{reason}");
+    let requests = server.finish();
+    assert_eq!(
+        requests.len(),
+        1,
+        "only the fixture's own prompt was answered"
+    );
+    assert!(!requests.iter().any(is_summary));
+    assert_eq!(compactions(&fixture), 0);
+    let history = fixture.history();
+    let NodePayload::Message(prompt) = &history.last().unwrap().payload else {
+        panic!("the queued prompt must stay in history");
+    };
+    assert_eq!(
+        prompt
+            .content
+            .iter()
+            .filter(|block| matches!(block, ContentBlock::Image { .. }))
+            .count(),
+        12
+    );
+}
+
+#[tokio::test]
+async fn the_request_image_limit_summarizes_older_turns_and_keeps_the_newest_image() {
+    let server = ScriptedServer::start(None).await;
+    let fixture = Fixture::new(server.endpoint.clone());
+    let limit = fixture.executor.request_options.max_images;
+    for turn in 0..=limit {
+        queue_turn(
+            &fixture,
+            &format!("Turn {turn}: compare"),
+            vec![(format!("shot-{turn}.png"), screenshot(&fixture, turn))],
+        );
+    }
+    let outcome = run(&fixture).await;
+    assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+    let requests = server.finish();
+    let summary = requests.iter().position(is_summary).expect("no compaction");
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| is_summary(request))
+            .count(),
+        1
+    );
+    // Turns 0 through limit - 1 fit; the next one exceeded the image count.
+    assert_eq!(summary, limit + 1);
+    assert_eq!(sent_images(&requests[summary - 1]).len(), limit);
+    let retried = &requests[summary + 1];
+    assert_eq!(sent_images(retried).len(), 1);
+    let newest = retried["messages"].as_array().unwrap().last().unwrap();
+    assert!(message_text(newest).starts_with(&format!("Turn {limit}:")));
+    assert_eq!(message_images(newest).len(), 1);
+    assert_eq!(requests.len(), summary + 2);
+}
+
+#[tokio::test]
+async fn capacity_recovery_retries_with_the_newest_image_prompt_unsummarized() {
+    let server = FakeServer::start(vec![
+        capacity_error(),
+        answer("Earlier the user asked for a file report."),
+        answer("The screenshot shows the report."),
+    ])
+    .await;
+    let fixture = Fixture::new(server.endpoint.clone());
+    fixture.append(NodePayload::Message(Message::text(
+        Role::Assistant,
+        "The report is ready.",
+    )));
+    let source = screenshot(&fixture, 0);
+    fixture.append(user_image("Does this match the report?", source));
+    let outcome = run(&fixture).await;
+    assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+    assert_eq!(compactions(&fixture), 1);
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 3);
+    assert!(is_summary(&requests[1]));
+    let retried = &requests[2];
+    assert_eq!(sent_images(retried).len(), 1);
+    let newest = retried["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(message_text(newest), "Does this match the report?");
+    assert!(
+        !retried.to_string().contains("Write a file, read it"),
+        "older turns are summarized"
+    );
 }

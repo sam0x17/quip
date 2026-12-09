@@ -20,7 +20,7 @@ pub use coordinated::{
     CoordinatedResult, CoordinatedTools,
 };
 pub use journal::load_context;
-pub use model::fixed_costs;
+pub use model::{ImageSizes, context_costs};
 use model::{has_partial, is_capacity};
 use preview::Progress;
 pub use preview::{
@@ -31,12 +31,14 @@ use tools::pending_calls;
 
 use crate::{
     bridge::{self, OpenAiSummarizer, RequestOptions, StoredArtifacts},
-    compaction::{self, CompactionPolicy, CompactionReason, FixedContextCosts},
+    compaction::{
+        self, CompactionError, CompactionPolicy, CompactionReason, ContextCosts, FixedContextCosts,
+    },
     context::{NativeProjection, ProjectionBuilder},
 };
 use quip_models::{
     AssistantResponse, CompletionRequest, ErrorKind, ModelError, OpenAiProvider, PartialResponse,
-    vision::ImageTokenProfile,
+    vision::{ImageDimensions, ImageTokenProfile},
 };
 use quip_store::{BlobStore, CommandDisposition, CommandExecution, StoreError};
 use quip_tools::{
@@ -133,6 +135,9 @@ pub enum ExecutorError {
     Journal(#[from] StoreError),
     #[error("executor invariant: {0}")]
     Invariant(String),
+    /// The request cannot fit the model context; the message says what to change.
+    #[error("{0}")]
+    Context(String),
     #[error("the managed engine was stopped")]
     EngineDisabled,
     #[error("tool worker failed: {0}")]
@@ -237,6 +242,7 @@ impl Executor {
         if let Err(error) = self.tool_context.validate() {
             return self.block(lease, error.to_string()).await;
         }
+        let mut image_sizes = ImageSizes::default();
         let mut initialized_permissions = None;
         let mut skills_refreshed = false;
         let mut mail_staged = false;
@@ -459,10 +465,11 @@ impl Executor {
                 }
                 let mut policy = self.policy;
                 policy.replay_thinking = self.request_options.replay_thinking;
-                let fixed = fixed_costs(
+                let costs = context_costs(
                     &loaded.projection,
                     &self.blobs,
                     provider.profile().image_tokens,
+                    &mut image_sizes,
                 );
                 let mut options = self.request_options.clone();
                 if let Some(route) = &route {
@@ -483,8 +490,8 @@ impl Executor {
                                         (lease, provider),
                                         &loaded,
                                         policy,
-                                        fixed,
-                                        CompactionReason::CapacityRecovery,
+                                        &costs,
+                                        CompactionReason::RequestLimit,
                                         signals,
                                     )
                                     .await
@@ -511,7 +518,7 @@ impl Executor {
                     policy.replay_thinking,
                 )
                 .tokens
-                .saturating_add(fixed.total());
+                .saturating_add(costs.total());
                 let mut input_tokens = fallback;
                 if provider.supports_token_counting() {
                     progress.phase(TurnPhase::CountingTokens);
@@ -550,7 +557,7 @@ impl Executor {
                                     (lease, provider),
                                     &loaded,
                                     policy,
-                                    fixed,
+                                    &costs,
                                     CompactionReason::CapacityRecovery,
                                     signals,
                                 )
@@ -586,7 +593,7 @@ impl Executor {
                     };
                     progress.phase(TurnPhase::Compacting);
                     match self
-                        .compact((lease, provider), &loaded, policy, fixed, reason, signals)
+                        .compact((lease, provider), &loaded, policy, &costs, reason, signals)
                         .await
                     {
                         Ok(true) => {
@@ -635,7 +642,7 @@ impl Executor {
                             (lease, provider),
                             &loaded,
                             policy,
-                            fixed,
+                            &costs,
                             CompactionReason::CapacityRecovery,
                             signals,
                         )

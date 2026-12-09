@@ -1025,3 +1025,291 @@ async fn long_compaction_has_resource_bounds_but_no_default_work_budget() {
     assert_eq!(result.summarized_bytes, source.len() as u64);
     assert_eq!(provider.accepted.concat(), source);
 }
+
+fn image_prompt(text: &str, images: usize) -> Message {
+    let mut message = Message::text(Role::User, text);
+    message
+        .content
+        .extend((0..images).map(|index| ContentBlock::Image {
+            source: BlobRef {
+                sha256: format!("{index:064x}"),
+                byte_length: 3 * 1024 * 1024,
+                media_type: "image/png".into(),
+            },
+        }));
+    message
+}
+
+/// Vision tokens per message for a 1920 x 1080 screenshot on every backend.
+const SCREENSHOT: u64 = 2_042;
+
+fn image_costs(history: &NativeProjection, system_prompt: u64) -> ContextCosts {
+    ContextCosts {
+        fixed: FixedContextCosts {
+            system_prompt,
+            ..FixedContextCosts::default()
+        },
+        message_images: history
+            .messages
+            .iter()
+            .map(|message| {
+                SCREENSHOT
+                    * message
+                        .content
+                        .iter()
+                        .filter(|block| matches!(block, ContentBlock::Image { .. }))
+                        .count() as u64
+            })
+            .collect(),
+    }
+}
+
+/// Alternating screenshot prompts and short answers, then a final prompt.
+fn screenshot_nodes(turns: usize, newest: Message) -> Vec<ConversationNode> {
+    let mut messages = Vec::new();
+    for turn in 0..turns {
+        messages.push(image_prompt(&format!("Turn {turn}: what changed?"), 1));
+        messages.push(Message::text(Role::Assistant, "A dialog opened."));
+    }
+    messages.push(newest);
+    nodes(messages.into_iter().map(NodePayload::Message).collect())
+}
+
+fn screenshot_turns(turns: usize, newest: Message) -> NativeProjection {
+    project_native(&screenshot_nodes(turns, newest)).unwrap()
+}
+
+#[tokio::test]
+async fn summarizing_a_message_frees_its_image_tokens() {
+    let policy = CompactionPolicy::for_capacity(32_768, 4_096).unwrap();
+    let mut chain = screenshot_nodes(12, image_prompt("Turn 12: and now?", 1));
+    let history = project_native(&chain).unwrap();
+    let costs = image_costs(&history, 10_000);
+    let images = costs.message_images.iter().sum::<u64>();
+    assert!(costs.fixed.total() + images > policy.trigger_tokens());
+    // Charging every image as fixed leaves no room for any summary.
+    assert_eq!(
+        plan_compaction(
+            &history,
+            41,
+            policy,
+            FixedContextCosts {
+                images,
+                ..costs.fixed
+            },
+            CompactionReason::Threshold,
+        )
+        .err(),
+        Some(CompactionError::FixedContextTooLarge)
+    );
+    let plan = plan_compaction(
+        &history,
+        41,
+        policy,
+        costs.clone(),
+        CompactionReason::Threshold,
+    )
+    .unwrap()
+    .unwrap();
+    let ids = history.message_source_ids().collect::<Vec<_>>();
+    assert_eq!(plan.first_kept, ids.last().copied());
+    assert_eq!(
+        plan.estimated_tokens_before.tokens,
+        estimate_messages(&history.messages).tokens + costs.total()
+    );
+    let newest = history.messages.last().unwrap();
+    assert_eq!(
+        plan.estimated_retained_tokens.tokens,
+        estimate_messages(std::slice::from_ref(newest)).tokens + SCREENSHOT
+    );
+    assert_eq!(plan.fixed_costs, costs.fixed);
+    assert_eq!(
+        plan.messages_to_summarize().len(),
+        history.messages.len() - 1
+    );
+    let mut provider = Scripted::new([Ok(SummaryResponse::text("Earlier screenshots."))]);
+    let prepared = prepare_checkpoint(plan, &mut provider, &Cancellation::default())
+        .await
+        .unwrap();
+    let head = chain.last().unwrap().clone();
+    chain.push(ConversationNode {
+        id: NodeId::new(),
+        parent: Some(head.id),
+        payload: prepared.into_payload(),
+        ..head
+    });
+    let rebuilt = project_native(&chain).unwrap();
+    assert_eq!(rebuilt.messages.len(), 2);
+    assert_eq!(rebuilt.messages[1], *newest);
+    let input = estimate_messages(&rebuilt.messages).tokens + image_costs(&rebuilt, 10_000).total();
+    assert!(input <= policy.trigger_tokens());
+}
+
+#[test]
+fn threshold_shrinks_the_summary_to_keep_the_newest_image_prompt() {
+    let policy = CompactionPolicy::for_capacity(32_768, 4_096).unwrap();
+    let history = screenshot_turns(4, image_prompt("Compare these four.", 4));
+    let costs = image_costs(&history, 10_000);
+    let plan = plan_compaction(
+        &history,
+        41,
+        policy,
+        costs.clone(),
+        CompactionReason::Threshold,
+    )
+    .unwrap()
+    .unwrap();
+    let ids = history.message_source_ids().collect::<Vec<_>>();
+    assert_eq!(plan.first_kept, ids.last().copied());
+    let retained = plan.estimated_retained_tokens.tokens;
+    assert!(retained > 4 * SCREENSHOT);
+    // The projected checkpoint message wraps the summary.
+    let wrapper = estimate_messages(&checkpoint_projection("", vec![]).messages).tokens;
+    let available = policy.trigger_tokens() - costs.fixed.total() - wrapper;
+    // The default 8,192-token summary budget would leave too little room.
+    assert!(available - 8_192 < retained);
+    assert_eq!(plan.maximum_summary_tokens, available - retained);
+    assert!(plan.maximum_summary_tokens >= policy.summary_initial_output_tokens);
+
+    // The same newest prompt without images is summarized as before.
+    let mut text = history.clone();
+    text.messages.last_mut().unwrap().content.truncate(1);
+    let mut text_costs = costs.clone();
+    *text_costs.message_images.last_mut().unwrap() = 0;
+    text.messages.last_mut().unwrap().content[0] =
+        ContentBlock::text("x".repeat((retained * 8 / 9) as usize));
+    let plan = plan_compaction(&text, 41, policy, text_costs, CompactionReason::Threshold)
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.first_kept, None);
+    assert_eq!(plan.maximum_summary_tokens, 8_192);
+}
+
+#[test]
+fn an_image_prompt_that_cannot_fit_beside_a_minimal_summary_is_never_summarized() {
+    let policy = CompactionPolicy::for_capacity(32_768, 4_096).unwrap();
+    let history = screenshot_turns(1, image_prompt("Compare all of these.", 8));
+    let costs = image_costs(&history, 10_000);
+    for reason in [
+        CompactionReason::Threshold,
+        CompactionReason::RequestLimit,
+        CompactionReason::CapacityRecovery,
+    ] {
+        let Err(CompactionError::NewestMessageTooLarge { tokens, limit }) =
+            plan_compaction(&history, 41, policy, costs.clone(), reason)
+        else {
+            panic!("{reason:?} must refuse to summarize the newest images");
+        };
+        assert!(tokens > 8 * SCREENSHOT);
+        assert!(limit < tokens);
+        assert!(limit + policy.summary_initial_output_tokens < policy.trigger_tokens());
+    }
+    // The user asked for manual compaction, which summarizes everything.
+    let plan = plan_compaction(&history, 41, policy, costs, CompactionReason::Manual)
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.first_kept, None);
+}
+
+#[test]
+fn capacity_recovery_keeps_only_a_final_image_prompt() {
+    let policy = CompactionPolicy::for_capacity(32_768, 4_096).unwrap();
+    let ids = |history: &NativeProjection| history.message_source_ids().collect::<Vec<_>>();
+    let history = screenshot_turns(3, image_prompt("Turn 3: and now?", 1));
+    let plan = plan_compaction(
+        &history,
+        41,
+        policy,
+        image_costs(&history, 10_000),
+        CompactionReason::CapacityRecovery,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(plan.first_kept, ids(&history).last().copied());
+    assert_eq!(plan.messages_to_summarize().len(), 6);
+    // A final text prompt is summarized with everything else, as before.
+    let text = screenshot_turns(3, Message::text(Role::User, "Turn 3: and now?"));
+    let plan = plan_compaction(
+        &text,
+        41,
+        policy,
+        image_costs(&text, 10_000),
+        CompactionReason::CapacityRecovery,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(plan.first_kept, None);
+    // A lone image prompt leaves nothing to summarize.
+    let alone = projection(vec![image_prompt("Only this", 1)]);
+    assert!(
+        plan_compaction(
+            &alone,
+            41,
+            policy,
+            image_costs(&alone, 10_000),
+            CompactionReason::CapacityRecovery
+        )
+        .unwrap()
+        .is_none()
+    );
+}
+
+#[test]
+fn request_limits_keep_only_the_newest_unit_and_need_older_messages() {
+    let policy = CompactionPolicy::mac_qwen();
+    let history = screenshot_turns(16, image_prompt("Turn 16: and now?", 1));
+    let costs = image_costs(&history, 10_000);
+    // Far below the threshold, so only a non-token limit can call for this.
+    assert!(
+        plan_compaction(
+            &history,
+            41,
+            policy,
+            costs.clone(),
+            CompactionReason::Threshold
+        )
+        .unwrap()
+        .is_none()
+    );
+    let plan = plan_compaction(&history, 41, policy, costs, CompactionReason::RequestLimit)
+        .unwrap()
+        .unwrap();
+    let ids = history.message_source_ids().collect::<Vec<_>>();
+    assert_eq!(plan.first_kept, ids.last().copied());
+    assert_eq!(plan.messages_to_summarize().len(), 32);
+    assert_eq!(
+        plan.estimated_retained_tokens.tokens,
+        estimate_messages(&history.messages[32..]).tokens + SCREENSHOT
+    );
+
+    // Nothing older remains to summarize.
+    let alone = projection(vec![image_prompt("Seventeen screenshots", 17)]);
+    assert!(
+        plan_compaction(
+            &alone,
+            41,
+            policy,
+            image_costs(&alone, 10_000),
+            CompactionReason::RequestLimit
+        )
+        .unwrap()
+        .is_none()
+    );
+}
+
+#[test]
+fn image_costs_must_cover_every_message() {
+    let history = screenshot_turns(2, image_prompt("Turn 2", 1));
+    let mut costs = image_costs(&history, 0);
+    costs.message_images.pop();
+    assert!(matches!(
+        plan_compaction(
+            &history,
+            41,
+            CompactionPolicy::mac_qwen(),
+            costs,
+            CompactionReason::Manual
+        ),
+        Err(CompactionError::InvalidProjection(_))
+    ));
+}

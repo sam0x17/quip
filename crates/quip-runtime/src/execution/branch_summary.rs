@@ -2,7 +2,7 @@ use super::*;
 use quip_agent::{
     bridge::OpenAiSummarizer,
     compaction::{self, CompactionReason},
-    executor::{InferenceRouter, LoadedContext, fixed_costs, load_context},
+    executor::{ImageSizes, InferenceRouter, LoadedContext, context_costs, load_context},
 };
 use quip_store::Store;
 use std::collections::VecDeque;
@@ -519,7 +519,12 @@ async fn summarize_source(
                 &loaded.projection,
                 loaded.branch.context_revision,
                 policy,
-                fixed_costs(&loaded.projection, blobs, provider.0.profile().image_tokens),
+                context_costs(
+                    &loaded.projection,
+                    blobs,
+                    provider.0.profile().image_tokens,
+                    &mut ImageSizes::default(),
+                ),
                 CompactionReason::Manual,
             )?
             else {
