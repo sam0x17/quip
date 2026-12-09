@@ -43,7 +43,7 @@ impl App {
         if self.send(actions, Action::RunShell(request.clone())) {
             self.editor.record_history(&draft);
             self.editor.take();
-            self.scroll = 0;
+            self.scroll.scroll_to_end();
             self.status.clear();
             self.update_shell(UserShellRecord {
                 request,

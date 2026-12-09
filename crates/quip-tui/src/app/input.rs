@@ -1,12 +1,15 @@
 //! Pi 1.8.0 keyboard actions and editor dispatch.
 
-use super::{Action, App, QueuedInputKind, Screen, completion::Menu};
+use super::{Action, App, QueuedInputKind, Screen, completion::Menu, search};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{style::Style, text::Line};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 const DOUBLE_INTERRUPT: Duration = Duration::from_millis(500);
+/// Pi scrolls a fullscreen page by the viewport height less this overlap.
+const PAGE_OVERLAP: usize = 4;
+const REGULAR_PAGE: isize = 12;
 
 #[derive(Default)]
 pub(super) struct Input {
@@ -56,6 +59,21 @@ impl App {
             self.input.close_hint_until = None;
         }
         if other {
+            return false;
+        }
+        if search::toggle_key(key) {
+            if self.fullscreen {
+                self.toggle_search();
+                return false;
+            }
+            // Only the fullscreen viewport binds it; Pi's editor ignores
+            // Ctrl+Shift+F, while Ctrl+F still moves the cursor.
+            if shift {
+                return false;
+            }
+        }
+        if self.search.is_some() {
+            self.search_key(key);
             return false;
         }
         if self.restoring_inputs && !(control && !alt && key.code == KeyCode::Char('c')) {
@@ -148,6 +166,12 @@ impl App {
             }
             return false;
         }
+        // Pi's fullscreen viewport sees these keys before the editor, except
+        // while the completion menu is open: like Pi's
+        // `Editor.capturesViewportInput`, the menu keeps PageUp/PageDown.
+        if !self.input.menu.open() && self.viewport_key(key) {
+            return false;
+        }
         let input_kind = if alt {
             QueuedInputKind::FollowUp
         } else {
@@ -234,8 +258,8 @@ impl App {
                 self.transcript
                     .add_notice(format!("Tool output: {state}"), true);
             }
-            KeyCode::PageUp if !control => self.scroll = self.scroll.saturating_add(12),
-            KeyCode::PageDown if !control => self.scroll = self.scroll.saturating_sub(12),
+            KeyCode::PageUp if !control => self.scroll.scroll_by(-REGULAR_PAGE),
+            KeyCode::PageDown if !control => self.scroll.scroll_by(REGULAR_PAGE),
             KeyCode::PageUp | KeyCode::PageDown => {
                 self.editor
                     .page(key.code == KeyCode::PageDown, self.editor.layout_width(), 5);
@@ -303,6 +327,55 @@ impl App {
             self.refresh_completion();
         }
         false
+    }
+
+    /// The transcript is on screen unless the standalone picker owns it.
+    fn transcript_visible(&self) -> bool {
+        !(self.screen == Screen::Picker && self.session.is_none())
+    }
+
+    fn toggle_search(&mut self) {
+        self.search = match self.search.take() {
+            Some(_) => None,
+            None if self.transcript_visible() => Some(search::Search::default()),
+            None => None,
+        };
+    }
+
+    /// While search is open, Pi routes navigation and viewport keys first and
+    /// gives every other key to the search input, never to the chat draft.
+    fn search_key(&mut self, key: KeyEvent) {
+        match search::command(key) {
+            Some(search::Command::Close) => self.search = None,
+            Some(search::Command::Navigate(direction)) => {
+                if let Some(search) = &mut self.search {
+                    search.navigate(direction);
+                }
+            }
+            None if self.viewport_key(key) => {}
+            None => {
+                if let Some(search) = &mut self.search {
+                    search.key(key);
+                }
+            }
+        }
+    }
+
+    /// Pi 1.8.0 `tui.altScreen` page and top/bottom keys. Plain Home/End
+    /// and Ctrl+PageUp/PageDown stay with the editor.
+    fn viewport_key(&mut self, key: KeyEvent) -> bool {
+        if !self.fullscreen {
+            return false;
+        }
+        let page = self.scroll.height().saturating_sub(PAGE_OVERLAP).max(1) as isize;
+        match (key.code, key.modifiers) {
+            (KeyCode::PageUp, KeyModifiers::NONE) => self.scroll.scroll_by(-page),
+            (KeyCode::PageDown, KeyModifiers::NONE) => self.scroll.scroll_by(page),
+            (KeyCode::Home, KeyModifiers::CONTROL) => self.scroll.scroll_to_start(),
+            (KeyCode::End, KeyModifiers::CONTROL) => self.scroll.scroll_to_end(),
+            _ => return false,
+        }
+        true
     }
 
     pub(super) fn refresh_completion(&mut self) {

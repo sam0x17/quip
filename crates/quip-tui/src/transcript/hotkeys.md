@@ -40,3 +40,13 @@
 | `Alt+Enter` | Queue follow-up message |
 | `Alt+Up` | Restore queued messages |
 | `/` | Slash commands |
+
+**Fullscreen**
+
+| Key | Action |
+| --- | --- |
+| `PageUp` / `PageDown` | Scroll transcript by page |
+| `Ctrl+Home` / `Ctrl+End` | Scroll transcript to top / bottom |
+| `Ctrl+Shift+F` | Search transcript |
+| `Enter/Ctrl+G` / `Shift+Enter/Ctrl+Shift+G` | Next / previous search match |
+| `Escape` | Close search |

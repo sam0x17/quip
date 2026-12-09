@@ -627,12 +627,15 @@ impl Rows {
         );
         self.push(Line::raw(""));
         self.push(Line::raw(""));
-        let bindings = include_str!("transcript/hotkeys.md");
-        #[cfg(target_os = "macos")]
-        let bindings = bindings.replace("Alt+", "Option+");
-        #[cfg(target_os = "macos")]
-        let bindings = bindings.as_str();
-        self.markdown(bindings, width, Style::default(), false);
+        let mut bindings = include_str!("transcript/hotkeys.md").to_owned();
+        if cfg!(target_os = "macos") {
+            bindings = bindings.replace("Alt+", "Option+");
+        }
+        if crate::terminal::windows_keybindings() {
+            // Pi 1.8.0 binds Ctrl+F instead on Windows and WSL.
+            bindings = bindings.replace("Ctrl+Shift+F", "Ctrl+F");
+        }
+        self.markdown(&bindings, width, Style::default(), false);
         self.push(Line::raw(""));
         self.push(border);
     }

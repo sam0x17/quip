@@ -45,18 +45,32 @@ impl App {
             area.height - dock_height
         };
 
-        let first_visible = surface
-            .document
-            .len()
-            .saturating_sub(usize::from(document_height))
-            .saturating_sub(self.scroll);
-        self.logo_visible = document_height > 0 && self.logo_in_view(area.width, first_visible);
+        let rows = surface.document.len();
+        let height = usize::from(document_height);
+        self.scroll.layout(rows, height);
+        if let Some(search) = &mut self.search {
+            search.refresh(&surface.document, &mut self.scroll);
+        }
+        let top = self.scroll.top();
+        // Quip keeps the scrollbar while the view is not following output.
+        let scrollbar = rows > height && !self.scroll.following();
+
+        self.logo_visible = document_height > 0 && self.logo_in_view(area.width, top);
         let document = if document_height == 0 {
             Vec::new()
         } else {
-            self.visible_document(&mut surface.document, area.width, document_height)
+            self.visible_document(&mut surface.document, area.width, height, top, scrollbar)
         };
         render_rows(frame, area, 0, document);
+        // Pi highlights the scroll view before compositing overlays, and
+        // leaves the scrollbar column alone.
+        if let Some(search) = &self.search
+            && document_height > 0
+        {
+            let width = area.width - u16::from(scrollbar);
+            let transcript = Rect::new(area.x, area.y, width, document_height);
+            search.highlight(frame.buffer_mut(), transcript, top);
+        }
         if dock_height > 0 {
             let dock_y = area.y + document_height;
             render_rows(frame, area, document_height, surface.dock.split_off(from));
@@ -70,30 +84,31 @@ impl App {
                 }
             }
         }
+        if let Some(search) = &mut self.search {
+            search.draw(frame);
+        }
     }
 
+    /// The `height` document rows from `top`, with a scrollbar in the last
+    /// column when `scrollbar` is set.
     fn visible_document(
-        &mut self,
+        &self,
         document: &mut Vec<Line<'static>>,
         width: u16,
-        height: u16,
+        height: usize,
+        top: usize,
+        scrollbar: bool,
     ) -> Vec<Line<'static>> {
-        if document.len() <= usize::from(height) {
-            self.scroll = 0;
-            return std::mem::take(document);
-        }
-        let height = usize::from(height);
-        self.scroll = self.scroll.min(document.len() - height);
-        let start = document.len() - height - self.scroll;
-        if self.scroll == 0 {
-            return document.drain(start..start + height).collect();
+        let end = (top + height).min(document.len());
+        if !scrollbar {
+            return document.drain(top.min(end)..end).collect();
         }
         let thumb_height = (height * height)
             .div_ceil(document.len())
             .clamp(height.min(2), height);
-        let thumb_top = start * (height - thumb_height) / (document.len() - height);
+        let thumb_top = top * (height - thumb_height) / (document.len() - height);
         document
-            .drain(start..start + height)
+            .drain(top..end)
             .enumerate()
             .map(|(index, line)| {
                 let width = usize::from(width);
