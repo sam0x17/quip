@@ -416,6 +416,7 @@ impl Supervisor {
                 self.start(*request, true, control.ephemeral).await
             }
             ClientAction::CancelTurn(request) => self.cancel(*request, control.ephemeral).await,
+            ClientAction::Execute(request) => self.archive(*request, control.ephemeral).await,
             ClientAction::GoalCommand(request) => self.control_goal(*request).await,
             ClientAction::AgentCommand(request) => self.control_agent(*request).await,
             ClientAction::BranchSummary(action) => {
@@ -430,6 +431,81 @@ impl Supervisor {
         };
         // Client disconnect does not cancel the accepted run.
         let _ = control.reply.send(response);
+    }
+
+    /// Delete (archive) a chat only while nothing in its family executes.
+    /// Durable state is checked again inside the archive transaction.
+    async fn archive(
+        &mut self,
+        request: CommandRequest,
+        ephemeral: Option<Arc<EphemeralChat>>,
+    ) -> std::result::Result<ServerResult, ProtocolError> {
+        let Command::ArchiveSession { session_id, .. } = request.command else {
+            return Err(protocol(
+                ErrorCode::InvalidRequest,
+                "execution control does not match its command",
+            ));
+        };
+        let journal = ephemeral
+            .as_ref()
+            .map_or(&self.journal, |chat| &chat.journal)
+            .clone();
+        let lookup = request.clone();
+        if let Some(outcome) = journal
+            .call(move |store| store.replay_command(&lookup))
+            .await
+            .map_err(store_error)?
+        {
+            return Ok(ServerResult::Command(Box::new(outcome)));
+        }
+        let family: Vec<SessionId> = journal
+            .call(move |store| store.session_family(session_id))
+            .await
+            .map_err(store_error)?
+            .into_iter()
+            .map(|session| session.id)
+            .collect();
+        if let Some(active) = self
+            .active
+            .values()
+            .find(|active| family.contains(&active.session_id))
+        {
+            return Err(protocol(
+                ErrorCode::Busy,
+                if active.session_id == session_id {
+                    "This chat is still working. Press Esc to stop it, then delete it."
+                } else {
+                    "A delegated agent in this chat is still working. Wait for it or stop it, then delete the chat."
+                },
+            ));
+        }
+        if family
+            .iter()
+            .any(|id| self.branch_summaries.owns_session(*id))
+        {
+            return Err(protocol(
+                ErrorCode::Busy,
+                "This chat is still summarizing. Wait for it or press Esc to stop it, then delete it.",
+            ));
+        }
+        if family.iter().any(|id| self.user_shells.owns_session(*id)) {
+            return Err(protocol(
+                ErrorCode::Busy,
+                "A shell command in this chat is still running. Wait for it or press Esc to stop it, then delete the chat.",
+            ));
+        }
+        let blobs = ephemeral
+            .as_ref()
+            .map_or_else(|| self.blobs.clone(), |chat| chat.blobs.clone());
+        let outcome = journal
+            .call(move |store| goals::archive_session(store, &blobs, &request))
+            .await
+            .map_err(store_error)?;
+        if ephemeral.is_none() {
+            self.refresh_goal_wake().await.map_err(store_error)?;
+            self.notify_agent_scheduler();
+        }
+        Ok(ServerResult::Command(Box::new(outcome)))
     }
 
     async fn start(

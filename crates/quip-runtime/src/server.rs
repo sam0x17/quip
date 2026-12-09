@@ -502,6 +502,17 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 .call(move |store| store.get_session(session_id))
                 .await
             {
+                Ok(session) if session.archived => Err(protocol(
+                    ErrorCode::NotFound,
+                    if chat.is_some() {
+                        "This chat was deleted.".to_owned()
+                    } else {
+                        format!(
+                            "This chat was deleted. Restore it with quip session unarchive {}.",
+                            session.id
+                        )
+                    },
+                )),
                 Ok(session) => {
                     let ephemeral = chat.is_some();
                     bound = chat;
@@ -683,12 +694,13 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     | ClientAction::SetChatModels(_)
                     | ClientAction::AgentCommand(_)
             ) || (control.is_some()
-                && matches!(
+                && (matches!(
                     &request.action,
                     ClientAction::BranchSummary(_)
                         | ClientAction::Compact(_)
                         | ClientAction::UserShell(_)
-                ))
+                ) || matches!(&request.action, ClientAction::Execute(request)
+                    if matches!(request.command, Command::ArchiveSession { .. }))))
             {
                 if let Some(control) = &control {
                     match control.try_send(Control {
@@ -764,6 +776,8 @@ fn mutation_session(action: &ClientAction) -> Option<SessionId> {
             Command::CreateSession { id, .. } => Some(*id),
             Command::BeginTurn { session_id, .. }
             | Command::RenameSession { session_id, .. }
+            | Command::ArchiveSession { session_id, .. }
+            | Command::UnarchiveSession { session_id, .. }
             | Command::AppendNode { session_id, .. }
             | Command::SetTreeLabel { session_id, .. }
             | Command::QueueInput { session_id, .. }
@@ -874,6 +888,11 @@ fn dispatch(
                 return Err(quip_store::StoreError::Invalid(
                     "goal continuation requires the goal scheduler".into(),
                 ));
+            }
+            if matches!(command.command, Command::ArchiveSession { .. }) {
+                return Ok(ServerResult::Command(Box::new(
+                    crate::execution::goals::archive_session(store, blobs, &command)?,
+                )));
             }
             ServerResult::Command(Box::new(store.execute(&command, now_ms())?))
         }
@@ -1002,6 +1021,9 @@ fn dispatch(
         ClientAction::ListSessions { limit } => ServerResult::Sessions(store.list_sessions(limit)?),
         ClientAction::ListSessionPage { before, limit } => {
             ServerResult::Sessions(store.list_sessions_page(before, limit)?)
+        }
+        ClientAction::ListArchivedSessions { before, limit } => {
+            ServerResult::Sessions(store.list_archived_sessions_page(before, limit)?)
         }
         ClientAction::GetTurnPreview { .. }
         | ClientAction::ReadBlob { .. }

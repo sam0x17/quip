@@ -1,11 +1,13 @@
 //! Daemon admission and user controls for persistent goal loops.
 
+mod archive;
 mod control;
 mod evidence;
 #[cfg(test)]
 mod tests;
 
 use super::*;
+pub(crate) use archive::archive_session;
 use control::{close_run, promote, require_owner};
 use quip_agent::goals::{
     AttemptDirective, Authority, BlockReason, Criterion, CriterionId, DependencyId, Digest, Goal,

@@ -159,3 +159,113 @@ fn engine_restart_before_settlement_keeps_the_goal_eligible() {
     assert_eq!(view.work_items[0].consecutive_unchanged, 0);
     assert_eq!(fixture.claim().id, run.id);
 }
+
+fn archive_request(store: &Store, session: SessionId) -> CommandRequest {
+    CommandRequest::new(Command::ArchiveSession {
+        session_id: session,
+        expected_revision: store.get_session(session).unwrap().metadata_revision,
+    })
+}
+
+#[test]
+fn deleting_a_chat_cancels_its_active_and_queued_goals() {
+    let mut fixture = Fixture::new();
+    fixture.control(
+        GoalUserCommand::Queue {
+            spec: GoalSpec {
+                objective: "Run after the first goal.".into(),
+                criteria: Vec::new(),
+            },
+        },
+        true,
+    );
+    let queued = fixture
+        .store
+        .next_queued_goal(fixture.session)
+        .unwrap()
+        .unwrap();
+    assert!(fixture.store.next_goal_wake().unwrap().is_some());
+
+    let request = archive_request(&fixture.store, fixture.session);
+    let outcome = archive_session(&mut fixture.store, &fixture.blobs, &request).unwrap();
+    let CommandResult::Session(session) = &outcome.result else {
+        panic!("expected the archived chat");
+    };
+    assert!(session.archived);
+    for id in [fixture.goal, queued.id] {
+        let record = fixture.store.get_goal(id).unwrap();
+        assert_eq!(record.slot, GoalSlot::History);
+        assert_eq!(record.checkpoint.status, GoalStatusKind::Cancelled);
+    }
+    assert!(
+        fixture
+            .store
+            .active_goal(fixture.session)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(fixture.store.next_goal_wake().unwrap(), None);
+    assert!(
+        !fixture
+            .store
+            .family_has_unfinished_goals(fixture.session)
+            .unwrap()
+    );
+    // A retry with the same command ID replays the receipt.
+    assert_eq!(
+        archive_session(&mut fixture.store, &fixture.blobs, &request).unwrap(),
+        outcome
+    );
+}
+
+#[test]
+fn deleting_a_chat_waits_for_its_goal_attempt_then_cancels_the_idle_run() {
+    let mut fixture = Fixture::new();
+    let run = fixture.claim();
+    let request = archive_request(&fixture.store, fixture.session);
+    assert!(matches!(
+        archive_session(&mut fixture.store, &fixture.blobs, &request),
+        Err(StoreError::Busy(_))
+    ));
+    assert!(!fixture.store.get_session(fixture.session).unwrap().archived);
+    assert!(
+        fixture
+            .store
+            .active_goal(fixture.session)
+            .unwrap()
+            .is_some()
+    );
+
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::SetRunState {
+                lease: run.lease(),
+                state: RunState::Blocked,
+                reason: Some(ENGINE_DISABLED_RUN_REASON.into()),
+            }),
+            crate::now_ms(),
+        )
+        .unwrap();
+    settle(
+        &mut fixture.store,
+        &fixture.blobs,
+        fixture.goal,
+        run.lease(),
+        false,
+    )
+    .unwrap();
+    archive_session(&mut fixture.store, &fixture.blobs, &request).unwrap();
+    let run = fixture.store.get_run(run.id).unwrap();
+    assert_eq!(run.state, RunState::Cancelled);
+    assert_eq!(run.reason.as_deref(), Some("chat deleted"));
+    assert_eq!(
+        fixture
+            .store
+            .get_goal(fixture.goal)
+            .unwrap()
+            .checkpoint
+            .status,
+        GoalStatusKind::Cancelled
+    );
+}

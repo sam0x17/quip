@@ -404,6 +404,12 @@ pub enum ClientAction {
         before: Option<SessionCursor>,
         limit: u32,
     },
+    /// Archived (deleted) chats, newest first, with the same cursor rules as
+    /// [`ClientAction::ListSessionPage`].
+    ListArchivedSessions {
+        before: Option<SessionCursor>,
+        limit: u32,
+    },
     ReadBlob {
         reference: BlobRef,
         offset: u64,

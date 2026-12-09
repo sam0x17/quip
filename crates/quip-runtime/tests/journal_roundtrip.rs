@@ -715,3 +715,86 @@ async fn environment_values_survive_restart_without_entering_journal_or_ipc() {
     drop(client);
     daemon.stop().await;
 }
+
+#[tokio::test]
+async fn deleted_chats_leave_listings_refuse_binding_and_can_be_restored() {
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start().await;
+    let kept = session(&execute(&mut client, &fixture.create(None)).await);
+    let chat = session(&execute(&mut client, &fixture.create(None)).await);
+    let archive = CommandRequest::new(Command::ArchiveSession {
+        session_id: chat.id,
+        expected_revision: chat.metadata_revision,
+    });
+    let deleted = session(&execute(&mut client, &archive).await);
+    assert!(deleted.archived);
+    // Retrying the same command ID replays the receipt.
+    assert_eq!(session(&execute(&mut client, &archive).await), deleted);
+
+    let page = |archived: bool| {
+        if archived {
+            ClientAction::ListArchivedSessions {
+                before: None,
+                limit: 10,
+            }
+        } else {
+            ClientAction::ListSessionPage {
+                before: None,
+                limit: 10,
+            }
+        }
+    };
+    let ids = |result: ServerResult| match result {
+        ServerResult::Sessions(sessions) => sessions
+            .into_iter()
+            .map(|session| session.id)
+            .collect::<Vec<_>>(),
+        other => panic!("expected sessions, got {other:?}"),
+    };
+    assert_eq!(ids(ask(&mut client, page(false)).await), vec![kept.id]);
+    assert_eq!(ids(ask(&mut client, page(true)).await), vec![chat.id]);
+
+    let error = bounded(client.request(ClientAction::BindSession {
+        session_id: chat.id,
+    }))
+    .await
+    .unwrap_err();
+    let RuntimeError::Remote(error) = error else {
+        panic!("expected a protocol error, got {error:?}");
+    };
+    assert_eq!(error.code, ErrorCode::NotFound);
+    assert_eq!(
+        error.message,
+        format!(
+            "This chat was deleted. Restore it with quip session unarchive {}.",
+            chat.id
+        )
+    );
+    conflict(
+        &mut client,
+        CommandRequest::new(Command::RenameSession {
+            session_id: chat.id,
+            expected_revision: deleted.metadata_revision,
+            name: "renamed".into(),
+        }),
+    )
+    .await;
+
+    let restored = session(
+        &execute(
+            &mut client,
+            &CommandRequest::new(Command::UnarchiveSession {
+                session_id: chat.id,
+                expected_revision: deleted.metadata_revision,
+            }),
+        )
+        .await,
+    );
+    assert!(!restored.archived);
+    assert!(ids(ask(&mut client, page(true)).await).is_empty());
+    assert!(matches!(
+        ask(&mut client, ClientAction::BindSession { session_id: chat.id }).await,
+        ServerResult::BoundSession { session, ephemeral: false } if session.id == chat.id
+    ));
+    daemon.stop().await;
+}

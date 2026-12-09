@@ -122,6 +122,14 @@ fn apply_with_waiting(
             )?;
             Ok(CommandResult::Session(session))
         }
+        Command::ArchiveSession {
+            session_id,
+            expected_revision,
+        } => archive::archive(c, *session_id, *expected_revision, now),
+        Command::UnarchiveSession {
+            session_id,
+            expected_revision,
+        } => archive::unarchive(c, *session_id, *expected_revision, now),
         Command::AppendNode {
             session_id,
             branch_id,

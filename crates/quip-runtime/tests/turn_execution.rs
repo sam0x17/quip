@@ -874,3 +874,108 @@ async fn truncated_response_preserves_partial_text_and_never_dispatches_tool() {
     drop(client);
     daemon.stop().await;
 }
+
+#[tokio::test]
+async fn deleting_a_chat_waits_for_its_turn_and_requires_an_ephemeral_binding() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let turn = command(
+        ask(
+            &mut client,
+            ClientAction::StartTurn(Box::new(prompt(&session, 0))),
+        )
+        .await,
+    );
+    let run = receipt_run(&turn);
+    let (mut stream, _) = request(&listener).await;
+    let ServerResult::Session(current) = ask(
+        &mut client,
+        ClientAction::GetSession {
+            session_id: session.id,
+        },
+    )
+    .await
+    else {
+        panic!("expected session");
+    };
+    let archive = CommandRequest::new(Command::ArchiveSession {
+        session_id: session.id,
+        expected_revision: current.metadata_revision,
+    });
+    let error = bounded(client.request(ClientAction::Execute(Box::new(archive.clone()))))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            RuntimeError::Remote(ProtocolError { code: ErrorCode::Busy, message })
+                if message.contains("still working")
+        ),
+        "{error:?}"
+    );
+    reply(
+        &mut stream,
+        &(delta(json!({"content":"Done."}), json!("stop")) + "data: [DONE]\n\n"),
+    )
+    .await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    // The executor releases its in-memory claim shortly after the final write.
+    let deleted = bounded(async {
+        loop {
+            match client
+                .request(ClientAction::Execute(Box::new(archive.clone())))
+                .await
+            {
+                Ok(result) => break command(result),
+                Err(RuntimeError::Remote(ProtocolError {
+                    code: ErrorCode::Busy,
+                    ..
+                })) => sleep(Duration::from_millis(5)).await,
+                Err(error) => panic!("unexpected delete failure: {error:?}"),
+            }
+        }
+    })
+    .await;
+    let CommandResult::Session(deleted) = deleted.result else {
+        panic!("expected the deleted chat");
+    };
+    assert!(deleted.archived);
+
+    let mut owner = Client::connect(&fixture.paths).await.unwrap();
+    let receipt = command(ask(&mut owner, fixture.ephemeral_create()).await);
+    let CommandResult::Session(ephemeral) = receipt.result else {
+        panic!("expected session");
+    };
+    let delete_ephemeral = || {
+        ClientAction::Execute(Box::new(CommandRequest::new(Command::ArchiveSession {
+            session_id: ephemeral.id,
+            expected_revision: 0,
+        })))
+    };
+    let error = bounded(client.request(delete_ephemeral()))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            RuntimeError::Remote(ProtocolError { code: ErrorCode::InvalidRequest, message })
+                if message.contains("bind the ephemeral session")
+        ),
+        "{error:?}"
+    );
+    let CommandResult::Session(gone) = command(ask(&mut owner, delete_ephemeral()).await).result
+    else {
+        panic!("expected the deleted ephemeral chat");
+    };
+    assert!(gone.archived);
+    assert!(
+        matches!(ask(&mut client, ClientAction::ListEphemeral).await, ServerResult::Sessions(rows) if rows.is_empty())
+    );
+    drop(owner);
+    daemon.stop().await;
+}

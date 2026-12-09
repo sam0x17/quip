@@ -542,6 +542,26 @@ pub(super) fn cancel_children(
     goal: Option<GoalId>,
     now: TimestampMs,
 ) -> Result<()> {
+    cancel_family(connection, parent, goal, "ancestor cancelled", now)
+}
+
+/// Cancel every unfinished agent below a chat that is being deleted.
+pub(super) fn cancel_descendants(
+    connection: &Connection,
+    parent: SessionId,
+    reason: &str,
+    now: TimestampMs,
+) -> Result<()> {
+    cancel_family(connection, Some(parent), None, reason, now)
+}
+
+fn cancel_family(
+    connection: &Connection,
+    parent: Option<AgentId>,
+    goal: Option<GoalId>,
+    reason: &str,
+    now: TimestampMs,
+) -> Result<()> {
     if !schema_available(connection)? {
         return Ok(());
     }
@@ -558,7 +578,7 @@ pub(super) fn cancel_children(
         }
         for mut agent in agents {
             agent.state = AgentState::Cancelled;
-            agent.reason = Some("ancestor cancelled".into());
+            agent.reason = Some(reason.into());
             put_agent(connection, &mut agent, now)?;
         }
     }

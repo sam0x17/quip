@@ -5,6 +5,7 @@
 //! Callers publish wake notifications only after `execute` returns successfully.
 
 mod agents;
+mod archive;
 mod blobs;
 mod branch_summary;
 mod chat_models;

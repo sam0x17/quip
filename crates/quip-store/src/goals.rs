@@ -807,6 +807,35 @@ fn schema_available(c: &Connection) -> Result<bool> {
     Ok(schema::version(c)? >= schema::GOAL_SCHEMA_VERSION)
 }
 
+pub(super) fn available(c: &Connection) -> Result<bool> {
+    schema_available(c)
+}
+
+/// Deletion cancels goals through the runtime controller first, because only
+/// the controller can write the cancelled goal state.
+pub(super) fn require_no_unfinished_goals(c: &Connection, session_id: SessionId) -> Result<()> {
+    if !schema_available(c)? {
+        return Ok(());
+    }
+    let (attempt, unfinished) = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM goal_heads WHERE session_id = ?1 AND attempt_run_id IS NOT NULL),
+                EXISTS(SELECT 1 FROM goal_heads WHERE session_id = ?1 AND slot != 'history')",
+        [session_id.to_string()],
+        |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
+    )?;
+    if attempt {
+        return Err(StoreError::Busy(
+            "This chat's goal turn is still finishing. Try again in a moment.".into(),
+        ));
+    }
+    if unfinished {
+        return Err(StoreError::Conflict(
+            "Cancel this chat's goals before deleting it.".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn parent_goal(c: &Connection, id: GoalId) -> Result<GoalRecord> {
     get_goal(c, id)
 }

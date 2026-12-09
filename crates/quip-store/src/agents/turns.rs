@@ -75,7 +75,9 @@ impl Store {
                        AND json_extract(m.record, '$.mail.kind') IN ('question','redirect','result')
              )
              SELECT json_quote(id) FROM candidates
-             WHERE id > ?1 ORDER BY id LIMIT ?2",
+             WHERE id > ?1
+               AND NOT EXISTS(SELECT 1 FROM sessions s WHERE s.id = candidates.id AND s.archived = 1)
+             ORDER BY id LIMIT ?2",
             params![after.map(|id| id.to_string()).unwrap_or_default(), limit],
         )
     }
@@ -142,6 +144,17 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+}
+
+/// A run cancelled by chat deletion needs no controller settlement.
+pub(crate) fn settle_cancelled(c: &Connection, id: RunId) -> Result<()> {
+    if schema_available(c)? {
+        c.execute(
+            "UPDATE agent_turns SET settled = 1 WHERE run_id = ?1",
+            [id.to_string()],
+        )?;
+    }
+    Ok(())
 }
 
 fn recorded_turn(c: &Connection, id: RunId) -> Result<Option<AgentTurnClaim>> {
