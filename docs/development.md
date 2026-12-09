@@ -778,7 +778,8 @@ the last assistant reply on the active branch, including its full stored text.
 default is No: only `y` or `Y` deletes. Enter, `n`, Esc, a single Ctrl-C, a
 paste, and any other key cancel. Ctrl-C twice still detaches. In the resume
 picker, Ctrl-D (or Ctrl-Backspace with an empty search) asks the same question
-for the selected row. The picker refuses the attached chat, delegated agent
+for the selected row in the header, with the keys on the row below so a long
+name cannot hide them. The picker refuses the attached chat, delegated agent
 rows, and rows that are still working. A picker delete removes the row and
 keeps the search text, scope, and nearest selection. After `/delete`, Quip
 returns to the picker and shows `Deleted chat NAME.` If another client deletes

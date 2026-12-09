@@ -1,12 +1,13 @@
 //! `/delete` and the resume picker's Ctrl+D share one rule: deletion archives
 //! a chat, and only an unmodified `y` confirms. Every other key cancels.
 
-use super::{Action, App};
+use super::{Action, App, render::truncate};
 use crate::{palette::role, transcript::safe_text};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use quip_types::{RunState, Session};
 use ratatui::text::{Line, Span};
 use tokio::sync::mpsc;
+use unicode_width::UnicodeWidthStr;
 
 pub(super) const WORKING: &str =
     "This chat is still working. Press Esc to stop it, then delete it.";
@@ -220,16 +221,32 @@ impl App {
         lines
     }
 
-    /// The picker's one-line confirmation for the row awaiting deletion.
-    pub(super) fn picker_delete_hint(session: &Session, ephemeral: bool) -> String {
-        let label = chat_label(session);
-        if ephemeral {
-            format!(
-                "Discard ephemeral chat {label}? It cannot be restored. y delete · any other key cancels"
-            )
+    /// The picker's confirmation for the row awaiting deletion. Pi shows its
+    /// keys and no name; Quip names the chat, so only the name shortens to
+    /// fit, and the keys keep their own row.
+    pub(super) fn picker_delete_hint(
+        session: &Session,
+        ephemeral: bool,
+        width: usize,
+    ) -> [Line<'static>; 2] {
+        let (before, after) = if ephemeral {
+            ("Discard ephemeral chat ", "? It cannot be restored.")
         } else {
-            format!("Delete chat {label}? y delete · any other key cancels")
-        }
+            ("Delete chat ", "?")
+        };
+        let room = width.saturating_sub(before.width() + after.width());
+        let label = truncate(&chat_label(session), room.max(1), "…");
+        let question = truncate(&format!("{before}{label}{after}"), width, "…");
+        let (key, text) = (role("dim"), role("muted"));
+        [
+            Line::styled(question, role("error")),
+            Line::from(vec![
+                Span::styled("y", key),
+                Span::styled(" delete · ", text),
+                Span::styled("any other key", key),
+                Span::styled(" cancels", text),
+            ]),
+        ]
     }
 }
 

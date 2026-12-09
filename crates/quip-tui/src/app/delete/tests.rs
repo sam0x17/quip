@@ -534,8 +534,9 @@ fn picker_ctrl_d_confirms_with_y_and_cancels_on_any_other_key() {
         app.key(ctrl_d, &tx);
         assert!(app.picker_delete.is_some());
         let text = screen(&mut app, 100, 30);
+        assert!(text.contains("Delete chat Old plans?\n"), "{text}");
         assert!(
-            text.contains("Delete chat Old plans? y delete · any other key cancels"),
+            text.contains("\ny delete · any other key cancels"),
             "{text}"
         );
         assert!(!app.key(cancel, &tx));
@@ -685,11 +686,25 @@ fn an_ephemeral_picker_row_warns_that_it_cannot_be_restored() {
     app.key(key(KeyCode::Char('d'), KeyModifiers::CONTROL), &tx);
     let text = screen(&mut app, 120, 30);
     assert!(
-        text.contains(
-            "Discard ephemeral chat Scratch? It cannot be restored. y delete · any other key cancels"
-        ),
+        text.contains("Discard ephemeral chat Scratch? It cannot be restored.\n"),
         "{text}"
     );
+    assert!(
+        text.contains("\ny delete · any other key cancels"),
+        "{text}"
+    );
+    // A long name shortens; the warning and the keys stay whole.
+    let mut long = scratch.clone();
+    long.name = "Refactor the session transfer importer and its staging cleanup paths".into();
+    let [question, keys] = App::picker_delete_hint(&long, true, 80);
+    let question: String = question.spans.iter().map(|span| &*span.content).collect();
+    assert_eq!(
+        question,
+        "Discard ephemeral chat Refactor the session transfer im…? It cannot be restored."
+    );
+    assert_eq!(question.chars().count(), 80);
+    let keys: String = keys.spans.iter().map(|span| &*span.content).collect();
+    assert_eq!(keys, "y delete · any other key cancels");
     app.key(key(KeyCode::Char('y'), KeyModifiers::NONE), &tx);
     let Action::Delete { session, ephemeral } = rx.try_recv().unwrap() else {
         panic!("expected a delete request");
