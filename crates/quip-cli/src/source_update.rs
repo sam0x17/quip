@@ -7,6 +7,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, File},
     io::{self, Read, Write},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
     time::Duration,
@@ -74,6 +75,9 @@ impl Installation {
         }
         let config = config.canonicalize()?;
         let metadata = fs::symlink_metadata(launcher)?;
+        if !metadata.is_symlink() && !metadata.is_file() {
+            return Ok(None);
+        }
         let launcher_digest = sha256(launcher)?;
         let revision = if metadata.is_symlink() {
             let expected = config
@@ -91,10 +95,8 @@ impl Installation {
                 Err(error) => return Err(error),
             };
             validate_revision(recorded.trim())?.to_owned()
-        } else if metadata.is_file() {
-            installed_revision.to_owned()
         } else {
-            return Ok(None);
+            installed_revision.to_owned()
         };
         Ok(Some(Self {
             config,
@@ -241,7 +243,15 @@ fn validate_revision(value: &str) -> io::Result<&str> {
 }
 
 fn sha256(path: &Path) -> io::Result<String> {
-    let mut file = File::open(path)?;
+    let mut file = File::options()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other(
+            "the Quip executable is not a regular file",
+        ));
+    }
     let mut hash = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -312,7 +322,11 @@ async fn run(mut command: Command, step: &str, timeout: Option<Duration>) -> io:
     };
     group.0 = None;
     if !status.success() {
-        let diagnostic = String::from_utf8_lossy(&stderr);
+        let diagnostic: String = String::from_utf8_lossy(&stderr)
+            .chars()
+            .filter(|c| !c.is_control() || *c == '\n')
+            .take(2048)
+            .collect();
         return Err(io::Error::other(format!(
             "{step} failed ({status}): {}",
             diagnostic.trim()
