@@ -1,6 +1,6 @@
 # Linux inference feasibility
 
-The RTX 4090 profile is available through `quip setup --linux-candidate`. Hardware inference qualification is pending. The uncensored Q3_K_M weights and F16 projector have been downloaded and verified off-host. Early RTX 4090 runs measured long-prompt recall and agent cases; the [managed candidate](#managed-candidate) section gives the results.
+The RTX 4090 profile is available through `quip setup --linux-candidate`. On December 9, 2026, both Q3_K_M variants were qualified on the RTX 4090 up to a 184,320-token context, with every layer resident on the GPU. Agent, vision, reasoning, long-context and idle-release checks passed at that context. Q4_K_M would not fit on the GPU. Quip cannot yet detect when llama.cpp moves tensors to the CPU, so the runtime catalog entry stays unqualified. The [RTX 4090 qualification](#rtx-4090-qualification) section gives the results.
 
 Use **llama.cpp as the first qualification candidate** on the shared RTX 4090 host. It has dedicated support for the exact Qwen4 architecture, matching-source GGUF families for both configured variants, and lazy loading of the large PLE embedding table. vLLM remains a possible alternative, but its current official NVIDIA recipe does not establish a 24 GiB configuration. This is a candidate choice, not release-backend selection.
 
@@ -40,18 +40,18 @@ The upstream CUDA 12.8.1 build produced a Linux x86_64 server at the evaluated r
 
 Under Linux x86_64 emulation on the Mac, the server listed its flags and reported zero available GPU devices. In a container limited to half a CPU and 384 MiB RAM, it started with an empty model directory and returned HTTP 200 with `{"status":"ok"}` from `/health`. The container used the two application layers and GNU OpenMP from Debian. The next hardware test can use the upstream binary without compiling CUDA on the shared machine.
 
-The CUDA backend dynamically links the NVIDIA driver, CUDA runtime, cuBLAS, cuBLASLt and NCCL. The qualification host exposes the driver through the system linker. NVIDIA's signed Ubuntu package index lists the CUDA runtime, cuBLAS and NCCL versions used by the upstream build. All three packages matched their published SHA-256 digests on download. With those packages extracted into a private directory, the Linux linker resolved every dependency of the server and CUDA backend except the host driver, `libcuda.so.1`. The shared machine already provides that library. GPU initialization, model loading and inference remain untested.
+The CUDA backend dynamically links the NVIDIA driver, CUDA runtime, cuBLAS, cuBLASLt and NCCL. The qualification host exposes the driver through the system linker. NVIDIA's signed Ubuntu package index lists the CUDA runtime, cuBLAS and NCCL versions used by the upstream build. All three packages matched their published SHA-256 digests on download. With those packages extracted into a private directory, the Linux linker resolved every dependency of the server and CUDA backend except the host driver, `libcuda.so.1`. The shared machine already provides that library. On the RTX 4090, setup's private copy of these libraries initialized the GPU, loaded both Q3_K_M variants and served inference. The [RTX 4090 qualification](#rtx-4090-qualification) has the measurements.
 
 ### Candidate artifacts
 
-Use the paired Bartowski families for the first comparison so both variants have the same named quantization choices and F16 projectors. Exact filenames, immutable revisions, lengths, and Hugging Face LFS SHA-256 values are in [the evidence manifest](../fixtures/backends/linux-candidates.json). A complete off-host download of the uncensored Q3_K_M and F16 pair matched both pinned SHA-256 values. The standard variant still needs the same check.
+Use the paired Bartowski families for the first comparison so both variants have the same named quantization choices and F16 projectors. Exact filenames, immutable revisions, lengths, and Hugging Face LFS SHA-256 values are in [the evidence manifest](../fixtures/backends/linux-candidates.json). A complete off-host download of the uncensored Q3_K_M and F16 pair matched both pinned SHA-256 values. On the qualification host, setup verified both variants' Q3_K_M and F16 files against the same manifest.
 
 | Variant | Repository revision | Q3_K_M disk bytes | Q4_K_M disk bytes | F16 projector bytes |
 | --- | --- | ---: | ---: | ---: |
 | Standard | `bartowski/Qwen4-35B-A3B-GGUF` at `beca70cfdea28322e3ed11e224848936fb0ccfc6` | 29,715,747,104 | 37,308,182,816 | 899,283,168 |
 | Uncensored | `bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF` at `e5f9144f581c49e996fcd679039991ca77d894e1` | 29,715,747,712 | 37,308,183,424 | 899,283,680 |
 
-Both cards identify Apache-2.0. Q3_K_M is the initial headroom candidate; Q4_K_M is the quality candidate to compare if measured admission allows it. Neither is a selected default, and no context size or throughput is qualified. Keep MTP disabled, use one inference slot, and begin with a small bounded context before measuring larger windows.
+Both cards identify Apache-2.0. Setup downloads Q3_K_M, and on the RTX 4090 it fits with every layer on the GPU up to 184,320 context tokens. Q4_K_M was the quality candidate. Its GPU-resident tensors leave too little room on a 24 GiB card, so it was ruled out without being loaded ([Q4_K_M](#q4_k_m)). Keep MTP disabled and use one inference slot.
 
 Publisher-owned alternatives exist: [ggml-org standard](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/tree/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11) and [OpenUncensored GGUF](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF/tree/81a0b3d826fcfb27cdc3a04ee91df94218a451d7). Their different PLE/projector quantization choices and resulting disk sizes must not be treated as equivalent solely because each says Q4_K_M.
 
@@ -63,7 +63,7 @@ The shipped [Qwen4 Jinja template](https://github.com/ggml-org/llama.cpp/blob/aa
 - Tool arguments must be dictionaries; other input representations need normalization.
 - Tool-result ordering is limited for media runs and missing/null IDs. The native encoder orders tool results before collecting media.
 
-The adapter must preserve canonical structured arguments internally, use the backend's expected OpenAI-compatible wire representation, and verify that the server supplies dictionary arguments to its template. Normalize result ordering before media collection where required. Qualification must include literal control-token text inside user/tool content, multiple results returned out of order, image-bearing tool results, missing IDs, and fragmented tool-call JSON. Do not claim native-encoder parity merely because a normal chat completion succeeds. If the required behavior cannot be preserved, keep the Linux release gate open and evaluate another rendering/backend path.
+The adapter must preserve canonical structured arguments internally, use the backend's expected OpenAI-compatible wire representation, and verify that the server supplies dictionary arguments to its template. Normalize result ordering before media collection where required. Qualification must include literal control-token text inside user/tool content, multiple results returned out of order, image-bearing tool results, missing IDs, and fragmented tool-call JSON. Do not claim native-encoder parity merely because a normal chat completion succeeds. If the required behavior cannot be preserved, keep the Linux release gate open and evaluate another rendering/backend path. The RTX 4090 runs measured these cases against the native reference; [RTX 4090 qualification](#rtx-4090-qualification) lists the results.
 
 ## vLLM comparison
 
@@ -101,22 +101,76 @@ Setup checks for x86_64 Linux, at least 60 GiB of visible system RAM, and an RTX
 
 The daemon starts an authenticated loopback router with a single inference slot. The first request loads the model. The profile uses a 32,768-token context, 1,024 output tokens, lazy PLE and a 900-second idle timeout. At dispatch Quip checks the selected GPU for other compute processes and requires at least 16 GiB of available system RAM. Other applications can acquire the GPU after this check.
 
-With the Q3_K_M weights and a 32,768-token context, a 29,991-token prompt passed exact recall of two markers on the RTX 4090. Prefill ran at about 8,800 tokens per second and decoding at about 126. Agent read, code and browser cases passed at 16,384 tokens. The 32,768-token default is therefore a measured lower bound, not a qualified context; the usable ceiling is not established. Quip's system prompt and tool definitions take about 10,000 tokens, so the earlier 8,192-token default blocked every agent turn. Reasoning tokens count against the 1,024-token output limit. Setup keeps a saved `context_tokens = 8192`, because earlier releases wrote the default explicitly and the file cannot show whether the user chose it. It prints how to remove the line instead. Settings now omit capacities equal to the shipped default, so those installs follow later default changes.
+With the Q3_K_M weights and a 32,768-token context, a 29,991-token prompt passed exact recall of two markers on the RTX 4090. The agent read, code and browser cases also passed through Quip, and reasoning and streamed tool-call requests sent directly to the router passed. The default stays at 32,768 tokens. The measured ceiling is 184,320, but it holds only if no other process uses the GPU while the model loads ([RTX 4090 qualification](#rtx-4090-qualification)). Setup kept a saved 184,320 when it upgraded the binary. Quip's system prompt and tool definitions take about 10,000 tokens, so the earlier 8,192-token default blocked every agent turn. Reasoning tokens count against the 1,024-token output limit. Setup keeps a saved `context_tokens = 8192`, because earlier releases wrote the default explicitly and the file cannot show whether the user chose it. It prints how to remove the line instead. Settings now omit capacities equal to the shipped default, so those installs follow later default changes.
 
-llama.cpp's sleep mode frees the weights but leaves the per-model `llama-server` process resident, with its CUDA context, about 454 MiB of VRAM and about 1.1 GB of RSS. The preset therefore disables sleep (`sleep-idle-seconds = -1`), and Quip is the only idle mechanism; the pinned router has no idle unload of its own. Quip's inference leases cover queued, loading and active requests. One idle timeout after the last lease ends, Quip checks that the router reports no processing or deferred requests. It then calls the router's `POST /models/unload` and waits until the router reports the model unloaded, which happens after the child process exits. A request admitted during an unload waits for it to finish, and the router loads the model again on the next request. Zero keeps the model loaded while the router runs. `quip engine status` reports a resident sleeping process as `sleeping_models`, separately from loaded models. All model counts are zero when no model process exists. These behaviors are tested against fake routers; VRAM release on the RTX 4090 has not been measured.
+llama.cpp's sleep mode frees the weights but leaves the per-model `llama-server` process resident, with its CUDA context, about 454 MiB of VRAM and about 1.1 GB of RSS. The preset therefore disables sleep (`sleep-idle-seconds = -1`), and Quip is the only idle mechanism; the pinned router has no idle unload of its own. Quip's inference leases cover queued, loading and active requests. One idle timeout after the last lease ends, Quip checks that the router reports no processing or deferred requests. It then calls the router's `POST /models/unload` and waits until the router reports the model unloaded, which happens after the child process exits. A request admitted during an unload waits for it to finish, and the router loads the model again on the next request. Zero keeps the model loaded while the router runs. `quip engine status` reports a resident sleeping process as `sleeping_models`, separately from loaded models. All model counts are zero when no model process exists. Fake routers test these behaviors. On the RTX 4090, an unload ended the worker process and released its VRAM, and the next request reloaded the model with the same placement.
 
 The compatibility template resolves a tool result only through the ID of a call in the preceding assistant message. The router's `/apply-template` returned HTTP 500 for an assistant tool call with a null ID. Quip does not synthesize IDs. Every call and result it stores carries a validated non-empty ID, and the request builder rejects a missing ID before contacting the server. Pairing results by position could attach a result to the wrong call.
 
-Quip sends the same chat body to the server's native input-token count and streaming completion routes. An x86_64 CPU fixture using the uncensored candidate's embedded template returned the same count through both routes for high, off, low and xhigh reasoning. It used a small model with a different vocabulary. The Qwen4 GGUF still needs real inference, vision, tool-call and native control-token checks.
+Quip sends the same chat body to the server's native input-token count and streaming completion routes. An x86_64 CPU fixture using the uncensored candidate's embedded template returned the same count through both routes for high, off, low and xhigh reasoning. It used a small model with a different vocabulary. On the RTX 4090, both Qwen4 GGUF variants then passed real inference, vision, streamed tool-call and reasoning checks. The native control-token differences are listed below.
+
+## RTX 4090 qualification
+
+On December 9, 2026, a coordinated window on the shared host ran both Q3_K_M variants through `quip setup --linux-candidate` and the managed router. A guard stopped each run if a compute process outside Quip's router appeared; none did. The first pass used Quip `a99f87e`. The second used `ef0ef39`, which adds router-based idle unload, image admission by vision tokens and the 32,768-token default. Both passes used the upstream `b13085` server, with the same launch arguments apart from sleep.
+
+Quip passes no layer count. llama.cpp's fit logic places tensors when the model loads and tries to leave 1,024 MiB of VRAM free (`fit-target`). The router's output goes to `/dev/null`, and `/props`, `/slots` and `/metrics` report no placement, so residency was inferred from three measurements:
+
+- Worker VRAM had to fall on the linear growth fitted from the passing sizes, about 26.9 KiB per context token above 64K.
+- Worker file-backed RSS had to stay below 1 GiB. An offloaded worker kept about 15.7 GiB of the model file resident.
+- nvidia-smi had to report more than 1,024 MiB free.
+
+The GGUF headers put 16,827 MiB of Q3_K_M weights on the GPU for either variant, plus 858 MiB for the F16 projector. The 10,987 MiB PLE table stays lazy on the host, and the token embedding stays on the CPU.
+
+Context ceiling, standard Q3_K_M, one long-prompt recall per size:
+
+| Context tokens | Prompt tokens | Prefill tok/s | Worker VRAM (MiB) | Free VRAM (MiB) | Placement |
+| ---: | ---: | ---: | ---: | ---: | --- |
+| 65,536 | 59,968 | 8,443 | 19,830 | 4,236 | GPU |
+| 131,072 | 124,974 | 7,982 | 21,544 | 2,522 | GPU |
+| 163,840 | 156,989 | 7,629 | 22,406 | 1,660 | GPU |
+| 180,224 | 172,985 | 7,483 | 22,836 | 1,230 | GPU |
+| **184,320** | 176,991 | 7,451 | 22,944 | 1,122 | GPU; the ceiling |
+| 188,416 | 180,990 | 7,395 | 23,052 | 1,014 | GPU, but under 1 GiB free |
+| 196,608 | 189,988 | 6,693 | 23,090 | 976 | Tensors moved to the CPU |
+| 262,144 | 249,990 | 4,643 | 23,100 | 966 | Tensors moved to the CPU; decoding 38% slower than at 32,768 |
+
+Every size returned both markers exactly, including the two that loaded with tensors on the CPU. The uncensored variant has the same tensor layout. At 184,320 it used the same 22,944 to 22,966 MiB and stayed on the GPU with both builds. Decoding 256 tokens at 184,320 ran at 128 to 136 tokens per second at a 30K-token depth and 111 to 112 at 177K.
+
+Checks at 184,320 with `ef0ef39`:
+
+- On the uncensored variant, the read, code (four held-out tests), browser (Lightpanda) and image cases passed through Quip. High and off reasoning and a streamed tool call with its result replayed passed when sent directly to the router. The code case passed 6 of 6 times with this build and 8 of 9 across both builds. In the failure the model searched the whole filesystem with `find /` instead of its working directory, the tool ran until it was terminated, and the run ended blocked.
+- Image questions through Quip passed on both variants, with about 10,160 input tokens. `a99f87e` counted image bytes as tokens during admission, so this case was not run with it. A randomized two-image question sent directly to the router was answered correctly on both variants and with both builds.
+- A 176,993-token prompt returned both markers exactly, with prefill at about 7,500 tokens per second.
+- Rendering matched the native reference for text-only results with explicit IDs, results with no IDs and both media orderings. Three cases differ, as the template's comment predicts:
+  - Literal control-token text in user or tool content became one control token where the native encoder produces three ordinary tokens.
+  - A result that names its call only through an `id` field keeps input order where the native encoder reorders it.
+  - A null tool ID gets HTTP 500 from `/apply-template`.
+
+  Both variants and both builds gave identical results.
+- Ctrl-C on a print client paused the run, leaving it resumable. This was tested right after the turn was accepted and while its request was active. An independent run then completed on the same router, and no request remained active.
+- With a 60-second idle timeout, Quip unloaded the model through the router. The worker process exited, VRAM use fell to 12 MiB with no compute process, every `quip engine status` count was zero and the router reported the model unloaded. The next request reloaded it from the page cache in 2.5 seconds. A full Quip read turn, including the reload, took 4.3 seconds. Placement was unchanged after reload. With `a99f87e`, llama.cpp's sleep left the worker as a compute process holding 454 MiB, and waking took 14.2 seconds.
+- Setup on the new build reused the verified weights in 3 to 6 seconds without hashing them again. It kept the saved 184,320-token context and restarted the service on the new binary. `quip doctor` reported lingering on.
+
+A cold load reads about 18 GB. On the shared host, each cold load of the uncensored weights grew swap use by 1.4 to 5.0 GiB, and available memory never fell below 37 GiB. Warm loads took 2 to 10 seconds without swapping.
+
+### Q4_K_M
+
+Q4_K_M was not loaded. Its GGUF headers put 21,626 MiB of tensors on the GPU, or 22,483 MiB with the F16 projector; the uncensored file is the same size. Apart from weights and projector, the Q3_K_M worker used about 672 MiB at an 8K context and about 895 MiB at 16K. That overhead does not depend on the quantization, so a Q4_K_M worker would need about 23,155 MiB at 8K and 23,380 MiB at 16K. Keeping 1,024 MiB free leaves room for about 23,042 MiB. At any context that holds Quip's 10,000-token agent prompt, llama.cpp would move expert tensors to the CPU. Q4_K_M would need a 32 GiB card, a smaller projector, or accepted CPU offload.
+
+### Open findings
+
+- CPU offload is silent. 188,416 tokens stayed on the GPU and 196,608 did not. So if another process holds a few hundred MiB when the model loads, llama.cpp will place some tensors of a 184,320-token configuration on the CPU. The request would still succeed, and Quip would not report the offload. Quip checks for other compute processes only at dispatch. It cannot see memory taken between that check and the load, or graphics allocations.
+- The default stays at 32,768 tokens. No capacity receipt records the measured ceiling, so `quip doctor` still describes the configured limit as not measured on this host.
+- The idle controller counts only Quip's inference leases. The qualification's reload requests went directly to the router, so the unload delay after a Quip turn has been tested only against fake routers.
+- After `quip engine stop`, automatic loading stays inhibited through `quip setup`, which still prints "Quip is ready". `quip doctor` does not report the inhibition.
 
 ## Remaining milestone-0 gates
 
-1. Wait for an idle or explicitly coordinated GPU window. Recheck training activity and reserve/document CPU, system RAM, VRAM, disk, and download headroom. The observation above supplies no resource lease.
-2. Stage the verified upstream server with its CUDA 12 and NCCL 2 dependencies in a task-owned environment. Verify the backend can load the host driver. If a source build is needed, reuse the existing pinned SM89 build directory with bounded compiler concurrency.
-3. Transfer the verified uncensored files into a private location on the qualification host. Run the local model verifier there. Qualify the standard variant in a separate run.
-4. Start a task-owned loopback server, MTP off, one inference slot, lazy PLE enabled, and a small context. Measure resident VRAM, host RSS/page-cache behavior, disk traffic, startup and reload, then raise context only when the measured resource contract permits it.
-5. Exercise reasoning controls, streaming text/tool calls, a full tool-result round trip, the rendering edge cases above, and image comprehension. HTTP 200 or parser unit tests alone do not pass this gate.
-6. Compare Q3_K_M and Q4_K_M on the same coding/tool fixtures when capacity permits. Choose the best measured quality/performance profile, with a pinned effective context and output limit. Keep both variants and the Mac's current profile.
-7. Record cancellation, memory/admission failures, idle unload/reload, and cleanup of only task-owned resources. Exercise Lightpanda with the managed service on the host. Mark the runtime catalog entry qualified only after these results exist.
+The December 9 runs covered staging the server, verifying both variants on the host, resource measurements, reasoning, tool, rendering and image checks, cancellation, idle unload and reload, and Lightpanda with the managed service. What remains:
+
+1. Make tensor placement visible. Capture the llama.cpp load log, compare worker VRAM after load with the expected size, or set an explicit layer count so a load that does not fit fails. Refuse or report a degraded load.
+2. Decide the shipped context: record a capacity receipt from a hardware probe, or keep 32,768 and document raising it to the measured 184,320 on an otherwise idle GPU.
+3. Measure the idle unload delay after a real Quip turn. Report engine inhibition in setup and `quip doctor`.
+4. Mark the runtime catalog entry qualified only after these results exist. Q4_K_M stays out of scope for 24 GiB cards.
 
 Until then, portable runtime work and Mac integration may proceed, but the complete release cannot claim managed Linux inference is ready.
