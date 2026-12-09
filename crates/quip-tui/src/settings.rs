@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 pub struct Draft {
     pub model_alias: Option<String>,
     pub lightpanda: Option<bool>,
+    pub auto_update: bool,
     pub managed_omlx: Option<ManagedOmlxDraft>,
     pub system_prompt: String,
     pub appearance: quip_types::Appearance,

@@ -362,7 +362,17 @@ fn merge_settings(current: &SettingsSnapshot, mut settings: Settings) -> Setting
     let before = parse_document(&current.settings.to_toml()?)?;
     let after = parse_document(&settings.to_toml()?)?;
     let mut document = parse_document(&current.toml)?;
-    merge_changes(document.as_item_mut(), before.as_item(), after.as_item());
+    let mut removed_comments = String::new();
+    merge_changes(
+        document.as_item_mut(),
+        before.as_item(),
+        after.as_item(),
+        &mut removed_comments,
+    );
+    if !removed_comments.is_empty() {
+        removed_comments.push_str(document.trailing().as_str().unwrap_or_default());
+        document.set_trailing(removed_comments);
+    }
     Ok(document.to_string())
 }
 
@@ -420,7 +430,7 @@ fn next_revision(revision: u64) -> SettingsResult<u64> {
         .ok_or(SettingsError::Invalid("settings revision is exhausted"))
 }
 
-fn merge_changes(existing: &mut Item, before: &Item, after: &Item) {
+fn merge_changes(existing: &mut Item, before: &Item, after: &Item, removed_comments: &mut String) {
     if same_values(before, after) {
         return;
     }
@@ -431,12 +441,30 @@ fn merge_changes(existing: &mut Item, before: &Item, after: &Item) {
     ) {
         for (name, _) in before.iter() {
             if !after.contains_key(name) {
+                // Returning a scalar to its default can omit its key. Keep any
+                // user comments attached to that entry in the document.
+                if let Some((key, value)) = existing.get_key_value(name)
+                    && let Some(value) = value.as_value()
+                {
+                    for comment in [key.leaf_decor().prefix(), value.decor().suffix()]
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|raw| raw.as_str())
+                        .map(str::trim)
+                        .filter(|text| text.starts_with('#'))
+                    {
+                        removed_comments.push_str(comment);
+                        removed_comments.push('\n');
+                    }
+                }
                 existing.remove(name);
             }
         }
         for (name, after_value) in after.iter() {
             match (existing.get_mut(name), before.get(name)) {
-                (Some(existing), Some(before)) => merge_changes(existing, before, after_value),
+                (Some(existing), Some(before)) => {
+                    merge_changes(existing, before, after_value, removed_comments);
+                }
                 (Some(existing), None) => replace_item(existing, after_value.clone()),
                 (None, Some(before)) if same_values(before, after_value) => {}
                 _ => {
