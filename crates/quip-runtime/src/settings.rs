@@ -46,6 +46,11 @@ pub enum SettingsError {
     UnsupportedVersion(u32),
     #[error("invalid settings: {0}")]
     Invalid(&'static str),
+    /// A key name, never a value. A newer build may have written it.
+    #[error(
+        "invalid settings: `{0}` is not a setting this build knows; remove it or use the Quip build that added it"
+    )]
+    UnknownSetting(String),
     #[error("model credential: {0}")]
     Credential(&'static str),
     #[error("managed llama.cpp: {0}")]
@@ -120,6 +125,18 @@ impl Default for Settings {
 
 fn appearance_is_default(appearance: &Appearance) -> bool {
     *appearance == Appearance::default()
+}
+
+/// The key named by a deserializer's unknown-field message. Other messages can
+/// quote values, which may be secrets, so only a plain key name is returned.
+fn unknown_setting(message: &str) -> Option<String> {
+    let name = message.strip_prefix("unknown field `")?.split('`').next()?;
+    (!name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')))
+    .then(|| name.to_owned())
 }
 
 fn enabled_by_default() -> bool {
@@ -513,8 +530,13 @@ impl Settings {
         if version != SETTINGS_SCHEMA_VERSION {
             return Err(SettingsError::UnsupportedVersion(version));
         }
-        let settings: Self = toml_edit::de::from_str(document)
-            .map_err(|_| SettingsError::Invalid("unknown fields or invalid field types"))?;
+        let settings: Self = toml_edit::de::from_str(document).map_err(|error| {
+            unknown_setting(error.message())
+                .map(SettingsError::UnknownSetting)
+                .unwrap_or(SettingsError::Invalid(
+                    "unknown fields or invalid field types",
+                ))
+        })?;
         settings.validate()?;
         Ok(settings)
     }

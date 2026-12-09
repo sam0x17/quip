@@ -202,6 +202,11 @@ their `quip daemon` counterparts. Stop and restart refuse while work is active.
 Use `--force` to record a pause and wait for owned work to wind down. Restart
 preserves those paused runs for explicit resume. `quip daemon rollback` restores
 the previous registration after stop, or removes it after a first install.
+The settings file keeps schema 1 while new tables are added to it, and a build
+refuses a file with a table it does not know. Before rolling back to a build
+without native extensions, remove every `[extensions.NAME]` table, even a
+disabled one, or that build's daemon will not start. Builds from this one on
+name the unknown table in the error.
 
 `quip engine stop` stops the managed inference backend while the daemon stays
 running. The stop inhibits automatic loading across daemon restarts.
@@ -296,6 +301,9 @@ command = "/absolute/path/to/quip-hello-extension"
 args = []
 timeout_seconds = 60
 ```
+
+Builds from before native extensions refuse a settings file with an
+`[extensions]` table; remove it before rolling back to one.
 
 Definitions start disabled. `quip extension list` prints them, `quip extension
 enable hello` turns one on, and `quip extension disable hello` turns it off.

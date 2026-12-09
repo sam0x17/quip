@@ -559,6 +559,26 @@ fn parsing_errors_do_not_disclose_the_input_document() {
     }
 }
 
+/// A table written by a newer build is named, so a rollback says what to remove.
+/// Key names that could be anything else stay unnamed.
+#[test]
+fn unknown_settings_are_named_only_by_a_plain_key() {
+    let base = Settings::default().to_toml().unwrap();
+    let error = Settings::from_toml(&format!(
+        "{base}\n[future_table.hello]\ncommand = \"/bin/echo\"\n"
+    ))
+    .unwrap_err();
+    assert!(
+        matches!(&error, SettingsError::UnknownSetting(name) if name == "future_table"),
+        "{error}"
+    );
+    assert!(error.to_string().contains("`future_table`"), "{error}");
+    let secret = "sk-private";
+    let error = Settings::from_toml(&format!("{base}\n\"{secret} token\" = 1\n")).unwrap_err();
+    assert!(matches!(error, SettingsError::Invalid(_)), "{error}");
+    assert!(!error.to_string().contains(secret));
+}
+
 #[test]
 fn unsafe_directory_permissions_are_rejected_without_chmod() {
     let fixture = Fixture::new();
