@@ -73,7 +73,18 @@ fn staged_preset_is_private_and_does_not_map_download_paths_into_ini() {
         Err(LlamaError::PreviousEngineAlive)
     ));
     drop(command);
-    assert!(engine_lease(state).is_ok());
+    // A parallel test may fork while the staged descriptor is open. Such a
+    // child can retain the lease until it execs and closes inherited FDs.
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        match engine_lease(state) {
+            Ok(_) => break,
+            Err(LlamaError::PreviousEngineAlive) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("could not reacquire the staged engine lease: {error}"),
+        }
+    }
 }
 
 #[test]
