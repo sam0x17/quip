@@ -1,0 +1,96 @@
+use clap::Subcommand;
+use quip_runtime::{Client, RuntimePaths, SettingsError, SettingsStore};
+use quip_types::{ClientAction, ServerResult};
+use serde_json::{Value, json};
+use std::time::Duration;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+#[derive(Subcommand)]
+pub(crate) enum ExtensionAction {
+    /// List configured extension names, commands, and enabled settings.
+    List,
+    /// Show how many chats run a process, the latest manifest, and the latest error.
+    Status {
+        /// Show one configured extension.
+        name: Option<String>,
+    },
+    /// Enable a configured extension.
+    Enable { name: String },
+    /// Disable a configured extension. Running processes stop at the next check.
+    Disable { name: String },
+}
+
+pub(crate) async fn run(paths: RuntimePaths, action: ExtensionAction) -> Result<()> {
+    let output = match action {
+        ExtensionAction::List => list(&SettingsStore::open(&paths.config)?)?,
+        ExtensionAction::Status { name } => status(&paths, name.as_deref()).await?,
+        ExtensionAction::Enable { name } => set_enabled(&paths, &name, true)?,
+        ExtensionAction::Disable { name } => set_enabled(&paths, &name, false)?,
+    };
+    println!("{}", serde_json::to_string_pretty(&output)?);
+    Ok(())
+}
+
+fn list(store: &SettingsStore) -> Result<Value> {
+    let entries = match store.load() {
+        Ok(snapshot) => snapshot
+            .settings
+            .extensions
+            .iter()
+            .map(|(name, extension)| {
+                json!({
+                    "name": name,
+                    "enabled": extension.enabled,
+                    "command": extension.command,
+                    "args": extension.args,
+                    "timeout_seconds": extension.timeout_seconds,
+                })
+            })
+            .collect(),
+        Err(SettingsError::Missing) => Vec::new(),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(Value::Array(entries))
+}
+
+async fn status(paths: &RuntimePaths, name: Option<&str>) -> Result<Value> {
+    let response = tokio::time::timeout(Duration::from_secs(5), async {
+        Client::connect(paths)
+            .await?
+            .request(ClientAction::GetExtensionStatus)
+            .await
+    })
+    .await
+    .map_err(|_| "timed out waiting for extension status from the daemon")??;
+    let ServerResult::ExtensionStatuses(extensions) = response else {
+        return Err("daemon returned the wrong extension status response".into());
+    };
+    match name {
+        Some(name) => {
+            let extension = extensions
+                .into_iter()
+                .find(|extension| extension.name == name)
+                .ok_or("unknown extension")?;
+            Ok(serde_json::to_value(extension)?)
+        }
+        None => Ok(serde_json::to_value(extensions)?),
+    }
+}
+
+fn set_enabled(paths: &RuntimePaths, name: &str, enabled: bool) -> Result<Value> {
+    let store = SettingsStore::open(&paths.config)?;
+    let mut snapshot = store.load()?;
+    let extension = snapshot
+        .settings
+        .extensions
+        .get_mut(name)
+        .ok_or("unknown extension")?;
+    let stamp = if extension.enabled == enabled {
+        snapshot.stamp
+    } else {
+        extension.enabled = enabled;
+        store.update(&snapshot.stamp, snapshot.settings)?.stamp
+    };
+    Ok(json!({"name": name, "enabled": enabled, "settings_revision": stamp.revision}))
+}
