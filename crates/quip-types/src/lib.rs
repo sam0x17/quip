@@ -4,6 +4,7 @@
 //! the private environment store may cross the journal/client boundary.
 
 mod agent;
+mod chat_models;
 mod command;
 mod goal;
 mod ids;
@@ -14,6 +15,7 @@ mod message;
 mod protocol;
 
 pub use agent::*;
+pub use chat_models::*;
 pub use command::*;
 pub use goal::*;
 pub use ids::*;

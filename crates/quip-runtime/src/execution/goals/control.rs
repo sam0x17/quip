@@ -6,6 +6,7 @@ pub(super) fn apply(
     store: &mut Store,
     blobs: &BlobStore,
     request: &GoalRequest,
+    engine_available: bool,
 ) -> StoreResult<(GoalOperationOutcome, Option<RunLease>)> {
     let mut cancellation = None;
     let now = crate::now_ms();
@@ -92,7 +93,9 @@ pub(super) fn apply(
                     if matches!(operation, GoalCommand::Cancel) && goal.attempt().is_none() {
                         retire_idle_run(tx, &record)?;
                     }
-                    mutate(
+                    let release_engine_wait =
+                        engine_available && matches!(operation, GoalCommand::Reopen);
+                    let record = mutate(
                         tx,
                         blobs,
                         &record,
@@ -101,6 +104,9 @@ pub(super) fn apply(
                         operation,
                         now,
                     )?;
+                    if release_engine_wait {
+                        release_engine_waiters(tx, blobs, record, &mut goal, now)?;
+                    }
                     promote(tx, session.id, now)?;
                 }
             }

@@ -64,6 +64,10 @@ impl App {
             self.status = "Opening chat; your draft is preserved.".into();
             return false;
         }
+        if self.models.modal.is_some() {
+            self.model_key(key, actions);
+            return false;
+        }
         if let Some(modal) = &mut self.settings {
             match modal.key(key) {
                 super::settings::Effect::Stay => {}
@@ -186,6 +190,23 @@ impl App {
         let menu_was_open = self.input.menu.open();
         match key.code {
             KeyCode::Esc => self.pause(actions),
+            KeyCode::BackTab if !control && !alt => {
+                self.request_chat_model(actions, super::models::Request::CycleThinking);
+            }
+            KeyCode::Tab if shift && !control && !alt => {
+                self.request_chat_model(actions, super::models::Request::CycleThinking);
+            }
+            KeyCode::Char('l') if control && !alt => {
+                self.request_chat_model(actions, super::models::Request::Model(String::new()));
+            }
+            KeyCode::Char(ch @ ('p' | 'P')) if control && !alt => {
+                self.request_chat_model(
+                    actions,
+                    super::models::Request::CycleModel {
+                        backwards: shift || ch == 'P',
+                    },
+                );
+            }
             KeyCode::Char('x') if control && !alt => {
                 self.copy_last_assistant(actions);
             }

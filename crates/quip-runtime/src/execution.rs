@@ -2,6 +2,7 @@
 
 mod agents;
 mod branch_summary;
+mod chat_models;
 pub(crate) mod goals;
 pub use agents::AgentSettings;
 pub(crate) use branch_summary::SummaryHistory;
@@ -44,6 +45,8 @@ pub struct ExecutionConfig {
     pub skill_limits: DiscoveryLimits,
     pub lightpanda: Option<LightpandaConfig>,
     pub(crate) managed_inference: Option<crate::engine::omlx::ManagedInference>,
+    pub(crate) engine_routes: Option<Arc<crate::engine::EngineRoutes>>,
+    pub(crate) chat_models: Arc<[ChatModel]>,
     pub agents: AgentSettings,
 }
 
@@ -105,6 +108,8 @@ impl ExecutionConfig {
         output_tokens: u32,
     ) -> Result<Self> {
         profile.max_output_tokens = output_tokens;
+        let model =
+            chat_models::chat_model(&profile.model, "OpenAI-compatible", profile.qwen_reasoning);
         let provider = OpenAiProvider::new(endpoint, profile, StreamLimits::default())
             .map_err(|error| RuntimeError::State(error.to_string()))?;
         let policy = CompactionPolicy::for_capacity(context_tokens, u64::from(output_tokens))
@@ -126,6 +131,8 @@ impl ExecutionConfig {
             skill_limits: DiscoveryLimits { max_index_bytes: 64 * 1024, ..DiscoveryLimits::default() },
             lightpanda: None,
             managed_inference: None,
+            engine_routes: None,
+            chat_models: Arc::from([model]),
             agents: AgentSettings::default(),
         })
     }
@@ -240,6 +247,13 @@ impl Supervisor {
             branch_summaries: branch_summary::BranchSummaries::default(),
             previews: LivePreviews::default(),
         })
+    }
+
+    fn engine_available(&self) -> bool {
+        self.config
+            .engine_routes
+            .as_ref()
+            .is_none_or(|routes| routes.is_available())
     }
 
     pub fn has_tasks(&self) -> bool {
@@ -374,6 +388,13 @@ impl Supervisor {
                 .status()
                 .map(ServerResult::McpStatuses)
                 .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string())),
+            ClientAction::GetChatModels { session_id } => {
+                self.chat_models(session_id, None, control.ephemeral).await
+            }
+            ClientAction::SetChatModels(update) => {
+                self.chat_models(update.session_id, Some(update), control.ephemeral)
+                    .await
+            }
             ClientAction::StartTurn(request) => {
                 self.start(*request, false, control.ephemeral).await
             }
@@ -630,24 +651,7 @@ impl Supervisor {
         } else {
             None
         };
-        let (provider, admission, inference_gate, slot_assignment) =
-            match &self.config.managed_inference {
-                Some(managed) => {
-                    let route = managed.route(run.session_id);
-                    (
-                        route.provider,
-                        route.permit,
-                        Some(route.gate),
-                        Some(route.assignment),
-                    )
-                }
-                None => (
-                    self.config.provider.clone(),
-                    self.admission.clone(),
-                    None,
-                    None,
-                ),
-            };
+        let provider = self.config.provider.clone();
         let directory = tool_context.cwd.clone();
         let shared_writer = child.as_ref().is_some_and(|child| {
             matches!(child.workspace, AgentWorkspace::Shared)
@@ -686,8 +690,10 @@ impl Supervisor {
             provider,
             tools: self.tools.clone(),
             blobs: blobs.clone(),
-            admission,
-            inference_gate,
+            admission: self.admission.clone(),
+            inference_gate: None,
+            inference_router: Some(Arc::new(self.chat_inference(journal))),
+            private: ephemeral.is_some(),
             tool_context,
             policy: self.config.policy,
             request_options: self.config.request_options.clone(),
@@ -709,7 +715,6 @@ impl Supervisor {
         let cancellation = Cancellation::new();
         let token = cancellation.clone();
         let task = self.tasks.spawn(async move {
-            let _slot_assignment = slot_assignment;
             let result = async {
                 let discovery =
                     crate::preparation::readonly(preparation_admission, &token, move |cancelled| {

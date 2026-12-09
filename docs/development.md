@@ -148,10 +148,22 @@ configuration for an external endpoint. `quip doctor --json` emits the same
 report for scripts. Failed checks exit with status 1. Notices such as a fresh
 configuration or a stopped daemon exit with status 0 when all other checks pass.
 
-`daemon stop` and `daemon restart` refuse while work is active. Use `--force`
-to record a pause and wait for owned work to wind down. Restart preserves those
-paused runs for explicit resume. `daemon rollback` restores the previous
-registration after stop, or removes the registration after a first install.
+`quip start`, `quip stop`, and `quip restart` use the same service controls as
+their `quip daemon` counterparts. Stop and restart refuse while work is active.
+Use `--force` to record a pause and wait for owned work to wind down. Restart
+preserves those paused runs for explicit resume. `quip daemon rollback` restores
+the previous registration after stop, or removes it after a first install.
+
+`quip engine stop` stops the managed inference backend while the daemon stays
+running. The stop inhibits automatic loading across daemon restarts.
+`quip engine start` clears the inhibitor and starts the backend. Engine stop
+and restart refuse while inference requests are active or queued, or while a
+model is loading. Pass `--force` to interrupt Quip's inference for the operation.
+
+`quip engine status` reports the inference backend, automatic loading status,
+and available activity. External endpoints support inspection through this
+command. `quip daemon status` reports the service registration and lifecycle.
+`quip status` reports the daemon and its durable event cursor.
 
 On a development installation, `quip update --from-binary PATH --sha256 DIGEST
 --wait` stages an approved build and applies it when the service is idle. It

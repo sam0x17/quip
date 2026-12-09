@@ -156,6 +156,21 @@ impl App {
                 cursor: Some((view.cursor.0 + 2, 5)),
             };
         }
+        if let Some((body, cursor)) = self.model_rows(width, height) {
+            let border = role("border");
+            let mut dock = vec![Line::raw(""), rule(width, border)];
+            dock.extend(
+                body.into_iter()
+                    .map(|line| clip_line(line, usize::from(width))),
+            );
+            dock.push(rule(width, border));
+            dock.extend(self.footer(width));
+            return Surface {
+                document,
+                dock,
+                cursor: Some((cursor.0, cursor.1.saturating_add(2))),
+            };
+        }
         if let Some(modal) = &self.settings {
             let border = role("border");
             let (body, cursor) = modal.rows(
@@ -282,6 +297,7 @@ impl App {
     fn logo_in_view(&self, width: u16, first_visible: usize) -> bool {
         self.screen == Screen::Chat
             && self.settings.is_none()
+            && self.models.modal.is_none()
             && self.tree.is_none()
             && self.rename_dialog.is_none()
             && width >= 7
@@ -374,7 +390,7 @@ impl App {
                 ));
             }
         }
-        let (context, auto) = self.profile.as_ref().map_or((0, false), |profile| {
+        let (context, auto) = self.effective_profile().map_or((0, false), |profile| {
             (profile.context_tokens, profile.automatic_compaction)
         });
         let used = latest.map_or(0, |usage| prompt_tokens(usage) + usage.output);
@@ -390,10 +406,12 @@ impl App {
         };
         parts.push(context_stat);
 
-        let model = self
-            .profile
-            .as_ref()
+        let mut model = self
+            .effective_profile()
             .map(|profile| {
+                if !self.models.reasoning_visible() {
+                    return profile.model.clone();
+                }
                 let thinking = if profile.thinking == "off" {
                     "thinking off"
                 } else {
@@ -404,6 +422,16 @@ impl App {
             .or_else(|| self.model.clone())
             .unwrap_or_else(|| "no-model".into());
 
+        let stats = parts.join(" ");
+        if self.models.multiple_providers()
+            && let Some(provider) = self.models.provider()
+        {
+            let qualified = format!("({provider}) {model}");
+            if safe_text(&qualified).width() + stats.width() + 2 <= width {
+                model = qualified;
+            }
+        }
+
         let location = if self.input.close_hint_until.is_some() {
             Line::styled(
                 truncate("Press Ctrl+C again to close", width, "..."),
@@ -412,16 +440,12 @@ impl App {
         } else {
             Line::styled(truncate(&safe_text(&cwd), width, "..."), role("dim"))
         };
-        [
-            location,
-            footer_stats(parts.join(" "), &safe_text(&model), width),
-        ]
+        [location, footer_stats(stats, &safe_text(&model), width)]
     }
 
     fn border_style(&self) -> Style {
         editor_border(
-            self.profile
-                .as_ref()
+            self.effective_profile()
                 .map_or("off", |profile| &profile.thinking),
         )
     }

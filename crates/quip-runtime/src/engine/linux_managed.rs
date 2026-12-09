@@ -12,7 +12,10 @@ use crate::{
         filesystem::Directory,
     },
 };
-use quip_models::catalog::{CatalogEntry, catalog_entry, linux_model_files};
+use quip_models::{
+    EndpointConfig,
+    catalog::{CatalogEntry, catalog_entry, linux_model_files},
+};
 use std::path::PathBuf;
 
 pub struct ManagedLlamaPlan {
@@ -74,7 +77,7 @@ impl ManagedLlamaPlan {
     }
 
     pub(crate) async fn start(
-        self,
+        &self,
         paths: &RuntimePaths,
     ) -> RuntimeResult<(ExecutionConfig, LlamaEngine)> {
         if paths.state != self.state_dir || paths.config != self.config_dir {
@@ -102,21 +105,27 @@ impl ManagedLlamaPlan {
         })
         .await
         .map_err(super::state_error)?;
-        let mut config = ExecutionConfig::llama_with_endpoint(
-            engine.endpoint_config().map_err(super::state_error)?,
-            self.catalog.id,
-            self.exec_helper,
-            u64::from(self.managed.context_tokens),
-            self.managed.output_tokens,
-        )?;
+        let mut config = self.execution(engine.endpoint_config().map_err(super::state_error)?)?;
         config.managed_inference = Some(ManagedInference::single(
             config.provider.clone(),
             engine.gate(),
         ));
+        Ok((config, engine))
+    }
+
+    pub(crate) fn execution(&self, endpoint: EndpointConfig) -> RuntimeResult<ExecutionConfig> {
+        let mut config = ExecutionConfig::llama_with_endpoint(
+            endpoint,
+            self.catalog.id,
+            self.exec_helper.clone(),
+            u64::from(self.managed.context_tokens),
+            self.managed.output_tokens,
+        )?;
+        config.configure_chat_models("llama.cpp", [self.catalog.id]);
         config.max_active_runs = self.managed.max_active_runs;
         self.settings
             .apply_execution_preferences(&mut config, self.managed.replay_thinking);
-        Ok((config, engine))
+        Ok(config)
     }
 }
 

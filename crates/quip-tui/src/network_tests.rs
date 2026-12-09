@@ -47,6 +47,7 @@ fn worker(paths: RuntimePaths) -> Worker {
         goal_card: None,
         agent_card: None,
         goal_refresh: None,
+        chat_model_state: None,
         preview: None,
         input_queue: None,
         pending: None,
@@ -705,15 +706,24 @@ async fn initial_template_with_files_survives_reconnect_and_rejected_expansion()
             drop(stream);
             let (stream, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(stream);
-            for step in 0..6 {
+            for step in 0..7 {
                 let request = read_request(&mut stream).await;
                 let result = match (&request.action, step) {
                     (ClientAction::BindSession { .. }, 0) => ServerResult::BoundSession { session: session.clone(), ephemeral: false },
                     (ClientAction::GetBranch { .. }, 1) => ServerResult::Branch(branch.clone()),
                     (ClientAction::ReadBranch { .. }, 2) => ServerResult::Nodes(Vec::new()),
                     (ClientAction::GetActiveRun { .. }, 3) => ServerResult::ActiveRun(None),
-                    (ClientAction::GetSessionResources { .. }, 4) => ServerResult::SessionResources(Default::default()),
-                    (ClientAction::GetQueuedInputs { .. }, 5) => ServerResult::QueuedInputs(Vec::new()),
+                    (ClientAction::GetChatModels { session_id }, 4) if *session_id == id => ServerResult::ChatModels(ChatModelState {
+                        session_id: id,
+                        preferences: ChatModelPreferences::default(),
+                        models: Vec::new(),
+                        display: DisplayProfile {
+                            model: "fixture".into(), thinking: "off".into(), context_tokens: 4_096,
+                            automatic_compaction: false,
+                        },
+                    }),
+                    (ClientAction::GetSessionResources { .. }, 5) => ServerResult::SessionResources(Default::default()),
+                    (ClientAction::GetQueuedInputs { .. }, 6) => ServerResult::QueuedInputs(Vec::new()),
                     _ => panic!("unexpected attach request {request:?}"),
                 };
                 reply(&mut stream, &request, result).await;

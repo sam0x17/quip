@@ -211,6 +211,12 @@ impl OpenAiProvider {
         self
     }
 
+    /// Use another model advertised by the same endpoint and provider profile.
+    pub fn for_model(mut self, model: &str) -> Self {
+        self.profile.model = model.to_owned();
+        self
+    }
+
     pub fn profile(&self) -> &ProviderProfile {
         &self.profile
     }

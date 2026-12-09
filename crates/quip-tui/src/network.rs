@@ -29,6 +29,8 @@ pub(crate) enum Action {
     Picker,
     CheckEphemeral,
     ReloadResources(SessionId),
+    ReadChatModels(SessionId),
+    SetChatModels(ChatModelUpdate),
     ReadTree {
         session_id: SessionId,
         after: Option<NodeId>,
@@ -135,6 +137,12 @@ pub(crate) enum Update {
         reloaded: bool,
     },
     ActiveEphemeral(Vec<SessionId>),
+    ChatModels {
+        session_id: SessionId,
+        state: Option<Box<ChatModelState>>,
+        change: Option<ChatModelChange>,
+        error: Option<String>,
+    },
     GoalCard {
         session_id: SessionId,
         goal: Option<GoalCard>,
@@ -306,6 +314,7 @@ pub(crate) async fn work(
         goal_card: None,
         agent_card: None,
         goal_refresh: None,
+        chat_model_state: None,
         preview: None,
         input_queue: None,
         pending: None,
@@ -373,6 +382,7 @@ struct Worker {
     goal_card: Option<GoalCard>,
     agent_card: Option<AgentCard>,
     goal_refresh: Option<Instant>,
+    chat_model_state: Option<Box<ChatModelState>>,
     preview: Option<PreviewCursor>,
     input_queue: Option<(BranchId, Vec<QueuedInputPreview>)>,
     pending: Option<Pending>,
@@ -427,6 +437,56 @@ impl Worker {
             self.client = None;
         }
         result
+    }
+
+    async fn chat_models(
+        &mut self,
+        session_id: SessionId,
+        change: Option<ChatModelUpdate>,
+        quiet: bool,
+    ) {
+        let result = match change.as_ref() {
+            Some(update) => self.ask(ClientAction::SetChatModels(update.clone())).await,
+            None => self.ask(ClientAction::GetChatModels { session_id }).await,
+        };
+        let (state, error) = match result {
+            Ok(ServerResult::ChatModels(state)) if state.session_id == session_id => {
+                (Some(Box::new(state)), None)
+            }
+            result => {
+                let message = match result {
+                    Err(error) => error.to_string(),
+                    Ok(_) => "Unexpected chat model response.".into(),
+                };
+                // A competing client may have changed the revision, or the
+                // response may have been lost after the write. Read the
+                // current state instead of replaying a possibly applied edit.
+                let state = if change.is_some() {
+                    match self.ask(ClientAction::GetChatModels { session_id }).await {
+                        Ok(ServerResult::ChatModels(state)) if state.session_id == session_id => {
+                            Some(Box::new(state))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                (state, Some(message))
+            }
+        };
+        if quiet && (state.is_none() || state == self.chat_model_state) {
+            return;
+        }
+        if state.is_some() {
+            self.chat_model_state = state.clone();
+        }
+        self.emit(Update::ChatModels {
+            session_id,
+            state,
+            change: change.map(|update| update.change),
+            error,
+        })
+        .await;
     }
 
     async fn resources(&mut self, session_id: SessionId, reloaded: bool) {
@@ -533,6 +593,35 @@ impl Worker {
         if let Action::CancelSummary(id) = action {
             return self.cancel_summary(id).await;
         }
+        let model_session = match &action {
+            Action::ReadChatModels(session_id) => Some(*session_id),
+            Action::SetChatModels(update) => Some(update.session_id),
+            _ => None,
+        };
+        if let Some(session_id) = model_session {
+            let change = match action {
+                Action::SetChatModels(update) => Some(update),
+                _ => None,
+            };
+            if self
+                .attached
+                .as_ref()
+                .is_some_and(|session| session.id == session_id)
+                && self.pending.is_none()
+                && self.pending_attach.is_none()
+            {
+                self.chat_models(session_id, change, false).await;
+            } else {
+                self.emit(Update::ChatModels {
+                    session_id,
+                    state: None,
+                    change: change.map(|update| update.change),
+                    error: Some("Wait for the current chat command to finish.".into()),
+                })
+                .await;
+            }
+            return Ok(());
+        }
         if self.pending.is_some() || self.pending_attach.is_some() || self.summary.is_some() {
             let draft = match action {
                 Action::CheckEphemeral => return Ok(()),
@@ -561,6 +650,9 @@ impl Worker {
             }
             Action::Attach(id) => self.attach(id).await?,
             Action::Picker => self.picker().await?,
+            Action::ReadChatModels(_) | Action::SetChatModels(_) => {
+                unreachable!("handled before action admission")
+            }
             Action::ReloadResources(id) => {
                 if self
                     .attached
@@ -1148,6 +1240,8 @@ impl Worker {
             run: self.run.clone(),
         })
         .await;
+        self.chat_model_state = None;
+        self.chat_models(id, None, false).await;
         self.resources(id, false).await;
         self.input_queue = None;
         self.refresh_input_queue(session.id, session.active_branch)
@@ -1292,6 +1386,9 @@ impl Worker {
         if self.goal_refresh.is_some_and(|at| Instant::now() >= at) {
             self.refresh_goal_card(session.id).await;
             self.refresh_agent_card(&session).await;
+            if self.chat_model_state.is_some() {
+                self.chat_models(session.id, None, true).await;
+            }
         }
         Ok(())
     }

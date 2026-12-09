@@ -7,6 +7,7 @@
 mod agents;
 mod blobs;
 mod branch_summary;
+mod chat_models;
 mod commands;
 mod compact;
 mod ephemeral;
