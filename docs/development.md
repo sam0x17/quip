@@ -565,8 +565,9 @@ path. If the file records a directory that does not exist on this machine,
 Quip asks "Session cwd does not exist: DIR" and offers Pi's "Fork into CWD (new
 session ID, original kept)" or Cancel. Pi also offers "Continue", which keeps
 the original session ID. Quip has no equivalent, because every import creates
-a new chat. The daemon holds the verified file while the prompt is open and
-discards it on Cancel. `quip session import` does not prompt.
+a new chat. The daemon holds the verified file while the prompt is open, for
+up to an hour, and discards it on Cancel. `quip session import` does not
+prompt.
 
 The HTML page is one file with no scripts or remote resources. Like Pi's
 export, it has a sidebar tree of every entry, drawn with Pi's connectors and

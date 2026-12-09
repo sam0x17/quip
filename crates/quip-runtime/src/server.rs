@@ -454,7 +454,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
     let mut transfer = Transfer::default();
     let mut stream = BufReader::new(stream);
     loop {
-        let frame = tokio::time::timeout(Duration::from_secs(60), framing::read_frame(&mut stream))
+        let frame = tokio::time::timeout(transfer.idle_timeout(), framing::read_frame(&mut stream))
             .await
             .map_err(|_| RuntimeError::State("idle local client timed out".into()))??;
         let Some(frame) = frame else {

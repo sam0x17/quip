@@ -34,6 +34,11 @@ type Reply<T> = std::result::Result<T, ProtocolError>;
 
 const MAX_PI_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const STAGED_SUFFIX: &str = ".transfer";
+/// How long the daemon waits for a client's next frame.
+const IDLE_CLIENT: std::time::Duration = std::time::Duration::from_secs(60);
+/// A client holding a verified import may be waiting for its user to choose a
+/// directory, as Pi asks when the recorded one is missing.
+const IDLE_STAGED_IMPORT: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 /// Create the private staging directory and discard files a crash left behind.
 pub(crate) fn prepare_staging(state: &Path) -> std::io::Result<PathBuf> {
@@ -241,6 +246,16 @@ fn valid_cwd(cwd: &str) -> bool {
 }
 
 impl Transfer {
+    /// How long the connection that owns this transfer may stay silent.
+    pub(crate) fn idle_timeout(&self) -> std::time::Duration {
+        match &self.0 {
+            Some(Staged::Import {
+                verified: Some(_), ..
+            }) => IDLE_STAGED_IMPORT,
+            _ => IDLE_CLIENT,
+        }
+    }
+
     pub(crate) async fn handle(
         &mut self,
         services: &TransferServices,
@@ -752,4 +767,37 @@ pub fn render_session_file(input: &Path, output: &Path) -> crate::Result<crate::
         bytes: summary.bytes,
         sha256: summary.sha256,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_verified_import_waits_longer_for_its_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = Arc::new(StagedFile::create(directory.path()).unwrap());
+        let mut transfer = Transfer::default();
+        assert_eq!(transfer.idle_timeout(), IDLE_CLIENT);
+        transfer.0 = Some(Staged::Import {
+            file: file.clone(),
+            expected: 2,
+            received: 1,
+            verified: None,
+        });
+        assert_eq!(transfer.idle_timeout(), IDLE_CLIENT);
+        transfer.0 = Some(Staged::Import {
+            file: file.clone(),
+            expected: 2,
+            received: 2,
+            verified: Some(Verified {
+                format: SessionImportFormat::Quip,
+                sha256: "0".repeat(64),
+                native: None,
+            }),
+        });
+        assert_eq!(transfer.idle_timeout(), IDLE_STAGED_IMPORT);
+        transfer.0 = Some(Staged::Export { file, length: 2 });
+        assert_eq!(transfer.idle_timeout(), IDLE_CLIENT);
+    }
 }
