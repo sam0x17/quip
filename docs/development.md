@@ -620,7 +620,10 @@ the journal. The import then repeats every check while it writes, inside one
 transaction, and refuses bytes that differ from the inspected file. A damaged,
 truncated or edited file therefore creates no chat. Quip records the SHA-256
 of each imported file. Importing the same bytes again returns the first chat
-without rebinding it. Change the file and you get a separate chat.
+without rebinding it. Change the file and you get a separate chat. If that
+first chat was deleted, the import returns it still deleted: `quip session
+import` reports `"archived": true`, and `/import` shows the restore command.
+A deleted chat can still be exported.
 
 The checksum detects accidental damage, such as a truncated download or a
 corrupted copy. It is not a signature: anyone who edits a file can recompute
@@ -774,8 +777,9 @@ Paused, blocked, and interrupted runs are cancelled in the same transaction:
 the run epoch advances and started tools become `outcome_unknown`, so they are
 never replayed. Unfinished agents and goals are cancelled and journaled. An
 archived chat leaves the picker and `quip session list`, rejects new commands,
-and cannot be attached until it is restored. Restoring brings back the chats
-but not the cancelled work.
+and cannot be attached until it is restored. It also starts no extension
+processes; one that was already open exits after its idle timeout. Restoring
+brings back the chats but not the cancelled work.
 
 ```sh
 quip session list --archived      # Deleted root chats, most recent first
