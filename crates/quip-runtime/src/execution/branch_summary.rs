@@ -334,9 +334,7 @@ impl Supervisor {
         let options = self.config.request_options.clone();
         let mut policy = self.config.policy;
         policy.replay_thinking = options.replay_thinking;
-        let routes = self.config.engine_routes.clone();
-        let external = self.config.provider.clone();
-        let external_permit = self.admission.clone();
+        let inference = self.chat_inference(&journal);
         let cancellation = Cancellation::new();
         let token = cancellation.clone();
         let candidate = request.clone();
@@ -350,21 +348,13 @@ impl Supervisor {
                 SummarySource::Unchanged(result) => return Ok(result),
                 source => source,
             };
-            let managed = match routes {
-                Some(routes) => Some(tokio::select! {
-                    biased;
-                    _ = token.cancelled() => return Err(summary_cancelled()),
-                    route = routes.route(session, None, private) => route.ok_or_else(engine_disabled)?,
-                }),
-                None => None,
+            let route = tokio::select! {
+                biased;
+                _ = token.cancelled() => return Err(summary_cancelled()),
+                route = inference.route(session, None, private) => route.map_err(store_error)?.ok_or_else(engine_disabled)?,
             };
-            let (provider, permit, gate, revoked, _assignment) = match managed {
-                Some(route) => (route.provider, route.permit, Some(route.gate), route.revoked, Some(route.assignment)),
-                None => {
-                    let provider = if private { external.without_cache_store() } else { external };
-                    (provider, external_permit, None, Cancellation::new(), None)
-                }
-            };
+            let (provider, permit, gate, revoked, _assignment) =
+                (route.provider, route.permit, route.gate, route.revoked, route.assignment);
             let _engine = gate.as_ref().map(|gate| gate.acquire()).transpose().map_err(|message| {
                 if revoked.is_cancelled() { engine_disabled() } else { protocol(ErrorCode::Busy, message) }
             })?;

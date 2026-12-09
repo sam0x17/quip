@@ -254,7 +254,9 @@ pub enum ClientAction {
     Status,
     GetMcpStatus,
     GetDisplayProfile,
-    GetChatModels { session_id: SessionId },
+    GetChatModels {
+        session_id: SessionId,
+    },
     SetChatModels(ChatModelUpdate),
     GetSessionCard {
         session_id: SessionId,

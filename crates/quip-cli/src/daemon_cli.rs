@@ -195,6 +195,7 @@ fn merge(settings: &Settings, options: DaemonRun) -> Result<Settings> {
         external.tokenizer_endpoint = Some(endpoint);
     }
     if let Some(model) = options.model {
+        external.additional_models.retain(|id| id != &model);
         external.model = model;
     }
     if let Some(context) = options.context_tokens {

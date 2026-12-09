@@ -325,7 +325,7 @@ async fn serve_inner(
                     }
                 },
                 Some(control) = controls.recv(), if supervisor.is_some() => {
-                    let may_drain = matches!(control.action, ClientAction::CancelTurn(_) | ClientAction::GetMcpStatus)
+                    let may_drain = matches!(control.action, ClientAction::CancelTurn(_) | ClientAction::GetMcpStatus | ClientAction::GetChatModels { .. })
                         || matches!(&control.action, ClientAction::BranchSummary(action)
                             if !matches!(action.as_ref(), BranchSummaryAction::Start(_)))
                         || matches!(&control.action, ClientAction::Compact(action)
@@ -452,6 +452,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 | ClientAction::GoalCommand(_)
                 | ClientAction::AgentCommand(_)
                 | ClientAction::StoreTextBlob { .. }
+                | ClientAction::SetChatModels(_)
         ) || matches!(&request.action, ClientAction::BranchSummary(action)
             if matches!(action.as_ref(), BranchSummaryAction::Start(_)))
             || matches!(&request.action, ClientAction::Compact(action)
@@ -654,6 +655,8 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     | ClientAction::CancelTurn(_)
                     | ClientAction::GoalCommand(_)
                     | ClientAction::GetMcpStatus
+                    | ClientAction::GetChatModels { .. }
+                    | ClientAction::SetChatModels(_)
                     | ClientAction::AgentCommand(_)
             ) || (control.is_some()
                 && matches!(
@@ -742,6 +745,8 @@ fn mutation_session(action: &ClientAction) -> Option<SessionId> {
             | Command::NavigateTree { session_id, .. } => Some(*session_id),
             _ => None,
         },
+        ClientAction::GetChatModels { session_id } => Some(*session_id),
+        ClientAction::SetChatModels(request) => Some(request.session_id),
         ClientAction::GoalCommand(request) => Some(request.session_id),
         ClientAction::AgentCommand(request) => Some(request.session_id),
         ClientAction::BranchSummary(action) => match action.as_ref() {
@@ -854,6 +859,8 @@ fn dispatch(
         | ClientAction::ResumeTurn(_)
         | ClientAction::CancelTurn(_)
         | ClientAction::GetMcpStatus
+        | ClientAction::GetChatModels { .. }
+        | ClientAction::SetChatModels(_)
         | ClientAction::GoalCommand(_)
         | ClientAction::AgentCommand(_) => {
             return Err(quip_store::StoreError::Invalid(

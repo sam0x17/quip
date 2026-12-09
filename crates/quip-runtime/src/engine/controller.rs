@@ -7,14 +7,12 @@ use crate::{
     ExecutionConfig, Result, RuntimeError, RuntimePaths, execution::protocol,
     settings::filesystem::Directory,
 };
-use quip_agent::executor::{InferenceRoute, InferenceRouter};
+use quip_agent::executor::InferenceRoute;
 use quip_models::EndpointConfig;
 use quip_tools::native::Cancellation;
 use quip_types::*;
 use std::{
     collections::BTreeSet,
-    future::Future,
-    pin::Pin,
     sync::{Arc, Mutex},
 };
 use tokio::sync::oneshot;
@@ -128,41 +126,41 @@ impl Drop for RunAdmission {
     }
 }
 
-impl InferenceRouter for EngineRoutes {
-    fn route(
+impl EngineRoutes {
+    pub(crate) async fn route_model(
         &self,
         session: SessionId,
         run: Option<RunId>,
         private: bool,
-    ) -> Pin<Box<dyn Future<Output = Option<InferenceRoute>> + Send + '_>> {
-        Box::pin(async move {
-            let _transition = self.transition.lock().await;
-            let routes = self.current.lock().expect("engine routes mutex");
-            let generation = routes.as_ref()?;
-            let route = generation.inference.route(session);
-            let run = run.map(|run| {
-                generation
-                    .runs
-                    .lock()
-                    .expect("engine activity mutex")
-                    .insert(run);
-                RunAdmission {
-                    run,
-                    runs: generation.runs.clone(),
-                }
-            });
-            let provider = if private {
-                route.provider.without_cache_store()
-            } else {
-                route.provider
-            };
-            Some(InferenceRoute {
-                provider,
-                permit: route.permit,
-                gate: route.gate,
-                revoked: generation.revoked.clone(),
-                assignment: Box::new((route.assignment, run)),
-            })
+        model: &str,
+    ) -> Option<InferenceRoute> {
+        let _transition = self.transition.lock().await;
+        let routes = self.current.lock().expect("engine routes mutex");
+        let generation = routes.as_ref()?;
+        let route = generation.inference.route_model(session, model)?;
+        let run = run.map(|run| {
+            generation
+                .runs
+                .lock()
+                .expect("engine activity mutex")
+                .insert(run);
+            RunAdmission {
+                run,
+                runs: generation.runs.clone(),
+            }
+        });
+        let provider = if private {
+            route.provider.without_cache_store()
+        } else {
+            route.provider
+        };
+        Some(InferenceRoute {
+            provider,
+            permit: route.permit,
+            gate: Some(route.gate),
+            reasoning: None,
+            revoked: generation.revoked.clone(),
+            assignment: Box::new((route.assignment, run)),
         })
     }
 }

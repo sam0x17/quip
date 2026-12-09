@@ -271,6 +271,8 @@ pub struct ExternalQwenSettings {
     pub endpoint: String,
     pub tokenizer_endpoint: Option<String>,
     pub model: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub additional_models: Vec<String>,
     pub context_tokens: u64,
     pub output_tokens: u32,
     pub auth: Option<AuthReference>,
@@ -285,6 +287,7 @@ impl Default for ExternalQwenSettings {
             endpoint: "http://127.0.0.1:8000/v1/chat/completions".into(),
             tokenizer_endpoint: None,
             model: "local-qwen4".into(),
+            additional_models: Vec::new(),
             context_tokens: 1_048_576,
             output_tokens: 32_768,
             auth: None,
@@ -552,12 +555,18 @@ impl Settings {
         }
         if let ExecutionSettings::ExternalQwen(external) = &self.execution {
             external.endpoint_config()?;
-            if external.model.is_empty()
-                || external.model.len() > 1024
-                || external.model.chars().any(char::is_control)
+            let mut models = std::collections::HashSet::new();
+            if external.additional_models.len() > 63
+                || external.models().any(|id| {
+                    id.trim() != id
+                        || id.is_empty()
+                        || id.len() > 1024
+                        || id.chars().any(char::is_control)
+                        || !models.insert(id)
+                })
             {
                 return Err(SettingsError::Invalid(
-                    "model name must be nonempty and bounded",
+                    "external model IDs must be unique, nonempty and bounded",
                 ));
             }
             if !(1..=64).contains(&external.inference_slots)
@@ -646,6 +655,7 @@ impl Settings {
             external.output_tokens,
         )
         .map_err(|_| SettingsError::Invalid("execution configuration could not be constructed"))?;
+        config.configure_chat_models("OpenAI-compatible", external.models());
         config.inference_slots = external.inference_slots;
         config.max_active_runs = external.max_active_runs;
         self.apply_execution_preferences(&mut config, external.replay_thinking);
@@ -682,6 +692,11 @@ impl Settings {
 }
 
 impl ExternalQwenSettings {
+    fn models(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.model.as_str())
+            .chain(self.additional_models.iter().map(String::as_str))
+    }
+
     fn endpoint_config(&self) -> SettingsResult<EndpointConfig> {
         let mut endpoint = EndpointConfig::new(&self.endpoint)
             .map_err(|_| SettingsError::Invalid("invalid chat endpoint"))?;

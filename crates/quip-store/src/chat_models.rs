@@ -29,7 +29,14 @@ impl Store {
         schema::activate_chat_models(&tx, self.path.as_deref())?;
         preferences.revision = increment(previous.revision)?;
         write(&tx, id, &preferences)?;
-        emit(&tx, id, Event::ChatModelsChanged, now)?;
+        emit(
+            &tx,
+            id,
+            Event::ChatModelsChanged {
+                preferences: preferences.clone(),
+            },
+            now,
+        )?;
         tx.commit()?;
         Ok(preferences)
     }
@@ -55,7 +62,11 @@ fn load(c: &Connection, id: SessionId) -> Result<ChatModelPreferences> {
             |row| row.get::<_, String>(0),
         )
         .optional()?;
-    Ok(stored.as_deref().map(serde_json::from_str).transpose()?.unwrap_or_default())
+    Ok(stored
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()?
+        .unwrap_or_default())
 }
 
 fn write(c: &Connection, id: SessionId, preferences: &ChatModelPreferences) -> Result<()> {

@@ -106,18 +106,17 @@ pub trait InferenceGate: Send + Sync {
 pub struct InferenceRoute {
     pub provider: OpenAiProvider,
     pub permit: Arc<Semaphore>,
-    pub gate: Arc<dyn InferenceGate>,
+    pub gate: Option<Arc<dyn InferenceGate>>,
+    pub reasoning: Option<ReasoningLevel>,
     pub revoked: Cancellation,
     pub assignment: Box<dyn Send>,
 }
 
+pub type InferenceFuture<'a> =
+    Pin<Box<dyn Future<Output = quip_store::Result<Option<InferenceRoute>>> + Send + 'a>>;
+
 pub trait InferenceRouter: Send + Sync {
-    fn route(
-        &self,
-        session: SessionId,
-        run: Option<RunId>,
-        private: bool,
-    ) -> Pin<Box<dyn Future<Output = Option<InferenceRoute>> + Send + '_>>;
+    fn route(&self, session: SessionId, run: Option<RunId>, private: bool) -> InferenceFuture<'_>;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -388,7 +387,7 @@ impl Executor {
                         return self.pause(lease, "turn cancelled while waiting for the engine").await;
                     }
                     route = router.route(run.session_id, Some(run.id), self.private) => {
-                        match route {
+                        match route? {
                             Some(route) => Some(route),
                             None => return self.block(lease, ENGINE_DISABLED_RUN_REASON).await,
                         }
@@ -405,7 +404,7 @@ impl Executor {
             let gate = route
                 .as_ref()
                 .map_or(self.inference_gate.as_deref(), |route| {
-                    Some(route.gate.as_ref())
+                    route.gate.as_deref()
                 });
             let revoked = route.as_ref().map(|route| &route.revoked);
             let signals = (&cancellation, revoked);
@@ -455,6 +454,9 @@ impl Executor {
                 policy.replay_thinking = self.request_options.replay_thinking;
                 let fixed = fixed_costs(&loaded.projection);
                 let mut options = self.request_options.clone();
+                if let Some(route) = &route {
+                    options.reasoning = route.reasoning;
+                }
                 options.max_output_tokens =
                     Some(u32::try_from(policy.output_tokens).unwrap_or(u32::MAX));
                 let request =

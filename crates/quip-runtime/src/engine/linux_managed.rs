@@ -121,6 +121,7 @@ impl ManagedLlamaPlan {
             u64::from(self.managed.context_tokens),
             self.managed.output_tokens,
         )?;
+        config.configure_chat_models("llama.cpp", [self.catalog.id]);
         config.max_active_runs = self.managed.max_active_runs;
         self.settings
             .apply_execution_preferences(&mut config, self.managed.replay_thinking);

@@ -2,6 +2,7 @@
 
 mod agents;
 mod branch_summary;
+mod chat_models;
 pub(crate) mod goals;
 pub use agents::AgentSettings;
 pub(crate) use branch_summary::SummaryHistory;
@@ -45,6 +46,7 @@ pub struct ExecutionConfig {
     pub lightpanda: Option<LightpandaConfig>,
     pub(crate) managed_inference: Option<crate::engine::omlx::ManagedInference>,
     pub(crate) engine_routes: Option<Arc<crate::engine::EngineRoutes>>,
+    pub(crate) chat_models: Arc<[ChatModel]>,
     pub agents: AgentSettings,
 }
 
@@ -106,6 +108,8 @@ impl ExecutionConfig {
         output_tokens: u32,
     ) -> Result<Self> {
         profile.max_output_tokens = output_tokens;
+        let model =
+            chat_models::chat_model(&profile.model, "OpenAI-compatible", profile.qwen_reasoning);
         let provider = OpenAiProvider::new(endpoint, profile, StreamLimits::default())
             .map_err(|error| RuntimeError::State(error.to_string()))?;
         let policy = CompactionPolicy::for_capacity(context_tokens, u64::from(output_tokens))
@@ -128,6 +132,7 @@ impl ExecutionConfig {
             lightpanda: None,
             managed_inference: None,
             engine_routes: None,
+            chat_models: Arc::from([model]),
             agents: AgentSettings::default(),
         })
     }
@@ -383,6 +388,13 @@ impl Supervisor {
                 .status()
                 .map(ServerResult::McpStatuses)
                 .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string())),
+            ClientAction::GetChatModels { session_id } => {
+                self.chat_models(session_id, None, control.ephemeral).await
+            }
+            ClientAction::SetChatModels(update) => {
+                self.chat_models(update.session_id, Some(update), control.ephemeral)
+                    .await
+            }
             ClientAction::StartTurn(request) => {
                 self.start(*request, false, control.ephemeral).await
             }
@@ -680,11 +692,7 @@ impl Supervisor {
             blobs: blobs.clone(),
             admission: self.admission.clone(),
             inference_gate: None,
-            inference_router: self
-                .config
-                .engine_routes
-                .as_ref()
-                .map(|routes| routes.clone() as Arc<dyn quip_agent::executor::InferenceRouter>),
+            inference_router: Some(Arc::new(self.chat_inference(journal))),
             private: ephemeral.is_some(),
             tool_context,
             policy: self.config.policy,
