@@ -712,7 +712,8 @@ quip session unarchive CHAT_ID    # Restore the chat and its agent chats
 
 Pi's hosted-service commands explain their local replacements instead of
 reporting that they are unavailable. `/share` says that Quip does not host
-shared chats and points to `/copy` until chat export exists. `/bug` asks for `quip doctor` output in a GitHub
+shared chats and points to `/export` for an HTML page or a JSONL file another
+Quip can import. `/bug` asks for `quip doctor` output in a GitHub
 issue. `/login` and `/logout` describe endpoint credentials in
 `[execution.auth]`, since Quip has no provider login. `/changelog` shows the
 installed version and source revision with a link to the commit history.

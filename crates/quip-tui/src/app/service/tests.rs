@@ -25,7 +25,10 @@ fn pi_service_commands_explain_local_replacements() {
     let (tx, _rx) = mpsc::channel(4);
     let mut app = attached();
     for (command, expected) in [
-        ("/share", "Use /copy to copy the last assistant reply."),
+        (
+            "/share",
+            "Use /export to save this chat as a self-contained HTML page",
+        ),
         ("/bug", "https://github.com/sam0x17/quip/issues"),
         ("/login", "there is no provider login"),
         ("/logout", "remove [execution.auth]"),

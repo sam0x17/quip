@@ -2,7 +2,7 @@
 
 use super::App;
 
-pub(super) const SHARE: &str = "Quip does not provide hosted sharing, and chat export is not available yet. Use /copy to copy the last assistant reply.";
+pub(super) const SHARE: &str = "Quip does not provide hosted sharing. Use /export to save this chat as a self-contained HTML page you can send, or /export chat.jsonl for a file another Quip can /import.";
 pub(super) const BUG: &str = "To report a bug, run quip doctor and include its output in an issue at https://github.com/sam0x17/quip/issues.";
 pub(super) const LOGIN: &str = "Quip uses local inference, so there is no provider login. Endpoint credentials come from [execution.auth] in ~/.quip/settings.toml: kind = \"environment\" with a variable name, or kind = \"file\" with a private file path.";
 pub(super) const LOGOUT: &str = "Quip uses local inference, so there is no provider login to remove. To stop sending endpoint credentials, remove [execution.auth] from ~/.quip/settings.toml and restart the daemon.";
