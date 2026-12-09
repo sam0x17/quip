@@ -251,7 +251,7 @@ impl InferenceGate for SlotGate {
 struct Slot {
     provider: OpenAiProvider,
     permit: Arc<Semaphore>,
-    gate: Arc<SlotGate>,
+    gate: Arc<dyn InferenceGate>,
     assigned: Arc<AtomicUsize>,
 }
 
@@ -302,6 +302,15 @@ impl ManagedInference {
             });
         }
         Ok(Self(slots.into()))
+    }
+
+    pub(crate) fn single(provider: OpenAiProvider, gate: Arc<dyn InferenceGate>) -> Self {
+        Self(Arc::from([Slot {
+            provider,
+            permit: Arc::new(Semaphore::new(1)),
+            gate,
+            assigned: Arc::new(AtomicUsize::new(0)),
+        }]))
     }
 
     pub(crate) fn route(&self, session: SessionId) -> ManagedRoute {

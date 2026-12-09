@@ -14,6 +14,16 @@ cargo install --locked --git https://github.com/sam0x17/quip quip-cli && quip se
 
 Setup defaults to the 8-bit abliterated Qwen4 model. The download is about 62 GB. Quip can reuse verified qwen-pi weights at their existing location. The daemon loads the model on demand and unloads it after the configured idle timeout. Run `quip doctor` to check the installation.
 
+## Try the Linux candidate
+
+On x86_64 Linux with a 24 GiB GeForce RTX 4090, driver 570.124.06 or newer, and at least 60 GiB of system RAM visible to Linux, use the development build.
+
+```sh
+cargo install --locked --git https://github.com/sam0x17/quip quip-cli && quip setup --linux-candidate
+```
+
+Setup installs a private llama.cpp CUDA environment and a systemd user service. The default Q3_K_M weights and F16 projector total 30.6 GB. The candidate starts at 8,192 context tokens, 1,024 output tokens and one inference slot. GPU inference, the largest usable context and idle reloading still need real-hardware qualification. [Linux feasibility and measurements](docs/linux-feasibility.md)
+
 ## Chat
 
 ```sh
@@ -30,9 +40,9 @@ Inside a chat, use `/rename`, `/tree`, `/fork`, and `/clone` to manage its histo
 
 Quip compacts context automatically as a chat fills up. In an idle chat, use `/compact` to summarize older messages now. You can tell it what to preserve, for example `/compact keep the failing tests and the attempted fixes`. The original messages and tool results stay in the transcript.
 
-The development daemon also runs on x86_64 Linux with an existing Qwen-compatible endpoint. The macOS migration command supports explicit qwen-pi service cutover and rollback. Managed NVIDIA inference and the remaining Pi interface controls are under development. [Development guide](docs/development.md) · [Implementation progress](docs/progress.md) · [Reviewed plan](docs/implementation-plan.md)
+The development daemon also runs on x86_64 Linux with an existing Qwen-compatible endpoint. The macOS migration command supports explicit qwen-pi service cutover and rollback. Additional Pi interface controls are under development. [Development guide](docs/development.md) · [Implementation progress](docs/progress.md) · [Reviewed plan](docs/implementation-plan.md)
 
-Quip uses oMLX and Lightpanda as external engines. Its pinned oMLX patch fixes a Qwen4 prefill cache leak.
+Quip uses oMLX on Apple Silicon, llama.cpp for the Linux CUDA candidate, and Lightpanda for browsing. Its pinned oMLX patch fixes a Qwen4 prefill cache leak.
 
 MIT licensed. The crate author is [sam0x17](https://github.com/sam0x17).
 

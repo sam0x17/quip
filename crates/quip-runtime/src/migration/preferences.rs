@@ -206,6 +206,10 @@ impl QwenPiPreferences {
         self.qwen.model.as_deref()
     }
 
+    pub fn idle_timeout_seconds(&self) -> Option<u32> {
+        self.qwen.idle_timeout_seconds
+    }
+
     pub fn instances(&self) -> Option<NonZeroU32> {
         self.qwen.instances
     }

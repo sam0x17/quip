@@ -45,6 +45,8 @@ pub enum SettingsError {
     Invalid(&'static str),
     #[error("model credential: {0}")]
     Credential(&'static str),
+    #[error("managed llama.cpp: {0}")]
+    ManagedLlama(String),
     #[error(transparent)]
     ManagedOmlx(#[from] crate::engine::omlx::OmlxError),
     #[error("settings filesystem operation failed: {0}")]
@@ -124,6 +126,60 @@ pub enum ExecutionSettings {
     JournalOnly,
     ExternalQwen(ExternalQwenSettings),
     ManagedOmlx(ManagedOmlxSettings),
+    ManagedLlamaCpp(ManagedLlamaSettings),
+}
+
+/// Candidate Linux CUDA profile. Hardware qualification starts at 8K with one slot.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ManagedLlamaSettings {
+    pub model: String,
+    pub idle_timeout_seconds: u32,
+    pub context_tokens: u32,
+    pub output_tokens: u32,
+    pub max_active_runs: usize,
+    pub replay_thinking: bool,
+}
+
+impl Default for ManagedLlamaSettings {
+    fn default() -> Self {
+        Self {
+            model: default_managed_model(),
+            idle_timeout_seconds: default_idle_timeout(),
+            context_tokens: 8_192,
+            output_tokens: 1_024,
+            max_active_runs: default_active_runs(),
+            replay_thinking: true,
+        }
+    }
+}
+
+impl ManagedLlamaSettings {
+    fn validate(&self) -> SettingsResult<()> {
+        if quip_models::catalog::catalog_entry(&self.model).is_none() {
+            return Err(SettingsError::Invalid("unknown managed Linux model"));
+        }
+        if !(1..=64).contains(&self.max_active_runs) {
+            return Err(SettingsError::Invalid(
+                "active-run limit must be between 1 and 64",
+            ));
+        }
+        if self.context_tokens < 2
+            || self.context_tokens > 1_048_576
+            || self.output_tokens == 0
+            || self.output_tokens >= self.context_tokens
+        {
+            return Err(SettingsError::Invalid(
+                "invalid context or output capacity for the CUDA profile",
+            ));
+        }
+        if self.idle_timeout_seconds > i32::MAX as u32 {
+            return Err(SettingsError::Invalid(
+                "the CUDA idle timeout must fit a nonnegative 32-bit integer",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -514,6 +570,9 @@ impl Settings {
         if let ExecutionSettings::ManagedOmlx(managed) = &self.execution {
             managed.validate()?;
         }
+        if let ExecutionSettings::ManagedLlamaCpp(managed) = &self.execution {
+            managed.validate()?;
+        }
         Ok(())
     }
 
@@ -550,9 +609,9 @@ impl Settings {
         let external = match &self.execution {
             ExecutionSettings::ExternalQwen(external) => external,
             ExecutionSettings::JournalOnly => return Ok(None),
-            ExecutionSettings::ManagedOmlx(_) => {
+            ExecutionSettings::ManagedOmlx(_) | ExecutionSettings::ManagedLlamaCpp(_) => {
                 return Err(SettingsError::Invalid(
-                    "managed oMLX must be started by the daemon",
+                    "managed inference must be started by the daemon",
                 ));
             }
         };
@@ -683,12 +742,23 @@ impl fmt::Debug for Settings {
             .finish()
     }
 }
+impl ExecutionSettings {
+    pub fn managed_model(&self) -> Option<&str> {
+        match self {
+            Self::ManagedOmlx(managed) => Some(&managed.model),
+            Self::ManagedLlamaCpp(managed) => Some(&managed.model),
+            _ => None,
+        }
+    }
+}
+
 impl fmt::Debug for ExecutionSettings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::JournalOnly => "JournalOnly",
             Self::ExternalQwen(_) => "ExternalQwen([redacted])",
             Self::ManagedOmlx(_) => "ManagedOmlx([configured])",
+            Self::ManagedLlamaCpp(_) => "ManagedLlamaCpp([configured])",
         })
     }
 }

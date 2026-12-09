@@ -457,7 +457,7 @@ fn check_lightpanda(report: &mut Report, settings: &Settings) {
         ),
         (true, None) => (
             Status::Notice,
-            "Lightpanda is enabled. Set lightpanda_executable or run quip setup on Apple Silicon.",
+            "Lightpanda is enabled. Set lightpanda_executable or install it with the managed backend during setup.",
         ),
     };
     report.record("lightpanda", status, detail);
@@ -523,6 +523,22 @@ fn check_backend(
             ),
             Err(error) => (Status::Failed, error.to_string()),
         },
+        ExecutionSettings::ManagedLlamaCpp(managed) => {
+            match quip_runtime::engine::ManagedLlamaPlan::preflight(
+                settings,
+                paths,
+                executable.to_owned(),
+            ) {
+                Ok(_) => (
+                    Status::Notice,
+                    format!(
+                        "Verified CUDA candidate files for {}. Hardware inference qualification is pending.",
+                        managed.model
+                    ),
+                ),
+                Err(error) => (Status::Failed, error.to_string()),
+            }
+        }
         ExecutionSettings::ManagedOmlx(managed) => {
             match settings.managed_omlx_plan(&paths.config, executable.to_path_buf()) {
                 Ok(_) => (

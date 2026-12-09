@@ -359,12 +359,21 @@ impl Supervisor {
                 None => (external, external_permit, None, None),
             };
             let provider = if private { provider.without_cache_store() } else { provider };
+            let _engine = gate.as_ref().map(|gate| gate.acquire()).transpose().map_err(|message| protocol(ErrorCode::Busy, message))?;
             let _permit = tokio::select! {
                 biased;
                 _ = token.cancelled() => return Err(protocol(ErrorCode::Busy, "summary cancelled")),
                 result = permit.acquire_owned() => result.map_err(|_| protocol(ErrorCode::Busy, "inference admission closed"))?,
             };
-            let _engine = gate.map(|gate| gate.acquire()).transpose().map_err(|message| protocol(ErrorCode::Busy, message))?;
+            if let Some(gate) = gate {
+                tokio::select! {
+                    biased;
+                    _ = token.cancelled() => {
+                        return Err(protocol(ErrorCode::Busy, "summary cancelled"));
+                    }
+                    result = gate.check_dispatch() => result.map_err(|message| protocol(ErrorCode::Busy, message))?,
+                }
+            }
             let summarization_cancel = compaction::Cancellation::default();
             let mut summarizer = OpenAiSummarizer(&provider);
             let summary = summarize_source(

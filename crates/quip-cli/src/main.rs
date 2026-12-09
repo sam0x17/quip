@@ -25,7 +25,7 @@ use settings_cli::SettingsAction;
     name = "quip",
     version,
     about = "Local agent runtime (development build)",
-    long_about = "Local coding agent with a persistent daemon. Open a terminal chat, resume an existing session, or use --print for a single response. Run quip setup on a supported Mac to install the model and start the daemon. Use quip doctor to check the installation.",
+    long_about = "Local coding agent with a persistent daemon. Open a terminal chat, resume an existing session, or use --print for a single response. Run quip setup on a supported Mac to install the model and start the daemon. On x86_64 Linux, quip setup --linux-candidate installs the experimental RTX 4090 profile. Use quip doctor to check the installation.",
     subcommand_precedence_over_arg = true
 )]
 struct Arguments {
@@ -92,7 +92,7 @@ enum Action {
         #[command(subcommand)]
         command: DaemonAction,
     },
-    /// Install and start the managed local Quip runtime on Apple Silicon.
+    /// Install and start managed inference on Apple Silicon or an NVIDIA RTX 4090.
     Setup(setup_cli::SetupArgs),
     /// Inspect and update global settings.
     Settings {
@@ -305,7 +305,7 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
 async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
     let chat = chat_target(&arguments)?;
     if let Some(Action::Setup(args)) = &arguments.command {
-        setup_cli::preflight(args)?;
+        setup_cli::preflight(args).await?;
     }
     if let Some(Action::Migration {
         command: migration_cli::MigrationAction::Inventory(source),

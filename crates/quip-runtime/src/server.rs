@@ -1,6 +1,6 @@
 use crate::{
     ExecutionConfig,
-    engine::omlx::ManagedOmlxPlan,
+    engine::{ManagedEngine, ManagedLlamaPlan, omlx::ManagedOmlxPlan},
     ephemeral::{EphemeralChat, EphemeralChats},
     execution::{Control, Supervisor, goals, protocol, store_error},
     journal::{Job, JournalHandle},
@@ -47,6 +47,7 @@ impl Drop for SocketFile {
 pub struct ServeOptions {
     pub execution: Option<ExecutionConfig>,
     pub managed_omlx: Option<ManagedOmlxPlan>,
+    pub managed_llama: Option<ManagedLlamaPlan>,
     pub service_id: Option<String>,
     pub on_ready: Option<ReadyCallback>,
 }
@@ -98,9 +99,18 @@ async fn serve_inner(
     shutdown: impl Future<Output = ()>,
     worker_start: impl FnOnce() + Send + 'static,
 ) -> Result<()> {
-    if options.execution.is_some() && options.managed_omlx.is_some() {
+    if [
+        options.execution.is_some(),
+        options.managed_omlx.is_some(),
+        options.managed_llama.is_some(),
+    ]
+    .into_iter()
+    .filter(|specified| *specified)
+    .count()
+        > 1
+    {
         return Err(RuntimeError::State(
-            "daemon must use either external execution or managed oMLX".into(),
+            "only one execution backend can be selected".into(),
         ));
     }
     let guard = Arc::new(StateGuard::acquire(&paths)?);
@@ -180,13 +190,19 @@ async fn serve_inner(
             .await
             .map_err(|_| RuntimeError::WorkerStopped)?
             .map_err(RuntimeError::State)?;
-        let mut engine = match options.managed_omlx.take() {
-            Some(plan) => {
+        let mut engine = match (options.managed_omlx.take(), options.managed_llama.take()) {
+            (Some(plan), None) => {
                 let (execution, engine) = plan.start(&paths).await?;
                 options.execution = Some(execution);
-                Some(engine)
+                Some(ManagedEngine::Omlx(Box::new(engine)))
             }
-            None => None,
+            (None, Some(plan)) => {
+                let (execution, engine) = plan.start(&paths).await?;
+                options.execution = Some(execution);
+                Some(ManagedEngine::Llama(Box::new(engine)))
+            }
+            (None, None) => None,
+            (Some(_), Some(_)) => unreachable!("multiple managed backends rejected at entry"),
         };
         let mut monitor_engine = engine.is_some();
         let display_profile = options.execution.as_ref().map(|config| {
@@ -239,7 +255,7 @@ async fn serve_inner(
                         break Ok(());
                     }
                 },
-                result = async { engine.as_mut().expect("configured oMLX engine").wait_for_exit().await }, if monitor_engine => {
+                result = async { engine.as_mut().expect("configured managed engine").wait_for_exit().await }, if monitor_engine => {
                     monitor_engine = false;
                     if let Err(error) = result { break Err(RuntimeError::State(error.to_string())); }
                 },
@@ -300,7 +316,7 @@ async fn serve_inner(
                 Some(permit) => engine.stop_prepared(permit).await,
                 None => engine.stop(true).await,
             };
-            result.map_err(|error| RuntimeError::State(format!("managed oMLX shutdown: {error}")))?;
+            result.map_err(|error| RuntimeError::State(format!("managed engine shutdown: {error}")))?;
         }
         loop_result
     }

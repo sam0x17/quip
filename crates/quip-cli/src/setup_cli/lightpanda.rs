@@ -11,18 +11,27 @@ use std::{
 };
 
 const VERSION: &str = "1.0.7";
-// GitHub release asset for the Mac build already pinned by qwen-pi.
-const URL: &str =
-    "https://github.com/lightpanda-io/browser/releases/download/1.0.7/lightpanda-aarch64-macos";
-const SIZE: u64 = 91_824_616;
-const SHA256: &str = "5dd68481f143d373bde21e1d7c567b39e36d962ed8acddf95f6992cfceafbbbc";
+// Published, digest-pinned GitHub assets for the supported hosts.
+#[cfg(not(target_os = "linux"))]
+const ASSET: (&str, u64, &str) = (
+    "https://github.com/lightpanda-io/browser/releases/download/1.0.7/lightpanda-aarch64-macos",
+    91_824_616,
+    "5dd68481f143d373bde21e1d7c567b39e36d962ed8acddf95f6992cfceafbbbc",
+);
+#[cfg(target_os = "linux")]
+const ASSET: (&str, u64, &str) = (
+    "https://github.com/lightpanda-io/browser/releases/download/1.0.7/lightpanda-x86_64-linux",
+    77_473_096,
+    "955491863b0eec8c92a2093697205d331a8944174965ba3f772c67492e3a4d16",
+);
 
 pub(super) async fn prepare(state: &Path, token: &DownloadCancellation) -> Result<PathBuf> {
+    let (url, size, sha256) = ASSET;
     let directory =
-        asset_download::prepare_destination(&state.join(format!("lightpanda-{VERSION}-{SHA256}")))?;
+        asset_download::prepare_destination(&state.join(format!("lightpanda-{VERSION}-{sha256}")))?;
     let manifest = ArtifactManifest::new(
         VERSION,
-        vec![Artifact::new("lightpanda", URL, SIZE, SHA256)?],
+        vec![Artifact::new("lightpanda", url, size, sha256)?],
     )?;
     asset_download::run_cancellable(&manifest, &directory, "Lightpanda", token).await?;
     let executable = directory.join("lightpanda");
