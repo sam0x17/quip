@@ -278,7 +278,7 @@ impl App {
         false
     }
 
-    fn refresh_completion(&mut self) {
+    pub(super) fn refresh_completion(&mut self) {
         self.input
             .menu
             .refresh(&self.editor.text()[..self.editor.cursor()]);

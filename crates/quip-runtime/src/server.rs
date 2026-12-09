@@ -234,6 +234,7 @@ async fn serve_inner(
         };
         if let Some(on_ready) = options.on_ready.take() { on_ready(&lifecycle.status().identity)?; }
         let ephemeral_chats = EphemeralChats::default();
+        let resources = crate::resources::SessionResources::new(&paths);
         let mut clients = JoinSet::new();
         let mut tool_reap = tokio::time::interval(Duration::from_secs(1));
         tool_reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -294,6 +295,7 @@ async fn serve_inner(
                 accepted = listener.accept(), if clients.len() < 64 => {
                     let (stream, _) = match accepted { Ok(accepted) => accepted, Err(error) => break Err(error.into()) };
                     let services = ConnectionServices {
+                        resources: resources.clone(),
                         ephemeral_chats: ephemeral_chats.clone(),
                         journal: journal.clone(),
                         display_profile: display_profile.clone(),
@@ -338,6 +340,7 @@ async fn serve_inner(
 }
 
 struct ConnectionServices {
+    resources: crate::resources::SessionResources,
     ephemeral_chats: EphemeralChats,
     journal: JournalHandle,
     display_profile: Option<Arc<DisplayProfile>>,
@@ -351,6 +354,7 @@ struct ConnectionServices {
 
 async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<()> {
     let ConnectionServices {
+        resources,
         ephemeral_chats,
         journal: durable,
         display_profile,
@@ -467,6 +471,14 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 ErrorCode::InvalidRequest,
                 "this operation requires a persistent chat",
             ))
+        } else if let ClientAction::GetSessionResources { session_id } = request.action {
+            resources
+                .query(journal, bound.as_ref(), session_id, None)
+                .await
+        } else if let ClientAction::ExpandPromptTemplate { session_id, input } = request.action {
+            resources
+                .query(journal, bound.as_ref(), session_id, Some(input))
+                .await
         } else if matches!(request.action, ClientAction::GetDisplayProfile) {
             Ok(ServerResult::DisplayProfile(
                 display_profile.as_deref().cloned(),
@@ -847,6 +859,11 @@ fn dispatch(
         }
         ClientAction::GetGoalCard { session_id } => {
             ServerResult::GoalCard(goals::session_card_goal(store, blobs, session_id)?)
+        }
+        ClientAction::GetSessionResources { .. } | ClientAction::ExpandPromptTemplate { .. } => {
+            return Err(quip_store::StoreError::Invalid(
+                "text resources are supplied by the runtime".into(),
+            ));
         }
         ClientAction::GetDisplayProfile => {
             return Err(quip_store::StoreError::Invalid(

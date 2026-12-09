@@ -618,7 +618,6 @@ async fn session_action(
     paths: &RuntimePaths,
     client: &mut Client,
 ) -> Result<ClientAction, Box<dyn std::error::Error>> {
-    let submit = matches!(&command, SessionAction::Prompt { .. });
     Ok(match command {
         SessionAction::New { name, cwd, parent } => {
             let cwd = std::fs::canonicalize(cwd.unwrap_or(std::env::current_dir()?))?;
@@ -684,28 +683,22 @@ async fn session_action(
         SessionAction::Clone { id } => {
             fork_request(client, id, SessionForkTarget::ActiveLeaf).await?
         }
-        SessionAction::Append { id, text } | SessionAction::Prompt { id, text } => {
+        SessionAction::Prompt { id, text } => {
+            let (session, _) = print::bind(client, id).await?;
+            let turn = print::prepare_turn(client, &session, RunId::new(), text).await?;
+            ClientAction::StartTurn(Box::new(turn))
+        }
+        SessionAction::Append { id, text } => {
             let (_, branch) = get_active_branch(client, id).await?;
-            if submit {
-                ClientAction::StartTurn(Box::new(CommandRequest::new(Command::BeginTurn {
-                    id: RunId::new(),
-                    session_id: id,
-                    branch_id: branch.id,
-                    expected_revision: branch.context_revision,
-                    user_node_id: NodeId::new(),
-                    message: Message::text(Role::User, text),
-                })))
-            } else {
-                ClientAction::Execute(Box::new(CommandRequest::new(Command::AppendNode {
-                    session_id: id,
-                    branch_id: branch.id,
-                    expected_revision: branch.context_revision,
-                    id: NodeId::new(),
-                    payload: NodePayload::Message(Message::text(Role::User, text)),
-                    lease: None,
-                    consume_mail: None,
-                })))
-            }
+            ClientAction::Execute(Box::new(CommandRequest::new(Command::AppendNode {
+                session_id: id,
+                branch_id: branch.id,
+                expected_revision: branch.context_revision,
+                id: NodeId::new(),
+                payload: NodePayload::Message(Message::text(Role::User, text)),
+                lease: None,
+                consume_mail: None,
+            })))
         }
         SessionAction::History { id, limit } => ClientAction::ReadBranch {
             branch_id: get_session(client, id).await?.active_branch,

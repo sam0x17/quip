@@ -61,6 +61,9 @@ pub struct Settings {
     pub execution: ExecutionSettings,
     #[serde(default)]
     pub system_prompt: String,
+    /// Additional Markdown prompt files or directories, relative to the session cwd.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prompt_paths: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_editor: Option<String>,
     #[serde(default)]
@@ -92,6 +95,7 @@ impl Default for Settings {
             revision: 0,
             execution: ExecutionSettings::JournalOnly,
             system_prompt: String::new(),
+            prompt_paths: Vec::new(),
             external_editor: None,
             skills: SkillPreferences::default(),
             agents: AgentSettings::default(),
@@ -489,6 +493,16 @@ impl Settings {
             .is_some_and(|editor| editor.len() > 4096 || editor.chars().any(char::is_control))
         {
             return Err(SettingsError::Invalid("invalid external editor command"));
+        }
+        if self.prompt_paths.len() > 128
+            || self.prompt_paths.iter().any(|path| {
+                path.to_str()
+                    .is_none_or(|p| p.is_empty() || p.len() > 4096 || p.contains('\0'))
+            })
+        {
+            return Err(SettingsError::Invalid(
+                "prompt paths must be bounded UTF-8 paths",
+            ));
         }
         self.model_storage.validate()?;
         self.mcp.validate()?;

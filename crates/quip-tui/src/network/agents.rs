@@ -58,6 +58,7 @@ impl Worker {
         &mut self,
         session: &Session,
         text: String,
+        expanded: Option<String>,
     ) -> Result<(), TuiError> {
         let Some(parent) = session.parent_id else {
             self.error(
@@ -72,7 +73,7 @@ impl Worker {
             AgentSendArgs {
                 recipient: session.id,
                 kind: MailKind::Redirect,
-                body: text.clone(),
+                body: expanded.unwrap_or_else(|| text.clone()),
                 reply_to: None,
                 attachments: Vec::new(),
             },
