@@ -128,8 +128,10 @@ existing chats when their next execution begins.
 In chat, `/settings` edits the system prompt and global skill discovery. With
 managed oMLX, it also selects the model, sets the RAM-limited instance count,
 and sets the idle unload interval in seconds. Use `0` to keep models loaded
-while the daemon runs. If a model still needs weights, run the
-`quip model download` command shown in the panel and retry.
+while the daemon runs. When you select a model whose weights are missing,
+choose **Save and apply changes** to download and verify it. The panel shows
+bytes, speed and ETA. Esc cancels the transfer and keeps the draft. Saving
+again resumes a partial download when the source still matches.
 
 Managed edits use the setup transaction. If active work prevents the service
 from stopping, the draft stays open so you can retry. If the new service
@@ -416,7 +418,7 @@ reference. Full text remains stored for model replay and print output.
 | Ctrl-T / Ctrl-O | Toggle reasoning / tool display |
 | Page Up / Page Down | Scroll the transcript |
 | Esc | Interrupt an active turn or return from the picker to an attached chat |
-| Ctrl-C | Clear the draft |
+| Ctrl-C | Clear the draft and show “Press Ctrl+C again to close” for 500 ms |
 | Ctrl-C twice, Ctrl-D on an empty draft, or `/quit` | Detach the client while accepted work continues |
 
 Ctrl-G uses `external_editor` from `~/.quip/settings.toml`, then `$VISUAL`,
