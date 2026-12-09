@@ -267,6 +267,7 @@ struct InferenceProbe {
     active: Arc<AtomicUsize>,
     saw_tool: AtomicBool,
     deny: bool,
+    deny_dispatch: AtomicBool,
 }
 
 struct ProbeLease(Arc<AtomicUsize>);
@@ -286,6 +287,17 @@ impl InferenceGate for InferenceProbe {
         self.active.fetch_add(1, Ordering::SeqCst);
         self.acquired.notify_one();
         Ok(Box::new(ProbeLease(self.active.clone())))
+    }
+
+    fn check_dispatch(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + '_>> {
+        Box::pin(async {
+            if self.deny_dispatch.load(Ordering::SeqCst) {
+                return Err("host occupied during the wait".into());
+            }
+            Ok(())
+        })
     }
 }
 
@@ -406,6 +418,8 @@ impl Fixture {
             blobs: blobs.clone(),
             admission: Arc::new(Semaphore::new(1)),
             inference_gate: None,
+            inference_router: None,
+            private: false,
             tool_context: ToolContext {
                 cwd,
                 shell: "/bin/sh".into(),
@@ -621,6 +635,152 @@ impl FakeServer {
             .await
             .expect("fake provider must finish without more inference requests")
             .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn user_shell_context_survives_resume_and_fork_without_private_results() {
+    let server = FakeServer::start(vec![answer("Completed."), answer("Fork completed.")]).await;
+    let mut fixture = Fixture::with_storage(server.endpoint.clone(), true, true);
+    fixture.executor.request_options.max_text_bytes = 32 * 1024;
+    let visible = UserShellResult {
+        command: "list-visible".into(),
+        output: "shared observation 雪".into(),
+        exit_code: Some(7),
+        cancelled: false,
+        exclude_from_context: false,
+        truncated: true,
+    };
+    let cancelled = UserShellResult {
+        command: "cancel-visible".into(),
+        output: String::new(),
+        exit_code: Some(130),
+        cancelled: true,
+        exclude_from_context: false,
+        truncated: false,
+    };
+    let private = UserShellResult {
+        command: "private-command".into(),
+        output: format!("private-output{}", "\u{1}".repeat(8 * 1024)),
+        exit_code: Some(0),
+        cancelled: false,
+        exclude_from_context: true,
+        truncated: false,
+    };
+    for result in [visible, cancelled, private.clone()] {
+        fixture.append(NodePayload::UserShell(result));
+    }
+
+    let database = fixture.root.path().join("sessions.sqlite3");
+    let resumed = {
+        let mut store = fixture.journal.store.lock().unwrap();
+        store
+            .execute(
+                &CommandRequest::new(Command::SetRunState {
+                    lease: fixture.run.lease(),
+                    state: RunState::Paused,
+                    reason: None,
+                }),
+                1_001,
+            )
+            .unwrap();
+        *store = Store::open(database).unwrap();
+        let paused = store.get_run(fixture.run.id).unwrap();
+        let resumed = store
+            .execute(
+                &CommandRequest::new(Command::ResumeRun {
+                    run_id: paused.id,
+                    expected_epoch: paused.epoch,
+                }),
+                1_002,
+            )
+            .unwrap();
+        let CommandResult::Run(run) = resumed.result else {
+            panic!("resume must return the new run lease");
+        };
+        run
+    };
+    assert!(matches!(
+        fixture
+            .executor
+            .execute(resumed.lease(), Cancellation::new())
+            .await
+            .unwrap(),
+        TurnOutcome::Completed
+    ));
+
+    let fork_run = {
+        let mut store = fixture.journal.store.lock().unwrap();
+        let source = store.get_session(resumed.session_id).unwrap();
+        let branch = store.get_branch(resumed.branch_id).unwrap();
+        let session_id = SessionId::new();
+        let branch_id = BranchId::new();
+        store
+            .execute(
+                &CommandRequest::new(Command::ForkSession {
+                    source_session_id: source.id,
+                    expected_revision: source.metadata_revision,
+                    expected_context_revision: branch.context_revision,
+                    target: SessionForkTarget::ActiveLeaf,
+                    id: session_id,
+                    branch_id,
+                }),
+                1_003,
+            )
+            .unwrap();
+        assert!(
+            store
+                .read_branch(branch_id, None, 100)
+                .unwrap()
+                .iter()
+                .any(|node| { node.payload == NodePayload::UserShell(private.clone()) })
+        );
+        let fork = store.get_branch(branch_id).unwrap();
+        let result = store
+            .execute(
+                &CommandRequest::new(Command::BeginTurn {
+                    id: RunId::new(),
+                    session_id,
+                    branch_id,
+                    expected_revision: fork.context_revision,
+                    user_node_id: NodeId::new(),
+                    message: Message::text(Role::User, "Continue from this fork."),
+                }),
+                1_004,
+            )
+            .unwrap();
+        let CommandResult::Run(run) = result.result else {
+            panic!("fork must have its own run");
+        };
+        run
+    };
+    assert!(matches!(
+        fixture
+            .executor
+            .execute(fork_run.lease(), Cancellation::new())
+            .await
+            .unwrap(),
+        TurnOutcome::Completed
+    ));
+
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 2);
+    for request in requests {
+        let messages = request["messages"].as_array().unwrap();
+        for expected in [
+            "Ran `list-visible`\n```\nshared observation 雪\n```\n\nCommand exited with code 7\n\n[Output truncated]",
+            "Ran `cancel-visible`\n(no output)\n\n(command cancelled)",
+        ] {
+            assert!(
+                messages.iter().any(|message| {
+                    message["role"] == "user" && message["content"][0]["text"] == expected
+                }),
+                "missing shell result {expected:?} in {messages:?}"
+            );
+        }
+        let wire = request.to_string();
+        assert!(!wire.contains("private-command"));
+        assert!(!wire.contains("private-output"));
     }
 }
 
@@ -1418,6 +1578,41 @@ async fn cancelling_a_queued_model_operation_releases_its_engine_lease() {
     assert_eq!(fixture.saved_run().state, RunState::Paused);
     assert_eq!(inference.active.load(Ordering::SeqCst), 0);
     drop(slot);
+}
+
+#[tokio::test]
+async fn host_becoming_busy_in_the_model_queue_blocks_before_dispatch() {
+    let mut fixture = Fixture::new(EndpointConfig::new("http://127.0.0.1:1").unwrap());
+    let slot = fixture.executor.admission.try_acquire().unwrap();
+    let gate = Arc::new(InferenceProbe::default());
+    fixture.executor.inference_gate = Some(gate.clone());
+    let occupied = async {
+        gate.acquired.notified().await;
+        gate.deny_dispatch.store(true, Ordering::SeqCst);
+        drop(slot);
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            fixture
+                .executor
+                .execute(fixture.run.lease(), Cancellation::new()),
+            occupied
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome.unwrap(),
+        TurnOutcome::Blocked {
+            reason: "host occupied during the wait".into()
+        }
+    );
+    assert_eq!(
+        fixture.saved_run().reason.as_deref(),
+        Some("host occupied during the wait")
+    );
+    assert_eq!(gate.active.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.executor.admission.available_permits(), 1);
 }
 
 #[tokio::test]

@@ -15,6 +15,7 @@ pub const MAX_EXEC_GATE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_COMMAND_BYTES: usize = 1024 * 1024;
 const MAX_SHELL_PATH_BYTES: usize = 16 * 1024;
 const MAX_ARGUMENTS: usize = 128;
+pub(super) const SHELL_GRANT: u8 = b'G';
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -39,7 +40,11 @@ enum GateRequest {
     Argv(ArgvRequest),
 }
 
-pub(crate) fn encode_exec_gate(shell: &Path, command: &str) -> Result<Vec<u8>, ToolError> {
+pub(crate) fn encode_exec_gate(
+    shell: &Path,
+    command: &str,
+    guarded: bool,
+) -> Result<Vec<u8>, ToolError> {
     if !shell.is_absolute()
         || shell.as_os_str().as_bytes().len() > MAX_SHELL_PATH_BYTES
         || shell.as_os_str().as_bytes().contains(&0)
@@ -51,7 +56,7 @@ pub(crate) fn encode_exec_gate(shell: &Path, command: &str) -> Result<Vec<u8>, T
         ));
     }
     let request = ExecGateRequest {
-        version: 1,
+        version: if guarded { 3 } else { 1 },
         shell: shell.as_os_str().as_bytes().to_owned(),
         command: command.into(),
     };
@@ -120,12 +125,18 @@ pub fn exec_shell_gate() -> io::Result<()> {
     }
     let mut payload = vec![0u8; length];
     stdin.read_exact(&mut payload)?;
+    let request: GateRequest =
+        serde_json::from_slice(&payload).map_err(|_| invalid("exec gate request is malformed"))?;
     let mut extra = [0u8; 1];
+    if matches!(&request, GateRequest::Shell(req) if req.version == 3) {
+        stdin.read_exact(&mut extra)?;
+        if extra != [SHELL_GRANT] {
+            return Err(invalid("guarded shell requires an explicit grant"));
+        }
+    }
     if stdin.read(&mut extra)? != 0 {
         return Err(invalid("exec gate received trailing input"));
     }
-    let request: GateRequest =
-        serde_json::from_slice(&payload).map_err(|_| invalid("exec gate request is malformed"))?;
     let (program, arguments) = match request {
         GateRequest::Shell(request) => shell_arguments(request)?,
         GateRequest::Argv(request) if valid_argv(&request) => (
@@ -151,7 +162,7 @@ pub fn exec_shell_gate() -> io::Result<()> {
 }
 
 fn shell_arguments(request: ExecGateRequest) -> io::Result<(PathBuf, Vec<OsString>)> {
-    if request.version != 1
+    if !matches!(request.version, 1 | 3)
         || request.shell.is_empty()
         || request.shell.len() > MAX_SHELL_PATH_BYTES
         || request.shell.contains(&0)

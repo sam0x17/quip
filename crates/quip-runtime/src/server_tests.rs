@@ -58,6 +58,7 @@ async fn disconnected_client_does_not_release_an_accepted_journal_jobs_admission
     let (lifecycle, _lifecycle_requests) = mpsc::channel(4);
     let admission = Admission::new();
     let services = ConnectionServices {
+        resources: crate::resources::SessionResources::new(&paths),
         ephemeral_chats: EphemeralChats::default(),
         journal: JournalHandle(sender, None),
         display_profile: None,
@@ -67,6 +68,7 @@ async fn disconnected_client_does_not_release_an_accepted_journal_jobs_admission
         blob_admission: Arc::new(tokio::sync::Semaphore::new(1)),
         admission: admission.clone(),
         lifecycle,
+        engine: mpsc::channel(1).0,
     };
     let (mut client, server) = UnixStream::pair().unwrap();
     let connection = tokio::spawn(connection(server, services));
@@ -118,6 +120,7 @@ async fn queued_turn_holds_admission_until_control_dispatch_or_rejection() {
     let (control, mut controls) = mpsc::channel(4);
     let admission = Admission::new();
     let services = ConnectionServices {
+        resources: crate::resources::SessionResources::new(&paths),
         ephemeral_chats: EphemeralChats::default(),
         journal: JournalHandle(sender, None),
         display_profile: None,
@@ -127,6 +130,7 @@ async fn queued_turn_holds_admission_until_control_dispatch_or_rejection() {
         blob_admission: Arc::new(tokio::sync::Semaphore::new(1)),
         admission: admission.clone(),
         lifecycle,
+        engine: mpsc::channel(1).0,
     };
     let (mut client, server) = UnixStream::pair().unwrap();
     let connection = tokio::spawn(connection(server, services));

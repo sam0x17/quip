@@ -126,18 +126,29 @@ impl Editor {
     }
 
     /// Apply completion to the characters before the caret and retain its suffix.
-    pub fn complete(&mut self, start: usize, value: &str) -> Result<(), EditError> {
+    pub fn complete(
+        &mut self,
+        start: usize,
+        value: &str,
+        consume_quote: bool,
+        inside_quote: bool,
+    ) -> Result<(), EditError> {
         if start > self.cursor || !self.text.is_char_boundary(start) {
             return Ok(());
         }
-        let free = MAX_INPUT_BYTES - (self.text.len() - (self.cursor - start));
+        let mut end = self.cursor;
+        if consume_quote && self.text[end..].starts_with('"') {
+            end += 1;
+        }
+        if value.ends_with(' ') && self.text[end..].starts_with(' ') {
+            end += 1;
+        }
+        let free = MAX_INPUT_BYTES - (self.text.len() - (end - start));
         let normalized = normalize(value, free)?;
-        let end = if normalized.ends_with(' ') && self.text[self.cursor..].starts_with(' ') {
-            self.cursor + 1
-        } else {
-            self.cursor
-        };
         self.replace(start, end, &normalized, false);
+        if inside_quote {
+            self.cursor = next_boundary(&self.text, start + normalized.len() - 1);
+        }
         self.edits.last = LastEdit::Other;
         Ok(())
     }

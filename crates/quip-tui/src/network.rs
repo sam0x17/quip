@@ -3,14 +3,16 @@
 mod agents;
 mod goals;
 mod picker;
+mod shell;
 mod tree;
 
 pub(crate) use picker::PickerRow;
 
 use crate::{LaunchMode, TuiError, goal};
-use base64::Engine;
+use quip_runtime::prompt::{Attachment, PromptUpload, UserPrompt};
 use quip_runtime::{Client, EnvironmentStore, RuntimeError, RuntimePaths};
 use quip_types::*;
+use std::collections::VecDeque;
 use std::{
     path::PathBuf,
     time::{Duration, Instant},
@@ -22,11 +24,14 @@ const GOAL_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 pub(crate) enum Action {
     New {
         cwd: PathBuf,
-        prompt: Option<String>,
+        prompt: Option<UserPrompt>,
     },
     Attach(SessionId),
     Picker,
     CheckEphemeral,
+    ReloadResources(SessionId),
+    ReadChatModels(SessionId),
+    SetChatModels(ChatModelUpdate),
     ReadTree {
         session_id: SessionId,
         after: Option<NodeId>,
@@ -52,10 +57,16 @@ pub(crate) enum Action {
     SummarizeBranch(BranchSummaryRequest),
     Compact(CompactionRequest),
     CancelSummary(CommandId),
+    RunShell(UserShellRequest),
+    CancelShell {
+        scope: UserShellScope,
+        id: CommandId,
+    },
     Submit {
         session: Session,
         branch: Branch,
         text: String,
+        attachments: Vec<Attachment>,
     },
     QueueInput {
         session_id: SessionId,
@@ -63,6 +74,7 @@ pub(crate) enum Action {
         lease: RunLease,
         kind: QueuedInputKind,
         text: String,
+        attachments: Vec<Attachment>,
     },
     TakeQueuedInputs {
         session_id: SessionId,
@@ -130,7 +142,18 @@ pub(crate) enum Update {
     Run(Option<Run>),
     Preview(TurnPreview),
     Picker(Vec<PickerRow>),
+    Resources {
+        session_id: SessionId,
+        inventory: ResourceInventory,
+        reloaded: bool,
+    },
     ActiveEphemeral(Vec<SessionId>),
+    ChatModels {
+        session_id: SessionId,
+        state: Option<Box<ChatModelState>>,
+        change: Option<ChatModelChange>,
+        error: Option<String>,
+    },
     GoalCard {
         session_id: SessionId,
         goal: Option<GoalCard>,
@@ -146,6 +169,11 @@ pub(crate) enum Update {
         draft: Option<String>,
     },
     Clipboard(String),
+    Shell(Box<UserShellRecord>),
+    ShellProblem {
+        request: UserShellRequest,
+        message: String,
+    },
     TreeLabelSaved {
         node: Box<ConversationNode>,
         branch: Branch,
@@ -164,6 +192,7 @@ pub(crate) enum Update {
         state: SummaryUpdate,
     },
     Accepted,
+    SubmittingAttachments(SessionId, Vec<Attachment>),
     InputQueue {
         branch_id: BranchId,
         items: Vec<QueuedInputPreview>,
@@ -183,7 +212,7 @@ struct Pending {
 
 enum After {
     Create {
-        prompt: Option<String>,
+        prompt: Option<UserPrompt>,
     },
     Submit {
         draft: String,
@@ -212,26 +241,55 @@ enum After {
     },
     TreeLabel,
     Upload {
-        session: Box<Session>,
-        branch: Branch,
-        draft: String,
+        expected: BlobRef,
+        remaining: VecDeque<PromptUpload>,
+        submit: Box<Pending>,
     },
 }
 
-fn prompt_pending(session: Session, branch: Branch, text: String) -> Pending {
-    if text.len() > 256 * 1024 {
-        return Pending {
-            action: ClientAction::StoreTextBlob {
-                base64: base64::engine::general_purpose::STANDARD.encode(text.as_bytes()),
-            },
-            after: After::Upload {
-                session: Box::new(session),
-                branch,
-                draft: text,
-            },
+impl Pending {
+    fn with_uploads(self, mut remaining: VecDeque<PromptUpload>) -> Self {
+        let Some(upload) = remaining.pop_front() else {
+            return self;
         };
+        Pending {
+            action: upload.action(),
+            after: After::Upload {
+                expected: upload.reference,
+                remaining,
+                submit: Box::new(self),
+            },
+        }
     }
-    start_pending(session, branch, Message::text(Role::User, &text), text)
+
+    fn rejected_draft(self) -> Option<String> {
+        match self.after {
+            After::Submit { draft }
+            | After::QueueInput { draft, .. }
+            | After::Goal { draft, .. }
+            | After::Agent { draft, .. } => Some(draft),
+            After::Create { prompt } => prompt.map(|prompt| prompt.text),
+            After::Upload { submit, .. } => submit.rejected_draft(),
+            _ => None,
+        }
+    }
+}
+
+fn prompt_pending(
+    session: Session,
+    branch: Branch,
+    prompt: &UserPrompt,
+    expanded: Option<&str>,
+) -> Result<Pending, TuiError> {
+    let (message, uploads) = prompt.prepare_with_text(expanded)?;
+    Ok(start_pending(session, branch, message, prompt.text.clone()).with_uploads(uploads.into()))
+}
+
+fn freeze_template(
+    prompt: &UserPrompt,
+    expanded: Option<&str>,
+) -> Result<Option<String>, TuiError> {
+    Ok(expanded.map(|text| prompt.expand_body(text)).transpose()?)
 }
 
 fn start_pending(session: Session, branch: Branch, message: Message, draft: String) -> Pending {
@@ -272,13 +330,16 @@ pub(crate) async fn work(
         goal_card: None,
         agent_card: None,
         goal_refresh: None,
+        chat_model_state: None,
         preview: None,
         input_queue: None,
         pending: None,
         pending_attach: None,
         deferred_prompt: None,
+        launch_prefix: None,
         deferred_tree: None,
         summary: None,
+        shell: None,
         viewing_older: false,
     };
     let initial = match mode {
@@ -308,13 +369,14 @@ pub(crate) async fn work(
             biased;
             action = actions.recv() => match action { Some(action) => worker.handle(action).await, None => break },
             _ = tick.tick() => {
-                if worker.summary.is_some() {
+                let result = if worker.summary.is_some() {
                     worker.poll_summary().await
                 } else if worker.pending.is_some() {
                     worker.finish_pending().await
                 } else {
                     worker.refresh().await
-                }
+                };
+                if result.is_ok() { worker.poll_shell().await } else { result }
             },
         };
         if let Err(error) = result {
@@ -338,13 +400,17 @@ struct Worker {
     goal_card: Option<GoalCard>,
     agent_card: Option<AgentCard>,
     goal_refresh: Option<Instant>,
+    chat_model_state: Option<Box<ChatModelState>>,
     preview: Option<PreviewCursor>,
     input_queue: Option<(BranchId, Vec<QueuedInputPreview>)>,
     pending: Option<Pending>,
     pending_attach: Option<SessionId>,
-    deferred_prompt: Option<(SessionId, String)>,
+    deferred_prompt: Option<(SessionId, UserPrompt)>,
+    /// CLI file wrappers can precede a slash template in the recovered editor draft.
+    launch_prefix: Option<(SessionId, String)>,
     deferred_tree: Option<(SessionId, TreeMutation, Option<String>)>,
     summary: Option<tree::SummaryJob>,
+    shell: Option<shell::Job>,
     viewing_older: bool,
 }
 
@@ -392,6 +458,145 @@ impl Worker {
         result
     }
 
+    async fn chat_models(
+        &mut self,
+        session_id: SessionId,
+        change: Option<ChatModelUpdate>,
+        quiet: bool,
+    ) {
+        let result = match change.as_ref() {
+            Some(update) => self.ask(ClientAction::SetChatModels(update.clone())).await,
+            None => self.ask(ClientAction::GetChatModels { session_id }).await,
+        };
+        let (state, error) = match result {
+            Ok(ServerResult::ChatModels(state)) if state.session_id == session_id => {
+                (Some(Box::new(state)), None)
+            }
+            result => {
+                let message = match result {
+                    Err(error) => error.to_string(),
+                    Ok(_) => "Unexpected chat model response.".into(),
+                };
+                // A competing client may have changed the revision, or the
+                // response may have been lost after the write. Read the
+                // current state instead of replaying a possibly applied edit.
+                let state = if change.is_some() {
+                    match self.ask(ClientAction::GetChatModels { session_id }).await {
+                        Ok(ServerResult::ChatModels(state)) if state.session_id == session_id => {
+                            Some(Box::new(state))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                (state, Some(message))
+            }
+        };
+        if quiet && (state.is_none() || state == self.chat_model_state) {
+            return;
+        }
+        if state.is_some() {
+            self.chat_model_state = state.clone();
+        }
+        self.emit(Update::ChatModels {
+            session_id,
+            state,
+            change: change.map(|update| update.change),
+            error,
+        })
+        .await;
+    }
+
+    async fn resources(&mut self, session_id: SessionId, reloaded: bool) {
+        let inventory = match self
+            .ask(ClientAction::GetSessionResources { session_id })
+            .await
+        {
+            Ok(ServerResult::SessionResources(resources)) => resources,
+            result => {
+                let diagnostic = match result {
+                    Ok(_) => "unexpected resource inventory response".into(),
+                    Err(error) => error.to_string(),
+                };
+                ResourceInventory {
+                    diagnostics: vec![diagnostic],
+                    ..Default::default()
+                }
+            }
+        };
+        self.emit(Update::Resources {
+            session_id,
+            inventory,
+            reloaded,
+        })
+        .await;
+    }
+
+    fn editor_prompt(
+        &self,
+        session: SessionId,
+        text: String,
+        attachments: Vec<Attachment>,
+    ) -> UserPrompt {
+        let mut prompt = UserPrompt::new(text, attachments);
+        if let Some((id, prefix)) = &self.launch_prefix
+            && *id == session
+        {
+            prompt.restore_prefix(prefix);
+        }
+        prompt
+    }
+
+    async fn expand_template(
+        &mut self,
+        session_id: SessionId,
+        branch_id: BranchId,
+        prompt: &UserPrompt,
+        required: bool,
+    ) -> Result<Option<String>, TuiError> {
+        if self
+            .attached
+            .as_ref()
+            .is_none_or(|session| session.id != session_id || session.active_branch != branch_id)
+        {
+            return Err(TuiError::Message(
+                "The active chat or branch changed before submission.".into(),
+            ));
+        }
+        let Some(input) = prompt
+            .template_input()
+            .filter(|input| crate::prompt_template_name(input).is_some())
+        else {
+            return Ok(None);
+        };
+        match self
+            .ask(ClientAction::ExpandPromptTemplate {
+                session_id,
+                input: input.to_owned(),
+            })
+            .await?
+        {
+            ServerResult::ExpandedPrompt(Some(text))
+                if text.len()
+                    <= MAX_STORED_TEXT_BYTES.saturating_sub(prompt.input_prefix().len())
+                    && !text.trim().is_empty() =>
+            {
+                Ok(Some(text))
+            }
+            ServerResult::ExpandedPrompt(Some(_)) => Err(TuiError::Message(
+                "Expanded template is empty or exceeds 4 MiB.".into(),
+            )),
+            ServerResult::ExpandedPrompt(None) if !required => Ok(None),
+            ServerResult::ExpandedPrompt(None) => Err(TuiError::Message(
+                "This template is no longer available. Use /reload to refresh commands.".into(),
+            )),
+            _ => Err(TuiError::Message(
+                "Unexpected prompt expansion response.".into(),
+            )),
+        }
+    }
+
     async fn emit(&self, update: Update) {
         let _ = self.updates.send(update).await;
     }
@@ -404,8 +609,43 @@ impl Worker {
     }
 
     async fn handle(&mut self, action: Action) -> Result<(), TuiError> {
+        if let Action::RunShell(request) = action {
+            return self.start_shell(request).await;
+        }
+        if let Action::CancelShell { scope, id } = action {
+            return self.cancel_shell(scope, id).await;
+        }
         if let Action::CancelSummary(id) = action {
             return self.cancel_summary(id).await;
+        }
+        let model_session = match &action {
+            Action::ReadChatModels(session_id) => Some(*session_id),
+            Action::SetChatModels(update) => Some(update.session_id),
+            _ => None,
+        };
+        if let Some(session_id) = model_session {
+            let change = match action {
+                Action::SetChatModels(update) => Some(update),
+                _ => None,
+            };
+            if self
+                .attached
+                .as_ref()
+                .is_some_and(|session| session.id == session_id)
+                && self.pending.is_none()
+                && self.pending_attach.is_none()
+            {
+                self.chat_models(session_id, change, false).await;
+            } else {
+                self.emit(Update::ChatModels {
+                    session_id,
+                    state: None,
+                    change: change.map(|update| update.change),
+                    error: Some("Wait for the current chat command to finish.".into()),
+                })
+                .await;
+            }
+            return Ok(());
         }
         if self.pending.is_some() || self.pending_attach.is_some() || self.summary.is_some() {
             let draft = match action {
@@ -435,6 +675,18 @@ impl Worker {
             }
             Action::Attach(id) => self.attach(id).await?,
             Action::Picker => self.picker().await?,
+            Action::ReadChatModels(_) | Action::SetChatModels(_) => {
+                unreachable!("handled before action admission")
+            }
+            Action::ReloadResources(id) => {
+                if self
+                    .attached
+                    .as_ref()
+                    .is_some_and(|session| session.id == id)
+                {
+                    self.resources(id, true).await;
+                }
+            }
             Action::CheckEphemeral => {
                 let mut client = connect(&self.paths).await?;
                 let sessions = picker::list_ephemeral(&mut client).await?;
@@ -484,6 +736,9 @@ impl Worker {
                 let entry = self.tree_entry(session_id, node_id).await?;
                 let text = match entry.payload {
                     NodePayload::Message(message) => self.tree_text(message.content).await?,
+                    NodePayload::UserShell(shell) => {
+                        Some(format!("$ {}\n{}", shell.command, shell.output))
+                    }
                     NodePayload::CustomMessage { content, .. } => self.tree_text(content).await?,
                     NodePayload::InterruptedAssistant {
                         content, reason, ..
@@ -529,12 +784,26 @@ impl Worker {
             }
             Action::SummarizeBranch(request) => self.start_branch_summary(request).await?,
             Action::Compact(request) => self.start_compaction(request).await?,
-            Action::CancelSummary(_) => unreachable!("handled before action admission"),
+            Action::RunShell(_) | Action::CancelShell { .. } | Action::CancelSummary(_) => {
+                unreachable!("handled before action admission")
+            }
             Action::Submit {
                 session,
                 branch,
                 text,
+                attachments,
             } => {
+                let prompt = self.editor_prompt(session.id, text, attachments);
+                let expanded = match self
+                    .expand_template(session.id, branch.id, &prompt, true)
+                    .await
+                {
+                    Ok(expanded) => expanded,
+                    Err(error) => {
+                        self.error(error, Some(prompt.text)).await;
+                        return Ok(());
+                    }
+                };
                 let assignment = if self.agent_card.is_some()
                     && self
                         .attached
@@ -546,12 +815,19 @@ impl Worker {
                     self.own_agent(&session).await
                 };
                 match assignment {
-                    Ok(Some(_)) => self.attach_agent_guidance(&session, text).await?,
-                    Ok(None) => {
-                        self.pending = Some(prompt_pending(session, branch, text));
-                        self.finish_pending().await?;
+                    Ok(Some(_)) => {
+                        self.attach_agent_guidance(&session, prompt, expanded)
+                            .await?
                     }
-                    Err(error) => self.error(error, Some(text)).await,
+                    Ok(None) => match prompt_pending(session, branch, &prompt, expanded.as_deref())
+                    {
+                        Ok(pending) => {
+                            self.pending = Some(pending);
+                            self.finish_pending().await?;
+                        }
+                        Err(error) => self.error(error, Some(prompt.text)).await,
+                    },
+                    Err(error) => self.error(error, Some(prompt.text)).await,
                 }
             }
             Action::QueueInput {
@@ -560,25 +836,55 @@ impl Worker {
                 lease,
                 kind,
                 text,
+                attachments,
             } => {
-                self.pending = Some(Pending {
-                    action: ClientAction::Execute(Box::new(CommandRequest::new(
-                        Command::QueueInput {
-                            session_id,
-                            branch_id,
-                            lease,
-                            input: QueuedInput {
-                                id: NodeId::new(),
-                                kind,
-                                text: text.clone(),
+                let prompt = self.editor_prompt(session_id, text, attachments);
+                let expanded = match self
+                    .expand_template(session_id, branch_id, &prompt, true)
+                    .await
+                    .and_then(|expanded| freeze_template(&prompt, expanded.as_deref()))
+                {
+                    Ok(expanded) => expanded,
+                    Err(error) => {
+                        self.error(error, Some(prompt.text)).await;
+                        return Ok(());
+                    }
+                };
+                let files = UserPrompt::new(String::new(), prompt.attachments);
+                let uploads = match files.prepare() {
+                    Ok((_, uploads)) => uploads,
+                    Err(error) => {
+                        self.error(error.into(), Some(prompt.text)).await;
+                        return Ok(());
+                    }
+                };
+                self.pending = Some(
+                    Pending {
+                        action: ClientAction::Execute(Box::new(CommandRequest::new(
+                            Command::QueueInput {
+                                session_id,
+                                branch_id,
+                                lease,
+                                input: QueuedInput {
+                                    id: NodeId::new(),
+                                    kind,
+                                    text: prompt.text.clone(),
+                                    expanded,
+                                    attachments: files
+                                        .attachments
+                                        .into_iter()
+                                        .map(|file| file.item)
+                                        .collect(),
+                                },
                             },
+                        ))),
+                        after: After::QueueInput {
+                            draft: prompt.text,
+                            uncertain: false,
                         },
-                    ))),
-                    after: After::QueueInput {
-                        draft: text,
-                        uncertain: false,
-                    },
-                });
+                    }
+                    .with_uploads(uploads.into()),
+                );
                 self.finish_pending().await?;
             }
             Action::TakeQueuedInputs {
@@ -739,15 +1045,7 @@ impl Worker {
                         }
                     ) =>
             {
-                let draft = match pending.after {
-                    After::Submit { draft }
-                    | After::QueueInput { draft, .. }
-                    | After::Upload { draft, .. }
-                    | After::Goal { draft, .. }
-                    | After::Agent { draft, .. } => Some(draft),
-                    After::Create { prompt } => prompt,
-                    _ => None,
-                };
+                let draft = pending.rejected_draft();
                 self.error(error.into(), draft).await;
                 return Ok(());
             }
@@ -798,6 +1096,7 @@ impl Worker {
                     MailKind::Answer => "Answer",
                     _ => "Mail",
                 };
+                self.emit(Update::Accepted).await;
                 self.emit(Update::AgentNotice(format!(
                     "{label} delivered to {}.",
                     mail.item.mail.to
@@ -815,30 +1114,20 @@ impl Worker {
             return Ok(());
         }
         if let After::Upload {
-            session,
-            branch,
-            draft,
+            expected,
+            remaining,
+            submit,
         } = pending.after
         {
-            let ServerResult::StoredBlob(source) = reply else {
+            if matches!(reply, ServerResult::StoredBlob(actual) if actual == expected) {
+                self.pending = Some(submit.with_uploads(remaining));
+            } else {
                 self.error(
-                    TuiError::Message("daemon returned an unexpected text upload receipt".into()),
-                    Some(draft),
+                    TuiError::Message("daemon returned an incorrect attachment receipt".into()),
+                    submit.rejected_draft(),
                 )
                 .await;
-                return Ok(());
-            };
-            let mut end = draft.len().min(16 * 1024);
-            while !draft.is_char_boundary(end) {
-                end -= 1;
             }
-            let mut message = Message::text(Role::User, "");
-            message.content = vec![ContentBlock::TextBlob {
-                source,
-                preview: draft[..end].to_owned(),
-                kind: TextBlobKind::Text,
-            }];
-            self.pending = Some(start_pending(*session, branch, message, draft));
             return Ok(());
         }
         let ServerResult::Command(receipt) = reply else {
@@ -977,6 +1266,7 @@ impl Worker {
         let nodes = self.history(branch.id, None).await?;
         self.attached = Some(session.clone());
         self.branch = Some(branch.clone());
+        self.shell = None;
         self.run = None;
         self.goal_card = None;
         self.agent_card = None;
@@ -992,6 +1282,9 @@ impl Worker {
             run: self.run.clone(),
         })
         .await;
+        self.chat_model_state = None;
+        self.chat_models(id, None, false).await;
+        self.resources(id, false).await;
         self.input_queue = None;
         self.refresh_input_queue(session.id, session.active_branch)
             .await?;
@@ -1014,13 +1307,32 @@ impl Worker {
             .deferred_prompt
             .as_ref()
             .is_some_and(|(session_id, _)| *session_id == id)
-            && let Some((_, text)) = self.deferred_prompt.take()
+            && let Some((_, prompt)) = self.deferred_prompt.take()
         {
-            self.pending = Some(prompt_pending(
-                self.attached.clone().expect("attached session"),
-                self.branch.clone().expect("attached branch"),
-                text,
-            ));
+            let prefix = prompt.input_prefix();
+            self.launch_prefix = (!prefix.is_empty()).then(|| (id, prefix.to_owned()));
+            if !prompt.attachments.is_empty() {
+                self.emit(Update::SubmittingAttachments(
+                    id,
+                    prompt.attachments.clone(),
+                ))
+                .await;
+            }
+            let result = self
+                .expand_template(id, session.active_branch, &prompt, false)
+                .await
+                .and_then(|expanded| {
+                    prompt_pending(
+                        session,
+                        self.branch.clone().expect("attached branch"),
+                        &prompt,
+                        expanded.as_deref(),
+                    )
+                });
+            match result {
+                Ok(pending) => self.pending = Some(pending),
+                Err(error) => self.error(error, Some(prompt.text)).await,
+            }
         }
         Ok(())
     }
@@ -1116,6 +1428,9 @@ impl Worker {
         if self.goal_refresh.is_some_and(|at| Instant::now() >= at) {
             self.refresh_goal_card(session.id).await;
             self.refresh_agent_card(&session).await;
+            if self.chat_model_state.is_some() {
+                self.chat_models(session.id, None, true).await;
+            }
         }
         Ok(())
     }

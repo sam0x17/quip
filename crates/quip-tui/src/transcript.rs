@@ -1,6 +1,7 @@
 //! Bounded transcript previews. The journal remains the full source of history.
 
 mod session;
+mod shell;
 mod tool;
 
 use crate::markdown::{MarkdownOptions, render_markdown};
@@ -102,6 +103,7 @@ enum EntryKind {
     Diagnostic,
     Custom { collapsed: Option<&'static str> },
     Tool { id: Option<String>, failed: bool },
+    Shell(shell::Card),
 }
 
 struct Entry {
@@ -171,7 +173,7 @@ impl Transcript {
 
     /// Immutable nodes already present in the window are ignored.
     pub(crate) fn append(&mut self, node: &ConversationNode) {
-        if self.entries.iter().any(|entry| entry.id == node.id) {
+        if self.contains_node(node.id) {
             return;
         }
         if self.entries.is_empty() && node.parent.is_some() {
@@ -244,6 +246,17 @@ impl Transcript {
         rows.finish(width)
     }
 
+    pub(crate) fn shell_preview_rows(
+        &self,
+        record: &quip_types::UserShellRecord,
+        spinner: char,
+        width: u16,
+    ) -> Vec<Line<'static>> {
+        let mut rows = Rows::new(self.theme);
+        shell::Card::live(record).render(&mut rows, width, self.tools, spinner);
+        rows.finish(width)
+    }
+
     // The terminal may discover theme colors after the first frame.
     pub(crate) fn set_theme(&mut self, theme: TranscriptTheme) {
         if self.theme != theme {
@@ -259,6 +272,10 @@ impl Transcript {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    pub(crate) fn contains_node(&self, id: NodeId) -> bool {
+        self.entries.iter().any(|entry| entry.id == id)
     }
 
     pub(crate) fn oldest_id(&self) -> Option<NodeId> {
@@ -391,7 +408,9 @@ impl Entry {
         tools: bool,
         result: impl Fn(usize) -> Option<&'a Entry>,
     ) {
-        if self.sections.is_empty() && !matches!(self.kind, EntryKind::Tool { .. }) {
+        if self.sections.is_empty()
+            && !matches!(self.kind, EntryKind::Tool { .. } | EntryKind::Shell(_))
+        {
             return;
         }
         let base = crate::palette::role("text");
@@ -544,6 +563,7 @@ impl Entry {
                 };
                 render_tool(rows, width, "Tool result", &call, "", Some(self), tools);
             }
+            EntryKind::Shell(card) => card.render(rows, width, tools, ' '),
         }
     }
 }
@@ -1035,6 +1055,11 @@ fn preview(node: &ConversationNode) -> Entry {
             }
             Role::System => {}
         },
+        NodePayload::UserShell(result) => {
+            let card = shell::Card::saved(result);
+            builder.bytes = card.bytes();
+            kind = EntryKind::Shell(card);
+        }
         NodePayload::InterruptedAssistant {
             content,
             reason,

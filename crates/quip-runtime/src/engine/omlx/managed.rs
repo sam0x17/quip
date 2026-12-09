@@ -9,7 +9,9 @@ use crate::{
 };
 use fs2::FileExt;
 use quip_agent::executor::InferenceGate;
-use quip_models::{OpenAiProvider, ProviderProfile, StreamLimits, catalog::CatalogEntry};
+use quip_models::{
+    EndpointConfig, OpenAiProvider, ProviderProfile, StreamLimits, catalog::CatalogEntry,
+};
 use quip_types::{CommandId, SessionId};
 use rustix::fs::{Mode, OFlags};
 use std::{
@@ -71,7 +73,7 @@ impl ManagedOmlxPlan {
     }
 
     pub(crate) async fn start(
-        self,
+        &self,
         paths: &RuntimePaths,
     ) -> RuntimeResult<(ExecutionConfig, OmlxEngine)> {
         if paths.config != self.config_dir {
@@ -128,23 +130,30 @@ impl ManagedOmlxPlan {
         drop(process_lease);
         let admission = engine.admission();
         let first = admission.try_acquire(0).map_err(engine_error)?;
+        let mut execution = self.execution(first.endpoint_config().map_err(engine_error)?)?;
+        execution.managed_inference = Some(ManagedInference::new(
+            admission.clone(),
+            execution.provider.clone(),
+            self.catalog.id,
+            self.catalog.mac_profile.max_output_tokens,
+        )?);
+        Ok((execution, engine))
+    }
+
+    pub(crate) fn execution(&self, endpoint: EndpointConfig) -> RuntimeResult<ExecutionConfig> {
         let profile = self.catalog.mac_profile;
         let mut execution = ExecutionConfig::qwen_with_endpoint(
-            first.endpoint_config().map_err(engine_error)?,
-            first.alias(),
-            self.exec_helper,
+            endpoint,
+            profile.model_alias,
+            self.exec_helper.clone(),
             u64::from(profile.context_tokens),
             profile.max_output_tokens,
         )?;
-        execution.managed_inference = Some(ManagedInference::new(
-            admission,
-            execution.provider.clone(),
-            profile.max_output_tokens,
-        )?);
+        execution.configure_chat_models("oMLX", [self.catalog.id]);
         execution.max_active_runs = self.managed.max_active_runs;
         self.settings
             .apply_execution_preferences(&mut execution, self.managed.replay_thinking);
-        Ok((execution, engine))
+        Ok(execution)
     }
 }
 
@@ -249,9 +258,10 @@ impl InferenceGate for SlotGate {
 }
 
 struct Slot {
+    model_id: String,
     provider: OpenAiProvider,
     permit: Arc<Semaphore>,
-    gate: Arc<SlotGate>,
+    gate: Arc<dyn InferenceGate>,
     assigned: Arc<AtomicUsize>,
 }
 
@@ -277,6 +287,7 @@ impl ManagedInference {
     fn new(
         admission: OmlxAdmission,
         first: OpenAiProvider,
+        model_id: &str,
         output_tokens: u32,
     ) -> RuntimeResult<Self> {
         let mut slots = Vec::with_capacity(admission.aliases().len());
@@ -292,6 +303,7 @@ impl ManagedInference {
                     .map_err(engine_error)?
             };
             slots.push(Slot {
+                model_id: model_id.into(),
                 provider,
                 permit: Arc::new(Semaphore::new(1)),
                 gate: Arc::new(SlotGate {
@@ -304,22 +316,43 @@ impl ManagedInference {
         Ok(Self(slots.into()))
     }
 
-    pub(crate) fn route(&self, session: SessionId) -> ManagedRoute {
+    pub(crate) fn single(provider: OpenAiProvider, gate: Arc<dyn InferenceGate>) -> Self {
+        Self(Arc::from([Slot {
+            model_id: provider.profile().model.clone(),
+            provider,
+            permit: Arc::new(Semaphore::new(1)),
+            gate,
+            assigned: Arc::new(AtomicUsize::new(0)),
+        }]))
+    }
+
+    pub(crate) fn activity(&self) -> (u64, u64) {
+        self.0.iter().fold((0, 0), |(active, queued), slot| {
+            let active_here = 1 - slot.permit.available_permits() as u64;
+            let assigned = slot.assigned.load(Ordering::Relaxed) as u64;
+            (
+                active + active_here,
+                queued + assigned.saturating_sub(active_here),
+            )
+        })
+    }
+
+    pub(crate) fn route_model(&self, session: SessionId, model_id: &str) -> Option<ManagedRoute> {
         // Stable preference preserves the common single-chat prefix cache. When
         // it is occupied, distribute otherwise concurrent runs across slots.
         let start = (session.0.as_u128() % self.0.len() as u128) as usize;
         let slot = self.0[start..]
             .iter()
             .chain(self.0[..start].iter())
-            .min_by_key(|slot| slot.assigned.load(Ordering::Relaxed))
-            .expect("managed oMLX always has at least one slot");
+            .filter(|slot| slot.model_id == model_id)
+            .min_by_key(|slot| slot.assigned.load(Ordering::Relaxed))?;
         slot.assigned.fetch_add(1, Ordering::Relaxed);
-        ManagedRoute {
+        Some(ManagedRoute {
             provider: slot.provider.clone(),
             permit: slot.permit.clone(),
             gate: slot.gate.clone(),
             assignment: SlotAssignment(slot.assigned.clone()),
-        }
+        })
     }
 }
 
@@ -367,10 +400,11 @@ mod tests {
         )
         .unwrap();
         drop(first);
-        let routes = ManagedInference::new(admission, provider, 32_768).unwrap();
+        let routes =
+            ManagedInference::new(admission, provider, "qwen4-abliterated", 32_768).unwrap();
         let session = "00000000-0000-0000-0000-000000000008".parse().unwrap();
-        let one = routes.route(session);
-        let two = routes.route(session);
+        let one = routes.route_model(session, "qwen4-abliterated").unwrap();
+        let two = routes.route_model(session, "qwen4-abliterated").unwrap();
         assert_eq!(one.provider.profile().model, "local-qwen4");
         assert_eq!(two.provider.profile().model, "local-qwen4-2");
         assert!(two.provider.supports_token_counting());
@@ -378,7 +412,12 @@ mod tests {
         assert_eq!(two.permit.available_permits(), 1);
         drop((one, two));
         assert_eq!(
-            routes.route(session).provider.profile().model,
+            routes
+                .route_model(session, "qwen4-abliterated")
+                .unwrap()
+                .provider
+                .profile()
+                .model,
             "local-qwen4"
         );
     }

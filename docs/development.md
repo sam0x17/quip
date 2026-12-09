@@ -155,10 +155,22 @@ configuration for an external endpoint. `quip doctor --json` emits the same
 report for scripts. Failed checks exit with status 1. Notices such as a fresh
 configuration or a stopped daemon exit with status 0 when all other checks pass.
 
-`daemon stop` and `daemon restart` refuse while work is active. Use `--force`
-to record a pause and wait for owned work to wind down. Restart preserves those
-paused runs for explicit resume. `daemon rollback` restores the previous
-registration after stop, or removes the registration after a first install.
+`quip start`, `quip stop`, and `quip restart` use the same service controls as
+their `quip daemon` counterparts. Stop and restart refuse while work is active.
+Use `--force` to record a pause and wait for owned work to wind down. Restart
+preserves those paused runs for explicit resume. `quip daemon rollback` restores
+the previous registration after stop, or removes it after a first install.
+
+`quip engine stop` stops the managed inference backend while the daemon stays
+running. The stop inhibits automatic loading across daemon restarts.
+`quip engine start` clears the inhibitor and starts the backend. Engine stop
+and restart refuse while inference requests are active or queued, or while a
+model is loading. Pass `--force` to interrupt Quip's inference for the operation.
+
+`quip engine status` reports the inference backend, automatic loading status,
+and available activity. External endpoints support inspection through this
+command. `quip daemon status` reports the service registration and lifecycle.
+`quip status` reports the daemon and its durable event cursor.
 
 On a development installation, `quip update --from-binary PATH --sha256 DIGEST
 --wait` stages an approved build and applies it when the service is idle. It
@@ -549,6 +561,55 @@ stored with source provenance and enter the active context without duplicating
 an already loaded body. Configure discovery in the `[skills]` table using
 `enabled`, `codex`, `claude`, `claude_plugins`, `additional_dirs`, and
 `disabled_skills`. Changes apply at the next daemon start.
+
+### Project instructions and prompt templates
+
+Quip reads instructions when a turn starts or resumes. It puts the custom
+system prompt after its built-in instructions, then adds files from the Pi
+agent directory, the Quip config directory, and each ancestor of the chat's
+working directory, ending with the working directory itself. The Pi agent
+directory defaults to `~/.pi/agent`. The chat's captured `HOME` and
+`PI_CODING_AGENT_DIR` determine that path.
+
+Each directory contributes its first readable instruction file. Quip checks
+`AGENTS.override.md`, `AGENTS.md`, `AGENTS.MD`, `CLAUDE.md`, and `CLAUDE.MD`
+in that order.
+In a linked worktree nested inside the main checkout, the worktree copy
+supersedes the main checkout's file of the same name.
+
+Save a template as `.quip/prompts/review.md` in the directory where you
+launch the chat. This example defines a `/review` command.
+
+```markdown
+---
+description: Review a file
+argument-hint: '<file> [focus]'
+---
+Review $1 for ${2:-correctness}.
+```
+
+Enter `/review "src/main file.rs" performance` to send
+`Review src/main file.rs for performance.` as the user message. Single or
+double quotes group arguments containing spaces. `$@` or `$ARGUMENTS` inserts
+all arguments, and `${@:2}` inserts the second argument onward. An argument
+containing a literal `$1` keeps that spelling. Only the selected template
+enters the conversation.
+
+Quip looks for `*.md` directly under the working directory's `.quip/prompts`
+and `.pi/prompts`, then under `prompts` in the Quip config and Pi agent
+directories. The first matching name wins. Built-in commands keep their
+names. For more templates, set `prompt_paths = ["~/more prompts", "review.md"]`
+at the top level of `~/.quip/settings.toml`. These additional files and
+directories are searched last. Relative paths start at the chat's working
+directory.
+
+Use `/reload` to refresh slash completion after adding or removing templates.
+Ctrl+O shows the instruction and template paths in the startup header,
+including diagnostics for unreadable, malformed, or duplicate resources.
+Missing default directories are skipped. A submitted or queued template
+keeps its expanded text if the file changes. Edits to project instructions
+take effect on the next execution. Discovery reads text files and never runs
+project code.
 
 ## Feature boundaries
 

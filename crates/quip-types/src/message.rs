@@ -6,6 +6,21 @@ use serde_json::Value;
 pub const MAX_SKILL_BODY_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_TEXT_BLOB_PREVIEW_BYTES: usize = 16 * 1024;
 
+/// Recognize the four inline image formats accepted by Quip's model providers.
+pub fn image_media_type(header: &[u8]) -> Option<&'static str> {
+    if header.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if header.starts_with(b"\xff\xd8\xff") {
+        Some("image/jpeg")
+    } else if header.starts_with(b"GIF87a") || header.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if header.starts_with(b"RIFF") && header.get(8..12) == Some(b"WEBP") {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TextBlobKind {
@@ -102,6 +117,17 @@ impl Message {
     }
 }
 
+/// Recorded output from a shell command the user ran directly.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserShellResult {
+    pub command: String,
+    pub output: String,
+    pub exit_code: Option<i32>,
+    pub cancelled: bool,
+    pub exclude_from_context: bool,
+    pub truncated: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolDefinition {
     pub name: String,
@@ -149,6 +175,7 @@ pub enum ImportedMetadata {
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum NodePayload {
     Message(Message),
+    UserShell(UserShellResult),
     /// Visible diagnostic history; never projected into executable context.
     InterruptedAssistant {
         run_id: crate::RunId,
@@ -191,4 +218,17 @@ pub enum NodePayload {
         source_format: String,
         original: Value,
     },
+}
+
+impl NodePayload {
+    /// Excluded shell records appear in history but consume no provider context budget.
+    pub fn is_excluded_user_shell(&self) -> bool {
+        matches!(
+            self,
+            Self::UserShell(UserShellResult {
+                exclude_from_context: true,
+                ..
+            })
+        )
+    }
 }

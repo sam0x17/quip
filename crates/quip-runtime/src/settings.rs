@@ -5,6 +5,7 @@ pub(crate) mod filesystem;
 mod mcp;
 mod store;
 pub use mcp::{McpServerSettings, McpSettings};
+pub use quip_types::Appearance;
 pub use store::SettingsStore;
 pub(crate) use store::{SettingsActivation, SetupSettings};
 
@@ -45,6 +46,8 @@ pub enum SettingsError {
     Invalid(&'static str),
     #[error("model credential: {0}")]
     Credential(&'static str),
+    #[error("managed llama.cpp: {0}")]
+    ManagedLlama(String),
     #[error(transparent)]
     ManagedOmlx(#[from] crate::engine::omlx::OmlxError),
     #[error("settings filesystem operation failed: {0}")]
@@ -59,9 +62,12 @@ pub struct Settings {
     pub execution: ExecutionSettings,
     #[serde(default)]
     pub system_prompt: String,
+    /// Additional Markdown prompt files or directories, relative to the session cwd.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prompt_paths: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_editor: Option<String>,
-    #[serde(default, skip_serializing_if = "Appearance::is_default")]
+    #[serde(default, skip_serializing_if = "appearance_is_default")]
     pub appearance: Appearance,
     #[serde(default)]
     pub skills: SkillPreferences,
@@ -92,6 +98,7 @@ impl Default for Settings {
             revision: 0,
             execution: ExecutionSettings::JournalOnly,
             system_prompt: String::new(),
+            prompt_paths: Vec::new(),
             external_editor: None,
             appearance: Appearance::default(),
             skills: SkillPreferences::default(),
@@ -105,17 +112,8 @@ impl Default for Settings {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
-pub struct Appearance {
-    pub hide_thinking: bool,
-    pub expand_tool_output: bool,
-}
-
-impl Appearance {
-    fn is_default(&self) -> bool {
-        *self == Self::default()
-    }
+fn appearance_is_default(appearance: &Appearance) -> bool {
+    *appearance == Appearance::default()
 }
 
 fn lightpanda_enabled_by_default() -> bool {
@@ -140,6 +138,60 @@ pub enum ExecutionSettings {
     JournalOnly,
     ExternalQwen(ExternalQwenSettings),
     ManagedOmlx(ManagedOmlxSettings),
+    ManagedLlamaCpp(ManagedLlamaSettings),
+}
+
+/// Candidate Linux CUDA profile. Hardware qualification starts at 8K with one slot.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ManagedLlamaSettings {
+    pub model: String,
+    pub idle_timeout_seconds: u32,
+    pub context_tokens: u32,
+    pub output_tokens: u32,
+    pub max_active_runs: usize,
+    pub replay_thinking: bool,
+}
+
+impl Default for ManagedLlamaSettings {
+    fn default() -> Self {
+        Self {
+            model: default_managed_model(),
+            idle_timeout_seconds: default_idle_timeout(),
+            context_tokens: 8_192,
+            output_tokens: 1_024,
+            max_active_runs: default_active_runs(),
+            replay_thinking: true,
+        }
+    }
+}
+
+impl ManagedLlamaSettings {
+    fn validate(&self) -> SettingsResult<()> {
+        if quip_models::catalog::catalog_entry(&self.model).is_none() {
+            return Err(SettingsError::Invalid("unknown managed Linux model"));
+        }
+        if !(1..=64).contains(&self.max_active_runs) {
+            return Err(SettingsError::Invalid(
+                "active-run limit must be between 1 and 64",
+            ));
+        }
+        if self.context_tokens < 2
+            || self.context_tokens > 1_048_576
+            || self.output_tokens == 0
+            || self.output_tokens >= self.context_tokens
+        {
+            return Err(SettingsError::Invalid(
+                "invalid context or output capacity for the CUDA profile",
+            ));
+        }
+        if self.idle_timeout_seconds > i32::MAX as u32 {
+            return Err(SettingsError::Invalid(
+                "the CUDA idle timeout must fit a nonnegative 32-bit integer",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -227,6 +279,8 @@ pub struct ExternalQwenSettings {
     pub endpoint: String,
     pub tokenizer_endpoint: Option<String>,
     pub model: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub additional_models: Vec<String>,
     pub context_tokens: u64,
     pub output_tokens: u32,
     pub auth: Option<AuthReference>,
@@ -241,6 +295,7 @@ impl Default for ExternalQwenSettings {
             endpoint: "http://127.0.0.1:8000/v1/chat/completions".into(),
             tokenizer_endpoint: None,
             model: "local-qwen4".into(),
+            additional_models: Vec::new(),
             context_tokens: 1_048_576,
             output_tokens: 32_768,
             auth: None,
@@ -450,6 +505,16 @@ impl Settings {
         {
             return Err(SettingsError::Invalid("invalid external editor command"));
         }
+        if self.prompt_paths.len() > 128
+            || self.prompt_paths.iter().any(|path| {
+                path.to_str()
+                    .is_none_or(|p| p.is_empty() || p.len() > 4096 || p.contains('\0'))
+            })
+        {
+            return Err(SettingsError::Invalid(
+                "prompt paths must be bounded UTF-8 paths",
+            ));
+        }
         self.model_storage.validate()?;
         self.mcp.validate()?;
         if !self.agents.valid() {
@@ -498,12 +563,18 @@ impl Settings {
         }
         if let ExecutionSettings::ExternalQwen(external) = &self.execution {
             external.endpoint_config()?;
-            if external.model.is_empty()
-                || external.model.len() > 1024
-                || external.model.chars().any(char::is_control)
+            let mut models = std::collections::HashSet::new();
+            if external.additional_models.len() > 63
+                || external.models().any(|id| {
+                    id.trim() != id
+                        || id.is_empty()
+                        || id.len() > 1024
+                        || id.chars().any(char::is_control)
+                        || !models.insert(id)
+                })
             {
                 return Err(SettingsError::Invalid(
-                    "model name must be nonempty and bounded",
+                    "external model IDs must be unique, nonempty and bounded",
                 ));
             }
             if !(1..=64).contains(&external.inference_slots)
@@ -528,6 +599,9 @@ impl Settings {
             }
         }
         if let ExecutionSettings::ManagedOmlx(managed) = &self.execution {
+            managed.validate()?;
+        }
+        if let ExecutionSettings::ManagedLlamaCpp(managed) = &self.execution {
             managed.validate()?;
         }
         Ok(())
@@ -566,9 +640,9 @@ impl Settings {
         let external = match &self.execution {
             ExecutionSettings::ExternalQwen(external) => external,
             ExecutionSettings::JournalOnly => return Ok(None),
-            ExecutionSettings::ManagedOmlx(_) => {
+            ExecutionSettings::ManagedOmlx(_) | ExecutionSettings::ManagedLlamaCpp(_) => {
                 return Err(SettingsError::Invalid(
-                    "managed oMLX must be started by the daemon",
+                    "managed inference must be started by the daemon",
                 ));
             }
         };
@@ -589,6 +663,7 @@ impl Settings {
             external.output_tokens,
         )
         .map_err(|_| SettingsError::Invalid("execution configuration could not be constructed"))?;
+        config.configure_chat_models("OpenAI-compatible", external.models());
         config.inference_slots = external.inference_slots;
         config.max_active_runs = external.max_active_runs;
         self.apply_execution_preferences(&mut config, external.replay_thinking);
@@ -625,6 +700,11 @@ impl Settings {
 }
 
 impl ExternalQwenSettings {
+    fn models(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.model.as_str())
+            .chain(self.additional_models.iter().map(String::as_str))
+    }
+
     fn endpoint_config(&self) -> SettingsResult<EndpointConfig> {
         let mut endpoint = EndpointConfig::new(&self.endpoint)
             .map_err(|_| SettingsError::Invalid("invalid chat endpoint"))?;
@@ -699,12 +779,23 @@ impl fmt::Debug for Settings {
             .finish()
     }
 }
+impl ExecutionSettings {
+    pub fn managed_model(&self) -> Option<&str> {
+        match self {
+            Self::ManagedOmlx(managed) => Some(&managed.model),
+            Self::ManagedLlamaCpp(managed) => Some(&managed.model),
+            _ => None,
+        }
+    }
+}
+
 impl fmt::Debug for ExecutionSettings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::JournalOnly => "JournalOnly",
             Self::ExternalQwen(_) => "ExternalQwen([redacted])",
             Self::ManagedOmlx(_) => "ManagedOmlx([configured])",
+            Self::ManagedLlamaCpp(_) => "ManagedLlamaCpp([configured])",
         })
     }
 }

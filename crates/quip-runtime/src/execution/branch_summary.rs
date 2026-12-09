@@ -2,7 +2,7 @@ use super::*;
 use quip_agent::{
     bridge::OpenAiSummarizer,
     compaction::{self, CompactionReason},
-    executor::{LoadedContext, fixed_costs, load_context},
+    executor::{InferenceRouter, LoadedContext, fixed_costs, load_context},
 };
 use quip_store::Store;
 use std::collections::VecDeque;
@@ -334,13 +334,7 @@ impl Supervisor {
         let options = self.config.request_options.clone();
         let mut policy = self.config.policy;
         policy.replay_thinking = options.replay_thinking;
-        let managed = self
-            .config
-            .managed_inference
-            .as_ref()
-            .map(|engine| engine.route(session));
-        let external = self.config.provider.clone();
-        let external_permit = self.admission.clone();
+        let inference = self.chat_inference(&journal);
         let cancellation = Cancellation::new();
         let token = cancellation.clone();
         let candidate = request.clone();
@@ -354,17 +348,30 @@ impl Supervisor {
                 SummarySource::Unchanged(result) => return Ok(result),
                 source => source,
             };
-            let (provider, permit, gate, _assignment) = match managed {
-                Some(route) => (route.provider, route.permit, Some(route.gate), Some(route.assignment)),
-                None => (external, external_permit, None, None),
+            let route = tokio::select! {
+                biased;
+                _ = token.cancelled() => return Err(summary_cancelled()),
+                route = inference.route(session, None, private) => route.map_err(store_error)?.ok_or_else(engine_disabled)?,
             };
-            let provider = if private { provider.without_cache_store() } else { provider };
+            let (provider, permit, gate, revoked, _assignment) =
+                (route.provider, route.permit, route.gate, route.revoked, route.assignment);
+            let _engine = gate.as_ref().map(|gate| gate.acquire()).transpose().map_err(|message| {
+                if revoked.is_cancelled() { engine_disabled() } else { protocol(ErrorCode::Busy, message) }
+            })?;
             let _permit = tokio::select! {
                 biased;
-                _ = token.cancelled() => return Err(protocol(ErrorCode::Busy, "summary cancelled")),
+                _ = token.cancelled() => return Err(summary_cancelled()),
+                _ = revoked.cancelled() => return Err(engine_disabled()),
                 result = permit.acquire_owned() => result.map_err(|_| protocol(ErrorCode::Busy, "inference admission closed"))?,
             };
-            let _engine = gate.map(|gate| gate.acquire()).transpose().map_err(|message| protocol(ErrorCode::Busy, message))?;
+            if let Some(gate) = gate {
+                tokio::select! {
+                    biased;
+                    _ = token.cancelled() => return Err(summary_cancelled()),
+                    _ = revoked.cancelled() => return Err(engine_disabled()),
+                    result = gate.check_dispatch() => result.map_err(|message| protocol(ErrorCode::Busy, message))?,
+                }
+            }
             let summarization_cancel = compaction::Cancellation::default();
             let mut summarizer = OpenAiSummarizer(&provider);
             let summary = summarize_source(
@@ -382,6 +389,7 @@ impl Supervisor {
                     summarization_cancel.cancel();
                     summary.await
                 },
+                _ = revoked.cancelled() => return Err(engine_disabled()),
                 result = &mut summary => result,
             };
             result.map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()))
@@ -401,6 +409,14 @@ impl Supervisor {
         );
         Ok(running)
     }
+}
+
+fn engine_disabled() -> ProtocolError {
+    protocol(ErrorCode::Busy, ENGINE_DISABLED_RUN_REASON)
+}
+
+fn summary_cancelled() -> ProtocolError {
+    protocol(ErrorCode::Busy, "summary cancelled")
 }
 
 fn check_identity(
@@ -550,6 +566,9 @@ async fn load_entries(
             .map_err(store_error)?;
         cursor = page.last().and_then(|last| last.parent);
         for node in page {
+            if node.payload.is_excluded_user_shell() {
+                continue;
+            }
             let node_bytes = serde_json::to_vec(&node)
                 .map_err(|error| protocol(ErrorCode::Internal, error.to_string()))?
                 .len();

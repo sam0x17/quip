@@ -4,7 +4,7 @@ use super::*;
 use quip_store::{AgentTurnClaim, AgentTurnTrigger};
 
 impl Supervisor {
-    pub(in crate::execution) fn notify_agent_scheduler(&self) {
+    pub(crate) fn notify_agent_scheduler(&self) {
         self.coordination.signal();
     }
 
@@ -14,11 +14,12 @@ impl Supervisor {
             matches!(child.workspace, AgentWorkspace::Shared)
                 && child.permissions.files == AgentFileAccess::ReadWrite
         });
-        self.active.values().any(|active| {
-            (shared_writer || active.shared_writer)
-                && (active.directory.starts_with(directory)
-                    || directory.starts_with(&active.directory))
-        })
+        (shared_writer && self.user_shells.overlaps_directory(directory))
+            || self.active.values().any(|active| {
+                (shared_writer || active.shared_writer)
+                    && (active.directory.starts_with(directory)
+                        || directory.starts_with(&active.directory))
+            })
     }
 
     pub(crate) async fn recover_agents(&mut self) -> Result<()> {
@@ -43,6 +44,9 @@ impl Supervisor {
 
     pub(crate) async fn schedule_agents(&mut self) -> Result<()> {
         self.stop_ineligible_children().await?;
+        if !self.engine_available() {
+            return Ok(());
+        }
         let mut after = None;
         loop {
             let page = self

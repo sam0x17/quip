@@ -1,3 +1,108 @@
 //! Daemon-side adapters for managed inference processes.
 
+mod controller;
+mod linux_managed;
+pub mod linux_provision;
+pub mod llama;
+pub mod llama_weights;
 pub mod omlx;
+mod verified_model;
+
+use crate::{Result, RuntimeError, execution::protocol};
+pub(crate) use controller::{EngineControl, EngineController, EnginePlan, EngineRoutes};
+pub use linux_managed::{ManagedLlamaPlan, check_candidate_host};
+use quip_types::{EngineActivity, ErrorCode};
+
+pub(crate) enum EngineShutdownPermit {
+    Omlx(omlx::OmlxShutdownPermit),
+    Llama(llama::LlamaShutdownPermit),
+}
+
+pub(crate) enum ManagedEngine {
+    Omlx(Box<omlx::OmlxEngine>),
+    Llama(Box<llama::LlamaEngine>),
+}
+
+impl ManagedEngine {
+    pub(crate) async fn wait_for_exit(&mut self) -> Result<()> {
+        match self {
+            Self::Omlx(engine) => engine.wait_for_exit().await.map_err(state_error),
+            Self::Llama(engine) => engine.wait_for_exit().await.map_err(state_error),
+        }
+    }
+
+    pub(crate) async fn prepare_stop(&mut self) -> Result<EngineShutdownPermit> {
+        match self {
+            Self::Omlx(engine) => engine
+                .prepare_stop()
+                .await
+                .map(EngineShutdownPermit::Omlx)
+                .map_err(|error| match error {
+                    omlx::OmlxError::Busy => protocol(ErrorCode::Busy, error.to_string()).into(),
+                    error => state_error(error),
+                }),
+            Self::Llama(engine) => engine
+                .prepare_stop()
+                .await
+                .map(EngineShutdownPermit::Llama)
+                .map_err(|error| match error {
+                    llama::LlamaError::Busy => protocol(ErrorCode::Busy, error.to_string()).into(),
+                    error => state_error(error),
+                }),
+        }
+    }
+
+    pub(crate) async fn stop_prepared(&mut self, permit: EngineShutdownPermit) -> Result<()> {
+        match (self, permit) {
+            (Self::Omlx(engine), EngineShutdownPermit::Omlx(permit)) => {
+                engine.stop_prepared(permit).await.map_err(state_error)
+            }
+            (Self::Llama(engine), EngineShutdownPermit::Llama(permit)) => {
+                engine.stop_prepared(permit).await.map_err(state_error)
+            }
+            _ => Err(state_error("shutdown permit belongs to another backend")),
+        }
+    }
+
+    pub(crate) async fn status(&mut self) -> Result<Option<(u32, EngineActivity)>> {
+        match self {
+            Self::Omlx(engine) => Ok(engine.status().await.map_err(state_error)?.map(|status| {
+                (
+                    status.pid,
+                    EngineActivity {
+                        loaded_models: status.loaded_models,
+                        loading_models: status.loading_models,
+                        active_requests: status.active_requests,
+                        queued_requests: status.queued_requests,
+                    },
+                )
+            })),
+            Self::Llama(engine) => {
+                let pid = engine.pid();
+                Ok(engine
+                    .status()
+                    .await
+                    .map_err(state_error)?
+                    .map(|status| (pid, status)))
+            }
+        }
+    }
+
+    pub(crate) async fn force_stop(&mut self) -> Result<()> {
+        match self {
+            Self::Omlx(engine) => engine.stop(true).await.map_err(state_error),
+            Self::Llama(engine) => engine.stop_owned().await.map_err(state_error),
+        }
+    }
+
+    pub(crate) async fn stop(&mut self, force: bool) -> Result<()> {
+        match self {
+            Self::Omlx(engine) => engine.stop(force).await.map_err(state_error),
+            Self::Llama(engine) => engine.stop(force).await.map_err(state_error),
+        }
+    }
+}
+
+fn state_error(error: impl std::fmt::Display) -> RuntimeError {
+    RuntimeError::State(error.to_string())
+}

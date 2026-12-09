@@ -2,6 +2,10 @@
 
 mod agents;
 mod app;
+mod clipboard;
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub use clipboard::macos::write_macos_clipboard;
 mod editor;
 pub mod external_editor;
 mod goal;
@@ -21,7 +25,7 @@ pub enum LaunchMode {
     New {
         ephemeral: bool,
         cwd: PathBuf,
-        initial_prompt: Option<String>,
+        initial_prompt: Option<quip_runtime::prompt::UserPrompt>,
     },
     Resume {
         session: Option<SessionId>,
@@ -68,4 +72,17 @@ pub async fn run_with_settings(
     source: Arc<dyn settings::Source>,
 ) -> Result<(), TuiError> {
     app::run(paths, mode, terminal, Some(source)).await
+}
+
+/// Identify a slash command that a prompt template can provide.
+pub fn prompt_template_name(input: &str) -> Option<&str> {
+    let name = input
+        .strip_prefix('/')?
+        .split(|ch: char| (ch.is_whitespace() && ch != '\u{0085}') || ch == '\u{feff}')
+        .next()?;
+    (!name.is_empty()
+        && !name.contains('/')
+        && !name.chars().any(char::is_control)
+        && !app::completion::is_builtin(name))
+    .then_some(name)
 }

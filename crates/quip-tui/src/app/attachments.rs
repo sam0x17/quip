@@ -1,0 +1,311 @@
+use super::App;
+use crate::clipboard::{self, Clipboard};
+use crossterm::event::{Event, KeyCode};
+use quip_runtime::prompt::{Attachment, UserPrompt};
+use quip_types::{MAX_PROMPT_IMAGE_BYTES, MAX_PROMPT_IMAGES, SessionId};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
+use std::{collections::VecDeque, future::Future, pin::Pin};
+
+/// Draft data is confined to the chat where it was pasted. A queued attachment
+/// restored by another client uses its existing blob instead of rereading a path.
+#[derive(Default)]
+pub(super) struct Attachments {
+    drafts: HashMap<SessionId, Vec<Attachment>>,
+    pub(super) paste: Option<Paste>,
+    pub(super) reading: bool,
+    queued: VecDeque<Event>,
+    queued_bytes: usize,
+    pub(super) submitted: Option<(SessionId, Vec<Attachment>)>,
+}
+
+pub(super) enum Paste {
+    Clipboard,
+    Drop { text: String, paths: Vec<PathBuf> },
+}
+
+impl Attachments {
+    pub(super) fn queue(&mut self, event: Event) -> Result<(), &'static str> {
+        let bytes = if let Event::Paste(text) = &event {
+            text.len()
+        } else {
+            1
+        };
+        if self.queued.len() >= 256
+            || self.queued_bytes.saturating_add(bytes) > crate::editor::MAX_INPUT_BYTES
+        {
+            return Err("Too much input while reading the attachment.");
+        }
+        self.queued_bytes += bytes;
+        self.queued.push_back(event);
+        Ok(())
+    }
+
+    pub(super) fn next_event(&mut self) -> Option<Event> {
+        let event = self.queued.pop_front()?;
+        self.queued_bytes -= if let Event::Paste(text) = &event {
+            text.len()
+        } else {
+            1
+        };
+        Some(event)
+    }
+
+    pub(super) fn cancel(&mut self) {
+        self.reading = false;
+        self.queued.clear();
+        self.queued_bytes = 0;
+    }
+
+    pub(super) fn discard_submits(&mut self) {
+        let before = self.queued.len();
+        self.queued
+            .retain(|e| !matches!(e, Event::Key(k) if k.code == KeyCode::Enter));
+        self.queued_bytes -= before - self.queued.len();
+    }
+
+    pub(super) fn selected(&self, id: SessionId, text: &str) -> Vec<Attachment> {
+        self.drafts
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .filter(|file| file.item.selected_by(text))
+            .cloned()
+            .collect()
+    }
+
+    pub(super) fn forget(&mut self, id: SessionId) {
+        self.drafts.remove(&id);
+    }
+
+    pub(super) fn restore(&mut self, id: SessionId, files: Vec<Attachment>) {
+        let existing = self.drafts.entry(id).or_default();
+        for file in files {
+            if !existing.iter().any(|f| f.item == file.item) {
+                existing.push(file);
+            }
+        }
+    }
+
+    fn stage(&mut self, id: SessionId, files: &[Attachment], draft: &str) -> Result<(), String> {
+        let mut current = self.selected(id, draft);
+        for file in files {
+            // Inserting the same displayed path twice after it changed would
+            // give one label two meanings. Keep the original snapshot.
+            if let Some(previous) = current.iter().find(|f| f.item.label == file.item.label) {
+                if previous.item != file.item {
+                    return Err(
+                        "The draft already contains an earlier version of this file.".into(),
+                    );
+                }
+            } else {
+                current.push(file.clone());
+            }
+        }
+        let bytes: u64 = current.iter().map(|f| f.item.source.byte_length).sum();
+        let total: u64 = self
+            .drafts
+            .iter()
+            .filter(|(session, _)| **session != id)
+            .flat_map(|(_, files)| files)
+            .map(|file| file.item.source.byte_length)
+            .sum();
+        if current.len() > MAX_PROMPT_IMAGES
+            || bytes > MAX_PROMPT_IMAGE_BYTES as u64
+            || bytes + total > 64 * 1024 * 1024
+        {
+            return Err(
+                "Attachments exceed the draft limit (16 files, 32 MiB per chat, 64 MiB total)."
+                    .into(),
+            );
+        }
+        self.drafts.insert(id, current);
+        Ok(())
+    }
+}
+
+pub(super) fn dropped_paths(text: &str) -> Option<Vec<PathBuf>> {
+    if text.is_empty() || text.len() > 64 * 1024 {
+        return None;
+    }
+    let text = text.trim();
+    if !text.starts_with(['/', '\'', '"']) {
+        return None;
+    }
+    // Some terminals paste a single unquoted path (including its spaces);
+    // others shell-escape it, or send several newline-delimited paths.
+    let lines: Vec<_> = text.lines().map(PathBuf::from).collect();
+    if lines.len() <= MAX_PROMPT_IMAGES && lines.iter().all(|p| p.is_absolute() && p.is_file()) {
+        return Some(lines);
+    }
+    let paths: Vec<_> = shell_words::split(text)
+        .ok()?
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+    (!paths.is_empty()
+        && paths.len() <= MAX_PROMPT_IMAGES
+        && paths.iter().all(|p| p.is_absolute() && p.is_file()))
+    .then_some(paths)
+}
+
+async fn capture(paths: Vec<PathBuf>) -> Result<(String, Vec<Attachment>), String> {
+    tokio::task::spawn_blocking(move || {
+        if paths.len() > MAX_PROMPT_IMAGES {
+            return Err("A draft can attach at most 16 files.".into());
+        }
+        let mut labels = Vec::new();
+        let mut files = Vec::new();
+        let mut bytes = 0;
+        for path in paths {
+            let label = path
+                .to_str()
+                .filter(|p| !p.chars().any(char::is_control) && p.len() <= 4096)
+                .ok_or("Attachment paths must be UTF-8 and fit in 4096 bytes.")?
+                .to_owned();
+            if !path.is_absolute() {
+                return Err("Expected an absolute attachment path.".into());
+            }
+            let mut prompt =
+                UserPrompt::with_files(&[path], Path::new("/")).map_err(|e| e.to_string())?;
+            let file = prompt.attachments.pop().or_else(|| {
+                (!prompt.text.is_empty()).then(|| Attachment::text(label.clone(), prompt.text))
+            });
+            if let Some(mut file) = file {
+                file.item.label.clone_from(&label);
+                bytes += file.item.source.byte_length;
+                files.push(file);
+            }
+            if bytes > MAX_PROMPT_IMAGE_BYTES as u64 {
+                return Err("Combined attachments exceed 32 MiB.".into());
+            }
+            labels.push(label);
+        }
+        Ok((labels.join("\n"), files))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+pub(super) struct Read {
+    pub(super) target: SessionId,
+    pub(super) dropped_text: Option<String>,
+    pub(super) future: Pin<Box<dyn Future<Output = Result<Pasted, String>> + Send>>,
+}
+
+impl Read {
+    pub(super) fn start(target: SessionId, paste: Paste) -> Self {
+        let dropped_text = match &paste {
+            Paste::Drop { text, .. } => Some(text.clone()),
+            Paste::Clipboard => None,
+        };
+        Self {
+            target,
+            dropped_text,
+            future: Box::pin(paste.read()),
+        }
+    }
+}
+pub(super) enum Pasted {
+    Text(String),
+    Files(String, Vec<Attachment>),
+}
+
+impl Paste {
+    pub(super) async fn read(self) -> Result<Pasted, String> {
+        let (label, files) = match self {
+            Self::Drop { paths, .. } => capture(paths).await?,
+            Self::Clipboard => match clipboard::read().await? {
+                Clipboard::Image(bytes) => {
+                    let label = format!("[Image {}]", quip_types::NodeId::new());
+                    let image =
+                        Attachment::image(label.clone(), bytes).map_err(|e| e.to_string())?;
+                    (label, vec![image])
+                }
+                Clipboard::Files(paths) => capture(paths).await?,
+                Clipboard::Text(text) => return Ok(Pasted::Text(text)),
+            },
+        };
+        Ok(Pasted::Files(label, files))
+    }
+}
+
+impl App {
+    pub(super) fn finish_paste(&mut self, id: SessionId, pasted: Pasted) -> bool {
+        let (label, files) = match pasted {
+            Pasted::Text(text) => {
+                if self.editor.text().len().saturating_add(text.len())
+                    > crate::editor::MAX_INPUT_BYTES
+                {
+                    self.status = "Clipboard text exceeds available editor space.".into();
+                    return false;
+                }
+                self.insert(&text);
+                return true;
+            }
+            Pasted::Files(label, files) => (label, files),
+        };
+        let editor = self.editor.text();
+        let (before, after) = editor.split_at(self.editor.cursor());
+        let leading = before.chars().last().is_some_and(|ch| !ch.is_whitespace());
+        let trailing = after.chars().next().is_some_and(|ch| !ch.is_whitespace());
+        let insert = format!(
+            "{}{label}{}",
+            if leading { " " } else { "" },
+            if trailing { " " } else { "" }
+        );
+        if editor.len().saturating_add(insert.len()) > crate::editor::MAX_INPUT_BYTES {
+            self.status = "Attachments exceed available editor space.".into();
+            return false;
+        }
+        if let Err(error) = self.attachments.stage(id, &files, editor) {
+            self.status = error;
+            return false;
+        }
+        self.insert(&insert);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[tokio::test]
+    async fn marked_paths_carry_captured_contents_without_rereading_an_edit() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("λ screenshot.txt");
+        fs::write(&path, "original body").unwrap();
+        let escaped = shell_words::quote(path.to_str().unwrap()).into_owned();
+        assert_eq!(dropped_paths(&escaped), Some(vec![path.clone()]));
+        let (label, files) = capture(vec![path.clone()]).await.unwrap();
+        fs::write(path, "changed body").unwrap();
+        let id = SessionId::new();
+        let mut registry = Attachments::default();
+        registry.stage(id, &files, "").unwrap();
+        assert!(registry.selected(SessionId::new(), &label).is_empty());
+        assert!(registry.selected(id, &format!("{label}.backup")).is_empty());
+        let draft = format!("inspect {label}");
+        let files = registry.selected(id, &draft);
+        let prompt = UserPrompt::new(draft, files);
+        let (message, uploads) = prompt.prepare().unwrap();
+        assert!(
+            matches!(&message.content[1], quip_types::ContentBlock::TextBlob { preview, .. } if preview == &label)
+        );
+        let quip_types::ClientAction::StoreTextBlob { base64 } = uploads[0].action() else {
+            panic!()
+        };
+        use base64::Engine;
+        let body = String::from_utf8(
+            base64::engine::general_purpose::STANDARD
+                .decode(base64)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(body.contains("original body"));
+        assert!(!body.contains("changed body"));
+    }
+}

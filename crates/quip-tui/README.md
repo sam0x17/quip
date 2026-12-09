@@ -12,7 +12,9 @@ and environment and never starts an extra turn.
 
 The terminal shows saved transcript pages and bounded live snapshots, with
 reasoning and tool bodies independently collapsible. The multiline editor handles
-Unicode graphemes, bracketed paste, history, and slash completion. Prompts up to
+Unicode graphemes, bracketed paste, history, and slash completion. Tab completes
+paths relative to the chat’s working directory. Type `@` and part of a filename
+to search the project recursively, then choose a path with Tab or Enter. Prompts up to
 4 MiB use exact blob uploads when needed; the editor rejects larger input without
 changing the draft. Input history and saved drafts each have an 8 MiB aggregate
 limit. Sparse layout checkpoints keep large-input redraws bounded after their
@@ -67,7 +69,7 @@ The transcript window fetches at most 100 raw nodes per page and retains bounded
 display excerpts. `/older` fetches another page; `/latest` returns to live output.
 The picker currently holds up to 4096 recent chats; `/resume ID` can attach older
 sessions directly. Full saved messages and blob bodies remain in the daemon.
-Branch editing, settings panels, external editing, path completion, image
+Branch editing, settings panels, external editing, image
 attachments, and the rest of the parity contract remain later work.
 
 Part of the [Quip workspace](https://github.com/sam0x17/quip). Publication is

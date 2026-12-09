@@ -1,6 +1,8 @@
 use crate::{
     ExecutionConfig,
-    engine::omlx::ManagedOmlxPlan,
+    engine::{
+        EngineControl, EngineController, EnginePlan, ManagedLlamaPlan, omlx::ManagedOmlxPlan,
+    },
     ephemeral::{EphemeralChat, EphemeralChats},
     execution::{Control, Supervisor, goals, protocol, store_error},
     journal::{Job, JournalHandle},
@@ -15,6 +17,7 @@ use std::{
     future::Future,
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     path::PathBuf,
+    pin::Pin,
     sync::Arc,
     time::Duration,
 };
@@ -24,6 +27,18 @@ use tokio::{
     sync::{mpsc, oneshot},
     task::JoinSet,
 };
+
+type EngineChange = Pin<
+    Box<
+        dyn Future<
+                Output = (
+                    EngineController,
+                    EngineControl,
+                    std::result::Result<EngineStatus, ProtocolError>,
+                ),
+            > + Send,
+    >,
+>;
 
 struct SocketFile {
     path: PathBuf,
@@ -47,6 +62,7 @@ impl Drop for SocketFile {
 pub struct ServeOptions {
     pub execution: Option<ExecutionConfig>,
     pub managed_omlx: Option<ManagedOmlxPlan>,
+    pub managed_llama: Option<ManagedLlamaPlan>,
     pub service_id: Option<String>,
     pub on_ready: Option<ReadyCallback>,
 }
@@ -98,9 +114,18 @@ async fn serve_inner(
     shutdown: impl Future<Output = ()>,
     worker_start: impl FnOnce() + Send + 'static,
 ) -> Result<()> {
-    if options.execution.is_some() && options.managed_omlx.is_some() {
+    if [
+        options.execution.is_some(),
+        options.managed_omlx.is_some(),
+        options.managed_llama.is_some(),
+    ]
+    .into_iter()
+    .filter(|specified| *specified)
+    .count()
+        > 1
+    {
         return Err(RuntimeError::State(
-            "daemon must use either external execution or managed oMLX".into(),
+            "only one execution backend can be selected".into(),
         ));
     }
     let guard = Arc::new(StateGuard::acquire(&paths)?);
@@ -180,16 +205,12 @@ async fn serve_inner(
             .await
             .map_err(|_| RuntimeError::WorkerStopped)?
             .map_err(RuntimeError::State)?;
-        let mut engine = match options.managed_omlx.take() {
-            Some(plan) => {
-                let (execution, engine) = plan.start(&paths).await?;
-                options.execution = Some(execution);
-                Some(engine)
-            }
-            None => None,
-        };
-        let mut monitor_engine = engine.is_some();
-        let display_profile = options.execution.as_ref().map(|config| {
+        let plan = options.managed_omlx.take().map(EnginePlan::Omlx)
+            .or_else(|| options.managed_llama.take().map(EnginePlan::Llama));
+        let (engine, execution) = EngineController::initialize(&paths, plan, options.execution.take()).await?;
+        let mut engine = Some(engine);
+        let mut engine_change: Option<EngineChange> = None;
+        let display_profile = execution.as_ref().map(|config| {
             Arc::new(DisplayProfile {
                 model: config.provider.profile().model.clone(),
                 thinking: config.request_options.reasoning.map_or("off", |level| level.as_str()).to_owned(),
@@ -197,7 +218,7 @@ async fn serve_inner(
                 automatic_compaction: true,
             })
         });
-        let mut supervisor = options.execution.take().map(|config| Supervisor::new(config, &paths, journal.clone())).transpose()?;
+        let mut supervisor = execution.map(|config| Supervisor::new(config, &paths, journal.clone())).transpose()?;
         if let Some(supervisor) = &mut supervisor {
             supervisor.recover_agents().await?;
             supervisor.recover_goals().await?;
@@ -207,6 +228,7 @@ async fn serve_inner(
         let blob_admission = Arc::new(tokio::sync::Semaphore::new(4));
         let (control_sender, mut controls) = mpsc::channel::<Control>(64);
         let (lifecycle_sender, mut lifecycle_controls) = mpsc::channel::<LifecycleControl>(16);
+        let (engine_sender, mut engine_controls) = mpsc::channel::<EngineControl>(16);
         let admission = lifecycle.admission.clone();
         let listener = UnixListener::bind(&socket_path)?;
         std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
@@ -218,6 +240,7 @@ async fn serve_inner(
         };
         if let Some(on_ready) = options.on_ready.take() { on_ready(&lifecycle.status().identity)?; }
         let ephemeral_chats = EphemeralChats::default();
+        let resources = crate::resources::SessionResources::new(&paths);
         let mut clients = JoinSet::new();
         let mut tool_reap = tokio::time::interval(Duration::from_secs(1));
         tool_reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -229,19 +252,63 @@ async fn serve_inner(
             } else {
                 None
             };
+            let monitor_engine = engine.as_ref().is_some_and(EngineController::has_process);
             tokio::select! {
                 () = &mut shutdown => break Ok(()),
                 Some(control) = lifecycle_controls.recv() => {
-                    if let Some(written) = lifecycle.handle(control, &journal, supervisor.as_ref(), engine.as_mut()).await {
+                    if engine_change.is_some() && !matches!(control.command, LifecycleCommand::Inspect) {
+                        let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "an engine transition is in progress")));
+                        continue;
+                    }
+                    let process = engine.as_mut().and_then(EngineController::process);
+                    if let Some(written) = lifecycle.handle(control, &journal, supervisor.as_ref(), process).await {
                         // Receipt persistence already happened. A bounded response
                         // write barrier lets the controller observe Commit first.
                         let _ = tokio::time::timeout(Duration::from_secs(31), written).await;
                         break Ok(());
                     }
                 },
-                result = async { engine.as_mut().expect("configured oMLX engine").wait_for_exit().await }, if monitor_engine => {
-                    monitor_engine = false;
-                    if let Err(error) = result { break Err(RuntimeError::State(error.to_string())); }
+                Some(control) = engine_controls.recv() => {
+                    if engine_change.is_some() {
+                        let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "an engine transition is in progress")));
+                        continue;
+                    }
+                    if control.command == EngineCommand::Status {
+                        let result = engine.as_mut().expect("engine controller").command(&paths, control.command).await;
+                        let _ = control.reply.send(result.map(ServerResult::Engine));
+                        continue;
+                    }
+                    if !admission.is_open() {
+                        let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "daemon admission is closed for shutdown")));
+                        continue;
+                    }
+                    let mut controller = engine.take().expect("engine controller");
+                    let paths = paths.clone();
+                    engine_change = Some(Box::pin(async move {
+                        let result = controller.command(&paths, control.command).await;
+                        (controller, control, result)
+                    }));
+                },
+                (controller, control, result) = async {
+                    engine_change.as_mut().expect("engine transition").await
+                }, if engine_change.is_some() => {
+                    engine_change = None;
+                    engine = Some(controller);
+                    if let Some(supervisor) = &mut supervisor {
+                        supervisor.notify_agent_scheduler();
+                        if let Err(error) = supervisor.wake_engine_goals().await {
+                            let _ = control.reply.send(Err(protocol(ErrorCode::Internal, error.to_string())));
+                            continue;
+                        }
+                    }
+                    let _ = control.reply.send(result.map(ServerResult::Engine));
+                },
+                result = async {
+                    engine.as_mut().and_then(EngineController::process)
+                        .expect("configured managed engine").wait_for_exit().await
+                }, if monitor_engine => {
+                    if let Err(error) = result { break Err(error); }
+                    engine.as_mut().expect("engine controller").exited();
                 },
                 () = admission.changed() => {},
                 () = async { agent_signal.as_ref().expect("enabled supervisor").notified().await },
@@ -258,9 +325,10 @@ async fn serve_inner(
                     }
                 },
                 Some(control) = controls.recv(), if supervisor.is_some() => {
-                    let may_drain = matches!(control.action, ClientAction::CancelTurn(_) | ClientAction::GetMcpStatus)
+                    let may_drain = matches!(control.action, ClientAction::CancelTurn(_) | ClientAction::GetMcpStatus | ClientAction::GetChatModels { .. })
                         || matches!(&control.action, ClientAction::BranchSummary(action)
                             if !matches!(action.as_ref(), BranchSummaryAction::Start(_)))
+                        || matches!(&control.action, ClientAction::UserShell(action) if !matches!(action.as_ref(), UserShellAction::Start(_)))
                         || matches!(&control.action, ClientAction::Compact(action)
                             if !matches!(action.as_ref(), CompactionAction::Start(_)));
                     if !admission.is_open() && !may_drain {
@@ -278,6 +346,7 @@ async fn serve_inner(
                 accepted = listener.accept(), if clients.len() < 64 => {
                     let (stream, _) = match accepted { Ok(accepted) => accepted, Err(error) => break Err(error.into()) };
                     let services = ConnectionServices {
+                        resources: resources.clone(),
                         ephemeral_chats: ephemeral_chats.clone(),
                         journal: journal.clone(),
                         display_profile: display_profile.clone(),
@@ -287,6 +356,7 @@ async fn serve_inner(
                         blob_admission: blob_admission.clone(),
                         admission: admission.clone(),
                         lifecycle: lifecycle_sender.clone(),
+                        engine: engine_sender.clone(),
                     };
                     clients.spawn(async move { let _ = connection(stream, services).await; });
                 }
@@ -295,12 +365,16 @@ async fn serve_inner(
         clients.abort_all();
         while clients.join_next().await.is_some() {}
         if let Some(supervisor) = &mut supervisor { supervisor.shutdown(&mut controls).await?; }
-        if let Some(engine) = &mut engine {
+        if let Some(change) = engine_change {
+            let (controller, _, _) = change.await;
+            engine = Some(controller);
+        }
+        if let Some(engine) = engine.as_mut().and_then(EngineController::process) {
             let result = match lifecycle.take_engine_shutdown() {
                 Some(permit) => engine.stop_prepared(permit).await,
                 None => engine.stop(true).await,
             };
-            result.map_err(|error| RuntimeError::State(format!("managed oMLX shutdown: {error}")))?;
+            result.map_err(|error| RuntimeError::State(format!("managed engine shutdown: {error}")))?;
         }
         loop_result
     }
@@ -322,6 +396,7 @@ async fn serve_inner(
 }
 
 struct ConnectionServices {
+    resources: crate::resources::SessionResources,
     ephemeral_chats: EphemeralChats,
     journal: JournalHandle,
     display_profile: Option<Arc<DisplayProfile>>,
@@ -331,10 +406,12 @@ struct ConnectionServices {
     blob_admission: Arc<tokio::sync::Semaphore>,
     admission: Admission,
     lifecycle: mpsc::Sender<LifecycleControl>,
+    engine: mpsc::Sender<EngineControl>,
 }
 
 async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<()> {
     let ConnectionServices {
+        resources,
         ephemeral_chats,
         journal: durable,
         display_profile,
@@ -344,6 +421,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         blob_admission,
         admission,
         lifecycle,
+        engine,
     } = services;
     if stream.peer_cred()?.uid() != rustix::process::geteuid().as_raw() {
         return Err(RuntimeError::ForeignPeer);
@@ -374,9 +452,12 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 | ClientAction::ResumeTurn(_)
                 | ClientAction::GoalCommand(_)
                 | ClientAction::AgentCommand(_)
+                | ClientAction::StoreImageBlob { .. }
                 | ClientAction::StoreTextBlob { .. }
+                | ClientAction::SetChatModels(_)
         ) || matches!(&request.action, ClientAction::BranchSummary(action)
             if matches!(action.as_ref(), BranchSummaryAction::Start(_)))
+            || matches!(&request.action, ClientAction::UserShell(action) if matches!(action.as_ref(), UserShellAction::Start(_)))
             || matches!(&request.action, ClientAction::Compact(action)
                 if matches!(action.as_ref(), CompactionAction::Start(_)))
         {
@@ -451,10 +532,27 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 ErrorCode::InvalidRequest,
                 "this operation requires a persistent chat",
             ))
+        } else if let ClientAction::GetSessionResources { session_id } = request.action {
+            resources
+                .query(journal, bound.as_ref(), session_id, None)
+                .await
+        } else if let ClientAction::ExpandPromptTemplate { session_id, input } = request.action {
+            resources
+                .query(journal, bound.as_ref(), session_id, Some(input))
+                .await
         } else if matches!(request.action, ClientAction::GetDisplayProfile) {
             Ok(ServerResult::DisplayProfile(
                 display_profile.as_deref().cloned(),
             ))
+        } else if let ClientAction::Engine(command) = request.action {
+            let (reply, response) = oneshot::channel();
+            match engine.try_send(EngineControl { command, reply }) {
+                Ok(()) => response.await.map_err(|_| RuntimeError::WorkerStopped)?,
+                Err(_) => Err(protocol(
+                    ErrorCode::Busy,
+                    "engine control queue is full or closing",
+                )),
+            }
         } else if let ClientAction::Lifecycle(command) = &request.action {
             let (reply, response) = oneshot::channel();
             let (after_write, write_complete) = oneshot::channel();
@@ -511,11 +609,19 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 .await
                 .map_err(|_| RuntimeError::WorkerStopped)?
             }
-        } else if let ClientAction::StoreTextBlob { base64 } = &request.action {
-            if base64.len() > MAX_STORED_TEXT_BYTES.div_ceil(3) * 4 {
+        } else if let ClientAction::StoreTextBlob { base64 }
+        | ClientAction::StoreImageBlob { base64 } = &request.action
+        {
+            let image = matches!(request.action, ClientAction::StoreImageBlob { .. });
+            let limit = if image {
+                MAX_UPLOAD_IMAGE_BYTES
+            } else {
+                MAX_STORED_TEXT_BYTES
+            };
+            if base64.len() > limit.div_ceil(3) * 4 {
                 Err(protocol(
                     ErrorCode::InvalidRequest,
-                    "text upload exceeds 4 MiB",
+                    "blob upload exceeds 4 MiB",
                 ))
             } else {
                 let encoded = base64.clone();
@@ -534,17 +640,30 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                         .map_err(|_| {
                             protocol(
                                 ErrorCode::InvalidRequest,
-                                "text upload must use standard base64",
+                                "blob upload must use standard base64",
                             )
                         })?;
-                    if bytes.len() > MAX_STORED_TEXT_BYTES || std::str::from_utf8(&bytes).is_err() {
+                    if bytes.len() > limit {
                         return Err(protocol(
                             ErrorCode::InvalidRequest,
-                            "text upload must be UTF-8 and no larger than 4 MiB",
+                            "blob upload exceeds 4 MiB",
                         ));
                     }
+                    let media_type = if image {
+                        image_media_type(&bytes).ok_or_else(|| {
+                            protocol(
+                                ErrorCode::InvalidRequest,
+                                "expected a PNG, JPEG, GIF or WebP image",
+                            )
+                        })?
+                    } else {
+                        std::str::from_utf8(&bytes).map_err(|_| {
+                            protocol(ErrorCode::InvalidRequest, "text upload must be UTF-8")
+                        })?;
+                        "text/plain"
+                    };
                     let reference = blobs
-                        .put(bytes.as_slice(), "text/plain", MAX_STORED_TEXT_BYTES as u64)
+                        .put(bytes.as_slice(), media_type, limit as u64)
                         .map_err(store_error)?;
                     Ok(ServerResult::StoredBlob(reference))
                 })
@@ -560,11 +679,15 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     | ClientAction::CancelTurn(_)
                     | ClientAction::GoalCommand(_)
                     | ClientAction::GetMcpStatus
+                    | ClientAction::GetChatModels { .. }
+                    | ClientAction::SetChatModels(_)
                     | ClientAction::AgentCommand(_)
             ) || (control.is_some()
                 && matches!(
                     &request.action,
-                    ClientAction::BranchSummary(_) | ClientAction::Compact(_)
+                    ClientAction::BranchSummary(_)
+                        | ClientAction::Compact(_)
+                        | ClientAction::UserShell(_)
                 ))
             {
                 if let Some(control) = &control {
@@ -648,6 +771,9 @@ fn mutation_session(action: &ClientAction) -> Option<SessionId> {
             | Command::NavigateTree { session_id, .. } => Some(*session_id),
             _ => None,
         },
+        ClientAction::GetChatModels { session_id } => Some(*session_id),
+        ClientAction::SetChatModels(request) => Some(request.session_id),
+        ClientAction::UserShell(action) => Some(action.scope().session_id),
         ClientAction::GoalCommand(request) => Some(request.session_id),
         ClientAction::AgentCommand(request) => Some(request.session_id),
         ClientAction::BranchSummary(action) => match action.as_ref() {
@@ -755,15 +881,32 @@ fn dispatch(
         | ClientAction::BindSession { .. }
         | ClientAction::ListEphemeral
         | ClientAction::Lifecycle(_)
+        | ClientAction::Engine(_)
         | ClientAction::StartTurn(_)
         | ClientAction::ResumeTurn(_)
         | ClientAction::CancelTurn(_)
         | ClientAction::GetMcpStatus
+        | ClientAction::GetChatModels { .. }
+        | ClientAction::SetChatModels(_)
         | ClientAction::GoalCommand(_)
         | ClientAction::AgentCommand(_) => {
             return Err(quip_store::StoreError::Invalid(
                 "execution control requires the supervisor".into(),
             ));
+        }
+        ClientAction::UserShell(action) => {
+            let record = match *action {
+                UserShellAction::Active(_) => None,
+                UserShellAction::Inspect { scope, id } | UserShellAction::Cancel { scope, id } => {
+                    store.inspect_user_shell(scope, id)?
+                }
+                UserShellAction::Start(_) => {
+                    return Err(quip_store::StoreError::Invalid(
+                        "shell execution requires the daemon execution supervisor".into(),
+                    ));
+                }
+            };
+            ServerResult::UserShell(record.map(Box::new))
         }
         ClientAction::BranchSummary(action) => {
             let request = match *action {
@@ -835,6 +978,11 @@ fn dispatch(
         ClientAction::GetGoalCard { session_id } => {
             ServerResult::GoalCard(goals::session_card_goal(store, blobs, session_id)?)
         }
+        ClientAction::GetSessionResources { .. } | ClientAction::ExpandPromptTemplate { .. } => {
+            return Err(quip_store::StoreError::Invalid(
+                "text resources are supplied by the runtime".into(),
+            ));
+        }
         ClientAction::GetDisplayProfile => {
             return Err(quip_store::StoreError::Invalid(
                 "display profile is supplied by the runtime".into(),
@@ -857,6 +1005,7 @@ fn dispatch(
         }
         ClientAction::GetTurnPreview { .. }
         | ClientAction::ReadBlob { .. }
+        | ClientAction::StoreImageBlob { .. }
         | ClientAction::StoreTextBlob { .. } => {
             return Err(quip_store::StoreError::Invalid(
                 "ephemeral and blob queries must bypass the journal worker".into(),

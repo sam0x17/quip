@@ -1,11 +1,17 @@
 use crate::*;
 use serde::{Deserialize, Serialize};
 
+mod prompt_text;
+
 /// Includes the terminating newline. Large tool output belongs in blob storage.
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_QUERY_ITEMS: u32 = 1000;
 pub const MAX_BLOB_CHUNK_BYTES: u32 = 64 * 1024;
 pub const MAX_STORED_TEXT_BYTES: usize = 4 * 1024 * 1024;
+/// Per-image upload bound leaves room for base64 and the IPC envelope.
+pub const MAX_UPLOAD_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_PROMPT_IMAGES: usize = 16;
+pub const MAX_PROMPT_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_TREE_LABEL_BYTES: usize = 1024;
 pub const MAX_BRANCH_SUMMARY_INSTRUCTIONS_BYTES: usize = 8192;
 pub const MAX_COMPACTION_INSTRUCTIONS_BYTES: usize = 8192;
@@ -16,6 +22,21 @@ pub struct SessionCursor {
     pub id: SessionId,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceInventory {
+    pub instructions: Vec<String>,
+    pub templates: Vec<PromptTemplateInfo>,
+    pub diagnostics: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptTemplateInfo {
+    pub name: String,
+    pub description: String,
+    pub argument_hint: Option<String>,
+    pub path: String,
+}
+
 /// Active inference settings safe to display in terminal clients.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisplayProfile {
@@ -24,6 +45,43 @@ pub struct DisplayProfile {
     pub context_tokens: u64,
     pub automatic_compaction: bool,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum EngineCommand {
+    Start,
+    Stop { force: bool },
+    Restart { force: bool },
+    Status,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineStatus {
+    pub backend: EngineBackend,
+    pub inhibited: bool,
+    pub process_id: Option<u32>,
+    pub activity: Option<EngineActivity>,
+    pub affected_runs: Vec<RunId>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineBackend {
+    None,
+    External,
+    Omlx,
+    LlamaCpp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineActivity {
+    pub loaded_models: u32,
+    pub loading_models: u32,
+    pub active_requests: u64,
+    pub queued_requests: u64,
+}
+
+pub const ENGINE_DISABLED_RUN_REASON: &str = "engine_disabled";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -41,11 +99,21 @@ pub struct McpServerStatus {
     pub last_error: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionShellActivity {
+    Running,
+    Finished,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionCard {
     pub active_run: Option<Run>,
     pub first_prompt: Option<String>,
     pub message_count: u64,
+    /// Shell-only chats can be resumed without exposing commands or output in the picker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<SessionShellActivity>,
     /// The active goal, or the most recently updated historical goal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<GoalCard>,
@@ -163,6 +231,75 @@ pub enum CompactionStatus {
     Interrupted,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserShellRequest {
+    pub id: CommandId,
+    pub session_id: SessionId,
+    pub branch_id: BranchId,
+    pub command: String,
+    pub exclude_from_context: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserShellScope {
+    pub session_id: SessionId,
+    pub branch_id: BranchId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum UserShellAction {
+    Start(UserShellRequest),
+    Active(UserShellScope),
+    Inspect {
+        scope: UserShellScope,
+        id: CommandId,
+    },
+    Cancel {
+        scope: UserShellScope,
+        id: CommandId,
+    },
+}
+
+impl UserShellRequest {
+    pub fn scope(&self) -> UserShellScope {
+        UserShellScope {
+            session_id: self.session_id,
+            branch_id: self.branch_id,
+        }
+    }
+}
+
+impl UserShellAction {
+    pub fn scope(&self) -> UserShellScope {
+        match self {
+            Self::Start(request) => request.scope(),
+            Self::Active(scope) | Self::Inspect { scope, .. } | Self::Cancel { scope, .. } => {
+                *scope
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum UserShellStatus {
+    Running,
+    Completed { exit_code: i32 },
+    Cancelled,
+    Failed(String),
+    Interrupted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserShellRecord {
+    pub request: UserShellRequest,
+    pub status: UserShellStatus,
+    pub output: String,
+    pub truncated: bool,
+    pub artifact: Option<BlobRef>,
+}
+
 /// Base64 of NUL-terminated Unix environment entries. Values can be non-UTF-8.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -184,6 +321,14 @@ pub struct ClientRequest {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum ClientAction {
+    GetSessionResources {
+        session_id: SessionId,
+    },
+    ExpandPromptTemplate {
+        session_id: SessionId,
+        #[serde(with = "prompt_text")]
+        input: String,
+    },
     /// Create a memory-only root chat and bind this connection to its journal.
     OpenEphemeral {
         request: Box<CommandRequest>,
@@ -206,6 +351,10 @@ pub enum ClientAction {
     Status,
     GetMcpStatus,
     GetDisplayProfile,
+    GetChatModels {
+        session_id: SessionId,
+    },
+    SetChatModels(ChatModelUpdate),
     GetSessionStats {
         session_id: SessionId,
     },
@@ -216,6 +365,7 @@ pub enum ClientAction {
         session_id: SessionId,
     },
     Lifecycle(LifecycleCommand),
+    Engine(EngineCommand),
     Execute(Box<CommandRequest>),
     /// Runtime accepts exactly BeginTurn and schedules only a newly applied run.
     StartTurn(Box<CommandRequest>),
@@ -260,6 +410,9 @@ pub enum ClientAction {
         length: u32,
     },
     StoreTextBlob {
+        base64: String,
+    },
+    StoreImageBlob {
         base64: String,
     },
     GetSession {
@@ -309,6 +462,7 @@ pub enum ClientAction {
         session_id: SessionId,
         node_id: NodeId,
     },
+    UserShell(Box<UserShellAction>),
     BranchSummary(Box<BranchSummaryAction>),
     Compact(Box<CompactionAction>),
     ReadEvents {
@@ -335,6 +489,9 @@ pub struct ServerResponse {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum ServerResult {
+    SessionResources(ResourceInventory),
+    ExpandedPrompt(#[serde(with = "prompt_text::optional")] Option<String>),
+    Engine(EngineStatus),
     UncertainEphemeralEffects(Vec<(RunId, ToolInvocationId)>),
     EphemeralEffectReconciled {
         run_id: RunId,
@@ -349,11 +506,13 @@ pub enum ServerResult {
     Lifecycle(LifecycleStatus),
     McpStatuses(Vec<McpServerStatus>),
     DisplayProfile(Option<DisplayProfile>),
+    ChatModels(ChatModelState),
     SessionCard(SessionCard),
     SessionStats(SessionStats),
     GoalCard(Option<GoalCard>),
     SessionTree(Box<SessionTreePage>),
     SessionNode(Box<ConversationNode>),
+    UserShell(Option<Box<UserShellRecord>>),
     BranchSummary(BranchSummaryStatus),
     Compaction(CompactionStatus),
     Status {

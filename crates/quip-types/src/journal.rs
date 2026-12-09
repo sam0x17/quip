@@ -221,7 +221,55 @@ pub enum QueuedInputKind {
 pub struct QueuedInput {
     pub id: NodeId,
     pub kind: QueuedInputKind,
+    /// Editable draft including the original template invocation and file labels.
     pub text: String,
+    /// Body frozen when the template was accepted into the queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expanded: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<InputAttachment>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputAttachment {
+    /// The visible editor text identifying this attachment.
+    pub label: String,
+    pub source: BlobRef,
+}
+
+impl InputAttachment {
+    /// Keep an edited filename from selecting an attachment whose path is only a prefix.
+    pub fn selected_by(&self, text: &str) -> bool {
+        text.match_indices(&self.label).any(|(index, label)| {
+            let before = text[..index].chars().next_back();
+            let after = text[index + label.len()..].chars().next();
+            before.is_none_or(|ch| ch.is_whitespace() || matches!(ch, '"' | '\'' | '('))
+                && after.is_none_or(Self::ends_label)
+        })
+    }
+
+    pub fn starts(&self, text: &str) -> bool {
+        text.strip_prefix(&self.label)
+            .is_some_and(|rest| rest.chars().next().is_none_or(Self::ends_label))
+    }
+
+    fn ends_label(ch: char) -> bool {
+        ch.is_whitespace() || matches!(ch, '"' | '\'' | ')')
+    }
+
+    pub fn block(&self) -> ContentBlock {
+        if self.source.media_type == "text/plain" {
+            ContentBlock::TextBlob {
+                source: self.source.clone(),
+                preview: self.label.clone(),
+                kind: TextBlobKind::Text,
+            }
+        } else {
+            ContentBlock::Image {
+                source: self.source.clone(),
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -246,6 +294,9 @@ pub enum Event {
     AgentMailLinked(AgentMailContext),
     GoalChanged(GoalRevision),
     SessionCreated(Session),
+    ChatModelsChanged {
+        preferences: ChatModelPreferences,
+    },
     SessionRenamed {
         name: String,
         metadata_revision: Revision,

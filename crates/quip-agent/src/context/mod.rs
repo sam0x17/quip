@@ -14,7 +14,9 @@ pub use groups::MessageGroup;
 pub use native::{NativeProjection, NodeContribution, ProjectionBuilder, project_native};
 pub use system::SystemState;
 
+use quip_types::{Message, Role, UserShellResult};
 use serde::{Deserialize, Serialize};
+use std::fmt::Display;
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ProjectionError {
@@ -63,9 +65,50 @@ const BRANCH_PREFIX: &str =
     "The following is a summary of a branch that this conversation came back from:\n\n<summary>\n";
 const BRANCH_SUFFIX: &str = "</summary>";
 
-pub(crate) fn compaction_message(summary: &str) -> quip_types::Message {
-    quip_types::Message::text(
-        quip_types::Role::User,
+pub(crate) fn compaction_message(summary: &str) -> Message {
+    Message::text(
+        Role::User,
         format!("{COMPACTION_PREFIX}{summary}{COMPACTION_SUFFIX}"),
     )
+}
+
+pub(crate) fn user_shell_message(result: &UserShellResult) -> Option<Message> {
+    (!result.exclude_from_context).then(|| {
+        Message::text(
+            Role::User,
+            shell_text(
+                &result.command,
+                &result.output,
+                result.cancelled,
+                result.exit_code.filter(|code| *code != 0),
+                result.truncated.then_some("Output truncated"),
+            ),
+        )
+    })
+}
+
+fn shell_text(
+    command: &str,
+    output: &str,
+    cancelled: bool,
+    failed_exit_code: Option<impl Display>,
+    truncation_note: Option<&str>,
+) -> String {
+    let mut text = format!("Ran `{command}`\n");
+    if output.is_empty() {
+        text.push_str("(no output)");
+    } else {
+        text.push_str("```\n");
+        text.push_str(output);
+        text.push_str("\n```");
+    }
+    if cancelled {
+        text.push_str("\n\n(command cancelled)");
+    } else if let Some(code) = failed_exit_code {
+        text.push_str(&format!("\n\nCommand exited with code {code}"));
+    }
+    if let Some(note) = truncation_note {
+        text.push_str(&format!("\n\n[{note}]"));
+    }
+    text
 }

@@ -7,6 +7,7 @@ mod agent_cli;
 mod asset_download;
 mod daemon_cli;
 mod doctor_cli;
+mod engine_cli;
 mod goal_cli;
 mod mcp_cli;
 mod migration_cli;
@@ -25,7 +26,7 @@ use settings_cli::SettingsAction;
     name = "quip",
     version,
     about = "Local agent runtime (development build)",
-    long_about = "Local coding agent with a persistent daemon. Open a terminal chat, resume an existing session, or use --print for a single response. Run quip setup on a supported Mac to install the model and start the daemon. Use quip doctor to check the installation.",
+    long_about = "Local coding agent with a persistent daemon. Open a terminal chat, resume an existing session, or use --print for a single response. Run quip setup on a supported Mac to install the model and start the daemon. On x86_64 Linux, quip setup --linux-candidate installs the experimental RTX 4090 profile. Use quip doctor to check the installation.",
     subcommand_precedence_over_arg = true
 )]
 struct Arguments {
@@ -38,9 +39,9 @@ struct Arguments {
     /// Choose how chat uses the terminal screen.
     #[arg(long, global = true, value_enum, default_value = "fullscreen")]
     tui_mode: TuiMode,
-    /// Initial prompt for a new chat, or the prompt to submit in print mode.
-    #[arg(value_name = "PROMPT")]
-    prompt: Option<String>,
+    /// Initial prompt and any @file attachments. Quote paths or prompts containing spaces.
+    #[arg(value_name = "PROMPT_OR_@FILE")]
+    prompt: Vec<String>,
     /// Submit one prompt, print the final assistant answer, and exit.
     #[arg(short = 'p', long)]
     print: bool,
@@ -87,12 +88,38 @@ enum Action {
     /// Internal process handoff used after a durable tool start and PID binding.
     #[command(name = "__exec-gate", hide = true)]
     ExecGate,
+    /// Read AppKit clipboard contents for the terminal client.
+    #[cfg(target_os = "macos")]
+    #[command(name = "__clipboard-read", hide = true)]
+    ClipboardRead { name: Option<String> },
+    /// Own the process group of an interactive shell until its daemon disconnects.
+    #[command(name = "__shell-guard", hide = true)]
+    ShellGuard,
     /// Run or manage the per-user daemon.
     Daemon {
         #[command(subcommand)]
         command: DaemonAction,
     },
-    /// Install and start the managed local Quip runtime on Apple Silicon.
+    /// Enable and start the installed Quip service.
+    Start,
+    /// Stop the installed Quip service.
+    Stop {
+        /// Pause active work before stopping the service.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Restart the installed Quip service.
+    Restart {
+        /// Pause active work before restarting the service.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Inspect or control the daemon's inference engine.
+    Engine {
+        #[command(subcommand)]
+        command: engine_cli::EngineAction,
+    },
+    /// Install and start managed inference on Apple Silicon or an NVIDIA RTX 4090.
     Setup(setup_cli::SetupArgs),
     /// Inspect and update global settings.
     Settings {
@@ -290,10 +317,19 @@ fn main() {
 
 fn launch() -> Result<(), Box<dyn std::error::Error>> {
     let arguments = Arguments::parse();
+    #[cfg(target_os = "macos")]
+    if let Some(Action::ClipboardRead { name }) = &arguments.command {
+        quip_tui::write_macos_clipboard(name.as_deref())?;
+        return Ok(());
+    }
     // The process gate must work without HOME or a daemon connection, and must
     // not start async worker threads before replacing its own process image.
     if matches!(arguments.command, Some(Action::ExecGate)) {
         quip_tools::exec_shell_gate()?;
+        return Ok(());
+    }
+    if matches!(arguments.command, Some(Action::ShellGuard)) {
+        quip_tools::run_shell_guard()?;
         return Ok(());
     }
     tokio::runtime::Builder::new_multi_thread()
@@ -305,7 +341,7 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
 async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
     let chat = chat_target(&arguments)?;
     if let Some(Action::Setup(args)) = &arguments.command {
-        setup_cli::preflight(args)?;
+        setup_cli::preflight(args).await?;
     }
     if let Some(Action::Migration {
         command: migration_cli::MigrationAction::Inventory(source),
@@ -344,8 +380,20 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
     let action = arguments.command.expect("administrative subcommand");
     match action {
         Action::Resume { .. } | Action::Continue => unreachable!("chat handled above"),
-        Action::ExecGate => unreachable!("exec gate is handled before runtime startup"),
+        #[cfg(target_os = "macos")]
+        Action::ClipboardRead { .. } => {
+            unreachable!("clipboard read is handled before runtime startup")
+        }
+        Action::ExecGate | Action::ShellGuard => {
+            unreachable!("exec gate is handled before runtime startup")
+        }
         Action::Daemon { command } => daemon_cli::run(paths, command).await?,
+        Action::Start => daemon_cli::run(paths, DaemonAction::Start).await?,
+        Action::Stop { force } => daemon_cli::run(paths, DaemonAction::Stop { force }).await?,
+        Action::Restart { force } => {
+            daemon_cli::run(paths, DaemonAction::Restart { force }).await?
+        }
+        Action::Engine { command } => engine_cli::run(paths, command).await?,
         Action::Doctor { json } => doctor_cli::run(&paths, json).await?,
         Action::Setup(args) => setup_cli::run(paths, args).await?,
         Action::Settings { command } => settings_cli::run(paths, command).await?,
@@ -361,6 +409,8 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         action => {
             let mut client = Client::connect(&paths).await?;
             let request = match action {
+                #[cfg(target_os = "macos")]
+                Action::ClipboardRead { .. } => unreachable!("handled before runtime startup"),
                 Action::Status => ClientAction::Status,
                 Action::Events { after, limit } => ClientAction::ReadEvents { after, limit },
                 Action::Session { command } => session_action(command, &paths, &mut client).await?,
@@ -375,6 +425,10 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                     return Ok(());
                 }
                 Action::Daemon { .. }
+                | Action::Start
+                | Action::Stop { .. }
+                | Action::Restart { .. }
+                | Action::Engine { .. }
                 | Action::Doctor { .. }
                 | Action::Setup(_)
                 | Action::Settings { .. }
@@ -386,6 +440,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 | Action::Model { .. }
                 | Action::Path
                 | Action::ExecGate
+                | Action::ShellGuard
                 | Action::Resume { .. }
                 | Action::Continue => unreachable!(),
             };
@@ -425,7 +480,7 @@ fn chat_target(arguments: &Arguments) -> Result<Option<ChatTarget>, Box<dyn std:
         }
         Some(Action::Continue) if alias.is_none() => Ok(Some(ChatTarget::Continue)),
         Some(_) if alias.is_some() => Err("choose a chat alias or a subcommand, not both".into()),
-        Some(_) if arguments.print || arguments.json || arguments.prompt.is_some() => {
+        Some(_) if arguments.print || arguments.json || !arguments.prompt.is_empty() => {
             Err("prompt, --print, and --json apply to chat commands only".into())
         }
         Some(_) => Ok(None),
@@ -435,11 +490,35 @@ fn chat_target(arguments: &Arguments) -> Result<Option<ChatTarget>, Box<dyn std:
 async fn run_chat(
     paths: RuntimePaths,
     target: ChatTarget,
-    explicit_prompt: Option<String>,
+    arguments: Vec<String>,
     print_requested: bool,
     json: bool,
     terminal_mode: quip_tui::TerminalMode,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let mut paths_to_read = Vec::new();
+    let mut explicit = None;
+    for argument in arguments {
+        if let Some(path) = argument.strip_prefix('@').filter(|path| !path.is_empty()) {
+            paths_to_read.push(PathBuf::from(path));
+        } else if explicit.replace(argument).is_some() {
+            return Err(
+                "quote the initial prompt as one argument; list each @file separately".into(),
+            );
+        }
+    }
+    // Capture attachments before creating a session. Paths are never opened by the daemon.
+    let cwd = std::env::current_dir()?;
+    let mut content = tokio::task::spawn_blocking(move || {
+        quip_runtime::prompt::UserPrompt::with_files(&paths_to_read, &cwd)
+    })
+    .await??;
+    if let Some(text) = explicit {
+        content.append_invocation(&text);
+    }
+    if content.text.len() > MAX_INPUT_BYTES {
+        return Err("combined prompt exceeds 4 MiB; supply a file for the agent to read".into());
+    }
+    let explicit_prompt = (!content.text.is_empty()).then_some(content);
     let stdin_is_terminal = std::io::stdin().is_terminal();
     let print_mode =
         print_requested || json || !stdin_is_terminal || !std::io::stdout().is_terminal();
@@ -449,7 +528,12 @@ async fn run_chat(
         } else {
             read_input(tokio::io::stdin()).await?
         };
-        let prompt = combine_prompt(explicit_prompt, input)?;
+        let mut prompt = explicit_prompt.unwrap_or_default();
+        prompt.prepend_stdin(&input);
+        if prompt.text.trim().is_empty() {
+            return Err("print mode needs a prompt argument or UTF-8 input on stdin".into());
+        }
+        prompt.validate_limits()?;
         let selection = match target {
             ChatTarget::New | ChatTarget::Ephemeral => print::SessionSelection::New {
                 ephemeral: target == ChatTarget::Ephemeral,
@@ -522,25 +606,6 @@ async fn read_input(
     }
     String::from_utf8(bytes)
         .map_err(|_| "piped input must be UTF-8; supply a file for binary content".into())
-}
-
-fn combine_prompt(
-    explicit: Option<String>,
-    input: String,
-) -> Result<String, Box<dyn std::error::Error>> {
-    let prompt = match (explicit, input.is_empty()) {
-        // Pi prepends piped input without inserting an extra separator.
-        (Some(prompt), false) => format!("{input}{prompt}"),
-        (Some(prompt), true) => prompt,
-        (None, _) => input,
-    };
-    if prompt.trim().is_empty() {
-        return Err("print mode needs a prompt argument or UTF-8 input on stdin".into());
-    }
-    if prompt.len() > MAX_INPUT_BYTES {
-        return Err("combined prompt exceeds 4 MiB; supply a file for the agent to read".into());
-    }
-    Ok(prompt)
 }
 
 async fn run_action(
@@ -618,7 +683,6 @@ async fn session_action(
     paths: &RuntimePaths,
     client: &mut Client,
 ) -> Result<ClientAction, Box<dyn std::error::Error>> {
-    let submit = matches!(&command, SessionAction::Prompt { .. });
     Ok(match command {
         SessionAction::New { name, cwd, parent } => {
             let cwd = std::fs::canonicalize(cwd.unwrap_or(std::env::current_dir()?))?;
@@ -684,28 +748,22 @@ async fn session_action(
         SessionAction::Clone { id } => {
             fork_request(client, id, SessionForkTarget::ActiveLeaf).await?
         }
-        SessionAction::Append { id, text } | SessionAction::Prompt { id, text } => {
+        SessionAction::Prompt { id, text } => {
+            let (session, _) = print::bind(client, id).await?;
+            let turn = print::prepare_turn(client, &session, RunId::new(), text.into()).await?;
+            ClientAction::StartTurn(Box::new(turn))
+        }
+        SessionAction::Append { id, text } => {
             let (_, branch) = get_active_branch(client, id).await?;
-            if submit {
-                ClientAction::StartTurn(Box::new(CommandRequest::new(Command::BeginTurn {
-                    id: RunId::new(),
-                    session_id: id,
-                    branch_id: branch.id,
-                    expected_revision: branch.context_revision,
-                    user_node_id: NodeId::new(),
-                    message: Message::text(Role::User, text),
-                })))
-            } else {
-                ClientAction::Execute(Box::new(CommandRequest::new(Command::AppendNode {
-                    session_id: id,
-                    branch_id: branch.id,
-                    expected_revision: branch.context_revision,
-                    id: NodeId::new(),
-                    payload: NodePayload::Message(Message::text(Role::User, text)),
-                    lease: None,
-                    consume_mail: None,
-                })))
-            }
+            ClientAction::Execute(Box::new(CommandRequest::new(Command::AppendNode {
+                session_id: id,
+                branch_id: branch.id,
+                expected_revision: branch.context_revision,
+                id: NodeId::new(),
+                payload: NodePayload::Message(Message::text(Role::User, text)),
+                lease: None,
+                consume_mail: None,
+            })))
         }
         SessionAction::History { id, limit } => ClientAction::ReadBranch {
             branch_id: get_session(client, id).await?.active_branch,
@@ -806,18 +864,33 @@ mod tests {
     #[tokio::test]
     async fn piped_input_preserves_order_and_rejects_invalid_or_oversized_bytes() {
         let input = read_input("data\n".as_bytes()).await.unwrap();
-        assert_eq!(
-            combine_prompt(Some("analyze this".into()), input).unwrap(),
-            "data\nanalyze this"
-        );
-        assert_eq!(
-            combine_prompt(None, "standalone".into()).unwrap(),
-            "standalone"
-        );
-        assert!(combine_prompt(None, " \n".into()).is_err());
+        let mut prompt = quip_runtime::prompt::UserPrompt::from("analyze this");
+        prompt.prepend_stdin(&input);
+        assert_eq!(prompt.text, "data\nanalyze this");
         assert!(read_input([0xff].as_slice()).await.is_err());
         let oversized = vec![b'x'; MAX_INPUT_BYTES + 1];
         assert!(read_input(oversized.as_slice()).await.is_err());
+    }
+
+    #[test]
+    fn runtime_lifecycle_aliases_parse_force_for_stop_and_restart() {
+        let start = Arguments::try_parse_from(["quip", "start"]).unwrap();
+        assert!(matches!(start.command, Some(Action::Start)));
+        assert!(chat_target(&start).unwrap().is_none());
+        assert!(Arguments::try_parse_from(["quip", "start", "--force"]).is_err());
+
+        for (flag, expected) in [(None, false), (Some("--force"), true)] {
+            for verb in ["stop", "restart"] {
+                let args =
+                    Arguments::try_parse_from(["quip", verb].into_iter().chain(flag)).unwrap();
+                assert!(chat_target(&args).unwrap().is_none());
+                assert!(match (verb, args.command) {
+                    ("stop", Some(Action::Stop { force }))
+                    | ("restart", Some(Action::Restart { force })) => force == expected,
+                    _ => false,
+                });
+            }
+        }
     }
 
     #[test]

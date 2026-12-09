@@ -11,7 +11,7 @@ use crate::{
     palette::{editor_border, logo, role},
     transcript::{safe_text, wrap_preview},
 };
-use quip_types::{QueuedInputKind, RunState, TurnPhase};
+use quip_types::{QueuedInputKind, ResourceInventory, RunState, SessionShellActivity, TurnPhase};
 use ratatui::{
     Frame,
     layout::Rect,
@@ -156,6 +156,21 @@ impl App {
                 cursor: Some((view.cursor.0 + 2, 5)),
             };
         }
+        if let Some((body, cursor)) = self.model_rows(width, height) {
+            let border = role("border");
+            let mut dock = vec![Line::raw(""), rule(width, border)];
+            dock.extend(
+                body.into_iter()
+                    .map(|line| clip_line(line, usize::from(width))),
+            );
+            dock.push(rule(width, border));
+            dock.extend(self.footer(width));
+            return Surface {
+                document,
+                dock,
+                cursor: Some((cursor.0, cursor.1.saturating_add(2))),
+            };
+        }
         if let Some(modal) = &mut self.settings {
             let border = role("border");
             let (body, cursor) =
@@ -231,10 +246,16 @@ impl App {
     }
 
     fn document(&mut self, width: u16) -> Vec<Line<'static>> {
-        let mut lines = header(width, self.tools, self.logo_frame);
+        let mut lines = header(width, self.tools, self.logo_frame, &self.resources);
         lines.extend_from_slice(self.transcript.rows(width));
         if !self.older {
             lines.extend(self.preview_rows(width));
+            for shell in &self.shells {
+                lines.extend(
+                    self.transcript
+                        .shell_preview_rows(shell, self.spinner(), width),
+                );
+            }
         }
         if visible_status(&self.status) {
             lines.push(Line::raw(""));
@@ -280,6 +301,7 @@ impl App {
     fn logo_in_view(&self, width: u16, first_visible: usize) -> bool {
         self.screen == Screen::Chat
             && self.settings.is_none()
+            && self.models.modal.is_none()
             && self.tree.is_none()
             && self.rename_dialog.is_none()
             && width >= 7
@@ -372,7 +394,7 @@ impl App {
                 ));
             }
         }
-        let (context, auto) = self.profile.as_ref().map_or((0, false), |profile| {
+        let (context, auto) = self.effective_profile().map_or((0, false), |profile| {
             (profile.context_tokens, profile.automatic_compaction)
         });
         let used = latest.map_or(0, |usage| prompt_tokens(usage) + usage.output);
@@ -388,10 +410,12 @@ impl App {
         };
         parts.push(context_stat);
 
-        let model = self
-            .profile
-            .as_ref()
+        let mut model = self
+            .effective_profile()
             .map(|profile| {
+                if !self.models.reasoning_visible() {
+                    return profile.model.clone();
+                }
                 let thinking = if profile.thinking == "off" {
                     "thinking off"
                 } else {
@@ -402,6 +426,16 @@ impl App {
             .or_else(|| self.model.clone())
             .unwrap_or_else(|| "no-model".into());
 
+        let stats = parts.join(" ");
+        if self.models.multiple_providers()
+            && let Some(provider) = self.models.provider()
+        {
+            let qualified = format!("({provider}) {model}");
+            if safe_text(&qualified).width() + stats.width() + 2 <= width {
+                model = qualified;
+            }
+        }
+
         let location = if self.input.close_hint_until.is_some() {
             Line::styled(
                 truncate("Press Ctrl+C again to close", width, "..."),
@@ -410,16 +444,15 @@ impl App {
         } else {
             Line::styled(truncate(&safe_text(&cwd), width, "..."), role("dim"))
         };
-        [
-            location,
-            footer_stats(parts.join(" "), &safe_text(&model), width),
-        ]
+        [location, footer_stats(stats, &safe_text(&model), width)]
     }
 
     fn border_style(&self) -> Style {
+        if self.editor.text().trim_start().starts_with('!') {
+            return role("bashMode");
+        }
         editor_border(
-            self.profile
-                .as_ref()
+            self.effective_profile()
                 .map_or("off", |profile| &profile.thinking),
         )
     }
@@ -598,6 +631,7 @@ impl App {
                 row.first_prompt
                     .as_deref()
                     .or(objective)
+                    .or_else(|| row.shell.map(|_| "Shell command"))
                     .unwrap_or("(empty session)")
             } else {
                 &row.session.name
@@ -679,7 +713,7 @@ impl App {
             } else {
                 state
             };
-            let right = match &row.goal {
+            let mut right = match &row.goal {
                 Some(goal) => {
                     let status = status_label(goal.status);
                     let run_state = if state.trim_start() == status {
@@ -691,6 +725,9 @@ impl App {
                 }
                 None => format!("{right}{state}"),
             };
+            if row.shell == Some(SessionShellActivity::Running) {
+                right.push_str(" shell running");
+            }
             let right = if let Some((agent, label)) = agent.zip(agent_state) {
                 format!("agent {label} · {} · {right}", agent.model)
             } else {
@@ -818,7 +855,12 @@ fn rule(width: u16, style: Style) -> Line<'static> {
     Line::styled("─".repeat(usize::from(width)), style)
 }
 
-fn header(width: u16, expanded: bool, frame: usize) -> Vec<Line<'static>> {
+fn header(
+    width: u16,
+    expanded: bool,
+    frame: usize,
+    resources: &ResourceInventory,
+) -> Vec<Line<'static>> {
     let version = format!("v{}", env!("CARGO_PKG_VERSION"));
     let intro =
         "Quip can explain its own features and look up its docs. Ask it how to use or extend Quip.";
@@ -883,6 +925,46 @@ fn header(width: u16, expanded: bool, frame: usize) -> Vec<Line<'static>> {
                 role("dim"),
             ),
         ]));
+    }
+    if expanded {
+        for (label, entries, style) in [
+            (
+                "[Context]",
+                resources
+                    .instructions
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                role("muted"),
+            ),
+            (
+                "[Prompts]",
+                resources
+                    .templates
+                    .iter()
+                    .map(|t| t.path.as_str())
+                    .collect(),
+                role("muted"),
+            ),
+            (
+                "[Resource diagnostics]",
+                resources.diagnostics.iter().map(String::as_str).collect(),
+                role("warning"),
+            ),
+        ] {
+            if entries.is_empty() {
+                continue;
+            }
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(label, role("accent")));
+            for entry in entries {
+                lines.extend(
+                    wrap_preview(entry, width.saturating_sub(1))
+                        .into_iter()
+                        .map(|line| pad_line(line, style)),
+                );
+            }
+        }
     }
     lines.push(Line::raw(""));
     add_header_logo(&mut lines, width, expanded, frame);

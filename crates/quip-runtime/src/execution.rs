@@ -2,7 +2,9 @@
 
 mod agents;
 mod branch_summary;
+mod chat_models;
 pub(crate) mod goals;
+mod user_shell;
 pub use agents::AgentSettings;
 pub(crate) use branch_summary::SummaryHistory;
 
@@ -44,6 +46,8 @@ pub struct ExecutionConfig {
     pub skill_limits: DiscoveryLimits,
     pub lightpanda: Option<LightpandaConfig>,
     pub(crate) managed_inference: Option<crate::engine::omlx::ManagedInference>,
+    pub(crate) engine_routes: Option<Arc<crate::engine::EngineRoutes>>,
+    pub(crate) chat_models: Arc<[ChatModel]>,
     pub agents: AgentSettings,
 }
 
@@ -72,8 +76,41 @@ impl ExecutionConfig {
         context_tokens: u64,
         output_tokens: u32,
     ) -> Result<Self> {
-        let mut profile = ProviderProfile::qwen_omlx(model);
+        Self::with_profile(
+            endpoint,
+            ProviderProfile::qwen_omlx(model),
+            exec_helper,
+            context_tokens,
+            output_tokens,
+        )
+    }
+
+    pub(crate) fn llama_with_endpoint(
+        endpoint: EndpointConfig,
+        model: &str,
+        exec_helper: PathBuf,
+        context_tokens: u64,
+        output_tokens: u32,
+    ) -> Result<Self> {
+        Self::with_profile(
+            endpoint,
+            ProviderProfile::qwen_llama_cpp(model),
+            exec_helper,
+            context_tokens,
+            output_tokens,
+        )
+    }
+
+    fn with_profile(
+        endpoint: EndpointConfig,
+        mut profile: ProviderProfile,
+        exec_helper: PathBuf,
+        context_tokens: u64,
+        output_tokens: u32,
+    ) -> Result<Self> {
         profile.max_output_tokens = output_tokens;
+        let model =
+            chat_models::chat_model(&profile.model, "OpenAI-compatible", profile.qwen_reasoning);
         let provider = OpenAiProvider::new(endpoint, profile, StreamLimits::default())
             .map_err(|error| RuntimeError::State(error.to_string()))?;
         let policy = CompactionPolicy::for_capacity(context_tokens, u64::from(output_tokens))
@@ -95,6 +132,8 @@ impl ExecutionConfig {
             skill_limits: DiscoveryLimits { max_index_bytes: 64 * 1024, ..DiscoveryLimits::default() },
             lightpanda: None,
             managed_inference: None,
+            engine_routes: None,
+            chat_models: Arc::from([model]),
             agents: AgentSettings::default(),
         })
     }
@@ -143,6 +182,7 @@ struct PreparedExecution {
 }
 
 pub(crate) struct Supervisor {
+    resource_config_dir: PathBuf,
     config: ExecutionConfig,
     journal: JournalHandle,
     environments: EnvironmentStore,
@@ -158,12 +198,14 @@ pub(crate) struct Supervisor {
     goal_wake_at: Option<TimestampMs>,
     tasks: JoinSet<(RunLease, std::result::Result<(), String>)>,
     branch_summaries: branch_summary::BranchSummaries,
+    user_shells: user_shell::UserShells,
     pub(crate) previews: LivePreviews,
 }
 
 pub(crate) enum TaskCompletion {
     Turn(std::result::Result<(RunLease, std::result::Result<(), String>), JoinError>),
     BranchSummary(branch_summary::SummaryCompletion),
+    UserShell(user_shell::Completion),
 }
 
 impl Supervisor {
@@ -179,6 +221,7 @@ impl Supervisor {
         );
         let tools = Arc::new(NativeTools::new());
         Ok(Self {
+            resource_config_dir: paths.config.clone(),
             environments: EnvironmentStore::open(&paths.state)?,
             tools: tools.clone(),
             coordination: Arc::new(agents::Coordination::new(
@@ -205,12 +248,22 @@ impl Supervisor {
             goal_wake_at: None,
             tasks: JoinSet::new(),
             branch_summaries: branch_summary::BranchSummaries::default(),
+            user_shells: Default::default(),
             previews: LivePreviews::default(),
         })
     }
 
+    fn engine_available(&self) -> bool {
+        self.config
+            .engine_routes
+            .as_ref()
+            .is_none_or(|routes| routes.is_available())
+    }
+
     pub fn has_tasks(&self) -> bool {
-        !self.tasks.is_empty() || !self.branch_summaries.tasks.is_empty()
+        !self.tasks.is_empty()
+            || !self.branch_summaries.tasks.is_empty()
+            || !self.user_shells.tasks.is_empty()
     }
 
     pub fn has_owners(&self) -> bool {
@@ -218,7 +271,8 @@ impl Supervisor {
     }
 
     fn at_active_work_limit(&self) -> bool {
-        self.active.len() + self.branch_summaries.len() >= self.config.max_active_runs
+        self.active.len() + self.branch_summaries.len() + self.user_shells.tasks.len()
+            >= self.config.max_active_runs
     }
 
     pub fn has_tool_sessions(&self) -> bool {
@@ -237,12 +291,14 @@ impl Supervisor {
             active.cancellation.cancel();
         }
         self.branch_summaries.cancel_all();
+        self.user_shells.cancel_all();
     }
 
     pub async fn next_completion(&mut self) -> Option<TaskCompletion> {
         tokio::select! {
             result = self.tasks.join_next(), if !self.tasks.is_empty() => result.map(TaskCompletion::Turn),
             result = self.branch_summaries.tasks.join_next_with_id(), if !self.branch_summaries.tasks.is_empty() => result.map(TaskCompletion::BranchSummary),
+            result = self.user_shells.tasks.join_next_with_id(), if !self.user_shells.tasks.is_empty() => result.map(TaskCompletion::UserShell),
             else => None,
         }
     }
@@ -250,6 +306,11 @@ impl Supervisor {
     pub async fn finished(&mut self, result: TaskCompletion) -> Result<()> {
         let result = match result {
             TaskCompletion::Turn(result) => result,
+            TaskCompletion::UserShell(result) => {
+                self.finish_user_shell(result).await?;
+                self.notify_agent_scheduler();
+                return Ok(());
+            }
             TaskCompletion::BranchSummary(result) => {
                 self.finish_branch_summary(result).await;
                 self.notify_agent_scheduler();
@@ -341,6 +402,13 @@ impl Supervisor {
                 .status()
                 .map(ServerResult::McpStatuses)
                 .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string())),
+            ClientAction::GetChatModels { session_id } => {
+                self.chat_models(session_id, None, control.ephemeral).await
+            }
+            ClientAction::SetChatModels(update) => {
+                self.chat_models(update.session_id, Some(update), control.ephemeral)
+                    .await
+            }
             ClientAction::StartTurn(request) => {
                 self.start(*request, false, control.ephemeral).await
             }
@@ -353,6 +421,7 @@ impl Supervisor {
             ClientAction::BranchSummary(action) => {
                 self.branch_summary(*action, control.ephemeral).await
             }
+            ClientAction::UserShell(action) => self.user_shell(*action, control.ephemeral).await,
             ClientAction::Compact(action) => self.compaction(*action, control.ephemeral).await,
             _ => Err(protocol(
                 ErrorCode::InvalidRequest,
@@ -597,24 +666,7 @@ impl Supervisor {
         } else {
             None
         };
-        let (provider, admission, inference_gate, slot_assignment) =
-            match &self.config.managed_inference {
-                Some(managed) => {
-                    let route = managed.route(run.session_id);
-                    (
-                        route.provider,
-                        route.permit,
-                        Some(route.gate),
-                        Some(route.assignment),
-                    )
-                }
-                None => (
-                    self.config.provider.clone(),
-                    self.admission.clone(),
-                    None,
-                    None,
-                ),
-            };
+        let provider = self.config.provider.clone();
         let directory = tool_context.cwd.clone();
         let shared_writer = child.as_ref().is_some_and(|child| {
             matches!(child.workspace, AgentWorkspace::Shared)
@@ -645,13 +697,18 @@ impl Supervisor {
         if let Some(child) = &child {
             base_system_prompt.push_str(&agents::child_instruction(child));
         }
+        let resource_roots = crate::resources::ResourceRoots::new(&tool_context.environment);
+        let resource_cwd = tool_context.cwd.clone();
+        let resource_config = self.resource_config_dir.clone();
         let mut executor = Executor {
             journal: journal.shared(),
             provider,
             tools: self.tools.clone(),
             blobs: blobs.clone(),
-            admission,
-            inference_gate,
+            admission: self.admission.clone(),
+            inference_gate: None,
+            inference_router: Some(Arc::new(self.chat_inference(journal))),
+            private: ephemeral.is_some(),
             tool_context,
             policy: self.config.policy,
             request_options: self.config.request_options.clone(),
@@ -673,36 +730,47 @@ impl Supervisor {
         let cancellation = Cancellation::new();
         let token = cancellation.clone();
         let task = self.tasks.spawn(async move {
-            let _slot_assignment = slot_assignment;
             let result = async {
-                if let Some(paths) = skill_paths {
-                    match crate::preparation::readonly(
-                        preparation_admission,
-                        &token,
-                        move |cancelled| {
-                            skills::discover_with_cancellation(
-                                &paths, &settings, &limits, cancelled,
-                            )
-                            .map_err(|error| error.to_string())
-                        },
-                    )
-                    .await
-                    {
-                        Ok(catalog) => executor.skill_catalog = catalog.map(Arc::new),
-                        Err(reason) => {
-                            executor
-                                .journal
-                                .execute_with_disposition(CommandRequest::new(
-                                    Command::SetRunState {
-                                        lease,
-                                        state: RunState::Blocked,
-                                        reason: Some(reason),
-                                    },
-                                ))
-                                .await
-                                .map_err(|error| error.to_string())?;
-                            return Ok(());
+                let discovery =
+                    crate::preparation::readonly(preparation_admission, &token, move |cancelled| {
+                        let instructions =
+                            resource_roots.instructions(&resource_cwd, &resource_config)?;
+                        let catalog = skill_paths
+                            .map(|paths| {
+                                skills::discover_with_cancellation(
+                                    &paths, &settings, &limits, cancelled,
+                                )
+                            })
+                            .transpose()
+                            .map_err(|error| error.to_string())?;
+                        Ok((instructions, catalog))
+                    })
+                    .await;
+                match discovery {
+                    Ok(Some((instructions, catalog))) => {
+                        // Keep both pieces in a single replaceable system section. This
+                        // preserves precedence even if the global prompt was initially empty
+                        // or the active branch was restored from a compaction checkpoint.
+                        if !instructions.is_empty() {
+                            if !executor.custom_system_prompt.is_empty() {
+                                executor.custom_system_prompt.push_str("\n\n");
+                            }
+                            executor.custom_system_prompt.push_str(&instructions);
                         }
+                        executor.skill_catalog = catalog.map(Arc::new);
+                    }
+                    Ok(None) => {}
+                    Err(reason) => {
+                        executor
+                            .journal
+                            .execute_with_disposition(CommandRequest::new(Command::SetRunState {
+                                lease,
+                                state: RunState::Blocked,
+                                reason: Some(reason),
+                            }))
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        return Ok(());
                     }
                 }
                 executor

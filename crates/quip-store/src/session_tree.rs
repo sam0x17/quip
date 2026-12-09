@@ -284,6 +284,7 @@ pub(super) fn fork(
         now,
     )?;
     copy_path(c, source.id, id, branch_id, head, now)?;
+    chat_models::copy(c, source.id, id)?;
     Ok(result)
 }
 
@@ -620,6 +621,17 @@ fn preview(node: ConversationNode, on_active_path: bool, tool: Option<String>) -
                 content_preview(&message.content)
             };
             (kind, text)
+        }
+        NodePayload::UserShell(result) => {
+            let prefix = if result.exclude_from_context {
+                "!!"
+            } else {
+                "!"
+            };
+            (
+                TreeEntryKind::CustomMessage,
+                shorten(&format!("{prefix}{}", result.command)),
+            )
         }
         NodePayload::InterruptedAssistant {
             content, reason, ..

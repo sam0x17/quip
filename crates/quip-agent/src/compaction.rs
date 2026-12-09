@@ -4,7 +4,7 @@
 //! checkpoint with a compare-and-swap against `source_revision`. Dropping the
 //! preparation future cancels its in-flight summary future and creates no result.
 
-use crate::context::{NativeProjection, SystemState, compaction_message};
+use crate::context::{NativeProjection, SystemState, compaction_message, user_shell_message};
 use quip_store::BlobStore;
 use quip_types::{
     BlobRef, ContentBlock, ConversationNode, MAX_SKILL_BODY_BYTES, Message, NodeId, NodePayload,
@@ -874,7 +874,10 @@ pub async fn summarize_abandoned_branch<P: SummaryProvider>(
     cancellation: &Cancellation,
 ) -> Result<Option<String>, CompactionError> {
     cancellation.check()?;
-    if entries.is_empty() {
+    if entries
+        .iter()
+        .all(|entry| entry.payload.is_excluded_user_shell())
+    {
         return Ok(None);
     }
     policy.validate()?;
@@ -892,6 +895,7 @@ pub async fn summarize_abandoned_branch<P: SummaryProvider>(
         .iter()
         .filter_map(|entry| {
             let mut message = match &entry.payload {
+                NodePayload::UserShell(result) => return user_shell_message(result),
                 NodePayload::Message(message)
                     if matches!(message.role, Role::User | Role::Assistant) =>
                 {

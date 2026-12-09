@@ -146,7 +146,7 @@ impl Modal {
         self.show(Mode::Appearance);
     }
 
-    pub(super) fn changed_appearance(&self) -> Option<quip_runtime::settings::Appearance> {
+    pub(super) fn changed_appearance(&self) -> Option<quip_types::Appearance> {
         (self.draft.appearance != self.original.appearance).then_some(self.draft.appearance)
     }
 

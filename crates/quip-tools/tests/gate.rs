@@ -106,3 +106,66 @@ fn malformed_truncated_oversized_or_extra_frames_never_run_user_code() {
         assert!(!String::from_utf8_lossy(&output.stderr).contains("printf bad"));
     }
 }
+
+#[test]
+fn a_guarded_frame_needs_an_explicit_grant_before_owner_eof() {
+    let root = tempfile::tempdir().unwrap();
+    let mut command = request("printf done > marker");
+    command["version"] = 3.into();
+    let bytes = frame(command);
+    for tail in [&b""[..], &b"X"[..], &b"GG"[..]] {
+        let mut frame = bytes.clone();
+        frame.extend_from_slice(tail);
+        assert!(!run(root.path(), &frame).status.success());
+        assert!(!root.path().join("marker").exists());
+    }
+    let mut allowed = bytes;
+    allowed.push(b'G');
+    assert!(run(root.path(), &allowed).status.success());
+    assert_eq!(fs::read(root.path().join("marker")).unwrap(), b"done");
+}
+
+#[test]
+fn losing_the_owner_pipe_stops_the_reserved_group_and_its_descendants() {
+    use std::{
+        io::Read,
+        os::unix::process::{CommandExt, ExitStatusExt},
+        time::Instant,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let mut guard = Command::new(env!("CARGO_BIN_EXE_quip-tools-exec-helper"))
+        .arg("__shell-guard")
+        .env_clear()
+        .current_dir(root.path())
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut group = [0; 4];
+    guard.stdout.take().unwrap().read_exact(&mut group).unwrap();
+    let group = i32::from_be_bytes(group);
+    assert!(group > 0 && group != guard.id() as i32);
+    let mut shell = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(r#"/bin/sh -c 'echo ready > armed; sleep 2; echo escaped > survivor' & wait"#)
+        .env_clear()
+        .current_dir(root.path())
+        .process_group(group)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !root.path().join("armed").exists() {
+        assert!(Instant::now() < deadline, "child never armed");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // This is the exact notification the guard receives after SIGKILL.
+    drop(guard.stdin.take());
+    assert!(guard.wait().unwrap().success());
+    assert_eq!(shell.wait().unwrap().signal(), Some(9));
+    assert!(!root.path().join("survivor").exists());
+}

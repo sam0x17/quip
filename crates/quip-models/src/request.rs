@@ -1,12 +1,16 @@
 use crate::{
-    ErrorKind, ModelError, ProviderProfile, Result, StreamLimits, ToolCall,
+    ErrorKind, ModelError, ProviderProfile, ProviderProtocol, Result, StreamLimits, ToolCall,
     catalog::{ReasoningLevel, Sampling},
     types::{valid_tool_call_id, valid_tool_name},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use quip_types::ToolDefinition;
 use serde::Serialize;
-use std::{borrow::Cow, collections::BTreeSet, fmt, io};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    fmt, io,
+};
 
 /// A projected conversation. The caller resolves stored attachments into image
 /// bytes or prepared data URLs; the provider never reads attachment paths.
@@ -106,11 +110,20 @@ struct WireRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_format: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chat_template_kwargs: Option<LlamaTemplateKwargs>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     top_p: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     top_k: Option<u32>,
+}
+
+#[derive(Serialize)]
+struct LlamaTemplateKwargs {
+    enable_thinking: bool,
 }
 
 #[derive(Serialize)]
@@ -157,8 +170,15 @@ enum WireMessage<'a> {
     },
     Tool {
         tool_call_id: &'a str,
-        content: &'a str,
+        content: WireToolContent<'a>,
     },
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum WireToolContent<'a> {
+    Text(&'a str),
+    Parts(Vec<WireUserContent<'a>>),
 }
 
 #[derive(Serialize)]
@@ -203,8 +223,8 @@ pub(crate) fn encode_request(
     )
 }
 
-/// oMLX's text tokenizer uses the inference chat template, but its tokenizer
-/// route cannot count image expansion. Refuse images instead of undercounting.
+/// Count text and tools with the backend's generation template. The oMLX
+/// tokenizer omits image expansion. llama.cpp's projector count is unqualified.
 pub(crate) fn encode_tokenize_request(
     request: &CompletionRequest,
     profile: &ProviderProfile,
@@ -221,6 +241,11 @@ pub(crate) fn encode_tokenize_request(
             ErrorKind::Unsupported,
             "exact token counting does not support image inputs",
         ));
+    }
+    if profile.protocol == ProviderProtocol::LlamaCpp {
+        // /v1/chat/completions/input_tokens calls the same OAI chat parser as
+        // generation and returns JSON even when the request specifies stream.
+        return encode_request(request, profile, limits);
     }
     let prepared = prepare_wire(request, profile, limits)?;
     let wire = TokenizeWireRequest {
@@ -290,7 +315,8 @@ fn prepare_wire<'a>(
     };
     budget.charge(profile.model.len())?;
     let mut messages = Vec::new();
-    let mut pending = BTreeSet::new();
+    let mut pending = BTreeMap::new();
+    let mut ordered_replies = Vec::new();
     let mut tool_images = Vec::new();
     for message in &request.messages {
         // This also bounds collections of empty messages before allocating wire
@@ -354,10 +380,12 @@ fn prepare_wire<'a>(
                     return Err(invalid("the endpoint has no configured tool support"));
                 }
                 let mut calls = Vec::new();
-                for call in tool_calls {
+                for (position, call) in tool_calls.iter().enumerate() {
                     validate_name(&call.name)?;
                     validate_call_id(&call.id)?;
-                    if !pending.insert(call.id.as_str()) || !call.arguments.is_object() {
+                    if pending.insert(call.id.as_str(), position).is_some()
+                        || !call.arguments.is_object()
+                    {
                         return Err(invalid(
                             "tool calls require distinct IDs and object arguments",
                         ));
@@ -394,23 +422,52 @@ fn prepare_wire<'a>(
                 if !profile.supports_tools {
                     return Err(invalid("the endpoint has no configured tool support"));
                 }
-                if !pending.remove(call_id.as_str()) {
-                    return Err(invalid(
-                        "tool reply does not match a pending assistant call",
-                    ));
-                }
+                let position = pending
+                    .remove(call_id.as_str())
+                    .ok_or_else(|| invalid("tool reply does not match a pending assistant call"))?;
                 budget.charge(content.len())?;
+                let text = if !content.trim().is_empty() {
+                    content
+                } else if images.is_empty() {
+                    "(no tool output)"
+                } else {
+                    "(see attached image)"
+                };
+                if profile.protocol == ProviderProtocol::LlamaCpp {
+                    let content = if images.is_empty() {
+                        WireToolContent::Text(text)
+                    } else {
+                        let mut parts = Vec::new();
+                        if !content.trim().is_empty() {
+                            budget.charge(32)?;
+                            parts.push(WireUserContent::Text {
+                                text: content.into(),
+                            });
+                        }
+                        for image in images {
+                            budget.charge(32)?;
+                            parts.push(prepare_image(image, profile, limits, &mut budget)?);
+                        }
+                        WireToolContent::Parts(parts)
+                    };
+                    ordered_replies.push((
+                        position,
+                        WireMessage::Tool {
+                            tool_call_id: call_id,
+                            content,
+                        },
+                    ));
+                    if pending.is_empty() {
+                        // llama.cpp collects media before the Qwen4 template
+                        // reorders replies. Send files and markers in call order.
+                        ordered_replies.sort_unstable_by_key(|(position, _)| *position);
+                        messages.extend(ordered_replies.drain(..).map(|(_, reply)| reply));
+                    }
+                    continue;
+                }
                 messages.push(WireMessage::Tool {
                     tool_call_id: call_id,
-                    content: if content.trim().is_empty() {
-                        if images.is_empty() {
-                            "(no tool output)"
-                        } else {
-                            "(see attached image)"
-                        }
-                    } else {
-                        content
-                    },
+                    content: WireToolContent::Text(text),
                 });
                 if !images.is_empty() {
                     budget.charge(32 + "Images from tool call ".len() + call_id.len() + 1)?;
@@ -449,6 +506,12 @@ fn prepare_wire<'a>(
                 .collect()
         }),
         reasoning_effort: reasoning.map(ReasoningLevel::as_str),
+        reasoning_format: (profile.protocol == ProviderProtocol::LlamaCpp).then_some("deepseek"),
+        chat_template_kwargs: reasoning
+            .filter(|_| profile.protocol == ProviderProtocol::LlamaCpp)
+            .map(|level| LlamaTemplateKwargs {
+                enable_thinking: level != ReasoningLevel::Off,
+            }),
         temperature: sampling.map(|value| value.temperature),
         top_p: sampling.map(|value| value.top_p),
         top_k: sampling.and_then(|value| value.top_k),

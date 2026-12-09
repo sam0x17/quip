@@ -1,6 +1,6 @@
 //! One-shot clients attach to daemon-owned turns. Dropping this client detaches.
 
-use base64::Engine as _;
+use quip_runtime::prompt::UserPrompt;
 use quip_runtime::{Client, EnvironmentStore, RuntimeError, RuntimePaths};
 use quip_types::*;
 use std::{
@@ -13,7 +13,6 @@ use std::{
 use tokio::sync::{mpsc, oneshot};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-const INLINE_PROMPT_BYTES: usize = 1_000_000;
 const PAGE_SIZE: u32 = 128;
 
 pub enum SessionSelection {
@@ -24,7 +23,7 @@ pub enum SessionSelection {
 
 pub struct PrintOptions {
     pub selection: SessionSelection,
-    pub prompt: String,
+    pub prompt: UserPrompt,
     pub json: bool,
 }
 
@@ -80,16 +79,10 @@ impl fmt::Display for PrintExitError {
 impl Error for PrintExitError {}
 
 pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
-    if options.prompt.trim().is_empty() {
+    if options.prompt.text.trim().is_empty() && options.prompt.attachments.is_empty() {
         return Err("print mode requires a prompt or nonempty piped input".into());
     }
-    if options.prompt.len() > MAX_STORED_TEXT_BYTES {
-        return Err(format!("prompt exceeds the {MAX_STORED_TEXT_BYTES}-byte input limit; no session or turn was created").into());
-    }
-    let mut message = Message::text(Role::User, options.prompt.clone());
-    // Leave space for the node, event, and command envelopes within the current
-    // 1 MiB journal-record limit. This is an inline limit, not a context limit.
-    let upload = serde_json::to_vec(&message)?.len() > INLINE_PROMPT_BYTES;
+    options.prompt.validate_limits()?;
     let mut interrupts = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let mut client = tokio::select! {
         result = connect(&paths) => result?,
@@ -100,44 +93,11 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
         _ = interrupts.recv() => return Err(before_turn_interrupt()),
     };
     let private_scope = ephemeral.then_some(session.id);
-    if upload {
-        let base64 = base64::engine::general_purpose::STANDARD.encode(options.prompt.as_bytes());
-        let response = tokio::select! {
-            result = request(&mut client, ClientAction::StoreTextBlob { base64 }) => result?,
-            _ = interrupts.recv() => return Err(before_turn_interrupt()),
-        };
-        let ServerResult::StoredBlob(source) = response else {
-            return Err("daemon returned the wrong text upload response".into());
-        };
-        if source.byte_length != options.prompt.len() as u64 || source.media_type != "text/plain" {
-            return Err("daemon returned inconsistent uploaded-text metadata".into());
-        }
-        let mut end = options.prompt.len().min(MAX_TEXT_BLOB_PREVIEW_BYTES);
-        while !options.prompt.is_char_boundary(end) {
-            end -= 1;
-        }
-        message.content = vec![ContentBlock::TextBlob {
-            source,
-            preview: options.prompt[..end].to_owned(),
-            kind: TextBlobKind::Text,
-        }];
-    }
-    let response = tokio::select! {
-        result = request(&mut client, ClientAction::GetBranch { branch_id: session.active_branch }) => result?,
+    let run_id = RunId::new();
+    let command = tokio::select! {
+        result = prepare_turn(&mut client, &session, run_id, options.prompt) => result?,
         _ = interrupts.recv() => return Err(before_turn_interrupt()),
     };
-    let ServerResult::Branch(branch) = response else {
-        return Err("daemon returned the wrong branch response".into());
-    };
-    let run_id = RunId::new();
-    let command = CommandRequest::new(Command::BeginTurn {
-        id: run_id,
-        session_id: session.id,
-        branch_id: branch.id,
-        expected_revision: branch.context_revision,
-        user_node_id: NodeId::new(),
-        message,
-    });
     let command_id = command.id;
     let inspect = if ephemeral {
         format!("quip resume {}", session.id)
@@ -273,6 +233,70 @@ async fn request(client: &mut Client, action: ClientAction) -> Result<ServerResu
                 |_| "daemon request timed out; any accepted turn remains owned by the daemon",
             )??,
     )
+}
+
+/// Resolve a template against the selected session and freeze its expanded message
+/// with the observed branch revision before submitting the turn.
+pub(super) async fn prepare_turn(
+    client: &mut Client,
+    session: &Session,
+    run_id: RunId,
+    prompt: UserPrompt,
+) -> Result<CommandRequest> {
+    prompt.validate_limits()?;
+    let ServerResult::Branch(branch) = request(
+        client,
+        ClientAction::GetBranch {
+            branch_id: session.active_branch,
+        },
+    )
+    .await?
+    else {
+        return Err("daemon returned the wrong branch response".into());
+    };
+    if branch.session_id != session.id || branch.id != session.active_branch {
+        return Err("daemon returned a branch outside the selected chat".into());
+    }
+    let expansion = if let Some(input) = prompt
+        .template_input()
+        .filter(|input| quip_tui::prompt_template_name(input).is_some())
+    {
+        let ServerResult::ExpandedPrompt(expansion) = request(
+            client,
+            ClientAction::ExpandPromptTemplate {
+                session_id: session.id,
+                input: input.to_owned(),
+            },
+        )
+        .await?
+        else {
+            return Err("daemon returned the wrong prompt expansion response".into());
+        };
+        if let Some(expanded) = &expansion {
+            if expanded.len() > MAX_STORED_TEXT_BYTES {
+                return Err("expanded prompt exceeds 4 MiB".into());
+            }
+            if expanded.trim().is_empty() {
+                return Err("expanded prompt is empty".into());
+            }
+        }
+        expansion
+    } else {
+        None
+    };
+    let (message, uploads) = prompt.prepare_with_text(expansion.as_deref())?;
+    for upload in uploads {
+        let receipt = request(client, upload.action()).await?;
+        upload.check(&receipt)?;
+    }
+    Ok(CommandRequest::new(Command::BeginTurn {
+        id: run_id,
+        session_id: session.id,
+        branch_id: branch.id,
+        expected_revision: branch.context_revision,
+        user_node_id: NodeId::new(),
+        message,
+    }))
 }
 
 async fn select_session(
@@ -485,7 +509,7 @@ async fn monitor(
     }
 }
 
-async fn bind(client: &mut Client, session_id: SessionId) -> Result<(Session, bool)> {
+pub(super) async fn bind(client: &mut Client, session_id: SessionId) -> Result<(Session, bool)> {
     match request(client, ClientAction::BindSession { session_id }).await? {
         ServerResult::BoundSession { session, ephemeral } if session.id == session_id => {
             Ok((session, ephemeral))

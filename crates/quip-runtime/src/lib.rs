@@ -29,6 +29,10 @@ mod mcp;
 pub mod migration;
 #[cfg(feature = "server")]
 mod preparation;
+#[cfg(feature = "client")]
+pub mod prompt;
+#[cfg(feature = "server")]
+mod resources;
 #[cfg(feature = "server")]
 mod server;
 #[cfg(feature = "server")]

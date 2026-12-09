@@ -4,54 +4,16 @@
 //! admit that context. Runtime admission must also apply backend and measured
 //! hardware limits. Linux artifacts remain candidates until qualified.
 
+mod linux_download;
 mod mac_download;
 
+pub use linux_download::{
+    LINUX_PROJECTOR_QUANTIZATION, LINUX_WEIGHTS_QUANTIZATION, LinuxModelFiles,
+    linux_download_manifest, linux_model_files,
+};
 pub use mac_download::mac_download_manifest;
 
-/// The four reasoning levels supported by the pinned Qwen4 profile.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ReasoningLevel {
-    Off,
-    Low,
-    #[default]
-    High,
-    Xhigh,
-}
-
-impl ReasoningLevel {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Low => "low",
-            Self::High => "high",
-            Self::Xhigh => "xhigh",
-        }
-    }
-
-    /// Pi merges per-level overrides over the base sampling parameters, so
-    /// reasoning off retains the base `top_k = 20`.
-    pub const fn sampling(self) -> Sampling {
-        match self {
-            Self::Off => Sampling {
-                temperature: 0.7,
-                top_p: 0.8,
-                top_k: Some(20),
-            },
-            Self::Low | Self::High | Self::Xhigh => Sampling {
-                temperature: 1.0,
-                top_p: 0.95,
-                top_k: Some(20),
-            },
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Sampling {
-    pub temperature: f64,
-    pub top_p: f64,
-    pub top_k: Option<u32>,
-}
+pub use quip_types::{ReasoningLevel, Sampling};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ModelVariant {

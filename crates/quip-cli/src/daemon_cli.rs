@@ -159,7 +159,9 @@ pub(crate) fn prepare_execution(
     mode: CredentialMode,
 ) -> quip_runtime::settings::SettingsResult<ServeOptions> {
     let managed_omlx = settings.managed_omlx_plan(&paths.config, executable.clone())?;
-    let execution = if managed_omlx.is_some() {
+    let managed_llama =
+        quip_runtime::engine::ManagedLlamaPlan::preflight(settings, paths, executable.clone())?;
+    let execution = if managed_omlx.is_some() || managed_llama.is_some() {
         None
     } else {
         settings.execution_config(executable, mode)?
@@ -167,6 +169,7 @@ pub(crate) fn prepare_execution(
     Ok(ServeOptions {
         execution,
         managed_omlx,
+        managed_llama,
         ..ServeOptions::default()
     })
 }
@@ -192,6 +195,7 @@ fn merge(settings: &Settings, options: DaemonRun) -> Result<Settings> {
         external.tokenizer_endpoint = Some(endpoint);
     }
     if let Some(model) = options.model {
+        external.additional_models.retain(|id| id != &model);
         external.model = model;
     }
     if let Some(context) = options.context_tokens {

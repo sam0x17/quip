@@ -25,8 +25,8 @@ impl Input {
         false
     }
 
-    pub(super) async fn wait_for_close_hint(&self) {
-        match self.close_hint_until {
+    pub(super) async fn wait_for_close_hint(until: Option<Instant>) {
+        match until {
             Some(end) => tokio::time::sleep_until(end.into()).await,
             None => std::future::pending().await,
         }
@@ -62,6 +62,10 @@ impl App {
         }
         if self.switching && !matches!(key.code, KeyCode::Esc | KeyCode::Char('c' | 'd')) {
             self.status = "Opening chat; your draft is preserved.".into();
+            return false;
+        }
+        if self.models.modal.is_some() {
+            self.model_key(key, actions);
             return false;
         }
         if let Some(modal) = &mut self.settings {
@@ -137,17 +141,23 @@ impl App {
         if control && !alt && key.code == KeyCode::Char('d') && self.editor.is_empty() {
             return true;
         }
+        if control && !alt && key.code == KeyCode::Char('v') {
+            if self.session.is_some() && !self.switching {
+                self.attachments.paste = Some(super::attachments::Paste::Clipboard);
+            }
+            return false;
+        }
         let input_kind = if alt {
             QueuedInputKind::FollowUp
         } else {
             QueuedInputKind::Steering
         };
+        if key.code == KeyCode::Esc && self.input.menu.active() {
+            self.input.menu.close();
+            return false;
+        }
         if self.input.menu.open() {
             match key.code {
-                KeyCode::Esc => {
-                    self.input.menu.close();
-                    return false;
-                }
                 KeyCode::Up | KeyCode::Down if !control && !alt => {
                     self.input
                         .menu
@@ -173,9 +183,29 @@ impl App {
                 _ => {}
             }
         }
-        let menu_was_open = self.input.menu.open();
+        let menu_was_active = self.input.menu.active();
         match key.code {
+            KeyCode::Esc if self.is_working() => self.pause(actions),
+            KeyCode::Esc if self.running_shell().is_some() => self.cancel_shell(actions),
+            KeyCode::Esc if self.editor.text().trim_start().starts_with('!') => self.editor.clear(),
             KeyCode::Esc => self.pause(actions),
+            KeyCode::BackTab if !control && !alt => {
+                self.request_chat_model(actions, super::models::Request::CycleThinking);
+            }
+            KeyCode::Tab if shift && !control && !alt => {
+                self.request_chat_model(actions, super::models::Request::CycleThinking);
+            }
+            KeyCode::Char('l') if control && !alt => {
+                self.request_chat_model(actions, super::models::Request::Model(String::new()));
+            }
+            KeyCode::Char(ch @ ('p' | 'P')) if control && !alt => {
+                self.request_chat_model(
+                    actions,
+                    super::models::Request::CycleModel {
+                        backwards: shift || ch == 'P',
+                    },
+                );
+            }
             KeyCode::Char('x') if control && !alt => {
                 self.copy_last_assistant(actions);
             }
@@ -256,7 +286,7 @@ impl App {
             KeyCode::Backspace => self.editor.backspace(),
             KeyCode::Delete => self.editor.delete(),
             KeyCode::Tab if !shift => {
-                self.refresh_completion();
+                self.refresh_completion_mode(true);
                 return false;
             }
             KeyCode::Char(ch) if !control && !alt => {
@@ -268,27 +298,41 @@ impl App {
             }
             _ => {}
         }
-        if menu_was_open {
+        if menu_was_active || key.code == KeyCode::Backspace {
             self.refresh_completion();
         }
         false
     }
 
-    fn refresh_completion(&mut self) {
-        self.input
-            .menu
-            .refresh(&self.editor.text()[..self.editor.cursor()]);
+    pub(super) fn refresh_completion(&mut self) {
+        self.refresh_completion_mode(false);
     }
 
-    fn complete_selection(&mut self) -> bool {
-        let Some((start, name)) = self.input.menu.take_selection() else {
-            return false;
-        };
-        if let Err(error) = self.editor.complete(start, &format!("/{name} ")) {
-            self.status = error.to_string();
-            return false;
+    fn refresh_completion_mode(&mut self, explicit_tab: bool) {
+        let before = &self.editor.text()[..self.editor.cursor()];
+        let forced = explicit_tab || self.input.menu.forced_paths();
+        self.input.menu.refresh(before);
+        if !self.input.menu.open() {
+            let cwd = self
+                .session
+                .as_ref()
+                .map_or(self.launch_cwd.as_path(), |session| {
+                    std::path::Path::new(&session.cwd)
+                });
+            self.input
+                .menu
+                .refresh_paths(before, cwd, forced, explicit_tab);
         }
-        true
+    }
+
+    pub(super) fn complete_selection(&mut self) -> bool {
+        match self.input.menu.apply(&mut self.editor) {
+            Ok(submit) => submit,
+            Err(error) => {
+                self.status = error.to_string();
+                false
+            }
+        }
     }
 }
 
