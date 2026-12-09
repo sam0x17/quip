@@ -614,6 +614,21 @@ impl App {
                 }
             }
             Update::Session(session) => self.update_session_metadata(session),
+            Update::SessionStats { session_id, stats } => {
+                if let Some(session) = self.session.as_ref().filter(|s| s.id == session_id) {
+                    self.pending = false;
+                    let file = if self.ephemeral {
+                        "In-memory".into()
+                    } else {
+                        self.paths.as_ref().map_or_else(
+                            || "journal.sqlite3".into(),
+                            |paths| paths.database().display().to_string(),
+                        )
+                    };
+                    self.transcript.show_session_stats(session, &file, stats);
+                    self.scroll = 0;
+                }
+            }
             Update::Renamed(session) => {
                 self.transcript.add_notice(
                     format!("Chat renamed to {}", safe_text(&session.name)),
@@ -1168,11 +1183,14 @@ impl App {
                 }
             }
             "/session" => {
-                self.status = self
-                    .session
-                    .as_ref()
-                    .map(|session| format!("{} | {}", session.id, safe_text(&session.cwd)))
-                    .unwrap_or_else(|| "No chat attached.".into());
+                if let Some(id) = self.session.as_ref().map(|session| session.id) {
+                    self.pending = self.send(actions, Action::SessionStats(id));
+                    if !self.pending {
+                        return false;
+                    }
+                } else {
+                    self.notice("No chat attached.".into());
+                }
             }
             "/older" => {
                 if let Some(id) = self.transcript.oldest_id() {
@@ -1503,6 +1521,92 @@ mod tests {
             assert_eq!(app.editor.text(), "λ");
             assert!(!app.key(ctrl_c, &tx));
             assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn session_statistics_render_per_chat_and_keep_cache_reads_inside_input() {
+        for ephemeral in [false, true] {
+            let mut app = attached();
+            app.ephemeral = ephemeral;
+            app.paths = Some(RuntimePaths::new("/sessions", "/config").unwrap());
+            let session = app.session.as_mut().unwrap();
+            session.name = "test\x1b]52;c;secret\x07 chat".into();
+            session.cwd = "/project/new\nline".into();
+            let id = session.id;
+            let (tx, mut rx) = mpsc::channel(1);
+            app.editor.set_text("/session").unwrap();
+            app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+            assert!(
+                matches!(rx.try_recv(), Ok(Action::SessionStats(session_id)) if session_id == id)
+            );
+            let snapshot = SessionStats {
+                total_messages: 401,
+                user_messages: 100,
+                assistant_messages: 200,
+                tool_calls: 101,
+                tool_results: 101,
+                usage: TokenUsage {
+                    input: 1242,
+                    cache_read: 42,
+                    cache_write: 10,
+                    output: 64,
+                },
+                cost_usd: 1.234,
+            };
+            app.update(Update::SessionStats {
+                session_id: SessionId::new(),
+                stats: snapshot.clone(),
+            });
+            assert!(app.pending);
+            app.update(Update::SessionStats {
+                session_id: id,
+                stats: snapshot,
+            });
+            assert!(!app.pending);
+            let rows = app.transcript.rows(100);
+            let screen = rows
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let file = if ephemeral {
+                "In-memory"
+            } else {
+                "/sessions/journal.sqlite3"
+            };
+            assert!(screen.contains(&format!("File: {file}")));
+            for field in [
+                "Name: test chat",
+                "Directory: /project/new line",
+                "Total: 401",
+                "Tools: 101 calls, 101 results",
+                "Input: 1,242",
+                "Cached: 42 (3.4%)",
+                "Uncached: 1,200 (10 written to cache)",
+                "Output: 64",
+                "Total: 1,306",
+                "Total: $1.234",
+            ] {
+                assert!(screen.contains(field), "missing {field}: {screen}");
+            }
+            assert!(!screen.contains("secret"));
+            for title in [
+                "Session Info",
+                "Messages",
+                "Tokens",
+                "Cache Warming",
+                "Cost",
+            ] {
+                assert!(rows.iter().flat_map(|row| &row.spans).any(|span| {
+                    span.content == title
+                        && span
+                            .style
+                            .add_modifier
+                            .contains(ratatui::style::Modifier::BOLD)
+                }));
+            }
+            assert!(app.transcript.rows(20).iter().all(|row| row.width() <= 20));
         }
     }
 

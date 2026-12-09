@@ -707,3 +707,168 @@ fn duplicate_source_cannot_silently_discard_a_new_cwd_override() {
     ));
     assert_eq!(store.last_event_sequence().unwrap(), first.last_event);
 }
+
+#[test]
+fn stats_use_original_entries_once_across_revisions_and_copied_sessions() {
+    use quip_store::BlobStore;
+    let blobs = BlobStore::in_memory();
+    let mut store = Store::in_memory().unwrap();
+    let user = NodeId::new();
+    let assistant = NodeId::new();
+    let abandoned = NodeId::new();
+    let compact = NodeId::new();
+    let shell = NodeId::new();
+    let usage = NodeId::new();
+    let summary = NodeId::new();
+    let prepared_source = |entries: Vec<PreparedImportEntry>, source: &str| {
+        let head = entries.last().unwrap().id;
+        let mut data = prepared("aa", entries, Some(head), vec![head]);
+        data.source = blobs
+            .put(source.as_bytes(), "application/x-ndjson", 4096)
+            .unwrap();
+        data
+    };
+    let prefix = || {
+        vec![
+            entry(user, "user", 2, None),
+            entry(assistant, "assistant", 3, Some(("user", user))),
+        ]
+    };
+    let raw = concat!(
+        "{\"type\":\"session\"}\n",
+        "{\"type\":\"message\",\"message\":{\"role\":\"user\"}}\n",
+        "{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\"}],",
+        "\"usage\":{\"input\":4,\"output\":3,\"cacheRead\":2,\"cacheWrite\":1,\"cost\":{\"total\":0.125}}}}\n",
+    );
+    let mut first = prefix();
+    first.push(entry(
+        abandoned,
+        "abandoned",
+        4,
+        Some(("assistant", assistant)),
+    ));
+    let first_raw = format!(
+        r#"{raw}{{"type":"message","message":{{"role":"toolResult","usage":{{"input":8,"cacheRead":2,"cost":{{"total":0.25}}}}}}}}"#
+    );
+    store
+        .import_pi(&request(None), prepared_source(first, &first_raw), 42)
+        .unwrap();
+
+    let mut second = prefix();
+    second.extend([
+        entry(compact, "checkpoint", 4, Some(("assistant", assistant))),
+        entry(shell, "shell", 5, Some(("checkpoint", compact))),
+        entry(usage, "usage", 6, Some(("shell", shell))),
+        entry(summary, "summary", 7, Some(("usage", usage))),
+    ]);
+    let second_raw = format!(
+        "{raw}{}",
+        concat!(
+            "{\"type\":\"compaction\",\"usage\":{\"input\":16,\"cacheRead\":4,\"cacheWrite\":2,\"cost\":{\"total\":0.5}}}\n",
+            "{\"type\":\"message\",\"message\":{\"role\":\"bashExecution\",\"excludeFromContext\":true}}\n",
+            "{\"type\":\"usage\",\"usage\":{\"input\":8,\"output\":1}}\n",
+            "{\"type\":\"branch_summary\",\"usage\":{\"input\":3,\"output\":2,\"cost\":{\"total\":-1.0}}}\n",
+        )
+    );
+    let revision = store
+        .import_pi(&request(Some(1)), prepared_source(second, &second_raw), 43)
+        .unwrap()
+        .revision;
+
+    let expected = SessionStats {
+        total_messages: 4,
+        user_messages: 1,
+        assistant_messages: 1,
+        tool_results: 1,
+        tool_calls: 1,
+        usage: TokenUsage {
+            input: 50,
+            output: 6,
+            cache_read: 8,
+            cache_write: 3,
+        },
+        cost_usd: 0.875,
+    };
+    assert_eq!(
+        store.session_stats(revision.session_id, &blobs).unwrap(),
+        expected
+    );
+    let source = store.get_session(revision.session_id).unwrap();
+    let mut session = store
+        .bind_imported_environment(
+            source.id,
+            source.metadata_revision,
+            "/tmp",
+            EnvironmentId::new(),
+            44,
+        )
+        .unwrap();
+    // The first revision remains active. Continue it with one native OpenAI
+    // record whose cache reads are already included in its 64 prompt tokens.
+    let active = store.get_branch(session.active_branch).unwrap();
+    let mut continuation = Message::text(Role::Assistant, "continued");
+    continuation.usage = Some(TokenUsage {
+        input: 64,
+        output: 8,
+        cache_read: 32,
+        cache_write: 0,
+    });
+    store
+        .execute(
+            &CommandRequest::new(Command::AppendNode {
+                session_id: session.id,
+                branch_id: active.id,
+                expected_revision: active.context_revision,
+                id: NodeId::new(),
+                payload: NodePayload::Message(continuation),
+                lease: None,
+                consume_mail: None,
+            }),
+            45,
+        )
+        .unwrap();
+    let full = store.session_stats(session.id, &blobs).unwrap();
+    assert_eq!(
+        (full.total_messages, full.usage.input, full.usage.cache_read),
+        (5, 114, 40)
+    );
+    let copy_expected = SessionStats {
+        total_messages: 4,
+        user_messages: 1,
+        assistant_messages: 2,
+        tool_results: 1,
+        tool_calls: 1,
+        usage: TokenUsage {
+            input: 81,
+            output: 11,
+            cache_read: 36,
+            cache_write: 1,
+        },
+        cost_usd: 0.375,
+    };
+    for _ in 0..2 {
+        let branch = store.get_branch(session.active_branch).unwrap();
+        let CommandResult::Session(copy) = store
+            .execute(
+                &CommandRequest::new(Command::ForkSession {
+                    source_session_id: session.id,
+                    expected_revision: session.metadata_revision,
+                    expected_context_revision: branch.context_revision,
+                    target: SessionForkTarget::ActiveLeaf,
+                    id: SessionId::new(),
+                    branch_id: BranchId::new(),
+                }),
+                45,
+            )
+            .unwrap()
+            .result
+        else {
+            panic!("expected clone")
+        };
+        session = copy;
+        assert_eq!(
+            store.session_stats(session.id, &blobs).unwrap(),
+            copy_expected
+        );
+    }
+}

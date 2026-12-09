@@ -1,5 +1,6 @@
 //! Bounded transcript previews. The journal remains the full source of history.
 
+mod session;
 mod tool;
 
 use crate::markdown::{MarkdownOptions, render_markdown};
@@ -116,6 +117,7 @@ struct Notice {
 }
 
 enum NoticeContent {
+    Session(session::SessionInfo),
     Text(String),
     Status(String),
     Hotkeys,
@@ -317,6 +319,7 @@ impl Transcript {
                     );
                 }
                 NoticeContent::Hotkeys => rows.hotkeys(width),
+                NoticeContent::Session(info) => info.render(rows, width),
             }
         }
     }

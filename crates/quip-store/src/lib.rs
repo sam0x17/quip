@@ -16,6 +16,7 @@ mod input_queue;
 mod migration;
 mod pi_import;
 mod schema;
+mod session_stats;
 mod session_tree;
 
 pub use agents::turns::{AgentTurnClaim, AgentTurnTrigger};
