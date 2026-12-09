@@ -309,6 +309,71 @@ async fn exports_exclude_environment_snapshots_and_import_creates_a_new_bound_ch
 }
 
 #[tokio::test]
+async fn reimporting_a_deleted_chats_file_returns_it_still_deleted() {
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start().await;
+    let chat = chat_with_secret_environment(&fixture, &mut client).await;
+    let file = fixture.directory.path().join("chat.jsonl");
+    bounded(export_session(
+        &mut client,
+        chat.id,
+        SessionExportFormat::Jsonl,
+        &file,
+    ))
+    .await
+    .unwrap();
+    let work = fixture.work();
+    let imported = bounded(import_session(
+        &mut client,
+        &fixture.paths,
+        &file,
+        Some(&work),
+    ))
+    .await
+    .unwrap()
+    .session;
+    let CommandResult::Session(deleted) = execute(
+        &mut client,
+        Command::ArchiveSession {
+            session_id: imported.id,
+            expected_revision: imported.metadata_revision,
+        },
+    )
+    .await
+    else {
+        panic!("expected the deleted chat");
+    };
+    assert!(deleted.archived);
+
+    // The same bytes name the same chat, which stays deleted until restored.
+    let again = bounded(import_session(
+        &mut client,
+        &fixture.paths,
+        &file,
+        Some(&work),
+    ))
+    .await
+    .unwrap();
+    assert!(!again.applied);
+    assert_eq!(again.session.id, imported.id);
+    assert!(again.session.archived);
+    let bound = bounded(client.request(ClientAction::BindSession {
+        session_id: imported.id,
+    }))
+    .await;
+    assert!(
+        matches!(&bound, Err(RuntimeError::Remote(error))
+        if error.message == format!(
+            "This chat was deleted. Restore it with quip session unarchive {}.",
+            imported.id
+        )),
+        "{bound:?}"
+    );
+    assert!(fixture.staged().is_empty(), "{:?}", fixture.staged());
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn pi_sessions_import_once_and_invalid_files_create_nothing() {
     let fixture = Fixture::new();
     let (daemon, mut client) = fixture.start().await;

@@ -1741,3 +1741,242 @@ async fn leaving_a_chat_cancels_its_extension_command_so_others_can_run() {
     .await
     .unwrap();
 }
+
+/// Serves staged imports of any file with `preview`, committing to `imported`.
+/// Chats answer as `serve_chats` does, a deleted one with the daemon's
+/// restore advice, and `deleted` marks every chat deleted by another client.
+/// Each transfer connection reports when it closes, which is when the daemon
+/// discards the file it staged.
+fn serve_imports(
+    listener: UnixListener,
+    chats: Vec<(Session, Branch)>,
+    deleted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    preview: SessionImportPreview,
+    imported: Session,
+    closed: mpsc::UnboundedSender<()>,
+) -> tokio::task::JoinHandle<()> {
+    use std::sync::atomic::Ordering;
+    let shared = std::sync::Arc::new((chats, preview, imported));
+    tokio::spawn(async move {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (shared, deleted, closed) = (shared.clone(), deleted.clone(), closed.clone());
+            tokio::spawn(async move {
+                let (chats, preview, imported) = &*shared;
+                let mut stream = BufReader::new(socket);
+                let mut staging = false;
+                loop {
+                    let mut line = String::new();
+                    if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        if staging {
+                            let _ = closed.send(());
+                        }
+                        return;
+                    }
+                    let request: ClientRequest = serde_json::from_str(&line).unwrap();
+                    let chat = |id: SessionId| {
+                        chats.iter().find(|(session, _)| session.id == id).map(
+                            |(session, branch)| {
+                                let mut session = session.clone();
+                                session.archived |= deleted.load(Ordering::SeqCst);
+                                (session, branch.clone())
+                            },
+                        )
+                    };
+                    let result = match &request.action {
+                        ClientAction::BindSession { session_id } => match chat(*session_id) {
+                            Some((session, _)) if session.archived => Err(ProtocolError {
+                                code: ErrorCode::NotFound,
+                                message: format!(
+                                    "This chat was deleted. Restore it with quip session unarchive {}.",
+                                    session.id
+                                ),
+                            }),
+                            Some((session, _)) => Ok(ServerResult::BoundSession {
+                                session,
+                                ephemeral: false,
+                            }),
+                            None => Err(ProtocolError {
+                                code: ErrorCode::NotFound,
+                                message: "unknown chat".into(),
+                            }),
+                        },
+                        ClientAction::GetSession { session_id } => chat(*session_id)
+                            .map(|(session, _)| ServerResult::Session(session))
+                            .ok_or(ProtocolError {
+                                code: ErrorCode::NotFound,
+                                message: "unknown chat".into(),
+                            }),
+                        ClientAction::GetBranch { branch_id } => chats
+                            .iter()
+                            .find(|(_, branch)| branch.id == *branch_id)
+                            .map(|(_, branch)| ServerResult::Branch(branch.clone()))
+                            .ok_or(ProtocolError {
+                                code: ErrorCode::NotFound,
+                                message: "unknown branch".into(),
+                            }),
+                        ClientAction::ReadBranch { .. } => Ok(ServerResult::Nodes(Vec::new())),
+                        ClientAction::GetActiveRun { .. } => Ok(ServerResult::ActiveRun(None)),
+                        ClientAction::GetQueuedInputs { .. } => {
+                            Ok(ServerResult::QueuedInputs(Vec::new()))
+                        }
+                        ClientAction::ListSessionPage { .. } | ClientAction::ListEphemeral => {
+                            Ok(ServerResult::Sessions(Vec::new()))
+                        }
+                        ClientAction::ListExtensionCommands { .. } => Ok(
+                            ServerResult::ExtensionCommands(ExtensionCommandList::default()),
+                        ),
+                        ClientAction::SessionTransfer(action) => {
+                            staging = true;
+                            Ok(ServerResult::SessionTransfer(Box::new(match &**action {
+                                SessionTransferAction::BeginImport { .. } => {
+                                    SessionTransferResult::Received { length: 0 }
+                                }
+                                SessionTransferAction::Write { offset, base64 } => {
+                                    let length = base64::engine::general_purpose::STANDARD
+                                        .decode(base64)
+                                        .unwrap()
+                                        .len()
+                                        as u64;
+                                    SessionTransferResult::Received {
+                                        length: offset + length,
+                                    }
+                                }
+                                SessionTransferAction::Inspect => {
+                                    SessionTransferResult::Inspected(preview.clone())
+                                }
+                                SessionTransferAction::Commit { .. } => {
+                                    SessionTransferResult::Imported(SessionImportReceipt {
+                                        session: imported.clone(),
+                                        format: preview.format,
+                                        applied: preview.existing.is_none(),
+                                    })
+                                }
+                                other => panic!("unexpected transfer action {other:?}"),
+                            })))
+                        }
+                        other => Err(ProtocolError {
+                            code: ErrorCode::NotFound,
+                            message: format!("not served by this fixture: {other:?}"),
+                        }),
+                    };
+                    reply_result(&mut stream, &request, result).await;
+                }
+            });
+        }
+    })
+}
+
+fn preview(existing: Option<SessionId>, cwd: &str) -> SessionImportPreview {
+    SessionImportPreview {
+        format: SessionImportFormat::Quip,
+        sha256: "0".repeat(64),
+        name: "imported".into(),
+        cwd: Some(cwd.into()),
+        branches: 1,
+        nodes: 1,
+        existing,
+    }
+}
+
+#[tokio::test]
+async fn reimporting_a_deleted_chats_file_reports_how_to_restore_it() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (directory, paths, listener) = fixture();
+        let file = directory.path().join("chat.jsonl");
+        std::fs::write(&file, b"{}\n").unwrap();
+        let (mut archived, branch) = session();
+        archived.archived = true;
+        let (closed_tx, mut closed) = mpsc::unbounded_channel();
+        let server = serve_imports(
+            listener,
+            vec![(archived.clone(), branch)],
+            Default::default(),
+            preview(Some(archived.id), "/project"),
+            archived.clone(),
+            closed_tx,
+        );
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(64);
+        worker.updates = updates;
+        worker
+            .handle(Action::Import {
+                path: file,
+                display: "chat.jsonl".into(),
+            })
+            .await
+            .unwrap();
+        let mut failures = Vec::new();
+        while let Ok(update) = rx.try_recv() {
+            assert!(!matches!(update, Update::Attached { .. }));
+            if let Update::TransferFailed(message) = update {
+                failures.push(message);
+            }
+        }
+        assert_eq!(
+            failures,
+            [format!(
+                "Session already imported from: chat.jsonl. This chat was deleted. Restore it with quip session unarchive {}.",
+                archived.id
+            )]
+        );
+        assert!(worker.attached.is_none() && worker.pending_attach.is_none());
+        // The transfer connection is gone, so the daemon keeps no file.
+        assert_eq!(closed.recv().await, Some(()));
+        server.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_remote_delete_discards_a_staged_import() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (directory, paths, listener) = fixture();
+        let file = directory.path().join("chat.jsonl");
+        std::fs::write(&file, b"{}\n").unwrap();
+        let chat = session();
+        let deleted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (closed_tx, mut closed) = mpsc::unbounded_channel();
+        let server = serve_imports(
+            listener,
+            vec![chat.clone()],
+            deleted.clone(),
+            preview(None, "/quip-test-missing/recorded project"),
+            chat.0.clone(),
+            closed_tx,
+        );
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(64);
+        worker.updates = updates;
+        worker.attach(chat.0.id).await.unwrap();
+        worker
+            .handle(Action::Import {
+                path: file,
+                display: "chat.jsonl".into(),
+            })
+            .await
+            .unwrap();
+        let mut asked = false;
+        while let Ok(update) = rx.try_recv() {
+            asked |= matches!(
+                &update,
+                Update::ImportDirectoryMissing { recorded, .. }
+                    if recorded == "/quip-test-missing/recorded project"
+            );
+        }
+        assert!(asked);
+        assert!(worker.staged_import.is_some());
+        assert!(closed.try_recv().is_err());
+
+        // Another client deletes the attached chat while the question is open.
+        deleted.store(true, std::sync::atomic::Ordering::SeqCst);
+        worker.refresh().await.unwrap();
+        assert!(worker.staged_import.is_none());
+        assert!(worker.attached.is_none());
+        assert_eq!(closed.recv().await, Some(()));
+        server.abort();
+    })
+    .await
+    .unwrap();
+}
