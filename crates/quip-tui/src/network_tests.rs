@@ -1613,3 +1613,131 @@ async fn cancelling_an_extension_command_closes_its_connection() {
     .await
     .unwrap();
 }
+
+/// Serves the requests a worker makes while attaching any of `chats`. Each
+/// extension command reports its chat when it starts and again when its
+/// connection closes, which is how the daemon learns to cancel it.
+fn serve_chats(
+    listener: UnixListener,
+    chats: Vec<(Session, Branch)>,
+    commands: mpsc::UnboundedSender<(SessionId, &'static str)>,
+) -> tokio::task::JoinHandle<()> {
+    let chats = std::sync::Arc::new(chats);
+    tokio::spawn(async move {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (chats, commands) = (chats.clone(), commands.clone());
+            tokio::spawn(async move {
+                let mut stream = BufReader::new(socket);
+                loop {
+                    let mut line = String::new();
+                    if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let request: ClientRequest = serde_json::from_str(&line).unwrap();
+                    let result = match &request.action {
+                        ClientAction::BindSession { session_id } => chats
+                            .iter()
+                            .find(|(session, _)| session.id == *session_id)
+                            .map(|(session, _)| ServerResult::BoundSession {
+                                session: session.clone(),
+                                ephemeral: false,
+                            }),
+                        ClientAction::GetBranch { branch_id } => chats
+                            .iter()
+                            .find(|(_, branch)| branch.id == *branch_id)
+                            .map(|(_, branch)| ServerResult::Branch(branch.clone())),
+                        ClientAction::ReadBranch { .. } => Some(ServerResult::Nodes(Vec::new())),
+                        ClientAction::GetActiveRun { .. } => Some(ServerResult::ActiveRun(None)),
+                        ClientAction::GetQueuedInputs { .. } => {
+                            Some(ServerResult::QueuedInputs(Vec::new()))
+                        }
+                        ClientAction::ListExtensionCommands { .. } => Some(
+                            ServerResult::ExtensionCommands(ExtensionCommandList::default()),
+                        ),
+                        ClientAction::RunExtensionCommand(command) => {
+                            let session_id = command.session_id;
+                            commands.send((session_id, "started")).unwrap();
+                            let mut rest = Vec::new();
+                            let _ = stream.read_to_end(&mut rest).await;
+                            commands.send((session_id, "closed")).unwrap();
+                            return;
+                        }
+                        _ => None,
+                    };
+                    let result = result.ok_or(ProtocolError {
+                        code: ErrorCode::NotFound,
+                        message: "not served by this fixture".into(),
+                    });
+                    reply_result(&mut stream, &request, result).await;
+                }
+            });
+        }
+    })
+}
+
+#[tokio::test]
+async fn leaving_a_chat_cancels_its_extension_command_so_others_can_run() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        let first = session();
+        let second = session();
+        let (commands_tx, mut commands) = mpsc::unbounded_channel();
+        let server = serve_chats(listener, vec![first.clone(), second.clone()], commands_tx);
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(64);
+        worker.updates = updates;
+        let request = |session_id| ExtensionCommandRequest {
+            session_id,
+            extension: "hello".into(),
+            command: "hello".into(),
+            arguments: String::new(),
+        };
+
+        worker.attach(first.0.id).await.unwrap();
+        worker
+            .handle(Action::RunExtensionCommand(request(first.0.id)))
+            .await
+            .unwrap();
+        assert_eq!(commands.recv().await, Some((first.0.id, "started")));
+        // A second command in the same chat waits for the first.
+        worker
+            .handle(Action::RunExtensionCommand(request(first.0.id)))
+            .await
+            .unwrap();
+        // Reattaching the same chat keeps the command.
+        worker.attach(first.0.id).await.unwrap();
+        assert!(worker.extensions.running.is_some());
+
+        // Opening another chat closes the command's connection.
+        worker.attach(second.0.id).await.unwrap();
+        assert_eq!(commands.recv().await, Some((first.0.id, "closed")));
+        assert!(worker.extensions.running.is_none());
+        worker
+            .handle(Action::RunExtensionCommand(request(second.0.id)))
+            .await
+            .unwrap();
+        assert_eq!(commands.recv().await, Some((second.0.id, "started")));
+
+        // Deleting the chat cancels its command too.
+        worker.forget_attached();
+        assert_eq!(commands.recv().await, Some((second.0.id, "closed")));
+        assert!(worker.extensions.running.is_none());
+
+        let mut refusals = 0;
+        while let Ok(update) = rx.try_recv() {
+            if let Update::ExtensionCommand {
+                result: Err(message),
+                ..
+            } = update
+            {
+                assert!(message.contains("still running"), "{message}");
+                refusals += 1;
+            }
+        }
+        assert_eq!(refusals, 1, "only the command in the busy chat waits");
+        server.abort();
+    })
+    .await
+    .unwrap();
+}

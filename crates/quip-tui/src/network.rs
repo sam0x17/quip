@@ -1583,6 +1583,7 @@ impl Worker {
             return Err(TuiError::Message("ephemeral session is unavailable".into()));
         }
         self.private_scope = ephemeral.then_some(id);
+        self.leave_extension_command(Some(id));
         let branch = self.branch(session.active_branch).await?;
         let nodes = self.history(branch.id, None).await?;
         self.attached = Some(session.clone());
@@ -1698,6 +1699,7 @@ impl Worker {
             return;
         };
         let id = session.id;
+        self.leave_extension_command(None);
         self.branch = None;
         self.run = None;
         self.goal_card = None;

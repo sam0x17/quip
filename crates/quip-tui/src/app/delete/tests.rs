@@ -264,6 +264,57 @@ fn delete_refuses_arguments_missing_chats_and_owned_work() {
 }
 
 #[test]
+fn delete_refuses_while_the_chat_summarizes_or_runs_an_extension_command() {
+    let (tx, mut rx) = mpsc::channel(4);
+    let mut app = attached();
+    app.command("/compact", &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::Compact(_))));
+    assert!(app.compaction.is_some());
+    app.pending = false;
+    app.command("/delete", &tx);
+    assert_eq!(app.status, SUMMARIZING);
+    assert!(app.delete_dialog.is_none());
+
+    let mut app = attached();
+    let id = app.session.as_ref().unwrap().id;
+    app.tree = Some(super::super::tree::Picker::summarizing(id));
+    assert!(app.branch_summary_working());
+    app.command("/delete", &tx);
+    assert_eq!(app.status, SUMMARIZING);
+    assert!(app.delete_dialog.is_none());
+
+    let mut app = attached();
+    app.extension_running = Some("hello".into());
+    app.command("/delete", &tx);
+    assert_eq!(app.status, EXTENSION_RUNNING);
+    assert!(app.delete_dialog.is_none());
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn reattaching_the_same_chat_keeps_its_running_extension_command() {
+    let mut app = attached();
+    let session = app.session.clone().unwrap();
+    let branch = app.branch.clone().unwrap();
+    let reattach = |app: &mut App, session: &Session| {
+        app.update(Update::Attached {
+            ephemeral: false,
+            session: Box::new(session.clone()),
+            branch: branch.clone(),
+            nodes: Vec::new(),
+            run: None,
+        });
+    };
+    app.extension_running = Some("hello".into());
+    reattach(&mut app, &session);
+    // Esc still reaches the command the worker kept.
+    assert_eq!(app.extension_running.as_deref(), Some("hello"));
+    let other = other_chat(&app, "other");
+    reattach(&mut app, &other);
+    assert!(app.extension_running.is_none());
+}
+
+#[test]
 fn errors_attachments_and_other_actions_close_the_dialog() {
     let (tx, mut rx) = mpsc::channel(4);
     let mut app = attached();
@@ -328,8 +379,9 @@ fn a_deleted_chat_leaves_no_state_and_its_notice_survives_the_picker() {
     app.extension_commands = vec![extension.clone()];
     app.input.menu.set_extension_commands(&[extension]);
     app.extension_issues = vec!["Extension broken".into()];
-    app.extension_running = Some("hello".into());
     open(&mut app, &tx);
+    // A command can start in the moment between the dialog and the receipt.
+    app.extension_running = Some("hello".into());
     app.key(key(KeyCode::Char('y'), KeyModifiers::NONE), &tx);
     assert!(matches!(rx.try_recv().unwrap(), Action::Delete { .. }));
 

@@ -341,8 +341,9 @@ do not enter the model's context.
 `/reload` restarts the chat's extension processes, so a rebuilt executable takes
 effect, and lists their commands again. It leaves processes alone while a turn
 is running in the chat, and skips a process that is still running a command.
-When no turn is active, Escape cancels a running command; closing the
-terminal cancels it too. The extension receives `cancel` and has up to 2
+When no turn is active, Escape cancels a running command. Opening another
+chat, deleting the chat, or closing the terminal cancels it too, and `/delete`
+refuses while one runs. The extension receives `cancel` and has up to 2
 seconds to answer before Quip stops its process. `quip daemon stop` refuses while a command runs, and
 `quip daemon stop --force` cancels it.
 

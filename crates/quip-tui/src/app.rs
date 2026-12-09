@@ -776,13 +776,22 @@ impl App {
                 {
                     self.editor = Editor::new();
                 }
+                // The worker cancels a command when it opens another chat but
+                // keeps it when it reattaches the same one, where Esc must
+                // still reach it.
+                if self
+                    .session
+                    .as_ref()
+                    .is_none_or(|current| current.id != session.id)
+                {
+                    self.extension_running = None;
+                }
                 self.ephemeral = ephemeral;
                 self.shells.clear();
                 self.resources = ResourceInventory::default();
                 self.input.menu.set_templates(&[]);
                 self.extension_commands.clear();
                 self.extension_issues.clear();
-                self.extension_running = None;
                 self.input.menu.set_extension_commands(&[]);
                 self.input.menu.close();
                 let keep_summary_draft = self.branch_summary_working()

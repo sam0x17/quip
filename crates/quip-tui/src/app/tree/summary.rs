@@ -350,3 +350,18 @@ pub(in crate::app) fn progress_row(spinner: char, message: &'static str) -> Line
         Span::styled(message, role("muted")),
     ])
 }
+
+#[cfg(test)]
+impl Picker {
+    /// A tree whose branch summary is still being written.
+    pub(in crate::app) fn summarizing(id: quip_types::SessionId) -> Self {
+        let mut picker = Self::new(super::Mode::Tree, id);
+        picker.summary = Some(Summary::Running {
+            id: CommandId::new(),
+            target: NodeId::new(),
+            progress: Progress::Working,
+            cancelling: false,
+        });
+        picker
+    }
+}

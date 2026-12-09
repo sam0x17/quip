@@ -13,6 +13,7 @@ pub(super) const WORKING: &str =
 pub(super) const SHELL_RUNNING: &str = "A shell command in this chat is still running. Wait for it or press Esc to stop it, then delete the chat.";
 pub(super) const SUMMARIZING: &str =
     "This chat is still summarizing. Wait for it or press Esc to stop it, then delete it.";
+pub(super) const EXTENSION_RUNNING: &str = "An extension command in this chat is still running. Press Esc to cancel it, then delete the chat.";
 pub(super) const DELEGATED: &str = "This is a delegated agent chat. Delete its root chat instead.";
 /// The picker cannot stop work (Esc leaves it), so its refusals say where to go.
 pub(super) const PICKER_WORKING: &str =
@@ -54,6 +55,8 @@ impl App {
             Some(SHELL_RUNNING)
         } else if self.compaction.is_some() || self.branch_summary_working() {
             Some(SUMMARIZING)
+        } else if self.extension_running.is_some() {
+            Some(EXTENSION_RUNNING)
         } else if session.parent_id.is_some() {
             Some(DELEGATED)
         } else {

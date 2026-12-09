@@ -15,7 +15,7 @@ pub(super) struct Tasks {
     lists: JoinSet<()>,
     runs: JoinSet<()>,
     /// The chat and name of the command in `runs`.
-    running: Option<(SessionId, String)>,
+    pub(super) running: Option<(SessionId, String)>,
 }
 
 impl Tasks {
@@ -109,6 +109,23 @@ impl Worker {
             result: Err(refusal.into()),
         })
         .await;
+    }
+
+    /// Cancels the running command unless it belongs to `next`, the chat the
+    /// worker is about to show. A command left behind in another chat could be
+    /// neither cancelled nor replaced, so leaving a chat (opening another one,
+    /// or deleting it) cancels its command. Dropping the task set aborts the
+    /// task and closes its connection, which cancels the command in the daemon.
+    pub(super) fn leave_extension_command(&mut self, next: Option<SessionId>) {
+        if self
+            .extensions
+            .running
+            .as_ref()
+            .is_some_and(|(owner, _)| Some(*owner) != next)
+        {
+            self.extensions.runs = JoinSet::new();
+            self.extensions.running = None;
+        }
     }
 
     /// Drops the running command's connection. The daemon cancels the command
