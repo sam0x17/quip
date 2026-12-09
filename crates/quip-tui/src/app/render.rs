@@ -1,5 +1,9 @@
 //! Fullscreen chat layout. The transcript scrolls independently of the editor.
 
+mod rotating_logo;
+
+pub(super) const LOGO_FRAMES: usize = rotating_logo::FRAME_COUNT;
+
 use super::{App, Screen};
 use crate::{
     agents,
@@ -27,6 +31,7 @@ struct Surface {
 impl App {
     pub(super) fn draw(&mut self, frame: &mut Frame) {
         let area = frame.area();
+        self.logo_visible = false;
         if area.width == 0 || area.height == 0 {
             return;
         }
@@ -40,6 +45,12 @@ impl App {
             area.height - dock_height
         };
 
+        let first_visible = surface
+            .document
+            .len()
+            .saturating_sub(usize::from(document_height))
+            .saturating_sub(self.scroll);
+        self.logo_visible = document_height > 0 && self.logo_in_view(area.width, first_visible);
         let document = if document_height == 0 {
             Vec::new()
         } else {
@@ -222,7 +233,7 @@ impl App {
     }
 
     fn document(&mut self, width: u16) -> Vec<Line<'static>> {
-        let mut lines = header(width, self.tools);
+        let mut lines = header(width, self.tools, self.logo_frame);
         lines.extend_from_slice(self.transcript.rows(width));
         if !self.older {
             lines.extend(self.preview_rows(width));
@@ -268,8 +279,20 @@ impl App {
         lines
     }
 
+    fn logo_in_view(&self, width: u16, first_visible: usize) -> bool {
+        self.screen == Screen::Chat
+            && self.settings.is_none()
+            && self.tree.is_none()
+            && self.rename_dialog.is_none()
+            && width >= 7
+            && first_visible < if wide_logo(width, self.tools) { 5 } else { 3 }
+    }
+
     pub(super) fn inline_document(&mut self, width: u16, height: u16) -> Vec<Line<'static>> {
         let mut surface = self.surface(width, height);
+        let first_visible = (surface.document.len() + surface.dock.len())
+            .saturating_sub(usize::from(height.saturating_sub(1)));
+        self.logo_visible = height > 0 && self.logo_in_view(width, first_visible);
         if let Some((column, row)) = surface.cursor
             && let Some(line) = surface.dock.get_mut(usize::from(row))
         {
@@ -788,7 +811,7 @@ fn rule(width: u16, style: Style) -> Line<'static> {
     Line::styled("─".repeat(usize::from(width)), style)
 }
 
-fn header(width: u16, expanded: bool) -> Vec<Line<'static>> {
+fn header(width: u16, expanded: bool, frame: usize) -> Vec<Line<'static>> {
     let version = format!("v{}", env!("CARGO_PKG_VERSION"));
     let intro =
         "Quip can explain its own features and look up its docs. Ask it how to use or extend Quip.";
@@ -855,7 +878,7 @@ fn header(width: u16, expanded: bool) -> Vec<Line<'static>> {
         ]));
     }
     lines.push(Line::raw(""));
-    add_header_logo(&mut lines, width, expanded);
+    add_header_logo(&mut lines, width, expanded, frame);
     lines.extend(
         wrap_preview(intro, width.saturating_sub(1))
             .into_iter()
@@ -865,40 +888,27 @@ fn header(width: u16, expanded: bool) -> Vec<Line<'static>> {
     lines
 }
 
-/// Fit the Q into the same header rows as the version and shortcut hints.
-/// The large mark uses Braille's two-by-four dot grid. Each span change
-/// follows the cut between the violet bowl and the electric-blue tail.
-fn add_header_logo(lines: &mut [Line<'static>], width: u16, expanded: bool) {
+fn wide_logo(width: u16, expanded: bool) -> bool {
+    width >= 96 || (expanded && width >= 64)
+}
+
+/// The Q shares the existing version and hint rows, including on resize.
+fn add_header_logo(lines: &mut [Line<'static>], width: u16, expanded: bool, frame: usize) {
     let [violet, blue] = logo();
-    // Leave enough columns for the standard single-line shortcut hint.
-    if width >= 96 || (expanded && width >= 64) {
-        let mark = [
-            ("  ⣠⣤⣤⣤⣤⣄⡀", "", ""),
-            (" ⣾⣿⠋⠉⠉⠙⢿⣿⡄", "", ""),
-            (" ⣿⣿  ", "⢤⣤⣌", "⠻⡇"),
-            (" ⠻⢿⣷⣶⣶⣿", "⣿⣷⡀", ""),
-            ("   ⠉⠉⠉⠉", "⠉⠛⠛⠂", ""),
-        ];
-        for (line, (left, tail, right)) in lines.iter_mut().zip(mark) {
-            let padding = 13 - left.chars().count() - tail.chars().count() - right.chars().count();
-            line.spans.splice(
-                0..0,
-                [
-                    Span::styled(left, violet),
-                    Span::styled(tail, blue),
-                    Span::styled(right, violet),
-                    Span::raw(" ".repeat(padding)),
-                ],
-            );
+    if wide_logo(width, expanded) {
+        for (line, mark) in lines
+            .iter_mut()
+            .zip(rotating_logo::render_frame(frame, violet, blue))
+        {
+            line.spans.splice(0..0, mark.spans);
         }
     } else {
-        lines[1]
-            .spans
-            .splice(0..0, [Span::styled(" ▟▀▀▙  ", violet)]);
-        lines[2].spans.splice(
-            0..0,
-            [Span::styled(" ▜▄▄", violet), Span::styled("▚▖ ", blue)],
-        );
+        for (line, mark) in lines[1..]
+            .iter_mut()
+            .zip(rotating_logo::render_compact_frame(frame, violet, blue))
+        {
+            line.spans.splice(0..0, mark.spans);
+        }
     }
 }
 

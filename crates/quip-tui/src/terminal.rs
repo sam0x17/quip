@@ -1,7 +1,7 @@
 use crate::{TerminalMode, TuiError, app::render::truncate};
 use base64::Engine;
 use crossterm::{
-    cursor::{Hide, MoveTo, MoveToColumn, MoveUp, Show},
+    cursor::{Hide, MoveDown, MoveTo, MoveToColumn, MoveUp, Show},
     event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture},
     execute, queue,
     style::{Attribute, Print, SetAttribute, SetStyle},
@@ -146,6 +146,23 @@ impl TerminalGuard {
             0
         };
         let maximum_rewind = usize::from(height.saturating_sub(1));
+        // For in-place changes (including header animation), repaint only
+        // changed visible rows. Leave the shell cursor below the document.
+        if same_width && self.previous_inline.len() == lines.len() {
+            let mut output = io::stdout().lock();
+            let start = prefix.max(lines.len().saturating_sub(maximum_rewind));
+            for (index, line) in lines.iter().enumerate().skip(start) {
+                if self.previous_inline[index] != *line {
+                    let distance = (lines.len() - index) as u16;
+                    queue!(output, MoveUp(distance), MoveToColumn(0))?;
+                    write_row(&mut output, width, line)?;
+                    queue!(output, MoveToColumn(0), MoveDown(distance))?;
+                }
+            }
+            output.flush()?;
+            self.previous_inline = lines;
+            return Ok(());
+        }
         let rewind = (self.previous_inline.len() - prefix).min(maximum_rewind);
         let from = (self.previous_inline.len() - rewind).min(lines.len());
         let mut output = io::stdout().lock();
@@ -193,31 +210,36 @@ impl TerminalGuard {
 
 fn write_rows(output: &mut impl Write, width: u16, lines: &[Line<'_>]) -> io::Result<()> {
     for line in lines {
-        let mut remaining = usize::from(width);
-        for span in &line.spans {
-            let text = truncate(&span.content, remaining, "");
-            remaining -= text.width();
-            queue!(
-                output,
-                SetAttribute(Attribute::Reset),
-                SetStyle(line.style.patch(span.style).into_crossterm()),
-                Print(text)
-            )?;
-            if remaining == 0 {
-                break;
-            }
-        }
-        if remaining > 0 {
-            queue!(
-                output,
-                SetAttribute(Attribute::Reset),
-                SetStyle(line.style.into_crossterm()),
-                Clear(ClearType::UntilNewLine)
-            )?;
-        }
-        queue!(output, SetAttribute(Attribute::Reset), Print("\r\n"))?;
+        write_row(output, width, line)?;
+        queue!(output, Print("\r\n"))?;
     }
     output.flush()
+}
+
+fn write_row(output: &mut impl Write, width: u16, line: &Line<'_>) -> io::Result<()> {
+    let mut remaining = usize::from(width);
+    for span in &line.spans {
+        let text = truncate(&span.content, remaining, "");
+        remaining -= text.width();
+        queue!(
+            output,
+            SetAttribute(Attribute::Reset),
+            SetStyle(line.style.patch(span.style).into_crossterm()),
+            Print(text)
+        )?;
+        if remaining == 0 {
+            break;
+        }
+    }
+    if remaining > 0 {
+        queue!(
+            output,
+            SetAttribute(Attribute::Reset),
+            SetStyle(line.style.into_crossterm()),
+            Clear(ClearType::UntilNewLine)
+        )?;
+    }
+    queue!(output, SetAttribute(Attribute::Reset))
 }
 
 fn restore(mode: TerminalMode) -> io::Result<()> {

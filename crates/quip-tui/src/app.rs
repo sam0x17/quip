@@ -107,7 +107,13 @@ pub(crate) async fn run(
     expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut dirty = true;
     loop {
+        let (frame, next_logo_frame) = logo_timing(app.started.elapsed());
+        if app.logo_visible && app.logo_frame != frame {
+            app.logo_frame = frame;
+            dirty = true;
+        }
         tokio::select! {
+            _ = tokio::time::sleep(next_logo_frame), if app.logo_visible => {},
             _ = interrupts.recv() => break,
             _ = expiry.tick(), if app.screen == Screen::Picker && !app.pending && !app.switching && app.rows.iter().any(|row| row.ephemeral) => {
                 let _ = actions.try_send(Action::CheckEphemeral);
@@ -184,11 +190,29 @@ pub(crate) async fn run(
             dirty = true;
         }
     }
+    app.logo_frame = 0;
     let size = terminal.terminal.size()?;
     terminal.finish(
         size.width,
         size.height,
         app.exit_document(size.width, size.height),
+    )
+}
+
+/// Hold the front face between turns. The event loop sleeps until the next
+/// distinct frame and stops scheduling frames when the glyph scrolls away.
+fn logo_timing(elapsed: Duration) -> (usize, Duration) {
+    const HOLD_MS: u64 = 1_750;
+    const FRAME_MS: u64 = 75;
+    let period = HOLD_MS + FRAME_MS * render::LOGO_FRAMES as u64;
+    let offset = (elapsed.as_millis() % u128::from(period)) as u64;
+    if offset < HOLD_MS {
+        return (0, Duration::from_millis(HOLD_MS - offset + FRAME_MS));
+    }
+    let motion = offset - HOLD_MS;
+    (
+        (motion / FRAME_MS) as usize,
+        Duration::from_millis(FRAME_MS - motion % FRAME_MS),
     )
 }
 
@@ -287,6 +311,8 @@ struct App {
     launch_cwd: PathBuf,
     picker_rename: Option<(Session, String)>,
     started: Instant,
+    logo_frame: usize,
+    logo_visible: bool,
 }
 
 impl Default for App {
@@ -337,6 +363,8 @@ impl Default for App {
                 .unwrap_or_default(),
             picker_rename: None,
             started: Instant::now(),
+            logo_frame: 0,
+            logo_visible: false,
         }
     }
 }
@@ -1183,6 +1211,21 @@ mod tests {
     use super::*;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn logo_holds_the_front_face_then_wraps_after_one_turn() {
+        let (front, hold) = logo_timing(Duration::ZERO);
+        assert_eq!(front, 0);
+        assert!(hold > Duration::from_secs(1));
+        let (next, step) = logo_timing(hold);
+        assert_eq!(next, 1);
+        let (last, _) = logo_timing(hold + step * (render::LOGO_FRAMES as u32 - 2));
+        assert_eq!(last, render::LOGO_FRAMES - 1);
+        assert_eq!(
+            logo_timing(hold + step * (render::LOGO_FRAMES as u32 - 1)).0,
+            0
+        );
+    }
 
     fn attached() -> App {
         let session_id = SessionId::new();
