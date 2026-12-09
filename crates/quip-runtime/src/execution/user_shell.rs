@@ -28,6 +28,10 @@ impl UserShells {
         }
     }
 
+    pub(super) fn owns_session(&self, id: SessionId) -> bool {
+        self.active.contains_key(&id)
+    }
+
     pub(super) fn overlaps_directory(&self, directory: &Path) -> bool {
         self.active.values().any(|shell| {
             shell.directory.starts_with(directory) || directory.starts_with(&shell.directory)

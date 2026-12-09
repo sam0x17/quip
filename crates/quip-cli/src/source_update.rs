@@ -110,6 +110,13 @@ impl Installation {
         &self.revision
     }
 
+    /// The tracked Git revision, but only when `executable` is this
+    /// installation's launcher. A development build reports nothing.
+    pub(crate) fn revision_of(&self, executable: &Path) -> Option<&str> {
+        let digest = sha256(executable).ok()?;
+        (digest == self.launcher_digest).then_some(self.revision.as_str())
+    }
+
     pub(crate) async fn build(&self, revision: &str) -> io::Result<Candidate> {
         validate_revision(revision)?;
         let build = tempfile::Builder::new()
@@ -416,5 +423,27 @@ mod tests {
         }
         cargo_source(temp.path(), &format!("?rev={OLD}"));
         assert!(Installation::detect(&launcher, &config).unwrap().is_none());
+    }
+
+    #[test]
+    fn reports_a_revision_only_for_the_installed_launcher() {
+        let temp = TempDir::new().unwrap();
+        let config = temp.path().join("config");
+        let bin = temp.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        fs::create_dir(&config).unwrap();
+        let launcher = bin.join("quip");
+        fs::write(&launcher, b"installed build").unwrap();
+        cargo_source(temp.path(), "");
+        let installation = Installation::detect(&launcher, &config).unwrap().unwrap();
+        let copy = temp.path().join("copy");
+        fs::write(&copy, b"installed build").unwrap();
+        let development = temp.path().join("development");
+        fs::write(&development, b"development build").unwrap();
+
+        assert_eq!(installation.revision_of(&launcher), Some(OLD));
+        assert_eq!(installation.revision_of(&copy), Some(OLD));
+        assert_eq!(installation.revision_of(&development), None);
+        assert_eq!(installation.revision_of(&temp.path().join("missing")), None);
     }
 }

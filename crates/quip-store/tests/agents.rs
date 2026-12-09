@@ -1467,3 +1467,76 @@ fn restart_requires_a_matching_executor_and_intent_even_when_the_receipt_id_matc
     );
     assert_eq!(fixture.store.mailbox_cursor(child).unwrap().accepted, 2);
 }
+
+#[test]
+fn deleting_the_root_cancels_unfinished_agents_and_their_dormant_turns() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let pending = fixture.spawn(root);
+    let asking = fixture.spawn(root);
+    let asking_run = fixture
+        .store
+        .claim_agent_turn(asking.id, "fixture-qwen", 5)
+        .unwrap()
+        .unwrap()
+        .run;
+    let question = send(
+        asking.id,
+        root,
+        MailKind::Question,
+        None,
+        "Which fixture should I read?",
+    );
+    accepted(
+        fixture
+            .operation(
+                AgentActor::Session {
+                    id: asking.id,
+                    lease: asking_run.lease(),
+                },
+                &question,
+            )
+            .unwrap(),
+    );
+    let chat = fixture.store.get_session(root).unwrap();
+    let request = CommandRequest::new(Command::ArchiveSession {
+        session_id: root,
+        expected_revision: chat.metadata_revision,
+    });
+    assert!(matches!(
+        fixture.store.execute(&request, 6),
+        Err(StoreError::Busy(message)) if message.contains("delegated agent")
+    ));
+    run_state(&mut fixture, asking_run.lease(), RunState::Interrupted);
+    let mut candidates = fixture.store.agent_candidates(None, 10).unwrap();
+    candidates.sort();
+    let mut expected = vec![root, pending.id, asking.id];
+    expected.sort();
+    assert_eq!(candidates, expected);
+
+    fixture.store.execute(&request, 7).unwrap();
+    for id in [pending.id, asking.id] {
+        let agent = fixture.store.get_agent(id).unwrap();
+        assert_eq!(agent.state, AgentState::Cancelled);
+        assert_eq!(agent.reason.as_deref(), Some("chat deleted"));
+        assert!(fixture.store.get_session(id).unwrap().archived);
+    }
+    let run = fixture.store.get_run(asking_run.id).unwrap();
+    assert_eq!(run.state, RunState::Cancelled);
+    assert!(
+        fixture
+            .store
+            .unfinished_agent_turns(None, 10)
+            .unwrap()
+            .is_empty()
+    );
+    // The root still has unread child mail, but deleted chats are never woken.
+    assert!(fixture.store.agent_candidates(None, 10).unwrap().is_empty());
+    assert!(
+        fixture
+            .store
+            .claim_agent_turn(root, "fixture-qwen", 8)
+            .unwrap()
+            .is_none()
+    );
+}

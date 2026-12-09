@@ -1090,3 +1090,383 @@ async fn copy_last_reply_skips_interrupted_output_and_stops_at_an_empty_complete
     );
     server.await.unwrap();
 }
+
+fn archived_receipt(request: &ClientRequest, session: &Session) -> ServerResult {
+    let ClientAction::Execute(command) = &request.action else {
+        panic!("expected a command, got {:?}", request.action);
+    };
+    assert!(matches!(
+        command.command,
+        Command::ArchiveSession { session_id, expected_revision }
+            if session_id == session.id && expected_revision == session.metadata_revision
+    ));
+    let mut archived = session.clone();
+    archived.archived = true;
+    archived.metadata_revision += 1;
+    ServerResult::Command(Box::new(CommandOutcome {
+        command_id: command.id,
+        first_event: 1,
+        last_event: 1,
+        result: CommandResult::Session(archived),
+    }))
+}
+
+async fn serve_empty_picker(listener: &UnixListener) {
+    let (socket, _) = listener.accept().await.unwrap();
+    let mut stream = BufReader::new(socket);
+    let page = read_request(&mut stream).await;
+    assert!(matches!(page.action, ClientAction::ListSessionPage { .. }));
+    reply(&mut stream, &page, ServerResult::Sessions(Vec::new())).await;
+    let ephemeral = read_request(&mut stream).await;
+    assert!(matches!(ephemeral.action, ClientAction::ListEphemeral));
+    reply(&mut stream, &ephemeral, ServerResult::Sessions(Vec::new())).await;
+}
+
+#[tokio::test]
+async fn deleting_the_attached_chat_forgets_it_and_opens_the_picker() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let target = session.clone();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let request = read_request(&mut stream).await;
+            let receipt = archived_receipt(&request, &target);
+            reply(&mut stream, &request, receipt).await;
+            serve_empty_picker(&listener).await;
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(session.clone());
+        worker.branch = Some(branch.clone());
+        worker.run = Some(Run {
+            id: RunId::new(),
+            session_id: session.id,
+            branch_id: branch.id,
+            epoch: 2,
+            state: RunState::Paused,
+            reason: None,
+            pause_requested: false,
+            pause_reason: None,
+        });
+        worker.input_queue = Some((branch.id, Vec::new()));
+        worker.goal_refresh = Some(Instant::now());
+        worker.launch_prefix = Some((session.id, "prefix".into()));
+        worker
+            .handle(Action::Delete {
+                session: session.clone(),
+                ephemeral: false,
+            })
+            .await
+            .unwrap();
+        let Some(Update::Deleted(deleted)) = rx.recv().await else {
+            panic!("expected the deleted chat");
+        };
+        assert!(deleted.archived && deleted.id == session.id);
+        assert!(matches!(rx.recv().await, Some(Update::Picker(rows)) if rows.is_empty()));
+        assert!(worker.attached.is_none() && worker.branch.is_none() && worker.run.is_none());
+        assert!(worker.input_queue.is_none() && worker.goal_refresh.is_none());
+        assert!(worker.launch_prefix.is_none() && worker.pending.is_none());
+        // The deleted chat is not polled again.
+        worker.refresh().await.unwrap();
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_refused_delete_is_reported_once_without_a_retry() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let request = read_request(&mut stream).await;
+            assert!(matches!(&request.action, ClientAction::Execute(command)
+                if matches!(command.command, Command::ArchiveSession { .. })));
+            reply_result(
+                &mut stream,
+                &request,
+                Err(ProtocolError {
+                    code: ErrorCode::Busy,
+                    message:
+                        "busy: This chat is still working. Press Esc to stop it, then delete it."
+                            .into(),
+                }),
+            )
+            .await;
+            let mut extra = String::new();
+            assert_eq!(stream.read_line(&mut extra).await.unwrap(), 0);
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(session.clone());
+        worker.branch = Some(branch);
+        worker
+            .handle(Action::Delete {
+                session: session.clone(),
+                ephemeral: false,
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(rx.recv().await, Some(Update::Error { message, draft: None })
+            if message == "This chat is still working. Press Esc to stop it, then delete it.")
+        );
+        assert!(worker.pending.is_none());
+        assert_eq!(worker.attached.as_ref().map(|s| s.id), Some(session.id));
+        worker.finish_pending().await.unwrap();
+        drop(worker);
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_full_daemon_queue_retries_the_same_delete_command() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let target = session.clone();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let first = read_request(&mut stream).await;
+            let ClientAction::Execute(command) = &first.action else {
+                panic!("expected a command");
+            };
+            let id = command.id;
+            reply_result(
+                &mut stream,
+                &first,
+                Err(ProtocolError {
+                    code: ErrorCode::Busy,
+                    message: "execution queue is full; retry the same command ID".into(),
+                }),
+            )
+            .await;
+            let retry = read_request(&mut stream).await;
+            assert!(
+                matches!(&retry.action, ClientAction::Execute(command) if command.id == id),
+                "the retry used a new command ID"
+            );
+            let receipt = archived_receipt(&retry, &target);
+            reply(&mut stream, &retry, receipt).await;
+            serve_empty_picker(&listener).await;
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(session.clone());
+        worker.branch = Some(branch);
+        worker
+            .handle(Action::Delete {
+                session: session.clone(),
+                ephemeral: false,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(rx.recv().await, Some(Update::Status(status))
+            if status == "The daemon is busy; retrying the delete…"));
+        assert!(worker.pending.is_some(), "the receipt was dropped");
+        worker.finish_pending().await.unwrap();
+        assert!(
+            matches!(rx.recv().await, Some(Update::Deleted(deleted)) if deleted.id == session.id)
+        );
+        assert!(matches!(rx.recv().await, Some(Update::Picker(_))));
+        assert!(worker.pending.is_none() && worker.attached.is_none());
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn deleting_a_picker_row_uses_a_separate_connection_and_keeps_the_attached_chat() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (attached, _) = session();
+        let (row, _) = session();
+        let target = row.clone();
+        let server = tokio::spawn(async move {
+            // A durable row is archived without binding, so a retry can replay.
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let request = read_request(&mut stream).await;
+            let receipt = archived_receipt(&request, &target);
+            reply(&mut stream, &request, receipt).await;
+            // The open picker keeps its place, so nothing reloads the listing.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), listener.accept())
+                    .await
+                    .is_err()
+            );
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(attached.clone());
+        worker
+            .handle(Action::Delete {
+                session: row.clone(),
+                ephemeral: false,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(rx.recv().await, Some(Update::Deleted(deleted)) if deleted.id == row.id));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(worker.attached.as_ref().map(|s| s.id), Some(attached.id));
+        assert!(worker.client.is_none() && worker.pending.is_none());
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_lost_ephemeral_delete_receipt_is_recognized_on_rebinding() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let id = session.id;
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let bind = read_request(&mut stream).await;
+            assert!(matches!(bind.action, ClientAction::BindSession { session_id } if session_id == id));
+            reply_result(
+                &mut stream,
+                &bind,
+                Err(ProtocolError {
+                    code: ErrorCode::NotFound,
+                    message: "This chat was deleted.".into(),
+                }),
+            )
+            .await;
+            serve_empty_picker(&listener).await;
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.private_scope = Some(id);
+        worker.attached = Some(session.clone());
+        worker.branch = Some(branch);
+        worker
+            .handle(Action::Delete {
+                session: session.clone(),
+                ephemeral: true,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(rx.recv().await, Some(Update::Deleted(deleted)) if deleted.id == id && deleted.archived));
+        assert!(matches!(rx.recv().await, Some(Update::Picker(_))));
+        assert!(worker.private_scope.is_none() && worker.client.is_none());
+        assert!(worker.attached.is_none());
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn refresh_leaves_a_chat_deleted_by_another_client() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let mut archived = session.clone();
+        archived.archived = true;
+        archived.metadata_revision += 1;
+        let reply_session = archived.clone();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let request = read_request(&mut stream).await;
+            assert!(matches!(request.action, ClientAction::GetSession { .. }));
+            reply(&mut stream, &request, ServerResult::Session(reply_session)).await;
+            serve_empty_picker(&listener).await;
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(session);
+        worker.branch = Some(branch);
+        worker.refresh().await.unwrap();
+        assert!(matches!(rx.recv().await, Some(Update::Session(seen)) if seen == archived));
+        assert!(matches!(rx.recv().await, Some(Update::Picker(_))));
+        assert!(worker.attached.is_none() && worker.branch.is_none());
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn the_picker_omits_deleted_ephemeral_chats() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (mut session, _) = session();
+        session.archived = true;
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let page = read_request(&mut stream).await;
+            reply(&mut stream, &page, ServerResult::Sessions(Vec::new())).await;
+            let ephemeral = read_request(&mut stream).await;
+            assert!(matches!(ephemeral.action, ClientAction::ListEphemeral));
+            reply(
+                &mut stream,
+                &ephemeral,
+                ServerResult::Sessions(vec![session]),
+            )
+            .await;
+            let mut extra = String::new();
+            assert_eq!(stream.read_line(&mut extra).await.unwrap(), 0);
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.picker().await.unwrap();
+        assert!(matches!(rx.recv().await, Some(Update::Picker(rows)) if rows.is_empty()));
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn attaching_a_deleted_chat_shows_the_restore_command() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let id = SessionId::new();
+        let message =
+            format!("This chat was deleted. Restore it with quip session unarchive {id}.");
+        let refusal = message.clone();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let bind = read_request(&mut stream).await;
+            reply_result(
+                &mut stream,
+                &bind,
+                Err(ProtocolError {
+                    code: ErrorCode::NotFound,
+                    message: refusal,
+                }),
+            )
+            .await;
+        });
+        let mut worker = worker(paths);
+        let error = worker.attach(id).await.unwrap_err();
+        assert_eq!(error.to_string(), message);
+        assert!(worker.pending_attach.is_none());
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}

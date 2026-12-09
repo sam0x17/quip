@@ -301,6 +301,12 @@ pub enum Event {
         name: String,
         metadata_revision: Revision,
     },
+    SessionArchived {
+        metadata_revision: Revision,
+    },
+    SessionUnarchived {
+        metadata_revision: Revision,
+    },
     SessionEnvironmentBound {
         environment: EnvironmentId,
         cwd: String,

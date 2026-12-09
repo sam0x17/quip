@@ -18,7 +18,7 @@ pub(super) struct Input {
 }
 
 impl Input {
-    fn press_ctrl_c(&mut self, now: Instant) -> bool {
+    pub(super) fn press_ctrl_c(&mut self, now: Instant) -> bool {
         if self.close_hint_until.take().is_some_and(|end| now < end) {
             return true;
         }
@@ -103,6 +103,9 @@ impl App {
                 }
             }
             return false;
+        }
+        if self.delete_dialog.is_some() {
+            return self.delete_dialog_key(key, ctrl_c, actions);
         }
         if self.screen == Screen::Picker {
             return self.picker_key(key, actions);

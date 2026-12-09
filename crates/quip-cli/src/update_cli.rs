@@ -265,7 +265,7 @@ fn busy(error: &(dyn std::error::Error + 'static)) -> bool {
     )
 }
 
-fn default_install_entry(home: &Path) -> io::Result<PathBuf> {
+pub(crate) fn default_install_entry(home: &Path) -> io::Result<PathBuf> {
     let search = std::env::var_os("PATH");
     let cargo_root = std::env::var_os("CARGO_INSTALL_ROOT")
         .or_else(|| std::env::var_os("CARGO_HOME"))

@@ -1,10 +1,12 @@
 mod attachments;
 mod compaction;
 pub(crate) mod completion;
+mod delete;
 mod input;
 mod models;
 mod picker;
 pub(crate) mod render;
+mod service;
 mod settings;
 mod shell;
 mod tree;
@@ -361,6 +363,8 @@ struct App {
     compaction: Option<compaction::State>,
     shells: Vec<UserShellRecord>,
     rename_dialog: Option<Editor>,
+    /// The chat pinned when `/delete` opened its confirmation.
+    delete_dialog: Option<Session>,
     editor: Editor,
     transcript: Transcript,
     session: Option<Session>,
@@ -396,6 +400,10 @@ struct App {
     picker_sort: PickerSort,
     launch_cwd: PathBuf,
     picker_rename: Option<(Session, String)>,
+    /// The picker row awaiting a delete confirmation, and whether it is ephemeral.
+    picker_delete: Option<(Session, bool)>,
+    /// Shown instead of the picker's search hint when the picker next opens.
+    picker_notice: Option<String>,
     started: Instant,
     logo_frame: usize,
     logo_visible: bool,
@@ -415,6 +423,7 @@ impl Default for App {
             compaction: None,
             shells: Vec::new(),
             rename_dialog: None,
+            delete_dialog: None,
             editor: Editor::new(),
             transcript: Transcript::new(),
             session: None,
@@ -452,6 +461,8 @@ impl Default for App {
                 .map(|cwd| cwd.canonicalize().unwrap_or(cwd))
                 .unwrap_or_default(),
             picker_rename: None,
+            picker_delete: None,
+            picker_notice: None,
             started: Instant::now(),
             logo_frame: 0,
             logo_visible: false,
@@ -624,6 +635,12 @@ impl App {
                             self.status.clear();
                         }
                     }
+                } else if self.delete_dialog.is_some() || self.picker_delete.is_some() {
+                    // Pasted or dropped text is never a confirmation, and it must
+                    // not land in the editor behind the dialog.
+                    if !self.pending {
+                        self.cancel_delete();
+                    }
                 } else if self.models.modal.is_some() {
                     self.paste_model_search(&text);
                 } else if let Some(modal) = &mut self.settings {
@@ -714,6 +731,9 @@ impl App {
                         .is_some_and(|current| current.id == session.id);
                 self.tree = None;
                 self.rename_dialog = None;
+                self.delete_dialog = None;
+                self.picker_delete = None;
+                self.picker_notice = None;
                 if self.session.is_some() || self.screen == Screen::Picker {
                     self.transcript.clear_notices();
                     if !keep_summary_draft {
@@ -773,6 +793,15 @@ impl App {
                     self.status = "Older history page. /older continues backward; /latest returns to the live tail.".into();
                 }
             }
+            Update::Session(session)
+                if session.archived
+                    && self
+                        .session
+                        .as_ref()
+                        .is_some_and(|current| current.id == session.id) =>
+            {
+                self.forget_deleted_chat(&session, "This chat was deleted in another client.");
+            }
             Update::Session(session) => self.update_session_metadata(session),
             Update::ChatModels {
                 session_id,
@@ -805,6 +834,10 @@ impl App {
                 self.update_session_metadata(session);
                 self.rename_dialog = None;
                 self.finish_picker_rename();
+            }
+            Update::Deleted(session) => {
+                let notice = format!("Deleted chat {}.", delete::chat_label(&session));
+                self.forget_deleted_chat(&session, &notice);
             }
             Update::Branch(branch) => self.branch = Some(branch),
             Update::Run(run) => {
@@ -885,8 +918,11 @@ impl App {
                 self.screen = Screen::Picker;
                 self.editor.set_text("").expect("empty input");
                 self.picker_rename = None;
-                self.status =
-                    "Search chats. Enter attaches without starting a turn; Esc returns.".into();
+                self.picker_delete = None;
+                self.delete_dialog = None;
+                self.status = self.picker_notice.take().unwrap_or_else(|| {
+                    "Search chats. Enter attaches without starting a turn; Esc returns.".into()
+                });
                 self.pending = false;
                 self.switching = false;
             }
@@ -1009,6 +1045,11 @@ impl App {
             }
             Update::Error { message, draft } => {
                 self.compaction = None;
+                self.delete_dialog = None;
+                self.picker_delete = None;
+                // A failed picker reload after a delete must not leave its
+                // notice behind for a later, unrelated picker.
+                self.picker_notice = None;
                 if draft.is_some()
                     && let Some((id, files)) = self.attachments.submitted.take()
                 {
@@ -1047,6 +1088,86 @@ impl App {
 
     fn notice(&mut self, message: String) {
         self.transcript.add_notice(message, false);
+    }
+
+    /// Leave a deleted chat (and any delegated rows below it) without keeping
+    /// drafts, attachments, cards, or transcript state that belonged to it.
+    fn forget_deleted_chat(&mut self, session: &Session, notice: &str) {
+        let family =
+            |row: &PickerRow| row.session.id == session.id || row.session.root_id == session.id;
+        let removed: Vec<_> = self
+            .rows
+            .iter()
+            .filter(|row| family(row))
+            .map(|row| row.session.id)
+            .chain([session.id])
+            .collect();
+        self.rows.retain(|row| !family(row));
+        self.selected = self
+            .selected
+            .min(self.filtered_rows().len().saturating_sub(1));
+        for id in removed {
+            self.drafts.remove(&id);
+            self.attachments.forget(id);
+            self.picker_collapsed.remove(&id);
+        }
+        if self
+            .attachments
+            .submitted
+            .as_ref()
+            .is_some_and(|(id, _)| *id == session.id)
+        {
+            self.attachments.submitted = None;
+        }
+        let left = self
+            .session
+            .as_ref()
+            .is_some_and(|current| current.id == session.id || current.root_id == session.id);
+        if left {
+            self.session = None;
+            self.branch = None;
+            self.run = None;
+            self.goal = None;
+            self.agent = None;
+            self.preview = None;
+            self.input_queue = None;
+            self.restoring_inputs = false;
+            self.shells.clear();
+            self.tree = None;
+            self.compaction = None;
+            self.rename_dialog = None;
+            self.models = models::Controls::default();
+            self.model = None;
+            self.usage = None;
+            self.totals = TokenUsage::default();
+            self.usage_tail = None;
+            self.resources = ResourceInventory::default();
+            self.input.menu.set_templates(&[]);
+            self.input.menu.close();
+            self.transcript.replace(&[]);
+            self.transcript.clear_notices();
+            self.editor = Editor::new();
+            self.ephemeral = false;
+            self.git_branch = None;
+            self.older = false;
+            self.scroll = 0;
+        }
+        if self
+            .picker_rename
+            .as_ref()
+            .is_some_and(|(row, _)| row.id == session.id || row.root_id == session.id)
+        {
+            self.finish_picker_rename();
+        }
+        self.delete_dialog = None;
+        self.picker_delete = None;
+        self.pending = false;
+        self.switching = false;
+        self.status = notice.to_owned();
+        // Leaving the attached chat reloads the picker, which would replace
+        // the notice. A picker row delete keeps the picker, its query, scope,
+        // and nearest selection, as Pi does, so no reload follows it.
+        self.picker_notice = left.then(|| notice.to_owned());
     }
 
     fn update_session_metadata(&mut self, session: Session) {
@@ -1154,6 +1275,10 @@ impl App {
         );
         if switching && self.screen == Screen::Chat && !self.save_draft() {
             return false;
+        }
+        if !matches!(action, Action::Delete { .. }) {
+            self.delete_dialog = None;
+            self.picker_delete = None;
         }
         match actions.try_send(action) {
             Ok(()) => {
@@ -1374,7 +1499,7 @@ impl App {
                 self.request_chat_model(actions, models::Request::Scope);
             }
             "/scoped-models" => self.status = "Usage: /scoped-models".into(),
-            "/appearance" => {
+            "/appearance" | "/pi-settings" => {
                 self.open_settings();
                 if let Some(modal) = &mut self.settings {
                     modal.open_appearance();
@@ -1388,6 +1513,11 @@ impl App {
             "/tree" => self.open_tree(tree::Mode::Tree, actions),
             "/fork" => self.open_tree(tree::Mode::Fork, actions),
             "/clone" => self.clone_session(actions),
+            "/share" => self.explain(service::SHARE),
+            "/bug" => self.explain(service::BUG),
+            "/login" => self.explain(service::LOGIN),
+            "/logout" => self.explain(service::LOGOUT),
+            "/changelog" => self.show_changelog(),
             "/help" | "/hotkeys" => {
                 self.status.clear();
                 self.scroll = 0;
@@ -1401,6 +1531,11 @@ impl App {
             "/rename" if argument.is_empty() && self.session.is_some() => {
                 self.status.clear();
                 self.rename_dialog = Some(Editor::new());
+            }
+            "/delete" => {
+                if !self.open_delete_dialog(argument) {
+                    return false;
+                }
             }
             "/name" | "/rename" => {
                 if argument.is_empty() {
@@ -1536,7 +1671,7 @@ mod tests {
         );
     }
 
-    fn attached() -> App {
+    pub(super) fn attached() -> App {
         let session_id = SessionId::new();
         let branch_id = BranchId::new();
         let mut app = App::default();
@@ -1567,7 +1702,7 @@ mod tests {
         });
         app
     }
-    fn running(app: &App) -> Run {
+    pub(super) fn running(app: &App) -> Run {
         Run {
             id: RunId::new(),
             session_id: app.session.as_ref().unwrap().id,
@@ -1579,7 +1714,7 @@ mod tests {
             pause_reason: None,
         }
     }
-    fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+    pub(super) fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
         KeyEvent::new(code, modifiers)
     }
 

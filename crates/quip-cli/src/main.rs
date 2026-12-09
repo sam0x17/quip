@@ -240,6 +240,9 @@ enum SessionAction {
     List {
         #[arg(long, default_value_t = 100)]
         limit: u32,
+        /// List deleted (archived) chats instead, most recently deleted first.
+        #[arg(long)]
+        archived: bool,
     },
     Show {
         id: SessionId,
@@ -249,6 +252,25 @@ enum SessionAction {
         name: String,
         #[arg(long)]
         revision: Option<u64>,
+    },
+    /// Delete a chat by archiving it with its delegated agent chats. Paused
+    /// work is cancelled; the transcript stays restorable.
+    Archive {
+        id: SessionId,
+        #[arg(long)]
+        revision: Option<u64>,
+        /// Print the command receipt as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Restore a deleted (archived) chat and its delegated agent chats.
+    Unarchive {
+        id: SessionId,
+        #[arg(long)]
+        revision: Option<u64>,
+        /// Print the command receipt as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Select an existing branch without starting a turn.
     SelectBranch {
@@ -407,6 +429,14 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             "{}",
             serde_json::json!({"state": paths.state, "config": paths.config})
         ),
+        Action::Session { command }
+            if matches!(
+                command,
+                SessionAction::Archive { .. } | SessionAction::Unarchive { .. }
+            ) =>
+        {
+            archive_session(&paths, command).await?
+        }
         action => {
             let mut client = Client::connect(&paths).await?;
             let request = match action {
@@ -680,6 +710,60 @@ async fn get_session(
     }
 }
 
+async fn session_revision(
+    client: &mut Client,
+    id: SessionId,
+    revision: Option<Revision>,
+) -> Result<Revision, Box<dyn std::error::Error>> {
+    Ok(match revision {
+        Some(revision) => revision,
+        None => get_session(client, id).await?.metadata_revision,
+    })
+}
+
+/// Archive or restore a chat, printing a sentence unless `--json` asks for
+/// the receipt that neighboring session commands print.
+async fn archive_session(
+    paths: &RuntimePaths,
+    command: SessionAction,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (json, restore) = match &command {
+        SessionAction::Archive { json, .. } => (*json, false),
+        SessionAction::Unarchive { json, .. } => (*json, true),
+        _ => return Err("expected an archive or unarchive command".into()),
+    };
+    let mut client = Client::connect(paths).await?;
+    let request = session_action(command, paths, &mut client).await?;
+    let result = client.request(request).await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&result)?);
+        return Ok(());
+    }
+    let ServerResult::Command(outcome) = result else {
+        return Err("daemon returned the wrong result type".into());
+    };
+    let CommandResult::Session(session) = outcome.result else {
+        return Err("daemon returned the wrong result type".into());
+    };
+    println!("{}", archive_summary(&session, restore));
+    Ok(())
+}
+
+fn archive_summary(session: &Session, restore: bool) -> String {
+    let name = session.name.trim();
+    let name = if name.is_empty() {
+        "Untitled chat"
+    } else {
+        name
+    };
+    let id = session.id;
+    if restore {
+        format!("Restored chat {name} ({id}).")
+    } else {
+        format!("Deleted chat {name} ({id}). Restore it with quip session unarchive {id}.")
+    }
+}
+
 async fn session_action(
     command: SessionAction,
     paths: &RuntimePaths,
@@ -701,7 +785,29 @@ async fn session_action(
                 environment: Some(environment),
             })))
         }
-        SessionAction::List { limit } => ClientAction::ListSessions { limit },
+        SessionAction::List {
+            limit,
+            archived: false,
+        } => ClientAction::ListSessions { limit },
+        SessionAction::List {
+            limit,
+            archived: true,
+        } => ClientAction::ListArchivedSessions {
+            before: None,
+            limit,
+        },
+        SessionAction::Archive { id, revision, .. } => {
+            ClientAction::Execute(Box::new(CommandRequest::new(Command::ArchiveSession {
+                session_id: id,
+                expected_revision: session_revision(client, id, revision).await?,
+            })))
+        }
+        SessionAction::Unarchive { id, revision, .. } => {
+            ClientAction::Execute(Box::new(CommandRequest::new(Command::UnarchiveSession {
+                session_id: id,
+                expected_revision: session_revision(client, id, revision).await?,
+            })))
+        }
         SessionAction::Show { id } => ClientAction::GetSession { session_id: id },
         SessionAction::Rename { id, name, revision } => {
             let expected_revision = match revision {
@@ -872,6 +978,88 @@ mod tests {
         assert!(read_input([0xff].as_slice()).await.is_err());
         let oversized = vec![b'x'; MAX_INPUT_BYTES + 1];
         assert!(read_input(oversized.as_slice()).await.is_err());
+    }
+
+    #[test]
+    fn session_archive_commands_parse_and_summarize() {
+        let id = SessionId::new();
+        let archive = Arguments::try_parse_from([
+            "quip".to_owned(),
+            "session".into(),
+            "archive".into(),
+            id.to_string(),
+            "--json".into(),
+        ])
+        .unwrap();
+        assert!(chat_target(&archive).unwrap().is_none());
+        assert!(matches!(
+            archive.command,
+            Some(Action::Session {
+                command: SessionAction::Archive {
+                    id: parsed,
+                    revision: None,
+                    json: true,
+                },
+            }) if parsed == id
+        ));
+        let restore = Arguments::try_parse_from([
+            "quip".to_owned(),
+            "session".into(),
+            "unarchive".into(),
+            id.to_string(),
+            "--revision".into(),
+            "4".into(),
+        ])
+        .unwrap();
+        assert!(matches!(
+            restore.command,
+            Some(Action::Session {
+                command: SessionAction::Unarchive {
+                    id: parsed,
+                    revision: Some(4),
+                    json: false,
+                },
+            }) if parsed == id
+        ));
+        let listed =
+            Arguments::try_parse_from(["quip", "session", "list", "--archived", "--limit", "5"])
+                .unwrap();
+        assert!(matches!(
+            listed.command,
+            Some(Action::Session {
+                command: SessionAction::List {
+                    limit: 5,
+                    archived: true,
+                },
+            })
+        ));
+        assert!(Arguments::try_parse_from(["quip", "session", "archive"]).is_err());
+
+        let mut session = Session {
+            id,
+            root_id: id,
+            parent_id: None,
+            copied_from: None,
+            cwd: "/tmp".into(),
+            name: String::new(),
+            environment: None,
+            active_branch: BranchId::new(),
+            metadata_revision: 2,
+            created_at: 1,
+            updated_at: 1,
+            archived: true,
+        };
+        assert_eq!(
+            archive_summary(&session, false),
+            format!(
+                "Deleted chat Untitled chat ({id}). Restore it with quip session unarchive {id}."
+            )
+        );
+        session.name = "Plans".into();
+        assert_eq!(
+            archive_summary(&session, true),
+            format!("Restored chat Plans ({id}).")
+        );
     }
 
     #[test]

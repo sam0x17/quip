@@ -182,7 +182,7 @@ impl EphemeralChats {
                 .call(move |store| store.get_session(id))
                 .await
                 .map_err(store_error)?;
-            if chat.active() {
+            if chat.active() && !row.archived {
                 rows.push(row);
             }
         }

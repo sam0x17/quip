@@ -17,6 +17,10 @@ impl App {
         if self.pending {
             return false;
         }
+        if self.picker_delete.is_some() {
+            self.picker_delete_key(key, actions);
+            return false;
+        }
         if self.picker_rename.is_some() {
             match key.code {
                 KeyCode::Esc => self.finish_picker_rename(),
@@ -74,9 +78,9 @@ impl App {
                     self.picker_rename = Some((session, query));
                 }
             }
-            KeyCode::Char('d') if control => {
-                self.status = "Session deletion is unavailable.".into();
-            }
+            KeyCode::Char('d') if control => self.start_picker_delete(),
+            // Pi's non-invasive alias deletes only while the query is empty.
+            KeyCode::Backspace if control && self.editor.is_empty() => self.start_picker_delete(),
             KeyCode::Up => self.selected = self.selected.saturating_sub(1),
             KeyCode::Down => self.move_picker_down(1),
             KeyCode::PageUp => self.selected = self.selected.saturating_sub(10),

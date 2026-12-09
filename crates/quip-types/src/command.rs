@@ -33,6 +33,19 @@ pub enum Command {
         expected_revision: Revision,
         name: String,
     },
+    /// Hide a root chat and its delegated descendants from listings. Dormant
+    /// runs and unfinished agents are cancelled in the same transaction; the
+    /// transcript stays in the journal and can be restored.
+    ArchiveSession {
+        session_id: SessionId,
+        expected_revision: Revision,
+    },
+    /// Restore an archived root chat and the descendants archived with it.
+    /// Cancelled runs, goals, and agents keep their terminal states.
+    UnarchiveSession {
+        session_id: SessionId,
+        expected_revision: Revision,
+    },
     AppendNode {
         session_id: SessionId,
         branch_id: BranchId,

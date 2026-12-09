@@ -126,6 +126,28 @@ impl App {
             };
         }
 
+        if let Some(target) = &self.delete_dialog {
+            let mut dock = vec![Line::raw(""), rule(width, role("border")), Line::raw("")];
+            dock.extend(
+                self.delete_dialog_lines(target, self.ephemeral)
+                    .into_iter()
+                    .map(|line| clip_line(line, usize::from(width))),
+            );
+            dock.push(Line::raw(""));
+            if visible_status(&self.status) {
+                dock.push(clip_line(
+                    Line::styled(safe_text(&self.status), role("muted")),
+                    usize::from(width),
+                ));
+            }
+            dock.push(rule(width, role("border")));
+            dock.extend(self.footer(width));
+            return Surface {
+                document,
+                dock,
+                cursor: None,
+            };
+        }
         if let Some(editor) = &self.rename_dialog {
             let view = editor.display(width.saturating_sub(3).max(1), 1);
             let mut dock = vec![
@@ -585,6 +607,26 @@ impl App {
                 Span::styled(" collapse/expand", role("muted")),
             ]);
         }
+        let deleting = self.picker_delete.as_ref().map(|(session, _)| session.id);
+        let (first_hint, second_hint) = if let Some((session, ephemeral)) = &self.picker_delete {
+            // Pi's confirmation header, with Quip's default-No keys.
+            let hint = Self::picker_delete_hint(session, *ephemeral);
+            (
+                Line::styled(truncate(&hint, usize::from(width), "…"), role("error")),
+                Line::raw(""),
+            )
+        } else {
+            (
+                Line::from(vec![
+                    Span::styled("tab", role("dim")),
+                    Span::styled(
+                        " scope · re:<pattern> regex · \"phrase\" exact",
+                        role("muted"),
+                    ),
+                ]),
+                Line::from(key_spans),
+            )
+        };
         let mut lines = vec![
             Line::raw(""),
             rule(width, role("accent")),
@@ -594,14 +636,8 @@ impl App {
                 right,
                 usize::from(width),
             ),
-            Line::from(vec![
-                Span::styled("tab", role("dim")),
-                Span::styled(
-                    " scope · re:<pattern> regex · \"phrase\" exact",
-                    role("muted"),
-                ),
-            ]),
-            Line::from(key_spans),
+            first_hint,
+            second_hint,
             Line::raw(""),
             input,
             Line::raw(""),
@@ -647,6 +683,10 @@ impl App {
                 .is_some_and(|session| session.id == row.session.id)
             {
                 name_style = role("accent");
+            }
+            let confirming = deleting == Some(row.session.id);
+            if confirming {
+                name_style = role("error");
             }
             if selected {
                 name_style = name_style.add_modifier(Modifier::BOLD);
@@ -767,7 +807,7 @@ impl App {
             let available = usize::from(width).saturating_sub(occupied);
             spans.push(Span::styled(
                 truncate(&safe_text(&right), available, "..."),
-                role("dim"),
+                role(if confirming { "error" } else { "dim" }),
             ));
             let row = clip_line(Line::from(spans), usize::from(width));
             lines.push(if selected {
