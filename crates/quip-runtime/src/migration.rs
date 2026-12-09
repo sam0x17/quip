@@ -7,7 +7,7 @@ mod source_fs;
 
 pub use apply::{
     ImportSessionRequest, SessionImportError, bind_imported_session, list_imported_branches,
-    write_imported_jsonl,
+    reconvert_imported_session, write_imported_jsonl,
 };
 pub use batch::{ChatImportSelection, ChatImportWriter, ReviewedChatBatch};
 pub use preferences::{QwenPiPreferences, SettingsImportError, SettingsImportReview};
