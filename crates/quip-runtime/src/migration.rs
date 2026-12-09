@@ -5,6 +5,7 @@ mod batch;
 mod preferences;
 mod source_fs;
 
+pub(crate) use apply::prepare_pi_file;
 pub use apply::{
     ImportSessionRequest, SessionImportError, bind_imported_session, list_imported_branches,
     reconvert_imported_session, write_imported_jsonl,

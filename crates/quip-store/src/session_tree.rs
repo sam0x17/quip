@@ -512,7 +512,11 @@ fn resolved_labels(
     Ok(labels)
 }
 
-fn tool_preview(c: &Connection, node: &ConversationNode, call: &str) -> Result<Option<String>> {
+pub(crate) fn tool_preview(
+    c: &Connection,
+    node: &ConversationNode,
+    call: &str,
+) -> Result<Option<String>> {
     const ANCESTOR_LIMIT: u32 = 256;
     let referenced: Option<(String, String)> = c
         .query_row(
@@ -585,7 +589,11 @@ fn truncate_tool_details(value: &str, limit: usize) -> String {
     preview
 }
 
-fn preview(node: ConversationNode, on_active_path: bool, tool: Option<String>) -> SessionTreeEntry {
+pub(crate) fn preview(
+    node: ConversationNode,
+    on_active_path: bool,
+    tool: Option<String>,
+) -> SessionTreeEntry {
     let (kind, text) = match node.payload {
         NodePayload::Message(message) => {
             let kind = match message.role {
@@ -723,7 +731,7 @@ fn shorten(text: &str) -> String {
     text.chars().take(MAX_PREVIEW_CHARS).collect()
 }
 
-fn label_preview(text: &str) -> String {
+pub(crate) fn label_preview(text: &str) -> String {
     let mut preview = String::new();
     for ch in text.chars().filter(|ch| !ch.is_control()) {
         if preview.len() + ch.len_utf8() > MAX_TREE_LABEL_BYTES {

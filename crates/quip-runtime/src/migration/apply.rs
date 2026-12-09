@@ -59,6 +59,8 @@ pub enum SessionImportError {
     DuplicateChat(PathBuf),
     #[error("pending chat import has an invalid source, path, or position")]
     InvalidChatBatch,
+    #[error("the file is not a valid Pi v3 session{}", line.map_or(String::new(), |line| format!(" (line {line})")))]
+    InvalidPiFile { line: Option<usize> },
 }
 
 impl QwenPiSource {
@@ -224,6 +226,38 @@ pub fn write_imported_jsonl(
     io::copy(&mut reader, output)?;
     output.flush()?;
     Ok(())
+}
+
+/// Convert one Pi v3 file that a client sent to the daemon. Its identity is
+/// the file digest: the same bytes always reach the same chat, and a changed
+/// file becomes another chat. `quip migration` remains the way to follow one
+/// qwen-pi session across revisions. Original bytes and attachments are stored
+/// in `blobs`; nothing in the file is executed.
+pub(crate) fn prepare_pi_file(
+    bytes: &[u8],
+    sha256: &str,
+    blobs: &BlobStore,
+) -> Result<PreparedImport, SessionImportError> {
+    check_digest(sha256)?;
+    let limits = PiImportLimits::default();
+    if bytes.len() > limits.max_source_bytes {
+        return Err(SessionImportError::InvalidPiFile { line: None });
+    }
+    let text =
+        std::str::from_utf8(bytes).map_err(|_| SessionImportError::InvalidPiFile { line: None })?;
+    // Parser errors can quote source text. Report only the location.
+    let session = PiSession::parse_with_limits("pi-file", text, limits).map_err(|error| {
+        SessionImportError::InvalidPiFile {
+            line: match error {
+                quip_agent::context::ProjectionError::InvalidImport { line, .. } => Some(line),
+                _ => None,
+            },
+        }
+    })?;
+    let session = session.with_source_identity(format!("pi-file:{sha256}"));
+    let prepared =
+        prepare_incremental_pi_import(&session, blobs, &[], PiConversionOptions::default())?;
+    Ok(prepared_records(prepared)?)
 }
 
 pub(super) fn open_existing(guard: &StateGuard) -> Result<Store, SessionImportError> {

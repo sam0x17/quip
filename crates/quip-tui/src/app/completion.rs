@@ -26,10 +26,7 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
         "export",
         "Export session (HTML default, or specify path: .html/.jsonl)",
     ),
-    (
-        "import",
-        "Import a JSONL session, preserving its ID and working directory",
-    ),
+    ("import", "Import a Quip or Pi JSONL session as a new chat"),
     (
         "share",
         "Explain how to share a chat without hosted sharing",

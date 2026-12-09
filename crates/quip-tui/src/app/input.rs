@@ -125,6 +125,13 @@ impl App {
         if self.delete_dialog.is_some() {
             return self.delete_dialog_key(key, ctrl_c, actions);
         }
+        if self.import_prompt.is_some() {
+            if ctrl_c && self.input.press_ctrl_c(Instant::now()) {
+                return true;
+            }
+            self.import_prompt_key(key, actions);
+            return false;
+        }
         if self.screen == Screen::Picker {
             return self.picker_key(key, actions);
         }

@@ -44,6 +44,10 @@ pub mod settings;
 #[cfg(feature = "server")]
 mod state;
 #[cfg(feature = "server")]
+mod transfer;
+#[cfg(feature = "client")]
+mod transfer_client;
+#[cfg(feature = "server")]
 pub mod update_queue;
 
 #[cfg(feature = "server")]
@@ -68,6 +72,13 @@ pub use settings::{
 };
 #[cfg(feature = "server")]
 pub use state::StateGuard;
+#[cfg(feature = "server")]
+pub use transfer::render_session_file;
+#[cfg(feature = "client")]
+pub use transfer_client::{
+    ExportedSession, commit_import, default_export_name, export_session, import_directory,
+    import_session, missing_import_directory, normalize_path, stage_import,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum RuntimeError {

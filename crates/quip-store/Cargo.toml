@@ -16,6 +16,8 @@ workspace = true
 
 [dependencies]
 quip-types.workspace = true
+base64 = "0.22.1"
+pulldown-cmark = { version = "0.13.0", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 rusqlite = { workspace = true, features = ["backup", "limits"] }

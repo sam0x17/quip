@@ -14,6 +14,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("user_shell.sql"),
     include_str!("chat_models.sql"),
     include_str!("pi_import/reconversion.sql"),
+    include_str!("transfer/schema.sql"),
 ];
 pub const SCHEMA_VERSION: u32 = BASE_SCHEMA_VERSION + MIGRATIONS.len() as u32;
 pub(super) const PI_IMPORT_SCHEMA_VERSION: u32 = 2;
@@ -24,6 +25,7 @@ pub(super) const INPUT_QUEUE_SCHEMA_VERSION: u32 = 6;
 pub(super) const USER_SHELL_SCHEMA_VERSION: u32 = 7;
 pub(super) const CHAT_MODELS_SCHEMA_VERSION: u32 = 8;
 pub(super) const PI_RECONVERSION_SCHEMA_VERSION: u32 = 9;
+pub(super) const SESSION_TRANSFER_SCHEMA_VERSION: u32 = 10;
 const APPLICATION_ID: u32 = 0x5354_5250;
 const FORMAT: &str = "strapon-sqlite-journal";
 
@@ -112,6 +114,16 @@ pub(super) fn activate_pi_reconversion(tx: &Transaction<'_>, path: Option<&Path>
         path,
         validate(tx, SCHEMA_VERSION)?,
         PI_RECONVERSION_SCHEMA_VERSION,
+        MIGRATIONS,
+    )
+}
+
+pub(super) fn activate_session_transfer(tx: &Transaction<'_>, path: Option<&Path>) -> Result<()> {
+    apply_steps(
+        tx,
+        path,
+        validate(tx, SCHEMA_VERSION)?,
+        SESSION_TRANSFER_SCHEMA_VERSION,
         MIGRATIONS,
     )
 }

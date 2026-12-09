@@ -20,6 +20,7 @@ use std::{
 use tokio::sync::mpsc;
 
 const GOAL_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(600);
 
 pub(crate) enum Action {
     New {
@@ -106,6 +107,23 @@ pub(crate) enum Action {
     Resume(Run),
     Older(NodeId),
     Latest,
+    /// Write a persistent chat to a file in the client's directory.
+    Export {
+        session_id: SessionId,
+        path: PathBuf,
+        format: SessionExportFormat,
+    },
+    /// Verify a file, then create a chat from it and attach to it. A file
+    /// that records a directory missing here waits for [`Action::CommitImport`].
+    Import {
+        path: PathBuf,
+        /// The path as typed, which Pi repeats in its messages.
+        display: String,
+    },
+    /// Create the chat for the staged import in the current directory.
+    CommitImport,
+    /// Discard the staged import.
+    CancelImport,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,6 +228,22 @@ pub(crate) enum Update {
         draft: Option<String>,
     },
     Status(String),
+    /// An export or import finished; Pi reports this as a status line.
+    Transferred(String),
+    /// A verified import records a working directory that does not exist
+    /// here. The worker keeps it staged until the user chooses.
+    ImportDirectoryMissing {
+        recorded: String,
+        fallback: String,
+    },
+}
+
+/// A verified import waiting for the user's choice of directory. The daemon
+/// discards the staged file when this connection closes.
+struct StagedImport {
+    client: Client,
+    preview: SessionImportPreview,
+    display: String,
 }
 
 struct Pending {
@@ -352,6 +386,7 @@ pub(crate) async fn work(
         summary: None,
         shell: None,
         viewing_older: false,
+        staged_import: None,
     };
     let initial = match mode {
         LaunchMode::New {
@@ -423,6 +458,14 @@ struct Worker {
     summary: Option<tree::SummaryJob>,
     shell: Option<shell::Job>,
     viewing_older: bool,
+    staged_import: Option<StagedImport>,
+}
+
+/// The directory Pi offers for an import whose recorded one is missing.
+fn current_directory() -> PathBuf {
+    std::env::current_dir()
+        .map(|cwd| cwd.canonicalize().unwrap_or(cwd))
+        .unwrap_or_else(|_| PathBuf::from("/"))
 }
 
 /// Queue-full and similar replies ask for the same command ID again; they
@@ -624,6 +667,54 @@ impl Worker {
         }
     }
 
+    /// Commit a staged import, then attach to the chat it made.
+    async fn finish_import(
+        &mut self,
+        mut client: Client,
+        preview: SessionImportPreview,
+        directory: Result<Option<PathBuf>, TuiError>,
+        display: String,
+    ) -> Result<(), TuiError> {
+        let imported = async {
+            let directory = directory?;
+            Ok::<_, TuiError>(
+                tokio::time::timeout(
+                    TRANSFER_TIMEOUT,
+                    quip_runtime::commit_import(
+                        &mut client,
+                        &self.paths,
+                        &preview,
+                        directory.as_deref(),
+                    ),
+                )
+                .await
+                .map_err(|_| TuiError::Message("the import timed out".into()))??,
+            )
+        }
+        .await;
+        match imported {
+            Ok(receipt) => {
+                self.attach(receipt.session.id).await?;
+                self.emit(Update::Transferred(if receipt.applied {
+                    format!("Session imported from: {display}")
+                } else {
+                    format!("Session already imported from: {display}")
+                }))
+                .await;
+            }
+            Err(error) => self.import_failed(error).await,
+        }
+        Ok(())
+    }
+
+    async fn import_failed(&self, error: TuiError) {
+        self.emit(Update::Error {
+            message: format!("Failed to import session: {error}"),
+            draft: None,
+        })
+        .await;
+    }
+
     async fn emit(&self, update: Update) {
         let _ = self.updates.send(update).await;
     }
@@ -644,6 +735,11 @@ impl Worker {
         }
         if let Action::CancelSummary(id) = action {
             return self.cancel_summary(id).await;
+        }
+        if let Action::CancelImport = action {
+            // Closing the transfer connection discards the staged file.
+            self.staged_import = None;
+            return Ok(());
         }
         let model_session = match &action {
             Action::ReadChatModels(session_id) => Some(*session_id),
@@ -701,6 +797,102 @@ impl Worker {
                 self.finish_pending().await?;
             }
             Action::Attach(id) => self.attach(id).await?,
+            Action::Export {
+                session_id,
+                path,
+                format,
+            } => {
+                // Transfers use their own connection without the short
+                // interactive timeout: a long chat can take a while to render.
+                let exported = async {
+                    let mut client = connect(&self.paths).await?;
+                    Ok::<_, TuiError>(
+                        tokio::time::timeout(
+                            TRANSFER_TIMEOUT,
+                            quip_runtime::export_session(&mut client, session_id, format, &path),
+                        )
+                        .await
+                        .map_err(|_| TuiError::Message("the export timed out".into()))??,
+                    )
+                }
+                .await;
+                self.emit(match exported {
+                    // Pi prints an HTML destination as given and a JSONL one resolved.
+                    Ok(exported) => Update::Transferred(format!(
+                        "Session exported to: {}",
+                        match format {
+                            SessionExportFormat::Html => path.display(),
+                            SessionExportFormat::Jsonl => exported.path.display(),
+                        }
+                    )),
+                    Err(error) => Update::Error {
+                        message: format!("Failed to export session: {error}"),
+                        draft: None,
+                    },
+                })
+                .await;
+            }
+            Action::Import { path, display } => {
+                self.staged_import = None;
+                let staged = async {
+                    let mut client = connect(&self.paths).await?;
+                    let preview = tokio::time::timeout(
+                        TRANSFER_TIMEOUT,
+                        quip_runtime::stage_import(&mut client, &path),
+                    )
+                    .await
+                    .map_err(|_| TuiError::Message("the import timed out".into()))??;
+                    Ok::<_, TuiError>((client, preview))
+                }
+                .await;
+                match staged {
+                    Ok((client, preview)) => {
+                        if let Some(recorded) = quip_runtime::missing_import_directory(&preview) {
+                            let recorded = recorded.to_owned();
+                            self.staged_import = Some(StagedImport {
+                                client,
+                                preview,
+                                display,
+                            });
+                            self.emit(Update::ImportDirectoryMissing {
+                                recorded,
+                                fallback: current_directory().display().to_string(),
+                            })
+                            .await;
+                        } else {
+                            let directory = match &preview.existing {
+                                Some(_) => Ok(None),
+                                None => {
+                                    quip_runtime::import_directory(None, preview.cwd.as_deref())
+                                        .map(Some)
+                                        .map_err(TuiError::from)
+                                }
+                            };
+                            self.finish_import(client, preview, directory, display)
+                                .await?;
+                        }
+                    }
+                    Err(error) => self.import_failed(error).await,
+                }
+            }
+            Action::CommitImport => match self.staged_import.take() {
+                Some(staged) => {
+                    self.finish_import(
+                        staged.client,
+                        staged.preview,
+                        Ok(Some(current_directory())),
+                        staged.display,
+                    )
+                    .await?;
+                }
+                None => {
+                    self.import_failed(TuiError::Message(
+                        "the verified file is no longer staged; run /import again".into(),
+                    ))
+                    .await;
+                }
+            },
+            Action::CancelImport => unreachable!("handled before action admission"),
             Action::Picker => self.picker().await?,
             Action::ReadChatModels(_) | Action::SetChatModels(_) => {
                 unreachable!("handled before action admission")

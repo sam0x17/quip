@@ -11,6 +11,7 @@ mod search;
 mod service;
 mod settings;
 mod shell;
+mod transfer;
 mod tree;
 
 use crate::{
@@ -374,6 +375,7 @@ struct App {
     rename_dialog: Option<Editor>,
     /// The chat pinned when `/delete` opened its confirmation.
     delete_dialog: Option<Session>,
+    import_prompt: Option<transfer::Prompt>,
     editor: Editor,
     transcript: Transcript,
     session: Option<Session>,
@@ -439,6 +441,7 @@ impl Default for App {
             shells: Vec::new(),
             rename_dialog: None,
             delete_dialog: None,
+            import_prompt: None,
             editor: Editor::new(),
             transcript: Transcript::new(),
             session: None,
@@ -1126,6 +1129,14 @@ impl App {
                 }
             }
             Update::Status(status) => self.status = safe_text(&status),
+            Update::Transferred(message) => {
+                self.pending = false;
+                self.status.clear();
+                self.transcript.add_notice(message, true);
+            }
+            Update::ImportDirectoryMissing { recorded, fallback } => {
+                self.ask_import_directory(recorded, fallback);
+            }
         }
     }
 
@@ -1663,6 +1674,48 @@ impl App {
                     self.status = "No paused, blocked, or interrupted run to resume.".into();
                 }
             }
+            "/export" => {
+                let Some(session) = &self.session else {
+                    self.status = "Open a chat before exporting it.".into();
+                    return false;
+                };
+                if self.ephemeral {
+                    self.status = "Failed to export session: ephemeral chats are not saved".into();
+                    return false;
+                }
+                // Pi expands `~` and `file://` and writes relative paths here.
+                let path = path_argument(argument).map(|path| quip_runtime::normalize_path(&path));
+                let format = path
+                    .as_deref()
+                    .map_or(SessionExportFormat::Html, SessionExportFormat::for_path);
+                let path = path.unwrap_or_else(|| {
+                    PathBuf::from(quip_runtime::default_export_name(
+                        &session.id.to_string(),
+                        format,
+                    ))
+                });
+                let action = Action::Export {
+                    session_id: session.id,
+                    path,
+                    format,
+                };
+                if !self.send(actions, action) {
+                    return false;
+                }
+                self.pending = true;
+                self.status = "Exporting session...".into();
+            }
+            "/import" => {
+                let Some(path) = path_argument(argument) else {
+                    self.status = "Usage: /import <path.jsonl>".into();
+                    return false;
+                };
+                if self.ephemeral {
+                    self.status = "Failed to import session: start Quip without --ephemeral to import a saved chat".into();
+                    return false;
+                }
+                self.confirm_import(path);
+            }
             "/session" => {
                 if let Some(id) = self.session.as_ref().map(|session| session.id) {
                     self.pending = self.send(actions, Action::SessionStats(id));
@@ -1708,6 +1761,28 @@ fn git_branch(cwd: &Path) -> Option<String> {
         .status
         .success()
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// Pi's path argument: a quoted path up to its closing quote, or the first
+/// whitespace-separated word. An unclosed quote yields no path.
+fn path_argument(argument: &str) -> Option<String> {
+    let argument = argument.trim_start();
+    let mut characters = argument.chars();
+    match characters.next()? {
+        quote @ ('"' | '\'') => {
+            let rest = &argument[1..];
+            rest.find(quote)
+                .map(|end| rest[..end].to_owned())
+                .filter(|path| !path.is_empty())
+        }
+        _ => Some(
+            argument
+                .split(char::is_whitespace)
+                .next()
+                .unwrap_or_default()
+                .to_owned(),
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -3050,6 +3125,225 @@ mod tests {
         assert!(app.rename_dialog.is_none());
         assert!(app.key(key(KeyCode::Char('c'), KeyModifiers::CONTROL), &tx));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn path_arguments_follow_pi_quoting() {
+        assert_eq!(path_argument(""), None);
+        assert_eq!(path_argument("out.html extra"), Some("out.html".into()));
+        assert_eq!(
+            path_argument("\"with space.jsonl\" ignored"),
+            Some("with space.jsonl".into())
+        );
+        assert_eq!(path_argument("'single.html'"), Some("single.html".into()));
+        assert_eq!(path_argument("\"unclosed.html"), None);
+        assert_eq!(path_argument("\"\""), None);
+    }
+
+    #[test]
+    fn export_command_chooses_pi_paths_and_formats() {
+        let mut app = attached();
+        let id = app.session.as_ref().unwrap().id;
+        let (tx, mut rx) = mpsc::channel(4);
+        app.command("/export", &tx);
+        let Action::Export {
+            session_id,
+            path,
+            format,
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("expected an export")
+        };
+        assert_eq!(session_id, id);
+        assert_eq!(path, PathBuf::from(format!("quip-session-{id}.html")));
+        assert_eq!(format, SessionExportFormat::Html);
+        assert!(app.pending);
+        assert_eq!(app.status, "Exporting session...");
+        app.update(Update::Transferred(
+            "Session exported to: /tmp/x.html".into(),
+        ));
+        assert!(!app.pending);
+        assert!(app.status.is_empty());
+
+        app.command("/export \"my chat.jsonl\"", &tx);
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Action::Export { path, format: SessionExportFormat::Jsonl, .. }
+                if path == Path::new("my chat.jsonl")
+        ));
+        app.update(Update::Error {
+            message: "Failed to export session: disk full".into(),
+            draft: None,
+        });
+        assert!(!app.pending);
+        app.command("/export notes.JSONL", &tx);
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Action::Export {
+                format: SessionExportFormat::Html,
+                ..
+            }
+        ));
+        app.update(Update::Transferred("done".into()));
+
+        app.ephemeral = true;
+        app.command("/export", &tx);
+        assert!(rx.try_recv().is_err());
+        assert!(app.status.contains("ephemeral"));
+        let mut detached = App::default();
+        detached.command("/export", &tx);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(detached.status, "Open a chat before exporting it.");
+    }
+
+    fn drawn_screen(app: &mut App, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        buffer
+            .content
+            .chunks(usize::from(buffer.area.width))
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn export_paths_expand_like_pi() {
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(4);
+        let home = std::env::home_dir().unwrap();
+        for (argument, expected, format) in [
+            (
+                "~/chats/out.html",
+                home.join("chats/out.html"),
+                SessionExportFormat::Html,
+            ),
+            (
+                "\"file:///tmp/a%20b.jsonl\"",
+                PathBuf::from("/tmp/a b.jsonl"),
+                SessionExportFormat::Jsonl,
+            ),
+            ("~", home.clone(), SessionExportFormat::Html),
+        ] {
+            app.command(&format!("/export {argument}"), &tx);
+            match rx.try_recv().unwrap() {
+                Action::Export {
+                    path,
+                    format: chosen,
+                    ..
+                } => {
+                    assert_eq!(path, expected, "{argument}");
+                    assert_eq!(chosen, format, "{argument}");
+                }
+                _ => panic!("expected an export for {argument}"),
+            }
+            app.update(Update::Transferred("done".into()));
+        }
+    }
+
+    #[test]
+    fn import_command_requires_a_path_and_confirms_like_pi() {
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(4);
+        app.command("/import", &tx);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(app.status, "Usage: /import <path.jsonl>");
+
+        // Pi asks before replacing the open chat; No, Escape, and Ctrl+C cancel.
+        for cancel in [
+            vec![
+                key(KeyCode::Down, KeyModifiers::NONE),
+                key(KeyCode::Enter, KeyModifiers::NONE),
+            ],
+            vec![key(KeyCode::Esc, KeyModifiers::NONE)],
+            vec![key(KeyCode::Char('c'), KeyModifiers::CONTROL)],
+        ] {
+            app.command("/import 'saved chat.jsonl'", &tx);
+            assert!(rx.try_recv().is_err());
+            assert!(!app.pending);
+            let shown = drawn_screen(&mut app, 80, 24);
+            assert!(shown.contains(" Import session"), "{shown}");
+            assert!(shown.contains(" Replace current session with saved chat.jsonl?"));
+            assert!(shown.contains(" \u{2192} Yes"));
+            assert!(shown.contains("   No"));
+            assert!(shown.contains("enter select  escape/ctrl+c cancel"));
+            for key in cancel {
+                assert!(!app.key(key, &tx));
+            }
+            assert!(app.import_prompt.is_none());
+            assert!(rx.try_recv().is_err());
+            assert!(!app.pending);
+            let shown = drawn_screen(&mut app, 80, 24);
+            assert!(shown.contains("Import cancelled"), "{shown}");
+            assert!(!shown.contains("Replace current session"));
+        }
+
+        app.command("/import ~/saved.jsonl", &tx);
+        app.key(key(KeyCode::Down, KeyModifiers::NONE), &tx);
+        app.key(key(KeyCode::Char('k'), KeyModifiers::NONE), &tx);
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        match rx.try_recv().unwrap() {
+            Action::Import { path, display } => {
+                assert_eq!(path, std::env::home_dir().unwrap().join("saved.jsonl"));
+                assert_eq!(display, "~/saved.jsonl");
+            }
+            _ => panic!("expected an import"),
+        }
+        assert!(app.pending);
+        assert_eq!(app.status, "Importing session...");
+        app.update(Update::Transferred(
+            "Session imported from: ~/saved.jsonl".into(),
+        ));
+        assert!(!app.pending);
+        let shown = drawn_screen(&mut app, 80, 20);
+        assert!(shown.contains("Session imported from: ~/saved.jsonl"));
+        assert!(!shown.contains("unavailable in this build"));
+    }
+
+    #[test]
+    fn missing_import_directory_offers_pi_fork_or_cancel() {
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(4);
+        let missing = || Update::ImportDirectoryMissing {
+            recorded: "/gone/project".into(),
+            fallback: "/here".into(),
+        };
+        app.pending = true;
+        app.update(missing());
+        assert!(!app.pending);
+        let shown = drawn_screen(&mut app, 90, 24);
+        assert!(
+            shown.contains(" Session cwd does not exist: /gone/project"),
+            "{shown}"
+        );
+        assert!(shown.contains(" \u{2192} Fork into /here (new session ID, original kept)"));
+        assert!(shown.contains("   Cancel"));
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(matches!(rx.try_recv().unwrap(), Action::CommitImport));
+        assert!(app.pending);
+        assert_eq!(app.status, "Importing session...");
+        app.update(Update::Transferred(
+            "Session imported from: old.jsonl".into(),
+        ));
+
+        for cancel in [
+            vec![
+                key(KeyCode::Char('j'), KeyModifiers::NONE),
+                key(KeyCode::Down, KeyModifiers::NONE),
+                key(KeyCode::Enter, KeyModifiers::NONE),
+            ],
+            vec![key(KeyCode::Esc, KeyModifiers::NONE)],
+        ] {
+            app.update(missing());
+            for key in cancel {
+                app.key(key, &tx);
+            }
+            assert!(matches!(rx.try_recv().unwrap(), Action::CancelImport));
+            assert!(rx.try_recv().is_err());
+            assert!(!app.pending);
+            assert!(drawn_screen(&mut app, 90, 24).contains("Import cancelled"));
+        }
     }
 
     #[test]

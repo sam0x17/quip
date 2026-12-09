@@ -20,6 +20,7 @@ mod pi_import;
 mod schema;
 mod session_stats;
 mod session_tree;
+mod transfer;
 mod user_shell;
 
 pub use agents::turns::{AgentTurnClaim, AgentTurnTrigger};
@@ -36,6 +37,10 @@ pub use pi_import::{
     PreparedImport, PreparedImportEntry,
 };
 pub use schema::SCHEMA_VERSION;
+pub use transfer::{
+    HtmlHeader, InspectedSessionExport, MAX_EXPORT_BLOBS, MAX_EXPORT_BRANCHES, MAX_EXPORT_NODES,
+    SessionExportSummary, SessionImportRequest, inspect_session_export, is_session_export_header,
+};
 
 use quip_types::*;
 use rusqlite::{Connection, OptionalExtension, Params, TransactionBehavior, params};

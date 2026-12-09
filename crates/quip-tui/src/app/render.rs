@@ -220,6 +220,17 @@ impl App {
                 cursor: Some((view.cursor.0 + 2, 5)),
             };
         }
+        if let Some(prompt) = &self.import_prompt {
+            let mut dock = vec![Line::raw("")];
+            dock.extend(prompt.rows(width));
+            dock.extend(self.footer(width));
+            return Surface {
+                document,
+                prompts,
+                dock,
+                cursor: None,
+            };
+        }
         if let Some((body, cursor)) = self.model_rows(width, height) {
             let border = role("border");
             let mut dock = vec![Line::raw(""), rule(width, border)];
@@ -381,6 +392,7 @@ impl App {
             && self.models.modal.is_none()
             && self.tree.is_none()
             && self.rename_dialog.is_none()
+            && self.import_prompt.is_none()
             && width >= 7
             && first_visible < if wide_logo(width, self.tools) { 5 } else { 3 }
     }

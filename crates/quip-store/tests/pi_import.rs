@@ -872,3 +872,80 @@ fn stats_use_original_entries_once_across_revisions_and_copied_sessions() {
         );
     }
 }
+
+#[test]
+fn reconversion_counts_each_original_pi_record_once_as_the_source_grows() {
+    use quip_store::BlobStore;
+    let blobs = BlobStore::in_memory();
+    let mut store = Store::in_memory().unwrap();
+    let prepare = |converter, nodes: &[(NodeId, &str, u64)], blank: bool| {
+        let mut text = String::from("{\"type\":\"session\"}\n");
+        if blank {
+            text.push('\n');
+        }
+        let mut entries = Vec::new();
+        let mut parent = None;
+        for (i, &(id, name, output)) in nodes.iter().enumerate() {
+            let raw = serde_json::json!({
+                "id": name, "type": "message",
+                "message": { "role": "assistant", "usage": { "output": output } }
+            })
+            .to_string();
+            let mut item = entry(id, name, 2 + usize::from(blank) + i, parent);
+            item.created_at = (i + 1) as u64;
+            item.source_sha256 = blobs
+                .put(raw.as_bytes(), "application/json", 4096)
+                .unwrap()
+                .sha256;
+            entries.push(item);
+            parent = Some((name, id));
+            text.push_str(&raw);
+            text.push('\n');
+        }
+        let head = nodes.last().unwrap().0;
+        let mut input = prepared("aa", entries, Some(head), vec![head]);
+        input.source = blobs
+            .put(text.as_bytes(), "application/x-ndjson", 4096)
+            .unwrap();
+        input.converter_version = converter;
+        input
+    };
+    let old = NodeId::new();
+    let new = NodeId::new();
+    let mut first = prepare(1, &[(old, "a", 3)], false);
+    first.read_only = true;
+    first
+        .issue_counts
+        .insert("unsupported_imported_node".into(), 1);
+    let chat = store
+        .import_pi(&request(None), first, 1)
+        .unwrap()
+        .revision
+        .session_id;
+    store
+        .reconvert_pi(&request(Some(1)), prepare(2, &[(new, "a", 3)], false), 2)
+        .unwrap();
+    let totals = |s: &Store| {
+        let stats = s.session_stats(chat, &blobs).unwrap();
+        (stats.assistant_messages, stats.usage.output)
+    };
+    assert_eq!(totals(&store), (1, 3));
+    let extra = NodeId::new();
+    store
+        .import_pi(
+            &request(Some(2)),
+            prepare(2, &[(new, "a", 3), (extra, "b", 5)], true),
+            3,
+        )
+        .unwrap();
+    assert_eq!(totals(&store), (2, 8));
+    // A different source record with the same Pi entry ID is distinct history.
+    store
+        .import_pi(
+            &request(Some(3)),
+            prepare(2, &[(NodeId::new(), "a", 7)], false),
+            4,
+        )
+        .unwrap();
+    assert_eq!(totals(&store), (3, 15));
+}
