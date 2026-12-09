@@ -365,6 +365,24 @@ fn a_deleted_chat_closes_transcript_search_so_the_picker_gets_keys() {
 }
 
 #[test]
+fn a_deleted_chat_closes_an_import_question_hidden_by_the_picker() {
+    let (tx, mut rx) = mpsc::channel(4);
+    let mut app = attached();
+    app.command("/import saved.jsonl", &tx);
+    assert!(app.import_prompt.is_some());
+    let mut session = app.session.clone().unwrap();
+    session.archived = true;
+    session.metadata_revision += 1;
+    app.update(Update::Session(session));
+    assert!(app.import_prompt.is_none());
+    app.update(Update::Picker(Vec::new()));
+    app.key(key(KeyCode::Char('j'), KeyModifiers::NONE), &tx);
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert_eq!(app.editor.text(), "j");
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
 fn another_client_deleting_the_chat_returns_to_the_picker() {
     let mut app = attached();
     let mut session = app.session.clone().unwrap();

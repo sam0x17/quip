@@ -1711,6 +1711,9 @@ impl Worker {
         let session = self.session(session.id).await?;
         if session.archived {
             // Another client deleted this chat; leave it like a local delete.
+            // The client drops an open import question, so closing the
+            // transfer connection discards any file it staged.
+            self.staged_import = None;
             self.forget_attached();
             self.emit(Update::Session(session)).await;
             return self.picker().await;

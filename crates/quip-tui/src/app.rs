@@ -1218,9 +1218,11 @@ impl App {
             self.git_branch = None;
             self.older = false;
             self.scroll.scroll_to_end();
-            // The picker replaces the transcript, so a search over it would
-            // otherwise keep every key away from the picker.
+            // The picker replaces the transcript, so a search or an import
+            // question over it would otherwise keep every key away from the
+            // picker without being drawn. The worker drops a staged import.
             self.search = None;
+            self.import_prompt = None;
         }
         if self
             .picker_rename
