@@ -2,7 +2,7 @@ use super::*;
 use quip_agent::{
     bridge::OpenAiSummarizer,
     compaction::{self, CompactionReason},
-    executor::{LoadedContext, fixed_costs, load_context},
+    executor::{InferenceRouter, LoadedContext, fixed_costs, load_context},
 };
 use quip_store::Store;
 use std::collections::VecDeque;
@@ -334,11 +334,7 @@ impl Supervisor {
         let options = self.config.request_options.clone();
         let mut policy = self.config.policy;
         policy.replay_thinking = options.replay_thinking;
-        let managed = self
-            .config
-            .managed_inference
-            .as_ref()
-            .map(|engine| engine.route(session));
+        let routes = self.config.engine_routes.clone();
         let external = self.config.provider.clone();
         let external_permit = self.admission.clone();
         let cancellation = Cancellation::new();
@@ -354,21 +350,35 @@ impl Supervisor {
                 SummarySource::Unchanged(result) => return Ok(result),
                 source => source,
             };
-            let (provider, permit, gate, _assignment) = match managed {
-                Some(route) => (route.provider, route.permit, Some(route.gate), Some(route.assignment)),
-                None => (external, external_permit, None, None),
+            let managed = match routes {
+                Some(routes) => Some(tokio::select! {
+                    biased;
+                    _ = token.cancelled() => return Err(summary_cancelled()),
+                    route = routes.route(session, None, private) => route.ok_or_else(engine_disabled)?,
+                }),
+                None => None,
             };
-            let provider = if private { provider.without_cache_store() } else { provider };
-            let _engine = gate.as_ref().map(|gate| gate.acquire()).transpose().map_err(|message| protocol(ErrorCode::Busy, message))?;
+            let (provider, permit, gate, revoked, _assignment) = match managed {
+                Some(route) => (route.provider, route.permit, Some(route.gate), route.revoked, Some(route.assignment)),
+                None => {
+                    let provider = if private { external.without_cache_store() } else { external };
+                    (provider, external_permit, None, Cancellation::new(), None)
+                }
+            };
+            let _engine = gate.as_ref().map(|gate| gate.acquire()).transpose().map_err(|message| {
+                if revoked.is_cancelled() { engine_disabled() } else { protocol(ErrorCode::Busy, message) }
+            })?;
             let _permit = tokio::select! {
                 biased;
-                _ = token.cancelled() => return Err(protocol(ErrorCode::Busy, "summary cancelled")),
+                _ = token.cancelled() => return Err(summary_cancelled()),
+                _ = revoked.cancelled() => return Err(engine_disabled()),
                 result = permit.acquire_owned() => result.map_err(|_| protocol(ErrorCode::Busy, "inference admission closed"))?,
             };
             if let Some(gate) = gate {
                 tokio::select! {
                     biased;
-                    _ = token.cancelled() => return Ok(None),
+                    _ = token.cancelled() => return Err(summary_cancelled()),
+                    _ = revoked.cancelled() => return Err(engine_disabled()),
                     result = gate.check_dispatch() => result.map_err(|message| protocol(ErrorCode::Busy, message))?,
                 }
             }
@@ -389,6 +399,7 @@ impl Supervisor {
                     summarization_cancel.cancel();
                     summary.await
                 },
+                _ = revoked.cancelled() => return Err(engine_disabled()),
                 result = &mut summary => result,
             };
             result.map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()))
@@ -408,6 +419,14 @@ impl Supervisor {
         );
         Ok(running)
     }
+}
+
+fn engine_disabled() -> ProtocolError {
+    protocol(ErrorCode::Busy, ENGINE_DISABLED_RUN_REASON)
+}
+
+fn summary_cancelled() -> ProtocolError {
+    protocol(ErrorCode::Busy, "summary cancelled")
 }
 
 fn check_identity(

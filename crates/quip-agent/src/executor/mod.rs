@@ -96,9 +96,7 @@ pub trait InferenceGate: Send + Sync {
     fn acquire(&self) -> Result<Box<dyn Send>, String>;
 
     /// Recheck host conditions after waiting for an inference slot.
-    fn check_dispatch(
-        &self,
-    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+    fn check_dispatch(&self) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
         Box::pin(async { Ok(()) })
     }
 }
@@ -114,7 +112,12 @@ pub struct InferenceRoute {
 }
 
 pub trait InferenceRouter: Send + Sync {
-    fn route(&self, session: SessionId) -> Option<InferenceRoute>;
+    fn route(
+        &self,
+        session: SessionId,
+        run: Option<RunId>,
+        private: bool,
+    ) -> Pin<Box<dyn Future<Output = Option<InferenceRoute>> + Send + '_>>;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -130,6 +133,8 @@ pub enum ExecutorError {
     Journal(#[from] StoreError),
     #[error("executor invariant: {0}")]
     Invariant(String),
+    #[error("the managed engine was stopped")]
+    EngineDisabled,
     #[error("tool worker failed: {0}")]
     Worker(String),
 }
@@ -145,6 +150,7 @@ pub struct Executor {
     pub admission: Arc<Semaphore>,
     pub inference_gate: Option<Arc<dyn InferenceGate>>,
     pub inference_router: Option<Arc<dyn InferenceRouter>>,
+    pub private: bool,
     pub tool_context: ToolContext,
     pub policy: CompactionPolicy,
     pub request_options: RequestOptions,
@@ -376,28 +382,43 @@ impl Executor {
             }
             progress.phase(TurnPhase::WaitingForModel);
             let route = match &self.inference_router {
-                Some(router) => match router.route(run.session_id) {
-                    Some(route) => Some(route),
-                    None => return self.block(lease, ENGINE_DISABLED_RUN_REASON).await,
+                Some(router) => tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => {
+                        return self.pause(lease, "turn cancelled while waiting for the engine").await;
+                    }
+                    route = router.route(run.session_id, Some(run.id), self.private) => {
+                        match route {
+                            Some(route) => Some(route),
+                            None => return self.block(lease, ENGINE_DISABLED_RUN_REASON).await,
+                        }
+                    }
                 },
                 None => None,
             };
-            let provider = route.as_ref().map_or(&self.provider, |route| &route.provider);
-            let admission = route.as_ref().map_or(&self.admission, |route| &route.permit);
-            let gate = route.as_ref().map_or(self.inference_gate.as_deref(), |route| Some(route.gate.as_ref()));
+            let provider = route
+                .as_ref()
+                .map_or(&self.provider, |route| &route.provider);
+            let admission = route
+                .as_ref()
+                .map_or(&self.admission, |route| &route.permit);
+            let gate = route
+                .as_ref()
+                .map_or(self.inference_gate.as_deref(), |route| {
+                    Some(route.gate.as_ref())
+                });
             let revoked = route.as_ref().map(|route| &route.revoked);
-            let inference_lease = match gate
-                .map(|gate| gate.acquire())
-                .transpose()
-            {
+            let signals = (&cancellation, revoked);
+            let inference_lease = match gate.map(|gate| gate.acquire()).transpose() {
                 Ok(lease) => lease,
                 Err(_) if cancellation.is_cancelled() => {
                     return self
                         .pause(lease, "turn cancelled while waiting for model admission")
                         .await;
                 }
-                Err(_) if revoked.is_some_and(Cancellation::is_cancelled) =>
-                    return self.block(lease, ENGINE_DISABLED_RUN_REASON).await,
+                Err(_) if revoked.is_some_and(Cancellation::is_cancelled) => {
+                    return self.block(lease, ENGINE_DISABLED_RUN_REASON).await;
+                }
                 Err(reason) => return self.block(lease, reason).await,
             };
             let slot = tokio::select! {
@@ -451,7 +472,7 @@ impl Executor {
                                         policy,
                                         fixed,
                                         CompactionReason::CapacityRecovery,
-                                        &cancellation,
+                                        signals,
                                     )
                                     .await
                                 {
@@ -513,12 +534,12 @@ impl Executor {
                             progress.phase(TurnPhase::Compacting);
                             match self
                                 .compact(
-                                        (lease, provider),
+                                    (lease, provider),
                                     &loaded,
                                     policy,
                                     fixed,
                                     CompactionReason::CapacityRecovery,
-                                    &cancellation,
+                                    signals,
                                 )
                                 .await
                             {
@@ -552,7 +573,7 @@ impl Executor {
                     };
                     progress.phase(TurnPhase::Compacting);
                     match self
-                        .compact((lease, provider), &loaded, policy, fixed, reason, &cancellation)
+                        .compact((lease, provider), &loaded, policy, fixed, reason, signals)
                         .await
                     {
                         Ok(true) => {
@@ -578,7 +599,9 @@ impl Executor {
                 let mut request = request;
                 request.max_output_tokens =
                     Some(u32::try_from(policy.output_tokens).unwrap_or(u32::MAX));
-                let attempt = self.generate(provider, request, &cancellation, revoked, progress).await;
+                let attempt = self
+                    .generate(provider, request, &cancellation, revoked, progress)
+                    .await;
                 if let Generation::Interrupted { partial, error } = &attempt
                     && is_capacity(error)
                     && !recovered_capacity
@@ -601,7 +624,7 @@ impl Executor {
                             policy,
                             fixed,
                             CompactionReason::CapacityRecovery,
-                            &cancellation,
+                            signals,
                         )
                         .await
                     {
@@ -628,13 +651,12 @@ impl Executor {
                         return self.block(lease, ENGINE_DISABLED_RUN_REASON).await;
                     }
                     let has_tools = !response.tool_calls.is_empty();
-                    let mut message = match bridge::assistant_message(
-                        response,
-                        provider.profile().model.clone(),
-                    ) {
-                        Ok(message) => message,
-                        Err(error) => return self.block(lease, error.to_string()).await,
-                    };
+                    let mut message =
+                        match bridge::assistant_message(response, provider.profile().model.clone())
+                        {
+                            Ok(message) => message,
+                            Err(error) => return self.block(lease, error.to_string()).await,
+                        };
                     // Backend call IDs can repeat in later generations. Give
                     // every accepted call a durable identity before execution.
                     for block in &mut message.content {
@@ -669,16 +691,21 @@ impl Executor {
                     }
                 }
                 Generation::Interrupted { partial, error } => {
-                    self.persist_partial(lease, &mut loaded.branch, &partial, &error.to_string())
-                        .await?;
-                    return if error.kind == ErrorKind::Cancelled || cancellation.is_cancelled() {
-                        if !cancellation.is_cancelled() && revoked.is_some_and(Cancellation::is_cancelled) {
-                            self.block(lease, ENGINE_DISABLED_RUN_REASON).await
-                        } else {
-                            self.pause(lease, error.to_string()).await
-                        }
+                    let engine_stopped = !cancellation.is_cancelled()
+                        && revoked.is_some_and(Cancellation::is_cancelled);
+                    let reason = if engine_stopped {
+                        ENGINE_DISABLED_RUN_REASON.into()
                     } else {
-                        self.block(lease, error.to_string()).await
+                        error.to_string()
+                    };
+                    self.persist_partial(lease, &mut loaded.branch, &partial, &reason)
+                        .await?;
+                    return if cancellation.is_cancelled()
+                        || (!engine_stopped && error.kind == ErrorKind::Cancelled)
+                    {
+                        self.pause(lease, reason).await
+                    } else {
+                        self.block(lease, reason).await
                     };
                 }
             }

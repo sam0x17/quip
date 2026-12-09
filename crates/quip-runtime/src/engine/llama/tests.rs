@@ -81,11 +81,11 @@ fn busy_or_ambiguous_router_status_never_authorizes_shutdown() {
     let active = b"llamacpp:requests_processing 1\nllamacpp:requests_deferred 0\n";
     let queued = b"llamacpp:requests_processing 0\nllamacpp:requests_deferred 1\n";
     let idle = b"llamacpp:requests_processing 0\nllamacpp:requests_deferred 0\n";
-    assert!(!metrics_idle(active).unwrap());
-    assert!(!metrics_idle(queued).unwrap());
-    assert!(metrics_idle(idle).unwrap());
-    assert!(metrics_idle(b"llamacpp:requests_processing 0\n").is_err());
-    assert!(metrics_idle(&[&idle[..], &idle[..]].concat()).is_err());
+    assert_eq!(metrics_requests(active).unwrap(), (1, 0));
+    assert_eq!(metrics_requests(queued).unwrap(), (0, 1));
+    assert_eq!(metrics_requests(idle).unwrap(), (0, 0));
+    assert!(metrics_requests(b"llamacpp:requests_processing 0\n").is_err());
+    assert!(metrics_requests(&[&idle[..], &idle[..]].concat()).is_err());
     assert!(model_state(br#"{"data":[]}"#, "local-qwen4").is_err());
     assert!(
         model_state(

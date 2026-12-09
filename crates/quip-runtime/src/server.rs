@@ -1,6 +1,8 @@
 use crate::{
     ExecutionConfig,
-    engine::{ManagedEngine, ManagedLlamaPlan, omlx::ManagedOmlxPlan},
+    engine::{
+        EngineControl, EngineController, EnginePlan, ManagedLlamaPlan, omlx::ManagedOmlxPlan,
+    },
     ephemeral::{EphemeralChat, EphemeralChats},
     execution::{Control, Supervisor, goals, protocol, store_error},
     journal::{Job, JournalHandle},
@@ -190,22 +192,10 @@ async fn serve_inner(
             .await
             .map_err(|_| RuntimeError::WorkerStopped)?
             .map_err(RuntimeError::State)?;
-        let mut engine = match (options.managed_omlx.take(), options.managed_llama.take()) {
-            (Some(plan), None) => {
-                let (execution, engine) = plan.start(&paths).await?;
-                options.execution = Some(execution);
-                Some(ManagedEngine::Omlx(Box::new(engine)))
-            }
-            (None, Some(plan)) => {
-                let (execution, engine) = plan.start(&paths).await?;
-                options.execution = Some(execution);
-                Some(ManagedEngine::Llama(Box::new(engine)))
-            }
-            (None, None) => None,
-            (Some(_), Some(_)) => unreachable!("multiple managed backends rejected at entry"),
-        };
-        let mut monitor_engine = engine.is_some();
-        let display_profile = options.execution.as_ref().map(|config| {
+        let plan = options.managed_omlx.take().map(EnginePlan::Omlx)
+            .or_else(|| options.managed_llama.take().map(EnginePlan::Llama));
+        let (mut engine, execution) = EngineController::initialize(&paths, plan, options.execution.take()).await?;
+        let display_profile = execution.as_ref().map(|config| {
             Arc::new(DisplayProfile {
                 model: config.provider.profile().model.clone(),
                 thinking: config.request_options.reasoning.map_or("off", |level| level.as_str()).to_owned(),
@@ -213,7 +203,7 @@ async fn serve_inner(
                 automatic_compaction: true,
             })
         });
-        let mut supervisor = options.execution.take().map(|config| Supervisor::new(config, &paths, journal.clone())).transpose()?;
+        let mut supervisor = execution.map(|config| Supervisor::new(config, &paths, journal.clone())).transpose()?;
         if let Some(supervisor) = &mut supervisor {
             supervisor.recover_agents().await?;
             supervisor.recover_goals().await?;
@@ -223,6 +213,7 @@ async fn serve_inner(
         let blob_admission = Arc::new(tokio::sync::Semaphore::new(4));
         let (control_sender, mut controls) = mpsc::channel::<Control>(64);
         let (lifecycle_sender, mut lifecycle_controls) = mpsc::channel::<LifecycleControl>(16);
+        let (engine_sender, mut engine_controls) = mpsc::channel::<EngineControl>(16);
         let admission = lifecycle.admission.clone();
         let listener = UnixListener::bind(&socket_path)?;
         std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
@@ -245,19 +236,35 @@ async fn serve_inner(
             } else {
                 None
             };
+            let monitor_engine = engine.has_process();
             tokio::select! {
                 () = &mut shutdown => break Ok(()),
                 Some(control) = lifecycle_controls.recv() => {
-                    if let Some(written) = lifecycle.handle(control, &journal, supervisor.as_ref(), engine.as_mut()).await {
+                    if let Some(written) = lifecycle.handle(control, &journal, supervisor.as_ref(), engine.process()).await {
                         // Receipt persistence already happened. A bounded response
                         // write barrier lets the controller observe Commit first.
                         let _ = tokio::time::timeout(Duration::from_secs(31), written).await;
                         break Ok(());
                     }
                 },
-                result = async { engine.as_mut().expect("configured managed engine").wait_for_exit().await }, if monitor_engine => {
-                    monitor_engine = false;
-                    if let Err(error) = result { break Err(RuntimeError::State(error.to_string())); }
+                Some(control) = engine_controls.recv() => {
+                    if !admission.is_open() && control.command != EngineCommand::Status {
+                        let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "daemon admission is closed for shutdown")));
+                        continue;
+                    }
+                    let result = engine.command(&paths, control.command).await;
+                    if control.command != EngineCommand::Status && let Some(supervisor) = &mut supervisor {
+                        supervisor.notify_agent_scheduler();
+                        if let Err(error) = supervisor.wake_engine_goals().await {
+                            let _ = control.reply.send(Err(protocol(ErrorCode::Internal, error.to_string())));
+                            continue;
+                        }
+                    }
+                    let _ = control.reply.send(result.map(ServerResult::Engine));
+                },
+                result = async { engine.process().expect("configured managed engine").wait_for_exit().await }, if monitor_engine => {
+                    if let Err(error) = result { break Err(error); }
+                    engine.exited();
                 },
                 () = admission.changed() => {},
                 () = async { agent_signal.as_ref().expect("enabled supervisor").notified().await },
@@ -303,6 +310,7 @@ async fn serve_inner(
                         blob_admission: blob_admission.clone(),
                         admission: admission.clone(),
                         lifecycle: lifecycle_sender.clone(),
+                        engine: engine_sender.clone(),
                     };
                     clients.spawn(async move { let _ = connection(stream, services).await; });
                 }
@@ -311,7 +319,7 @@ async fn serve_inner(
         clients.abort_all();
         while clients.join_next().await.is_some() {}
         if let Some(supervisor) = &mut supervisor { supervisor.shutdown(&mut controls).await?; }
-        if let Some(engine) = &mut engine {
+        if let Some(engine) = engine.process() {
             let result = match lifecycle.take_engine_shutdown() {
                 Some(permit) => engine.stop_prepared(permit).await,
                 None => engine.stop(true).await,
@@ -347,6 +355,7 @@ struct ConnectionServices {
     blob_admission: Arc<tokio::sync::Semaphore>,
     admission: Admission,
     lifecycle: mpsc::Sender<LifecycleControl>,
+    engine: mpsc::Sender<EngineControl>,
 }
 
 async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<()> {
@@ -360,6 +369,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         blob_admission,
         admission,
         lifecycle,
+        engine,
     } = services;
     if stream.peer_cred()?.uid() != rustix::process::geteuid().as_raw() {
         return Err(RuntimeError::ForeignPeer);
@@ -471,6 +481,15 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             Ok(ServerResult::DisplayProfile(
                 display_profile.as_deref().cloned(),
             ))
+        } else if let ClientAction::Engine(command) = request.action {
+            let (reply, response) = oneshot::channel();
+            match engine.try_send(EngineControl { command, reply }) {
+                Ok(()) => response.await.map_err(|_| RuntimeError::WorkerStopped)?,
+                Err(_) => Err(protocol(
+                    ErrorCode::Busy,
+                    "engine control queue is full or closing",
+                )),
+            }
         } else if let ClientAction::Lifecycle(command) = &request.action {
             let (reply, response) = oneshot::channel();
             let (after_write, write_complete) = oneshot::channel();
@@ -771,6 +790,7 @@ fn dispatch(
         | ClientAction::BindSession { .. }
         | ClientAction::ListEphemeral
         | ClientAction::Lifecycle(_)
+        | ClientAction::Engine(_)
         | ClientAction::StartTurn(_)
         | ClientAction::ResumeTurn(_)
         | ClientAction::CancelTurn(_)

@@ -59,7 +59,7 @@ impl Executor {
         policy: CompactionPolicy,
         fixed: FixedContextCosts,
         reason: CompactionReason,
-        cancellation: &Cancellation,
+        (cancellation, revoked): (&Cancellation, Option<&Cancellation>),
     ) -> Result<bool, ExecutorError> {
         let plan = compaction::plan_compaction(
             &loaded.projection,
@@ -81,11 +81,15 @@ impl Executor {
         let prepared = tokio::select! {
             biased;
             _ = cancellation.cancelled() => { summary_cancellation.cancel(); preparation.await }
+            _ = wait_for_engine_revoke(revoked) => return Err(ExecutorError::EngineDisabled),
             result = &mut preparation => result,
         }
         .map_err(|error| ExecutorError::Invariant(error.to_string()))?;
         if cancellation.is_cancelled() {
             return Err(ExecutorError::Invariant("compaction cancelled".into()));
+        }
+        if revoked.is_some_and(Cancellation::is_cancelled) {
+            return Err(ExecutorError::EngineDisabled);
         }
         self.append(lease, &loaded.branch, prepared.into_payload())
             .await?;
@@ -103,6 +107,8 @@ impl Executor {
         }
         if cancellation.is_cancelled() {
             self.pause(lease, "compaction cancelled").await
+        } else if matches!(error, ExecutorError::EngineDisabled) {
+            self.block(lease, ENGINE_DISABLED_RUN_REASON).await
         } else {
             self.block(lease, error.to_string()).await
         }

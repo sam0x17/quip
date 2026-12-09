@@ -245,6 +245,34 @@ impl LlamaEngine {
         Ok(())
     }
 
+    pub(crate) async fn status(
+        &mut self,
+    ) -> Result<Option<quip_types::EngineActivity>, LlamaError> {
+        if !self.running()? {
+            return Ok(None);
+        }
+        if !self.control.owns_listener(self.gate.pid)? {
+            return Err(LlamaError::ListenerUnverified);
+        }
+        let state = self.control.model_state(&self.model_id).await?;
+        let (active_requests, queued_requests) = if state == ModelState::Loaded {
+            self.control.requests(&self.model_id).await?
+        } else {
+            (0, 0)
+        };
+        Ok(Some(quip_types::EngineActivity {
+            loaded_models: u32::from(matches!(state, ModelState::Loaded | ModelState::Sleeping)),
+            loading_models: u32::from(state == ModelState::Loading),
+            active_requests,
+            queued_requests,
+        }))
+    }
+
+    pub(crate) async fn stop_owned(&mut self) -> Result<(), LlamaError> {
+        self.gate.accepting.store(false, Ordering::Release);
+        self.terminate(true).await
+    }
+
     pub async fn prepare_stop(&mut self) -> Result<LlamaShutdownPermit, LlamaError> {
         let gate = self.gate.clone();
         let guard = gate
@@ -258,7 +286,7 @@ impl LlamaEngine {
             }
             match self.control.model_state(&self.model_id).await? {
                 ModelState::Unloaded | ModelState::Sleeping => {}
-                ModelState::Loaded if self.control.idle(&self.model_id).await? => {}
+                ModelState::Loaded if self.control.requests(&self.model_id).await? == (0, 0) => {}
                 _ => return Err(LlamaError::Busy),
             }
         }
@@ -559,13 +587,13 @@ impl Control {
         model_state(&bytes, model_id)
     }
 
-    async fn idle(&self, model_id: &str) -> Result<bool, LlamaError> {
+    async fn requests(&self, model_id: &str) -> Result<(u64, u64), LlamaError> {
         // Metrics do not wake a sleeping worker. The autoload override
         // also prevents a teardown check from starting a missing worker.
         let bytes = self
             .get(&format!("/metrics?model={model_id}&autoload=false"))
             .await?;
-        metrics_idle(&bytes)
+        metrics_requests(&bytes)
     }
 }
 
@@ -600,7 +628,7 @@ fn model_state(bytes: &[u8], model_id: &str) -> Result<ModelState, LlamaError> {
     }
 }
 
-fn metrics_idle(bytes: &[u8]) -> Result<bool, LlamaError> {
+fn metrics_requests(bytes: &[u8]) -> Result<(u64, u64), LlamaError> {
     let metrics = std::str::from_utf8(bytes).map_err(|_| LlamaError::InvalidStatus)?;
     let mut processing = None;
     let mut queued = None;
@@ -622,7 +650,7 @@ fn metrics_idle(bytes: &[u8]) -> Result<bool, LlamaError> {
         }
     }
     match (processing, queued) {
-        (Some(processing), Some(queued)) => Ok(processing == 0 && queued == 0),
+        (Some(processing), Some(queued)) => Ok((processing, queued)),
         _ => Err(LlamaError::InvalidStatus),
     }
 }

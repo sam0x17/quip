@@ -419,6 +419,7 @@ impl Fixture {
             admission: Arc::new(Semaphore::new(1)),
             inference_gate: None,
             inference_router: None,
+            private: false,
             tool_context: ToolContext {
                 cwd,
                 shell: "/bin/sh".into(),
