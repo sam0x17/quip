@@ -1082,7 +1082,7 @@ fn short_path(path: &str) -> String {
     }
 }
 
-fn format_tokens(count: u64) -> String {
+pub(super) fn format_tokens(count: u64) -> String {
     match count {
         0..=999 => count.to_string(),
         1000..=9999 => format!("{:.1}k", count as f64 / 1000.0),

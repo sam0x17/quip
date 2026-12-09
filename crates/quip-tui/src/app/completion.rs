@@ -64,6 +64,10 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
     ("appearance", "Change transcript display preferences"),
     ("goal", "Start, inspect, or control a persistent goal"),
     ("agents", "Inspect coordinated agents and their mail"),
+    (
+        "effort",
+        "<level> — Set reasoning effort (opens the /model panel)",
+    ),
 ];
 
 pub(crate) fn is_builtin(name: &str) -> bool {
@@ -489,11 +493,11 @@ mod tests {
                 "  tree           Navigate session tree (switch branches)",
                 "  thinking       <level> — Set thinking level",
                 "  scoped-models  Enable/disable models for Ctrl+P cycling",
-                "  (1/29)",
+                "  (1/30)",
             ]
         );
         menu.move_selection(false, false);
-        assert_eq!(apply_command(&mut menu, "/"), "/agents ");
+        assert_eq!(apply_command(&mut menu, "/"), "/effort ");
 
         menu.refresh("  /res");
         assert_eq!(
