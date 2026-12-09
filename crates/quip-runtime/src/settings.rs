@@ -59,6 +59,9 @@ pub enum SettingsError {
 pub struct Settings {
     pub schema_version: u32,
     pub revision: u64,
+    /// Check for Quip updates in the background when opening a chat.
+    #[serde(default = "enabled_by_default", skip_serializing_if = "is_enabled")]
+    pub auto_update: bool,
     pub execution: ExecutionSettings,
     #[serde(default)]
     pub system_prompt: String,
@@ -77,10 +80,7 @@ pub struct Settings {
     pub model_storage: ModelStorage,
     #[serde(default, skip_serializing_if = "McpSettings::is_empty")]
     pub mcp: McpSettings,
-    #[serde(
-        default = "lightpanda_enabled_by_default",
-        skip_serializing_if = "lightpanda_default_enabled"
-    )]
+    #[serde(default = "enabled_by_default", skip_serializing_if = "is_enabled")]
     pub lightpanda: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lightpanda_executable: Option<PathBuf>,
@@ -96,6 +96,7 @@ impl Default for Settings {
         Self {
             schema_version: SETTINGS_SCHEMA_VERSION,
             revision: 0,
+            auto_update: enabled_by_default(),
             execution: ExecutionSettings::JournalOnly,
             system_prompt: String::new(),
             prompt_paths: Vec::new(),
@@ -105,7 +106,7 @@ impl Default for Settings {
             agents: AgentSettings::default(),
             model_storage: ModelStorage::default(),
             mcp: McpSettings::default(),
-            lightpanda: lightpanda_enabled_by_default(),
+            lightpanda: enabled_by_default(),
             lightpanda_executable: None,
             lightpanda_idle_timeout_seconds: lightpanda_idle_seconds(),
         }
@@ -116,7 +117,7 @@ fn appearance_is_default(appearance: &Appearance) -> bool {
     *appearance == Appearance::default()
 }
 
-fn lightpanda_enabled_by_default() -> bool {
+fn enabled_by_default() -> bool {
     true
 }
 
@@ -124,8 +125,8 @@ fn lightpanda_idle_seconds() -> u64 {
     DEFAULT_LIGHTPANDA_IDLE_SECONDS
 }
 
-fn lightpanda_default_enabled(enabled: &bool) -> bool {
-    *enabled == lightpanda_enabled_by_default()
+fn is_enabled(enabled: &bool) -> bool {
+    *enabled
 }
 
 fn lightpanda_default_timeout(seconds: &u64) -> bool {

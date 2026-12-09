@@ -64,6 +64,7 @@ impl Source for SettingsSource {
                 .lightpanda_executable
                 .as_ref()
                 .map(|_| original.lightpanda),
+            auto_update: original.auto_update,
             system_prompt: original.system_prompt.clone(),
             appearance: original.appearance,
             skills_enabled: original.skills.enabled,
@@ -121,39 +122,36 @@ impl Session for EditSession {
                 .map(|draft| self.candidate(draft))
                 .transpose()?;
             if let Some(candidate) = &settings
-                && candidate.appearance != self.original.appearance
+                && *candidate != self.original
                 && *candidate
                     == (Settings {
+                        auto_update: candidate.auto_update,
                         appearance: candidate.appearance,
+                        lightpanda: candidate.lightpanda,
                         ..self.original.clone()
                     })
             {
+                let message = match (
+                    candidate.auto_update != self.original.auto_update,
+                    candidate.appearance != self.original.appearance,
+                    candidate.lightpanda != self.original.lightpanda,
+                ) {
+                    (false, true, false) => "Appearance saved.",
+                    (false, false, true) => "Lightpanda setting saved.",
+                    _ => "Settings saved.",
+                };
                 control.begin_apply()?;
                 self.persist(settings).await?;
                 return Ok(Applied {
-                    message: "Appearance saved.".into(),
+                    message: message.into(),
                     profile: None,
                 });
             }
-            let only_lightpanda = settings.as_ref().is_some_and(|candidate| {
-                candidate.lightpanda != self.original.lightpanda
-                    && *candidate
-                        == Settings {
-                            lightpanda: candidate.lightpanda,
-                            ..self.original.clone()
-                        }
-            });
-            if self.original.execution.managed_model().is_some() && !only_lightpanda {
+            if self.original.execution.managed_model().is_some() {
                 return self.save_managed(settings, &control).await;
             }
             control.begin_apply()?;
             let snapshot = self.persist(settings).await?;
-            if only_lightpanda {
-                return Ok(Applied {
-                    message: "Lightpanda setting saved.".into(),
-                    profile: None,
-                });
-            }
             Ok(self.apply(&snapshot).await)
         })
     }
@@ -346,6 +344,7 @@ impl EditSession {
             settings.lightpanda = enabled;
         }
         settings.system_prompt.clone_from(&draft.system_prompt);
+        settings.auto_update = draft.auto_update;
         settings.appearance = draft.appearance;
         settings.skills.enabled = draft.skills_enabled;
         settings.skills.codex = draft.codex_skills;
@@ -521,6 +520,51 @@ mod tests {
         let saved = store.load().unwrap().settings;
         assert!(!saved.lightpanda);
         assert_eq!(saved.lightpanda_executable, Some("/bin/true".into()));
+    }
+
+    #[tokio::test]
+    async fn auto_update_round_trips_without_a_daemon_and_preserves_unrelated_settings() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let initial = store
+            .initialize(Settings {
+                system_prompt: "Keep the prompt".into(),
+                execution: ExecutionSettings::ManagedOmlx(ManagedOmlxSettings::new(
+                    root.path().join("python"),
+                )),
+                ..Settings::default()
+            })
+            .unwrap();
+        assert!(!initial.toml.contains("auto_update"));
+        let annotated = format!("# Keep this note\n{}", initial.toml);
+        store.update_document(&initial.stamp, &annotated).unwrap();
+
+        for enabled in [false, true] {
+            let mut panel = SettingsSource.open(&paths).unwrap();
+            assert_eq!(panel.draft.auto_update, !enabled);
+            panel.draft.auto_update = enabled;
+            panel.session.save(Some(panel.draft)).await.unwrap();
+            let saved = store.load().unwrap();
+            assert_eq!(saved.settings.auto_update, enabled);
+            assert_eq!(saved.toml.contains("auto_update = false"), !enabled);
+            assert!(!saved.toml.contains("auto_update = true"));
+            assert!(saved.toml.contains("# Keep this note"));
+            assert_eq!(saved.settings.system_prompt, initial.settings.system_prompt);
+            assert_eq!(saved.settings.execution, initial.settings.execution);
+            if enabled {
+                assert!(saved.toml.contains("# User update policy"));
+                assert!(saved.toml.contains("# Set on this machine"));
+            } else {
+                let annotated = saved.toml.replace(
+                    "auto_update = false",
+                    "# User update policy\nauto_update = false # Set on this machine",
+                );
+                store.update_document(&saved.stamp, &annotated).unwrap();
+            }
+        }
+        assert!(SettingsSource.open(&paths).unwrap().draft.auto_update);
     }
 
     #[tokio::test]

@@ -227,7 +227,7 @@ impl Modal {
             _ => 0,
         };
         let size = match self.mode {
-            Mode::Main => 12,
+            Mode::Main => 13,
             Mode::Model => self.model_choice_count(),
             Mode::Instances => self.max_instances.unwrap_or_default() as usize,
             Mode::Appearance => 3,
@@ -245,6 +245,7 @@ impl Modal {
                 (Mode::Main, 5) => Some(&mut self.draft.skills_enabled),
                 (Mode::Main, 6) => Some(&mut self.draft.codex_skills),
                 (Mode::Main, 7) => Some(&mut self.draft.claude_skills),
+                (Mode::Main, 10) => Some(&mut self.draft.auto_update),
                 (Mode::Appearance, 0) => Some(&mut self.draft.appearance.hide_thinking),
                 (Mode::Appearance, 1) => Some(&mut self.draft.appearance.expand_tool_output),
                 _ => None,
@@ -280,8 +281,8 @@ impl Modal {
                 4 => self.edit(Field::Prompt),
                 8 => self.edit(Field::Directories),
                 9 => self.open_appearance(),
-                10 => self.save(),
-                11 => return Effect::Close,
+                11 => self.save(),
+                12 => return Effect::Close,
                 _ => unreachable!(),
             },
             Mode::Model if self.draft.managed_omlx.is_some() => {
@@ -558,6 +559,7 @@ impl Modal {
                 self.draft.additional_skill_dirs.len()
             ),
             "Appearance".into(),
+            checkbox("Automatic Quip updates", self.draft.auto_update),
             if dirty {
                 "Save and apply changes"
             } else {
@@ -1152,6 +1154,28 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_and_mouse_toggle_automatic_updates_on_the_focused_row() {
+        let (_, mut modal) = fixture(false);
+        modal.draft.auto_update = true;
+        modal.original.auto_update = true;
+        select(&mut modal, 10);
+        assert_eq!(modal.main_options()[10], "[ ]  Automatic Quip updates");
+        modal.key(key(KeyCode::Char(' ')));
+        assert_eq!(modal.main_options()[10], "[✔]  Automatic Quip updates");
+
+        modal.rows(40, 18, Style::default(), Style::default());
+        let &(row, _) = modal
+            .hit_rows
+            .iter()
+            .find(|(_, index)| *index == 10)
+            .unwrap();
+        assert_eq!(modal.click(row as u16), Effect::Stay);
+        assert_eq!(modal.selected, 10);
+        assert!(!modal.draft.auto_update);
+        assert!(modal.original.auto_update);
+    }
+
+    #[test]
     fn pending_transfer_renders_progress_and_escape_cancels_without_losing_the_draft() {
         let (_, mut modal) = fixture(false);
         modal.draft.model_alias = Some("qwen4-standard".into());
@@ -1233,7 +1257,7 @@ mod tests {
         for fail in [false, true] {
             let (host, mut modal) = fixture(fail);
             modal.draft.codex_skills = false;
-            select(&mut modal, 10);
+            select(&mut modal, 11);
             assert!(modal.pending());
             let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), async {
                 loop {
