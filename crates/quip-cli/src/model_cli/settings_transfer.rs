@@ -49,25 +49,25 @@ pub(crate) async fn stage_settings_model(
     let legacy = legacy_sources().map_err(|error| error.to_string())?;
     let explicit_location = settings.model_storage.directory.is_some()
         || settings.model_storage.locations.contains_key(model.id);
-    if !explicit_location && !requested.try_exists().map_err(|error| error.to_string())? {
-        if let Some(candidate) = legacy
+    if !explicit_location
+        && !requested.try_exists().map_err(|error| error.to_string())?
+        && let Some(candidate) = legacy
             .as_ref()
             .and_then(|(_, models)| models.iter().find(|entry| entry.id == model.id))
-        {
-            check_model_destination(settings, config, model.id, &candidate.canonical_directory)
-                .map_err(|error| error.to_string())?;
-            let result = verify(
-                config,
-                model.id,
-                &candidate.canonical_directory,
-                cancellation,
-                progress.clone(),
-            )
-            .await;
-            check_cancelled(cancellation)?;
-            if let Ok(available) = result {
-                return Ok(available);
-            }
+    {
+        check_model_destination(settings, config, model.id, &candidate.canonical_directory)
+            .map_err(|error| error.to_string())?;
+        let result = verify(
+            config,
+            model.id,
+            &candidate.canonical_directory,
+            cancellation,
+            progress.clone(),
+        )
+        .await;
+        check_cancelled(cancellation)?;
+        if let Ok(available) = result {
+            return Ok(available);
         }
     }
 
