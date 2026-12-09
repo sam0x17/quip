@@ -142,13 +142,24 @@ pub enum ExecutionSettings {
     ManagedLlamaCpp(ManagedLlamaSettings),
 }
 
-/// Candidate Linux CUDA profile. Hardware qualification starts at 8K with one slot.
+/// Candidate Linux CUDA profile with one inference slot.
+///
+/// The 32,768-token default context passed long-prompt recall on the RTX 4090.
+/// It is a measured lower bound; the usable ceiling is not established yet.
+/// Quip's system prompt and tool definitions take about 10,000 tokens, so the
+/// earlier 8,192-token default could not hold an agent turn. Reasoning tokens
+/// count against the output limit.
+///
+/// Saved settings omit capacities equal to the current default. A missing value
+/// follows the shipped default, including later measured changes.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ManagedLlamaSettings {
     pub model: String,
     pub idle_timeout_seconds: u32,
+    #[serde(skip_serializing_if = "ManagedLlamaSettings::default_context")]
     pub context_tokens: u32,
+    #[serde(skip_serializing_if = "ManagedLlamaSettings::default_output")]
     pub output_tokens: u32,
     pub max_active_runs: usize,
     pub replay_thinking: bool,
@@ -159,8 +170,8 @@ impl Default for ManagedLlamaSettings {
         Self {
             model: default_managed_model(),
             idle_timeout_seconds: default_idle_timeout(),
-            context_tokens: 8_192,
-            output_tokens: 1_024,
+            context_tokens: Self::DEFAULT_CONTEXT_TOKENS,
+            output_tokens: Self::DEFAULT_OUTPUT_TOKENS,
             max_active_runs: default_active_runs(),
             replay_thinking: true,
         }
@@ -168,6 +179,37 @@ impl Default for ManagedLlamaSettings {
 }
 
 impl ManagedLlamaSettings {
+    pub const DEFAULT_CONTEXT_TOKENS: u32 = 32_768;
+    pub const DEFAULT_OUTPUT_TOKENS: u32 = 1_024;
+    /// Earlier setup releases saved this default explicitly. A saved value
+    /// cannot show whether the user chose it, so setup keeps it and explains
+    /// how to adopt the current default.
+    pub const PREVIOUS_DEFAULT_CONTEXT_TOKENS: u32 = 8_192;
+
+    fn default_context(tokens: &u32) -> bool {
+        *tokens == Self::DEFAULT_CONTEXT_TOKENS
+    }
+
+    fn default_output(tokens: &u32) -> bool {
+        *tokens == Self::DEFAULT_OUTPUT_TOKENS
+    }
+
+    /// Explain how to adopt the current default when the saved context is the
+    /// earlier default, which is too small for Quip's prompt and tools.
+    pub fn previous_default_context_notice(&self) -> Option<String> {
+        (self.context_tokens == Self::PREVIOUS_DEFAULT_CONTEXT_TOKENS).then(|| {
+            format!(
+                "The saved RTX 4090 profile uses 8,192 context tokens, the previous default. \
+                 Quip's system prompt and tools need about 10,000 tokens, so agent turns cannot fit. \
+                 Setup keeps saved values because it cannot tell whether you chose this one. \
+                 To use the current 32,768-token default, run `quip settings edit`, delete the \
+                 `context_tokens = {}` line under [execution], and run \
+                 `quip setup --linux-candidate` again.",
+                Self::PREVIOUS_DEFAULT_CONTEXT_TOKENS,
+            )
+        })
+    }
+
     fn validate(&self) -> SettingsResult<()> {
         if quip_models::catalog::catalog_entry(&self.model).is_none() {
             return Err(SettingsError::Invalid("unknown managed Linux model"));

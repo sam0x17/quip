@@ -347,6 +347,9 @@ async fn run_setup(
         settings.lightpanda_executable = Some(browser);
     }
     settings.execution = configure_engine(settings.execution, &environment, model.id, imported);
+    if let Some(notice) = capacity_notice(&settings.execution) {
+        eprintln!("Notice: {notice}");
+    }
     #[cfg(target_os = "linux")]
     quip_runtime::engine::ManagedLlamaPlan::preflight(&settings, &paths, executable)?;
     #[cfg(not(target_os = "linux"))]
@@ -377,6 +380,15 @@ async fn run_setup(
     }
     println!("Quip is ready. Run `quip` to start a chat.");
     Ok(())
+}
+
+/// Setup keeps saved capacities. It explains how to replace the earlier
+/// 8,192-token default, which cannot hold Quip's prompt and tools.
+fn capacity_notice(execution: &ExecutionSettings) -> Option<String> {
+    match execution {
+        ExecutionSettings::ManagedLlamaCpp(managed) => managed.previous_default_context_notice(),
+        _ => None,
+    }
 }
 
 fn selected_model(settings: &Settings, requested: Option<&str>) -> Result<&'static CatalogEntry> {
@@ -681,10 +693,69 @@ mod linux_tests {
             panic!("expected managed Linux")
         };
         assert_eq!(managed.model, DEFAULT_MODEL_ID);
-        assert_eq!(managed.context_tokens, 8_192);
+        assert_eq!(managed.context_tokens, 32_768);
         assert_eq!(managed.output_tokens, 1_024);
         assert_eq!(managed.max_active_runs, 2);
         assert!(!managed.replay_thinking);
         assert!(settings.validate().is_ok());
+        assert_eq!(capacity_notice(&settings.execution), None);
+    }
+
+    #[test]
+    fn linux_setup_keeps_a_saved_previous_default_context_and_explains_the_change() {
+        // Earlier setup releases saved the old default explicitly. The saved
+        // value cannot show whether the user chose it, so setup keeps it.
+        let previous = Settings::from_toml(
+            "schema_version = 1\nrevision = 3\n\n[execution]\nmode = \"managed_llama_cpp\"\n\
+             model = \"qwen4-abliterated\"\nidle_timeout_seconds = 900\ncontext_tokens = 8192\n\
+             output_tokens = 1024\nmax_active_runs = 64\nreplay_thinking = true\n",
+        )
+        .unwrap();
+        let execution = linux_settings(previous.execution, DEFAULT_MODEL_ID, None);
+        let ExecutionSettings::ManagedLlamaCpp(managed) = &execution else {
+            panic!("expected managed Linux")
+        };
+        assert_eq!(
+            (managed.context_tokens, managed.output_tokens),
+            (8_192, 1_024)
+        );
+        let notice = capacity_notice(&execution).unwrap();
+        for expected in [
+            "8,192",
+            "32,768",
+            "`quip settings edit`",
+            "`context_tokens = 8192`",
+            "`quip setup --linux-candidate`",
+        ] {
+            assert!(notice.contains(expected), "{notice}");
+        }
+
+        // A file without a context value never chose one and uses the current default.
+        let unchosen = Settings::from_toml(
+            "schema_version = 1\nrevision = 3\n\n[execution]\nmode = \"managed_llama_cpp\"\n",
+        )
+        .unwrap();
+        let execution = linux_settings(unchosen.execution, DEFAULT_MODEL_ID, None);
+        let ExecutionSettings::ManagedLlamaCpp(managed) = &execution else {
+            panic!("expected managed Linux")
+        };
+        assert_eq!(managed.context_tokens, 32_768);
+        assert_eq!(capacity_notice(&execution), None);
+
+        for chosen in [4_096, 16_384, 65_536] {
+            let execution = linux_settings(
+                ExecutionSettings::ManagedLlamaCpp(ManagedLlamaSettings {
+                    context_tokens: chosen,
+                    ..ManagedLlamaSettings::default()
+                }),
+                DEFAULT_MODEL_ID,
+                None,
+            );
+            let ExecutionSettings::ManagedLlamaCpp(managed) = &execution else {
+                panic!("expected managed Linux")
+            };
+            assert_eq!(managed.context_tokens, chosen);
+            assert_eq!(capacity_notice(&execution), None);
+        }
     }
 }
