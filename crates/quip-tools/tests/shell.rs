@@ -157,7 +157,8 @@ async fn capture_limit_stops_a_flooding_command_and_retains_its_prefix() {
     assert!(result.is_error);
     assert_eq!(result.structured_content["output_limit"], true);
     assert_eq!(result.structured_content["output_complete"], false);
-    assert_eq!(result.structured_content["outcome_unknown"], true);
+    // Quip stopped the whole group itself, so the outcome is known.
+    assert_eq!(result.structured_content["outcome_unknown"], false);
     assert_eq!(
         fixture
             .artifacts
@@ -181,9 +182,51 @@ async fn timeout_kills_descendants_even_after_leader_exit() {
     assert!(result.is_error);
     assert_eq!(result.structured_content["timed_out"], true);
     assert_eq!(result.structured_content["shell_exited_before_stop"], true);
-    assert_eq!(result.structured_content["outcome_unknown"], true);
-    assert!(text(&result).contains("timed out after 1 seconds"));
+    assert_eq!(result.structured_content["outcome_unknown"], false);
+    assert!(text(&result).contains(
+        "Command timed out after 1 seconds and was stopped with its process group. Changes it made before stopping remain; check them before re-running."
+    ));
     release_after_cleanup(&fixture).await;
+}
+
+#[tokio::test]
+async fn output_limit_with_verified_cleanup_is_known() {
+    let mut fixture = Fixture::new();
+    fixture.context.limits.max_inline_bytes = 128;
+    fixture.context.limits.max_artifact_bytes = 1024;
+    // A background descendant floods the pipe and outlives the leader's wait
+    // only if the group stop misses it.
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        fixture.call(
+            "bash",
+            json!({"command":"/bin/sh -c 'printf \"%s\\n\" \"$$\" > child.pid; while :; do printf abcdefgh01234567; done' & wait"}),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(result.is_error);
+    assert_eq!(result.structured_content["output_limit"], true);
+    assert_eq!(result.structured_content["cleanup_failed"], false);
+    assert_eq!(result.structured_content["outcome_unknown"], false);
+    assert!(text(&result).contains(
+        "Command reached its output capture limit and was stopped with its process group"
+    ));
+    let process = fixture.observer.processes.lock().unwrap()[0].clone();
+    assert_reaped(process.pid);
+    let child = fs::read_to_string(fixture.root.path().join("child.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while descendant_can_run(child, process.process_group.unwrap()) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the flooding descendant must be stopped");
 }
 
 async fn release_after_cleanup(fixture: &Fixture) {

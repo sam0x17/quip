@@ -457,29 +457,33 @@ pub(super) async fn execute_gated(
         let _ = process.child.kill();
     }
     let drain_deadline = Instant::now() + DRAIN_TIMEOUT;
+    // Pipes that stay open past the drain deadline mean a process outside
+    // the stopped group may still hold them.
+    let mut drained = true;
     while stdout_open || stderr_open {
         tokio::select! {
-            _ = sleep_until(drain_deadline) => { output_complete = false; break; }
+            _ = sleep_until(drain_deadline) => { drained = false; break; }
             read = drain_one(&mut stdout, &mut stdout_chunk), if stdout_open => {
                 match read {
                     Ok(0) => stdout_open = false,
                     Ok(length) => {
-                        if capture.push(&stdout_chunk[..length]).is_err() { output_complete = false; break; }
+                        if capture.push(&stdout_chunk[..length]).is_err() { drained = false; break; }
                     }
-                    Err(_) => { output_complete = false; stdout_open = false; }
+                    Err(_) => { drained = false; stdout_open = false; }
                 }
             }
             read = drain_one(&mut stderr, &mut stderr_chunk), if stderr_open => {
                 match read {
                     Ok(0) => stderr_open = false,
                     Ok(length) => {
-                        if capture.push(&stderr_chunk[..length]).is_err() { output_complete = false; break; }
+                        if capture.push(&stderr_chunk[..length]).is_err() { drained = false; break; }
                     }
-                    Err(_) => { output_complete = false; stderr_open = false; }
+                    Err(_) => { drained = false; stderr_open = false; }
                 }
             }
         }
     }
+    output_complete &= drained;
     let status = process
         .reap()
         .map_err(|_| ToolError::Uncertain("could not reap the shell process".into()))?;
@@ -487,11 +491,20 @@ pub(super) async fn execute_gated(
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
     output_complete &= !capture.is_limited() && stop != Stop::CaptureFailed;
-    let uncertain = stop != Stop::Finished
-        || cleanup_failed
-        || !output_complete
-        || background_interrupted
-        || group_inspection_failed;
+    // Quip chose to stop a command at its timeout or output limit. Forced
+    // cleanup succeeds only after two equal snapshots show the leader exited
+    // and no member runnable; with the pipes closed too, nothing of the command
+    // can still act, so the result is a known failure. A snapshot that failed
+    // while signaling only means unseen members were killed with the rest,
+    // which a deliberate stop intends.
+    let verified_stop =
+        matches!(stop, Stop::TimedOut | Stop::OutputLimit) && !cleanup_failed && drained;
+    let uncertain = !verified_stop
+        && (stop != Stop::Finished
+            || cleanup_failed
+            || !output_complete
+            || background_interrupted
+            || group_inspection_failed);
     let metadata = json!({
         "exit_code": exit_code,
         "wall_time_seconds": started.elapsed().as_secs_f64(),
@@ -507,7 +520,10 @@ pub(super) async fn execute_gated(
         "shell_exited_before_stop": shell_exited,
     });
     let mut result = capture
-        .finish(metadata, !status.success() || uncertain)
+        .finish(
+            metadata,
+            !status.success() || uncertain || stop != Stop::Finished,
+        )
         .map_err(|_| {
             ToolError::Uncertain(
                 "shell finished but its captured output could not be stored".into(),
@@ -516,7 +532,9 @@ pub(super) async fn execute_gated(
     let note = match stop {
         Stop::Finished => None,
         Stop::Cancelled => Some("Command cancelled; partial external effects may require reconciliation.".to_owned()),
+        Stop::TimedOut if verified_stop => Some(format!("Command timed out after {} seconds and was stopped with its process group. Changes it made before stopping remain; check them before re-running.", timeout.as_secs_f64())),
         Stop::TimedOut => Some(format!("Command timed out after {} seconds; partial external effects may require reconciliation.", timeout.as_secs_f64())),
+        Stop::OutputLimit if verified_stop => Some("Command reached its output capture limit and was stopped with its process group; captured bytes are available. Changes it made before stopping remain; check them before re-running.".to_owned()),
         Stop::OutputLimit => Some("Command stopped at its output capture limit; captured bytes are available, and external effects may require reconciliation.".to_owned()),
         Stop::BindFailed => Some("The spawned process identity could not be recorded; its group was stopped before releasing the command.".to_owned()),
         Stop::CaptureFailed => Some("Shell output capture failed; external effects require reconciliation.".to_owned()),
@@ -530,7 +548,7 @@ pub(super) async fn execute_gated(
     if background_interrupted {
         result.content.push(ContentBlock::text("Background work remained after the shell exited. Its owned process group was stopped; inspect partial effects before continuing."));
     }
-    if group_inspection_failed {
+    if group_inspection_failed && !verified_stop {
         result.content.push(ContentBlock::text("The shell exited, but remaining process-group activity could not be verified. Inspect the recorded process identity before continuing."));
     }
     if !output_complete && stop != Stop::OutputLimit {

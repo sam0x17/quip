@@ -971,6 +971,14 @@ needed.` An agent coordination call with a receipt gets its committed result.
 One without a receipt settles as `Not applied: Quip stopped before this call
 committed. Repeat it if it is still needed.` Neither blocks the chat.
 
+A `bash` call that Quip stops at its timeout or output limit is a failed
+result, not an unknown effect, once its whole process group is verified
+stopped and its output pipes are closed. The model reads the result, which
+says that changes made before the stop remain, and the turn continues. A user
+abort, a capture failure, and a stop whose cleanup cannot be verified still
+leave the call `outcome_unknown`. A `!` shell command stopped the same way
+reports that it did not finish normally.
+
 ### Session and run inspection
 
 `session new --cwd /absolute/project/path` creates a session and captures the

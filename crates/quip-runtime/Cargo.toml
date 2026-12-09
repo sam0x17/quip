@@ -46,3 +46,10 @@ sysctl = { version = "0.7.1", optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true
+
+# Runs a real shell, whose helpers re-execute this binary, so it has no harness.
+[[test]]
+name = "bash_timeout"
+path = "tests/bash_timeout.rs"
+harness = false
+required-features = ["server"]
