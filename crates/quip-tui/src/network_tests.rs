@@ -58,6 +58,7 @@ fn worker(paths: RuntimePaths) -> Worker {
         summary: None,
         shell: None,
         viewing_older: false,
+        staged_import: None,
     }
 }
 

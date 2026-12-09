@@ -411,6 +411,150 @@ In the tree, use Ctrl-T for the no-tools view, Ctrl-U for user messages, and
 Ctrl-L for labeled entries. Shift-L edits a label and Ctrl-X copies the selected
 entry's text through the terminal clipboard.
 
+### Export and import chats
+
+```sh
+quip session export CHAT_ID                       # quip-session-CHAT_ID.html here
+quip session export CHAT_ID chat.jsonl            # every branch, re-importable
+quip session export CHAT_ID backup --format jsonl
+quip session import chat.jsonl --cwd /absolute/project/path
+quip --export path/to/session.jsonl [page.html]   # no daemon needed
+```
+
+Inside a chat, `/export [path]` and `/import <path>` do the same. As in Pi, a
+destination ending in `.jsonl` writes JSONL and any other name writes HTML.
+Without a path, `/export` writes `quip-session-CHAT_ID.html` in the terminal's
+working directory. Quote a path that contains spaces. `/export`, `/import` and
+`quip --export` expand `~`, `~/...` and a `file://` URL as Pi does. A JSONL
+export creates missing directories; an HTML export does not. The CLI's
+`--format` overrides the extension. Ephemeral chats are not saved, so they
+cannot be exported, and `/import` is unavailable in them. Exported files are
+written atomically with mode 0600.
+
+`/import` follows Pi 1.8.0's prompts. It first asks "Replace current session
+with PATH?"; No, Escape or Ctrl+C prints `Import cancelled`. A missing file
+reports `Failed to import session: File not found: PATH` with the resolved
+path. If the file records a directory that does not exist on this machine,
+Quip asks "Session cwd does not exist: DIR" and offers Pi's "Fork into CWD (new
+session ID, original kept)" or Cancel. Pi also offers "Continue", which keeps
+the original session ID. Quip has no equivalent, because every import creates
+a new chat. The daemon holds the verified file while the prompt is open and
+discards it on Cancel. `quip session import` does not prompt.
+
+The HTML page is one file with no scripts or remote resources. Like Pi's
+export, it has a sidebar tree of every entry, drawn with Pi's connectors and
+indentation, with the active path marked, labels, and Pi's Default, No-tools,
+User, Labeled and All filters. Selecting an entry jumps to it. The transcript
+shows the active branch first, then every other branch as runs that each name
+the entry they continue from, so nothing in the chat is left out. Text is
+rendered as Markdown with headings, lists, tables, code blocks, links and
+images shown as their alt text. Raw HTML in Markdown is escaped, and links
+keep only the schemes Pi allows: http, https, mailto, tel, ftp and relative
+links. The first system prompt on a branch appears with its available tools
+and their parameters; later system entries show the sections and tools they
+change. Tool calls are collapsible and show their results. A result pairs with
+the latest earlier call that has the same ID and no result yet. A checkbox
+hides thinking, and images up to 8 MiB are embedded as data URIs. The header
+gives the chat's dates, directory, models, message and token counts, and how
+many entries are on the active branch. Quip escapes all recorded text, and the
+page's content security policy allows only inline styles and data images.
+Text attachments larger than 4 MiB show only their preview. `quip --export`
+reads a Quip JSONL export or a Pi v3 session file and writes
+`quip-session-FILE.html` by default. The page names the session ID recorded in
+the file, and the update time when the file records one. The command prints
+`Exported to: PATH` with the path as given, or `Error: MESSAGE` and exits with
+status 1, like Pi.
+
+The JSONL export is version 1 of Quip's native envelope. One record per line:
+
+- `quip_session`: format version, producer, export time, the source chat's ID,
+  name, directory, timestamps and active branch, and the count of each record
+  type.
+- `branch`: every branch with its head.
+- `node`: every entry in its original order, with its branch, parent, time and
+  payload. Labels, context edits and compaction checkpoints are entries too.
+- `pi_revision`, `pi_entry`, `pi_branch`: reviewed Pi import provenance for an
+  imported chat, including its read-only state and the original Pi JSONL bytes.
+- `blob` followed by `blob_chunk` records: each referenced attachment, in
+  base64 chunks, checked against its SHA-256.
+- `end`: the SHA-256 of every preceding byte.
+
+The export leaves out runs, tool invocations, the full output of `!` commands,
+goals, agents, mail cursors, queued input, model preferences and the captured
+environment. It never includes environment variable values, credentials or auth
+files. Messages and tool results are exported as recorded, so a secret that
+was typed into the chat or printed by a tool is in the file.
+
+Importing never runs anything. Each import creates a new chat with new chat,
+branch and entry IDs. Quip derives each new ID from the new chat ID and the
+original ID, so parents, labels, context edits, compaction boundaries, branch
+summaries and Pi mappings stay consistent. The chat uses the `--cwd`
+directory, or else the recorded directory if it exists on this machine, or
+else the current directory. It binds a new environment snapshot captured from
+the importing client. The chat opens as idle history. It runs only after you
+send a new message, and branches that were read-only before export stay
+read-only.
+
+The daemon first inspects the whole file without writing anything. It checks
+the structure, order, counts, every reference between records, attachment
+digests and the trailing checksum. A file that fails inspection never reaches
+the journal. The import then repeats every check while it writes, inside one
+transaction, and refuses bytes that differ from the inspected file. A damaged,
+truncated or edited file therefore creates no chat. Quip records the SHA-256
+of each imported file. Importing the same bytes again returns the first chat
+without rebinding it. Change the file and you get a separate chat.
+
+The checksum detects accidental damage, such as a truncated download or a
+corrupted copy. It is not a signature: anyone who edits a file can recompute
+it. Quip validates the content as untrusted input, but it cannot tell whether
+the recorded history is what really happened. Once you continue an imported
+chat, its history becomes model context, including system prompt records and
+tool results. Import only files you would trust as your own history.
+
+`/import` and `quip session import` also accept a Pi v3 session file up to
+64 MiB. Quip converts it with the reviewed Pi importer, keeps the original
+bytes, and records the source as `pi-file:SHA256`. As with Quip exports, the
+same bytes return the same chat and a changed file creates another. Use
+[`quip migration`](#import-qwen-pi-chats) to follow one Pi session across
+revisions as branches of one chat. Such a chat exports with every revision
+and imports again as one chat. Other Pi session versions are rejected.
+Quip does not convert native chats to Pi's format, and Pi cannot read Quip's
+envelope.
+
+A native export can be up to 512 MiB, 1,000,000 entries, 1,000,000 branches
+and 100,000 attachments. Each line can be up to 1 MiB plus 64 KiB of envelope.
+Readers and writers handle one record at a time. They keep attachment digests
+and the IDs of entries and branches in memory, about 40 bytes per entry, so
+references can be checked. The HTML renderer keeps about 21 bytes per entry
+for the tree. A Pi file is read whole, which is why its limit is smaller. Files move
+between client and daemon in 1 MiB chunks. The daemon stages them in a private
+`transfers` directory under its state directory. It deletes each staged file
+when the transfer ends and removes leftovers when it starts. The first native
+import of a file that passes inspection advances the journal to schema 10,
+which adds the import ledger. The schema change commits on its own, after the
+usual pre-migration backup of the journal, so an import that fails later does
+not repeat the backup. Exporting does not change the schema.
+
+Two unfinished drafts preceded this design. One staged transfers through the
+daemon, and the other defined a streaming archive codec. Quip uses a single
+envelope with a trailing digest, staged on the daemon and checked by the store
+in one transaction. A Pi chat stays in Pi's own format inside that envelope.
+
+Current limits:
+
+- A native import runs on the journal worker, so other chats wait while a large
+  file is checked and written.
+- Attachments from a rejected import can remain in the content-addressed blob
+  store without a reference.
+- A daemon from before this change does not understand transfer requests.
+  Restart the daemon after updating.
+- A Pi file is committed before its environment is bound. If binding fails,
+  the chat stays unbound; run `quip migration bind-session` while the daemon is
+  stopped.
+- The HTML page has no syntax highlighting and no search, which need
+  scripts. Its tree filters hide entries but keep the full tree's indentation,
+  and its sidebar opens with a toggle on narrow screens.
+
 ### Persistent goals
 
 Use `quip session list` to find the chat ID, then set an objective and any
