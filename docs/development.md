@@ -367,7 +367,15 @@ The first import advances the destination journal to schema 2 and saves a
 verified private schema 1 backup for an existing journal. Service rollback
 restores the prior registration and keeps the journal, including committed
 imports. Setup saves imported chats as idle history. Use a Quip executable
-that supports schema 2 to open the imported journal after rollback.
+that supports the journal's current schema to open it after rollback.
+
+To retry a read-only import after updating Quip, stop the daemon and run
+`quip migration reconvert-session SESSION_ID`. Quip reads the saved JSONL
+from its blob store, so the original file can be gone. A successful
+reconversion writes a new import revision under the same session ID and
+advances the journal to schema 9. Both revisions can export the original
+bytes. If the chat has no environment yet, run `bind-session` as shown above
+with the current session metadata revision before restarting the daemon.
 
 ### Chat history
 
