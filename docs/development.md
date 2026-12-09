@@ -365,7 +365,7 @@ The environment remains in the destination's private snapshot store. Record
 the current session metadata revision when rebinding an existing import. An
 imported branch with compatibility findings is available for inspection.
 
-Importing the same digest again returns the original receipt. To add a
+Importing the same digest again returns its latest recorded conversion. To add a
 different digest for an existing source identity, pass its latest import
 revision as `--expected-revision`. New revisions add branches. Quip preserves
 the current branch and its native edits. Use `quip migration branches
