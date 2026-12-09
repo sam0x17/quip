@@ -1,0 +1,258 @@
+//! The header Q, extruded from its terminal glyphs and turned about its vertical axis.
+
+use ratatui::{
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+};
+use std::{array, f32::consts::TAU, sync::LazyLock};
+
+pub(super) const FRAME_COUNT: usize = 48;
+// Front views of assets/quip-icon.svg. The middle run is the blue tail.
+const FACE: [[&str; 3]; 5] = [
+    ["  ⣠⣤⣤⣤⣤⣄⡀", "", ""],
+    [" ⣾⣿⠋⠉⠉⠙⢿⣿⡄", "", ""],
+    [" ⣿⣿  ", "⢤⣤⣌", "⠻⡇"],
+    [" ⠻⢿⣷⣶⣶⣿", "⣿⣷⡀", ""],
+    ["   ⠉⠉⠉⠉", "⠉⠛⠛⠂", ""],
+];
+const COMPACT_FACE: [[&str; 3]; 2] = [[" ▟▀▀▙", "", ""], [" ▜▄▄", "▚▖", ""]];
+
+#[derive(Clone, Copy)]
+enum Cells {
+    Braille,
+    Quadrants,
+}
+
+const QUADRANTS: [char; 16] = [
+    ' ', '▘', '▝', '▀', '▖', '▌', '▞', '▛', '▗', '▚', '▐', '▜', '▄', '▙', '▟', '█',
+];
+
+impl Cells {
+    fn masks(self) -> &'static [[u8; 2]] {
+        match self {
+            Self::Braille => &[[1, 8], [2, 16], [4, 32], [64, 128]],
+            Self::Quadrants => &[[1, 2], [4, 8]],
+        }
+    }
+
+    fn dots(self, glyph: char) -> u8 {
+        match self {
+            Self::Braille => (glyph as u32 - 0x2800) as u8,
+            Self::Quadrants => QUADRANTS.iter().position(|&ch| ch == glyph).unwrap() as u8,
+        }
+    }
+
+    fn glyph(self, dots: u8) -> char {
+        match self {
+            Self::Braille => char::from_u32(0x2800 + u32::from(dots)).unwrap(),
+            Self::Quadrants => QUADRANTS[usize::from(dots)],
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ink {
+    Empty,
+    Violet,
+    Blue,
+    VioletWall,
+    BlueWall,
+    VioletRim,
+    BlueRim,
+}
+
+type Frame<const R: usize> = [Vec<(Ink, String)>; R];
+
+// The axes bisect the visible dots, which occupy x=2..21 and x=2..11.
+static FRAMES: LazyLock<[Frame<5>; FRAME_COUNT]> =
+    LazyLock::new(|| prepare::<26, 20, 5>(FACE, Cells::Braille, 11.5, 2.5));
+static COMPACT_FRAMES: LazyLock<[Frame<2>; FRAME_COUNT]> =
+    LazyLock::new(|| prepare::<14, 4, 2>(COMPACT_FACE, Cells::Quadrants, 6.5, 1.5));
+
+fn prepare<const W: usize, const H: usize, const R: usize>(
+    front: [[&str; 3]; R],
+    cells: Cells,
+    axis: f32,
+    half_depth: f32,
+) -> [Frame<R>; FRAME_COUNT] {
+    let mut face = [[Ink::Empty; W]; H];
+    let masks = cells.masks();
+    for (row, runs) in front.into_iter().enumerate() {
+        let glyphs = runs
+            .into_iter()
+            .zip([Ink::Violet, Ink::Blue, Ink::Violet])
+            .flat_map(|(text, ink)| text.chars().map(move |ch| (ch, ink)));
+        for (column, (glyph, ink)) in glyphs.enumerate().filter(|(_, (ch, _))| *ch != ' ') {
+            let dots = cells.dots(glyph);
+            for (dy, masks_y) in masks.iter().enumerate() {
+                for (dx, &mask) in masks_y.iter().enumerate() {
+                    if dots & mask != 0 {
+                        face[masks.len() * row + dy][2 * column + dx] = ink;
+                    }
+                }
+            }
+        }
+    }
+    array::from_fn(|step| {
+        let angle = TAU * step as f32 / FRAME_COUNT as f32;
+        let image = project(&face, angle, axis, half_depth);
+        array::from_fn(|row| {
+            let mut runs: Vec<(Ink, String)> = Vec::new();
+            for column in 0..W / 2 {
+                let (ink, glyph) = encode_cell(&image, column, row, cells);
+                if let Some((last, text)) = runs.last_mut()
+                    && *last == ink
+                {
+                    text.push(glyph);
+                } else {
+                    runs.push((ink, glyph.to_string()));
+                }
+            }
+            runs
+        })
+    })
+}
+
+fn project<const W: usize, const H: usize>(
+    face: &[[Ink; W]; H],
+    angle: f32,
+    axis: f32,
+    half_depth: f32,
+) -> [[Ink; W]; H] {
+    let (sin, cos) = angle.sin_cos();
+    let near_z = half_depth.copysign(cos);
+    let screen_x = |x: f32, z: f32| axis + (x - axis) * cos + z * sin;
+    let mut image = [[Ink::Empty; W]; H];
+
+    for (strip, output) in face.iter().zip(&mut image) {
+        // Paint the farthest columns first so the near wall can cover the
+        // opposite lip of the counter as the ring turns edge-on.
+        for index in 0..W {
+            let x = if sin >= 0.0 { W - 1 - index } else { index };
+            let material = strip[x];
+            if material == Ink::Empty {
+                continue;
+            }
+            let left = x as f32;
+            let right = left + 1.0;
+            let (edge, neighbor) = if sin >= 0.0 {
+                (left, x.checked_sub(1).and_then(|i| strip.get(i)))
+            } else {
+                (right, strip.get(x + 1))
+            };
+            if neighbor.is_none_or(|&ink| ink == Ink::Empty) {
+                let (wall, rim) = if material == Ink::Blue {
+                    (Ink::BlueWall, Ink::BlueRim)
+                } else {
+                    (Ink::VioletWall, Ink::VioletRim)
+                };
+                let a = screen_x(edge, -half_depth);
+                let b = screen_x(edge, half_depth);
+                paint(output, a, b, wall);
+                let lit_edge = a.min(b);
+                paint(output, lit_edge, lit_edge + (b - a).abs() * 0.2, rim);
+            }
+            paint(
+                output,
+                screen_x(left, near_z),
+                screen_x(right, near_z),
+                material,
+            );
+        }
+    }
+    image
+}
+
+fn paint(row: &mut [Ink], a: f32, b: f32, ink: Ink) {
+    let start = (a.min(b).round() as usize).min(row.len());
+    let end = (a.max(b).round() as usize).min(row.len());
+    row[start..end].fill(ink);
+}
+
+fn encode_cell<const W: usize, const H: usize>(
+    image: &[[Ink; W]; H],
+    x: usize,
+    y: usize,
+    cells: Cells,
+) -> (Ink, char) {
+    let mut dots = 0;
+    let mut counts = [0_u8; 7];
+    let masks = cells.masks();
+    for (dy, masks_y) in masks.iter().enumerate() {
+        for (dx, &mask) in masks_y.iter().enumerate() {
+            let ink = image[masks.len() * y + dy][2 * x + dx];
+            if ink != Ink::Empty {
+                dots |= mask;
+                counts[ink as usize] += 1;
+            }
+        }
+    }
+    if dots == 0 {
+        return (Ink::Empty, ' ');
+    }
+    // There is one foreground per cell. Vote on material before lighting so
+    // the join between two violet surfaces cannot turn the tail blue early.
+    let violet = [Ink::VioletWall, Ink::VioletRim, Ink::Violet];
+    let blue = [Ink::BlueWall, Ink::BlueRim, Ink::Blue];
+    let weight = |inks: &[Ink; 3]| inks.iter().map(|&ink| counts[ink as usize]).sum::<u8>();
+    let material = if weight(&blue) > weight(&violet) {
+        blue
+    } else {
+        violet
+    };
+    let ink = material
+        .into_iter()
+        .max_by_key(|&ink| counts[ink as usize])
+        .unwrap();
+    (ink, cells.glyph(dots))
+}
+
+fn wall(style: Style) -> Style {
+    let style = style.remove_modifier(Modifier::BOLD);
+    if let Some(Color::Rgb(r, g, b)) = style.fg {
+        let shade = |v: u8| (u16::from(v) * 3 / 4) as u8;
+        style.fg(Color::Rgb(shade(r), shade(g), shade(b)))
+    } else {
+        style.add_modifier(Modifier::DIM)
+    }
+}
+
+fn rim(style: Style) -> Style {
+    if let Some(Color::Rgb(r, g, b)) = style.fg {
+        let light = |v: u8| v + (255 - v) / 8;
+        style.fg(Color::Rgb(light(r), light(g), light(b)))
+    } else {
+        style
+    }
+}
+
+pub(super) fn render_frame(step: usize, violet: Style, blue: Style) -> [Line<'static>; 5] {
+    styled(&FRAMES[step % FRAME_COUNT], violet, blue)
+}
+
+pub(super) fn render_compact_frame(step: usize, violet: Style, blue: Style) -> [Line<'static>; 2] {
+    styled(&COMPACT_FRAMES[step % FRAME_COUNT], violet, blue)
+}
+
+fn styled<const R: usize>(
+    frame: &'static Frame<R>,
+    violet: Style,
+    blue: Style,
+) -> [Line<'static>; R] {
+    let styles = [
+        Style::new(),
+        violet,
+        blue,
+        wall(violet),
+        wall(blue),
+        rim(violet),
+        rim(blue),
+    ];
+    array::from_fn(|row| {
+        Line::from_iter(
+            frame[row]
+                .iter()
+                .map(|(ink, text)| Span::styled(text.as_str(), styles[*ink as usize])),
+        )
+    })
+}
