@@ -109,6 +109,10 @@ pub(crate) async fn run(
     loop {
         tokio::select! {
             _ = interrupts.recv() => break,
+            _ = app.input.wait_for_close_hint() => {
+                app.input.close_hint_until = None;
+                dirty = true;
+            }
             _ = expiry.tick(), if app.screen == Screen::Picker && !app.pending && !app.switching && app.rows.iter().any(|row| row.ephemeral) => {
                 let _ = actions.try_send(Action::CheckEphemeral);
             }
@@ -454,8 +458,9 @@ impl App {
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => (self.key(key, actions), true),
             Event::Paste(text) => {
+                let had_hint = self.input.close_hint_until.take().is_some();
                 if self.restoring_inputs {
-                    return (false, false);
+                    return (false, had_hint);
                 }
                 if let Some(editor) = &mut self.rename_dialog {
                     if !self.pending {
@@ -1420,10 +1425,42 @@ mod tests {
         app.editor.set_text("discard draft").unwrap();
         let (tx, mut rx) = mpsc::channel(2);
         let ctrl_c = key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let hint = "Press Ctrl+C again to close";
+        app.status = "Current task status".into();
         assert!(!app.key(ctrl_c, &tx));
         assert!(app.editor.is_empty());
+        assert!(
+            app.inline_document(100, 32)
+                .iter()
+                .any(|line| line.to_string() == hint)
+        );
+        assert_eq!(app.status, "Current task status");
         assert!(app.key(ctrl_c, &tx));
+        assert!(
+            app.exit_document(100, 32)
+                .iter()
+                .all(|line| line.to_string() != hint)
+        );
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn typing_or_pasting_dismisses_the_close_hint() {
+        for event in [
+            Event::Key(key(KeyCode::Char('λ'), KeyModifiers::NONE)),
+            Event::Paste("λ".into()),
+        ] {
+            let mut app = attached();
+            let (tx, mut rx) = mpsc::channel(2);
+            let ctrl_c = key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+            assert!(!app.key(ctrl_c, &tx));
+            assert!(app.input.close_hint_until.is_some());
+            assert_eq!(app.event(event, &tx), (false, true));
+            assert!(app.input.close_hint_until.is_none());
+            assert_eq!(app.editor.text(), "λ");
+            assert!(!app.key(ctrl_c, &tx));
+            assert!(rx.try_recv().is_err());
+        }
     }
 
     #[test]

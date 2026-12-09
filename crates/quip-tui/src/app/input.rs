@@ -12,8 +12,25 @@ const DOUBLE_INTERRUPT: Duration = Duration::from_millis(500);
 pub(super) struct Input {
     pub(super) menu: Menu,
     pub(super) edit_external: bool,
-    last_clear: Option<Instant>,
+    pub(super) close_hint_until: Option<Instant>,
     jump_forward: Option<bool>,
+}
+
+impl Input {
+    fn press_ctrl_c(&mut self, now: Instant) -> bool {
+        if self.close_hint_until.take().is_some_and(|end| now < end) {
+            return true;
+        }
+        self.close_hint_until = Some(now + DOUBLE_INTERRUPT);
+        false
+    }
+
+    pub(super) async fn wait_for_close_hint(&self) {
+        match self.close_hint_until {
+            Some(end) => tokio::time::sleep_until(end.into()).await,
+            None => std::future::pending().await,
+        }
+    }
 }
 
 impl App {
@@ -33,6 +50,10 @@ impl App {
         let shift = modifiers.contains(KeyModifiers::SHIFT);
         let other =
             modifiers.intersects(KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META);
+        let ctrl_c = control && !alt && !other && key.code == KeyCode::Char('c');
+        if !ctrl_c {
+            self.input.close_hint_until = None;
+        }
         if other {
             return false;
         }
@@ -55,22 +76,13 @@ impl App {
             return false;
         }
         if let Some(editor) = &mut self.rename_dialog {
-            let interrupt = control && !alt && key.code == KeyCode::Char('c');
-            if interrupt {
-                let now = Instant::now();
-                if self
-                    .input
-                    .last_clear
-                    .replace(now)
-                    .is_some_and(|last| now.duration_since(last) < DOUBLE_INTERRUPT)
-                {
-                    return true;
-                }
+            if ctrl_c && self.input.press_ctrl_c(Instant::now()) {
+                return true;
             }
             if self.pending {
                 return false;
             }
-            if key.code == KeyCode::Esc || interrupt {
+            if key.code == KeyCode::Esc || ctrl_c {
                 self.rename_dialog = None;
                 self.status.clear();
             } else if dialog_key(editor, key, true) {
@@ -99,16 +111,10 @@ impl App {
             return false;
         }
         if self.tree.is_some() && (!self.branch_summary_working() || key.code == KeyCode::Esc) {
-            if control && !alt && key.code == KeyCode::Char('c') {
-                let now = Instant::now();
-                if self
-                    .input
-                    .last_clear
-                    .is_some_and(|last| now.duration_since(last) < DOUBLE_INTERRUPT)
-                {
+            if ctrl_c {
+                if self.input.press_ctrl_c(Instant::now()) {
                     return true;
                 }
-                self.input.last_clear = Some(now);
                 self.tree_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), actions);
             } else {
                 self.tree_key(key, actions);
@@ -124,16 +130,10 @@ impl App {
             }
             return false;
         }
-        if control && !alt && key.code == KeyCode::Char('c') {
-            let now = Instant::now();
-            if self
-                .input
-                .last_clear
-                .is_some_and(|last| now.duration_since(last) < DOUBLE_INTERRUPT)
-            {
+        if ctrl_c {
+            if self.input.press_ctrl_c(Instant::now()) {
                 return true;
             }
-            self.input.last_clear = Some(now);
             self.input.menu.close();
             self.editor.clear();
             return false;
@@ -335,4 +335,22 @@ pub(super) fn dialog_key(
         _ => {}
     }
     false
+}
+
+#[cfg(test)]
+mod close_hint_tests {
+    use super::*;
+
+    #[test]
+    fn second_press_must_precede_the_displayed_deadline() {
+        let now = Instant::now();
+        let mut input = Input::default();
+        assert!(!input.press_ctrl_c(now));
+        let end = now + DOUBLE_INTERRUPT;
+        assert_eq!(input.close_hint_until, Some(end));
+        assert!(!input.press_ctrl_c(end));
+        assert_eq!(input.close_hint_until, Some(end + DOUBLE_INTERRUPT));
+        assert!(input.press_ctrl_c(end + DOUBLE_INTERRUPT - Duration::from_millis(1)));
+        assert!(input.close_hint_until.is_none());
+    }
 }
