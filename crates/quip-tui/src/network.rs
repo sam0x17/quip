@@ -32,6 +32,7 @@ pub(crate) enum Action {
         after: Option<NodeId>,
     },
     CopyLastAssistant(SessionId),
+    SessionStats(SessionId),
     CopyTreeEntry {
         session_id: SessionId,
         node_id: NodeId,
@@ -121,6 +122,10 @@ pub(crate) enum Update {
     },
     Session(Session),
     Renamed(Session),
+    SessionStats {
+        session_id: SessionId,
+        stats: SessionStats,
+    },
     Branch(Branch),
     Run(Option<Run>),
     Preview(TurnPreview),
@@ -450,6 +455,17 @@ impl Worker {
                     return Err(TuiError::Message("unexpected session tree response".into()));
                 };
                 self.emit(Update::TreePage { page, after }).await;
+            }
+            Action::SessionStats(session_id) => {
+                let ServerResult::SessionStats(stats) = self
+                    .ask(ClientAction::GetSessionStats { session_id })
+                    .await?
+                else {
+                    return Err(TuiError::Message(
+                        "unexpected session statistics response".into(),
+                    ));
+                };
+                self.emit(Update::SessionStats { session_id, stats }).await;
             }
             Action::CopyLastAssistant(session_id) => {
                 let branch = self.session(session_id).await?.active_branch;

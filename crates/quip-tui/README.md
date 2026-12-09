@@ -33,6 +33,8 @@ initial layout.
 Commands include `/goal`, `/rename`, `/new`, `/resume [session]`, `/pause`,
 `/run-resume`, `/session`, `/older`, `/latest`, `/help`, and `/quit`. `/resume`
 without an ID opens a searchable picker; selecting a paused chat leaves it paused.
+`/session` shows message and tool counts across all branches, recorded token usage,
+and the share of prompt tokens served from cache.
 Use `/run-resume` for a paused turn and `/goal resume` for a paused goal. Normal
 prompts wait for the current turn to finish. Steering and follow-up queues remain
 part of the later interface milestone.

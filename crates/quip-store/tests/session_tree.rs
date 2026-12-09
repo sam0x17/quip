@@ -753,3 +753,86 @@ fn tree_label_cas_replay_and_clear_use_the_latest_label() {
     assert_eq!(cleared.label, None);
     assert_eq!(cleared.label_timestamp, None);
 }
+
+#[test]
+fn stats_count_every_native_branch_once_and_keep_cache_inside_prompt_volume() {
+    let mut store = Store::in_memory().unwrap();
+    let blobs = quip_store::BlobStore::in_memory();
+    let unrelated = new_session(&mut store);
+    append(&mut store, &unrelated, message(Role::User, "separate chat"));
+    let session = new_session(&mut store);
+    assert_eq!(
+        store.session_stats(session.id, &blobs).unwrap(),
+        SessionStats::default()
+    );
+    assert!(matches!(
+        store.session_stats(SessionId::new(), &blobs),
+        Err(StoreError::NotFound { .. })
+    ));
+
+    let question = append(&mut store, &session, message(Role::User, "abandoned"));
+    let mut assistant = Message::text(Role::Assistant, "opening files");
+    for call in ["a", "b"] {
+        assistant.content.push(ContentBlock::ToolCall {
+            call_id: call.into(),
+            name: "read".into(),
+            arguments: serde_json::json!({}),
+        });
+    }
+    assistant.usage = Some(TokenUsage {
+        input: 100,
+        output: 8,
+        cache_read: 50,
+        cache_write: 20,
+    });
+    append(&mut store, &session, NodePayload::Message(assistant));
+    append(&mut store, &session, message(Role::Tool, "file"));
+    let branch = store.get_branch(session.active_branch).unwrap();
+    let CommandResult::Session(alternate) = execute(
+        &mut store,
+        Command::NavigateTree {
+            session_id: session.id,
+            expected_revision: session.metadata_revision,
+            expected_context_revision: branch.context_revision,
+            node_id: question,
+            branch_id: BranchId::new(),
+        },
+    ) else {
+        panic!("expected alternate branch")
+    };
+    for _ in 0..105 {
+        append(&mut store, &alternate, message(Role::User, "other path"));
+    }
+    let revision = store
+        .get_branch(alternate.active_branch)
+        .unwrap()
+        .context_revision;
+    append(
+        &mut store,
+        &alternate,
+        NodePayload::Compaction {
+            summary: "checkpoint".into(),
+            first_kept: None,
+            source_revision: revision,
+            system_checkpoint: SystemPatch::default(),
+        },
+    );
+    let stats = store.session_stats(session.id, &blobs).unwrap();
+    assert_eq!(
+        stats,
+        SessionStats {
+            total_messages: 108,
+            user_messages: 106,
+            assistant_messages: 1,
+            tool_calls: 2,
+            tool_results: 1,
+            usage: TokenUsage {
+                input: 100,
+                output: 8,
+                cache_read: 50,
+                cache_write: 20
+            },
+            cost_usd: 0.0,
+        }
+    );
+}
