@@ -1,0 +1,234 @@
+//! `/delete` and the resume picker's Ctrl+D share one rule: deletion archives
+//! a chat, and only an unmodified `y` confirms. Every other key cancels.
+
+use super::{Action, App};
+use crate::{palette::role, transcript::safe_text};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use quip_types::{RunState, Session};
+use ratatui::text::{Line, Span};
+use tokio::sync::mpsc;
+
+pub(super) const WORKING: &str =
+    "This chat is still working. Press Esc to stop it, then delete it.";
+pub(super) const SHELL_RUNNING: &str = "A shell command in this chat is still running. Wait for it or press Esc to stop it, then delete the chat.";
+pub(super) const SUMMARIZING: &str =
+    "This chat is still summarizing. Wait for it or press Esc to stop it, then delete it.";
+pub(super) const DELEGATED: &str = "This is a delegated agent chat. Delete its root chat instead.";
+/// The picker cannot stop work (Esc leaves it), so its refusals say where to go.
+pub(super) const PICKER_WORKING: &str =
+    "This chat is still working. Open it and stop the work, then delete it.";
+pub(super) const DELEGATED_WORKING: &str = "A delegated agent in this chat is still working. Wait for it or stop it, then delete the chat.";
+pub(super) const CANCELLED: &str = "Delete cancelled.";
+const ACTIVE: &str = "Cannot delete the currently active session";
+
+/// The chat's name for confirmations and notices.
+pub(super) fn chat_label(session: &Session) -> String {
+    let name = safe_text(session.name.trim());
+    if name.is_empty() {
+        "Untitled chat".into()
+    } else {
+        name
+    }
+}
+
+/// Only `y` or `Y` with no modifier other than Shift confirms.
+fn confirms(key: &KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Char('y' | 'Y'))
+        && key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
+}
+
+impl App {
+    pub(super) fn open_delete_dialog(&mut self, argument: &str) -> bool {
+        if !argument.is_empty() {
+            self.status =
+                "Usage: /delete (deletes the current chat after a y/N confirmation)".into();
+            return false;
+        }
+        let Some(session) = self.session.clone() else {
+            self.status = "Open a chat before deleting it.".into();
+            return false;
+        };
+        let refusal = if self.is_working() {
+            Some(WORKING)
+        } else if self.running_shell().is_some() {
+            Some(SHELL_RUNNING)
+        } else if self.compaction.is_some() || self.branch_summary_working() {
+            Some(SUMMARIZING)
+        } else if session.parent_id.is_some() {
+            Some(DELEGATED)
+        } else {
+            None
+        };
+        if let Some(message) = refusal {
+            self.status = message.into();
+            return false;
+        }
+        self.input.menu.close();
+        self.status.clear();
+        self.delete_dialog = Some(session);
+        true
+    }
+
+    pub(super) fn cancel_delete(&mut self) {
+        self.delete_dialog = None;
+        self.picker_delete = None;
+        self.status = CANCELLED.into();
+    }
+
+    /// Keys while the `/delete` dialog is open. Returns true to detach.
+    pub(super) fn delete_dialog_key(
+        &mut self,
+        key: KeyEvent,
+        ctrl_c: bool,
+        actions: &mpsc::Sender<Action>,
+    ) -> bool {
+        if ctrl_c && self.input.press_ctrl_c(std::time::Instant::now()) {
+            return true;
+        }
+        if self.pending {
+            return false;
+        }
+        if !confirms(&key) {
+            self.cancel_delete();
+            return false;
+        }
+        let Some(target) = self.delete_dialog.clone() else {
+            return false;
+        };
+        // Confirm the chat pinned when the dialog opened, at its current revision.
+        let Some(session) = self
+            .session
+            .clone()
+            .filter(|session| session.id == target.id)
+        else {
+            self.delete_dialog = None;
+            self.status = "The attached chat changed, so nothing was deleted.".into();
+            return false;
+        };
+        let ephemeral = self.ephemeral;
+        if self.send(actions, Action::Delete { session, ephemeral }) {
+            self.pending = true;
+            self.status = "Deleting chat…".into();
+        } else {
+            self.delete_dialog = None;
+        }
+        false
+    }
+
+    /// Ctrl+D (or Ctrl+Backspace with an empty query) on a picker row.
+    pub(super) fn start_picker_delete(&mut self) {
+        let Some(row) = self.filtered_rows().get(self.selected).copied() else {
+            return;
+        };
+        let session = row.session.clone();
+        let ephemeral = row.ephemeral;
+        let current = self
+            .session
+            .as_ref()
+            .is_some_and(|current| current.id == session.id || current.root_id == session.id);
+        let working = row.shell == Some(quip_types::SessionShellActivity::Running)
+            || row
+                .run
+                .as_ref()
+                .is_some_and(|run| matches!(run.state, RunState::Running | RunState::Waiting));
+        self.status = if current {
+            ACTIVE.into()
+        } else if session.parent_id.is_some() {
+            DELEGATED.into()
+        } else if working {
+            PICKER_WORKING.into()
+        } else if row.coordination.active_descendants > 0 {
+            DELEGATED_WORKING.into()
+        } else {
+            self.picker_delete = Some((session, ephemeral));
+            String::new()
+        };
+    }
+
+    pub(super) fn picker_delete_key(&mut self, key: KeyEvent, actions: &mpsc::Sender<Action>) {
+        let Some((session, ephemeral)) = self.picker_delete.clone() else {
+            return;
+        };
+        if !confirms(&key) {
+            self.cancel_delete();
+            return;
+        }
+        if self.send(actions, Action::Delete { session, ephemeral }) {
+            self.pending = true;
+            self.status = "Deleting chat…".into();
+        } else {
+            self.picker_delete = None;
+        }
+    }
+
+    /// An ephemeral chat lives only in the daemon's memory: deleting it
+    /// discards it, so its dialog must not promise a restore.
+    pub(super) fn delete_dialog_lines(
+        &self,
+        target: &Session,
+        ephemeral: bool,
+    ) -> Vec<Line<'static>> {
+        let muted = role("muted");
+        let consequences = if ephemeral {
+            [
+                " This ephemeral chat exists only in memory.".to_owned(),
+                " Deleting discards it now; it cannot be restored.".to_owned(),
+            ]
+        } else {
+            [
+                " Deleting archives the chat and cancels any paused work.".to_owned(),
+                format!(
+                    " Restore it later with quip session unarchive {}",
+                    target.id
+                ),
+            ]
+        };
+        let mut lines = vec![
+            Line::from(vec![
+                Span::raw(" "),
+                Span::styled("Delete this chat?", role("error")),
+            ]),
+            Line::raw(""),
+            Line::from(vec![
+                Span::styled(" Name  ", muted),
+                Span::raw(chat_label(target)),
+            ]),
+            Line::from(vec![
+                Span::styled(" ID    ", muted),
+                Span::raw(target.id.to_string()),
+            ]),
+            Line::raw(""),
+        ];
+        lines.extend(
+            consequences
+                .into_iter()
+                .map(|text| Line::styled(text, muted)),
+        );
+        lines.extend([
+            Line::raw(""),
+            Line::from(vec![
+                Span::raw(" "),
+                Span::styled("y", role("error")),
+                Span::raw(" delete  "),
+                Span::styled("n, enter, esc", muted),
+                Span::raw(" cancel (default)"),
+            ]),
+        ]);
+        lines
+    }
+
+    /// The picker's one-line confirmation for the row awaiting deletion.
+    pub(super) fn picker_delete_hint(session: &Session, ephemeral: bool) -> String {
+        let label = chat_label(session);
+        if ephemeral {
+            format!(
+                "Discard ephemeral chat {label}? It cannot be restored. y delete · any other key cancels"
+            )
+        } else {
+            format!("Delete chat {label}? y delete · any other key cancels")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

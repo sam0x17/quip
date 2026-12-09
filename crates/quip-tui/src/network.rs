@@ -86,6 +86,12 @@ pub(crate) enum Action {
         session: Session,
         name: String,
     },
+    /// Archive a chat. A picker row that is not the attached chat is
+    /// archived over a fresh connection bound to that row.
+    Delete {
+        session: Session,
+        ephemeral: bool,
+    },
     Goal {
         session_id: SessionId,
         action: goal::Action,
@@ -134,6 +140,7 @@ pub(crate) enum Update {
     },
     Session(Session),
     Renamed(Session),
+    Deleted(Session),
     SessionStats {
         session_id: SessionId,
         stats: SessionStats,
@@ -219,6 +226,10 @@ enum After {
     },
     Rename {
         session_id: SessionId,
+        ephemeral: bool,
+    },
+    Delete {
+        session: Box<Session>,
         ephemeral: bool,
     },
     QueueInput {
@@ -412,6 +423,22 @@ struct Worker {
     summary: Option<tree::SummaryJob>,
     shell: Option<shell::Job>,
     viewing_older: bool,
+}
+
+/// Queue-full and similar replies ask for the same command ID again; they
+/// say nothing about whether the chat can be deleted.
+fn transient_busy(error: &ProtocolError) -> bool {
+    error.code == ErrorCode::Busy && error.message.contains("retry the same command ID")
+}
+
+/// The daemon's sentence without its error code or store category prefix.
+fn refusal(error: &ProtocolError) -> String {
+    let message = error.message.trim();
+    ["busy: ", "conflict: ", "invalid operation: "]
+        .iter()
+        .find_map(|prefix| message.strip_prefix(prefix))
+        .unwrap_or(message)
+        .to_owned()
 }
 
 async fn connect(paths: &RuntimePaths) -> Result<Client, TuiError> {
@@ -924,6 +951,21 @@ impl Worker {
                 });
                 self.finish_pending().await?;
             }
+            Action::Delete { session, ephemeral } => {
+                self.pending = Some(Pending {
+                    action: ClientAction::Execute(Box::new(CommandRequest::new(
+                        Command::ArchiveSession {
+                            session_id: session.id,
+                            expected_revision: session.metadata_revision,
+                        },
+                    ))),
+                    after: After::Delete {
+                        session: Box::new(session),
+                        ephemeral,
+                    },
+                });
+                self.finish_pending().await?;
+            }
             Action::Goal {
                 session_id,
                 action,
@@ -998,17 +1040,27 @@ impl Worker {
     }
 
     async fn send_pending(&mut self, pending: &Pending) -> Result<ServerResult, TuiError> {
-        if let After::Rename {
-            session_id,
-            ephemeral,
-        } = pending.after
+        let row = match &pending.after {
+            After::Rename {
+                session_id,
+                ephemeral,
+            } => Some((*session_id, *ephemeral, true)),
+            // A durable chat needs no binding, so a retried delete can replay
+            // its receipt even after the chat stopped accepting bindings.
+            After::Delete { session, ephemeral } => Some((session.id, *ephemeral, *ephemeral)),
+            _ => None,
+        };
+        if let Some((session_id, ephemeral, bind)) = row
             && self
                 .attached
                 .as_ref()
                 .is_none_or(|current| current.id != session_id)
         {
-            // A picker rename targets its row while the chat socket stays attached.
+            // A picker rename or delete targets its row while the chat socket stays attached.
             let mut client = connect(&self.paths).await?;
+            if !bind {
+                return exchange(&mut client, pending.action.clone()).await;
+            }
             let bound = exchange(&mut client, ClientAction::BindSession { session_id }).await?;
             if !matches!(bound, ServerResult::BoundSession { session, ephemeral: actual } if session.id == session_id && actual == ephemeral)
             {
@@ -1043,8 +1095,29 @@ impl Worker {
                             uncertain: false,
                             ..
                         }
-                    ) =>
+                    )
+                    || (matches!(pending.after, After::Delete { .. })
+                        && !transient_busy(&error)) =>
             {
+                if let After::Delete { session, .. } = pending.after {
+                    // An ephemeral chat refuses rebinding once deleted, so a
+                    // retry after a lost receipt learns the outcome this way.
+                    if error.code == ErrorCode::NotFound
+                        && error.message.starts_with("This chat was deleted.")
+                    {
+                        let mut session = *session;
+                        session.archived = true;
+                        return self.deleted(session).await;
+                    }
+                    // An archive refusal is final: show the daemon's advice
+                    // without codes. Transient queue replies retry below.
+                    self.emit(Update::Error {
+                        message: refusal(&error),
+                        draft: None,
+                    })
+                    .await;
+                    return Ok(());
+                }
                 let draft = pending.rejected_draft();
                 self.error(error.into(), draft).await;
                 return Ok(());
@@ -1056,11 +1129,16 @@ impl Worker {
                 {
                     *uncertain = true;
                 }
+                let status = match (&pending.after, &error) {
+                    (After::Delete { .. }, TuiError::Runtime(RuntimeError::Remote(error)))
+                        if transient_busy(error) =>
+                    {
+                        "The daemon is busy; retrying the delete…".to_owned()
+                    }
+                    _ => format!("{error}. Command receipt pending; reconnecting."),
+                };
                 self.pending = Some(pending);
-                self.emit(Update::Status(format!(
-                    "{error}. Command receipt pending; reconnecting."
-                )))
-                .await;
+                self.emit(Update::Status(status)).await;
                 return Ok(());
             }
         };
@@ -1154,6 +1232,19 @@ impl Worker {
                 self.emit(Update::Renamed(session)).await;
                 self.emit(Update::Accepted).await;
             }
+            (
+                After::Delete {
+                    session: target, ..
+                },
+                CommandResult::Session(session),
+            ) => {
+                if session.id != target.id || !session.archived {
+                    return Err(TuiError::Message(
+                        "daemon returned the wrong deleted chat".into(),
+                    ));
+                }
+                self.deleted(session).await?;
+            }
             (After::Tree { mutation, draft }, CommandResult::Session(session)) => {
                 self.deferred_tree = Some((session.id, mutation, draft));
                 self.attach(session.id).await?;
@@ -1245,14 +1336,16 @@ impl Worker {
                 self.client = None;
                 return Err(TuiError::Message("unexpected session binding".into()));
             }
-            Err(
-                error @ TuiError::Runtime(RuntimeError::Remote(ProtocolError {
-                    code: ErrorCode::NotFound,
-                    ..
-                })),
-            ) => {
+            Err(TuiError::Runtime(RuntimeError::Remote(error)))
+                if error.code == ErrorCode::NotFound =>
+            {
                 self.pending_attach = None;
-                return Err(error);
+                // A deleted chat's refusal is advice for the user, not a code.
+                return Err(if error.message.starts_with("This chat was deleted.") {
+                    TuiError::Message(error.message)
+                } else {
+                    error.into()
+                });
             }
             Err(error) => return Err(error),
         };
@@ -1351,6 +1444,71 @@ impl Worker {
         Ok(())
     }
 
+    /// Report a delete. Only leaving the attached chat reloads the picker; a
+    /// picker row delete keeps the open picker's query, scope, and selection.
+    async fn deleted(&mut self, session: Session) -> Result<(), TuiError> {
+        let attached = self
+            .attached
+            .as_ref()
+            .is_some_and(|current| current.id == session.id || current.root_id == session.id);
+        if attached {
+            self.forget_attached();
+        }
+        self.emit(Update::Deleted(session)).await;
+        if attached {
+            self.picker().await
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Drop every per-chat cache after the attached chat was deleted. An
+    /// ephemeral chat also releases its private connection scope.
+    fn forget_attached(&mut self) {
+        let Some(session) = self.attached.take() else {
+            return;
+        };
+        let id = session.id;
+        self.branch = None;
+        self.run = None;
+        self.goal_card = None;
+        self.agent_card = None;
+        self.goal_refresh = None;
+        self.chat_model_state = None;
+        self.preview = None;
+        self.input_queue = None;
+        self.shell = None;
+        self.viewing_older = false;
+        if self.pending_attach == Some(id) {
+            self.pending_attach = None;
+        }
+        if self
+            .deferred_prompt
+            .as_ref()
+            .is_some_and(|(owner, _)| *owner == id)
+        {
+            self.deferred_prompt = None;
+        }
+        if self
+            .launch_prefix
+            .as_ref()
+            .is_some_and(|(owner, _)| *owner == id)
+        {
+            self.launch_prefix = None;
+        }
+        if self
+            .deferred_tree
+            .as_ref()
+            .is_some_and(|(owner, ..)| *owner == id)
+        {
+            self.deferred_tree = None;
+        }
+        if self.private_scope == Some(id) {
+            self.private_scope = None;
+            self.client = None;
+        }
+    }
+
     async fn refresh(&mut self) -> Result<(), TuiError> {
         if let Some(id) = self.pending_attach {
             return self.attach(id).await;
@@ -1359,6 +1517,12 @@ impl Worker {
             return Ok(());
         };
         let session = self.session(session.id).await?;
+        if session.archived {
+            // Another client deleted this chat; leave it like a local delete.
+            self.forget_attached();
+            self.emit(Update::Session(session)).await;
+            return self.picker().await;
+        }
         if self
             .attached
             .as_ref()

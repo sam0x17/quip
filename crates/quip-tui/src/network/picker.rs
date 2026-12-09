@@ -103,7 +103,10 @@ pub(super) async fn list_ephemeral(
     client: &mut quip_runtime::Client,
 ) -> Result<Vec<Session>, TuiError> {
     match exchange(client, ClientAction::ListEphemeral).await? {
-        ServerResult::Sessions(sessions) => Ok(sessions),
+        ServerResult::Sessions(mut sessions) => {
+            sessions.retain(|session| !session.archived);
+            Ok(sessions)
+        }
         _ => Err(TuiError::Message(
             "unexpected ephemeral sessions response".into(),
         )),

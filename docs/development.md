@@ -469,9 +469,38 @@ returns the text to the draft for review before submission.
 You can also supply the name inline with `/rename NAME`. Use `/copy` to copy
 the last assistant reply on the active branch, including its full stored text.
 
+`/delete` opens a confirmation that names the current chat and its ID. The
+default is No: only `y` or `Y` deletes. Enter, `n`, Esc, a single Ctrl-C, a
+paste, and any other key cancel. Ctrl-C twice still detaches. In the resume
+picker, Ctrl-D (or Ctrl-Backspace with an empty search) asks the same question
+for the selected row. The picker refuses the attached chat, delegated agent
+rows, and rows that are still working. A picker delete removes the row and
+keeps the search text, scope, and nearest selection. After `/delete`, Quip
+returns to the picker and shows `Deleted chat NAME.` If another client deletes
+the attached chat, Quip returns to the picker too.
+
+Deleting a durable chat is archival and reversible; Quip never purges one. An
+ephemeral chat is the exception: it exists only in the daemon's memory, so
+deleting it discards it and nothing can restore it. Its dialog says so instead
+of showing a restore command. The daemon archives the root chat together with
+its delegated agent chats. It refuses while any of them is running or waiting
+for inference, runs a `!` shell command, or compacts or summarizes a branch.
+Paused, blocked, and interrupted runs are cancelled in the same transaction:
+the run epoch advances and started tools become `outcome_unknown`, so they are
+never replayed. Unfinished agents and goals are cancelled and journaled. An
+archived chat leaves the picker and `quip session list`, rejects new commands,
+and cannot be attached until it is restored. Restoring brings back the chats
+but not the cancelled work.
+
+```sh
+quip session list --archived      # Deleted root chats, most recent first
+quip session archive CHAT_ID      # Same as /delete; add --json for the receipt
+quip session unarchive CHAT_ID    # Restore the chat and its agent chats
+```
+
 `/hotkeys` and `/help` show the keyboard shortcuts in the transcript.
 Available commands also include `/settings`, `/goal`, `/tree`,
-`/fork`, `/clone`, `/new`,
+`/fork`, `/clone`, `/new`, `/delete`,
 `/resume [ID]`, `/pause`, `/run-resume`, `/session`, `/older`, `/latest`, and
 `/quit`. `/run-resume` retries an unfinished turn after its blockers are resolved.
 During an active turn, Enter submits a steering message after the current

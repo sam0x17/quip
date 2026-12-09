@@ -58,6 +58,10 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
     ("quit", "Quit Quip"),
     ("rename", "Rename the current chat"),
     (
+        "delete",
+        "Delete (archive) the current chat after a y/N confirmation",
+    ),
+    (
         "qwen-settings",
         "Shared Qwen model, memory, browser, prompt, and skill settings",
     ),
@@ -489,7 +493,7 @@ mod tests {
                 "  tree           Navigate session tree (switch branches)",
                 "  thinking       <level> — Set thinking level",
                 "  scoped-models  Enable/disable models for Ctrl+P cycling",
-                "  (1/29)",
+                "  (1/30)",
             ]
         );
         menu.move_selection(false, false);

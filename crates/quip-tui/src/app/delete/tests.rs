@@ -1,0 +1,635 @@
+use super::super::tests::{attached, key, running};
+use super::*;
+use crate::network::{PickerRow, Update};
+use crossterm::event::Event;
+use quip_types::*;
+use ratatui::{Terminal, backend::TestBackend};
+
+fn screen(app: &mut App, width: u16, height: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let buffer = terminal.backend().buffer();
+    (0..height)
+        .map(|y| {
+            (0..width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn open(app: &mut App, actions: &mpsc::Sender<Action>) {
+    app.editor.set_text("/delete").unwrap();
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), actions);
+    assert!(app.delete_dialog.is_some(), "{}", app.status);
+}
+
+fn row(session: Session) -> PickerRow {
+    PickerRow {
+        ephemeral: false,
+        shell: None,
+        session,
+        run: None,
+        goal: None,
+        first_prompt: Some("first prompt".into()),
+        message_count: 1,
+        coordination: Default::default(),
+    }
+}
+
+fn other_chat(app: &App, name: &str) -> Session {
+    let id = SessionId::new();
+    Session {
+        id,
+        root_id: id,
+        name: name.into(),
+        ..app.session.clone().unwrap()
+    }
+}
+
+#[test]
+fn delete_dialog_names_the_chat_and_defaults_to_no() {
+    let mut app = attached();
+    let (tx, mut rx) = mpsc::channel(4);
+    open(&mut app, &tx);
+    assert!(app.editor.is_empty());
+    let id = app.session.as_ref().unwrap().id;
+    let text = screen(&mut app, 100, 30);
+    assert!(text.contains("Delete this chat?"), "{text}");
+    assert!(text.contains("Name  A chat"), "{text}");
+    assert!(text.contains(&format!("ID    {id}")), "{text}");
+    assert!(
+        text.contains("y delete  n, enter, esc cancel (default)"),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("quip session unarchive {id}")),
+        "{text}"
+    );
+    assert!(!text.contains("cannot be restored"), "{text}");
+    app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+
+    let cancels = [
+        key(KeyCode::Enter, KeyModifiers::NONE),
+        key(KeyCode::Char('n'), KeyModifiers::NONE),
+        key(KeyCode::Char('N'), KeyModifiers::SHIFT),
+        key(KeyCode::Esc, KeyModifiers::NONE),
+        key(KeyCode::Char('x'), KeyModifiers::NONE),
+        key(KeyCode::Char(' '), KeyModifiers::NONE),
+        key(KeyCode::Char('y'), KeyModifiers::CONTROL),
+        key(KeyCode::Char('y'), KeyModifiers::ALT),
+        key(
+            KeyCode::Char('Y'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ),
+    ];
+    for cancel in cancels {
+        open(&mut app, &tx);
+        assert!(!app.key(cancel, &tx));
+        assert!(app.delete_dialog.is_none(), "{cancel:?} kept the dialog");
+        assert_eq!(app.status, "Delete cancelled.");
+        assert!(app.editor.is_empty(), "{cancel:?} reached the editor");
+        assert!(rx.try_recv().is_err(), "{cancel:?} deleted the chat");
+        assert!(app.session.is_some());
+    }
+}
+
+#[test]
+fn an_ephemeral_dialog_says_the_chat_cannot_be_restored() {
+    let mut app = attached();
+    app.ephemeral = true;
+    let (tx, mut rx) = mpsc::channel(4);
+    open(&mut app, &tx);
+    let text = screen(&mut app, 100, 30);
+    assert!(text.contains("Delete this chat?"), "{text}");
+    assert!(
+        text.contains("This ephemeral chat exists only in memory."),
+        "{text}"
+    );
+    assert!(
+        text.contains("Deleting discards it now; it cannot be restored."),
+        "{text}"
+    );
+    assert!(!text.contains("unarchive"), "{text}");
+    assert!(!text.contains("archives the chat"), "{text}");
+    app.key(key(KeyCode::Char('y'), KeyModifiers::NONE), &tx);
+    let Action::Delete { ephemeral, .. } = rx.try_recv().unwrap() else {
+        panic!("expected a delete request");
+    };
+    assert!(ephemeral);
+}
+
+#[test]
+fn only_an_unmodified_or_shifted_y_deletes_the_pinned_chat() {
+    for confirm in [
+        key(KeyCode::Char('y'), KeyModifiers::NONE),
+        key(KeyCode::Char('Y'), KeyModifiers::SHIFT),
+        key(KeyCode::Char('Y'), KeyModifiers::NONE),
+    ] {
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(4);
+        open(&mut app, &tx);
+        // A rename from another client updates the revision, not the target.
+        let mut renamed = app.session.clone().unwrap();
+        renamed.metadata_revision = 4;
+        app.update(Update::Session(renamed.clone()));
+        assert!(!app.key(confirm, &tx));
+        let Action::Delete { session, ephemeral } = rx.try_recv().unwrap() else {
+            panic!("expected a delete request");
+        };
+        assert_eq!(session.id, renamed.id);
+        assert_eq!(session.metadata_revision, 4);
+        assert!(!ephemeral);
+        assert!(app.pending);
+        assert_eq!(app.status, "Deleting chat…");
+        // While the receipt is pending, keys neither cancel nor resend.
+        app.key(key(KeyCode::Char('y'), KeyModifiers::NONE), &tx);
+        app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+        assert!(app.delete_dialog.is_some());
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
+fn delete_dialog_verifies_the_pinned_chat_and_reports_a_full_queue() {
+    let mut app = attached();
+    let (tx, mut rx) = mpsc::channel(1);
+    open(&mut app, &tx);
+    let other = other_chat(&app, "other");
+    app.session = Some(other);
+    app.key(key(KeyCode::Char('y'), KeyModifiers::NONE), &tx);
+    assert!(app.delete_dialog.is_none());
+    assert_eq!(
+        app.status,
+        "The attached chat changed, so nothing was deleted."
+    );
+    assert!(rx.try_recv().is_err());
+
+    let mut app = attached();
+    open(&mut app, &tx);
+    tx.try_send(Action::Latest).unwrap();
+    app.key(key(KeyCode::Char('y'), KeyModifiers::NONE), &tx);
+    assert!(app.delete_dialog.is_none());
+    assert!(!app.pending);
+    assert_eq!(app.status, "Client queue is busy; try again shortly.");
+    assert!(matches!(rx.try_recv().unwrap(), Action::Latest));
+}
+
+#[test]
+fn ctrl_c_cancels_once_and_detaches_twice() {
+    let mut app = attached();
+    let (tx, mut rx) = mpsc::channel(4);
+    let interrupt = key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    open(&mut app, &tx);
+    assert!(!app.key(interrupt, &tx));
+    assert!(app.delete_dialog.is_none());
+    assert_eq!(app.status, "Delete cancelled.");
+    assert!(app.key(interrupt, &tx));
+
+    let mut app = attached();
+    open(&mut app, &tx);
+    app.key(key(KeyCode::Char('y'), KeyModifiers::NONE), &tx);
+    assert!(matches!(rx.try_recv().unwrap(), Action::Delete { .. }));
+    // A pending delete still honors the double interrupt.
+    assert!(!app.key(interrupt, &tx));
+    assert!(app.delete_dialog.is_some());
+    assert!(app.key(interrupt, &tx));
+}
+
+#[test]
+fn paste_and_drop_cancel_the_dialog_without_touching_the_editor() {
+    let mut app = attached();
+    let (tx, mut rx) = mpsc::channel(4);
+    for text in ["y", "/tmp/dropped file.png"] {
+        open(&mut app, &tx);
+        app.event(Event::Paste(text.into()), &tx);
+        assert!(app.delete_dialog.is_none());
+        assert_eq!(app.status, "Delete cancelled.");
+        assert!(app.editor.is_empty());
+        assert!(app.attachments.paste.is_none());
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
+fn delete_refuses_arguments_missing_chats_and_owned_work() {
+    let (tx, mut rx) = mpsc::channel(4);
+    let mut app = attached();
+    app.command("/delete foo", &tx);
+    assert!(app.delete_dialog.is_none());
+    assert_eq!(
+        app.status,
+        "Usage: /delete (deletes the current chat after a y/N confirmation)"
+    );
+    assert_eq!(app.editor.text(), "");
+
+    let mut app = App::default();
+    app.command("/delete", &tx);
+    assert!(app.delete_dialog.is_none());
+    assert_eq!(app.status, "Open a chat before deleting it.");
+
+    let mut app = attached();
+    app.run = Some(running(&app));
+    app.command("/delete", &tx);
+    assert_eq!(app.status, WORKING);
+    assert!(app.delete_dialog.is_none());
+
+    let mut app = attached();
+    let session = app.session.clone().unwrap();
+    app.shells.push(UserShellRecord {
+        request: UserShellRequest {
+            id: CommandId::new(),
+            session_id: session.id,
+            branch_id: session.active_branch,
+            command: "sleep 10".into(),
+            exclude_from_context: false,
+        },
+        status: UserShellStatus::Running,
+        output: String::new(),
+        truncated: false,
+        artifact: None,
+    });
+    app.command("/delete", &tx);
+    assert_eq!(app.status, SHELL_RUNNING);
+
+    let mut app = attached();
+    app.session.as_mut().unwrap().parent_id = Some(SessionId::new());
+    app.command("/delete", &tx);
+    assert_eq!(app.status, DELEGATED);
+    assert!(app.delete_dialog.is_none());
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn errors_attachments_and_other_actions_close_the_dialog() {
+    let (tx, mut rx) = mpsc::channel(4);
+    let mut app = attached();
+    open(&mut app, &tx);
+    app.key(key(KeyCode::Char('y'), KeyModifiers::NONE), &tx);
+    assert!(matches!(rx.try_recv().unwrap(), Action::Delete { .. }));
+    app.update(Update::Error {
+        message: "This chat is still working. Press Esc to stop it, then delete it.".into(),
+        draft: None,
+    });
+    assert!(app.delete_dialog.is_none());
+    assert!(!app.pending);
+    assert!(app.session.is_some());
+    assert_eq!(app.status, WORKING);
+
+    open(&mut app, &tx);
+    let session = app.session.clone().unwrap();
+    let branch = app.branch.clone().unwrap();
+    app.update(Update::Attached {
+        ephemeral: false,
+        session: Box::new(session),
+        branch,
+        nodes: Vec::new(),
+        run: None,
+    });
+    assert!(app.delete_dialog.is_none());
+
+    open(&mut app, &tx);
+    assert!(app.send(&tx, Action::Picker));
+    assert!(app.delete_dialog.is_none());
+    assert!(matches!(rx.try_recv().unwrap(), Action::Picker));
+}
+
+#[test]
+fn a_deleted_chat_leaves_no_state_and_its_notice_survives_the_picker() {
+    let (tx, mut rx) = mpsc::channel(4);
+    let mut app = attached();
+    let session = app.session.clone().unwrap();
+    let other = other_chat(&app, "other");
+    app.drafts.insert(session.id, "old draft".into());
+    app.drafts.insert(other.id, "kept draft".into());
+    app.attachments.restore(
+        session.id,
+        vec![quip_runtime::prompt::Attachment::text(
+            "/tmp/a.txt".into(),
+            "a".into(),
+        )],
+    );
+    app.goal = Some(GoalCard {
+        objective: "goal".into(),
+        status: GoalStatusKind::Paused,
+    });
+    app.input_queue = Some((session.active_branch, Vec::new()));
+    app.editor.set_text("unsent words").unwrap();
+    app.rows = vec![row(session.clone()), row(other.clone())];
+    open(&mut app, &tx);
+    app.key(key(KeyCode::Char('y'), KeyModifiers::NONE), &tx);
+    assert!(matches!(rx.try_recv().unwrap(), Action::Delete { .. }));
+
+    let mut deleted = session.clone();
+    deleted.archived = true;
+    app.update(Update::Deleted(deleted));
+    assert!(app.session.is_none() && app.branch.is_none() && app.run.is_none());
+    assert!(app.goal.is_none() && app.agent.is_none() && app.input_queue.is_none());
+    assert!(app.delete_dialog.is_none() && app.rename_dialog.is_none());
+    assert!(!app.pending);
+    assert!(app.editor.is_empty());
+    assert!(!app.drafts.contains_key(&session.id));
+    assert_eq!(app.drafts[&other.id], "kept draft");
+    assert!(app.attachments.selected(session.id, "[a.txt]").is_empty());
+    assert_eq!(app.rows.len(), 1);
+    assert_eq!(app.status, "Deleted chat A chat.");
+
+    app.update(Update::Picker(vec![row(other.clone())]));
+    assert!(app.screen == super::super::Screen::Picker);
+    assert_eq!(app.status, "Deleted chat A chat.");
+    let text = screen(&mut app, 100, 30);
+    assert!(text.contains("Deleted chat A chat."), "{text}");
+    app.update(Update::Picker(vec![row(other)]));
+    assert!(app.status.starts_with("Search chats."));
+}
+
+#[test]
+fn another_client_deleting_the_chat_returns_to_the_picker() {
+    let mut app = attached();
+    let mut session = app.session.clone().unwrap();
+    session.archived = true;
+    session.metadata_revision += 1;
+    app.update(Update::Session(session));
+    assert!(app.session.is_none());
+    assert_eq!(app.status, "This chat was deleted in another client.");
+    app.update(Update::Picker(Vec::new()));
+    assert_eq!(app.status, "This chat was deleted in another client.");
+}
+
+#[test]
+fn picker_ctrl_d_confirms_with_y_and_cancels_on_any_other_key() {
+    let (tx, mut rx) = mpsc::channel(4);
+    let mut app = attached();
+    let current = app.session.clone().unwrap();
+    let other = other_chat(&app, "Old plans");
+    let mut child = other_chat(&app, "Child agent");
+    child.parent_id = Some(other.id);
+    child.root_id = other.id;
+    app.update(Update::Picker(vec![
+        row(current.clone()),
+        row(other.clone()),
+        row(child.clone()),
+    ]));
+    app.picker_all = true;
+    let select = |app: &mut App, id: SessionId| {
+        app.selected = app
+            .filtered_rows()
+            .iter()
+            .position(|row| row.session.id == id)
+            .unwrap();
+    };
+    let ctrl_d = key(KeyCode::Char('d'), KeyModifiers::CONTROL);
+
+    select(&mut app, current.id);
+    app.key(ctrl_d, &tx);
+    assert!(app.picker_delete.is_none());
+    assert_eq!(app.status, "Cannot delete the currently active session");
+
+    select(&mut app, child.id);
+    app.key(ctrl_d, &tx);
+    assert!(app.picker_delete.is_none());
+    assert_eq!(app.status, DELEGATED);
+
+    select(&mut app, other.id);
+    for cancel in [
+        key(KeyCode::Enter, KeyModifiers::NONE),
+        key(KeyCode::Esc, KeyModifiers::NONE),
+        key(KeyCode::Char('n'), KeyModifiers::NONE),
+        key(KeyCode::Down, KeyModifiers::NONE),
+        key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        key(KeyCode::Char('y'), KeyModifiers::CONTROL),
+    ] {
+        app.key(ctrl_d, &tx);
+        assert!(app.picker_delete.is_some());
+        let text = screen(&mut app, 100, 30);
+        assert!(
+            text.contains("Delete chat Old plans? y delete · any other key cancels"),
+            "{text}"
+        );
+        assert!(!app.key(cancel, &tx));
+        assert!(
+            app.picker_delete.is_none(),
+            "{cancel:?} kept the confirmation"
+        );
+        assert_eq!(app.status, "Delete cancelled.");
+        assert!(app.screen == super::super::Screen::Picker);
+        assert!(app.editor.is_empty());
+        assert!(rx.try_recv().is_err(), "{cancel:?} deleted the chat");
+    }
+    // Ctrl+Backspace starts the same confirmation while the query is empty.
+    app.key(key(KeyCode::Backspace, KeyModifiers::CONTROL), &tx);
+    assert!(app.picker_delete.is_some());
+    app.key(key(KeyCode::Char('y'), KeyModifiers::NONE), &tx);
+    let Action::Delete { session, ephemeral } = rx.try_recv().unwrap() else {
+        panic!("expected a delete request");
+    };
+    assert_eq!(session.id, other.id);
+    assert!(!ephemeral);
+    assert!(app.pending);
+
+    let mut deleted = other.clone();
+    deleted.archived = true;
+    app.update(Update::Deleted(deleted));
+    // The attached chat is untouched; the row and its delegated child leave.
+    assert_eq!(app.session.as_ref().map(|s| s.id), Some(current.id));
+    assert_eq!(app.rows.len(), 1);
+    assert_eq!(app.status, "Deleted chat Old plans.");
+    assert!(!app.pending);
+    // No picker reload follows a row delete, so nothing waits for one.
+    assert!(app.picker_notice.is_none());
+    app.update(Update::Picker(vec![row(current)]));
+    assert!(app.status.starts_with("Search chats."), "{}", app.status);
+}
+
+#[test]
+fn a_picker_delete_keeps_the_query_scope_and_nearest_selection() {
+    let (tx, mut rx) = mpsc::channel(4);
+    let mut app = attached();
+    let current = app.session.clone().unwrap();
+    let first = other_chat(&app, "plans one");
+    let second = other_chat(&app, "plans two");
+    let third = other_chat(&app, "plans three");
+    app.update(Update::Picker(vec![
+        row(current),
+        row(first.clone()),
+        row(second.clone()),
+        row(third.clone()),
+    ]));
+    app.picker_all = true;
+    app.editor.set_text("plans").unwrap();
+    let names = |app: &App| {
+        app.filtered_rows()
+            .iter()
+            .map(|row| row.session.name.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&app).len(), 3, "{:?}", names(&app));
+    app.selected = 1;
+    let target = app.filtered_rows()[1].session.clone();
+    app.key(key(KeyCode::Char('d'), KeyModifiers::CONTROL), &tx);
+    app.key(key(KeyCode::Char('y'), KeyModifiers::NONE), &tx);
+    assert!(
+        matches!(rx.try_recv().unwrap(), Action::Delete { session, .. } if session.id == target.id)
+    );
+    let mut deleted = target.clone();
+    deleted.archived = true;
+    app.update(Update::Deleted(deleted));
+
+    assert!(app.screen == super::super::Screen::Picker);
+    assert!(app.picker_all, "the scope reset");
+    assert_eq!(app.editor.text(), "plans");
+    let remaining = names(&app);
+    assert_eq!(remaining.len(), 2);
+    assert!(!remaining.contains(&target.name));
+    // The row after the deleted one moves up into the selection.
+    assert_eq!(app.selected, 1);
+
+    // Deleting the last match selects the new last row.
+    app.selected = 1;
+    let last = app.filtered_rows()[1].session.clone();
+    app.key(key(KeyCode::Char('d'), KeyModifiers::CONTROL), &tx);
+    app.key(key(KeyCode::Char('y'), KeyModifiers::NONE), &tx);
+    assert!(matches!(rx.try_recv().unwrap(), Action::Delete { .. }));
+    let mut deleted = last;
+    deleted.archived = true;
+    app.update(Update::Deleted(deleted));
+    assert_eq!(names(&app).len(), 1);
+    assert_eq!(app.selected, 0);
+    assert_eq!(app.editor.text(), "plans");
+}
+
+#[test]
+fn the_picker_names_the_work_that_blocks_a_delete() {
+    let (tx, mut rx) = mpsc::channel(4);
+    let mut app = attached();
+    let busy = other_chat(&app, "Busy");
+    let shell = other_chat(&app, "Shell");
+    let parent = other_chat(&app, "Parent");
+    let mut busy_row = row(busy.clone());
+    busy_row.run = Some(Run {
+        session_id: busy.id,
+        branch_id: busy.active_branch,
+        ..running(&app)
+    });
+    let mut shell_row = row(shell.clone());
+    shell_row.shell = Some(SessionShellActivity::Running);
+    let mut parent_row = row(parent.clone());
+    parent_row.coordination.active_descendants = 1;
+    app.update(Update::Picker(vec![busy_row, shell_row, parent_row]));
+    app.picker_all = true;
+    for (id, expected) in [
+        (busy.id, PICKER_WORKING),
+        (shell.id, PICKER_WORKING),
+        (parent.id, DELEGATED_WORKING),
+    ] {
+        app.selected = app
+            .filtered_rows()
+            .iter()
+            .position(|row| row.session.id == id)
+            .unwrap();
+        app.key(key(KeyCode::Char('d'), KeyModifiers::CONTROL), &tx);
+        assert!(app.picker_delete.is_none());
+        assert_eq!(app.status, expected);
+        assert!(!app.status.contains("Esc"), "{}", app.status);
+    }
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn an_ephemeral_picker_row_warns_that_it_cannot_be_restored() {
+    let (tx, mut rx) = mpsc::channel(4);
+    let mut app = attached();
+    let current = app.session.clone().unwrap();
+    let scratch = other_chat(&app, "Scratch");
+    let mut scratch_row = row(scratch.clone());
+    scratch_row.ephemeral = true;
+    app.update(Update::Picker(vec![row(current), scratch_row]));
+    app.picker_all = true;
+    app.selected = app
+        .filtered_rows()
+        .iter()
+        .position(|row| row.session.id == scratch.id)
+        .unwrap();
+    app.key(key(KeyCode::Char('d'), KeyModifiers::CONTROL), &tx);
+    let text = screen(&mut app, 120, 30);
+    assert!(
+        text.contains(
+            "Discard ephemeral chat Scratch? It cannot be restored. y delete · any other key cancels"
+        ),
+        "{text}"
+    );
+    app.key(key(KeyCode::Char('y'), KeyModifiers::NONE), &tx);
+    let Action::Delete { session, ephemeral } = rx.try_recv().unwrap() else {
+        panic!("expected a delete request");
+    };
+    assert_eq!(session.id, scratch.id);
+    assert!(ephemeral);
+}
+
+#[test]
+fn paste_and_drop_cancel_the_picker_confirmation_without_touching_the_query() {
+    let (tx, mut rx) = mpsc::channel(4);
+    let mut app = attached();
+    let current = app.session.clone().unwrap();
+    let other = other_chat(&app, "Old plans");
+    app.update(Update::Picker(vec![row(current), row(other.clone())]));
+    app.picker_all = true;
+    app.editor.set_text("old").unwrap();
+    app.selected = 0;
+    assert_eq!(app.filtered_rows()[0].session.id, other.id);
+    for text in ["y", "/tmp/dropped file.png"] {
+        app.key(key(KeyCode::Char('d'), KeyModifiers::CONTROL), &tx);
+        assert!(app.picker_delete.is_some());
+        app.event(Event::Paste(text.into()), &tx);
+        assert!(app.picker_delete.is_none(), "{text} kept the confirmation");
+        assert_eq!(app.status, "Delete cancelled.");
+        assert_eq!(app.editor.text(), "old");
+        assert!(app.attachments.paste.is_none());
+        assert!(app.screen == super::super::Screen::Picker);
+        assert!(rx.try_recv().is_err(), "{text} deleted the chat");
+    }
+}
+
+#[test]
+fn a_failed_picker_reload_or_attach_drops_the_delete_notice() {
+    let (tx, mut rx) = mpsc::channel(4);
+    let mut app = attached();
+    let session = app.session.clone().unwrap();
+    let branch = app.branch.clone().unwrap();
+    open(&mut app, &tx);
+    app.key(key(KeyCode::Char('y'), KeyModifiers::NONE), &tx);
+    assert!(matches!(rx.try_recv().unwrap(), Action::Delete { .. }));
+    let mut deleted = session.clone();
+    deleted.archived = true;
+    app.update(Update::Deleted(deleted));
+    assert!(app.picker_notice.is_some());
+    // The listing after the delete fails, so the notice must not wait for a
+    // later, unrelated picker.
+    app.update(Update::Error {
+        message: "daemon response timed out; reconnecting".into(),
+        draft: None,
+    });
+    assert!(app.picker_notice.is_none());
+    app.update(Update::Picker(Vec::new()));
+    assert!(app.status.starts_with("Search chats."), "{}", app.status);
+
+    let mut app = attached();
+    let mut deleted = app.session.clone().unwrap();
+    deleted.archived = true;
+    let other = other_chat(&app, "other");
+    app.update(Update::Deleted(deleted));
+    assert!(app.picker_notice.is_some());
+    app.update(Update::Attached {
+        ephemeral: false,
+        session: Box::new(other),
+        branch,
+        nodes: Vec::new(),
+        run: None,
+    });
+    assert!(app.picker_notice.is_none());
+    app.update(Update::Picker(Vec::new()));
+    assert!(app.status.starts_with("Search chats."), "{}", app.status);
+}
