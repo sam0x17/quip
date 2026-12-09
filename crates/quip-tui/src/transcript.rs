@@ -353,6 +353,8 @@ impl Transcript {
     fn render_notices(&self, rows: &mut Rows, width: u16, after: Option<NodeId>) {
         for notice in self.notices.iter().filter(|notice| notice.after == after) {
             rows.push(Line::raw(""));
+            // Pi draws these with `Text`, which wraps at word boundaries, so a
+            // URL or config key stays on one row when it fits.
             match &notice.content {
                 NoticeContent::Status(message) | NoticeContent::Text(message) => {
                     rows.padded(
@@ -360,11 +362,11 @@ impl Transcript {
                         width,
                         crate::palette::role("dim"),
                         Style::default(),
-                        false,
+                        true,
                     );
                 }
                 NoticeContent::Error(message) => {
-                    rows.padded(message, width, rows.theme.error, Style::default(), false);
+                    rows.padded(message, width, rows.theme.error, Style::default(), true);
                 }
                 NoticeContent::Panel(panel) => {
                     let style = rows.theme.custom;
@@ -1501,6 +1503,26 @@ mod tests {
         assert!(offsets.windows(2).all(|pair| pair[0] < pair[1]));
         transcript.clear_notices();
         assert!(!lines(&mut transcript, 80).contains("done"));
+    }
+
+    #[test]
+    fn notices_wrap_at_word_boundaries_like_pi_text() {
+        let mut transcript = Transcript::new();
+        let url = "https://github.com/sam0x17/quip/issues";
+        transcript.add_notice(format!("Report bugs and feature requests at {url}"), false);
+        transcript.add_notice("Set [execution.auth] to sign requests".into(), true);
+        transcript.add_error(format!("Error: Failed to export session: {url}"));
+        let text = lines(&mut transcript, 44);
+        let rows: Vec<&str> = text.lines().map(str::trim_end).collect();
+        for expected in [
+            " Report bugs and feature requests at",
+            &format!(" {url}"),
+            " Set [execution.auth] to sign requests",
+            " Error: Failed to export session:",
+        ] {
+            assert!(rows.contains(&expected), "{expected:?} in {text}");
+        }
+        assert_eq!(rows.iter().filter(|row| row.contains(url)).count(), 2);
     }
 
     #[test]
