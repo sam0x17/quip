@@ -114,6 +114,7 @@ impl App {
     /// The daemon verified the file, which names a directory missing here.
     pub(super) fn ask_import_directory(&mut self, recorded: String, fallback: String) {
         self.pending = false;
+        self.switching = false;
         self.status.clear();
         self.import_prompt = Some(Prompt::MissingDirectory {
             recorded,

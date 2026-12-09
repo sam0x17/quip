@@ -669,6 +669,9 @@ impl App {
                             self.status.clear();
                         }
                     }
+                } else if self.import_prompt.is_some() {
+                    // Pi's selector ignores pasted text. It must not reach the
+                    // editor hidden behind the question either.
                 } else if self.delete_dialog.is_some() || self.picker_delete.is_some() {
                     // Pasted or dropped text is never a confirmation, and it must
                     // not land in the editor behind the dialog.
@@ -1197,6 +1200,7 @@ impl App {
             Update::Status(status) => self.status = safe_text(&status),
             Update::Transferred(message) => {
                 self.pending = false;
+                self.switching = false;
                 self.status.clear();
                 self.transcript.add_notice(message, true);
             }
@@ -1415,9 +1419,15 @@ impl App {
     }
 
     fn send(&mut self, actions: &mpsc::Sender<Action>, action: Action) -> bool {
+        // An import attaches the chat it makes, so it saves the draft and
+        // holds typing like any other switch.
         let switching = matches!(
             action,
-            Action::New { .. } | Action::Attach(_) | Action::Picker
+            Action::New { .. }
+                | Action::Attach(_)
+                | Action::Picker
+                | Action::Import { .. }
+                | Action::CommitImport
         );
         if switching && self.screen == Screen::Chat && !self.save_draft() {
             return false;
@@ -3409,6 +3419,46 @@ mod tests {
         let shown = drawn_screen(&mut app, 80, 20);
         assert!(shown.contains("Session imported from: ~/saved.jsonl"));
         assert!(!shown.contains("unavailable in this build"));
+    }
+
+    #[test]
+    fn import_questions_ignore_pastes_and_an_import_holds_typing_until_it_attaches() {
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(4);
+        app.command("/import saved.jsonl", &tx);
+        assert!(app.import_prompt.is_some());
+        app.event(Event::Paste("PASTED-WHILE-PROMPT".into()), &tx);
+        app.event(Event::Paste("/tmp/dropped image.png".into()), &tx);
+        assert!(app.import_prompt.is_some());
+        assert!(app.attachments.paste.is_none());
+        app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+        assert!(app.editor.is_empty(), "{}", app.editor.text());
+
+        app.command("/import saved.jsonl", &tx);
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(matches!(rx.try_recv(), Ok(Action::Import { .. })));
+        assert!(app.switching);
+        app.key(key(KeyCode::Char('z'), KeyModifiers::NONE), &tx);
+        app.event(Event::Paste("late".into()), &tx);
+        assert!(app.editor.is_empty(), "{}", app.editor.text());
+
+        // A missing directory asks first; the editor is usable again meanwhile.
+        app.update(Update::ImportDirectoryMissing {
+            recorded: "/gone".into(),
+            fallback: "/here".into(),
+        });
+        assert!(!app.switching);
+        app.event(Event::Paste("ignored".into()), &tx);
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(matches!(rx.try_recv(), Ok(Action::CommitImport)));
+        assert!(app.switching);
+        app.update(Update::Error {
+            message: "Failed to import session: broken".into(),
+            draft: None,
+        });
+        assert!(!app.switching);
+        app.key(key(KeyCode::Char('z'), KeyModifiers::NONE), &tx);
+        assert_eq!(app.editor.text(), "z");
     }
 
     #[test]
