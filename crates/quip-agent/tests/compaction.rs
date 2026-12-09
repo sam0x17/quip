@@ -136,6 +136,80 @@ impl SummaryProvider for Scripted {
 }
 
 #[tokio::test]
+async fn summary_providers_receive_shared_shell_results_only() {
+    let shell = |command: &str, output: &str, exclude_from_context| {
+        NodePayload::UserShell(UserShellResult {
+            command: command.into(),
+            output: output.into(),
+            exit_code: Some(2),
+            cancelled: false,
+            exclude_from_context,
+            truncated: true,
+        })
+    };
+    let history = nodes(vec![
+        shell("visible-command", "visible-output", false),
+        shell("private-command", "private-output", true),
+    ]);
+    let projection = project_native(&history).unwrap();
+    let policy = CompactionPolicy::mac_qwen();
+    let mut compact_provider =
+        Scripted::new([Ok(SummaryResponse::text("Observed the shell result."))]);
+    let cancellation = Cancellation::default();
+    prepare_checkpoint(
+        manual(&projection, policy),
+        &mut compact_provider,
+        &cancellation,
+    )
+    .await
+    .unwrap();
+
+    let storage = tempfile::Builder::new()
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let blobs = quip_store::BlobStore::open(storage.path().join("blobs")).unwrap();
+    let mut branch_provider =
+        Scripted::new([Ok(SummaryResponse::text("Observed the shell result."))]);
+    summarize_abandoned_branch(
+        &history,
+        &blobs,
+        policy,
+        None,
+        &mut branch_provider,
+        &cancellation,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    for provider in [&compact_provider, &branch_provider] {
+        let [(transcript, _, _)] = provider.requests.as_slice() else {
+            panic!("expected one summary request");
+        };
+        assert!(transcript.contains(
+            "Ran `visible-command`\n```\nvisible-output\n```\n\nCommand exited with code 2\n\n[Output truncated]"
+        ));
+        assert!(!transcript.contains("private-command"));
+        assert!(!transcript.contains("private-output"));
+    }
+    let mut unused_provider = Scripted::new([]);
+    assert_eq!(
+        summarize_abandoned_branch(
+            &history[1..],
+            &blobs,
+            policy,
+            None,
+            &mut unused_provider,
+            &cancellation
+        )
+        .await
+        .unwrap(),
+        None
+    );
+    assert!(unused_provider.requests.is_empty());
+}
+
+#[tokio::test]
 async fn abandoned_branch_summary_honors_edits_and_custom_focus_without_tool_results() {
     struct BranchProvider;
     impl SummaryProvider for BranchProvider {

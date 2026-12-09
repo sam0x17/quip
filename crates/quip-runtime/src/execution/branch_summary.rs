@@ -559,6 +559,9 @@ async fn load_entries(
             .map_err(store_error)?;
         cursor = page.last().and_then(|last| last.parent);
         for node in page {
+            if node.payload.is_excluded_user_shell() {
+                continue;
+            }
             let node_bytes = serde_json::to_vec(&node)
                 .map_err(|error| protocol(ErrorCode::Internal, error.to_string()))?
                 .len();

@@ -3,6 +3,7 @@ use super::{
     SystemState, compaction_message,
     groups::{MessageShape, group_messages},
     system::SystemAccumulator,
+    user_shell_message,
 };
 use quip_types::*;
 use serde::{Deserialize, Serialize};
@@ -121,6 +122,7 @@ impl ProjectionBuilder {
                     None
                 }
                 NodePayload::Message(message) => Some(message.clone()),
+                NodePayload::UserShell(result) => user_shell_message(result),
                 NodePayload::InterruptedAssistant { .. } | NodePayload::ImportedMetadata(_) => None,
                 NodePayload::SystemPatch(patch) => {
                     system.apply(patch);
