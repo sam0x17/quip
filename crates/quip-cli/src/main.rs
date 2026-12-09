@@ -8,6 +8,7 @@ mod asset_download;
 mod daemon_cli;
 mod doctor_cli;
 mod engine_cli;
+mod extension_cli;
 mod goal_cli;
 mod mcp_cli;
 mod migration_cli;
@@ -185,6 +186,12 @@ enum Action {
     Mcp {
         #[command(subcommand)]
         command: mcp_cli::McpAction,
+    },
+    /// Inspect and manage configured native extensions.
+    #[command(visible_alias = "extensions")]
+    Extension {
+        #[command(subcommand)]
+        command: extension_cli::ExtensionAction,
     },
     /// Check for updates and switch the installed CLI and daemon together.
     Update(update_cli::UpdateArgs),
@@ -516,6 +523,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         Action::Setup(args) => setup_cli::run(paths, args).await?,
         Action::Settings { command } => settings_cli::run(paths, command).await?,
         Action::Mcp { command } => mcp_cli::run(paths, command).await?,
+        Action::Extension { command } => extension_cli::run(paths, command).await?,
         Action::Update(options) => update_cli::run(paths, options).await?,
         Action::Goal(options) => goal_cli::run(paths, options).await?,
         Action::Agents(options) => agent_cli::run(paths, options).await?,
@@ -584,6 +592,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 | Action::Setup(_)
                 | Action::Settings { .. }
                 | Action::Mcp { .. }
+                | Action::Extension { .. }
                 | Action::Update(_)
                 | Action::Goal(_)
                 | Action::Agents(_)

@@ -3,13 +3,15 @@
 mod agents;
 mod branch_summary;
 mod chat_models;
+mod extension_commands;
 pub(crate) mod goals;
 mod user_shell;
 pub(crate) use branch_summary::SummaryHistory;
 
 use crate::{
     EnvironmentStore, LightpandaConfig, Result, RuntimeError, RuntimePaths, browser::Browsers,
-    ephemeral::EphemeralChat, journal::JournalHandle, live::LivePreviews, mcp::McpServers,
+    ephemeral::EphemeralChat, extensions::Extensions, journal::JournalHandle, live::LivePreviews,
+    mcp::McpServers,
 };
 use quip_agent::{
     bridge::{RequestOptions, StoredArtifacts},
@@ -247,6 +249,7 @@ pub(crate) struct Supervisor {
     context_choices: chat_models::ContextChoices,
     browsers: Option<Browsers>,
     mcp: McpServers,
+    extensions: Extensions,
     coordination: Arc<agents::Coordination>,
     stopping: bool,
     active: HashMap<RunId, ActiveRun>,
@@ -261,6 +264,7 @@ pub(crate) enum TaskCompletion {
     Turn(std::result::Result<(RunLease, std::result::Result<(), String>), JoinError>),
     BranchSummary(branch_summary::SummaryCompletion),
     UserShell(user_shell::Completion),
+    ExtensionCommand,
 }
 
 impl Supervisor {
@@ -297,6 +301,7 @@ impl Supervisor {
                 .map(|browser| Browsers::new(browser, paths, config.agents_from_settings))
                 .transpose()?,
             mcp: McpServers::new(paths, config.agents_from_settings)?,
+            extensions: Extensions::new(paths, config.agents_from_settings)?,
             config,
             journal,
             active: HashMap::new(),
@@ -319,6 +324,7 @@ impl Supervisor {
         !self.tasks.is_empty()
             || !self.branch_summaries.tasks.is_empty()
             || !self.user_shells.tasks.is_empty()
+            || self.extensions.has_commands()
     }
 
     pub fn has_owners(&self) -> bool {
@@ -331,7 +337,9 @@ impl Supervisor {
     }
 
     pub fn has_tool_sessions(&self) -> bool {
-        self.browsers.as_ref().is_some_and(Browsers::has_sessions) || self.mcp.has_chats()
+        self.browsers.as_ref().is_some_and(Browsers::has_sessions)
+            || self.mcp.has_chats()
+            || self.extensions.has_chats()
     }
 
     pub fn reap_tool_sessions(&mut self) {
@@ -339,6 +347,7 @@ impl Supervisor {
             browsers.reap_idle();
         }
         self.mcp.reap();
+        self.extensions.reap();
     }
 
     pub fn cancel_all(&self) {
@@ -347,6 +356,7 @@ impl Supervisor {
         }
         self.branch_summaries.cancel_all();
         self.user_shells.cancel_all();
+        self.extensions.cancel_commands();
     }
 
     pub async fn next_completion(&mut self) -> Option<TaskCompletion> {
@@ -354,6 +364,7 @@ impl Supervisor {
             result = self.tasks.join_next(), if !self.tasks.is_empty() => result.map(TaskCompletion::Turn),
             result = self.branch_summaries.tasks.join_next_with_id(), if !self.branch_summaries.tasks.is_empty() => result.map(TaskCompletion::BranchSummary),
             result = self.user_shells.tasks.join_next_with_id(), if !self.user_shells.tasks.is_empty() => result.map(TaskCompletion::UserShell),
+            result = self.extensions.next_command(), if self.extensions.has_commands() => result.map(|()| TaskCompletion::ExtensionCommand),
             else => None,
         }
     }
@@ -371,6 +382,7 @@ impl Supervisor {
                 self.notify_agent_scheduler();
                 return Ok(());
             }
+            TaskCompletion::ExtensionCommand => return Ok(()),
         };
         let (lease, failure) = match result {
             Ok((lease, result)) => (Some(lease), result.err()),
@@ -451,6 +463,9 @@ impl Supervisor {
     }
 
     pub async fn handle(&mut self, control: Control) {
+        let Some(control) = self.extension_control(control).await else {
+            return;
+        };
         let response = match control.action {
             ClientAction::GetMcpStatus => self
                 .mcp
@@ -785,16 +800,20 @@ impl Supervisor {
             (goal, wake) => goal.or(wake),
         };
         let lease = run.lease();
-        // Only roots receive this adapter. Discovery and dispatch both require full access.
-        let mcp = if root_session {
-            self.mcp.for_turn(
-                run.session_id,
-                lease,
-                &tool_context.environment,
-                ephemeral.is_some(),
+        // Only roots receive these adapters. Discovery and dispatch both require full access.
+        let (mcp, extensions) = if root_session {
+            (
+                self.mcp.for_turn(
+                    run.session_id,
+                    lease,
+                    &tool_context.environment,
+                    ephemeral.is_some(),
+                ),
+                self.extensions
+                    .for_turn(run.session_id, lease, &tool_context, ephemeral.is_some()),
             )
         } else {
-            None
+            (None, None)
         };
         let provider = self.config.provider.clone();
         let directory = tool_context.cwd.clone();
@@ -853,6 +872,7 @@ impl Supervisor {
                 .as_mut()
                 .map(|browsers| browsers.session(run.session_id)),
             mcp,
+            extensions,
         };
         let settings = self.config.skill_settings.clone();
         let limits = self.config.skill_limits.clone();
@@ -979,6 +999,9 @@ impl Supervisor {
             failure.get_or_insert(error);
         }
         if let Err(error) = self.mcp.shutdown().await {
+            failure.get_or_insert(error);
+        }
+        if let Err(error) = self.extensions.shutdown().await {
             failure.get_or_insert(error);
         }
         match failure {

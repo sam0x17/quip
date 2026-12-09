@@ -1,9 +1,11 @@
 //! Persisted execution configuration. Changing this file
 //! changes desired configuration; activation is recorded separately at startup.
 
+mod extensions;
 pub(crate) mod filesystem;
 mod mcp;
 mod store;
+pub use extensions::{ExtensionSettings, ExtensionsSettings};
 pub use mcp::{McpServerSettings, McpSettings};
 pub use quip_types::Appearance;
 pub use store::SettingsStore;
@@ -80,6 +82,8 @@ pub struct Settings {
     pub model_storage: ModelStorage,
     #[serde(default, skip_serializing_if = "McpSettings::is_empty")]
     pub mcp: McpSettings,
+    #[serde(default, skip_serializing_if = "ExtensionsSettings::is_empty")]
+    pub extensions: ExtensionsSettings,
     #[serde(default = "enabled_by_default", skip_serializing_if = "is_enabled")]
     pub lightpanda: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -106,6 +110,7 @@ impl Default for Settings {
             agents: AgentSettings::default(),
             model_storage: ModelStorage::default(),
             mcp: McpSettings::default(),
+            extensions: ExtensionsSettings::default(),
             lightpanda: enabled_by_default(),
             lightpanda_executable: None,
             lightpanda_idle_timeout_seconds: lightpanda_idle_seconds(),
@@ -560,6 +565,7 @@ impl Settings {
         }
         self.model_storage.validate()?;
         self.mcp.validate()?;
+        self.extensions.validate()?;
         if !self.agents.valid() {
             return Err(SettingsError::Invalid(
                 "agent limits or permissions are inconsistent",

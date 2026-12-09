@@ -170,6 +170,8 @@ pub struct Executor {
     pub skill_catalog: Option<Arc<quip_tools::skills::SkillCatalog>>,
     pub browser: Option<Arc<dyn BrowserTools>>,
     pub mcp: Option<Arc<dyn ExternalTools>>,
+    /// Globally configured native extensions, named `ext__<extension>__<tool>`.
+    pub extensions: Option<Arc<dyn ExternalTools>>,
     /// Durable upper bound assigned to this chat.
     pub permissions: Option<AgentPermissions>,
     /// Current global ceiling, sampled again immediately before tool dispatch.

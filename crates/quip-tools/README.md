@@ -6,8 +6,8 @@ Publication is disabled while the workspace is under development.
 The default `native` feature implements `read`, `write`, `edit`, `bash`, `grep`,
 `find`, and `ls`. File discovery and search run in Rust and do not require fd or
 ripgrep executables. The `sdk` feature, with default features disabled, exposes
-argument/result types without process, filesystem-search, MCP, or store
-implementations. The external extension protocol is still pending.
+argument/result types and the native extension protocol and SDK without
+process, filesystem-search, MCP, or store implementations.
 
 `NativeTools::execute` takes an explicit `ToolContext` and cancellation token.
 The context supplies the working directory, shell, execution helper, environment
@@ -140,6 +140,96 @@ Record those outcomes for reconciliation before issuing a replacement call.
 Stdio processes are reaped when the session closes. The caller owns server
 configuration, trust, credentials, and the tool journal.
 
+## Native extensions
+
+A native extension is a separate executable that adds model tools, slash
+commands, and declarative panels. It talks to Quip over standard input and
+output with newline-delimited JSON. The `extension` module needs the `sdk`
+feature, which `native` includes. Build an extension with only the SDK feature:
+
+```toml
+quip-tools = { version = "0.1.0-alpha.1", default-features = false, features = ["sdk"] }
+```
+
+Implement `extension::Extension` and pass it to `extension::serve`:
+
+```rust,no_run
+use quip_tools::extension::{
+    CommandCall, CommandOutput, CommandSpec, Extension, ExtensionError, Identity, Manifest,
+    serve,
+};
+
+struct Clock;
+
+impl Extension for Clock {
+    fn identity(&self) -> Identity {
+        Identity { name: "clock".into(), version: "1.0.0".into() }
+    }
+
+    fn manifest(&self) -> Manifest {
+        Manifest {
+            commands: vec![CommandSpec {
+                name: "uptime".into(),
+                description: "Show how long this process has run".into(),
+                argument_hint: None,
+            }],
+            ..Manifest::default()
+        }
+    }
+
+    fn run_command(&mut self, _call: CommandCall<'_>) -> Result<CommandOutput, ExtensionError> {
+        Ok(CommandOutput::text("running"))
+    }
+}
+
+fn main() {
+    if let Err(error) = serve(Clock) {
+        eprintln!("clock: {error}");
+    }
+}
+```
+
+[`examples/hello-extension`](../../examples/hello-extension) is a complete
+extension with one tool, one command, and one panel.
+
+The host starts the process in the chat's working directory with the chat's
+captured environment, then sends `hello` with its protocol range and offered
+capabilities (`tools`, `commands`, `panels`, `cancellation`). The extension
+replies with protocol version 1, its identity, and the capabilities it uses.
+After `describe` returns the manifest, the host sends `invoke_tool` and
+`run_command` requests one at a time, each with a request ID. `cancel` names the
+ID of a running request and sets `CancellationFlag` for its handler.
+`shutdown`, or the end of standard input, stops `serve`. Unknown fields and
+capabilities are ignored, so later hosts can add optional features.
+
+Every frame is at most 1 MiB. Tool names use ASCII letters, digits, `_`, and
+`-`; command and panel names use lowercase letters, digits, `_`, and `-`. The
+name an extension is configured under uses lowercase letters, digits, and `-`,
+so the model-visible tool name `ext__<extension>__<tool>` has one parse. It must
+fit in 64 bytes. Manifests list at most 64 of each item. Tool and command output is limited to 256 KiB. A panel has at most
+200 single-line rows of 1 KiB each and may appear only in a command result,
+under a name the manifest declared, after the host granted `panels`. `serve`
+removes capabilities the host did not grant from the manifest and turns
+oversized output into an error response. JSON escapes each control character
+as six bytes, so a result within the output limit can still exceed a frame;
+`serve` answers that request with an error and keeps running.
+
+With `native`, `native::extension::ExtensionSession` hosts one process.
+`start` spawns it in its own process group with a cleared environment plus the
+supplied variables and negotiates the session. Calls have the configured
+deadline. A call that times out, loses its process, or receives a malformed,
+mismatched, or undeclared reply stops and reaps the process group and returns
+an error for which `effect_uncertain` is true. A call cancelled while its
+request is still being written is not dispatched, but the process is stopped
+too, because part of the frame may already be in the pipe. The next request
+starts a new process. Startup has a 10-second deadline, a cancelled call gets 2 seconds to
+answer, and shutdown waits 1 second before stopping the group. Dropping a
+running session blocks while it reaps; async owners call `shutdown` or move
+`detach_process` to a blocking thread. Extension standard error is discarded.
+
+The extension process is not a sandbox. It runs with the user's permissions,
+so only configure executables you trust.
+
 ## Skills
 
 The `skills` feature is included by `native` and can also be enabled on its own.
@@ -228,6 +318,8 @@ cargo test -p quip-tools --all-features
 cargo +1.89.0 test -p quip-tools --all-features
 cargo clippy -p quip-tools --all-targets --all-features -- -D warnings
 cargo check -p quip-tools --no-default-features --features sdk --all-targets
+cargo check -p quip-tools --no-default-features --all-targets
+cargo build -p quip-hello-extension
 ```
 
 Tests use synthetic temporary projects and processes. They do not run inference,

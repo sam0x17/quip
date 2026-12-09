@@ -86,7 +86,20 @@ pub(super) struct Menu {
     matches: Vec<usize>,
     selected: usize,
     templates: Vec<(String, String)>,
+    extensions: Vec<(String, String)>,
     paths: Option<paths::Search>,
+}
+
+/// Pi joins an argument hint and a description with an em dash.
+fn describe(description: &str, hint: Option<&str>) -> String {
+    let description = crate::transcript::safe_text(description);
+    let hint = hint.map(crate::transcript::safe_text);
+    let description = match hint.filter(|hint| !hint.is_empty()) {
+        Some(hint) if !description.is_empty() => format!("{hint} — {description}"),
+        Some(hint) => hint,
+        None => description,
+    };
+    description.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 impl Menu {
@@ -99,31 +112,44 @@ impl Menu {
                     == Some(template.name.as_str())
             })
             .map(|template| {
-                let description = crate::transcript::safe_text(&template.description);
-                let hint = template
-                    .argument_hint
-                    .as_deref()
-                    .map(crate::transcript::safe_text);
-                let description = match hint.filter(|hint| !hint.is_empty()) {
-                    Some(hint) if !description.is_empty() => format!("{hint} — {description}"),
-                    Some(hint) => hint,
-                    None => description,
-                };
                 (
                     template.name.clone(),
-                    description.split_whitespace().collect::<Vec<_>>().join(" "),
+                    describe(&template.description, template.argument_hint.as_deref()),
                 )
+            })
+            .collect();
+    }
+
+    /// Extension commands follow built-ins and templates, as in Pi. The caller
+    /// has already removed names that collide with built-ins. Pi tags commands
+    /// from user-scope extensions `[u]` and shows no argument hint for them;
+    /// every Quip extension comes from the user's global settings.
+    pub(super) fn set_extension_commands(&mut self, commands: &[quip_types::ExtensionCommandInfo]) {
+        self.close();
+        self.extensions = commands
+            .iter()
+            .map(|command| {
+                let description = describe(&command.description, None);
+                let description = if description.is_empty() {
+                    "[u]".to_owned()
+                } else {
+                    format!("[u] {description}")
+                };
+                (command.name.clone(), description)
             })
             .collect();
     }
 
     fn command(&self, index: usize) -> (&str, &str) {
         if let Some(command) = COMMANDS.get(index) {
-            *command
-        } else {
-            let (name, desc) = &self.templates[index - COMMANDS.len()];
-            (name, desc)
+            return *command;
         }
+        let index = index - COMMANDS.len();
+        let (name, desc) = match self.templates.get(index) {
+            Some(template) => template,
+            None => &self.extensions[index - self.templates.len()],
+        };
+        (name, desc)
     }
 
     pub(super) fn refresh(&mut self, before_cursor: &str) {
@@ -136,7 +162,7 @@ impl Menu {
         };
         self.start = before_cursor.len() - trimmed.len();
         let needle = prefix.to_lowercase();
-        let mut ranked: Vec<_> = (0..COMMANDS.len() + self.templates.len())
+        let mut ranked: Vec<_> = (0..COMMANDS.len() + self.templates.len() + self.extensions.len())
             .filter_map(|index| {
                 match_score(&needle, &self.command(index).0.to_lowercase())
                     .map(|score| (score, index))
@@ -427,6 +453,52 @@ mod tests {
         menu.set_templates(&[]);
         menu.refresh("/review");
         assert!(!menu.open());
+    }
+
+    #[test]
+    fn extension_commands_follow_templates_with_pi_user_scope_tags() {
+        let mut menu = Menu::default();
+        menu.set_templates(&[quip_types::PromptTemplateInfo {
+            name: "hello-template".into(),
+            description: "Expand a greeting".into(),
+            argument_hint: None,
+            path: "fixture.md".into(),
+        }]);
+        menu.set_extension_commands(&[quip_types::ExtensionCommandInfo {
+            extension: "hello".into(),
+            name: "hello".into(),
+            description: "Greet someone\nand show\u{1b}[31m a panel".into(),
+            argument_hint: Some("[name]".into()),
+        }]);
+        // An exact name ranks first, as in Pi.
+        menu.refresh("/hello");
+        let rows: Vec<_> = menu
+            .render(100, Style::default(), Style::default())
+            .into_iter()
+            .map(|line| line.to_string())
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].starts_with("→ hello "), "{}", rows[0]);
+        assert!(!rows[0].contains('\u{1b}'));
+        assert!(
+            rows[0].contains("[u] Greet someone and show"),
+            "{}",
+            rows[0]
+        );
+        assert!(!rows[0].contains("[name]"), "{}", rows[0]);
+        assert!(rows[1].contains("hello-template") && rows[1].contains("Expand a greeting"));
+        // Unfiltered, extension commands follow built-ins and templates.
+        menu.refresh("/");
+        assert_eq!(menu.count(), COMMANDS.len() + 2);
+        menu.move_selection(false, false);
+        assert_eq!(apply_command(&mut menu, "/"), "/hello ");
+        menu.refresh("/");
+        menu.move_selection(false, false);
+        menu.move_selection(false, false);
+        assert_eq!(apply_command(&mut menu, "/"), "/hello-template ");
+        menu.set_extension_commands(&[]);
+        menu.refresh("/hello");
+        assert_eq!(menu.count(), 1);
     }
 
     #[tokio::test]

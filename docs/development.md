@@ -284,6 +284,79 @@ already admitted can finish within its deadline.
 
 The global settings file controls which MCP servers an unrestricted root chat can use. Generic servers can run commands or modify files, so a restricted root chat or a child agent has no connection to them. Lightpanda has its own browser permission. Project manifest review and in-chat MCP controls are planned separately.
 
+### Native extensions
+
+A native extension is an executable that adds model tools, slash commands, and
+panels. Name it in the global settings file and give the absolute executable
+path. Arguments are passed directly, without a shell.
+
+```toml
+[extensions.hello]
+command = "/absolute/path/to/quip-hello-extension"
+args = []
+timeout_seconds = 60
+```
+
+Definitions start disabled. `quip extension list` prints them, `quip extension
+enable hello` turns one on, and `quip extension disable hello` turns it off.
+These commands edit the settings file in place and keep its comments.
+`quip extension status hello` asks the daemon how many chats have a running
+process, what the last handshake reported, and the last error. Names use 1 to
+32 lowercase letters, digits, or hyphens. `timeout_seconds` (1 to 600, default
+60) limits each tool call or command.
+
+Each root chat gets its own process for each enabled extension. Quip starts it
+the first time the chat needs it: when a turn collects tool definitions, or
+when the terminal lists or runs the chat's commands. The process runs in the
+chat's working directory with the chat's captured environment and `PWD`, in its
+own process group. It stops after 60 idle seconds without an active turn, when
+its definition changes or is disabled, or when the daemon stops. A process that
+exits is replaced on the next request. Each process handles one request at a
+time. While a command runs, the chat's model requests still offer that
+extension's tools from its last handshake, and other extensions are not
+delayed; a call to the busy extension waits for the command to finish.
+
+Extension tools appear to the model as `ext__<extension>__<tool>`. Like MCP
+tools, they require full agent permissions and are not available to child
+agents. Each call is journaled before dispatch. A call that times out, crashes
+the process, or gets a malformed reply after dispatch is recorded as
+`outcome_unknown`, and the turn blocks for reconciliation instead of retrying.
+Disabling an extension refuses later calls, including calls to tools already
+advertised to a running turn. Extension commands also need full agent
+permissions, as `!` shell commands need shell access. With narrower permissions
+the terminal reports `extensions require full agent permissions in settings`.
+
+In the terminal, extension commands appear in the `/` menu after built-in
+commands and prompt templates, tagged `[u]` like Pi's user-scope extension
+commands. A command whose name matches a built-in is skipped with Pi's warning.
+The first extension diagnostic appears in the status line, and ctrl+o lists
+them all under `[Extension issues]`. When names collide, an extension command
+runs instead of a prompt template, as in Pi. When two extensions declare the
+same command, Quip keeps the one whose extension name sorts first and reports
+the other; Pi offers both as `/name:1` and `/name:2`. Output appears in the
+transcript as a notice and failures as error lines. A panel appears as a card
+titled with the extension name. Commands and panels are shown only to you; they
+do not enter the model's context.
+
+`/reload` restarts the chat's extension processes, so a rebuilt executable takes
+effect, and lists their commands again. It leaves processes alone while a turn
+is running in the chat, and skips a process that is still running a command.
+When no turn is active, Escape cancels a running command; closing the
+terminal cancels it too. The extension receives `cancel` and has up to 2
+seconds to answer before Quip stops its process. `quip daemon stop` refuses while a command runs, and
+`quip daemon stop --force` cancels it.
+
+Only definitions in the global settings file are read. Project-scoped
+extensions are not discovered yet; they will need the project trust decision
+described in the plan before they can start.
+
+Write an extension with the `quip-tools` SDK feature and default features
+disabled. The [hello example](../examples/hello-extension) has one tool, one
+command, and one panel; the
+[quip-tools README](../crates/quip-tools/README.md#native-extensions) describes
+the protocol and its limits. An extension runs with your user permissions and
+is not sandboxed.
+
 ### Prepare model files
 
 On Apple Silicon with macOS 15 or newer and at least 96 GiB of unified memory,
@@ -924,10 +997,12 @@ dependency in the client configuration.
 ```sh
 cargo check -p quip-runtime --no-default-features --features client --all-targets --locked
 cargo check -p quip-tools --no-default-features --features sdk --all-targets --locked
+cargo build -p quip-hello-extension --locked
 cargo build -p quip-tui --all-targets --locked
 cargo tree -p quip-runtime --no-default-features --features client --edges normal --prefix none --format '{p} features=[{f}]' --locked
 cargo tree -p quip-tools --no-default-features --features sdk --edges normal --prefix none --format '{p} features=[{f}]' --locked
 cargo tree -p quip-tui --edges normal,build,dev --prefix none --format '{p} features=[{f}]' --locked
+cargo tree -p quip-hello-extension --edges normal --prefix none --format '{p} features=[{f}]' --locked
 ```
 
 Repeat the checks and isolated TUI build with `cargo +1.89.0` when changing
@@ -937,7 +1012,9 @@ The runtime's normal client dependency tree must exclude `quip-store`,
 `quip-runtime`, the MCP client, and native search/process libraries. CI verifies
 these trees and checks that only the requested root feature is enabled. Keep the
 dependency exclusions current as native tools and MCP gain dependencies; the SDK
-must stay usable without either implementation.
+must stay usable without either implementation. The example extension builds by
+itself with only `quip-tools/sdk`, and its normal dependency tree must exclude
+the runtime, Tokio, the MCP client, and native search/process libraries.
 
 The TUI's normal, build, and development dependency trees must exclude
 `quip-agent`, `quip-store`, `quip-models`, and `quip-tools`. Its
@@ -949,13 +1026,14 @@ silently pull execution back into the terminal client.
 
 [Checks](../.github/workflows/checks.yml) runs on macOS 15 ARM64 and Ubuntu 24.04
 x86_64 with Rust 1.100.0 and 1.89.0. It verifies the runner architecture, builds
-and tests the workspace, checks the client and SDK configurations, and builds the
-TUI in isolation with its normal/build/development dependency boundary enforced.
+and tests the workspace, checks the client and SDK configurations, builds the
+example extension with only the SDK, and builds the TUI in isolation with its
+normal/build/development dependency boundary enforced.
 Formatting,
 Clippy, and rustdoc use the development compiler. The small dependency and
 package inspectors use the hosted runner's Python 3 standard library.
 
-Every crate inherits `publish = false`. CI inspects resolved package metadata,
+Every package, including the example under `examples/`, inherits `publish = false`. CI inspects resolved package metadata,
 checks version requirements on local path dependencies, and lists each package's
 files. It requires source targets, README, and the MIT license, and rejects files
 outside the declared source/test and package-metadata paths. To inspect the same

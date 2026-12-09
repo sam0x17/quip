@@ -1,5 +1,6 @@
 pub mod browser;
 mod common;
+pub mod extension;
 mod files;
 mod gate;
 mod git;

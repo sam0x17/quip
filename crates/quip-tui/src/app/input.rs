@@ -222,6 +222,9 @@ impl App {
         match key.code {
             KeyCode::Esc if self.is_working() => self.pause(actions),
             KeyCode::Esc if self.running_shell().is_some() => self.cancel_shell(actions),
+            KeyCode::Esc if self.extension_running.is_some() => {
+                self.cancel_extension_command(actions);
+            }
             KeyCode::Esc if self.editor.text().trim_start().starts_with('!') => self.editor.clear(),
             KeyCode::Esc => self.pause(actions),
             KeyCode::BackTab if !control && !alt => {

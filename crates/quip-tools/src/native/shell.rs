@@ -69,6 +69,11 @@ impl OwnedProcess {
         Ok((ChildStdin::from_std(stdin)?, ChildStdout::from_std(stdout)?))
     }
 
+    /// True once the leader exited. The PID stays reserved until Drop reaps it.
+    pub(super) fn has_exited(&mut self) -> bool {
+        self.exited().unwrap_or(true)
+    }
+
     pub(super) fn group(&self) -> Pid {
         self.guard.as_ref().map_or(self.pid, |guard| guard.group)
     }

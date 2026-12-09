@@ -23,7 +23,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::BufReader,
+    io::{AsyncBufReadExt, BufReader},
     net::{UnixListener, UnixStream},
     sync::{mpsc, oneshot},
     task::JoinSet,
@@ -330,7 +330,7 @@ async fn serve_inner(
                     }
                 },
                 Some(control) = controls.recv(), if supervisor.is_some() => {
-                    let may_drain = matches!(control.action, ClientAction::CancelTurn(_) | ClientAction::GetMcpStatus | ClientAction::GetChatModels { .. })
+                    let may_drain = matches!(control.action, ClientAction::CancelTurn(_) | ClientAction::GetMcpStatus | ClientAction::GetExtensionStatus | ClientAction::GetChatModels { .. })
                         || matches!(&control.action, ClientAction::BranchSummary(action)
                             if !matches!(action.as_ref(), BranchSummaryAction::Start(_)))
                         || matches!(&control.action, ClientAction::UserShell(action) if !matches!(action.as_ref(), UserShellAction::Start(_)))
@@ -423,6 +423,15 @@ struct ConnectionServices {
     transfer: TransferServices,
 }
 
+/// Resolves when the client closes its end of the connection. Bytes from a
+/// later request stay buffered for the next frame read.
+async fn hung_up(stream: &mut BufReader<UnixStream>) {
+    match stream.fill_buf().await {
+        Ok([]) | Err(_) => {}
+        Ok(_) => std::future::pending().await,
+    }
+}
+
 async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<()> {
     let ConnectionServices {
         resources,
@@ -471,6 +480,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 | ClientAction::StoreImageBlob { .. }
                 | ClientAction::StoreTextBlob { .. }
                 | ClientAction::SetChatModels(_)
+                | ClientAction::RunExtensionCommand(_)
         ) || matches!(&request.action, ClientAction::BranchSummary(action)
             if matches!(action.as_ref(), BranchSummaryAction::Start(_)))
             || matches!(&request.action, ClientAction::UserShell(action) if matches!(action.as_ref(), UserShellAction::Start(_)))
@@ -706,6 +716,12 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             }
         } else {
             let (reply, response) = oneshot::channel();
+            // Extension commands can run for minutes. A client that hangs up
+            // cancels its command instead of leaving it running unseen.
+            let cancel_on_hangup = matches!(
+                &request.action,
+                ClientAction::ListExtensionCommands { .. } | ClientAction::RunExtensionCommand(_)
+            );
             if matches!(
                 &request.action,
                 ClientAction::StartTurn(_)
@@ -713,6 +729,9 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     | ClientAction::CancelTurn(_)
                     | ClientAction::GoalCommand(_)
                     | ClientAction::GetMcpStatus
+                    | ClientAction::GetExtensionStatus
+                    | ClientAction::ListExtensionCommands { .. }
+                    | ClientAction::RunExtensionCommand(_)
                     | ClientAction::GetChatModels { .. }
                     | ClientAction::SetChatModels(_)
                     | ClientAction::AgentCommand(_)
@@ -732,6 +751,10 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                         reply,
                         _activity: activity.as_mut().expect("admitted control").take(),
                     }) {
+                        Ok(()) if cancel_on_hangup => tokio::select! {
+                            response = response => response.map_err(|_| RuntimeError::WorkerStopped)?,
+                            () = hung_up(&mut stream) => return Ok(()),
+                        },
                         Ok(()) => response.await.map_err(|_| RuntimeError::WorkerStopped)?,
                         Err(mpsc::error::TrySendError::Full(_)) => Err(protocol(
                             ErrorCode::Busy,
@@ -741,6 +764,11 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                             Err(protocol(ErrorCode::Busy, "daemon is shutting down"))
                         }
                     }
+                } else if matches!(request.action, ClientAction::ListExtensionCommands { .. }) {
+                    // Extensions belong to the executor, so this daemon has none.
+                    Ok(ServerResult::ExtensionCommands(
+                        ExtensionCommandList::default(),
+                    ))
                 } else {
                     Err(protocol(
                         ErrorCode::InvalidRequest,
@@ -808,8 +836,10 @@ fn mutation_session(action: &ClientAction) -> Option<SessionId> {
             | Command::NavigateTree { session_id, .. } => Some(*session_id),
             _ => None,
         },
-        ClientAction::GetChatModels { session_id } => Some(*session_id),
+        ClientAction::GetChatModels { session_id }
+        | ClientAction::ListExtensionCommands { session_id, .. } => Some(*session_id),
         ClientAction::SetChatModels(request) => Some(request.session_id),
+        ClientAction::RunExtensionCommand(request) => Some(request.session_id),
         ClientAction::UserShell(action) => Some(action.scope().session_id),
         ClientAction::GoalCommand(request) => Some(request.session_id),
         ClientAction::AgentCommand(request) => Some(request.session_id),
@@ -928,6 +958,9 @@ fn dispatch(
         | ClientAction::ResumeTurn(_)
         | ClientAction::CancelTurn(_)
         | ClientAction::GetMcpStatus
+        | ClientAction::GetExtensionStatus
+        | ClientAction::ListExtensionCommands { .. }
+        | ClientAction::RunExtensionCommand(_)
         | ClientAction::GetChatModels { .. }
         | ClientAction::SetChatModels(_)
         | ClientAction::GoalCommand(_)

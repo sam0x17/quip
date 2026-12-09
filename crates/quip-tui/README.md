@@ -28,7 +28,7 @@ initial layout.
 | Page Up / Page Down, mouse wheel | Scroll the visible transcript page |
 | Ctrl-T / Ctrl-O | Toggle reasoning / tool bodies |
 | Ctrl-R | Open the chat picker |
-| Escape | Request a durable pause of active work |
+| Escape | Request a durable pause of active work, or cancel a running extension command |
 | Ctrl-C | Clear the editor. Press twice quickly to detach |
 | Empty Ctrl-D, `/quit` | Detach |
 

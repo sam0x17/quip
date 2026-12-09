@@ -442,6 +442,7 @@ impl Fixture {
             skill_catalog: None,
             browser: None,
             mcp: None,
+            extensions: None,
             permissions: None,
             permission_ceiling: None,
             coordinated: None,
