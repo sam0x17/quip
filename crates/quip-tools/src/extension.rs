@@ -43,6 +43,8 @@
 mod codec;
 mod serve;
 
+#[cfg(feature = "native")]
+pub(crate) use codec::finish_frame;
 pub use codec::{
     decode_request, decode_response, encode_request, encode_response, read_frame, read_request,
     read_response, write_request, write_response,

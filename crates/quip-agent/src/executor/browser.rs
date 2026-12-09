@@ -1,5 +1,8 @@
 use super::{Executor, Future, NativeProjection, Pin, ToolContext, ToolError, ToolResult};
-use quip_tools::native::{Cancellation, browser::LIGHTPANDA_TOOL_PREFIX};
+use quip_tools::{
+    extension::TOOL_PREFIX as EXTENSION_TOOL_PREFIX,
+    native::{Cancellation, browser::LIGHTPANDA_TOOL_PREFIX},
+};
 use quip_types::{AgentPermissions, SystemPatch, ToolDefinition};
 use serde_json::Value;
 
@@ -31,6 +34,14 @@ pub(super) fn is_mcp_tool(name: &str) -> bool {
     name.starts_with("mcp__") && !is_browser_tool(name)
 }
 
+pub(super) fn is_extension_tool(name: &str) -> bool {
+    name.starts_with(EXTENSION_TOOL_PREFIX)
+}
+
+pub(super) fn is_external_tool(name: &str) -> bool {
+    is_browser_tool(name) || is_mcp_tool(name) || is_extension_tool(name)
+}
+
 impl Executor {
     pub(super) async fn external_tools_patch(
         &self,
@@ -49,11 +60,16 @@ impl Executor {
         {
             definitions.extend(mcp.definitions(cancellation).await);
         }
+        if let Some(extensions) = &self.extensions
+            && self.tool_permitted(EXTENSION_TOOL_PREFIX, permissions)
+        {
+            definitions.extend(extensions.definitions(cancellation).await);
+        }
         let existing = &projection.system.tools;
         let tools_removed: Vec<_> = existing
             .iter()
             .filter(|tool| {
-                (is_browser_tool(&tool.name) || is_mcp_tool(&tool.name))
+                is_external_tool(&tool.name)
                     && !definitions.iter().any(|current| current.name == tool.name)
             })
             .map(|tool| tool.name.clone())
@@ -79,16 +95,20 @@ impl Executor {
         context: &ToolContext,
         cancellation: &Cancellation,
     ) -> Result<ToolResult, ToolError> {
-        let browser = is_browser_tool(name);
-        let tools = if browser { &self.browser } else { &self.mcp };
+        let (tools, unavailable) = if is_browser_tool(name) {
+            (&self.browser, "Lightpanda is unavailable for this chat.")
+        } else if is_extension_tool(name) {
+            (
+                &self.extensions,
+                "Extension tools are unavailable for this chat.",
+            )
+        } else {
+            (&self.mcp, "MCP tools are unavailable for this chat.")
+        };
         if let Some(tools) = tools {
             return tools.call(name, arguments, context, cancellation).await;
         }
-        let mut refusal = ToolResult::text(if browser {
-            "Lightpanda is unavailable for this chat."
-        } else {
-            "MCP tools are unavailable for this chat."
-        });
+        let mut refusal = ToolResult::text(unavailable);
         refusal.is_error = true;
         Ok(refusal)
     }

@@ -278,6 +278,9 @@ impl Executor {
             _ if super::browser::is_mcp_tool(name) => {
                 self.mcp.is_some() && permissions == AgentPermissions::FULL
             }
+            _ if super::browser::is_extension_tool(name) => {
+                self.extensions.is_some() && permissions == AgentPermissions::FULL
+            }
             _ => false,
         }
     }

@@ -20,6 +20,8 @@ mod ephemeral;
 #[cfg(feature = "server")]
 mod execution;
 #[cfg(feature = "server")]
+mod extensions;
+#[cfg(feature = "server")]
 mod journal;
 #[cfg(feature = "server")]
 mod live;

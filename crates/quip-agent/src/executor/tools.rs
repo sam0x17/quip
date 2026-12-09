@@ -137,9 +137,7 @@ impl Executor {
                         ),
                         None => Err(ToolError::Invalid("skill loading is disabled".into())),
                     }
-                } else if super::browser::is_browser_tool(&name)
-                    || super::browser::is_mcp_tool(&name)
-                {
+                } else if super::browser::is_external_tool(&name) {
                     owner
                         .external_tool_call(&name, &arguments, &context, &worker_cancellation)
                         .await

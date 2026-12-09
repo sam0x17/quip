@@ -99,6 +99,70 @@ pub struct McpServerStatus {
     pub last_error: Option<String>,
 }
 
+/// Raw text after an extension command's name.
+pub const MAX_EXTENSION_COMMAND_ARGUMENT_BYTES: usize = 16 * 1024;
+
+/// A globally configured native extension and its processes across chats.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionStatus {
+    pub name: String,
+    pub enabled: bool,
+    /// Chats with a running process for this extension.
+    pub running_sessions: u32,
+    /// Name and version reported by the most recent handshake.
+    pub identity: Option<String>,
+    /// Entries from the most recent manifest. Tools use their model-visible names.
+    pub tools: Vec<String>,
+    pub commands: Vec<String>,
+    pub panels: Vec<String>,
+    pub last_error: Option<String>,
+}
+
+/// A slash command offered by an extension in one chat.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionCommandInfo {
+    pub extension: String,
+    pub name: String,
+    pub description: String,
+    pub argument_hint: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionCommandList {
+    pub commands: Vec<ExtensionCommandInfo>,
+    /// Startup failures and skipped duplicate names, safe to display.
+    pub diagnostics: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionCommandRequest {
+    pub session_id: SessionId,
+    pub extension: String,
+    pub command: String,
+    pub arguments: String,
+}
+
+/// Declarative panel output. Lines are untrusted plain text for display only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionPanel {
+    pub extension: String,
+    pub name: String,
+    pub title: String,
+    pub lines: Vec<String>,
+}
+
+/// Command results are shown to the user and never enter model context.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionCommandOutcome {
+    pub extension: String,
+    pub command: String,
+    pub output: String,
+    pub is_error: bool,
+    pub panel: Option<ExtensionPanel>,
+    /// The extension failed, timed out, or broke the protocol.
+    pub failure: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionShellActivity {
@@ -350,6 +414,15 @@ pub enum ClientAction {
     },
     Status,
     GetMcpStatus,
+    GetExtensionStatus,
+    /// Starts this chat's enabled extensions as needed and lists their commands.
+    /// `reload` first restarts the chat's idle extension processes.
+    ListExtensionCommands {
+        session_id: SessionId,
+        #[serde(default)]
+        reload: bool,
+    },
+    RunExtensionCommand(Box<ExtensionCommandRequest>),
     GetDisplayProfile,
     GetChatModels {
         session_id: SessionId,
@@ -505,6 +578,9 @@ pub enum ServerResult {
     QueuedInputs(Vec<QueuedInputPreview>),
     Lifecycle(LifecycleStatus),
     McpStatuses(Vec<McpServerStatus>),
+    ExtensionStatuses(Vec<ExtensionStatus>),
+    ExtensionCommands(ExtensionCommandList),
+    ExtensionCommand(Box<ExtensionCommandOutcome>),
     DisplayProfile(Option<DisplayProfile>),
     ChatModels(ChatModelState),
     SessionCard(SessionCard),
