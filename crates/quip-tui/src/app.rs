@@ -2517,6 +2517,36 @@ mod tests {
     }
 
     #[test]
+    fn a_late_model_panel_stays_closed_under_a_dialog_opened_meanwhile() {
+        for dialog in ["/delete", "/import saved.jsonl", "/rename"] {
+            let mut app = attached();
+            let state = model_state(&app);
+            let (actions, mut messages) = mpsc::channel(4);
+            app.command("/model", &actions);
+            assert!(matches!(
+                messages.try_recv().unwrap(),
+                Action::ReadChatModels(_)
+            ));
+            app.command(dialog, &actions);
+            chat_model_update(&mut app, &state, None);
+            app.apply_requested_chat_model(&actions);
+            assert!(app.models.modal.is_none(), "{dialog}");
+            // The dialog on screen still takes the keys.
+            app.key(key(KeyCode::Esc, KeyModifiers::NONE), &actions);
+            assert!(
+                app.delete_dialog.is_none()
+                    && app.import_prompt.is_none()
+                    && app.rename_dialog.is_none(),
+                "{dialog}"
+            );
+            assert!(messages.try_recv().is_err(), "{dialog}");
+            // With the dialog closed, /model opens the panel at once.
+            app.command("/model", &actions);
+            assert!(app.models.modal.is_some(), "{dialog}");
+        }
+    }
+
+    #[test]
     fn shell_enter_strips_bangs_and_runs_outside_the_agent_queue() {
         for (draft, command, excluded) in [
             ("  !  echo hello  ", "echo hello", false),

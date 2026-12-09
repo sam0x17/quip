@@ -247,6 +247,15 @@ impl App {
     }
 
     fn open_model_modal(&mut self, mode: Mode, query: &str) {
+        // A panel requested before the chat models arrived must not open under
+        // a dialog the user opened meanwhile: the dialog stays on screen, but
+        // the panel would take its keys.
+        if self.delete_dialog.is_some()
+            || self.import_prompt.is_some()
+            || self.rename_dialog.is_some()
+        {
+            return;
+        }
         let Some(state) = &self.models.state else {
             return;
         };
