@@ -83,6 +83,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "ar"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d67af77d68a931ecd5cbd8a3b5987d63a1d1d1278f7f6a60ae33db485cdebb69"
+
+[[package]]
 name = "arraydeque"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1330,6 +1336,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
+name = "lzma-rust2"
+version = "0.26.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4c7861572250348d13073a9035c6a83f3e583ec9a76a65ce92f338fe1107d8f5"
+dependencies = [
+ "sha2",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1684,9 +1699,11 @@ dependencies = [
 name = "quip-runtime"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "ar",
  "base64 0.22.1",
  "flate2",
  "fs2",
+ "lzma-rust2",
  "plist",
  "quip-agent",
  "quip-models",
@@ -1775,6 +1792,7 @@ dependencies = [
 name = "quip-types"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "base64 0.22.1",
  "serde",
  "serde_json",
  "thiserror",

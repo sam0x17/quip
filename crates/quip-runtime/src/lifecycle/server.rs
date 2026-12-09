@@ -1,7 +1,7 @@
 use super::persist_receipt;
 use crate::{
     Result, RuntimeError,
-    engine::omlx::{OmlxEngine, OmlxShutdownPermit},
+    engine::{EngineShutdownPermit, ManagedEngine},
     execution::{Supervisor, protocol},
     journal::JournalHandle,
 };
@@ -72,7 +72,7 @@ pub(crate) struct Lifecycle {
     pub admission: Admission,
     pauses_recorded: bool,
     commit_attempted: bool,
-    engine_shutdown: Option<OmlxShutdownPermit>,
+    engine_shutdown: Option<EngineShutdownPermit>,
     #[cfg(test)]
     receipt_writer: fn(&DaemonIdentity, &ShutdownOperation) -> Result<()>,
 }
@@ -141,7 +141,7 @@ impl Lifecycle {
         control: LifecycleControl,
         journal: &JournalHandle,
         supervisor: Option<&Supervisor>,
-        engine: Option<&mut OmlxEngine>,
+        engine: Option<&mut ManagedEngine>,
     ) -> Option<oneshot::Receiver<()>> {
         let commit = matches!(&control.command, LifecycleCommand::Commit { .. });
         let response = self
@@ -163,7 +163,7 @@ impl Lifecycle {
         command: LifecycleCommand,
         journal: &JournalHandle,
         supervisor: Option<&Supervisor>,
-        engine: Option<&mut OmlxEngine>,
+        engine: Option<&mut ManagedEngine>,
     ) -> std::result::Result<LifecycleStatus, ProtocolError> {
         let ticket = match &command {
             LifecycleCommand::Inspect => return Ok(self.status()),
@@ -220,7 +220,7 @@ impl Lifecycle {
                                     engine.prepare_stop(),
                                 )
                                 .await
-                                .map_err(|_| "could not establish idle oMLX activity in time".to_owned())
+                                .map_err(|_| "could not establish idle backend activity in time".to_owned())
                                 .and_then(|result| result.map(Some).map_err(|error| error.to_string())),
                                 None => Ok(None),
                             };
@@ -301,7 +301,7 @@ impl Lifecycle {
         Ok(self.status())
     }
 
-    pub fn take_engine_shutdown(&mut self) -> Option<OmlxShutdownPermit> {
+    pub fn take_engine_shutdown(&mut self) -> Option<EngineShutdownPermit> {
         self.engine_shutdown.take()
     }
 

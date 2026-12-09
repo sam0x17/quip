@@ -72,7 +72,38 @@ impl ExecutionConfig {
         context_tokens: u64,
         output_tokens: u32,
     ) -> Result<Self> {
-        let mut profile = ProviderProfile::qwen_omlx(model);
+        Self::with_profile(
+            endpoint,
+            ProviderProfile::qwen_omlx(model),
+            exec_helper,
+            context_tokens,
+            output_tokens,
+        )
+    }
+
+    pub(crate) fn llama_with_endpoint(
+        endpoint: EndpointConfig,
+        model: &str,
+        exec_helper: PathBuf,
+        context_tokens: u64,
+        output_tokens: u32,
+    ) -> Result<Self> {
+        Self::with_profile(
+            endpoint,
+            ProviderProfile::qwen_llama_cpp(model),
+            exec_helper,
+            context_tokens,
+            output_tokens,
+        )
+    }
+
+    fn with_profile(
+        endpoint: EndpointConfig,
+        mut profile: ProviderProfile,
+        exec_helper: PathBuf,
+        context_tokens: u64,
+        output_tokens: u32,
+    ) -> Result<Self> {
         profile.max_output_tokens = output_tokens;
         let provider = OpenAiProvider::new(endpoint, profile, StreamLimits::default())
             .map_err(|error| RuntimeError::State(error.to_string()))?;
@@ -143,6 +174,7 @@ struct PreparedExecution {
 }
 
 pub(crate) struct Supervisor {
+    resource_config_dir: PathBuf,
     config: ExecutionConfig,
     journal: JournalHandle,
     environments: EnvironmentStore,
@@ -179,6 +211,7 @@ impl Supervisor {
         );
         let tools = Arc::new(NativeTools::new());
         Ok(Self {
+            resource_config_dir: paths.config.clone(),
             environments: EnvironmentStore::open(&paths.state)?,
             tools: tools.clone(),
             coordination: Arc::new(agents::Coordination::new(
@@ -645,6 +678,9 @@ impl Supervisor {
         if let Some(child) = &child {
             base_system_prompt.push_str(&agents::child_instruction(child));
         }
+        let resource_roots = crate::resources::ResourceRoots::new(&tool_context.environment);
+        let resource_cwd = tool_context.cwd.clone();
+        let resource_config = self.resource_config_dir.clone();
         let mut executor = Executor {
             journal: journal.shared(),
             provider,
@@ -675,34 +711,46 @@ impl Supervisor {
         let task = self.tasks.spawn(async move {
             let _slot_assignment = slot_assignment;
             let result = async {
-                if let Some(paths) = skill_paths {
-                    match crate::preparation::readonly(
-                        preparation_admission,
-                        &token,
-                        move |cancelled| {
-                            skills::discover_with_cancellation(
-                                &paths, &settings, &limits, cancelled,
-                            )
-                            .map_err(|error| error.to_string())
-                        },
-                    )
-                    .await
-                    {
-                        Ok(catalog) => executor.skill_catalog = catalog.map(Arc::new),
-                        Err(reason) => {
-                            executor
-                                .journal
-                                .execute_with_disposition(CommandRequest::new(
-                                    Command::SetRunState {
-                                        lease,
-                                        state: RunState::Blocked,
-                                        reason: Some(reason),
-                                    },
-                                ))
-                                .await
-                                .map_err(|error| error.to_string())?;
-                            return Ok(());
+                let discovery =
+                    crate::preparation::readonly(preparation_admission, &token, move |cancelled| {
+                        let instructions =
+                            resource_roots.instructions(&resource_cwd, &resource_config)?;
+                        let catalog = skill_paths
+                            .map(|paths| {
+                                skills::discover_with_cancellation(
+                                    &paths, &settings, &limits, cancelled,
+                                )
+                            })
+                            .transpose()
+                            .map_err(|error| error.to_string())?;
+                        Ok((instructions, catalog))
+                    })
+                    .await;
+                match discovery {
+                    Ok(Some((instructions, catalog))) => {
+                        // Keep both pieces in a single replaceable system section. This
+                        // preserves precedence even if the global prompt was initially empty
+                        // or the active branch was restored from a compaction checkpoint.
+                        if !instructions.is_empty() {
+                            if !executor.custom_system_prompt.is_empty() {
+                                executor.custom_system_prompt.push_str("\n\n");
+                            }
+                            executor.custom_system_prompt.push_str(&instructions);
                         }
+                        executor.skill_catalog = catalog.map(Arc::new);
+                    }
+                    Ok(None) => {}
+                    Err(reason) => {
+                        executor
+                            .journal
+                            .execute_with_disposition(CommandRequest::new(Command::SetRunState {
+                                lease,
+                                state: RunState::Blocked,
+                                reason: Some(reason),
+                            }))
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        return Ok(());
                     }
                 }
                 executor

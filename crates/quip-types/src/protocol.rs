@@ -1,6 +1,8 @@
 use crate::*;
 use serde::{Deserialize, Serialize};
 
+mod prompt_text;
+
 /// Includes the terminating newline. Large tool output belongs in blob storage.
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_QUERY_ITEMS: u32 = 1000;
@@ -14,6 +16,21 @@ pub const MAX_COMPACTION_INSTRUCTIONS_BYTES: usize = 8192;
 pub struct SessionCursor {
     pub updated_at: TimestampMs,
     pub id: SessionId,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceInventory {
+    pub instructions: Vec<String>,
+    pub templates: Vec<PromptTemplateInfo>,
+    pub diagnostics: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptTemplateInfo {
+    pub name: String,
+    pub description: String,
+    pub argument_hint: Option<String>,
+    pub path: String,
 }
 
 /// Active inference settings safe to display in terminal clients.
@@ -170,6 +187,14 @@ pub struct ClientRequest {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum ClientAction {
+    GetSessionResources {
+        session_id: SessionId,
+    },
+    ExpandPromptTemplate {
+        session_id: SessionId,
+        #[serde(with = "prompt_text")]
+        input: String,
+    },
     /// Create a memory-only root chat and bind this connection to its journal.
     OpenEphemeral {
         request: Box<CommandRequest>,
@@ -318,6 +343,8 @@ pub struct ServerResponse {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum ServerResult {
+    SessionResources(ResourceInventory),
+    ExpandedPrompt(#[serde(with = "prompt_text::optional")] Option<String>),
     UncertainEphemeralEffects(Vec<(RunId, ToolInvocationId)>),
     EphemeralEffectReconciled {
         run_id: RunId,

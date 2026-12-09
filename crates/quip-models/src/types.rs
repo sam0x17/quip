@@ -45,10 +45,17 @@ impl std::error::Error for ModelError {}
 
 pub type Result<T> = std::result::Result<T, ModelError>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProviderProtocol {
+    OpenAi,
+    LlamaCpp,
+}
+
 /// Capabilities must describe the configured backend, not just model metadata.
 #[derive(Clone, Debug)]
 pub struct ProviderProfile {
     pub model: String,
+    pub protocol: ProviderProtocol,
     pub max_output_tokens: u32,
     pub supports_images: bool,
     pub supports_tools: bool,
@@ -61,6 +68,7 @@ impl ProviderProfile {
     pub fn qwen_omlx(model: impl Into<String>) -> Self {
         Self {
             model: model.into(),
+            protocol: ProviderProtocol::OpenAi,
             max_output_tokens: 32_768,
             supports_images: true,
             supports_tools: true,
@@ -70,10 +78,22 @@ impl ProviderProfile {
         }
     }
 
+    /// The pinned llama.cpp server with the Qwen4 Jinja template and projector.
+    /// llama.cpp tokenizes the rendered prompt as a single string, so literal
+    /// special-token spellings in message text can become control tokens.
+    /// Reported counts describe that backend's generation input.
+    pub fn qwen_llama_cpp(model: impl Into<String>) -> Self {
+        Self {
+            protocol: ProviderProtocol::LlamaCpp,
+            ..Self::qwen_omlx(model)
+        }
+    }
+
     /// Generic endpoints opt in explicitly to optional extensions.
     pub fn generic(model: impl Into<String>, max_output_tokens: u32) -> Self {
         Self {
             model: model.into(),
+            protocol: ProviderProtocol::OpenAi,
             max_output_tokens,
             supports_images: false,
             supports_tools: false,

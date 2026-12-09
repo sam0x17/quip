@@ -15,6 +15,7 @@ include = ["src/**", "tests/**", "Cargo.toml", "README.md", "LICENSE"]
 workspace = true
 
 [dependencies]
+base64 = "0.22.1"
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true

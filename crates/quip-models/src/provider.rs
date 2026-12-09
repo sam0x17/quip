@@ -1,10 +1,10 @@
 use crate::{
     AssistantResponse, CompletionRequest, ErrorKind, ModelError, ModelEvent, PartialResponse,
-    ProviderProfile, Result, StreamLimits, TokenCount,
+    ProviderProfile, ProviderProtocol, Result, StreamLimits, TokenCount,
     assembler::Assembler,
     request::{encode_request, encode_tokenize_request},
     sse::{SseDecoder, SseError, SseEvent},
-    token_count::decode_count,
+    token_count::{decode_count, decode_llama_count},
 };
 use bytes::Bytes;
 use reqwest::{Client, Response, Url};
@@ -97,9 +97,9 @@ impl EndpointConfig {
         self
     }
 
-    /// Configure a matching oMLX/vLLM chat-tokenization URL explicitly. This
-    /// endpoint uses the provider's authentication and proxy policy. Counting
-    /// may load and lease model weights and must share inference admission.
+    /// Configure the backend's matching count URL (`/tokenize` for oMLX,
+    /// `/v1/chat/completions/input_tokens` for the pinned llama.cpp server).
+    /// Counting shares authentication, proxy policy, and inference admission.
     pub fn with_tokenizer_endpoint(mut self, endpoint: &str) -> Result<Self> {
         self.tokenizer_endpoint = Some(Self::new(endpoint)?.endpoint);
         Ok(self)
@@ -229,7 +229,12 @@ impl OpenAiProvider {
                 "no matching tokenizer endpoint is configured",
             )
         })?;
-        if self.limits.token_count_response_bytes == 0 {
+        let response_limit = match self.profile.protocol {
+            ProviderProtocol::OpenAi => self.limits.token_count_response_bytes,
+            // llama.cpp returns a scalar count rather than a token-ID array.
+            ProviderProtocol::LlamaCpp => self.limits.token_count_response_bytes.min(16 * 1024),
+        };
+        if response_limit == 0 {
             return Err(ModelError::new(
                 ErrorKind::InvalidRequest,
                 "tokenizer response limit must be nonzero",
@@ -270,7 +275,7 @@ impl OpenAiProvider {
         let mut bytes = Vec::new();
         if response
             .content_length()
-            .is_some_and(|length| length > self.limits.token_count_response_bytes as u64)
+            .is_some_and(|length| length > response_limit as u64)
         {
             return Err(ModelError::new(
                 ErrorKind::LimitExceeded,
@@ -287,12 +292,7 @@ impl OpenAiProvider {
             let Some(chunk) = chunk else {
                 break;
             };
-            if chunk.len()
-                > self
-                    .limits
-                    .token_count_response_bytes
-                    .saturating_sub(bytes.len())
-            {
+            if chunk.len() > response_limit.saturating_sub(bytes.len()) {
                 return Err(ModelError::new(
                     ErrorKind::LimitExceeded,
                     "tokenizer response exceeds its byte limit",
@@ -300,7 +300,10 @@ impl OpenAiProvider {
             }
             bytes.extend_from_slice(&chunk);
         }
-        decode_count(&bytes)
+        match self.profile.protocol {
+            ProviderProtocol::OpenAi => decode_count(&bytes),
+            ProviderProtocol::LlamaCpp => decode_llama_count(&bytes),
+        }
     }
 
     /// Dropping this future or the returned stream cancels its network work.

@@ -1,6 +1,6 @@
 use crate::{
     ExecutionConfig,
-    engine::omlx::ManagedOmlxPlan,
+    engine::{ManagedEngine, ManagedLlamaPlan, omlx::ManagedOmlxPlan},
     ephemeral::{EphemeralChat, EphemeralChats},
     execution::{Control, Supervisor, goals, protocol, store_error},
     journal::{Job, JournalHandle},
@@ -47,6 +47,7 @@ impl Drop for SocketFile {
 pub struct ServeOptions {
     pub execution: Option<ExecutionConfig>,
     pub managed_omlx: Option<ManagedOmlxPlan>,
+    pub managed_llama: Option<ManagedLlamaPlan>,
     pub service_id: Option<String>,
     pub on_ready: Option<ReadyCallback>,
 }
@@ -98,9 +99,18 @@ async fn serve_inner(
     shutdown: impl Future<Output = ()>,
     worker_start: impl FnOnce() + Send + 'static,
 ) -> Result<()> {
-    if options.execution.is_some() && options.managed_omlx.is_some() {
+    if [
+        options.execution.is_some(),
+        options.managed_omlx.is_some(),
+        options.managed_llama.is_some(),
+    ]
+    .into_iter()
+    .filter(|specified| *specified)
+    .count()
+        > 1
+    {
         return Err(RuntimeError::State(
-            "daemon must use either external execution or managed oMLX".into(),
+            "only one execution backend can be selected".into(),
         ));
     }
     let guard = Arc::new(StateGuard::acquire(&paths)?);
@@ -180,13 +190,19 @@ async fn serve_inner(
             .await
             .map_err(|_| RuntimeError::WorkerStopped)?
             .map_err(RuntimeError::State)?;
-        let mut engine = match options.managed_omlx.take() {
-            Some(plan) => {
+        let mut engine = match (options.managed_omlx.take(), options.managed_llama.take()) {
+            (Some(plan), None) => {
                 let (execution, engine) = plan.start(&paths).await?;
                 options.execution = Some(execution);
-                Some(engine)
+                Some(ManagedEngine::Omlx(Box::new(engine)))
             }
-            None => None,
+            (None, Some(plan)) => {
+                let (execution, engine) = plan.start(&paths).await?;
+                options.execution = Some(execution);
+                Some(ManagedEngine::Llama(Box::new(engine)))
+            }
+            (None, None) => None,
+            (Some(_), Some(_)) => unreachable!("multiple managed backends rejected at entry"),
         };
         let mut monitor_engine = engine.is_some();
         let display_profile = options.execution.as_ref().map(|config| {
@@ -218,6 +234,7 @@ async fn serve_inner(
         };
         if let Some(on_ready) = options.on_ready.take() { on_ready(&lifecycle.status().identity)?; }
         let ephemeral_chats = EphemeralChats::default();
+        let resources = crate::resources::SessionResources::new(&paths);
         let mut clients = JoinSet::new();
         let mut tool_reap = tokio::time::interval(Duration::from_secs(1));
         tool_reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -239,7 +256,7 @@ async fn serve_inner(
                         break Ok(());
                     }
                 },
-                result = async { engine.as_mut().expect("configured oMLX engine").wait_for_exit().await }, if monitor_engine => {
+                result = async { engine.as_mut().expect("configured managed engine").wait_for_exit().await }, if monitor_engine => {
                     monitor_engine = false;
                     if let Err(error) = result { break Err(RuntimeError::State(error.to_string())); }
                 },
@@ -278,6 +295,7 @@ async fn serve_inner(
                 accepted = listener.accept(), if clients.len() < 64 => {
                     let (stream, _) = match accepted { Ok(accepted) => accepted, Err(error) => break Err(error.into()) };
                     let services = ConnectionServices {
+                        resources: resources.clone(),
                         ephemeral_chats: ephemeral_chats.clone(),
                         journal: journal.clone(),
                         display_profile: display_profile.clone(),
@@ -300,7 +318,7 @@ async fn serve_inner(
                 Some(permit) => engine.stop_prepared(permit).await,
                 None => engine.stop(true).await,
             };
-            result.map_err(|error| RuntimeError::State(format!("managed oMLX shutdown: {error}")))?;
+            result.map_err(|error| RuntimeError::State(format!("managed engine shutdown: {error}")))?;
         }
         loop_result
     }
@@ -322,6 +340,7 @@ async fn serve_inner(
 }
 
 struct ConnectionServices {
+    resources: crate::resources::SessionResources,
     ephemeral_chats: EphemeralChats,
     journal: JournalHandle,
     display_profile: Option<Arc<DisplayProfile>>,
@@ -335,6 +354,7 @@ struct ConnectionServices {
 
 async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<()> {
     let ConnectionServices {
+        resources,
         ephemeral_chats,
         journal: durable,
         display_profile,
@@ -451,6 +471,14 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 ErrorCode::InvalidRequest,
                 "this operation requires a persistent chat",
             ))
+        } else if let ClientAction::GetSessionResources { session_id } = request.action {
+            resources
+                .query(journal, bound.as_ref(), session_id, None)
+                .await
+        } else if let ClientAction::ExpandPromptTemplate { session_id, input } = request.action {
+            resources
+                .query(journal, bound.as_ref(), session_id, Some(input))
+                .await
         } else if matches!(request.action, ClientAction::GetDisplayProfile) {
             Ok(ServerResult::DisplayProfile(
                 display_profile.as_deref().cloned(),
@@ -831,6 +859,11 @@ fn dispatch(
         }
         ClientAction::GetGoalCard { session_id } => {
             ServerResult::GoalCard(goals::session_card_goal(store, blobs, session_id)?)
+        }
+        ClientAction::GetSessionResources { .. } | ClientAction::ExpandPromptTemplate { .. } => {
+            return Err(quip_store::StoreError::Invalid(
+                "text resources are supplied by the runtime".into(),
+            ));
         }
         ClientAction::GetDisplayProfile => {
             return Err(quip_store::StoreError::Invalid(

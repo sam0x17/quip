@@ -4,7 +4,7 @@ use quip_models::catalog::MODEL_CATALOG;
 use quip_runtime::{
     AppliedSettings, Client, CredentialMode, ExecutionSettings, RuntimePaths, Settings,
     SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore,
-    engine::omlx::{maximum_instances, verified_model_path},
+    engine::omlx::maximum_instances,
     lifecycle_status,
     service::{ServiceError, ServiceManager, ServiceSpec, SystemCommandRunner},
 };
@@ -47,6 +47,14 @@ impl Source for SettingsSource {
                 }),
                 maximum_instances().ok(),
             ),
+            ExecutionSettings::ManagedLlamaCpp(managed) => (
+                Some(managed.model.clone()),
+                Some(ManagedOmlxDraft {
+                    instances: std::num::NonZeroU32::MIN,
+                    idle_timeout_seconds: managed.idle_timeout_seconds,
+                }),
+                Some(1),
+            ),
             ExecutionSettings::JournalOnly => (None, None, None),
         };
         let draft = Draft {
@@ -66,7 +74,7 @@ impl Source for SettingsSource {
             .iter()
             .map(|entry| ModelSummary {
                 id: entry.id,
-                name: entry.name,
+                name: crate::model_cli::model_name(entry),
             })
             .collect();
         Ok(Snapshot {
@@ -119,9 +127,7 @@ impl Session for EditSession {
                             ..self.original.clone()
                         }
             });
-            if matches!(self.original.execution, ExecutionSettings::ManagedOmlx(_))
-                && !only_lightpanda
-            {
+            if self.original.execution.managed_model().is_some() && !only_lightpanda {
                 return self.save_managed(settings, &control).await;
             }
             control.begin_apply()?;
@@ -164,70 +170,89 @@ impl EditSession {
         control: &SaveControl,
     ) -> Result<Applied, String> {
         let current = self.persist(None).await?;
+        let edited = settings.is_some();
+        let desired = settings.unwrap_or_else(|| current.settings.clone());
+        let model = local_managed_model(&desired.execution)?;
         let (mut client, status) = connect(&self.paths).await?;
-        if settings.is_none() && self.is_applied(&status, &current.stamp)? {
+        if !edited && self.is_applied(&status, &current.stamp)? {
             return Ok(settings_applied(display_profile(&mut client).await));
         }
 
-        let edited = settings.is_some();
-        let mut desired = settings.unwrap_or_else(|| current.settings.clone());
-        let ExecutionSettings::ManagedOmlx(managed) = &desired.execution else {
-            return Err("Managed model settings are required.".into());
-        };
         // Use the setup lock order and keep the model pinned through startup.
         let _setup = self.store.lock_setup().map_err(staging_error)?;
         let _model = self
             .store
-            .lock_model_download(&managed.model)
+            .lock_model_download(model)
             .map_err(staging_error)?;
         let directory = desired
             .model_storage
-            .destination(&self.paths.config, &managed.model)
+            .destination(&self.paths.config, model)
             .map_err(|error| error.to_string())?;
-        crate::model_cli::check_model_destination(
-            &desired,
+        crate::model_cli::check_model_destination(&desired, &self.paths.config, model, &directory)
+            .map_err(|error| error.to_string())?;
+        let verification = crate::model_cli::platform_weights::verified_model_path(
             &self.paths.config,
-            &managed.model,
+            model,
             &directory,
+        );
+        let desired = match verification {
+            Ok(_) => desired,
+            Err(error) => {
+                let verify_message = format!(
+                    "Model files need verification. Run `quip model download {model}` and retry. {error}"
+                );
+                #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+                return Err(verify_message);
+
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                {
+                    if current.settings.execution.managed_model() == Some(model) {
+                        return Err(verify_message);
+                    }
+                    let progress = control.clone();
+                    let staged = crate::model_cli::stage_settings_model(
+                        &self.paths.config,
+                        &desired,
+                        model,
+                        control.cancellation(),
+                        move |phase, sample| {
+                            let (percent, detail) = crate::asset_download::progress_summary(sample);
+                            progress.transfer(phase, percent, detail);
+                        },
+                    )
+                    .await?;
+                    // A concurrent edit or daemon replacement invalidates the reviewed operation.
+                    self.persist(None).await?;
+                    if connect(&self.paths).await?.1.identity != status.identity {
+                        return Err(
+                            "The daemon changed during the download. Retry Save and apply changes."
+                                .into(),
+                        );
+                    }
+                    let model = model.to_owned();
+                    let mut staged_settings = desired;
+                    if directory.canonicalize().ok().as_ref() != Some(&staged) {
+                        staged_settings
+                            .model_storage
+                            .locations
+                            .insert(model, staged);
+                    }
+                    staged_settings
+                }
+            }
+        };
+        let mode = if status.identity.service_id.is_some() {
+            CredentialMode::Service
+        } else {
+            CredentialMode::Foreground
+        };
+        crate::daemon_cli::prepare_execution(
+            &self.paths,
+            &desired,
+            status.identity.executable.clone(),
+            mode,
         )
         .map_err(|error| error.to_string())?;
-        if let Err(error) = verified_model_path(&self.paths.config, &managed.model, &directory) {
-            let switching = matches!(&current.settings.execution, ExecutionSettings::ManagedOmlx(active) if active.model != managed.model);
-            if !switching {
-                return Err(format!(
-                    "Model files need verification. Run `quip model download {}` and retry. {error}",
-                    managed.model
-                ));
-            }
-            let progress = control.clone();
-            let staged = crate::model_cli::stage_settings_model(
-                &self.paths.config,
-                &desired,
-                &managed.model,
-                control.cancellation(),
-                move |phase, sample| {
-                    let (percent, detail) = crate::asset_download::progress_summary(sample);
-                    progress.transfer(phase, percent, detail);
-                },
-            )
-            .await?;
-            if directory.canonicalize().ok().as_ref() != Some(&staged) {
-                desired
-                    .model_storage
-                    .locations
-                    .insert(managed.model.clone(), staged);
-            }
-            // Daemon identity and the reviewed settings can change during a long transfer.
-            self.persist(None).await?;
-            if connect(&self.paths).await?.1.identity != status.identity {
-                return Err(
-                    "The daemon changed during the download. Retry Save and apply changes.".into(),
-                );
-            }
-        }
-        desired
-            .managed_omlx_plan(&self.paths.config, status.identity.executable.clone())
-            .map_err(|error| error.to_string())?;
 
         control.begin_apply()?;
         if status.identity.service_id.is_none() {
@@ -286,6 +311,13 @@ impl EditSession {
                 }
                 managed.model.clone_from(model);
                 managed.instances = preferences.instances;
+                managed.idle_timeout_seconds = preferences.idle_timeout_seconds;
+            }
+            (ExecutionSettings::ManagedLlamaCpp(managed), Some(model), Some(preferences)) => {
+                if preferences.instances.get() != 1 {
+                    return Err("The Linux CUDA candidate supports one model instance.".into());
+                }
+                managed.model.clone_from(model);
                 managed.idle_timeout_seconds = preferences.idle_timeout_seconds;
             }
             (ExecutionSettings::JournalOnly, None, None) => {}
@@ -376,6 +408,29 @@ impl EditSession {
                 && record.daemon == status.identity
                 && status.admission_open
         }))
+    }
+}
+
+/// Only inspect or stage weights for the backend this executable can run.
+fn local_managed_model(execution: &ExecutionSettings) -> Result<&str, String> {
+    match execution {
+        ExecutionSettings::ManagedOmlx(managed)
+            if cfg!(all(target_os = "macos", target_arch = "aarch64")) =>
+        {
+            Ok(&managed.model)
+        }
+        ExecutionSettings::ManagedLlamaCpp(managed)
+            if cfg!(all(target_os = "linux", target_arch = "x86_64")) =>
+        {
+            Ok(&managed.model)
+        }
+        ExecutionSettings::ManagedOmlx(_) => {
+            Err("Managed oMLX requires an Apple Silicon Mac.".into())
+        }
+        ExecutionSettings::ManagedLlamaCpp(_) => {
+            Err("Managed llama.cpp requires x86_64 Linux with NVIDIA CUDA.".into())
+        }
+        _ => Err("Managed model settings are required.".into()),
     }
 }
 
@@ -529,15 +584,105 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn saving_a_foreign_backend_leaves_model_files_and_settings_untouched() {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let (execution, diagnostic) = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            (
+                ExecutionSettings::ManagedLlamaCpp(Default::default()),
+                "x86_64 Linux",
+            )
+        } else {
+            (
+                ExecutionSettings::ManagedOmlx(ManagedOmlxSettings::new("/fixture/python".into())),
+                "Apple Silicon",
+            )
+        };
+        let original = store
+            .initialize(Settings {
+                execution,
+                ..Settings::default()
+            })
+            .unwrap();
+        let mut edit = SettingsSource.open(&paths).unwrap();
+        edit.draft.model_alias = Some("qwen4-standard".into());
+        let error = edit.session.save(Some(edit.draft)).await.err().unwrap();
+        assert!(error.contains(diagnostic), "{error}");
+        assert_eq!(store.load().unwrap().stamp, original.stamp);
+        assert!(!paths.config.join("models").exists());
+    }
+
+    #[test]
+    fn linux_model_edits_preserve_cuda_limits_and_reject_a_second_instance() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let managed = quip_runtime::settings::ManagedLlamaSettings {
+            context_tokens: 12_288,
+            max_active_runs: 4,
+            ..Default::default()
+        };
+        let original = Settings {
+            execution: ExecutionSettings::ManagedLlamaCpp(managed.clone()),
+            ..Settings::default()
+        };
+        let stamp = store.initialize(original.clone()).unwrap().stamp;
+        let opened = SettingsSource.open(&paths).unwrap();
+        assert_eq!(opened.max_instances, Some(1));
+        let mut draft = opened.draft;
+        let fields = draft.managed_omlx.as_mut().unwrap();
+        fields.instances = NonZeroU32::new(2).unwrap();
+        assert!(
+            opened
+                .session
+                .validate(&draft)
+                .unwrap_err()
+                .contains("one model instance")
+        );
+        draft.managed_omlx.as_mut().unwrap().instances = NonZeroU32::MIN;
+        draft.managed_omlx.as_mut().unwrap().idle_timeout_seconds = 15;
+        draft.model_alias = Some("qwen4-standard".into());
+        let edit = EditSession {
+            paths,
+            store,
+            stamp: Some(stamp),
+            original,
+            max_instances: Some(1),
+        };
+        let updated = edit.candidate(&draft).unwrap();
+        assert_eq!(
+            updated.execution,
+            ExecutionSettings::ManagedLlamaCpp(quip_runtime::settings::ManagedLlamaSettings {
+                model: "qwen4-standard".into(),
+                idle_timeout_seconds: 15,
+                ..managed
+            })
+        );
+    }
+
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    #[tokio::test]
     async fn concurrent_model_download_leaves_the_saved_settings_and_daemon_untouched() {
         let root = tempfile::tempdir_in("/tmp").unwrap();
         let paths =
             RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
         let store = SettingsStore::open(&paths.config).unwrap();
-        let managed = ManagedOmlxSettings::new(std::env::current_exe().unwrap());
+        let execution = if cfg!(target_os = "linux") {
+            ExecutionSettings::ManagedLlamaCpp(Default::default())
+        } else {
+            ExecutionSettings::ManagedOmlx(ManagedOmlxSettings::new(
+                std::env::current_exe().unwrap(),
+            ))
+        };
         let original = store
             .initialize(Settings {
-                execution: ExecutionSettings::ManagedOmlx(managed),
+                execution,
                 ..Settings::default()
             })
             .unwrap();

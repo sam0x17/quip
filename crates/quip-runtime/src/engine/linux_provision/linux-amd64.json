@@ -1,0 +1,240 @@
+{
+  "source": "aa16847d7c49c1094d076dc8e1cdd2413b485a98",
+  "oci_manifest": "sha256:5f0ce00b9b329be78ae0810af460ae9e254a5dbd3247d440f6fd8cf68f11b60f",
+  "packages": [
+    {
+      "kind": "oci",
+      "cache_name": "b5e1d5e6995a31241752fcf60937560fce83b149a66f75a379fa026e8f9c8d27.tar.gz",
+      "bytes": 225850224,
+      "sha256": "b5e1d5e6995a31241752fcf60937560fce83b149a66f75a379fa026e8f9c8d27",
+      "url": "https://ghcr.io/v2/ggml-org/llama.cpp/blobs/sha256:b5e1d5e6995a31241752fcf60937560fce83b149a66f75a379fa026e8f9c8d27",
+      "members": [
+        {
+          "member": "app/libggml-cpu-alderlake.so",
+          "name": "libggml-cpu-alderlake.so",
+          "bytes": 1516640,
+          "sha256": "64d8e206fbf0bc60cc42ec3973492443dc88700665f16f9bc99619effa599e25"
+        },
+        {
+          "member": "app/libggml-cpu-cannonlake.so",
+          "name": "libggml-cpu-cannonlake.so",
+          "bytes": 1704240,
+          "sha256": "5dae0c420a8587fe208daaae50ca9004f6e3190445a5eda1a5686700f88f506f"
+        },
+        {
+          "member": "app/libggml-cpu-cascadelake.so",
+          "name": "libggml-cpu-cascadelake.so",
+          "bytes": 1716232,
+          "sha256": "d835b4725cd15bc6ff571d17770e2940bc48d859ff9202ea6830f0870e8067af"
+        },
+        {
+          "member": "app/libggml-cpu-cooperlake.so",
+          "name": "libggml-cpu-cooperlake.so",
+          "bytes": 1716400,
+          "sha256": "5ff34f69a30112afbf6c915b5adec92850ef72ff7b9431b51b54739ab99adaea"
+        },
+        {
+          "member": "app/libggml-cpu-haswell.so",
+          "name": "libggml-cpu-haswell.so",
+          "bytes": 1516640,
+          "sha256": "e7db843287c8d1e3b747a2e36a5bf9cd00857829373b23ff352f102e7f758606"
+        },
+        {
+          "member": "app/libggml-cpu-icelake.so",
+          "name": "libggml-cpu-icelake.so",
+          "bytes": 1716232,
+          "sha256": "71f8efda404f47ab1266feeaabe4be181fe284a1492dfb5c37d9791f88a2111c"
+        },
+        {
+          "member": "app/libggml-cpu-ivybridge.so",
+          "name": "libggml-cpu-ivybridge.so",
+          "bytes": 1444040,
+          "sha256": "dfe52009966289968a1bd260a3815f616008b1863201348b7258fda4ab0645a2"
+        },
+        {
+          "member": "app/libggml-cpu-piledriver.so",
+          "name": "libggml-cpu-piledriver.so",
+          "bytes": 1439944,
+          "sha256": "6cc95e6a7ad4594fd7f45cb6b6968ab14e2eaf0f4c7557489767d02b7e69bb2e"
+        },
+        {
+          "member": "app/libggml-cpu-sandybridge.so",
+          "name": "libggml-cpu-sandybridge.so",
+          "bytes": 1421392,
+          "sha256": "e1b1cd509fd9dab9bc23fda4854ad95f3d47e0f7d5d47a5b7ef9579a424fb7b8"
+        },
+        {
+          "member": "app/libggml-cpu-sapphirerapids.so",
+          "name": "libggml-cpu-sapphirerapids.so",
+          "bytes": 1986376,
+          "sha256": "958eb7785795481fdc098b7ea7bfd8225ea123120d00aa1cb2480422120757df"
+        },
+        {
+          "member": "app/libggml-cpu-skylakex.so",
+          "name": "libggml-cpu-skylakex.so",
+          "bytes": 1704240,
+          "sha256": "8664edc9379e0cf95820f7464ae0926bc77a5753bf482c7c2361e019a6e98e4c"
+        },
+        {
+          "member": "app/libggml-cpu-sse42.so",
+          "name": "libggml-cpu-sse42.so",
+          "bytes": 1094568,
+          "sha256": "cb2341d60012bd9826c2ff9df2c237cdfd63ec01a5cf872b6bb97ac5d1016d37"
+        },
+        {
+          "member": "app/libggml-cpu-x64.so",
+          "name": "libggml-cpu-x64.so",
+          "bytes": 1070112,
+          "sha256": "4da8b22ab7112089561d6ef34be5e4ab7d5240e7198735c00093b8eb7bee7e20"
+        },
+        {
+          "member": "app/libggml-cpu-zen4.so",
+          "name": "libggml-cpu-zen4.so",
+          "bytes": 1716400,
+          "sha256": "fd000e79d80e248d606eacd84fd2a6afd9a5d069bbb87595a419f1106bad22a9"
+        },
+        {
+          "member": "app/libggml-cuda.so",
+          "name": "libggml-cuda.so",
+          "bytes": 233150136,
+          "sha256": "f04fda77a1cb4012b75028a7201805c11c4e11c03941a74d6dbc6dcb69a2a817"
+        },
+        {
+          "member": "app/libllama-server-impl.so",
+          "name": "libllama-server-impl.so",
+          "bytes": 8274600,
+          "sha256": "dd17e223d6898515449a2856857124a3eca4a72cc270fda4e48d713f5c49a53c"
+        },
+        {
+          "member": "app/libllama-common.so.1.1.1",
+          "name": "libllama-common.so.1",
+          "bytes": 7452928,
+          "sha256": "f6bb1352380303e1b1a4253d3d906d80b2398112206920433e90edf36ff9614a"
+        },
+        {
+          "member": "app/libmtmd.so.1.1.1",
+          "name": "libmtmd.so.1",
+          "bytes": 3133680,
+          "sha256": "a15899dcea1e632e3f13221ecda8581dd06638119896eaef25b46fc07545fc2a"
+        },
+        {
+          "member": "app/libllama.so.1.1.1",
+          "name": "libllama.so.1",
+          "bytes": 6317304,
+          "sha256": "f573388c87b1f510bb1904a6332970b73ecc9ff77f50c7880bd48636f237f06b"
+        },
+        {
+          "member": "app/libggml.so.1.2.0",
+          "name": "libggml.so.1",
+          "bytes": 55648,
+          "sha256": "046fc6586ba08dc0b3469f0a6f95cab8723388ec2e35aee5408ecb8d6ce67ca5"
+        },
+        {
+          "member": "app/libggml-base.so.1.2.0",
+          "name": "libggml-base.so.1",
+          "bytes": 980640,
+          "sha256": "28855eea8b25c48656e575265dff647a86f10b65795ecd682029673c5f68240e"
+        }
+      ]
+    },
+    {
+      "kind": "oci",
+      "cache_name": "94bb366f992f640061cd9c02cfece006e9493dea346ee920c760d91569569ba0.tar.gz",
+      "bytes": 31131,
+      "sha256": "94bb366f992f640061cd9c02cfece006e9493dea346ee920c760d91569569ba0",
+      "url": "https://ghcr.io/v2/ggml-org/llama.cpp/blobs/sha256:94bb366f992f640061cd9c02cfece006e9493dea346ee920c760d91569569ba0",
+      "members": [
+        {
+          "member": "app/llama-server",
+          "name": "llama-server",
+          "bytes": 26664,
+          "sha256": "58f016e60d05853db12f863a9ad1e8294887f0f0f61e68c9b5bc42549fc0f281"
+        }
+      ]
+    },
+    {
+      "kind": "deb",
+      "cache_name": "cuda-cudart-12-8.deb",
+      "bytes": 169754,
+      "sha256": "929554bc2f0831eefec4e212897d0cbb0db70cab75c5eeadd2a4a43e7d7ffb68",
+      "url": "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-cudart-12-8_12.8.90-1_amd64.deb",
+      "members": [
+        {
+          "member": "usr/local/cuda-12.8/targets/x86_64-linux/lib/libcudart.so.12.8.90",
+          "name": "libcudart.so.12",
+          "bytes": 728800,
+          "sha256": "c3a75b33af334a3486d197dbd1584a2985183ba4688d237a2be5f2f679329920"
+        },
+        {
+          "member": "usr/share/doc/cuda-cudart-12-8/copyright",
+          "name": "cuda-cudart-12-8-LICENSE",
+          "bytes": 63021,
+          "sha256": "e2c71babfd18a8e69542dd7e9ca018f9caa438094001a58e6bc4d8c999bf0d07"
+        }
+      ]
+    },
+    {
+      "kind": "deb",
+      "cache_name": "libcublas-12-8.deb",
+      "bytes": 463506160,
+      "sha256": "4542f8bf12d6f21c4ec305da66ce59cfe694458e38768a7bf80bed07601c10e7",
+      "url": "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/libcublas-12-8_12.8.4.1-1_amd64.deb",
+      "members": [
+        {
+          "member": "usr/local/cuda-12.8/targets/x86_64-linux/lib/libcublas.so.12.8.4.1",
+          "name": "libcublas.so.12",
+          "bytes": 116388640,
+          "sha256": "031ce6c2cbfbb9468f040527cab5c599069ce5609e73e28f87503881063eac21"
+        },
+        {
+          "member": "usr/local/cuda-12.8/targets/x86_64-linux/lib/libcublasLt.so.12.8.4.1",
+          "name": "libcublasLt.so.12",
+          "bytes": 751771728,
+          "sha256": "10b5e6631cf8115c661eb895ed1533826308b58f7956466f53d236a40c9b622c"
+        },
+        {
+          "member": "usr/share/doc/libcublas-12-8/copyright",
+          "name": "libcublas-12-8-LICENSE",
+          "bytes": 63021,
+          "sha256": "e2c71babfd18a8e69542dd7e9ca018f9caa438094001a58e6bc4d8c999bf0d07"
+        }
+      ]
+    },
+    {
+      "kind": "deb",
+      "cache_name": "libnccl2.deb",
+      "bytes": 178939324,
+      "sha256": "6f5e4ae46de66133bc9699338b5a60871f3e42e0ad1601563a7612d96812eb3f",
+      "url": "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/libnccl2_2.25.1-1+cuda12.8_amd64.deb",
+      "members": [
+        {
+          "member": "usr/lib/x86_64-linux-gnu/libnccl.so.2.25.1",
+          "name": "libnccl.so.2",
+          "bytes": 383583952,
+          "sha256": "42ba6acaf7c1211480668f252c71801c8f54c72424f59f8a4d5462f394796ad6"
+        },
+        {
+          "member": "usr/share/doc/libnccl2/copyright",
+          "name": "libnccl2-LICENSE",
+          "bytes": 1895,
+          "sha256": "0f0174a6b4e0b33ac26375bf729533075b32f4c51a5b6802a3d742d7dcdc9a76"
+        }
+      ]
+    },
+    {
+      "kind": "file",
+      "cache_name": "llama.cpp-LICENSE",
+      "bytes": 1078,
+      "sha256": "94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d",
+      "url": "https://raw.githubusercontent.com/ggml-org/llama.cpp/aa16847d7c49c1094d076dc8e1cdd2413b485a98/LICENSE",
+      "members": [
+        {
+          "member": "LICENSE",
+          "name": "llama.cpp-LICENSE",
+          "bytes": 1078,
+          "sha256": "94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d"
+        }
+      ]
+    }
+  ]
+}

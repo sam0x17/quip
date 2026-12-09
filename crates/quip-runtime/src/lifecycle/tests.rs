@@ -152,8 +152,9 @@ async fn failed_preparation_can_be_explicitly_aborted() {
 async fn ordinary_managed_stop_gates_backend_admission_until_aborted_or_committed() {
     use crate::engine::omlx::{OmlxError, tests::start_mock};
     let (directory, mut lifecycle, journal) = fixture();
-    let mut engine = start_mock(directory.path()).await.unwrap();
+    let engine = start_mock(directory.path()).await.unwrap();
     let admission = engine.admission();
+    let mut engine = crate::engine::ManagedEngine::Omlx(Box::new(engine));
 
     std::fs::write(directory.path().join("fixture-mode"), "waiting").unwrap();
     let ticket = ShutdownTicket::new(&lifecycle.status(), false);
@@ -225,5 +226,8 @@ async fn ordinary_managed_stop_gates_backend_admission_until_aborted_or_committe
         .take_engine_shutdown()
         .expect("backend drain guard");
     engine.stop_prepared(permit).await.unwrap();
-    assert!(engine.status().await.unwrap().is_none());
+    let crate::engine::ManagedEngine::Omlx(mut owned) = engine else {
+        unreachable!()
+    };
+    assert!(owned.status().await.unwrap().is_none());
 }

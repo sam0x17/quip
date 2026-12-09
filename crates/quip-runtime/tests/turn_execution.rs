@@ -32,6 +32,8 @@ mod goals;
 mod live;
 #[path = "turn_execution/mcp.rs"]
 mod mcp;
+#[path = "turn_execution/resources.rs"]
+mod resources;
 
 async fn bounded<T>(future: impl Future<Output = T>) -> T {
     timeout(Duration::from_secs(10), future)
@@ -122,6 +124,22 @@ impl Fixture {
         })
         .await;
         (daemon, client)
+    }
+
+    fn ephemeral_create(&self) -> ClientAction {
+        // An empty captured environment keeps fixture turns independent of the
+        // developer's global skills and prompt resources.
+        ClientAction::OpenEphemeral {
+            request: Box::new(CommandRequest::new(Command::CreateSession {
+                id: SessionId::new(),
+                branch_id: BranchId::new(),
+                parent_id: None,
+                cwd: self.cwd.to_string_lossy().into_owned(),
+                name: String::new(),
+                environment: None,
+            })),
+            environment: InlineEnvironment(String::new()),
+        }
     }
 
     async fn session(&self, client: &mut Client) -> Session {
@@ -357,8 +375,7 @@ fn receipt_run(receipt: &CommandOutcome) -> Run {
 async fn stale_ephemeral_start_cannot_repeat_a_previous_daemons_external_effect() {
     let (listener, endpoint) = listener().await;
     let fixture = Fixture::new();
-    let create =
-        EnvironmentStore::create_session(&fixture.paths.state, &fixture.cwd, true).unwrap();
+    let create = fixture.ephemeral_create();
     let (daemon, mut client) = fixture.start(&endpoint).await;
     let created = command(ask(&mut client, create.clone()).await);
     let CommandResult::Session(session) = created.result else {
@@ -403,8 +420,7 @@ async fn ephemeral_turn_detaches_replays_only_its_receipt_and_disappears_on_comp
     let (listener, endpoint) = listener().await;
     let fixture = Fixture::new();
     let (daemon, mut original) = fixture.start(&endpoint).await;
-    let create =
-        EnvironmentStore::create_session(&fixture.paths.state, &fixture.cwd, true).unwrap();
+    let create = fixture.ephemeral_create();
     let receipt = command(ask(&mut original, create.clone()).await);
     let CommandResult::Session(ref session) = receipt.result else {
         panic!("expected session")
