@@ -324,6 +324,13 @@ pub enum Event {
         created_nodes: u64,
         read_only: bool,
     },
+    /// A native export became a new chat. Nothing in it was executed.
+    SessionImported {
+        sha256: String,
+        format_version: u32,
+        branches: u64,
+        nodes: u64,
+    },
     RunChanged(Run),
     InputQueueChanged {
         branch_id: BranchId,

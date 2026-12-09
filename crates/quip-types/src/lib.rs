@@ -14,6 +14,7 @@ mod lifecycle;
 mod live;
 mod message;
 mod protocol;
+mod transfer;
 
 pub use agent::*;
 pub use appearance::Appearance;
@@ -26,6 +27,7 @@ pub use lifecycle::*;
 pub use live::*;
 pub use message::*;
 pub use protocol::*;
+pub use transfer::*;
 
 pub const JOURNAL_VERSION: u32 = 1;
 pub const PROTOCOL_VERSION: u32 = 2;

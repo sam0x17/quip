@@ -1,0 +1,1139 @@
+#![cfg(unix)]
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use quip_store::{
+    BlobStore, InspectedSessionExport, MAX_EXPORT_BRANCHES, MAX_EXPORT_NODES, MAX_RECORD_BYTES,
+    PiImportRequest, PiImportRevision, PreparedImport, PreparedImportEntry, SessionImportRequest,
+    Store, StoreError, inspect_session_export, is_session_export_header,
+};
+use quip_types::*;
+use rusqlite::{Connection, OpenFlags};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeMap, io::Read, os::unix::fs::PermissionsExt};
+use tempfile::TempDir;
+
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\nsynthetic image bytes";
+const PI_SOURCE: &str = concat!(
+    "{\"type\":\"session\",\"version\":3,\"id\":\"pi-source\",\"cwd\":\"/pi/project\"}\n",
+    "{\"type\":\"message\",\"id\":\"a1\",\"parentId\":null,\"message\":{\"role\":\"user\",\"content\":\"hello  \\u00e9\"}}\n",
+);
+
+struct Journal {
+    temp: TempDir,
+    store: Store,
+    blobs: BlobStore,
+}
+
+fn journal() -> Journal {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = Store::open(temp.path().join("journal.sqlite3")).unwrap();
+    let blobs = BlobStore::open(temp.path().join("blobs")).unwrap();
+    Journal { temp, store, blobs }
+}
+
+fn execute(store: &mut Store, command: Command) -> CommandResult {
+    store
+        .execute(&CommandRequest::new(command), 1_000)
+        .unwrap()
+        .result
+}
+
+fn create(store: &mut Store, name: &str, environment: EnvironmentId) -> Session {
+    match execute(
+        store,
+        Command::CreateSession {
+            id: SessionId::new(),
+            branch_id: BranchId::new(),
+            parent_id: None,
+            cwd: "/synthetic/source project".into(),
+            name: name.into(),
+            environment: Some(environment),
+        },
+    ) {
+        CommandResult::Session(session) => session,
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+fn append(store: &mut Store, chat: SessionId, payload: NodePayload) -> ConversationNode {
+    let session = store.get_session(chat).unwrap();
+    let branch = store.get_branch(session.active_branch).unwrap();
+    match execute(
+        store,
+        Command::AppendNode {
+            session_id: chat,
+            branch_id: branch.id,
+            expected_revision: branch.context_revision,
+            id: NodeId::new(),
+            payload,
+            lease: None,
+            consume_mail: None,
+        },
+    ) {
+        CommandResult::Node { node, .. } => node,
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+fn message(role: Role, content: Vec<ContentBlock>) -> NodePayload {
+    NodePayload::Message(Message {
+        role,
+        content,
+        tool_call_id: None,
+        model: Some("synthetic-model".into()),
+        usage: Some(TokenUsage {
+            input: 12,
+            output: 3,
+            cache_read: 0,
+            cache_write: 0,
+        }),
+    })
+}
+
+fn tool_result(call: &str, text: &str) -> NodePayload {
+    NodePayload::Message(Message {
+        role: Role::Tool,
+        content: vec![ContentBlock::text(text)],
+        tool_call_id: Some(call.into()),
+        model: None,
+        usage: None,
+    })
+}
+
+fn tool_call(call: &str, command: &str) -> ContentBlock {
+    ContentBlock::ToolCall {
+        call_id: call.into(),
+        name: "bash".into(),
+        arguments: json!({ "command": command }),
+    }
+}
+
+/// A chat with two branches, a label, an image, a text attachment, a tool
+/// call, and records that refer to other entries: a context edit, a branch
+/// summary of the other branch, and a compaction.
+fn rich_chat(journal: &mut Journal, environment: EnvironmentId) -> Session {
+    let store = &mut journal.store;
+    let chat = create(store, "Transfer fixture", environment);
+    let image = journal.blobs.put(PNG, "image/png", 1024).unwrap();
+    let long = "attachment line\n".repeat(64);
+    let text = journal
+        .blobs
+        .put(long.as_bytes(), "text/plain", 4096)
+        .unwrap();
+    let first = append(
+        store,
+        chat.id,
+        message(
+            Role::User,
+            vec![
+                ContentBlock::text("Inspect this"),
+                ContentBlock::Image { source: image },
+            ],
+        ),
+    );
+    append(
+        store,
+        chat.id,
+        message(
+            Role::Assistant,
+            vec![
+                ContentBlock::Thinking {
+                    text: "private reasoning".into(),
+                },
+                ContentBlock::TextBlob {
+                    source: text,
+                    preview: "attachment line".into(),
+                    kind: TextBlobKind::Text,
+                },
+                tool_call("call-1", "ls -la"),
+            ],
+        ),
+    );
+    let listed = append(store, chat.id, tool_result("call-1", "file-a\nfile-b"));
+    let session = store.get_session(chat.id).unwrap();
+    let head = store.get_branch(session.active_branch).unwrap();
+    execute(
+        store,
+        Command::SetTreeLabel {
+            session_id: chat.id,
+            node_id: first.id,
+            label: Some("checkpoint".into()),
+            expected_revision: session.metadata_revision,
+            expected_context_revision: head.context_revision,
+        },
+    );
+    // A second branch from the first message, selected as the active branch.
+    let branch = BranchId::new();
+    execute(
+        store,
+        Command::ForkBranch {
+            session_id: chat.id,
+            id: branch,
+            from: Some(first.id),
+        },
+    );
+    let session = store.get_session(chat.id).unwrap();
+    execute(
+        store,
+        Command::SelectBranch {
+            session_id: chat.id,
+            expected_revision: session.metadata_revision,
+            branch_id: branch,
+        },
+    );
+    let alternate = append(
+        store,
+        chat.id,
+        message(
+            Role::Assistant,
+            vec![ContentBlock::text("Alternate answer")],
+        ),
+    );
+    append(
+        store,
+        chat.id,
+        NodePayload::ContextEdit {
+            target: first.id,
+            replacement: Some(vec![ContentBlock::text("Inspect the edited request")]),
+        },
+    );
+    append(
+        store,
+        chat.id,
+        NodePayload::BranchSummary {
+            from: listed.id,
+            summary: "The **first** branch listed two files.".into(),
+        },
+    );
+    let revision = store.get_branch(branch).unwrap().context_revision;
+    append(
+        store,
+        chat.id,
+        NodePayload::Compaction {
+            summary: "Earlier work was compacted.".into(),
+            first_kept: Some(alternate.id),
+            source_revision: revision,
+            system_checkpoint: SystemPatch {
+                sections: vec![("base".into(), Some("Synthetic base prompt".into()))],
+                ..SystemPatch::default()
+            },
+        },
+    );
+    store.get_session(chat.id).unwrap()
+}
+
+fn export(journal: &Journal, chat: SessionId) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let summary = journal
+        .store
+        .export_session_jsonl(chat, &journal.blobs, &mut bytes, 5_000)
+        .unwrap();
+    assert_eq!(summary.bytes, bytes.len() as u64);
+    assert_eq!(summary.sha256, digest(&bytes));
+    bytes
+}
+
+fn digest(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn request<'a>(export: &'a InspectedSessionExport) -> SessionImportRequest<'a> {
+    SessionImportRequest {
+        export,
+        cwd: "/synthetic/imported",
+        environment: EnvironmentId::new(),
+    }
+}
+
+fn import(
+    journal: &mut Journal,
+    bytes: &[u8],
+    environment: EnvironmentId,
+) -> Result<(Session, bool), StoreError> {
+    let inspected = inspect_session_export(bytes)?;
+    journal.store.import_session_export(
+        bytes,
+        &journal.blobs,
+        SessionImportRequest {
+            environment,
+            ..request(&inspected)
+        },
+        9_000,
+    )
+}
+
+/// Everything a reader sees, with IDs replaced by their position in the tree.
+/// A reference that leaves the chat shows as null, so an unmapped ID differs.
+fn projection(store: &Store, chat: SessionId) -> Vec<Value> {
+    let page = store.read_session_tree(chat, None, 1_000).unwrap();
+    assert!(page.next.is_none());
+    let index: BTreeMap<NodeId, usize> = page
+        .entries
+        .iter()
+        .rev()
+        .enumerate()
+        .map(|(index, entry)| (entry.id, index))
+        .collect();
+    page.entries
+        .iter()
+        .rev()
+        .map(|entry| {
+            let node = store.get_session_node(chat, entry.id).unwrap();
+            let mut payload = serde_json::to_value(&node.payload).unwrap();
+            for pointer in [
+                "/data/target",
+                "/data/first_kept",
+                "/data/from",
+                "/data/data/target",
+            ] {
+                if let Some(target) = payload.pointer_mut(pointer)
+                    && let Some(id) = target.as_str()
+                {
+                    *target = json!(index.get(&id.parse::<NodeId>().unwrap()));
+                }
+            }
+            json!({
+                "parent": entry.parent.map(|parent| index[&parent]),
+                "kind": entry.kind,
+                "preview": entry.preview,
+                "active": entry.on_active_path,
+                "label": entry.label,
+                "created_at": node.created_at,
+                "payload": payload,
+            })
+        })
+        .collect()
+}
+
+/// Rewrite records and recompute the trailer so only the change is tested.
+fn rewrite(bytes: &[u8], mut edit: impl FnMut(usize, &mut Value)) -> Vec<u8> {
+    let text = std::str::from_utf8(bytes).unwrap();
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    lines.pop();
+    for (index, line) in lines.iter_mut().enumerate() {
+        let mut record: Value = serde_json::from_str(line).unwrap();
+        edit(index, &mut record);
+        *line = serde_json::to_string(&record).unwrap();
+    }
+    let mut output = String::new();
+    for line in &lines {
+        output.push_str(line);
+        output.push('\n');
+    }
+    let end = json!({"type": "end", "sha256": digest(output.as_bytes())});
+    output.push_str(&end.to_string());
+    output.push('\n');
+    output.into_bytes()
+}
+
+fn state(journal: &Journal) -> (usize, u64) {
+    (
+        journal.store.list_sessions(100).unwrap().len(),
+        journal.store.last_event_sequence().unwrap(),
+    )
+}
+
+/// Node, blob, and chunk contents, without the IDs that each import renews.
+fn contents(bytes: &[u8]) -> Vec<Value> {
+    std::str::from_utf8(bytes)
+        .unwrap()
+        .lines()
+        .filter_map(|line| {
+            let record: Value = serde_json::from_str(line).unwrap();
+            matches!(
+                record["type"].as_str(),
+                Some("node" | "blob" | "blob_chunk")
+            )
+            .then(|| {
+                json!([
+                    record["type"],
+                    record["payload"]["type"],
+                    record["base64"],
+                    record["sha256"]
+                ])
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn round_trip_preserves_every_branch_label_and_attachment() {
+    let mut source = journal();
+    let secret_environment = EnvironmentId::new();
+    let chat = rich_chat(&mut source, secret_environment);
+    let bytes = export(&source, chat.id);
+    let text = std::str::from_utf8(&bytes).unwrap();
+    assert!(is_session_export_header(
+        text.lines().next().unwrap().as_bytes()
+    ));
+    assert!(!text.contains(&secret_environment.to_string()));
+
+    let inspected = inspect_session_export(&bytes[..]).unwrap();
+    assert_eq!(inspected.sha256, digest(&bytes));
+    assert_eq!(inspected.original_session_id, chat.id);
+    assert_eq!(inspected.name, "Transfer fixture");
+    assert_eq!(inspected.cwd, "/synthetic/source project");
+    assert_eq!(inspected.created_at, chat.created_at);
+    assert_eq!(inspected.updated_at, chat.updated_at);
+    assert_eq!(
+        (inspected.branches, inspected.nodes, inspected.blobs),
+        (2, 8, 2)
+    );
+
+    let mut target = journal();
+    let local_environment = EnvironmentId::new();
+    let (imported, applied) = import(&mut target, &bytes, local_environment).unwrap();
+    assert!(applied);
+    assert_ne!(imported.id, chat.id);
+    assert_ne!(imported.active_branch, chat.active_branch);
+    assert_eq!(imported.name, chat.name);
+    assert_eq!(imported.cwd, "/synthetic/imported");
+    assert_eq!(imported.environment, Some(local_environment));
+    assert_eq!(imported.created_at, chat.created_at);
+    assert_eq!(imported.parent_id, None);
+    assert_eq!(
+        projection(&target.store, imported.id),
+        projection(&source.store, chat.id)
+    );
+    assert_eq!(
+        target
+            .store
+            .session_stats(imported.id, &target.blobs)
+            .unwrap(),
+        source.store.session_stats(chat.id, &source.blobs).unwrap()
+    );
+    let image = BlobRef {
+        sha256: digest(PNG),
+        byte_length: PNG.len() as u64,
+        media_type: "image/png".into(),
+    };
+    let mut copied = Vec::new();
+    target
+        .blobs
+        .open_reader(&image)
+        .unwrap()
+        .read_to_end(&mut copied)
+        .unwrap();
+    assert_eq!(copied, PNG);
+
+    // Re-exporting the copy produces the same records apart from IDs and times.
+    let again = export(&target, imported.id);
+    assert_eq!(contents(&again), contents(&bytes));
+
+    // The original journal can import its own export as an independent copy.
+    let (copy, applied) = import(&mut source, &bytes, local_environment).unwrap();
+    assert!(applied);
+    assert_ne!(copy.id, chat.id);
+    assert_eq!(
+        projection(&source.store, copy.id),
+        projection(&source.store, chat.id)
+    );
+}
+
+#[test]
+fn references_between_entries_point_into_the_copy() {
+    let mut source = journal();
+    let chat = rich_chat(&mut source, EnvironmentId::new());
+    let bytes = export(&source, chat.id);
+    let mut target = journal();
+    let (imported, _) = import(&mut target, &bytes, EnvironmentId::new()).unwrap();
+
+    let nodes = |store: &Store, chat: SessionId| -> Vec<ConversationNode> {
+        let mut entries = store.read_session_tree(chat, None, 100).unwrap().entries;
+        entries.reverse();
+        entries
+            .iter()
+            .map(|entry| store.get_session_node(chat, entry.id).unwrap())
+            .collect()
+    };
+    let original = nodes(&source.store, chat.id);
+    let copied = nodes(&target.store, imported.id);
+    let position = |nodes: &[ConversationNode], id: NodeId| {
+        nodes.iter().position(|node| node.id == id).unwrap()
+    };
+    let mut seen = 0;
+    for (before, after) in original.iter().zip(&copied) {
+        let references = match (&before.payload, &after.payload) {
+            (
+                NodePayload::ContextEdit { target: from, .. },
+                NodePayload::ContextEdit { target: to, .. },
+            )
+            | (
+                NodePayload::Compaction {
+                    first_kept: Some(from),
+                    ..
+                },
+                NodePayload::Compaction {
+                    first_kept: Some(to),
+                    ..
+                },
+            )
+            | (
+                NodePayload::BranchSummary { from, .. },
+                NodePayload::BranchSummary { from: to, .. },
+            )
+            | (
+                NodePayload::ImportedMetadata(ImportedMetadata::Label { target: from, .. }),
+                NodePayload::ImportedMetadata(ImportedMetadata::Label { target: to, .. }),
+            ) => Some((*from, *to)),
+            _ => None,
+        };
+        if let Some((from, to)) = references {
+            assert_ne!(from, to, "{:?}", after.payload);
+            assert_eq!(position(&copied, to), position(&original, from));
+            seen += 1;
+        }
+    }
+    assert_eq!(seen, 4);
+}
+
+#[test]
+fn every_revision_of_a_followed_pi_import_round_trips() {
+    let mut source = journal();
+    let original = pi_revisions(&mut source);
+    let chat = source.store.get_session(original.session_id).unwrap();
+    let bytes = export(&source, chat.id);
+    let inspected = inspect_session_export(&bytes[..]).unwrap();
+    // Every revision adds branches for its heads, so the chat has more
+    // branches than nodes.
+    assert_eq!((inspected.branches, inspected.nodes), (8, 6));
+
+    let mut target = journal();
+    let (imported, applied) = import(&mut target, &bytes, EnvironmentId::new()).unwrap();
+    assert!(applied);
+    assert_eq!(
+        projection(&target.store, imported.id),
+        projection(&source.store, chat.id)
+    );
+    let copied = target.store.session_pi_import(imported.id).unwrap();
+    assert_eq!(copied.revision, 4);
+    let identity = format!("transfer:{}", imported.id);
+    assert_eq!(copied.source_identity, identity);
+    for revision in 1..=4 {
+        let before = source
+            .store
+            .get_pi_import(&original.source_identity, revision)
+            .unwrap();
+        let after = target.store.get_pi_import(&identity, revision).unwrap();
+        assert_eq!(after.source, before.source);
+        assert_eq!(after.entry_count, before.entry_count);
+        let mut restored = Vec::new();
+        target
+            .blobs
+            .open_reader(&after.source)
+            .unwrap()
+            .read_to_end(&mut restored)
+            .unwrap();
+        assert_eq!(digest(&restored), before.source.sha256);
+        let mappings = target
+            .store
+            .pi_import_entry_mappings(&identity, revision)
+            .unwrap();
+        assert_eq!(mappings.len(), revision as usize + 2);
+        for mapping in &mappings {
+            let node = target
+                .store
+                .get_session_node(imported.id, mapping.node_id)
+                .unwrap();
+            let NodePayload::Message(message) = node.payload else {
+                panic!("unexpected {:?}", node.payload);
+            };
+            assert_eq!(
+                message.content,
+                vec![ContentBlock::text(&mapping.source_id)]
+            );
+        }
+        let branches = target
+            .store
+            .pi_import_branches(&identity, revision, None, 10)
+            .unwrap();
+        assert_eq!(branches.len(), 2);
+    }
+
+    // The copy exports and imports again.
+    let again = export(&target, imported.id);
+    assert_eq!(contents(&again), contents(&bytes));
+    let mut third = journal();
+    let (copy, applied) = import(&mut third, &again, EnvironmentId::new()).unwrap();
+    assert!(applied);
+    assert_eq!(
+        projection(&third.store, copy.id),
+        projection(&source.store, chat.id)
+    );
+}
+
+#[test]
+fn reimporting_the_same_file_returns_the_first_chat() {
+    let mut source = journal();
+    let chat = rich_chat(&mut source, EnvironmentId::new());
+    let bytes = export(&source, chat.id);
+    let mut target = journal();
+    let (first, applied) = import(&mut target, &bytes, EnvironmentId::new()).unwrap();
+    assert!(applied);
+    let before = state(&target);
+    let (second, applied) = import(&mut target, &bytes, EnvironmentId::new()).unwrap();
+    assert!(!applied);
+    assert_eq!(second.id, first.id);
+    assert_eq!(state(&target), before);
+    assert_eq!(
+        target.store.session_import(&digest(&bytes)).unwrap(),
+        Some(first.id)
+    );
+}
+
+#[test]
+fn transferred_history_needs_a_new_user_turn_before_it_runs() {
+    let mut source = journal();
+    let chat = rich_chat(&mut source, EnvironmentId::new());
+    let bytes = export(&source, chat.id);
+    let mut target = journal();
+    let (imported, _) = import(&mut target, &bytes, EnvironmentId::new()).unwrap();
+    let begin = CommandRequest::new(Command::BeginRun {
+        id: RunId::new(),
+        session_id: imported.id,
+        branch_id: imported.active_branch,
+    });
+    assert!(matches!(
+        target.store.execute(&begin, 9_100),
+        Err(StoreError::Conflict(message)) if message.contains("new user turn")
+    ));
+    assert!(target.store.active_run(imported.id).unwrap().is_none());
+    let revision = target
+        .store
+        .get_branch(imported.active_branch)
+        .unwrap()
+        .context_revision;
+    target
+        .store
+        .execute(
+            &CommandRequest::new(Command::BeginTurn {
+                id: RunId::new(),
+                session_id: imported.id,
+                branch_id: imported.active_branch,
+                expected_revision: revision,
+                user_node_id: NodeId::new(),
+                message: Message::text(Role::User, "continue here"),
+            }),
+            9_200,
+        )
+        .unwrap();
+}
+
+#[test]
+fn damaged_files_are_rejected_without_a_partial_chat() {
+    let mut source = journal();
+    let chat = rich_chat(&mut source, EnvironmentId::new());
+    let bytes = export(&source, chat.id);
+    let other = rich_chat(&mut source, EnvironmentId::new());
+    let other = export(&source, other.id);
+    let mut target = journal();
+    let before = state(&target);
+    let check = |target: &mut Journal, damaged: &[u8], expected: &str| {
+        let inspected = inspect_session_export(damaged);
+        assert!(
+            matches!(&inspected, Err(StoreError::Invalid(message)) if message.contains(expected)),
+            "{expected}: {inspected:?}"
+        );
+        let imported = import(target, damaged, EnvironmentId::new());
+        assert!(imported.is_err(), "{expected}");
+        assert_eq!(state(target), before, "{expected}");
+    };
+
+    // Every truncation, at and between line boundaries, is detected.
+    let mut boundaries: Vec<usize> = bytes
+        .iter()
+        .enumerate()
+        .filter(|(_, byte)| **byte == b'\n')
+        .map(|(index, _)| index + 1)
+        .collect();
+    boundaries.pop();
+    for &end in &boundaries {
+        check(&mut target, &bytes[..end], "truncated");
+        check(&mut target, &bytes[..end - 7], "truncated");
+    }
+    check(&mut target, &bytes[..bytes.len() - 1], "truncated");
+
+    let mut changed = bytes.clone();
+    let position = std::str::from_utf8(&bytes)
+        .unwrap()
+        .find("Alternate answer")
+        .unwrap();
+    changed[position] = b'a';
+    check(&mut target, &changed, "checksum");
+
+    let mut trailing = bytes.clone();
+    trailing.extend_from_slice(b"{}\n");
+    check(&mut target, &trailing, "follows");
+
+    // Structurally invalid content with a valid trailer fails inspection, so
+    // it never reaches the journal.
+    let orphan = rewrite(&bytes, |_, record| {
+        if record["type"] == "node" && record["parent"].is_string() {
+            record["parent"] = json!(NodeId::new().to_string());
+        }
+    });
+    check(&mut target, &orphan, "does not precede");
+    let later_boundary = rewrite(&bytes, |_, record| {
+        if record["payload"]["type"] == "compaction" {
+            record["payload"]["data"]["first_kept"] = json!(NodeId::new().to_string());
+        }
+    });
+    check(&mut target, &later_boundary, "does not precede");
+    let undeclared_branch = rewrite(&bytes, |_, record| {
+        if record["type"] == "node" {
+            record["branch"] = json!(BranchId::new().to_string());
+        }
+    });
+    check(&mut target, &undeclared_branch, "undeclared branch");
+    let mut first_node = None;
+    let repeated_node = rewrite(&bytes, |_, record| {
+        if record["type"] == "node" {
+            match &first_node {
+                None => first_node = Some(record["id"].clone()),
+                Some(id) if record["parent"] == *id => record["id"] = id.clone(),
+                Some(_) => {}
+            }
+        }
+    });
+    check(&mut target, &repeated_node, "repeats a node");
+    let dangling_head = rewrite(&bytes, |_, record| {
+        if record["type"] == "branch" {
+            record["head"] = json!(NodeId::new().to_string());
+        }
+    });
+    check(&mut target, &dangling_head, "do not match");
+
+    let unknown = rewrite(&bytes, |index, record| {
+        if index == 1 {
+            record["unexpected"] = json!(true);
+        }
+    });
+    check(&mut target, &unknown, "not valid");
+
+    let reordered = {
+        let text = std::str::from_utf8(&bytes).unwrap();
+        let mut lines: Vec<&str> = text.lines().collect();
+        // A branch after the first node, which belongs to the first branch.
+        lines.swap(2, 3);
+        let joined = lines.join("\n") + "\n";
+        rewrite(joined.as_bytes(), |_, _| {})
+    };
+    check(&mut target, &reordered, "out of order");
+
+    let changed_blob = rewrite(&bytes, |_, record| {
+        if record["type"] == "blob_chunk" && record["offset"] == 0 {
+            let mut data = STANDARD.decode(record["base64"].as_str().unwrap()).unwrap();
+            data[0] ^= 1;
+            record["base64"] = json!(STANDARD.encode(data));
+        }
+    });
+    check(&mut target, &changed_blob, "digest");
+
+    let missing_blob = {
+        let text = std::str::from_utf8(&bytes).unwrap();
+        let kept: Vec<&str> = text
+            .lines()
+            .filter(|line| !line.contains("\"type\":\"blob"))
+            .collect();
+        let joined = kept.join("\n") + "\n";
+        rewrite(joined.as_bytes(), |_, _| {})
+    };
+    check(&mut target, &missing_blob, "missing");
+
+    let executable_interruption = rewrite(&bytes, |_, record| {
+        if record["type"] == "node" && record["payload"]["type"] == "message" {
+            let content = record["payload"]["data"]["content"].clone();
+            record["payload"] = json!({
+                "type": "interrupted_assistant",
+                "data": {
+                    "run_id": RunId::new().to_string(),
+                    "content": content,
+                    "model": null,
+                    "usage": null,
+                    "reason": "forged",
+                }
+            });
+        }
+    });
+    check(&mut target, &executable_interruption, "tool calls");
+
+    // The importer repeats every check, so bytes other than the inspected
+    // ones never import, whether or not they are valid.
+    let inspected = inspect_session_export(&bytes[..]).unwrap();
+    let imported =
+        target
+            .store
+            .import_session_export(&other[..], &target.blobs, request(&inspected), 9_000);
+    assert!(
+        matches!(imported, Err(StoreError::Conflict(_))),
+        "{imported:?}"
+    );
+    let imported =
+        target
+            .store
+            .import_session_export(&orphan[..], &target.blobs, request(&inspected), 9_000);
+    assert!(
+        matches!(&imported, Err(StoreError::Invalid(message)) if message.contains("does not precede")),
+        "{imported:?}"
+    );
+    assert_eq!(state(&target), before);
+    let imported = target.store.import_session_export(
+        &bytes[..],
+        &target.blobs,
+        SessionImportRequest {
+            cwd: "relative",
+            ..request(&inspected)
+        },
+        9_000,
+    );
+    assert!(matches!(imported, Err(StoreError::Invalid(_))));
+    assert_eq!(state(&target), before);
+}
+
+#[test]
+fn rejected_imports_back_up_the_journal_at_most_once() {
+    let mut source = journal();
+    let chat = rich_chat(&mut source, EnvironmentId::new());
+    let bytes = export(&source, chat.id);
+    let other = rich_chat(&mut source, EnvironmentId::new());
+    let other = export(&source, other.id);
+    let orphan = rewrite(&bytes, |_, record| {
+        if record["type"] == "node" && record["parent"].is_string() {
+            record["parent"] = json!(NodeId::new().to_string());
+        }
+    });
+
+    let mut target = journal();
+    let directory = target.temp.path().to_owned();
+    let version = || {
+        Connection::open_with_flags(
+            directory.join("journal.sqlite3"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap()
+        .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+        .unwrap()
+    };
+    let backups = || {
+        std::fs::read_dir(&directory)
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".pre-v")
+            })
+            .count()
+    };
+    assert_eq!((version(), backups()), (1, 0));
+    let before = state(&target);
+
+    // A file that fails inspection never reaches the journal.
+    for _ in 0..3 {
+        assert!(import(&mut target, &orphan, EnvironmentId::new()).is_err());
+    }
+    assert_eq!((version(), backups()), (1, 0));
+
+    // Bytes that differ from the inspected file fail inside the import. The
+    // schema step commits once, with one backup, and retries add none.
+    let inspected = inspect_session_export(&bytes[..]).unwrap();
+    for _ in 0..3 {
+        let rejected = target.store.import_session_export(
+            &orphan[..],
+            &target.blobs,
+            request(&inspected),
+            9_000,
+        );
+        assert!(matches!(rejected, Err(StoreError::Invalid(_))));
+        let changed = target.store.import_session_export(
+            &other[..],
+            &target.blobs,
+            request(&inspected),
+            9_000,
+        );
+        assert!(matches!(changed, Err(StoreError::Conflict(_))));
+    }
+    assert_eq!((version(), backups()), (10, 1));
+    assert_eq!(state(&target), before);
+
+    let (imported, applied) = import(&mut target, &bytes, EnvironmentId::new()).unwrap();
+    assert!(applied);
+    assert_eq!(
+        projection(&target.store, imported.id),
+        projection(&source.store, chat.id)
+    );
+    assert_eq!((version(), backups()), (10, 1));
+}
+
+#[test]
+fn limits_are_enforced_before_reading_unbounded_input() {
+    let mut source = journal();
+    let chat = rich_chat(&mut source, EnvironmentId::new());
+    let bytes = export(&source, chat.id);
+
+    for (field, value) in [
+        ("nodes", MAX_EXPORT_NODES + 1),
+        ("branches", MAX_EXPORT_BRANCHES + 1),
+        ("branches", 0),
+    ] {
+        let oversized = rewrite(&bytes, |index, record| {
+            if index == 0 {
+                record["counts"][field] = json!(value);
+            }
+        });
+        let inspected = inspect_session_export(&oversized[..]);
+        assert!(
+            matches!(&inspected, Err(StoreError::Invalid(message)) if message.contains("counts")),
+            "{field}: {inspected:?}"
+        );
+    }
+
+    // An endless line stops at the record limit.
+    let endless = std::io::BufReader::new(std::io::repeat(b'x'));
+    let inspected = inspect_session_export(endless);
+    assert!(
+        matches!(&inspected, Err(StoreError::Invalid(message)) if message.contains("size limit")),
+        "{inspected:?}"
+    );
+
+    let mut long_line = bytes.clone();
+    let header_end = long_line.iter().position(|byte| *byte == b'\n').unwrap() + 1;
+    long_line.splice(
+        header_end..header_end,
+        std::iter::repeat_n(b' ', MAX_RECORD_BYTES + 128 * 1024).chain(*b"\n"),
+    );
+    let inspected = inspect_session_export(&long_line[..]);
+    assert!(
+        matches!(&inspected, Err(StoreError::Invalid(message)) if message.contains("size limit")),
+        "{inspected:?}"
+    );
+
+    let newer = rewrite(&bytes, |index, record| {
+        if index == 0 {
+            record["format_version"] = json!(SESSION_EXPORT_VERSION + 1);
+        }
+    });
+    let inspected = inspect_session_export(&newer[..]);
+    assert!(
+        matches!(&inspected, Err(StoreError::Invalid(message)) if message.contains("not supported")),
+        "{inspected:?}"
+    );
+    assert!(matches!(
+        inspect_session_export(&b"{\"type\":\"session\",\"version\":3}\n"[..]),
+        Err(StoreError::Invalid(_))
+    ));
+    assert!(!is_session_export_header(
+        b"{\"type\":\"session\",\"version\":3}"
+    ));
+}
+
+fn pi_source(blobs: &BlobStore) -> BlobRef {
+    blobs
+        .put(PI_SOURCE.as_bytes(), "application/x-ndjson", 1 << 20)
+        .unwrap()
+}
+
+fn pi_import(journal: &mut Journal, read_only: bool) -> PiImportRevision {
+    let source = pi_source(&journal.blobs);
+    let root = NodeId::new();
+    let mut payload = NodePayload::Message(Message::text(Role::User, "hello  é"));
+    if read_only {
+        payload = NodePayload::ImportedOpaque {
+            source_format: "pi-v3".into(),
+            original: json!({"type": "unknown", "value": 1.5e300}),
+        };
+    }
+    let prepared = PreparedImport {
+        source_identity: "qwen-pi:transfer-fixture".into(),
+        format_version: 3,
+        converter_version: 1,
+        source,
+        original_session_id: "pi-source".into(),
+        name: Some("Pi chat".into()),
+        source_cwd: Some("/pi/project".into()),
+        parent_session: None,
+        created_at: Some(7),
+        entries: vec![PreparedImportEntry {
+            source_id: "a1".into(),
+            source_parent_id: None,
+            source_line: 2,
+            source_sha256: "cd".repeat(32),
+            id: root,
+            parent: None,
+            created_at: 8,
+            payload,
+        }],
+        reopened_head: Some(root),
+        heads: vec![root],
+        issue_counts: BTreeMap::new(),
+        read_only,
+    };
+    journal
+        .store
+        .import_pi(
+            &PiImportRequest {
+                command_id: CommandId::new(),
+                expected_revision: None,
+                cwd_override: None,
+            },
+            prepared,
+            70,
+        )
+        .unwrap()
+        .revision
+}
+
+/// A Pi chat followed across four revisions of a growing source file. Each
+/// revision keeps two leaves and adds one entry, reusing earlier nodes.
+fn pi_revisions(journal: &mut Journal) -> PiImportRevision {
+    // (source ID, parent position)
+    const SHAPE: [(&str, Option<usize>); 6] = [
+        ("root", None),
+        ("a", Some(0)),
+        ("b", Some(0)),
+        ("c", Some(1)),
+        ("d", Some(2)),
+        ("e", Some(3)),
+    ];
+    // (entries, leaves)
+    const REVISIONS: [(usize, [usize; 2]); 4] =
+        [(3, [1, 2]), (4, [3, 2]), (5, [3, 4]), (6, [5, 4])];
+    let ids: Vec<NodeId> = SHAPE.iter().map(|_| NodeId::new()).collect();
+    let mut latest: Option<PiImportRevision> = None;
+    for (number, (count, leaves)) in REVISIONS.into_iter().enumerate() {
+        let mut text = String::from(
+            "{\"type\":\"session\",\"version\":3,\"id\":\"pi-grown\",\"cwd\":\"/pi/project\"}\n",
+        );
+        for (name, _) in &SHAPE[..count] {
+            text.push_str(&format!("{{\"type\":\"message\",\"id\":\"{name}\"}}\n"));
+        }
+        let source = journal
+            .blobs
+            .put(text.as_bytes(), "application/x-ndjson", 1 << 20)
+            .unwrap();
+        let entries = SHAPE[..count]
+            .iter()
+            .enumerate()
+            .map(|(index, (name, parent))| PreparedImportEntry {
+                source_id: (*name).into(),
+                source_parent_id: parent.map(|parent| SHAPE[parent].0.into()),
+                source_line: index + 2,
+                source_sha256: digest(name.as_bytes()),
+                id: ids[index],
+                parent: parent.map(|parent| ids[parent]),
+                created_at: 10 + index as u64,
+                payload: NodePayload::Message(Message::text(
+                    if index % 2 == 0 {
+                        Role::User
+                    } else {
+                        Role::Assistant
+                    },
+                    *name,
+                )),
+            })
+            .collect();
+        let prepared = PreparedImport {
+            source_identity: "qwen-pi:followed".into(),
+            format_version: 3,
+            converter_version: 1,
+            source,
+            original_session_id: "pi-grown".into(),
+            name: Some("Followed Pi chat".into()),
+            source_cwd: Some("/pi/project".into()),
+            parent_session: None,
+            created_at: Some(7),
+            entries,
+            reopened_head: Some(ids[count - 1]),
+            heads: leaves.iter().map(|leaf| ids[*leaf]).collect(),
+            issue_counts: BTreeMap::new(),
+            read_only: false,
+        };
+        let outcome = journal
+            .store
+            .import_pi(
+                &PiImportRequest {
+                    command_id: CommandId::new(),
+                    expected_revision: latest.as_ref().map(|latest| latest.revision),
+                    cwd_override: None,
+                },
+                prepared,
+                70 + number as u64,
+            )
+            .unwrap();
+        latest = Some(outcome.revision);
+    }
+    latest.unwrap()
+}
+
+#[test]
+fn original_pi_sources_pass_through_byte_for_byte() {
+    for read_only in [false, true] {
+        let mut source = journal();
+        let original = pi_import(&mut source, read_only);
+        let bytes = export(&source, original.session_id);
+        let mut target = journal();
+        let (imported, _) = import(&mut target, &bytes, EnvironmentId::new()).unwrap();
+        let copied = target.store.session_pi_import(imported.id).unwrap();
+        assert_eq!(copied.source, original.source);
+        assert_eq!(copied.read_only, read_only);
+        assert_eq!(copied.format_version, 3);
+        assert_eq!(copied.original_session_id, "pi-source");
+        assert_eq!(copied.session_id, imported.id);
+        assert_eq!(copied.source_identity, format!("transfer:{}", imported.id));
+        let mut restored = Vec::new();
+        target
+            .blobs
+            .open_reader(&copied.source)
+            .unwrap()
+            .read_to_end(&mut restored)
+            .unwrap();
+        assert_eq!(restored, PI_SOURCE.as_bytes());
+        assert_eq!(
+            target
+                .store
+                .pi_import_entry_mappings(&copied.source_identity, copied.revision)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            projection(&target.store, imported.id),
+            projection(&source.store, original.session_id)
+        );
+        assert_eq!(
+            target
+                .store
+                .session_stats(imported.id, &target.blobs)
+                .unwrap(),
+            source
+                .store
+                .session_stats(original.session_id, &source.blobs)
+                .unwrap()
+        );
+        // A read-only Pi verdict survives the transfer, so the copy cannot run.
+        let revision = target
+            .store
+            .get_branch(imported.active_branch)
+            .unwrap()
+            .context_revision;
+        let turn = target.store.execute(
+            &CommandRequest::new(Command::BeginTurn {
+                id: RunId::new(),
+                session_id: imported.id,
+                branch_id: imported.active_branch,
+                expected_revision: revision,
+                user_node_id: NodeId::new(),
+                message: Message::text(Role::User, "continue"),
+            }),
+            9_500,
+        );
+        assert_eq!(turn.is_err(), read_only, "{turn:?}");
+    }
+}
