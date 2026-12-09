@@ -442,4 +442,125 @@ mod tests {
             "legacy-shell-receipt",
         );
     }
+    /// A journal at the schema the previous release ships (9) holds a deleted
+    /// chat and a per-chat context ceiling, neither of which needs a schema
+    /// step. The first chat import takes it to schema 10 with one backup.
+    #[test]
+    fn chat_import_upgrades_a_schema_9_journal_with_deleted_chats() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = directory.path().join("journal.sqlite3");
+        let mut connection = Connection::open(&path).unwrap();
+        let released = (PI_RECONVERSION_SCHEMA_VERSION - BASE_SCHEMA_VERSION) as usize;
+        initialize_with_migrations(&mut connection, Some(&path), &MIGRATIONS[..released]).unwrap();
+        assert_eq!(
+            version(&connection).unwrap(),
+            PI_RECONVERSION_SCHEMA_VERSION
+        );
+        let mut store = Store {
+            connection,
+            path: Some(path.clone()),
+        };
+        let blobs = crate::BlobStore::open(directory.path().join("blobs")).unwrap();
+        let create = |store: &mut Store, name: &str| {
+            let CommandResult::Session(session) = store
+                .execute(
+                    &CommandRequest::new(Command::CreateSession {
+                        id: SessionId::new(),
+                        branch_id: BranchId::new(),
+                        parent_id: None,
+                        cwd: "/project".into(),
+                        name: name.into(),
+                        environment: Some(EnvironmentId::new()),
+                    }),
+                    1,
+                )
+                .unwrap()
+                .result
+            else {
+                panic!("expected a session");
+            };
+            session
+        };
+        let kept = create(&mut store, "Kept chat");
+        let deleted = create(&mut store, "Deleted chat");
+        let ceiling = store
+            .set_chat_model_preferences(
+                kept.id,
+                ChatModelPreferences {
+                    context_tokens: Some(65_536),
+                    ..ChatModelPreferences::default()
+                },
+                2,
+            )
+            .unwrap();
+        let CommandResult::Session(deleted) = store
+            .execute(
+                &CommandRequest::new(Command::ArchiveSession {
+                    session_id: deleted.id,
+                    expected_revision: deleted.metadata_revision,
+                }),
+                3,
+            )
+            .unwrap()
+            .result
+        else {
+            panic!("expected the deleted chat");
+        };
+        assert!(deleted.archived);
+        assert_eq!(
+            version(&store.connection).unwrap(),
+            PI_RECONVERSION_SCHEMA_VERSION
+        );
+
+        // A deleted chat can still be exported, and its import is a new chat.
+        let mut bytes = Vec::new();
+        store
+            .export_session_jsonl(deleted.id, &blobs, &mut bytes, 4)
+            .unwrap();
+        let inspected = crate::inspect_session_export(&bytes[..]).unwrap();
+        let request = || crate::SessionImportRequest {
+            export: &inspected,
+            cwd: "/here",
+            environment: EnvironmentId::new(),
+        };
+        let (imported, applied) = store
+            .import_session_export(&bytes[..], &blobs, request(), 5)
+            .unwrap();
+        assert!(applied && !imported.archived && imported.id != deleted.id);
+        assert_eq!(
+            version(&store.connection).unwrap(),
+            SESSION_TRANSFER_SCHEMA_VERSION
+        );
+        let backups: Vec<_> = std::fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".pre-v"))
+            .collect();
+        assert_eq!(backups.len(), 1, "{backups:?}");
+        assert!(
+            backups[0].starts_with("journal.sqlite3.pre-v9-"),
+            "{backups:?}"
+        );
+
+        assert!(store.get_session(deleted.id).unwrap().archived);
+        let archived = store.list_archived_sessions_page(None, 10).unwrap();
+        assert_eq!(archived.len(), 1);
+        assert_eq!(archived[0].id, deleted.id);
+        let listed: Vec<_> = store
+            .list_sessions(10)
+            .unwrap()
+            .into_iter()
+            .map(|session| session.id)
+            .collect();
+        assert!(listed.contains(&kept.id) && listed.contains(&imported.id));
+        assert!(!listed.contains(&deleted.id));
+        assert_eq!(store.chat_model_preferences(kept.id).unwrap(), ceiling);
+        let (again, applied) = store
+            .import_session_export(&bytes[..], &blobs, request(), 6)
+            .unwrap();
+        assert!(!applied);
+        assert_eq!(again.id, imported.id);
+    }
 }
