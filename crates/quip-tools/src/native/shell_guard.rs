@@ -65,10 +65,12 @@ impl ShellGuard {
             biased;
             _ = cancel.cancelled() => return Err(ToolError::Cancelled),
             _ = sleep_until(deadline) => return Err(io::Error::new(io::ErrorKind::TimedOut, "shell guard startup timed out").into()),
-            value = ready.read_i32() => value?,
+            value = ready.read_u32() => value?,
         };
-        let group =
-            Pid::from_raw(group).ok_or_else(|| io::Error::other("invalid shell guard group"))?;
+        let group = i32::try_from(group)
+            .ok()
+            .and_then(Pid::from_raw)
+            .ok_or_else(|| io::Error::other("invalid shell guard group"))?;
         owner.ready = true;
         Ok(Self { owner, group })
     }
