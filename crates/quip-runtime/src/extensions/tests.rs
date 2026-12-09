@@ -11,6 +11,9 @@ while IFS= read -r line; do
         printf '%s\n' '{"type":"hello","protocol":1,"extension":{"name":"fake","version":"1"},"capabilities":["tools","commands"]}';;
       *'"type":"describe"'*)
         printf '{"type":"manifest","id":%s,"manifest":{"tools":[{"name":"echo","description":"Echo","parameters":{"type":"object"}}],"commands":[{"name":"show","description":"Show"}]}}\n' "$id";;
+      *'"type":"invoke_tool"'*)
+        printf '%s\n' "$id" >> calls
+        printf '{"type":"tool_result","id":%s,"output":"echoed"}\n' "$id";;
       *'"type":"shutdown"'*)
         exit 0;;
     esac
@@ -24,6 +27,10 @@ struct Fixture {
 
 impl Fixture {
     fn new(permissions: AgentPermissions) -> Self {
+        Self::with_script(permissions, SCRIPT)
+    }
+
+    fn with_script(permissions: AgentPermissions, script: &str) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::new(
             directory.path().join("state"),
@@ -37,7 +44,7 @@ impl Fixture {
         }
         let mut extension = ExtensionSettings::new("/bin/sh");
         extension.enabled = true;
-        extension.args = vec!["-c".into(), SCRIPT.into()];
+        extension.args = vec!["-c".into(), script.into()];
         let mut settings = Settings::default();
         settings.agents.permissions = permissions;
         settings.extensions.insert("fake", extension);
@@ -62,6 +69,31 @@ impl Fixture {
     fn running(&self) -> u32 {
         self.extensions.status().unwrap()[0].running_sessions
     }
+
+    /// Lines the extension appended to a file in its working directory.
+    fn lines(&self, name: &str) -> usize {
+        std::fs::read_to_string(self.directory.path().join(name))
+            .map_or(0, |text| text.lines().count())
+    }
+
+    fn set_permissions(&self, permissions: AgentPermissions) {
+        let store = SettingsStore::open(self.directory.path().join("config")).unwrap();
+        let snapshot = store.load().unwrap();
+        let mut settings = snapshot.settings;
+        settings.agents.permissions = permissions;
+        store.update(&snapshot.stamp, settings).unwrap();
+    }
+}
+
+fn text(result: &ToolResult) -> String {
+    result
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            quip_types::ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
 }
 
 fn lease() -> RunLease {
@@ -127,4 +159,100 @@ async fn restricted_agent_permissions_explain_why_commands_are_missing() {
     // Nothing was started.
     assert_eq!(fixture.running(), 0);
     assert!(scope.chat.slots.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_tool_is_dispatched_only_for_the_run_it_was_advertised_to() {
+    let mut fixture = Fixture::new(AgentPermissions::FULL);
+    let scope = fixture.scope(SessionId::new());
+    let cancellation = Cancellation::new();
+    let (advertised, other) = (lease(), lease());
+    assert_eq!(scope.definitions(advertised, &cancellation).await.len(), 1);
+    let arguments = serde_json::json!({});
+
+    // A run that never received the definitions, such as a resumed run or
+    // one from before a restart, is refused without reaching the process.
+    let refused = scope
+        .call(other, "ext__fake__echo", &arguments, &cancellation)
+        .await
+        .unwrap();
+    assert!(refused.is_error);
+    assert_eq!(text(&refused), NOT_ADVERTISED);
+    assert_eq!(fixture.lines("calls"), 0);
+
+    let answered = scope
+        .call(advertised, "ext__fake__echo", &arguments, &cancellation)
+        .await
+        .unwrap();
+    assert!(!answered.is_error, "{}", text(&answered));
+    assert_eq!(text(&answered), "echoed");
+    assert_eq!(fixture.lines("calls"), 1);
+    fixture.extensions.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_call_waiting_on_a_busy_process_rechecks_permissions_before_dispatch() {
+    let mut fixture = Fixture::new(AgentPermissions::FULL);
+    let scope = fixture.scope(SessionId::new());
+    let cancellation = Cancellation::new();
+    let lease = lease();
+    assert_eq!(scope.definitions(lease, &cancellation).await.len(), 1);
+
+    // Another request holds the process while the call is admitted.
+    let slot = scope.existing_slot("fake").unwrap();
+    let busy = slot.open.lock().await;
+    let waiting = tokio::spawn({
+        let (scope, cancellation) = (scope.clone(), cancellation.clone());
+        async move {
+            scope
+                .call(
+                    lease,
+                    "ext__fake__echo",
+                    &serde_json::json!({}),
+                    &cancellation,
+                )
+                .await
+        }
+    });
+    // The test runtime has one thread: these yields run the call up to the
+    // process lock, past its first permission check.
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!waiting.is_finished());
+    fixture.set_permissions(AgentPermissions::RESEARCH);
+    drop(busy);
+
+    let refused = waiting.await.unwrap().unwrap();
+    assert!(refused.is_error);
+    assert_eq!(
+        text(&refused),
+        "Extension configuration changed or access was disabled."
+    );
+    assert_eq!(fixture.lines("calls"), 0);
+    fixture.extensions.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn model_requests_back_off_from_an_extension_that_failed_to_start() {
+    let mut fixture = Fixture::with_script(AgentPermissions::FULL, "echo x >> starts; exit 3");
+    let scope = fixture.scope(SessionId::new());
+    let cancellation = Cancellation::new();
+    assert!(scope.definitions(lease(), &cancellation).await.is_empty());
+    assert_eq!(fixture.lines("starts"), 1);
+    assert!(fixture.extensions.status().unwrap()[0].last_error.is_some());
+
+    // The next model request skips it instead of waiting for it to fail again.
+    assert!(scope.definitions(lease(), &cancellation).await.is_empty());
+    assert_eq!(fixture.lines("starts"), 1);
+
+    // A user command still retries at once.
+    scope.list_commands(false, &cancellation).await;
+    assert_eq!(fixture.lines("starts"), 2);
+
+    // Once the backoff has passed, a model request tries again.
+    backdate(&scope.chat, STARTUP_BACKOFF);
+    assert!(scope.definitions(lease(), &cancellation).await.is_empty());
+    assert_eq!(fixture.lines("starts"), 3);
+    fixture.extensions.shutdown().await.unwrap();
 }
