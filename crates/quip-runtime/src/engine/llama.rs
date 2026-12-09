@@ -261,7 +261,7 @@ impl LlamaEngine {
             (0, 0)
         };
         Ok(Some(quip_types::EngineActivity {
-            loaded_models: u32::from(matches!(state, ModelState::Loaded | ModelState::Sleeping)),
+            loaded_models: u32::from(state == ModelState::Loaded),
             loading_models: u32::from(state == ModelState::Loading),
             active_requests,
             queued_requests,
