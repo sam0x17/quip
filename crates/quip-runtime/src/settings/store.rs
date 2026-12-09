@@ -359,8 +359,8 @@ impl SetupSettings {
 
 fn merge_settings(current: &SettingsSnapshot, mut settings: Settings) -> SettingsResult<String> {
     settings.revision = next_revision(current.settings.revision)?;
-    let before = parse_document(&current.settings.to_toml()?)?;
-    let after = parse_document(&settings.to_toml()?)?;
+    let before = settings_for_merge(&current.settings)?;
+    let after = settings_for_merge(&settings)?;
     let mut document = parse_document(&current.toml)?;
     let mut removed_comments = String::new();
     merge_changes(
@@ -374,6 +374,18 @@ fn merge_settings(current: &SettingsSnapshot, mut settings: Settings) -> Setting
         document.set_trailing(removed_comments);
     }
     Ok(document.to_string())
+}
+
+fn settings_for_merge(settings: &Settings) -> SettingsResult<DocumentMut> {
+    let mut document = parse_document(&settings.to_toml()?)?;
+    // The serializer omits default agents. Compare their effective values so
+    // crossing that boundary still updates individual leaves in the user's TOML.
+    if !document.contains_key("agents") {
+        let agents = toml_edit::ser::to_string_pretty(&settings.agents)
+            .map_err(|_| SettingsError::Invalid("settings cannot be encoded"))?;
+        document["agents"] = parse_document(&agents)?.into_item();
+    }
+    Ok(document)
 }
 
 fn absolute(path: &Path) -> SettingsResult<PathBuf> {

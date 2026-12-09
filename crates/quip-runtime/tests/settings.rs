@@ -345,6 +345,77 @@ fn document_comments_survive_typed_updates() {
 }
 
 #[test]
+fn agent_permission_edits_preserve_explicit_defaults_and_table_formatting() {
+    for agents in [
+        "
+# Local limits
+[agents] # retain this header
+max_fan_out = 0x4 # slots
+
+[agents.permissions] # capabilities
+files = 'read_write'
+shell = true
+# Browser policy
+browser = true # local override
+spawn = true
+",
+        "\n# Local limits\nagents = { max_fan_out = 0x4, permissions = { files = 'read_write', \
+         shell = true, browser = true, spawn = true } } # local override\n",
+    ] {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        let initial = store.initialize(Settings::default()).unwrap();
+        let document = format!(
+            "schema_version = 1\nrevision = 0\nexecution = {{ mode = 'journal_only' }} # backend\n{agents}"
+        );
+        let baseline = store.update_document(&initial.stamp, &document).unwrap();
+        let mut settings = baseline.settings.clone();
+        settings.agents.permissions.browser = false;
+        let changed = store.update(&baseline.stamp, settings).unwrap();
+        assert_eq!(
+            changed.toml,
+            baseline
+                .toml
+                .replace("revision = 1", "revision = 2")
+                .replace("browser = true", "browser = false")
+        );
+        let restored = store.update(&changed.stamp, baseline.settings).unwrap();
+        assert_eq!(
+            restored.toml,
+            baseline.toml.replace("revision = 1", "revision = 3")
+        );
+    }
+}
+
+#[test]
+fn omitted_agent_defaults_survive_unrelated_edits_and_accept_a_permission_change() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let initial = store.initialize(Settings::default()).unwrap();
+    let mut settings = initial.settings;
+    settings.system_prompt = "local prompt".into();
+    let baseline = store.update(&initial.stamp, settings.clone()).unwrap();
+    assert!(
+        !baseline
+            .toml
+            .parse::<toml_edit::DocumentMut>()
+            .unwrap()
+            .contains_key("agents")
+    );
+    settings.agents.permissions.browser = false;
+    let changed = store.update(&baseline.stamp, settings).unwrap();
+    assert!(!changed.settings.agents.permissions.browser);
+    let restored = store
+        .update(&changed.stamp, baseline.settings.clone())
+        .unwrap();
+    assert_eq!(restored.settings.agents, baseline.settings.agents);
+    assert_eq!(
+        restored.settings.system_prompt,
+        baseline.settings.system_prompt
+    );
+}
+
+#[test]
 fn malformed_or_unsupported_documents_leave_the_previous_file_unchanged() {
     let fixture = Fixture::new();
     let store = fixture.store();
