@@ -46,6 +46,7 @@ fn worker(paths: RuntimePaths) -> Worker {
         goal_card: None,
         agent_card: None,
         goal_refresh: None,
+        chat_model_state: None,
         preview: None,
         input_queue: None,
         pending: None,

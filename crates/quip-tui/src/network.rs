@@ -294,6 +294,7 @@ pub(crate) async fn work(
         goal_card: None,
         agent_card: None,
         goal_refresh: None,
+        chat_model_state: None,
         preview: None,
         input_queue: None,
         pending: None,
@@ -360,6 +361,7 @@ struct Worker {
     goal_card: Option<GoalCard>,
     agent_card: Option<AgentCard>,
     goal_refresh: Option<Instant>,
+    chat_model_state: Option<Box<ChatModelState>>,
     preview: Option<PreviewCursor>,
     input_queue: Option<(BranchId, Vec<QueuedInputPreview>)>,
     pending: Option<Pending>,
@@ -414,7 +416,12 @@ impl Worker {
         result
     }
 
-    async fn chat_models(&mut self, session_id: SessionId, change: Option<ChatModelUpdate>) {
+    async fn chat_models(
+        &mut self,
+        session_id: SessionId,
+        change: Option<ChatModelUpdate>,
+        quiet: bool,
+    ) {
         let result = match change.as_ref() {
             Some(update) => self.ask(ClientAction::SetChatModels(update.clone())).await,
             None => self.ask(ClientAction::GetChatModels { session_id }).await,
@@ -444,6 +451,12 @@ impl Worker {
                 (state, Some(message))
             }
         };
+        if quiet && (state.is_none() || state == self.chat_model_state) {
+            return;
+        }
+        if state.is_some() {
+            self.chat_model_state = state.clone();
+        }
         self.emit(Update::ChatModels {
             session_id,
             state,
@@ -555,7 +568,7 @@ impl Worker {
                 && self.pending.is_none()
                 && self.pending_attach.is_none()
             {
-                self.chat_models(session_id, change).await;
+                self.chat_models(session_id, change, false).await;
             } else {
                 self.emit(Update::ChatModels {
                     session_id,
@@ -1170,7 +1183,8 @@ impl Worker {
             run: self.run.clone(),
         })
         .await;
-        self.chat_models(id, None).await;
+        self.chat_model_state = None;
+        self.chat_models(id, None, false).await;
         self.resources(id, false).await;
         self.input_queue = None;
         self.refresh_input_queue(session.id, session.active_branch)
@@ -1305,6 +1319,9 @@ impl Worker {
         if self.goal_refresh.is_some_and(|at| Instant::now() >= at) {
             self.refresh_goal_card(session.id).await;
             self.refresh_agent_card(&session).await;
+            if self.chat_model_state.is_some() {
+                self.chat_models(session.id, None, true).await;
+            }
         }
         Ok(())
     }
