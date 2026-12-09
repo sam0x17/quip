@@ -250,6 +250,8 @@ pub(crate) enum Update {
     Status(String),
     /// An export or import finished; Pi reports this as a status line.
     Transferred(String),
+    /// An export or import failed; Pi reports this as an error line.
+    TransferFailed(String),
     /// A verified import records a working directory that does not exist
     /// here. The worker keeps it staged until the user chooses.
     ImportDirectoryMissing {
@@ -716,13 +718,18 @@ impl Worker {
         .await;
         match imported {
             Ok(receipt) => {
-                self.attach(receipt.session.id).await?;
-                self.emit(Update::Transferred(if receipt.applied {
+                let done = if receipt.applied {
                     format!("Session imported from: {display}")
                 } else {
                     format!("Session already imported from: {display}")
-                }))
-                .await;
+                };
+                // A file imported before returns its chat, which may since
+                // have been deleted; the refusal says how to restore it.
+                let update = match self.attach(receipt.session.id).await {
+                    Ok(()) => Update::Transferred(done),
+                    Err(error) => Update::TransferFailed(format!("{done}. {error}")),
+                };
+                self.emit(update).await;
             }
             Err(error) => self.import_failed(error).await,
         }
@@ -730,10 +737,9 @@ impl Worker {
     }
 
     async fn import_failed(&self, error: TuiError) {
-        self.emit(Update::Error {
-            message: format!("Failed to import session: {error}"),
-            draft: None,
-        })
+        self.emit(Update::TransferFailed(format!(
+            "Failed to import session: {error}"
+        )))
         .await;
     }
 
@@ -857,10 +863,9 @@ impl Worker {
                             SessionExportFormat::Jsonl => exported.path.display(),
                         }
                     )),
-                    Err(error) => Update::Error {
-                        message: format!("Failed to export session: {error}"),
-                        draft: None,
-                    },
+                    Err(error) => {
+                        Update::TransferFailed(format!("Failed to export session: {error}"))
+                    }
                 })
                 .await;
             }

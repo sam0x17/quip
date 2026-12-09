@@ -559,9 +559,10 @@ cannot be exported, and `/import` is unavailable in them. Exported files are
 written atomically with mode 0600.
 
 `/import` follows Pi 1.8.0's prompts. It first asks "Replace current session
-with PATH?"; No, Escape or Ctrl+C prints `Import cancelled`. A missing file
-reports `Failed to import session: File not found: PATH` with the resolved
-path. If the file records a directory that does not exist on this machine,
+with PATH?"; No, Escape or Ctrl+C prints `Import cancelled`. Failures are
+Pi's red `Error:` lines in the transcript, and the command leaves the editor:
+a missing file reports `Error: Failed to import session: File not found: PATH`
+with the resolved path. If the file records a directory that does not exist on this machine,
 Quip asks "Session cwd does not exist: DIR" and offers Pi's "Fork into CWD (new
 session ID, original kept)" or Cancel. Pi also offers "Continue", which keeps
 the original session ID. Quip has no equivalent, because every import creates

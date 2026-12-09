@@ -1204,6 +1204,12 @@ impl App {
                 self.status.clear();
                 self.transcript.add_notice(message, true);
             }
+            Update::TransferFailed(message) => {
+                self.pending = false;
+                self.switching = false;
+                self.status.clear();
+                self.transcript.add_error(format!("Error: {message}"));
+            }
             Update::ImportDirectoryMissing { recorded, fallback } => {
                 self.ask_import_directory(recorded, fallback);
             }
@@ -1766,12 +1772,13 @@ impl App {
             }
             "/export" => {
                 let Some(session) = &self.session else {
-                    self.status = "Open a chat before exporting it.".into();
-                    return false;
+                    return self.command_error(text, "Open a chat before exporting it.");
                 };
                 if self.ephemeral {
-                    self.status = "Failed to export session: ephemeral chats are not saved".into();
-                    return false;
+                    return self.command_error(
+                        text,
+                        "Failed to export session: ephemeral chats are not saved",
+                    );
                 }
                 // Pi expands `~` and `file://` and writes relative paths here.
                 let path = path_argument(argument).map(|path| quip_runtime::normalize_path(&path));
@@ -1797,12 +1804,13 @@ impl App {
             }
             "/import" => {
                 let Some(path) = path_argument(argument) else {
-                    self.status = "Usage: /import <path.jsonl>".into();
-                    return false;
+                    return self.command_error(text, "Usage: /import <path.jsonl>");
                 };
                 if self.ephemeral {
-                    self.status = "Failed to import session: start Quip without --ephemeral to import a saved chat".into();
-                    return false;
+                    return self.command_error(
+                        text,
+                        "Failed to import session: start Quip without --ephemeral to import a saved chat",
+                    );
                 }
                 self.confirm_import(path);
             }
@@ -1835,6 +1843,16 @@ impl App {
                 return false;
             }
         }
+        self.editor.record_history(text);
+        self.editor.take();
+        false
+    }
+
+    /// Pi's `showError` for a command it refuses: a red line in the
+    /// transcript, and the editor clears.
+    fn command_error(&mut self, text: &str, message: &str) -> bool {
+        self.status.clear();
+        self.transcript.add_error(format!("Error: {message}"));
         self.editor.record_history(text);
         self.editor.take();
         false
@@ -3291,11 +3309,16 @@ mod tests {
             Action::Export { path, format: SessionExportFormat::Jsonl, .. }
                 if path == Path::new("my chat.jsonl")
         ));
-        app.update(Update::Error {
-            message: "Failed to export session: disk full".into(),
-            draft: None,
-        });
+        app.update(Update::TransferFailed(
+            "Failed to export session: disk full".into(),
+        ));
         assert!(!app.pending);
+        assert!(app.status.is_empty());
+        let shown = drawn_screen(&mut app, 80, 20);
+        assert!(
+            shown.contains(" Error: Failed to export session: disk full"),
+            "{shown}"
+        );
         app.command("/export notes.JSONL", &tx);
         assert!(matches!(
             rx.try_recv().unwrap(),
@@ -3306,14 +3329,25 @@ mod tests {
         ));
         app.update(Update::Transferred("done".into()));
 
+        // Refusals are Pi's error lines, and the command leaves the editor.
         app.ephemeral = true;
+        app.editor.set_text("/export").unwrap();
         app.command("/export", &tx);
         assert!(rx.try_recv().is_err());
-        assert!(app.status.contains("ephemeral"));
+        assert!(app.editor.is_empty());
+        let shown = drawn_screen(&mut app, 80, 20);
+        assert!(
+            shown.contains(" Error: Failed to export session: ephemeral chats are not saved"),
+            "{shown}"
+        );
         let mut detached = App::default();
         detached.command("/export", &tx);
         assert!(rx.try_recv().is_err());
-        assert_eq!(detached.status, "Open a chat before exporting it.");
+        let shown = drawn_screen(&mut detached, 80, 20);
+        assert!(
+            shown.contains(" Error: Open a chat before exporting it."),
+            "{shown}"
+        );
     }
 
     fn drawn_screen(app: &mut App, width: u16, height: u16) -> String {
@@ -3366,9 +3400,16 @@ mod tests {
     fn import_command_requires_a_path_and_confirms_like_pi() {
         let mut app = attached();
         let (tx, mut rx) = mpsc::channel(4);
+        app.editor.set_text("/import").unwrap();
         app.command("/import", &tx);
         assert!(rx.try_recv().is_err());
-        assert_eq!(app.status, "Usage: /import <path.jsonl>");
+        assert!(app.status.is_empty());
+        assert!(app.editor.is_empty());
+        let shown = drawn_screen(&mut app, 80, 24);
+        assert!(
+            shown.contains(" Error: Usage: /import <path.jsonl>"),
+            "{shown}"
+        );
 
         // Pi asks before replacing the open chat; No, Escape, and Ctrl+C cancel.
         for cancel in [
@@ -3452,11 +3493,11 @@ mod tests {
         app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
         assert!(matches!(rx.try_recv(), Ok(Action::CommitImport)));
         assert!(app.switching);
-        app.update(Update::Error {
-            message: "Failed to import session: broken".into(),
-            draft: None,
-        });
+        app.update(Update::TransferFailed(
+            "Failed to import session: broken".into(),
+        ));
         assert!(!app.switching);
+        assert!(!app.pending);
         app.key(key(KeyCode::Char('z'), KeyModifiers::NONE), &tx);
         assert_eq!(app.editor.text(), "z");
     }
