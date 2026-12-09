@@ -1772,6 +1772,7 @@ dependencies = [
  "base64 0.22.1",
  "crossterm",
  "futures-util",
+ "ignore",
  "pulldown-cmark",
  "quip-runtime",
  "quip-types",
