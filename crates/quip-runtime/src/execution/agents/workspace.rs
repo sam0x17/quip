@@ -67,7 +67,14 @@ struct Receipt {
     directory: Arc<Directory>,
     filename: String,
     fingerprint: String,
-    _lock: File,
+    lock: File,
+}
+
+impl Drop for Receipt {
+    fn drop(&mut self) {
+        // A child forked before this operation finished can still hold the fd.
+        let _ = fs2::FileExt::unlock(&self.lock);
+    }
 }
 
 impl Workspaces {
@@ -350,7 +357,7 @@ impl Receipt {
             .map(|byte| format!("{byte:02x}"))
             .collect();
         let directory = Directory::create(&state.join("receipts")).map_err(storage)?;
-        let _lock = directory
+        let lock = directory
             .try_lock(&format!("{}.lock", operation.id))
             .map_err(|error| {
                 invalid(format!(
@@ -361,7 +368,7 @@ impl Receipt {
             directory: Arc::new(directory),
             filename: format!("{}.json", operation.id),
             fingerprint,
-            _lock,
+            lock,
         })
     }
 
@@ -594,8 +601,13 @@ mod tests {
 
         let receipt = Receipt::open(root.path(), operation, &"different arguments").unwrap();
         assert!(matches!(receipt.read(), Err(ToolError::Invalid(_))));
+        // A concurrently spawned child can retain this descriptor until exec.
+        let inherited = receipt.lock.try_clone().unwrap();
+        assert!(Receipt::open(root.path(), operation, &"create one checkout").is_err());
         drop(receipt);
         let receipt = Receipt::open(root.path(), operation, &"create one checkout").unwrap();
+        drop(inherited);
+        assert!(Receipt::open(root.path(), operation, &"create one checkout").is_err());
         let reopened = receipt.read().unwrap().unwrap();
         assert!(matches!(
             receipt.completed(&reopened),
