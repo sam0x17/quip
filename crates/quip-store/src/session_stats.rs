@@ -77,7 +77,7 @@ impl Store {
 
     /// Pi messages can be converted into a differently classified native node
     /// (e.g. a shell execution), and summary usage lives only in the source.
-    /// A reused node has one contribution, however many import revisions contain it.
+    /// Reconverted nodes can have new native IDs for the same original record.
     fn imported_stats_lines(&self, mut session: Session) -> Result<(Option<String>, SourceLines)> {
         let c = &self.connection;
         if !pi_import::schema_available(c)? {
@@ -99,10 +99,12 @@ impl Store {
             return Ok((None, HashMap::new()));
         };
         let mut stmt = c.prepare(
-            "SELECT n.id, e.revision, e.source_line FROM nodes n
+            "SELECT n.id, first_value(e.revision) OVER original, first_value(e.source_line) OVER original
+             FROM nodes n
              JOIN pi_import_entries e ON e.rowid = (
                  SELECT rowid FROM pi_import_entries WHERE node_id = n.id ORDER BY rowid DESC LIMIT 1
-             ) WHERE n.session_id = ?1",
+             ) WHERE n.session_id = ?1
+             WINDOW original AS (PARTITION BY e.source_id, e.source_sha256 ORDER BY e.revision DESC)",
         )?;
         let mut lines: SourceLines = stmt
             .query_map([session.id.to_string()], |row| {
