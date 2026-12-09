@@ -2,9 +2,9 @@
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use quip_store::{
-    BlobStore, InspectedSessionExport, MAX_EXPORT_BRANCHES, MAX_EXPORT_NODES, MAX_RECORD_BYTES,
-    PiImportRequest, PiImportRevision, PreparedImport, PreparedImportEntry, SessionImportRequest,
-    Store, StoreError, inspect_session_export, is_session_export_header,
+    BlobStore, HtmlHeader, InspectedSessionExport, MAX_EXPORT_BRANCHES, MAX_EXPORT_NODES,
+    MAX_RECORD_BYTES, PiImportRequest, PiImportRevision, PreparedImport, PreparedImportEntry,
+    SessionImportRequest, Store, StoreError, inspect_session_export, is_session_export_header,
 };
 use quip_types::*;
 use rusqlite::{Connection, OpenFlags};
@@ -233,6 +233,32 @@ fn export(journal: &Journal, chat: SessionId) -> Vec<u8> {
     assert_eq!(summary.bytes, bytes.len() as u64);
     assert_eq!(summary.sha256, digest(&bytes));
     bytes
+}
+
+fn html(journal: &Journal, chat: SessionId) -> String {
+    let mut bytes = Vec::new();
+    let summary = journal
+        .store
+        .export_session_html(chat, &journal.blobs, &mut bytes, 5_000)
+        .unwrap();
+    assert_eq!(summary.bytes, bytes.len() as u64);
+    String::from_utf8(bytes).unwrap()
+}
+
+/// The transcript after the tree sidebar.
+fn transcript(page: &str) -> &str {
+    &page[page.find("<main id=\"content\">").unwrap()..]
+}
+
+/// Asserts that each text appears after the one before it.
+fn in_order(text: &str, expected: &[&str]) {
+    let mut from = 0;
+    for item in expected {
+        let found = text[from..]
+            .find(item)
+            .unwrap_or_else(|| panic!("{item} does not follow its predecessor in {text}"));
+        from += found + item.len();
+    }
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -1136,4 +1162,258 @@ fn original_pi_sources_pass_through_byte_for_byte() {
         );
         assert_eq!(turn.is_err(), read_only, "{turn:?}");
     }
+}
+
+#[test]
+fn html_escapes_recorded_text_and_shows_every_branch_in_a_tree() {
+    let mut source = journal();
+    let environment = EnvironmentId::new();
+    let chat = rich_chat(&mut source, environment);
+    let hostile = "<script>alert(1)</script><img src=x onerror=alert(2)>";
+    execute(
+        &mut source.store,
+        Command::RenameSession {
+            session_id: chat.id,
+            expected_revision: chat.metadata_revision,
+            name: hostile.into(),
+        },
+    );
+    append(
+        &mut source.store,
+        chat.id,
+        message(
+            Role::Assistant,
+            vec![
+                ContentBlock::text(format!("text {hostile} & \"quoted\"")),
+                ContentBlock::ToolCall {
+                    call_id: "call-x".into(),
+                    name: "</summary><script>".into(),
+                    arguments: json!({"path": hostile}),
+                },
+            ],
+        ),
+    );
+    append(&mut source.store, chat.id, tool_result("call-x", hostile));
+    let page = html(&source, chat.id);
+    assert!(!page.contains("<script"), "{page}");
+    assert!(!page.contains("<img src=x"));
+    assert!(page.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert!(page.contains("&amp; &quot;quoted&quot;"));
+    assert!(page.contains("Content-Security-Policy"));
+    assert!(page.contains("default-src 'none'"));
+    assert!(!page.contains(&environment.to_string()));
+    assert!(page.contains(&format!("<h1>Session: {}</h1>", chat.id)));
+    assert!(page.contains("Updated:"));
+    assert!(page.contains("data:image/png;base64,"));
+    assert!(page.contains("class=\"tool-execution success\""));
+
+    // The tree lists every entry, with Pi's filters and the label.
+    let entries = source
+        .store
+        .read_session_tree(chat.id, None, 100)
+        .unwrap()
+        .entries;
+    assert_eq!(entries.len(), 10);
+    assert_eq!(page.matches("<a class=\"tree-node ").count(), entries.len());
+    assert_eq!(page.matches(" in-path").count(), 7);
+    assert_eq!(page.matches(" leaf\"").count(), 1);
+    assert!(page.contains("<span class=\"tree-label\">[checkpoint]</span>"));
+    for filter in ["default", "no-tools", "user", "labeled", "all"] {
+        assert!(page.contains(&format!("id=\"filter-{filter}\"")));
+        assert!(page.contains(&format!("for=\"filter-{filter}\"")));
+    }
+    assert!(page.contains("2 (7 of 10 entries on the active branch)"));
+
+    // The active branch comes first; the first branch follows as a run that
+    // continues from the shared first message.
+    let body = transcript(&page);
+    in_order(
+        body,
+        &[
+            "Inspect this",
+            "Alternate answer",
+            "An earlier entry was replaced in context.",
+            "Branch Summary",
+            "<strong>first</strong>",
+            "Context compacted",
+            "Earlier work was compacted.",
+            "id=\"other-branches\"",
+            "Continues from <a href=\"#e-",
+            "Inspect this",
+            "</a> \u{b7} 3 entries",
+            "private reasoning",
+            "$ ls -la",
+            "file-a\nfile-b",
+        ],
+    );
+    assert!(body.contains("<details class=\"thinking-block\">"));
+    assert_eq!(body.matches("attachment line\n").count(), 64);
+    assert_eq!(page.matches("Tool result").count(), 0);
+    // Every tree link has a target in the transcript.
+    for link in page.split("href=\"#").skip(1) {
+        let anchor = &link[..link.find('"').unwrap()];
+        assert!(
+            body.contains(&format!("id=\"{anchor}\"")),
+            "{anchor} has no target"
+        );
+    }
+}
+
+#[test]
+fn html_pairs_each_result_with_the_latest_open_call_of_its_id() {
+    let mut source = journal();
+    let chat = create(&mut source.store, "Repeated calls", EnvironmentId::new());
+    let store = &mut source.store;
+    append(
+        store,
+        chat.id,
+        message(Role::User, vec![ContentBlock::text("run things")]),
+    );
+    append(
+        store,
+        chat.id,
+        message(Role::Assistant, vec![tool_call("call_0", "echo first")]),
+    );
+    append(store, chat.id, tool_result("call_0", "out-first"));
+    append(
+        store,
+        chat.id,
+        message(Role::Assistant, vec![tool_call("call_9", "echo lost")]),
+    );
+    append(
+        store,
+        chat.id,
+        message(
+            Role::Assistant,
+            vec![
+                tool_call("call_0", "echo second"),
+                tool_call("call_9", "echo found"),
+            ],
+        ),
+    );
+    append(store, chat.id, tool_result("call_0", "out-second"));
+    append(store, chat.id, tool_result("call_9", "out-found"));
+    let page = html(&source, chat.id);
+    let body = transcript(&page);
+    in_order(
+        body,
+        &[
+            "$ echo first",
+            "<pre>out-first</pre>",
+            "$ echo lost",
+            "No result for call call_9 was recorded on this branch.",
+            "$ echo second",
+            "<pre>out-second</pre>",
+            "$ echo found",
+            "<pre>out-found</pre>",
+        ],
+    );
+    assert_eq!(body.matches("class=\"tool-execution pending\"").count(), 1);
+    assert_eq!(body.matches("class=\"tool-execution success\"").count(), 3);
+    assert_eq!(page.matches("Tool result").count(), 0);
+}
+
+#[test]
+fn html_renders_markdown_system_prompts_and_tools() {
+    let mut source = journal();
+    let chat = create(&mut source.store, "Prompted", EnvironmentId::new());
+    let store = &mut source.store;
+    let tool = |name: &str, description: &str| ToolDefinition {
+        name: name.into(),
+        description: description.into(),
+        parameters: json!({
+            "type": "object",
+            "properties": { "path": { "type": "string", "description": "File to use" } },
+            "required": ["path"],
+        }),
+    };
+    append(
+        store,
+        chat.id,
+        NodePayload::SystemPatch(SystemPatch {
+            sections: vec![("project".into(), Some("Project rules <strict>".into()))],
+            text: Some("You are a synthetic assistant.".into()),
+            tools_added: vec![tool("read", "Read a file")],
+            tools_removed: vec![],
+        }),
+    );
+    append(
+        store,
+        chat.id,
+        message(Role::User, vec![ContentBlock::text("Plan it")]),
+    );
+    append(
+        store,
+        chat.id,
+        message(
+            Role::Assistant,
+            vec![ContentBlock::text(
+                "# Plan\n\n- **one**\n- [link](https://example.com/a?b=1&c=2)\n\n```\ncode <x>\n```\n\n[bad](javascript:alert(1))",
+            )],
+        ),
+    );
+    append(
+        store,
+        chat.id,
+        NodePayload::SystemPatch(SystemPatch {
+            sections: vec![
+                ("project".into(), Some("New project rules".into())),
+                ("old".into(), None),
+            ],
+            text: None,
+            tools_added: vec![tool("write", "Write a file")],
+            tools_removed: vec!["read".into()],
+        }),
+    );
+    let page = html(&source, chat.id);
+    assert!(page.contains("[system prompt]"));
+    assert!(page.contains("[system update: project, -old, tools +write -read]"));
+    let body = transcript(&page);
+    in_order(
+        body,
+        &[
+            "System Prompt",
+            "You are a synthetic assistant.\n\nProject rules &lt;strict&gt;",
+            "Available Tools",
+            "read",
+            "Read a file",
+            "File to use",
+            "Plan it",
+            "<h1>Plan</h1>",
+            "<li><strong>one</strong></li>",
+            "href=\"https://example.com/a?b=1&amp;c=2\"",
+            "<pre><code>code &lt;x&gt;\n</code></pre>",
+            "System Prompt Update: project, -old, tools +write -read",
+            "Updated system prompt section &quot;project&quot;:\n\nNew project rules",
+            "Removed system prompt section &quot;old&quot;.",
+            "Tools Added",
+            "write",
+            "Tools Removed",
+            "read",
+        ],
+    );
+    // The tree shows the recorded text; only the transcript renders links.
+    assert!(!page.contains("href=\"javascript:"));
+    assert!(body.contains("<p>bad</p>"));
+    assert!(!page.contains("<strict>"));
+
+    // A page rendered from a file names the file's session.
+    let mut bytes = Vec::new();
+    source
+        .store
+        .export_session_html_as(
+            chat.id,
+            &source.blobs,
+            &mut bytes,
+            5_000,
+            Some(&HtmlHeader {
+                session_id: "original-session".into(),
+                updated_at: None,
+            }),
+        )
+        .unwrap();
+    let page = String::from_utf8(bytes).unwrap();
+    assert!(page.contains("<h1>Session: original-session</h1>"));
+    assert!(!page.contains(&chat.id.to_string()));
+    assert!(!page.contains("Updated:"));
 }

@@ -1,4 +1,4 @@
-//! Portable chat archives.
+//! Portable chat archives and readable HTML exports.
 //!
 //! A native export is one JSONL envelope: a header, every branch, every node
 //! in its original order, any reviewed Pi import provenance (including the
@@ -10,8 +10,10 @@
 //! may reference, so its memory is bounded by the record limits below.
 
 mod export;
+mod html;
 mod import;
 
+pub use html::HtmlHeader;
 pub use import::SessionImportRequest;
 pub(crate) use import::is_transferred_session;
 
