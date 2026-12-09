@@ -139,12 +139,15 @@ fn busy(error: &(dyn std::error::Error + 'static)) -> bool {
 }
 
 fn default_install_entry(home: &Path) -> io::Result<PathBuf> {
-    let search = std::env::var_os("PATH").unwrap_or_default();
+    let search = std::env::var_os("PATH");
     let cargo_root = std::env::var_os("CARGO_INSTALL_ROOT")
         .or_else(|| std::env::var_os("CARGO_HOME"))
         .map_or_else(|| home.join(".cargo"), PathBuf::from);
     let local = home.join(".local/bin/quip");
-    let path = std::env::split_paths(&search)
+    let path = search
+        .as_deref()
+        .into_iter()
+        .flat_map(std::env::split_paths)
         .map(|dir| dir.join("quip"))
         .chain([cargo_root.join("bin/quip"), local.clone()])
         .find(|path| {

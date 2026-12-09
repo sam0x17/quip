@@ -81,6 +81,10 @@ fn queued_update_retains_its_install_path_across_retries() {
         Some(cargo.as_path())
     );
     claim.complete().unwrap();
+    let completed: serde_json::Value =
+        serde_json::from_slice(&fs::read(fixture.record()).unwrap()).unwrap();
+    assert_eq!(completed["version"], 1);
+    assert!(completed["latest"].get("install_path").is_none());
 }
 
 #[test]
