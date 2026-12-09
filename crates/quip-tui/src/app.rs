@@ -1704,7 +1704,7 @@ impl App {
             "/help" | "/hotkeys" => {
                 self.status.clear();
                 self.scroll.scroll_to_end();
-                self.transcript.show_hotkeys();
+                self.transcript.show_hotkeys(self.fullscreen);
             }
             "/copy" if argument.is_empty() => {
                 if !self.copy_last_assistant(actions) {
@@ -3175,8 +3175,25 @@ mod tests {
 
     #[test]
     fn hotkeys_are_local_and_copy_shortcut_preserves_the_composer() {
+        // Regular mode lists only Pi's tables; its keys are the ones that work.
+        let mut app = attached();
+        let (tx, _rx) = mpsc::channel(4);
+        app.fullscreen = false;
+        app.editor.set_text("/hotkeys").unwrap();
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        let table = app
+            .transcript
+            .rows(140)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(table.contains("Keyboard Shortcuts") && table.contains("Slash commands"));
+        assert!(!table.contains("Fullscreen") && !table.contains("Search transcript"));
+
         let mut app = attached();
         let (tx, mut rx) = mpsc::channel(4);
+        app.fullscreen = true;
         app.editor.set_text("/hotkeys").unwrap();
         app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
         assert!(rx.try_recv().is_err());

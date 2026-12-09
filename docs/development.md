@@ -823,7 +823,10 @@ issue. `/login` and `/logout` describe endpoint credentials in
 installed version and source revision with a link to the commit history.
 `/pi-settings` opens the same appearance settings as `/appearance`.
 
-`/hotkeys` and `/help` show the keyboard shortcuts in the transcript.
+`/hotkeys` and `/help` show the keyboard shortcuts in the transcript. In
+fullscreen mode a Fullscreen table follows Pi's tables. It is a Quip
+addition, since Pi has no fullscreen mode, and regular mode leaves it out
+because its keys work only in fullscreen.
 Available commands also include `/settings`, `/model`, `/effort`, `/goal`, `/tree`,
 `/fork`, `/clone`, `/new`, `/delete`,
 `/resume [ID]`, `/pause`, `/run-resume`, `/session`, `/older`, `/latest`, and

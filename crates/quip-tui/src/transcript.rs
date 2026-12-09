@@ -124,7 +124,8 @@ enum NoticeContent {
     Status(String),
     Error(String),
     Panel(Panel),
-    Hotkeys,
+    /// Whether the fullscreen keys apply.
+    Hotkeys(bool),
 }
 
 /// A declarative extension panel, shown like Pi's custom message card.
@@ -326,8 +327,8 @@ impl Transcript {
         });
     }
 
-    pub(crate) fn show_hotkeys(&mut self) {
-        self.push_notice(NoticeContent::Hotkeys);
+    pub(crate) fn show_hotkeys(&mut self, fullscreen: bool) {
+        self.push_notice(NoticeContent::Hotkeys(fullscreen));
     }
 
     /// Pi shows command and extension failures as error-colored lines.
@@ -404,7 +405,7 @@ impl Transcript {
                     }
                     rows.blank(style);
                 }
-                NoticeContent::Hotkeys => rows.hotkeys(width),
+                NoticeContent::Hotkeys(fullscreen) => rows.hotkeys(width, *fullscreen),
                 NoticeContent::Session(info) => info.render(rows, width),
             }
         }
@@ -700,7 +701,7 @@ impl Rows {
         }
     }
 
-    fn hotkeys(&mut self, width: u16) {
+    fn hotkeys(&mut self, width: u16, fullscreen: bool) {
         // Pi 1.8.0 interactive-mode.js uses a bordered, padded Markdown table.
         let border = Line::styled(
             "─".repeat(usize::from(width)),
@@ -717,6 +718,11 @@ impl Rows {
         self.push(Line::raw(""));
         self.push(Line::raw(""));
         let mut bindings = include_str!("transcript/hotkeys.md").to_owned();
+        // Pi has no fullscreen mode. Quip adds its keys only where they work.
+        if fullscreen {
+            bindings.push('\n');
+            bindings.push_str(include_str!("transcript/hotkeys-fullscreen.md"));
+        }
         if cfg!(target_os = "macos") {
             bindings = bindings.replace("Alt+", "Option+");
         }

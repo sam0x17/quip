@@ -1078,7 +1078,9 @@ fn header(
         ]));
     }
     if expanded {
-        for (label, entries, style) in [
+        // Pi draws its warning headings, such as "[Extension issues]", in the
+        // warning color.
+        for (label, entries, style, heading) in [
             (
                 "[Context]",
                 resources
@@ -1087,6 +1089,7 @@ fn header(
                     .map(String::as_str)
                     .collect::<Vec<_>>(),
                 role("muted"),
+                role("accent"),
             ),
             (
                 "[Prompts]",
@@ -1096,15 +1099,18 @@ fn header(
                     .map(|t| t.path.as_str())
                     .collect(),
                 role("muted"),
+                role("accent"),
             ),
             (
                 "[Resource diagnostics]",
                 resources.diagnostics.iter().map(String::as_str).collect(),
                 role("warning"),
+                role("warning"),
             ),
             (
                 "[Extension issues]",
                 extension_issues.iter().map(String::as_str).collect(),
+                role("warning"),
                 role("warning"),
             ),
         ] {
@@ -1112,7 +1118,7 @@ fn header(
                 continue;
             }
             lines.push(Line::raw(""));
-            lines.push(Line::styled(label, role("accent")));
+            lines.push(Line::styled(label, heading));
             for entry in entries {
                 lines.extend(
                     wrap_preview(entry, width.saturating_sub(1))
@@ -1287,6 +1293,8 @@ mod header_tests {
             .position(|row| row == "[Extension issues]")
             .expect("extension issues section");
         assert_eq!(expanded[label + 1], issues[0]);
+        let lines = header(100, true, 0, &ResourceInventory::default(), &issues);
+        assert_eq!(lines[label].style, role("warning"));
         assert!(!rows(false).iter().any(|row| row.contains("Extension")));
     }
 }
