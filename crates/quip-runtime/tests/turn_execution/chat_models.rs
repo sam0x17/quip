@@ -1,5 +1,8 @@
 use super::*;
-use quip_runtime::settings::{CredentialMode, ExecutionSettings, ExternalQwenSettings, Settings};
+use quip_runtime::{
+    capacity::{CapacityReceipt, CapacityTarget, write_receipt},
+    settings::{CredentialMode, ExecutionSettings, ExternalQwenSettings, Settings},
+};
 
 async fn state(client: &mut Client, session_id: SessionId) -> ChatModelState {
     let ServerResult::ChatModels(state) =
@@ -175,7 +178,7 @@ async fn model_and_thinking_changes_reach_the_next_request_and_survive_daemon_re
     daemon.stop().await;
 }
 
-fn context_config(endpoint: &str, context_tokens: u64) -> quip_runtime::ExecutionConfig {
+fn context_settings(endpoint: &str, context_tokens: u64) -> Settings {
     Settings {
         execution: ExecutionSettings::ExternalQwen(ExternalQwenSettings {
             endpoint: endpoint.into(),
@@ -186,9 +189,13 @@ fn context_config(endpoint: &str, context_tokens: u64) -> quip_runtime::Executio
         }),
         ..Settings::default()
     }
-    .execution_config(std::env::current_exe().unwrap(), CredentialMode::Foreground)
-    .unwrap()
-    .unwrap()
+}
+
+fn context_config(endpoint: &str, context_tokens: u64) -> quip_runtime::ExecutionConfig {
+    context_settings(endpoint, context_tokens)
+        .execution_config(std::env::current_exe().unwrap(), CredentialMode::Foreground)
+        .unwrap()
+        .unwrap()
 }
 
 async fn finish_turn(client: &mut Client, listener: &TcpListener, session: &Session) -> Value {
@@ -333,7 +340,14 @@ async fn context_ceilings_are_validated_clamped_and_reach_the_request() {
         [16_384, 32_768, 65_536, 131_072, 200_000]
     );
     assert_eq!(initial.display.context_tokens, 200_000);
-    assert_eq!(initial.context_reason, "configured backend limit");
+    assert_eq!(
+        initial.context_reason,
+        "configured backend limit; not measured on this host"
+    );
+    assert_eq!(
+        initial.context_hint,
+        "Raising it requires a larger context_tokens in the backend settings and a daemon restart."
+    );
     for tokens in [8_192, 50_000, 262_144] {
         let result = client
             .request(update(&initial, ChatModelChange::Context(Some(tokens))))
@@ -412,6 +426,32 @@ async fn context_ceilings_are_validated_clamped_and_reach_the_request() {
     assert_eq!(shrunk.context_choices, [16_384, 32_768, 65_536, 100_000]);
     let payload = finish_turn(&mut client, &listener, &session).await;
     assert_eq!(payload["max_tokens"], 12_500);
+    daemon.stop().await;
+
+    // A matching capacity receipt lowers the ceiling at the next start.
+    let target = CapacityTarget::for_settings(&context_settings(&endpoint, 100_000)).unwrap();
+    write_receipt(
+        &fixture.paths.state,
+        &CapacityReceipt::new(target.profile, 50_000, 1_796_774_400_000, "fixture probe"),
+    )
+    .unwrap();
+    let (daemon, mut client) = fixture
+        .start_config(Some(context_config(&endpoint, 100_000)))
+        .await;
+    let measured = state(&mut client, session.id).await;
+    assert_eq!(measured.context_limit, 50_000);
+    assert_eq!(measured.context_choices, [16_384, 32_768, 50_000]);
+    assert_eq!(measured.display.context_tokens, 50_000);
+    assert_eq!(
+        measured.context_reason,
+        "measured on 2026-12-09; configured 100,000"
+    );
+    assert_eq!(
+        measured.context_hint,
+        "Raising it requires a new capacity measurement and a daemon restart."
+    );
+    let payload = finish_turn(&mut client, &listener, &session).await;
+    assert_eq!(payload["max_tokens"], 6_250);
     daemon.stop().await;
 }
 

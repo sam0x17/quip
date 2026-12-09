@@ -11,6 +11,8 @@ mod paths;
 
 #[cfg(feature = "server")]
 mod browser;
+#[cfg(feature = "server")]
+pub mod capacity;
 #[cfg(feature = "client")]
 mod client;
 #[cfg(feature = "server")]

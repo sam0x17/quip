@@ -49,6 +49,10 @@ pub struct ExecutionConfig {
     pub(crate) chat_models: Arc<[ChatModel]>,
     pub agents: AgentSettings,
     pub(crate) agents_from_settings: bool,
+    /// The effective context ceiling. `policy.context_window` matches its limit.
+    pub(crate) capacity: crate::capacity::ContextCapacity,
+    /// The profile whose capacity receipt can lower the configured limit.
+    pub(crate) capacity_target: Option<crate::capacity::CapacityTarget>,
 }
 
 impl ExecutionConfig {
@@ -136,7 +140,31 @@ impl ExecutionConfig {
             chat_models: Arc::from([model]),
             agents: AgentSettings::default(),
             agents_from_settings: false,
+            capacity: crate::capacity::ContextCapacity::configured(context_tokens),
+            capacity_target: None,
         })
+    }
+
+    /// Lower the configured ceiling to a matching capacity receipt in the
+    /// private state directory. Without one the configured limit applies.
+    pub(crate) fn apply_capacity_receipt(&mut self, state_dir: &std::path::Path) {
+        let Some(target) = &self.capacity_target else {
+            return;
+        };
+        let mut capacity = target.resolve(state_dir);
+        let policy = match self.policy.with_ceiling(Some(capacity.limit)) {
+            Ok(policy) => policy,
+            Err(_) => {
+                capacity = capacity.without_measurement();
+                self.policy
+                    .with_ceiling(Some(capacity.limit))
+                    .unwrap_or(self.policy)
+            }
+        };
+        self.policy = policy;
+        self.request_options.max_output_tokens =
+            Some(u32::try_from(policy.output_tokens).unwrap_or(u32::MAX));
+        self.capacity = capacity;
     }
 
     fn validate(&self) -> Result<()> {

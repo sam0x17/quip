@@ -134,6 +134,12 @@ fn host_value(program: &str, args: &[&str]) -> Result<String, ProvisionError> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
+/// Digest of the pinned packages and compatibility patch in this build's
+/// managed environment.
+pub fn environment_identity() -> String {
+    Pins::identity()
+}
+
 /// Locate this build's completed environment without changing anything.
 pub fn installed(root: &Path) -> Result<Option<OmlxEnvironment>, ProvisionError> {
     validate_root(root)?;

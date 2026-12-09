@@ -807,6 +807,7 @@ async fn initial_template_with_files_survives_reconnect_and_rejected_expansion()
                         context_limit: 4_096,
                         context_choices: vec![4_096],
                         context_reason: "configured backend limit".into(),
+                        context_hint: String::new(),
                         default_thinking: None,
                     }),
                     (ClientAction::GetSessionResources { .. }, 5) => ServerResult::SessionResources(Default::default()),

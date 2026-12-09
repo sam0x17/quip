@@ -87,6 +87,10 @@ pub struct ChatModelState {
     /// or a dated capacity measurement.
     #[serde(default)]
     pub context_reason: String,
+    /// What raising `context_limit` would take, such as a larger configured
+    /// backend limit or a new capacity measurement. Empty from older daemons.
+    #[serde(default)]
+    pub context_hint: String,
     /// The level a chat without a saved thinking preference uses when the
     /// selected model offers it; otherwise it uses that model's first level.
     /// `None` when the daemon has no default or is older than this field.
@@ -149,6 +153,7 @@ mod tests {
         assert_eq!(state.context_limit, 0);
         assert!(state.context_choices.is_empty());
         assert!(state.context_reason.is_empty());
+        assert!(state.context_hint.is_empty());
         assert_eq!(state.default_thinking, None);
     }
 

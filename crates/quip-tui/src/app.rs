@@ -1621,6 +1621,8 @@ mod tests {
             context_limit: 1_048_576,
             context_choices: vec![16_384, 32_768, 65_536, 131_072, 262_144, 524_288, 1_048_576],
             context_reason: "configured backend limit".into(),
+            context_hint: "Raising it requires a larger context_tokens in the backend settings and a daemon restart."
+                .into(),
             default_thinking: Some(ReasoningLevel::High),
         }
     }

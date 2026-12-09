@@ -66,6 +66,7 @@ pub(super) struct ContextChoices {
     limit: u64,
     choices: Arc<[u64]>,
     reason: Arc<str>,
+    hint: &'static str,
 }
 
 impl ContextChoices {
@@ -79,7 +80,8 @@ impl ContextChoices {
                 config.policy.provider_max_output_tokens,
             )
             .into(),
-            reason: "configured backend limit".into(),
+            reason: config.capacity.reason().into(),
+            hint: config.capacity.raise_hint(),
         }
     }
 
@@ -154,6 +156,7 @@ impl ChatInference {
             context_limit: self.context.limit,
             context_choices: self.context.choices.to_vec(),
             context_reason: self.context.reason.to_string(),
+            context_hint: self.context.hint.into(),
             default_thinking: self.default_reasoning,
         }
     }

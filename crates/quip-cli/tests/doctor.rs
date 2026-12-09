@@ -152,3 +152,175 @@ fn doctor_compares_live_startup_settings_and_keeps_endpoint_secrets_private() {
         io::ErrorKind::WouldBlock
     );
 }
+
+fn context_detail(report: &Value) -> (&str, &str) {
+    let check = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["name"] == "context")
+        .unwrap();
+    (
+        check["status"].as_str().unwrap(),
+        check["detail"].as_str().unwrap(),
+    )
+}
+
+#[test]
+fn doctor_reports_requested_and_effective_context_ceilings() {
+    use quip_runtime::capacity::{CapacityProfile, CapacityReceipt, CapacityTarget, write_receipt};
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let paths = RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+    let settings = Settings {
+        execution: ExecutionSettings::ExternalQwen(ExternalQwenSettings {
+            endpoint: "http://127.0.0.1:9/v1/chat/completions?secret=quip-doctor-private-url"
+                .into(),
+            context_tokens: 200_000,
+            ..ExternalQwenSettings::default()
+        }),
+        ..Settings::default()
+    };
+    SettingsStore::open(&paths.config)
+        .unwrap()
+        .initialize(settings.clone())
+        .unwrap();
+    let report = |paths: &RuntimePaths| -> Value {
+        let output = doctor(paths);
+        assert!(output.status.success(), "{output:?}");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("quip-doctor-private"));
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let configured = report(&paths);
+    assert_eq!(
+        context_detail(&configured),
+        (
+            "ok",
+            "Requested 200,000 tokens; the next daemon start uses an effective ceiling of 200,000 tokens (configured backend limit; not measured on this host). Chats can choose a lower ceiling in /model."
+        )
+    );
+    assert!(!paths.state.exists(), "doctor must not create state");
+
+    let target = CapacityTarget::for_settings(&settings).unwrap();
+    let receipt = CapacityReceipt::new(target.profile.clone(), 65_536, 1_796_774_400_000, "test");
+    write_receipt(&paths.state, &receipt).unwrap();
+    let receipt_text = std::fs::read_to_string(
+        paths
+            .state
+            .join("capacity")
+            .join("external-local-qwen4.json"),
+    )
+    .unwrap();
+    assert!(!receipt_text.contains("quip-doctor-private"));
+    let measured = report(&paths);
+    assert_eq!(
+        context_detail(&measured),
+        (
+            "ok",
+            "Requested 200,000 tokens; the next daemon start uses an effective ceiling of 65,536 tokens (measured on 2026-12-09). Chats can choose a lower ceiling in /model."
+        )
+    );
+
+    let other_host = CapacityReceipt::new(
+        CapacityProfile {
+            host: "sha256:another-host".into(),
+            ..target.profile
+        },
+        65_536,
+        1_796_774_400_000,
+        "test",
+    );
+    write_receipt(&paths.state, &other_host).unwrap();
+    let stale = report(&paths);
+    let (status, detail) = context_detail(&stale);
+    assert_eq!(status, "notice");
+    assert!(
+        detail.contains("effective ceiling of 200,000 tokens"),
+        "{detail}"
+    );
+    assert!(detail.contains("another host or profile"), "{detail}");
+
+    // A receipt below the usable minimum is ignored and reported.
+    let small = CapacityReceipt::new(
+        CapacityTarget::for_settings(&settings).unwrap().profile,
+        4_096,
+        1_796_774_400_000,
+        "interrupted",
+    );
+    std::fs::write(
+        paths
+            .state
+            .join("capacity")
+            .join("external-local-qwen4.json"),
+        serde_json::to_vec(&small).unwrap(),
+    )
+    .unwrap();
+    let below = report(&paths);
+    let (status, detail) = context_detail(&below);
+    assert_eq!(status, "notice");
+    assert!(
+        detail.contains("effective ceiling of 200,000 tokens"),
+        "{detail}"
+    );
+    assert!(
+        detail.contains("below the 16,384-token minimum"),
+        "{detail}"
+    );
+}
+
+#[test]
+fn doctor_says_when_the_running_daemon_uses_an_older_context_ceiling() {
+    use quip_runtime::capacity::{CapacityReceipt, CapacityTarget, write_receipt};
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let paths = RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+    let endpoint = TcpListener::bind("127.0.0.1:0").unwrap();
+    endpoint.set_nonblocking(true).unwrap();
+    let settings = Settings {
+        execution: ExecutionSettings::ExternalQwen(ExternalQwenSettings {
+            endpoint: format!(
+                "http://{}/v1/chat/completions",
+                endpoint.local_addr().unwrap()
+            ),
+            context_tokens: 200_000,
+            ..ExternalQwenSettings::default()
+        }),
+        ..Settings::default()
+    };
+    SettingsStore::open(&paths.config)
+        .unwrap()
+        .initialize(settings.clone())
+        .unwrap();
+    let _daemon = Daemon::start(&paths, root.path());
+    let report = || -> Value {
+        let output = doctor(&paths);
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let current = report();
+    assert_eq!(
+        context_detail(&current),
+        (
+            "ok",
+            "Requested 200,000 tokens; the running daemon uses an effective ceiling of 200,000 tokens (configured backend limit; not measured on this host). Chats can choose a lower ceiling in /model."
+        )
+    );
+
+    // A measurement saved while the daemon runs applies at its next start.
+    let target = CapacityTarget::for_settings(&settings).unwrap();
+    write_receipt(
+        &paths.state,
+        &CapacityReceipt::new(target.profile, 65_536, 1_796_774_400_000, "test"),
+    )
+    .unwrap();
+    let measured = report();
+    assert_eq!(
+        context_detail(&measured),
+        (
+            "notice",
+            "Requested 200,000 tokens; the next daemon start uses an effective ceiling of 65,536 tokens (measured on 2026-12-09). The running daemon uses 200,000 tokens; it reads settings and capacity receipts when it starts. Chats can choose a lower ceiling in /model."
+        )
+    );
+    assert_eq!(
+        endpoint.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+}

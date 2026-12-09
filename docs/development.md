@@ -155,6 +155,22 @@ configuration for an external endpoint. `quip doctor --json` emits the same
 report for scripts. Failed checks exit with status 1. Notices such as a fresh
 configuration or a stopped daemon exit with status 0 when all other checks pass.
 
+The doctor's `context` check reports the context ceiling requested by the
+saved backend settings, the effective ceiling, and why they differ. The
+effective ceiling is the smallest of the model limit, the backend's launch
+limit, and a capacity measurement for this host. Without a measurement, the
+configured limit applies. Measurements are receipts in the private state
+directory under `capacity/`, one per backend and model. Each records the
+largest stable context, its date, and the profile it applies to: a digest
+of the platform, memory, processor and GPU models, the backend release, the
+model weights, the instance count and PLE offload. The daemon ignores a
+receipt for a different host or profile, or one below the 16,384-token
+minimum, and the doctor reports a notice. The daemon reads settings and
+receipts when it starts. When the running daemon uses a different ceiling,
+the doctor reports a notice with both values. Quip does not run capacity
+measurements yet; until a probe writes a receipt, the configured limit is
+unmeasured.
+
 `quip start`, `quip stop`, and `quip restart` use the same service controls as
 their `quip daemon` counterparts. Stop and restart refuse while work is active.
 Use `--force` to record a pause and wait for owned work to wind down. Restart
