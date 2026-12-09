@@ -169,7 +169,7 @@ impl App {
         if let Some(target) = &self.delete_dialog {
             let mut dock = vec![Line::raw(""), rule(width, role("border")), Line::raw("")];
             dock.extend(
-                self.delete_dialog_lines(target, self.ephemeral)
+                self.delete_dialog_lines(target, self.ephemeral, width)
                     .into_iter()
                     .map(|line| clip_line(line, usize::from(width))),
             );

@@ -70,6 +70,18 @@ fn delete_dialog_names_the_chat_and_defaults_to_no() {
         "{text}"
     );
     assert!(!text.contains("cannot be restored"), "{text}");
+    // The consequences wrap, and no width cuts the restore command's ID.
+    let text = screen(&mut app, 80, 30);
+    assert!(
+        text.contains(&format!("   quip session unarchive {id}")),
+        "{text}"
+    );
+    let text = screen(&mut app, 50, 30);
+    assert!(
+        text.contains(" Deleting archives the chat and cancels any"),
+        "{text}"
+    );
+    assert!(text.contains(&format!("\n {id}")), "{text}");
     app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
 
     let cancels = [

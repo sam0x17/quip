@@ -166,25 +166,26 @@ impl App {
     }
 
     /// An ephemeral chat lives only in the daemon's memory: deleting it
-    /// discards it, so its dialog must not promise a restore.
+    /// discards it, so its dialog must not promise a restore. The consequences
+    /// wrap, and the restore command has a line of its own so that no width
+    /// cuts the chat ID short.
     pub(super) fn delete_dialog_lines(
         &self,
         target: &Session,
         ephemeral: bool,
+        width: u16,
     ) -> Vec<Line<'static>> {
         let muted = role("muted");
         let consequences = if ephemeral {
-            [
-                " This ephemeral chat exists only in memory.".to_owned(),
-                " Deleting discards it now; it cannot be restored.".to_owned(),
+            vec![
+                "This ephemeral chat exists only in memory.".to_owned(),
+                "Deleting discards it now; it cannot be restored.".to_owned(),
             ]
         } else {
-            [
-                " Deleting archives the chat and cancels any paused work.".to_owned(),
-                format!(
-                    " Restore it later with quip session unarchive {}",
-                    target.id
-                ),
+            vec![
+                "Deleting archives the chat and cancels any paused work. Restore it later with:"
+                    .to_owned(),
+                format!("  quip session unarchive {}", target.id),
             ]
         };
         let mut lines = vec![
@@ -203,11 +204,9 @@ impl App {
             ]),
             Line::raw(""),
         ];
-        lines.extend(
-            consequences
-                .into_iter()
-                .map(|text| Line::styled(text, muted)),
-        );
+        for text in consequences {
+            lines.extend(crate::transcript::text_rows(&text, width, muted));
+        }
         lines.extend([
             Line::raw(""),
             Line::from(vec![
