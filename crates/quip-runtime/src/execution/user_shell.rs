@@ -296,16 +296,7 @@ impl Supervisor {
             .user_shells
             .tasks
             .spawn(async move {
-                ShellOutcome::from_native(
-                    tools
-                        .execute(
-                            "bash",
-                            serde_json::json!({"command":command}),
-                            &context,
-                            worker_cancel,
-                        )
-                        .await,
-                )
+                ShellOutcome::from_native(tools.user_shell(command, &context, worker_cancel).await)
             })
             .id();
         if let Some(chat) = &ephemeral {

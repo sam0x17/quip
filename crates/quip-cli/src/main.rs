@@ -87,6 +87,9 @@ enum Action {
     /// Internal process handoff used after a durable tool start and PID binding.
     #[command(name = "__exec-gate", hide = true)]
     ExecGate,
+    /// Own the process group of an interactive shell until its daemon disconnects.
+    #[command(name = "__shell-guard", hide = true)]
+    ShellGuard,
     /// Run or manage the per-user daemon.
     Daemon {
         #[command(subcommand)]
@@ -296,6 +299,10 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
         quip_tools::exec_shell_gate()?;
         return Ok(());
     }
+    if matches!(arguments.command, Some(Action::ShellGuard)) {
+        quip_tools::run_shell_guard()?;
+        return Ok(());
+    }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
@@ -344,7 +351,9 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
     let action = arguments.command.expect("administrative subcommand");
     match action {
         Action::Resume { .. } | Action::Continue => unreachable!("chat handled above"),
-        Action::ExecGate => unreachable!("exec gate is handled before runtime startup"),
+        Action::ExecGate | Action::ShellGuard => {
+            unreachable!("exec gate is handled before runtime startup")
+        }
         Action::Daemon { command } => daemon_cli::run(paths, command).await?,
         Action::Doctor { json } => doctor_cli::run(&paths, json).await?,
         Action::Setup(args) => setup_cli::run(paths, args).await?,
@@ -386,6 +395,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 | Action::Model { .. }
                 | Action::Path
                 | Action::ExecGate
+                | Action::ShellGuard
                 | Action::Resume { .. }
                 | Action::Continue => unreachable!(),
             };

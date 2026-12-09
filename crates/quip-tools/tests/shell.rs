@@ -197,7 +197,7 @@ async fn release_after_cleanup(fixture: &Fixture) {
     assert!(!fixture.root.path().join("forbidden").exists());
     fs::write(fixture.root.path().join("release"), b"go").unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
-        while descendant_can_run(child, process.pid) {
+        while descendant_can_run(child, process.process_group.unwrap()) {
             assert!(!fixture.root.path().join("forbidden").exists());
             tokio::task::yield_now().await;
         }
@@ -406,7 +406,7 @@ async fn dropping_active_future_stops_descendant_mutation() {
     // used sleep before mutation, so scheduling delay could miss the abort window.
     fs::write(fixture.root.path().join("release"), b"go").unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
-        while descendant_can_run(child, process.pid) {
+        while descendant_can_run(child, process.process_group.unwrap()) {
             assert!(!fixture.root.path().join("forbidden").exists());
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -788,4 +788,53 @@ async fn timeout_validation_and_precancellation_do_not_spawn() {
     ));
     assert!(fixture.observer.processes.lock().unwrap().is_empty());
     assert!(fs::read_dir(fixture.root.path()).unwrap().next().is_none());
+}
+
+#[tokio::test]
+async fn guarded_user_shell_binds_its_separate_group_and_reports_the_real_exit() {
+    let fixture = Fixture::new();
+    let result = fixture
+        .tools
+        .user_shell(
+            "printf '%s' \"$$\"; exit 7".into(),
+            &fixture.context,
+            Cancellation::new(),
+        )
+        .await
+        .unwrap();
+    let identity = fixture.observer.processes.lock().unwrap()[0].clone();
+    assert_eq!(text(&result), identity.pid.to_string());
+    assert_ne!(identity.process_group, Some(identity.pid));
+    assert_eq!(result.structured_content["exit_code"], 7);
+    assert_eq!(result.structured_content["outcome_unknown"], false);
+    assert_reaped(identity.pid);
+    let leader = rustix::process::Pid::from_raw(identity.process_group.unwrap() as i32).unwrap();
+    assert_eq!(
+        rustix::process::test_kill_process(leader),
+        Err(rustix::io::Errno::SRCH)
+    );
+}
+
+#[tokio::test]
+async fn guarded_background_cleanup_and_bind_failure_preserve_ownership() {
+    let fixture = Fixture::new();
+    let result = fixture.tools.user_shell(
+        r#"/bin/sh -c 'echo $$ > child.pid; while [ ! -e release ]; do sleep 0.01; done; echo bad > forbidden' >/dev/null 2>&1 & while [ ! -s child.pid ]; do sleep 0.01; done; exit 0"#.into(),
+        &fixture.context, Cancellation::new()
+    ).await.unwrap();
+    assert_eq!(result.structured_content["background_interrupted"], true);
+    assert_eq!(result.structured_content["exit_code"], 0);
+    release_after_cleanup(&fixture).await;
+    fixture.observer.fail.store(true, Ordering::SeqCst);
+    let result = fixture
+        .tools
+        .user_shell(
+            "echo bad > ungated".into(),
+            &fixture.context,
+            Cancellation::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.structured_content["binding_failed"], true);
+    assert!(!fixture.root.path().join("ungated").exists());
 }

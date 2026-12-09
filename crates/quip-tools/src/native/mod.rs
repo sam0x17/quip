@@ -7,11 +7,13 @@ mod git;
 pub mod mcp;
 mod search;
 mod shell;
+mod shell_guard;
 
 pub(crate) use common::*;
 pub(crate) use gate::encode_exec_gate;
 pub use gate::{MAX_EXEC_GATE_BYTES, exec_shell_gate};
 pub use git::{GitIntegrateArgs, GitWorktree, GitWorktreeArgs, GitWorktreeResult};
+pub use shell_guard::run_shell_guard;
 
 use crate::{ToolError, ToolResult};
 use quip_types::{BlobRef, ProcessIdentity, ToolDefinition};
@@ -145,6 +147,26 @@ impl NativeTools {
         definitions()
     }
 
+    /// A user-entered command retains a process-group owner across daemon death.
+    pub async fn user_shell(
+        &self,
+        command: String,
+        context: &ToolContext,
+        cancellation: Cancellation,
+    ) -> Result<ToolResult, ToolError> {
+        context.validate()?;
+        shell::bash(
+            crate::BashArgs {
+                command,
+                timeout: None,
+            },
+            context,
+            cancellation,
+            true,
+        )
+        .await
+    }
+
     /// No implicit retries or journal writes occur here. A caller cancelling this
     /// future must preserve its already-recorded invocation until reconciled.
     pub async fn execute(
@@ -173,7 +195,7 @@ impl NativeTools {
                     )
                 }
             }
-            "bash" => shell::bash(parse(arguments)?, context, cancellation).await,
+            "bash" => shell::bash(parse(arguments)?, context, cancellation, false).await,
             "grep" => search::grep(parse(arguments)?, context, &cancellation),
             "find" => search::find(parse(arguments)?, context, &cancellation),
             "ls" => search::ls(parse(arguments)?, context, &cancellation),
