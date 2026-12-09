@@ -114,14 +114,32 @@ impl Executor {
         }
     }
 }
-pub fn fixed_costs(projection: &NativeProjection) -> FixedContextCosts {
+
+/// Costs outside the serialized conversation text. Each image in a user
+/// message, tool result, or delivered queued input is charged its Qwen4 vision
+/// expansion for the provider's preprocessing, using the size in the stored
+/// header. An unreadable header is charged that backend's largest image, never
+/// the blob's byte length.
+pub fn fixed_costs(
+    projection: &NativeProjection,
+    blobs: &BlobStore,
+    images: ImageTokenProfile,
+) -> FixedContextCosts {
+    let mut sizes = HashMap::new();
     let image_tokens = projection
         .messages
         .iter()
         .flat_map(|message| &message.content)
         .filter_map(|block| match block {
-            ContentBlock::Image { source } => Some(source.byte_length),
+            ContentBlock::Image { source } => Some(source),
             _ => None,
+        })
+        .map(|source| {
+            // Repeated screenshots share one verified read.
+            let dimensions = *sizes
+                .entry(source.sha256.as_str())
+                .or_insert_with(|| bridge::stored_image_dimensions(blobs, source));
+            images.image_tokens(dimensions)
         })
         .fold(0_u64, u64::saturating_add);
     FixedContextCosts::from_system(&projection.system, image_tokens, 0)

@@ -36,6 +36,7 @@ use crate::{
 };
 use quip_models::{
     AssistantResponse, CompletionRequest, ErrorKind, ModelError, OpenAiProvider, PartialResponse,
+    vision::ImageTokenProfile,
 };
 use quip_store::{BlobStore, CommandDisposition, CommandExecution, StoreError};
 use quip_tools::{
@@ -45,7 +46,7 @@ use quip_tools::{
 use quip_types::*;
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     future::Future,
     pin::Pin,
     sync::Arc,
@@ -458,7 +459,11 @@ impl Executor {
                 }
                 let mut policy = self.policy;
                 policy.replay_thinking = self.request_options.replay_thinking;
-                let fixed = fixed_costs(&loaded.projection);
+                let fixed = fixed_costs(
+                    &loaded.projection,
+                    &self.blobs,
+                    provider.profile().image_tokens,
+                );
                 let mut options = self.request_options.clone();
                 if let Some(route) = &route {
                     options.reasoning = route.reasoning;

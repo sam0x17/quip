@@ -142,7 +142,7 @@ impl ManagedOmlxPlan {
 
     pub(crate) fn execution(&self, endpoint: EndpointConfig) -> RuntimeResult<ExecutionConfig> {
         let profile = self.catalog.mac_profile;
-        let mut execution = ExecutionConfig::qwen_with_endpoint(
+        let mut execution = ExecutionConfig::omlx_with_endpoint(
             endpoint,
             profile.model_alias,
             self.exec_helper.clone(),

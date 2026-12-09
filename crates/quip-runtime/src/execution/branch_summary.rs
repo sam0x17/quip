@@ -519,7 +519,7 @@ async fn summarize_source(
                 &loaded.projection,
                 loaded.branch.context_revision,
                 policy,
-                fixed_costs(&loaded.projection),
+                fixed_costs(&loaded.projection, blobs, provider.0.profile().image_tokens),
                 CompactionReason::Manual,
             )?
             else {

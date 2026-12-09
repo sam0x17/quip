@@ -9,7 +9,9 @@ use crate::{
 };
 use quip_models::{
     AssistantResponse, CompletionRequest, ErrorKind, FinishReason, ImageSource, ModelError,
-    OpenAiProvider, RequestMessage, ToolCall, UserContent, catalog::ReasoningLevel,
+    OpenAiProvider, RequestMessage, ToolCall, UserContent,
+    catalog::ReasoningLevel,
+    vision::{self, ImageDimensions},
 };
 use quip_store::BlobStore;
 use quip_tools::{ToolError, ToolResult, native::ArtifactSink};
@@ -573,6 +575,12 @@ fn load_text(
         ));
     }
     String::from_utf8(bytes).map_err(|_| BridgeError::Invalid("text blob is not valid UTF-8"))
+}
+
+/// Width and height from a stored image's header. Missing, corrupt, and
+/// unrecognized blobs report none, so callers fall back to an upper bound.
+pub fn stored_image_dimensions(blobs: &BlobStore, source: &BlobRef) -> Option<ImageDimensions> {
+    vision::read_image_dimensions(blobs.open_reader(source).ok()?)
 }
 
 fn load_image(

@@ -16,7 +16,9 @@ use quip_agent::{
     compaction::CompactionPolicy,
     executor::{Executor, Journal},
 };
-use quip_models::{EndpointConfig, OpenAiProvider, ProviderProfile, StreamLimits};
+use quip_models::{
+    EndpointConfig, OpenAiProvider, ProviderProfile, StreamLimits, vision::ImageTokenProfile,
+};
 use quip_store::{BlobStore, CommandDisposition};
 use quip_tools::skills::{self, DiscoveryLimits, SkillPaths, SkillSettings};
 use quip_tools::{ToolError, native::*};
@@ -69,7 +71,30 @@ impl ExecutionConfig {
         )
     }
 
+    /// An endpoint Quip does not manage may preprocess images differently from
+    /// oMLX, so image prompts are charged the largest Qwen4 expansion of the
+    /// known backends.
     pub fn qwen_with_endpoint(
+        endpoint: EndpointConfig,
+        model: &str,
+        exec_helper: PathBuf,
+        context_tokens: u64,
+        output_tokens: u32,
+    ) -> Result<Self> {
+        Self::with_profile(
+            endpoint,
+            ProviderProfile {
+                image_tokens: ImageTokenProfile::Qwen4Conservative,
+                ..ProviderProfile::qwen_omlx(model)
+            },
+            exec_helper,
+            context_tokens,
+            output_tokens,
+        )
+    }
+
+    /// The managed oMLX server, whose image preprocessing Quip pins.
+    pub(crate) fn omlx_with_endpoint(
         endpoint: EndpointConfig,
         model: &str,
         exec_helper: PathBuf,

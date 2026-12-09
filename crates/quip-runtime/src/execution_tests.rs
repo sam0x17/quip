@@ -553,3 +553,44 @@ async fn forced_stop_storage_failure_keeps_admission_closed_without_cancelling()
     );
     fixture.stop().await;
 }
+
+#[test]
+fn image_token_estimates_follow_the_backend_quip_manages() {
+    let endpoint = || EndpointConfig::new("http://127.0.0.1:9/v1/chat/completions").unwrap();
+    let helper = std::env::current_exe().unwrap();
+    let images = |config: ExecutionConfig| config.provider.profile().image_tokens;
+    assert_eq!(
+        images(
+            ExecutionConfig::qwen_with_endpoint(
+                endpoint(),
+                "external",
+                helper.clone(),
+                32_768,
+                4_096
+            )
+            .unwrap()
+        ),
+        ImageTokenProfile::Qwen4Conservative,
+        "an external endpoint may skip oMLX's 2048-pixel downscale"
+    );
+    assert_eq!(
+        images(
+            ExecutionConfig::omlx_with_endpoint(
+                endpoint(),
+                "managed",
+                helper.clone(),
+                32_768,
+                4_096
+            )
+            .unwrap()
+        ),
+        ImageTokenProfile::Qwen4Omlx
+    );
+    assert_eq!(
+        images(
+            ExecutionConfig::llama_with_endpoint(endpoint(), "managed", helper, 32_768, 4_096)
+                .unwrap()
+        ),
+        ImageTokenProfile::Qwen4LlamaCpp
+    );
+}
