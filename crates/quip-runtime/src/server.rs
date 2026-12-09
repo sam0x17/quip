@@ -8,6 +8,7 @@ use crate::{
     journal::{Job, JournalHandle},
     lifecycle::{Admission, Lifecycle, LifecycleControl},
     live::LivePreviews,
+    transfer::{Transfer, TransferServices},
 };
 use crate::{Result, RuntimeError, RuntimePaths, StateGuard, framing, now_ms};
 use base64::Engine;
@@ -226,6 +227,7 @@ async fn serve_inner(
         let agent_signal = supervisor.as_ref().map(Supervisor::agent_signal);
         let blobs = Arc::new(BlobStore::open(paths.state.join("blobs")).map_err(|error| RuntimeError::State(error.to_string()))?);
         let blob_admission = Arc::new(tokio::sync::Semaphore::new(4));
+        let staging = crate::transfer::prepare_staging(&paths.state)?;
         let (control_sender, mut controls) = mpsc::channel::<Control>(64);
         let (lifecycle_sender, mut lifecycle_controls) = mpsc::channel::<LifecycleControl>(16);
         let (engine_sender, mut engine_controls) = mpsc::channel::<EngineControl>(16);
@@ -357,6 +359,14 @@ async fn serve_inner(
                         admission: admission.clone(),
                         lifecycle: lifecycle_sender.clone(),
                         engine: engine_sender.clone(),
+                        transfer: TransferServices {
+                            database: paths.database(),
+                            staging: staging.clone(),
+                            journal: journal.clone(),
+                            blobs: blobs.clone(),
+                            ephemeral: ephemeral_chats.clone(),
+                            permits: blob_admission.clone(),
+                        },
                     };
                     clients.spawn(async move { let _ = connection(stream, services).await; });
                 }
@@ -407,6 +417,7 @@ struct ConnectionServices {
     admission: Admission,
     lifecycle: mpsc::Sender<LifecycleControl>,
     engine: mpsc::Sender<EngineControl>,
+    transfer: TransferServices,
 }
 
 async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<()> {
@@ -422,11 +433,13 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         admission,
         lifecycle,
         engine,
+        transfer: transfer_services,
     } = services;
     if stream.peer_cred()?.uid() != rustix::process::geteuid().as_raw() {
         return Err(RuntimeError::ForeignPeer);
     }
     let mut bound: Option<Arc<EphemeralChat>> = None;
+    let mut transfer = Transfer::default();
     let mut stream = BufReader::new(stream);
     loop {
         let frame = tokio::time::timeout(Duration::from_secs(60), framing::read_frame(&mut stream))
@@ -460,6 +473,8 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             || matches!(&request.action, ClientAction::UserShell(action) if matches!(action.as_ref(), UserShellAction::Start(_)))
             || matches!(&request.action, ClientAction::Compact(action)
                 if matches!(action.as_ref(), CompactionAction::Start(_)))
+            || matches!(&request.action, ClientAction::SessionTransfer(action)
+                if matches!(action.as_ref(), SessionTransferAction::Commit { .. }))
         {
             admission.enter().map(Some)
         } else {
@@ -477,6 +492,11 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             })
         } else if let Err(error) = &activity {
             Err(error.clone())
+        } else if let ClientAction::SessionTransfer(action) = request.action {
+            // Transfers always address the persistent journal, even from a
+            // connection bound to an ephemeral chat.
+            let activity = activity.as_mut().ok().and_then(Option::take);
+            transfer.handle(&transfer_services, *action, activity).await
         } else if let ClientAction::OpenEphemeral {
             request,
             environment,
@@ -986,6 +1006,11 @@ fn dispatch(
         ClientAction::GetDisplayProfile => {
             return Err(quip_store::StoreError::Invalid(
                 "display profile is supplied by the runtime".into(),
+            ));
+        }
+        ClientAction::SessionTransfer(_) => {
+            return Err(quip_store::StoreError::Invalid(
+                "session transfers belong to a connection".into(),
             ));
         }
         ClientAction::ListRuns {

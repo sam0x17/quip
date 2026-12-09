@@ -321,6 +321,8 @@ pub struct ClientRequest {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum ClientAction {
+    /// Export or import a persistent chat through private daemon staging.
+    SessionTransfer(Box<SessionTransferAction>),
     GetSessionResources {
         session_id: SessionId,
     },
@@ -489,6 +491,7 @@ pub struct ServerResponse {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum ServerResult {
+    SessionTransfer(Box<SessionTransferResult>),
     SessionResources(ResourceInventory),
     ExpandedPrompt(#[serde(with = "prompt_text::optional")] Option<String>),
     Engine(EngineStatus),
