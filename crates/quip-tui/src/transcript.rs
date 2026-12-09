@@ -1280,6 +1280,15 @@ pub(crate) fn safe_text(text: &str) -> String {
     output
 }
 
+/// Rows for Pi's `Text` component with one column of padding: terminal-safe
+/// text wrapped at word boundaries, a long word broken where it must be.
+pub(crate) fn text_rows(text: &str, width: u16, style: Style) -> Vec<Line<'static>> {
+    let width = width.max(1);
+    let mut rows = Rows::default();
+    rows.padded(&safe_text(text), width, style, Style::default(), true);
+    rows.finish(width)
+}
+
 /// Wrap a bounded transient preview using the same terminal-safe path as history.
 pub(crate) fn wrap_preview(text: &str, width: u16) -> Vec<Line<'static>> {
     let width = width.max(1);

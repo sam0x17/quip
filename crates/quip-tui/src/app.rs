@@ -3462,6 +3462,46 @@ mod tests {
     }
 
     #[test]
+    fn import_questions_wrap_long_paths_like_pi_text() {
+        let mut app = attached();
+        let (tx, _rx) = mpsc::channel(4);
+        let path = "/archive/projects/session-transfer-importer/staging/export-2026-12-09.jsonl";
+        app.command(&format!("/import {path}"), &tx);
+        let shown = drawn_screen(&mut app, 40, 30);
+        let rows: Vec<&str> = shown.lines().map(str::trim_end).collect();
+        let start = rows
+            .iter()
+            .position(|row| *row == " Import session")
+            .unwrap();
+        assert_eq!(rows[start + 1], " Replace current session with", "{shown}");
+        // The path continues on following rows at the padding column, whole.
+        let wrapped: String = rows[start + 2..]
+            .iter()
+            .take_while(|row| !row.is_empty())
+            .map(|row| row.strip_prefix(' ').unwrap())
+            .collect();
+        assert_eq!(wrapped, format!("{path}?"));
+        assert!(shown.contains(" escape/ctrl+c cancel"), "{shown}");
+        app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+
+        app.update(Update::ImportDirectoryMissing {
+            recorded: "/gone/project".into(),
+            fallback: "/Users/someone/workspace/a-long-directory-name".into(),
+        });
+        let shown = drawn_screen(&mut app, 40, 30);
+        assert!(shown.contains(" \u{2192} Fork into"), "{shown}");
+        assert!(
+            shown.contains(" /Users/someone/workspace/a-long-direct"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains(" ory-name (new session ID, original"),
+            "{shown}"
+        );
+        assert!(shown.contains(" kept)"), "{shown}");
+    }
+
+    #[test]
     fn missing_import_directory_offers_pi_fork_or_cancel() {
         let mut app = attached();
         let (tx, mut rx) = mpsc::channel(4);

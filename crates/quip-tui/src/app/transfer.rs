@@ -1,7 +1,7 @@
 //! Pi 1.8.0's `/import` confirmations: "Replace current session" before the
 //! upload, and the missing working directory choice before the chat is made.
 
-use super::{Action, App, render::truncate};
+use super::{Action, App};
 use crate::palette::role;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{style::Modifier, text::Line};
@@ -59,43 +59,34 @@ impl Prompt {
         }
     }
 
+    /// Pi draws the title, each option and the hint with `Text`, which wraps
+    /// a long path instead of cutting it off.
     pub(super) fn rows(&self, width: u16) -> Vec<Line<'static>> {
-        let width = usize::from(width);
-        let rule = || Line::styled("─".repeat(width), role("border"));
-        let line = |text: &str, style| {
-            Line::styled(
-                truncate(&crate::transcript::safe_text(text), width, ""),
-                style,
-            )
-        };
+        let text = |text: &str, style| crate::transcript::text_rows(text, width, style);
+        let rule = Line::styled("─".repeat(usize::from(width)), role("border"));
         let accent = role("accent");
-        let mut lines = vec![rule(), Line::raw("")];
-        for title in self.title() {
-            lines.push(line(
-                &format!(" {title}"),
-                accent.add_modifier(Modifier::BOLD),
-            ));
-        }
+        let mut lines = vec![rule.clone(), Line::raw("")];
+        lines.extend(text(
+            &self.title().join("\n"),
+            accent.add_modifier(Modifier::BOLD),
+        ));
         lines.push(Line::raw(""));
         let selected = match self {
             Self::Confirm { selected, .. } | Self::MissingDirectory { selected, .. } => *selected,
         };
         for (index, option) in self.options().iter().enumerate() {
             if index == selected {
-                lines.push(line(&format!(" → {option}"), accent));
+                lines.extend(text(&format!("→ {option}"), accent));
             } else {
-                lines.push(line(&format!("   {option}"), role("text")));
+                lines.extend(text(&format!("  {option}"), role("text")));
             }
         }
-        lines.extend([
-            Line::raw(""),
-            line(
-                " ↑↓ navigate  enter select  escape/ctrl+c cancel",
-                role("muted"),
-            ),
-            Line::raw(""),
-            rule(),
-        ]);
+        lines.push(Line::raw(""));
+        lines.extend(text(
+            "↑↓ navigate  enter select  escape/ctrl+c cancel",
+            role("muted"),
+        ));
+        lines.extend([Line::raw(""), rule]);
         lines
     }
 }
