@@ -3,6 +3,9 @@
 mod agents;
 mod app;
 mod clipboard;
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub use clipboard::macos::write_macos_clipboard;
 mod editor;
 pub mod external_editor;
 mod goal;

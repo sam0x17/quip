@@ -87,6 +87,10 @@ enum Action {
     /// Internal process handoff used after a durable tool start and PID binding.
     #[command(name = "__exec-gate", hide = true)]
     ExecGate,
+    /// Read AppKit clipboard contents for the terminal client.
+    #[cfg(target_os = "macos")]
+    #[command(name = "__clipboard-read", hide = true)]
+    ClipboardRead { name: Option<String> },
     /// Run or manage the per-user daemon.
     Daemon {
         #[command(subcommand)]
@@ -290,6 +294,11 @@ fn main() {
 
 fn launch() -> Result<(), Box<dyn std::error::Error>> {
     let arguments = Arguments::parse();
+    #[cfg(target_os = "macos")]
+    if let Some(Action::ClipboardRead { name }) = &arguments.command {
+        quip_tui::write_macos_clipboard(name.as_deref())?;
+        return Ok(());
+    }
     // The process gate must work without HOME or a daemon connection, and must
     // not start async worker threads before replacing its own process image.
     if matches!(arguments.command, Some(Action::ExecGate)) {
@@ -344,6 +353,10 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
     let action = arguments.command.expect("administrative subcommand");
     match action {
         Action::Resume { .. } | Action::Continue => unreachable!("chat handled above"),
+        #[cfg(target_os = "macos")]
+        Action::ClipboardRead { .. } => {
+            unreachable!("clipboard read is handled before runtime startup")
+        }
         Action::ExecGate => unreachable!("exec gate is handled before runtime startup"),
         Action::Daemon { command } => daemon_cli::run(paths, command).await?,
         Action::Doctor { json } => doctor_cli::run(&paths, json).await?,
@@ -361,6 +374,8 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         action => {
             let mut client = Client::connect(&paths).await?;
             let request = match action {
+                #[cfg(target_os = "macos")]
+                Action::ClipboardRead { .. } => unreachable!("handled before runtime startup"),
                 Action::Status => ClientAction::Status,
                 Action::Events { after, limit } => ClientAction::ReadEvents { after, limit },
                 Action::Session { command } => session_action(command, &paths, &mut client).await?,

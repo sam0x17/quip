@@ -1,5 +1,8 @@
 //! Clipboard input stays in the terminal client. No clipboard payload is written to disk.
 
+#[cfg(target_os = "macos")]
+pub(super) mod macos;
+
 use quip_types::{MAX_STORED_TEXT_BYTES, MAX_UPLOAD_IMAGE_BYTES, image_media_type};
 use std::{ffi::OsStr, path::PathBuf, process::Stdio, time::Duration};
 use tokio::{io::AsyncReadExt, process::Command, time::timeout};
@@ -17,7 +20,10 @@ pub(crate) enum Clipboard {
 
 pub(crate) async fn read() -> Result<Clipboard, String> {
     #[cfg(target_os = "macos")]
-    let read = macos("osascript".as_ref(), MAC_READ);
+    let read = async {
+        let executable = std::env::current_exe().map_err(|e| e.to_string())?;
+        macos::read_from(&executable).await
+    };
     #[cfg(not(target_os = "macos"))]
     let read = linux(
         std::env::var_os("WAYLAND_DISPLAY").is_some()
@@ -112,92 +118,6 @@ fn text(bytes: Vec<u8>) -> Result<Clipboard, String> {
     String::from_utf8(bytes)
         .map(Clipboard::Text)
         .map_err(|_| "Clipboard text is not UTF-8.".into())
-}
-
-// osascript provides access to AppKit's encoded pasteboard data, including Finder file
-// selections. Write bytes directly to the pipe. JXA's normal result printer quotes strings
-// and cannot carry arbitrary image bytes. Inputs are never interpolated into this script.
-#[cfg(target_os = "macos")]
-const MAC_READ: &str = r#"
-ObjC.import("AppKit");
-ObjC.import("ImageIO");
-function readBoard(board, limit) {
-    const revision = board.changeCount;
-    const write = (tag, data) => {
-        const stdout = $.NSFileHandle.fileHandleWithStandardOutput;
-        if (revision !== board.changeCount) tag = "C";
-        if (data && data.length > limit) tag = "L";
-        stdout.writeData($(tag).dataUsingEncoding($.NSUTF8StringEncoding));
-        if (data && tag !== "C" && tag !== "L") stdout.writeData(data);
-    };
-    if (board.types.containsObject("public.file-url")) {
-        const items = board.pasteboardItems;
-        if (items.count > 128) return write("L");
-        const paths = [];
-        for (let i = 0; i < items.count; i++) {
-            const string = items.objectAtIndex(i).stringForType("public.file-url");
-            if (string.isNil()) continue;
-            if (string.length > 16384) return write("L");
-            const url = $.NSURL.URLWithString(string);
-            if (url.isNil() || !url.isFileURL) return write("U");
-            const host = ObjC.unwrap(url.host);
-            if (host && host.toLowerCase() !== "localhost") return write("U");
-            paths.push(ObjC.unwrap(url.path));
-        }
-        if (paths.length) {
-            return write("F", $(JSON.stringify(paths)).dataUsingEncoding($.NSUTF8StringEncoding));
-        }
-    }
-    for (const type of ["public.png", "public.jpeg", "com.compuserve.gif", "org.webmproject.webp"]) {
-        if (board.types.containsObject(type)) return write("I", board.dataForType(type));
-    }
-    if (board.types.containsObject("public.tiff")) {
-        const tiff = board.dataForType("public.tiff");
-        if (tiff.length > limit) return write("L");
-        const source = $.CGImageSourceCreateWithData(tiff, null);
-        if (!source || !$.CGImageSourceGetCount(source)) return write("U");
-        const info = $.CGImageSourceCopyPropertiesAtIndex(source, 0, null);
-        const props = ObjC.deepUnwrap(ObjC.castRefToObject(info));
-        if (!props.PixelWidth || !props.PixelHeight || props.PixelWidth * props.PixelHeight > 16777216) {
-            return write("L");
-        }
-        const rep = $.NSBitmapImageRep.imageRepWithData(tiff);
-        if (rep.isNil()) return write("U");
-        return write("I", rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $.NSDictionary.dictionary));
-    }
-    const plain = board.stringForType($.NSPasteboardTypeString);
-    if (!plain.isNil()) {
-        if (plain.length > limit) return write("L");
-        return write("T", plain.dataUsingEncoding($.NSUTF8StringEncoding));
-    }
-    write("E");
-}
-function run(args) { readBoard($.NSPasteboard.generalPasteboard, Number(args[0])); }"#;
-
-#[cfg(target_os = "macos")]
-async fn macos(program: &OsStr, script: &str) -> Result<Clipboard, String> {
-    let limit = MAX_UPLOAD_IMAGE_BYTES.max(MAX_STORED_TEXT_BYTES);
-    let bytes = output(
-        program,
-        &["-l", "JavaScript", "-e", script, &limit.to_string()],
-        limit + 1,
-    )
-    .await?
-    .ok_or_else(|| "Could not read the macOS pasteboard.".to_owned())?;
-    let Some((tag, payload)) = bytes.split_first() else {
-        return Err("The macOS pasteboard returned no data.".into());
-    };
-    match tag {
-        b'F' if payload.len() <= MAX_FILES_BYTES => files(
-            serde_json::from_slice(payload)
-                .map_err(|_| "Invalid file list on the macOS pasteboard.")?,
-        ),
-        b'I' => image(payload.to_vec()),
-        b'T' => text(payload.to_vec()),
-        b'C' => Err("The clipboard changed while reading it. Paste again.".into()),
-        b'L' | b'F' => Err("Clipboard content exceeds the input size limit.".into()),
-        _ => Err("The clipboard contains no supported files, image or text.".into()),
-    }
 }
 
 #[cfg(any(not(target_os = "macos"), test))]
@@ -428,34 +348,5 @@ mod tests {
             .await
             .expect("read must stop at limit before waiting on helper exit");
         assert!(result.is_err());
-    }
-
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn appkit_reads_only_a_disposable_named_pasteboard() {
-        // This entry point never references the general clipboard.
-        let script = MAC_READ[..MAC_READ.find("function run(args)").unwrap()].to_owned();
-        let fixture = |setup: &str| {
-            format!(
-                r#"{script}
-        function run(args) {{
-            const board = $.NSPasteboard.pasteboardWithUniqueName;
-            try {{ {setup} readBoard(board, Number(args[0])); }} finally {{ board.releaseGlobally; }}
-        }}"#
-            )
-        };
-        let osascript = "/usr/bin/osascript".as_ref();
-        let result = macos(osascript, &fixture(r#"board.writeObjects($.NSArray.arrayWithObject($.NSURL.fileURLWithPath("/tmp/π file")).arrayByAddingObject($.NSURL.fileURLWithPath("/tmp/bar")));"#)).await.unwrap();
-        assert!(
-            matches!(result, Clipboard::Files(paths) if paths == [Path::new("/tmp/π file"), Path::new("/tmp/bar")])
-        );
-        let setup = r#"board.setDataForType($.NSData.alloc.initWithBase64EncodedStringOptions("iVBORw0KGgo=", 0), "public.png");"#;
-        assert!(
-            matches!(macos(osascript, &fixture(setup)).await.unwrap(), Clipboard::Image(bytes) if bytes == b"\x89PNG\r\n\x1a\n")
-        );
-        let setup = r#"board.setStringForType("hi\n✓\n", $.NSPasteboardTypeString);"#;
-        assert!(
-            matches!(macos(osascript, &fixture(setup)).await.unwrap(), Clipboard::Text(text) if text == "hi\n✓\n")
-        );
     }
 }
