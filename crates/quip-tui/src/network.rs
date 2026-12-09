@@ -1,6 +1,7 @@
 //! The UI owns this client worker; accepted inference remains in the daemon.
 
 mod agents;
+mod extensions;
 mod goals;
 mod picker;
 mod shell;
@@ -30,6 +31,10 @@ pub(crate) enum Action {
     Picker,
     CheckEphemeral,
     ReloadResources(SessionId),
+    /// Runs on a separate connection; the outcome arrives as an update.
+    RunExtensionCommand(ExtensionCommandRequest),
+    /// Closes the running command's connection, which cancels it.
+    CancelExtensionCommand(SessionId),
     ReadChatModels(SessionId),
     SetChatModels(ChatModelUpdate),
     ReadTree {
@@ -148,6 +153,21 @@ pub(crate) enum Update {
         reloaded: bool,
     },
     ActiveEphemeral(Vec<SessionId>),
+    ExtensionCommands {
+        session_id: SessionId,
+        /// `Err` means the client could not ask the daemon.
+        result: Result<ExtensionCommandList, String>,
+    },
+    ExtensionCommand {
+        session_id: SessionId,
+        command: String,
+        /// `Err` means the client could not deliver the command or read its outcome.
+        result: Result<ExtensionCommandOutcome, String>,
+    },
+    ExtensionCommandCancelled {
+        session_id: SessionId,
+        command: String,
+    },
     ChatModels {
         session_id: SessionId,
         state: Option<Box<ChatModelState>>,
@@ -340,6 +360,7 @@ pub(crate) async fn work(
         deferred_tree: None,
         summary: None,
         shell: None,
+        extensions: Default::default(),
         viewing_older: false,
     };
     let initial = match mode {
@@ -411,6 +432,7 @@ struct Worker {
     deferred_tree: Option<(SessionId, TreeMutation, Option<String>)>,
     summary: Option<tree::SummaryJob>,
     shell: Option<shell::Job>,
+    extensions: extensions::Tasks,
     viewing_older: bool,
 }
 
@@ -618,6 +640,16 @@ impl Worker {
         if let Action::CancelSummary(id) = action {
             return self.cancel_summary(id).await;
         }
+        // Extension commands use their own connections and never wait for a
+        // chat command receipt.
+        if let Action::RunExtensionCommand(request) = action {
+            self.run_extension_command(request).await;
+            return Ok(());
+        }
+        if let Action::CancelExtensionCommand(session_id) = action {
+            self.cancel_extension_command(session_id).await;
+            return Ok(());
+        }
         let model_session = match &action {
             Action::ReadChatModels(session_id) => Some(*session_id),
             Action::SetChatModels(update) => Some(update.session_id),
@@ -675,7 +707,10 @@ impl Worker {
             }
             Action::Attach(id) => self.attach(id).await?,
             Action::Picker => self.picker().await?,
-            Action::ReadChatModels(_) | Action::SetChatModels(_) => {
+            Action::ReadChatModels(_)
+            | Action::SetChatModels(_)
+            | Action::RunExtensionCommand(_)
+            | Action::CancelExtensionCommand(_) => {
                 unreachable!("handled before action admission")
             }
             Action::ReloadResources(id) => {
@@ -685,6 +720,7 @@ impl Worker {
                     .is_some_and(|session| session.id == id)
                 {
                     self.resources(id, true).await;
+                    self.list_extension_commands(id, true);
                 }
             }
             Action::CheckEphemeral => {
@@ -1285,6 +1321,7 @@ impl Worker {
         self.chat_model_state = None;
         self.chat_models(id, None, false).await;
         self.resources(id, false).await;
+        self.list_extension_commands(id, false);
         self.input_queue = None;
         self.refresh_input_queue(session.id, session.active_branch)
             .await?;

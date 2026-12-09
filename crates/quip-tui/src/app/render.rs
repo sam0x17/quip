@@ -246,7 +246,13 @@ impl App {
     }
 
     fn document(&mut self, width: u16) -> Vec<Line<'static>> {
-        let mut lines = header(width, self.tools, self.logo_frame, &self.resources);
+        let mut lines = header(
+            width,
+            self.tools,
+            self.logo_frame,
+            &self.resources,
+            &self.extension_issues,
+        );
         lines.extend_from_slice(self.transcript.rows(width));
         if !self.older {
             lines.extend(self.preview_rows(width));
@@ -860,6 +866,7 @@ fn header(
     expanded: bool,
     frame: usize,
     resources: &ResourceInventory,
+    extension_issues: &[String],
 ) -> Vec<Line<'static>> {
     let version = format!("v{}", env!("CARGO_PKG_VERSION"));
     let intro =
@@ -949,6 +956,11 @@ fn header(
             (
                 "[Resource diagnostics]",
                 resources.diagnostics.iter().map(String::as_str).collect(),
+                role("warning"),
+            ),
+            (
+                "[Extension issues]",
+                extension_issues.iter().map(String::as_str).collect(),
                 role("warning"),
             ),
         ] {
@@ -1110,4 +1122,27 @@ fn prompt_tokens(usage: &quip_types::TokenUsage) -> u64 {
         .input
         .saturating_add(usage.cache_read)
         .saturating_add(usage.cache_write)
+}
+
+#[cfg(test)]
+mod header_tests {
+    use super::*;
+
+    #[test]
+    fn expanded_header_lists_extension_issues() {
+        let issues = ["Extension broken: extension could not start: NotFound".to_owned()];
+        let rows = |expanded| -> Vec<String> {
+            header(100, expanded, 0, &ResourceInventory::default(), &issues)
+                .iter()
+                .map(|line| line.to_string().trim().to_owned())
+                .collect()
+        };
+        let expanded = rows(true);
+        let label = expanded
+            .iter()
+            .position(|row| row == "[Extension issues]")
+            .expect("extension issues section");
+        assert_eq!(expanded[label + 1], issues[0]);
+        assert!(!rows(false).iter().any(|row| row.contains("Extension")));
+    }
 }

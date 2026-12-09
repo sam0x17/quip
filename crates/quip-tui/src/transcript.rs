@@ -122,7 +122,16 @@ enum NoticeContent {
     Session(session::SessionInfo),
     Text(String),
     Status(String),
+    Error(String),
+    Panel(Panel),
     Hotkeys,
+}
+
+/// A declarative extension panel, shown like Pi's custom message card.
+struct Panel {
+    label: String,
+    title: String,
+    lines: Vec<String>,
 }
 
 /// Stores sanitized previews of one history window, never the entire session.
@@ -305,6 +314,23 @@ impl Transcript {
         self.push_notice(NoticeContent::Hotkeys);
     }
 
+    /// Pi shows command and extension failures as error-colored lines.
+    pub(crate) fn add_error(&mut self, message: String) {
+        self.push_notice(NoticeContent::Error(safe_text(&message)));
+    }
+
+    /// Panel lines are untrusted display text; each is sanitized and kept on one row.
+    pub(crate) fn add_panel(&mut self, label: &str, title: &str, lines: &[String]) {
+        self.push_notice(NoticeContent::Panel(Panel {
+            label: fragment(label),
+            title: fragment(title),
+            lines: lines
+                .iter()
+                .map(|line| safe_text(line).replace('\n', " "))
+                .collect(),
+        }));
+    }
+
     fn push_notice(&mut self, content: NoticeContent) {
         let after = self.latest_id();
         self.cached_width = None;
@@ -334,6 +360,31 @@ impl Transcript {
                         Style::default(),
                         false,
                     );
+                }
+                NoticeContent::Error(message) => {
+                    rows.padded(message, width, rows.theme.error, Style::default(), false);
+                }
+                NoticeContent::Panel(panel) => {
+                    let style = rows.theme.custom;
+                    rows.blank(style);
+                    let mut title = vec![Span::styled(
+                        format!("[{}]", panel.label),
+                        rows.theme.accent.add_modifier(Modifier::BOLD),
+                    )];
+                    if !panel.title.is_empty() {
+                        title.push(Span::styled(
+                            format!(" {}", panel.title),
+                            style.add_modifier(Modifier::BOLD),
+                        ));
+                    }
+                    rows.styled(&title, width, style, true);
+                    if !panel.lines.is_empty() {
+                        rows.blank(style);
+                    }
+                    for line in &panel.lines {
+                        rows.padded(line, width, style, style, true);
+                    }
+                    rows.blank(style);
                 }
                 NoticeContent::Hotkeys => rows.hotkeys(width),
                 NoticeContent::Session(info) => info.render(rows, width),

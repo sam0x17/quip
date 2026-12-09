@@ -1,6 +1,7 @@
 mod attachments;
 mod compaction;
 pub(crate) mod completion;
+mod extensions;
 mod input;
 mod models;
 mod picker;
@@ -388,6 +389,12 @@ struct App {
     usage_tail: Option<NodeId>,
     profile: Option<DisplayProfile>,
     resources: ResourceInventory,
+    /// This chat's extension commands, without names reserved by built-ins.
+    extension_commands: Vec<ExtensionCommandInfo>,
+    /// Sanitized extension diagnostics, shown under `[Extension issues]`.
+    extension_issues: Vec<String>,
+    /// The extension command waiting for its outcome. Escape cancels it.
+    extension_running: Option<String>,
     git_branch: Option<String>,
     picker_all: bool,
     picker_named: bool,
@@ -442,6 +449,9 @@ impl Default for App {
             usage_tail: None,
             profile: None,
             resources: ResourceInventory::default(),
+            extension_commands: Vec::new(),
+            extension_issues: Vec::new(),
+            extension_running: None,
             git_branch: None,
             picker_all: false,
             picker_named: false,
@@ -706,6 +716,10 @@ impl App {
                 self.shells.clear();
                 self.resources = ResourceInventory::default();
                 self.input.menu.set_templates(&[]);
+                self.extension_commands.clear();
+                self.extension_issues.clear();
+                self.extension_running = None;
+                self.input.menu.set_extension_commands(&[]);
                 self.input.menu.close();
                 let keep_summary_draft = self.branch_summary_working()
                     && self
@@ -873,6 +887,41 @@ impl App {
                         };
                     }
                     self.resources = inventory;
+                }
+            }
+            Update::ExtensionCommands { session_id, result } => {
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.id == session_id)
+                {
+                    self.set_extension_commands(result);
+                }
+            }
+            Update::ExtensionCommandCancelled {
+                session_id,
+                command,
+            } => {
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.id == session_id)
+                {
+                    self.extension_running = None;
+                    self.status = format!("Cancelled /{}.", safe_text(&command));
+                }
+            }
+            Update::ExtensionCommand {
+                session_id,
+                command,
+                result,
+            } => {
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.id == session_id)
+                {
+                    self.show_extension_outcome(&command, result);
                 }
             }
             Update::Picker(rows) => {
@@ -1207,6 +1256,10 @@ impl App {
             .unwrap_or_default();
         let input = text.trim_start();
         if input.starts_with('/') && !UserPrompt::starts_with_attachment(input, &files) {
+            // Pi resolves built-ins first, then extension commands, then templates.
+            if let Some((extension, command, arguments)) = self.extension_command(input) {
+                return self.run_extension_command(extension, command, arguments, actions);
+            }
             let template = crate::prompt_template_name(input).is_some_and(|name| {
                 self.resources
                     .templates
@@ -1536,7 +1589,7 @@ mod tests {
         );
     }
 
-    fn attached() -> App {
+    pub(super) fn attached() -> App {
         let session_id = SessionId::new();
         let branch_id = BranchId::new();
         let mut app = App::default();

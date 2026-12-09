@@ -1,0 +1,153 @@
+//! Extension commands run on their own daemon connections. A command may wait
+//! for an extension to start and answer, which can take far longer than the
+//! chat worker's two-second request cycle. Closing a command's connection
+//! cancels it in the daemon.
+use super::*;
+use tokio::task::JoinSet;
+
+/// The daemon bounds each call by the extension's `timeout_seconds` (at most
+/// ten minutes) plus startup and cancellation grace. Listing starts every
+/// enabled extension in turn.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+#[derive(Default)]
+pub(super) struct Tasks {
+    lists: JoinSet<()>,
+    runs: JoinSet<()>,
+    /// The chat and name of the command in `runs`.
+    running: Option<(SessionId, String)>,
+}
+
+impl Tasks {
+    fn reap(&mut self) {
+        while self.lists.try_join_next().is_some() {}
+        while self.runs.try_join_next().is_some() {}
+        if self.runs.is_empty() {
+            self.running = None;
+        }
+    }
+}
+
+impl Worker {
+    fn extension_target(&self, session_id: SessionId) -> Option<bool> {
+        self.attached
+            .as_ref()
+            .filter(|session| session.id == session_id)
+            .map(|_| self.private_scope == Some(session_id))
+    }
+
+    /// Replaces any listing still in flight for an earlier chat or reload.
+    /// `reload` restarts the chat's idle extension processes first.
+    pub(super) fn list_extension_commands(&mut self, session_id: SessionId, reload: bool) {
+        let Some(private) = self.extension_target(session_id) else {
+            return;
+        };
+        self.extensions.reap();
+        self.extensions.lists.abort_all();
+        let paths = self.paths.clone();
+        let updates = self.updates.clone();
+        self.extensions.lists.spawn(async move {
+            let result = match request(
+                &paths,
+                session_id,
+                private,
+                ClientAction::ListExtensionCommands { session_id, reload },
+            )
+            .await
+            {
+                Ok(ServerResult::ExtensionCommands(list)) => Ok(list),
+                Ok(_) => Err("unexpected extension command list".to_owned()),
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = updates
+                .send(Update::ExtensionCommands { session_id, result })
+                .await;
+        });
+    }
+
+    /// Runs one command at a time; its outcome arrives as an update.
+    pub(super) async fn run_extension_command(&mut self, request: ExtensionCommandRequest) {
+        self.extensions.reap();
+        let session_id = request.session_id;
+        let command = request.command.clone();
+        let refusal = match self.extension_target(session_id) {
+            None => "The active chat changed before the command started.",
+            Some(_) if !self.extensions.runs.is_empty() => {
+                "An extension command is still running. Press Escape to cancel it."
+            }
+            Some(private) => {
+                let paths = self.paths.clone();
+                let updates = self.updates.clone();
+                self.extensions.running = Some((session_id, command.clone()));
+                self.extensions.runs.spawn(async move {
+                    let result = match self::request(
+                        &paths,
+                        session_id,
+                        private,
+                        ClientAction::RunExtensionCommand(Box::new(request)),
+                    )
+                    .await
+                    {
+                        Ok(ServerResult::ExtensionCommand(outcome)) => Ok(*outcome),
+                        Ok(_) => Err("unexpected extension command response".to_owned()),
+                        Err(error) => Err(error.to_string()),
+                    };
+                    let _ = updates
+                        .send(Update::ExtensionCommand {
+                            session_id,
+                            command,
+                            result,
+                        })
+                        .await;
+                });
+                return;
+            }
+        };
+        self.emit(Update::ExtensionCommand {
+            session_id,
+            command,
+            result: Err(refusal.into()),
+        })
+        .await;
+    }
+
+    /// Drops the running command's connection. The daemon cancels the command
+    /// and stops an extension that does not answer within its grace period.
+    pub(super) async fn cancel_extension_command(&mut self, session_id: SessionId) {
+        self.extensions.reap();
+        let Some((running, command)) = self.extensions.running.take() else {
+            return;
+        };
+        if running != session_id {
+            self.extensions.running = Some((running, command));
+            return;
+        }
+        self.extensions.runs.abort_all();
+        while self.extensions.runs.join_next().await.is_some() {}
+        self.emit(Update::ExtensionCommandCancelled {
+            session_id,
+            command,
+        })
+        .await;
+    }
+}
+
+async fn request(
+    paths: &RuntimePaths,
+    session_id: SessionId,
+    private: bool,
+    action: ClientAction,
+) -> Result<ServerResult, TuiError> {
+    let mut client = connect(paths).await?;
+    if private {
+        let bound = exchange(&mut client, ClientAction::BindSession { session_id }).await?;
+        if !matches!(bound, ServerResult::BoundSession { session, ephemeral: true } if session.id == session_id)
+        {
+            return Err(TuiError::Message("ephemeral session is unavailable".into()));
+        }
+    }
+    tokio::time::timeout(REPLY_TIMEOUT, client.request(action))
+        .await
+        .map_err(|_| TuiError::Message("the daemon did not answer the extension command".into()))?
+        .map_err(Into::into)
+}

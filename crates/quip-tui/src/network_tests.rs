@@ -2,8 +2,9 @@ use super::*;
 use base64::Engine;
 use std::os::unix::fs::PermissionsExt;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixListener,
+    sync::oneshot,
 };
 
 fn session() -> (Session, Branch) {
@@ -57,6 +58,7 @@ fn worker(paths: RuntimePaths) -> Worker {
         deferred_tree: None,
         summary: None,
         shell: None,
+        extensions: Default::default(),
         viewing_older: false,
     }
 }
@@ -1089,4 +1091,139 @@ async fn copy_last_reply_skips_interrupted_output_and_stops_at_an_empty_complete
             .is_none()
     );
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn extension_commands_bind_their_own_connection_and_refuse_a_changed_chat() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let id = session.id;
+        let request = ExtensionCommandRequest {
+            session_id: id,
+            extension: "hello".into(),
+            command: "hello".into(),
+            arguments: "Ada".into(),
+        };
+        let outcome = ExtensionCommandOutcome {
+            extension: "hello".into(),
+            command: "hello".into(),
+            output: "Hello, Ada!".into(),
+            is_error: false,
+            panel: None,
+            failure: None,
+        };
+        let list = ExtensionCommandList {
+            commands: vec![ExtensionCommandInfo {
+                extension: "hello".into(),
+                name: "hello".into(),
+                description: "Greet someone".into(),
+                argument_hint: None,
+            }],
+            diagnostics: Vec::new(),
+        };
+        let server = {
+            let (session, request, outcome, list) =
+                (session.clone(), request.clone(), outcome.clone(), list.clone());
+            tokio::spawn(async move {
+                for _ in 0..2 {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    let mut stream = BufReader::new(socket);
+                    // An ephemeral chat's content is reachable only after binding.
+                    let bind = read_request(&mut stream).await;
+                    assert!(matches!(bind.action, ClientAction::BindSession { session_id } if session_id == id));
+                    reply(&mut stream, &bind, ServerResult::BoundSession { session: session.clone(), ephemeral: true }).await;
+                    let next = read_request(&mut stream).await;
+                    let result = match &next.action {
+                        ClientAction::ListExtensionCommands { session_id, reload: true } if *session_id == id => {
+                            ServerResult::ExtensionCommands(list.clone())
+                        }
+                        ClientAction::RunExtensionCommand(sent) if **sent == request => {
+                            ServerResult::ExtensionCommand(Box::new(outcome.clone()))
+                        }
+                        other => panic!("unexpected extension request {other:?}"),
+                    };
+                    reply(&mut stream, &next, result).await;
+                }
+            })
+        };
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(session.clone());
+        worker.private_scope = Some(id);
+        worker.list_extension_commands(id, true);
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::ExtensionCommands { session_id, result: Ok(received) }) if session_id == id && received == list
+        ));
+        // The chat worker is not blocked by an unrelated pending receipt.
+        worker.pending = Some(Pending {
+            action: ClientAction::GetDisplayProfile,
+            after: After::RunControl,
+        });
+        worker.handle(Action::RunExtensionCommand(request.clone())).await.unwrap();
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::ExtensionCommand { session_id, result: Ok(received), .. }) if session_id == id && received == outcome
+        ));
+        server.await.unwrap();
+        worker.attached = None;
+        worker.handle(Action::RunExtensionCommand(request)).await.unwrap();
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::ExtensionCommand { result: Err(message), .. }) if message.contains("active chat changed")
+        ));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cancelling_an_extension_command_closes_its_connection() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let id = session.id;
+        let request = ExtensionCommandRequest {
+            session_id: id,
+            extension: "hello".into(),
+            command: "hello".into(),
+            arguments: String::new(),
+        };
+        let (received, received_ready) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let next = read_request(&mut stream).await;
+            assert!(matches!(next.action, ClientAction::RunExtensionCommand(_)));
+            received.send(()).unwrap();
+            // The daemon sees end of input, which cancels the command.
+            let mut rest = Vec::new();
+            stream.read_to_end(&mut rest).await.unwrap();
+            assert!(rest.is_empty());
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(session.clone());
+        worker.handle(Action::RunExtensionCommand(request.clone())).await.unwrap();
+        received_ready.await.unwrap();
+        // Another chat cannot cancel it.
+        worker
+            .handle(Action::CancelExtensionCommand(SessionId::new()))
+            .await
+            .unwrap();
+        worker.handle(Action::CancelExtensionCommand(id)).await.unwrap();
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::ExtensionCommandCancelled { session_id, command }) if session_id == id && command == "hello"
+        ));
+        server.await.unwrap();
+        // Nothing is running now, so a second cancel is ignored.
+        worker.handle(Action::CancelExtensionCommand(id)).await.unwrap();
+        assert!(rx.try_recv().is_err());
+    })
+    .await
+    .unwrap();
 }
