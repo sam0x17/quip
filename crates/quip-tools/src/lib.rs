@@ -3,6 +3,9 @@
 mod sdk;
 pub use sdk::*;
 
+#[cfg(feature = "sdk")]
+pub mod extension;
+
 #[cfg(feature = "skills")]
 pub mod skills;
 
