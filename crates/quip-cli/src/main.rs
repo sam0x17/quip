@@ -61,8 +61,62 @@ struct Arguments {
     /// Attach to this session (alias for `resume ID`).
     #[arg(long, conflicts_with_all = ["resume", "continue_last"])]
     session: Option<SessionId>,
+    /// Export a Quip or Pi session file to HTML and exit.
+    #[arg(
+        long,
+        num_args = 1..=2,
+        value_names = ["SESSION_FILE", "OUTPUT"],
+        conflicts_with_all = ["ephemeral", "resume", "continue_last", "session", "print", "json"]
+    )]
+    export: Option<Vec<PathBuf>>,
     #[command(subcommand)]
     command: Option<Action>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum ExportFormat {
+    Html,
+    Jsonl,
+}
+
+impl From<ExportFormat> for SessionExportFormat {
+    fn from(format: ExportFormat) -> Self {
+        match format {
+            ExportFormat::Html => Self::Html,
+            ExportFormat::Jsonl => Self::Jsonl,
+        }
+    }
+}
+
+/// Pi's rule: a `.jsonl` destination selects JSONL, and anything else is HTML.
+/// An explicit format wins; without a path the file is named after the chat.
+fn export_destination(
+    id: SessionId,
+    path: Option<PathBuf>,
+    format: Option<ExportFormat>,
+) -> (PathBuf, SessionExportFormat) {
+    let format = format.map(SessionExportFormat::from).unwrap_or_else(|| {
+        path.as_deref()
+            .map_or(SessionExportFormat::Html, SessionExportFormat::for_path)
+    });
+    let path = path.unwrap_or_else(|| {
+        PathBuf::from(quip_runtime::default_export_name(&id.to_string(), format))
+    });
+    (path, format)
+}
+
+/// `quip --export FILE [OUT]` writes `quip-session-<file name>.html` by default.
+fn offline_export_destination(input: &std::path::Path, output: Option<PathBuf>) -> PathBuf {
+    output.unwrap_or_else(|| {
+        let stem = input
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "export".into());
+        PathBuf::from(quip_runtime::default_export_name(
+            &stem,
+            SessionExportFormat::Html,
+        ))
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -294,6 +348,22 @@ enum SessionAction {
         #[arg(long, default_value_t = 100)]
         limit: u32,
     },
+    /// Write a chat to HTML (the active branch) or JSONL (every branch).
+    Export {
+        id: SessionId,
+        /// Destination file. A `.jsonl` extension selects JSONL.
+        path: Option<PathBuf>,
+        #[arg(long, value_enum)]
+        format: Option<ExportFormat>,
+    },
+    /// Create a new chat from a Quip JSONL export or a Pi v3 session file.
+    Import {
+        path: PathBuf,
+        /// Directory the chat runs in. Defaults to the recorded directory when
+        /// it exists here, otherwise the current directory.
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+    },
 }
 
 fn main() {
@@ -340,6 +410,31 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(export) = &arguments.export {
+        if arguments.command.is_some() || !arguments.prompt.is_empty() {
+            return Err("--export takes a session file and an optional output path only".into());
+        }
+        // Pi expands `~` and `file://` in both paths and prints the output as given.
+        let normalize = |path: &PathBuf| {
+            path.to_str()
+                .map_or_else(|| path.clone(), quip_runtime::normalize_path)
+        };
+        let input = normalize(&export[0]);
+        let output = offline_export_destination(&input, export.get(1).map(normalize));
+        // Pi's wording and exit status for `--export`.
+        match tokio::task::spawn_blocking(move || {
+            quip_runtime::render_session_file(&input, &output)
+        })
+        .await?
+        {
+            Ok(exported) => println!("Exported to: {}", exported.path.display()),
+            Err(error) => {
+                eprintln!("Error: {error}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
     let chat = chat_target(&arguments)?;
     if let Some(Action::Setup(args)) = &arguments.command {
         setup_cli::preflight(args).await?;
@@ -407,6 +502,31 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             "{}",
             serde_json::json!({"state": paths.state, "config": paths.config})
         ),
+        Action::Session {
+            command: SessionAction::Export { id, path, format },
+        } => {
+            let mut client = Client::connect(&paths).await?;
+            let (path, format) = export_destination(id, path, format);
+            let exported = quip_runtime::export_session(&mut client, id, format, &path).await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "session_id": id,
+                    "format": format,
+                    "path": exported.path,
+                    "bytes": exported.bytes,
+                    "sha256": exported.sha256,
+                }))?
+            );
+        }
+        Action::Session {
+            command: SessionAction::Import { path, cwd },
+        } => {
+            let mut client = Client::connect(&paths).await?;
+            let receipt =
+                quip_runtime::import_session(&mut client, &paths, &path, cwd.as_deref()).await?;
+            println!("{}", serde_json::to_string_pretty(&receipt)?);
+        }
         action => {
             let mut client = Client::connect(&paths).await?;
             let request = match action {
@@ -772,6 +892,9 @@ async fn session_action(
             before: None,
             limit,
         },
+        SessionAction::Export { .. } | SessionAction::Import { .. } => {
+            unreachable!("transfers are handled before request dispatch")
+        }
     })
 }
 
@@ -812,6 +935,85 @@ async fn fork_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_destinations_follow_pi_extension_rules() {
+        let id = SessionId::new();
+        assert_eq!(
+            export_destination(id, None, None),
+            (
+                PathBuf::from(format!("quip-session-{id}.html")),
+                SessionExportFormat::Html
+            )
+        );
+        assert_eq!(
+            export_destination(id, None, Some(ExportFormat::Jsonl)),
+            (
+                PathBuf::from(format!("quip-session-{id}.jsonl")),
+                SessionExportFormat::Jsonl
+            )
+        );
+        assert_eq!(
+            export_destination(id, Some("out/chat.jsonl".into()), None).1,
+            SessionExportFormat::Jsonl
+        );
+        assert_eq!(
+            export_destination(id, Some("chat.json".into()), None).1,
+            SessionExportFormat::Html
+        );
+        assert_eq!(
+            export_destination(id, Some("chat.jsonl".into()), Some(ExportFormat::Html)).1,
+            SessionExportFormat::Html
+        );
+        assert_eq!(
+            offline_export_destination(std::path::Path::new("dir/2026_abc.jsonl"), None),
+            PathBuf::from("quip-session-2026_abc.html")
+        );
+    }
+
+    #[test]
+    fn export_and_import_arguments_parse() {
+        let arguments = Arguments::try_parse_from(["quip", "--export", "in.jsonl"]).unwrap();
+        assert_eq!(arguments.export, Some(vec![PathBuf::from("in.jsonl")]));
+        assert!(arguments.prompt.is_empty());
+        let arguments =
+            Arguments::try_parse_from(["quip", "--export", "in.jsonl", "out.html"]).unwrap();
+        assert_eq!(
+            arguments.export,
+            Some(vec![PathBuf::from("in.jsonl"), PathBuf::from("out.html")])
+        );
+        assert!(Arguments::try_parse_from(["quip", "--export"]).is_err());
+        assert!(Arguments::try_parse_from(["quip", "--print", "--export", "in.jsonl"]).is_err());
+        let id = SessionId::new();
+        let arguments = Arguments::try_parse_from([
+            "quip".to_owned(),
+            "session".into(),
+            "export".into(),
+            id.to_string(),
+            "--format".into(),
+            "jsonl".into(),
+        ])
+        .unwrap();
+        assert!(matches!(
+            arguments.command,
+            Some(Action::Session {
+                command: SessionAction::Export {
+                    id: actual,
+                    path: None,
+                    format: Some(ExportFormat::Jsonl)
+                }
+            }) if actual == id
+        ));
+        let arguments =
+            Arguments::try_parse_from(["quip", "session", "import", "chat.jsonl", "--cwd", "/tmp"])
+                .unwrap();
+        assert!(matches!(
+            arguments.command,
+            Some(Action::Session {
+                command: SessionAction::Import { path, cwd: Some(cwd) }
+            }) if path == std::path::Path::new("chat.jsonl") && cwd == std::path::Path::new("/tmp")
+        ));
+    }
 
     #[test]
     fn chat_defaults_aliases_and_administrative_commands_are_unambiguous() {
