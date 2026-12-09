@@ -17,6 +17,7 @@ use std::{
     future::Future,
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     path::PathBuf,
+    pin::Pin,
     sync::Arc,
     time::Duration,
 };
@@ -26,6 +27,18 @@ use tokio::{
     sync::{mpsc, oneshot},
     task::JoinSet,
 };
+
+type EngineChange = Pin<
+    Box<
+        dyn Future<
+                Output = (
+                    EngineController,
+                    EngineControl,
+                    std::result::Result<EngineStatus, ProtocolError>,
+                ),
+            > + Send,
+    >,
+>;
 
 struct SocketFile {
     path: PathBuf,
@@ -194,7 +207,9 @@ async fn serve_inner(
             .map_err(RuntimeError::State)?;
         let plan = options.managed_omlx.take().map(EnginePlan::Omlx)
             .or_else(|| options.managed_llama.take().map(EnginePlan::Llama));
-        let (mut engine, execution) = EngineController::initialize(&paths, plan, options.execution.take()).await?;
+        let (engine, execution) = EngineController::initialize(&paths, plan, options.execution.take()).await?;
+        let mut engine = Some(engine);
+        let mut engine_change: Option<EngineChange> = None;
         let display_profile = execution.as_ref().map(|config| {
             Arc::new(DisplayProfile {
                 model: config.provider.profile().model.clone(),
@@ -236,11 +251,16 @@ async fn serve_inner(
             } else {
                 None
             };
-            let monitor_engine = engine.has_process();
+            let monitor_engine = engine.as_ref().is_some_and(EngineController::has_process);
             tokio::select! {
                 () = &mut shutdown => break Ok(()),
                 Some(control) = lifecycle_controls.recv() => {
-                    if let Some(written) = lifecycle.handle(control, &journal, supervisor.as_ref(), engine.process()).await {
+                    if engine_change.is_some() && !matches!(control.command, LifecycleCommand::Inspect) {
+                        let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "an engine transition is in progress")));
+                        continue;
+                    }
+                    let process = engine.as_mut().and_then(EngineController::process);
+                    if let Some(written) = lifecycle.handle(control, &journal, supervisor.as_ref(), process).await {
                         // Receipt persistence already happened. A bounded response
                         // write barrier lets the controller observe Commit first.
                         let _ = tokio::time::timeout(Duration::from_secs(31), written).await;
@@ -248,12 +268,32 @@ async fn serve_inner(
                     }
                 },
                 Some(control) = engine_controls.recv() => {
-                    if !admission.is_open() && control.command != EngineCommand::Status {
+                    if engine_change.is_some() {
+                        let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "an engine transition is in progress")));
+                        continue;
+                    }
+                    if control.command == EngineCommand::Status {
+                        let result = engine.as_mut().expect("engine controller").command(&paths, control.command).await;
+                        let _ = control.reply.send(result.map(ServerResult::Engine));
+                        continue;
+                    }
+                    if !admission.is_open() {
                         let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "daemon admission is closed for shutdown")));
                         continue;
                     }
-                    let result = engine.command(&paths, control.command).await;
-                    if control.command != EngineCommand::Status && let Some(supervisor) = &mut supervisor {
+                    let mut controller = engine.take().expect("engine controller");
+                    let paths = paths.clone();
+                    engine_change = Some(Box::pin(async move {
+                        let result = controller.command(&paths, control.command).await;
+                        (controller, control, result)
+                    }));
+                },
+                (controller, control, result) = async {
+                    engine_change.as_mut().expect("engine transition").await
+                }, if engine_change.is_some() => {
+                    engine_change = None;
+                    engine = Some(controller);
+                    if let Some(supervisor) = &mut supervisor {
                         supervisor.notify_agent_scheduler();
                         if let Err(error) = supervisor.wake_engine_goals().await {
                             let _ = control.reply.send(Err(protocol(ErrorCode::Internal, error.to_string())));
@@ -262,9 +302,12 @@ async fn serve_inner(
                     }
                     let _ = control.reply.send(result.map(ServerResult::Engine));
                 },
-                result = async { engine.process().expect("configured managed engine").wait_for_exit().await }, if monitor_engine => {
+                result = async {
+                    engine.as_mut().and_then(EngineController::process)
+                        .expect("configured managed engine").wait_for_exit().await
+                }, if monitor_engine => {
                     if let Err(error) = result { break Err(error); }
-                    engine.exited();
+                    engine.as_mut().expect("engine controller").exited();
                 },
                 () = admission.changed() => {},
                 () = async { agent_signal.as_ref().expect("enabled supervisor").notified().await },
@@ -319,7 +362,11 @@ async fn serve_inner(
         clients.abort_all();
         while clients.join_next().await.is_some() {}
         if let Some(supervisor) = &mut supervisor { supervisor.shutdown(&mut controls).await?; }
-        if let Some(engine) = engine.process() {
+        if let Some(change) = engine_change {
+            let (controller, _, _) = change.await;
+            engine = Some(controller);
+        }
+        if let Some(engine) = engine.as_mut().and_then(EngineController::process) {
             let result = match lifecycle.take_engine_shutdown() {
                 Some(permit) => engine.stop_prepared(permit).await,
                 None => engine.stop(true).await,
