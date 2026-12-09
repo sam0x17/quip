@@ -164,8 +164,8 @@ On a development installation, `quip update --from-binary PATH --sha256 DIGEST
 --wait` stages an approved build and applies it when the service is idle. It
 switches the executable on PATH after the replacement daemon starts. If you
 interrupt the wait, run `quip update --wait` to continue the queued update.
-Use `--install-path` for a development installation outside
-`~/.local/bin/quip`.
+Quip finds the installed `quip` command on PATH, including Cargo installations.
+Use `--install-path` to choose a different entry. Queued updates remember that path.
 
 ### Lightpanda browser tools
 
