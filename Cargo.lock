@@ -1920,6 +1920,7 @@ dependencies = [
  "quip-types",
  "ratatui",
  "regex",
+ "rustix",
  "serde_json",
  "shell-words",
  "tempfile",

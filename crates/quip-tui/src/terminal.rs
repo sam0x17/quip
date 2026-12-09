@@ -222,6 +222,32 @@ impl TerminalGuard {
     }
 }
 
+/// The caller releases terminal input and restores the screen before stopping.
+/// A background continuation must leave the tty available to the foreground job.
+pub(crate) async fn stop_job() -> io::Result<()> {
+    use rustix::process::{Signal, getpgrp, getpid, kill_current_process_group, kill_process};
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut resumed = signal(SignalKind::from_raw(Signal::CONT.as_raw()))?;
+    let group = getpgrp();
+    let pid = getpid();
+    loop {
+        // With shell job control, the client leads the foreground job and its
+        // external editor belongs to that job too. In embedded PTYs the caller
+        // can share our group, so only stop ourselves in that case.
+        if group == pid {
+            kill_current_process_group(Signal::STOP)?;
+        } else {
+            kill_process(pid, Signal::STOP)?;
+        }
+        resumed.recv().await;
+        match rustix::termios::tcgetpgrp(io::stdin()) {
+            Ok(owner) if owner != group => continue,
+            Err(error) if error != rustix::io::Errno::NOTTY => return Err(error.into()),
+            _ => return Ok(()),
+        }
+    }
+}
+
 fn write_rows(output: &mut impl Write, width: u16, lines: &[Line<'_>]) -> io::Result<()> {
     for line in lines {
         write_row(output, width, line)?;
