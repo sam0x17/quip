@@ -191,6 +191,7 @@ pub(crate) struct Supervisor {
     blobs: Arc<BlobStore>,
     admission: Arc<Semaphore>,
     preparation_admission: Arc<Semaphore>,
+    context_choices: chat_models::ContextChoices,
     browsers: Option<Browsers>,
     mcp: McpServers,
     coordination: Arc<agents::Coordination>,
@@ -236,6 +237,7 @@ impl Supervisor {
             stopping: false,
             admission: Arc::new(Semaphore::new(config.inference_slots)),
             preparation_admission: Arc::new(Semaphore::new(4)),
+            context_choices: chat_models::ContextChoices::new(&config, &NativeTools::new()),
             browsers: config
                 .lightpanda
                 .clone()

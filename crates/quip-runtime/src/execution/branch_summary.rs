@@ -339,6 +339,15 @@ impl Supervisor {
         let token = cancellation.clone();
         let candidate = request.clone();
         let task = self.branch_summaries.tasks.spawn(async move {
+            // Summaries respect the chat's own context ceiling, like its turns.
+            let ceiling = inference
+                .context_ceiling(session)
+                .await
+                .map_err(store_error)?;
+            let maximum = policy;
+            let policy = policy
+                .with_ceiling(ceiling)
+                .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()))?;
             let source = tokio::select! {
                 biased;
                 _ = token.cancelled() => return Err(protocol(ErrorCode::Busy, "summary cancelled")),
@@ -346,6 +355,14 @@ impl Supervisor {
             };
             let source = match source {
                 SummarySource::Unchanged(result) => return Ok(result),
+                SummarySource::Compaction(loaded) => {
+                    if let Some(reason) =
+                        policy.ceiling_shortfall(maximum, fixed_costs(&loaded.projection))
+                    {
+                        return Err(protocol(ErrorCode::InvalidRequest, reason));
+                    }
+                    SummarySource::Compaction(loaded)
+                }
                 source => source,
             };
             let route = tokio::select! {

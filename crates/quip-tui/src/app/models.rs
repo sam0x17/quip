@@ -261,6 +261,14 @@ impl App {
             Some(ChatModelChange::Scope(_)) => {
                 self.status = "Model scope saved for this chat.".into();
             }
+            Some(ChatModelChange::Context(_) | ChatModelChange::Batch(_)) => {
+                self.models.modal = None;
+                self.status = format!(
+                    "Model: {} · context {} tokens",
+                    safe_text(&state.display.model),
+                    state.display.context_tokens
+                );
+            }
             None => {}
         }
     }
@@ -341,7 +349,9 @@ impl Modal {
                 .position(|item| match &item.value {
                     ChatModelChange::Model(id) => id == &state.display.model,
                     ChatModelChange::Thinking(level) => level.as_str() == state.display.thinking,
-                    ChatModelChange::Scope(_) => false,
+                    ChatModelChange::Scope(_)
+                    | ChatModelChange::Context(_)
+                    | ChatModelChange::Batch(_) => false,
                 })
                 .unwrap_or(0)
         } else {

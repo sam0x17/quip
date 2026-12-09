@@ -77,3 +77,92 @@ fn write(c: &Connection, id: SessionId, preferences: &ChatModelPreferences) -> R
     )?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn records_without_a_context_ceiling_load_and_round_trip() {
+        let mut store = Store::in_memory().unwrap();
+        let session_id = SessionId::new();
+        store
+            .execute(
+                &CommandRequest::new(Command::CreateSession {
+                    id: session_id,
+                    branch_id: BranchId::new(),
+                    parent_id: None,
+                    cwd: "/project".into(),
+                    name: "Older preferences".into(),
+                    environment: None,
+                }),
+                1,
+            )
+            .unwrap();
+        // The first write activates the table; then restore the record shape
+        // written before per-chat context ceilings existed.
+        store
+            .set_chat_model_preferences(
+                session_id,
+                ChatModelPreferences {
+                    model: Some("local-qwen4".into()),
+                    ..ChatModelPreferences::default()
+                },
+                1,
+            )
+            .unwrap();
+        store
+            .connection
+            .execute(
+                "UPDATE chat_model_preferences SET record = ?2 WHERE session_id = ?1",
+                params![
+                    session_id.to_string(),
+                    r#"{"revision":4,"model":"local-qwen4","thinking":"low","scoped_models":["local-qwen4"]}"#
+                ],
+            )
+            .unwrap();
+        let loaded = store.chat_model_preferences(session_id).unwrap();
+        assert_eq!(
+            loaded,
+            ChatModelPreferences {
+                revision: 4,
+                model: Some("local-qwen4".into()),
+                thinking: Some(ReasoningLevel::Low),
+                context_tokens: None,
+                scoped_models: vec!["local-qwen4".into()],
+            }
+        );
+        let saved = store
+            .set_chat_model_preferences(
+                session_id,
+                ChatModelPreferences {
+                    context_tokens: Some(65_536),
+                    ..loaded.clone()
+                },
+                2,
+            )
+            .unwrap();
+        assert_eq!(saved.revision, 5);
+        assert_eq!(store.chat_model_preferences(session_id).unwrap(), saved);
+        let reset = store
+            .set_chat_model_preferences(
+                session_id,
+                ChatModelPreferences {
+                    context_tokens: None,
+                    ..saved
+                },
+                3,
+            )
+            .unwrap();
+        let record: String = store
+            .connection
+            .query_row(
+                "SELECT record FROM chat_model_preferences WHERE session_id = ?1",
+                [session_id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!record.contains("context_tokens"), "{record}");
+        assert_eq!(store.chat_model_preferences(session_id).unwrap(), reset);
+    }
+}

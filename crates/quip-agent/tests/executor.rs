@@ -3,8 +3,9 @@ use quip_agent::{
     compaction::CompactionPolicy,
     context::project_native,
     executor::{
-        Executor, InferenceGate, Journal, JournalFuture, MAX_PREVIEW_TOOLS, PREVIEW_ARGUMENT_BYTES,
-        PREVIEW_TEXT_BYTES, PREVIEW_THINKING_BYTES, TurnObserver, TurnOutcome,
+        Executor, InferenceFuture, InferenceGate, InferenceRoute, InferenceRouter, Journal,
+        JournalFuture, MAX_PREVIEW_TOOLS, PREVIEW_ARGUMENT_BYTES, PREVIEW_TEXT_BYTES,
+        PREVIEW_THINKING_BYTES, TurnObserver, TurnOutcome,
     },
 };
 use quip_models::{EndpointConfig, OpenAiProvider, ProviderProfile, StreamLimits};
@@ -1435,6 +1436,131 @@ async fn capacity_failure_compacts_once_and_retries_with_a_changed_projection() 
             "compaction must preserve tool schemas"
         );
     }
+}
+
+struct CeilingRouter {
+    provider: OpenAiProvider,
+    ceiling: Option<u64>,
+}
+
+impl InferenceRouter for CeilingRouter {
+    fn route(&self, _: SessionId, _: Option<RunId>, _: bool) -> InferenceFuture<'_> {
+        Box::pin(async move {
+            Ok(Some(InferenceRoute {
+                provider: self.provider.clone(),
+                permit: Arc::new(Semaphore::new(1)),
+                gate: None,
+                reasoning: None,
+                context_tokens: self.ceiling,
+                revoked: Cancellation::new(),
+                assignment: Box::new(()),
+            }))
+        })
+    }
+}
+
+#[tokio::test]
+async fn per_chat_context_ceiling_compacts_at_its_lower_trigger() {
+    // About 54K estimated tokens: below the 1M profile's trigger, above the
+    // 49,152-token trigger of a 64K chat ceiling.
+    let history = "ceiling-padding|".repeat(3_000);
+    for ceiling in [None, Some(65_536)] {
+        let mut replies = vec![answer("Ceiling fixture complete.")];
+        if ceiling.is_some() {
+            replies.insert(
+                0,
+                answer("The user asked for a report after a long padded exchange."),
+            );
+        }
+        let server = FakeServer::start(replies).await;
+        let mut fixture = Fixture::new(server.endpoint.clone());
+        fixture.append(NodePayload::Message(Message::text(
+            Role::Assistant,
+            history.clone(),
+        )));
+        fixture.append(NodePayload::Message(Message::text(
+            Role::User,
+            "Continue the report.",
+        )));
+        fixture.executor.inference_router = Some(Arc::new(CeilingRouter {
+            provider: fixture.executor.provider.clone(),
+            ceiling,
+        }));
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            fixture
+                .executor
+                .execute(fixture.run.lease(), Cancellation::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+        let checkpoints = fixture
+            .history()
+            .iter()
+            .filter(|node| matches!(node.payload, NodePayload::Compaction { .. }))
+            .count();
+        let requests = server.finish().await;
+        let generation = requests.last().unwrap();
+        if ceiling.is_some() {
+            assert_eq!(checkpoints, 1, "the lower trigger must compact once");
+            assert_eq!(requests.len(), 2);
+            assert!(requests[0].get("tools").is_none(), "summary request");
+            assert_eq!(generation["max_tokens"], 8_192);
+            assert!(
+                !generation["messages"]
+                    .to_string()
+                    .contains(&"ceiling-padding|".repeat(10))
+            );
+        } else {
+            assert_eq!(checkpoints, 0, "the configured window needs no compaction");
+            assert_eq!(requests.len(), 1);
+            assert_eq!(generation["max_tokens"], 32_768);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_chat_ceiling_too_small_for_the_fixed_prompt_blocks_with_a_larger_choice() {
+    let server = FakeServer::start(Vec::new()).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    // About 18K estimated tokens of instructions: more than a 16K ceiling
+    // leaves before compaction, and compaction cannot remove them.
+    fixture.executor.custom_system_prompt = "Keep this project rule. ".repeat(667);
+    fixture.executor.inference_router = Some(Arc::new(CeilingRouter {
+        provider: fixture.executor.provider.clone(),
+        ceiling: Some(16_384),
+    }));
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let TurnOutcome::Blocked { reason } = outcome else {
+        panic!("expected a blocked turn, got {outcome:?}");
+    };
+    assert!(
+        reason.starts_with("the chat's 16384-token context ceiling cannot hold"),
+        "{reason}"
+    );
+    assert!(
+        reason.ends_with("choose 32768 tokens or more in /model"),
+        "{reason}"
+    );
+    assert_eq!(fixture.saved_run().state, RunState::Blocked);
+    assert!(
+        fixture
+            .history()
+            .iter()
+            .all(|node| !matches!(node.payload, NodePayload::Compaction { .. })),
+        "a hopeless compaction must not run"
+    );
+    assert!(server.finish().await.is_empty(), "no model request is sent");
 }
 
 #[tokio::test]

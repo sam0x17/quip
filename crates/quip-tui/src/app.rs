@@ -1618,6 +1618,10 @@ mod tests {
                 context_tokens: 1_048_576,
                 automatic_compaction: true,
             },
+            context_limit: 1_048_576,
+            context_choices: vec![16_384, 32_768, 65_536, 131_072, 262_144, 524_288, 1_048_576],
+            context_reason: "configured backend limit".into(),
+            default_thinking: Some(ReasoningLevel::High),
         }
     }
 
