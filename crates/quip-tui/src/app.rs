@@ -17,7 +17,7 @@ use crate::{
     terminal::TerminalGuard,
     transcript::{Transcript, TranscriptTheme, safe_text},
 };
-use crossterm::event::{Event, EventStream, KeyEventKind, MouseEventKind};
+use crossterm::event::{Event, EventStream, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
 use futures_util::StreamExt;
 use quip_runtime::{RuntimePaths, prompt::UserPrompt};
 use quip_types::*;
@@ -77,6 +77,8 @@ pub(crate) async fn run(
     } else {
         terminal_mode
     };
+    let mut interrupts = signal(SignalKind::interrupt())?;
+    let mut suspends = signal(SignalKind::from_raw(rustix::process::Signal::TSTP.as_raw()))?;
     let mut terminal = TerminalGuard::enter(layout)?;
     let (actions, action_rx) = mpsc::channel(16);
     let (updates, mut update_rx) = mpsc::channel(8);
@@ -108,7 +110,6 @@ pub(crate) async fn run(
     }
     let mut palette = Probe::query();
     let mut events = EventStream::new();
-    let mut interrupts = signal(SignalKind::interrupt())?;
     let mut draw = tokio::time::interval(Duration::from_millis(33));
     draw.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut expiry = tokio::time::interval(Duration::from_secs(1));
@@ -124,6 +125,7 @@ pub(crate) async fn run(
         tokio::select! {
             _ = tokio::time::sleep(next_logo_frame), if app.logo_visible => {},
             _ = interrupts.recv() => break,
+            _ = suspends.recv() => app.input.suspend = true,
             insert_single = app.input.menu.wait_for_paths(&app.editor.text()[..app.editor.cursor()]) => {
                 if insert_single {
                     app.complete_selection();
@@ -216,6 +218,7 @@ pub(crate) async fn run(
             paste_read = None;
             while app.attachments.paste.is_none()
                 && !app.input.edit_external
+                && !app.input.suspend
                 && let Some(event) = app.attachments.next_event()
             {
                 let (exit, changed) = app.event(event, &actions);
@@ -233,6 +236,14 @@ pub(crate) async fn run(
             paste_read = Some(attachments::Read::start(session.id, paste));
             dirty = true;
         }
+        if std::mem::take(&mut app.input.suspend) {
+            drop(events);
+            terminal.suspend()?;
+            crate::terminal::stop_job().await?;
+            terminal = TerminalGuard::enter(layout)?;
+            events = EventStream::new();
+            dirty = true;
+        }
         if std::mem::take(&mut app.input.edit_external) {
             match app.prepare_external_editor() {
                 Ok(edit) => {
@@ -242,8 +253,13 @@ pub(crate) async fn run(
                         "Launching external editor: {}\nQuip will resume when the editor exits.",
                         safe_text(&edit.program().to_string_lossy())
                     );
-                    let result =
-                        wait_for_editor(edit, &mut interrupts, app.external_editor_limit()).await;
+                    let result = wait_for_editor(
+                        edit,
+                        &mut interrupts,
+                        &mut suspends,
+                        app.external_editor_limit(),
+                    )
+                    .await;
                     terminal = TerminalGuard::enter(layout)?;
                     events = EventStream::new();
                     app.finish_external_edit(result);
@@ -282,6 +298,7 @@ fn logo_timing(elapsed: Duration) -> (usize, Duration) {
 async fn wait_for_editor(
     edit: external_editor::Edit,
     interrupts: &mut Signal,
+    suspends: &mut Signal,
     limit: usize,
 ) -> Result<String, external_editor::Error> {
     let edit = edit.run(limit + '\u{feff}'.len_utf8() + "\r\n".len());
@@ -292,6 +309,7 @@ async fn wait_for_editor(
             // Foreground terminal interrupts also reach the editor. Leave the
             // draft alone until it exits and reports whether it saved the file.
             _ = interrupts.recv() => {},
+            _ = suspends.recv() => crate::terminal::stop_job().await?,
             result = &mut edit => return result,
         }
     }
@@ -561,10 +579,19 @@ impl App {
     }
 
     fn event(&mut self, event: Event, actions: &mpsc::Sender<Action>) -> (bool, bool) {
+        if let Event::Key(key) = &event
+            && key.kind != KeyEventKind::Release
+            && key.modifiers == KeyModifiers::CONTROL
+            && key.code == KeyCode::Char('z')
+        {
+            self.input.close_hint_until = None;
+            self.input.suspend = true;
+            return (false, true);
+        }
         if self.attachments.reading && matches!(event, Event::Key(_) | Event::Paste(_)) {
             let cancel = matches!(&event, Event::Key(key) if key.kind != KeyEventKind::Release
-                && (key.code == crossterm::event::KeyCode::Esc || (key.code == crossterm::event::KeyCode::Char('c')
-                    && key.modifiers == crossterm::event::KeyModifiers::CONTROL)));
+                && (key.code == KeyCode::Esc || (key.code == KeyCode::Char('c')
+                    && key.modifiers == KeyModifiers::CONTROL)));
             if !cancel {
                 if let Err(error) = self.attachments.queue(event) {
                     self.status = error.into();
@@ -573,7 +600,7 @@ impl App {
             }
             self.attachments.cancel();
             self.status = "Paste cancelled.".into();
-            if matches!(&event, Event::Key(key) if key.code == crossterm::event::KeyCode::Esc) {
+            if matches!(&event, Event::Key(key) if key.code == KeyCode::Esc) {
                 return (false, true);
             }
         }
@@ -2007,6 +2034,25 @@ mod tests {
         }
         app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
         assert!(matches!(rx.try_recv().unwrap(), Action::Picker));
+    }
+
+    #[test]
+    fn ctrl_z_suspends_without_dropping_the_draft_or_queuing_an_agent_action() {
+        let mut app = attached();
+        app.editor.set_text("pending draft").unwrap();
+        app.input.close_hint_until = Some(Instant::now() + Duration::from_secs(1));
+        app.attachments.reading = true;
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut ctrl_z = key(KeyCode::Char('z'), KeyModifiers::CONTROL);
+        assert_eq!(app.event(Event::Key(ctrl_z), &tx), (false, true));
+        assert!(std::mem::take(&mut app.input.suspend));
+        assert_eq!(app.editor.text(), "pending draft");
+        assert!(app.input.close_hint_until.is_none());
+        assert!(rx.try_recv().is_err());
+
+        ctrl_z.kind = KeyEventKind::Release;
+        app.event(Event::Key(ctrl_z), &tx);
+        assert!(!app.input.suspend);
     }
 
     #[test]

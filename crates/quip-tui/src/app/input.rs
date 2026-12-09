@@ -12,6 +12,7 @@ const DOUBLE_INTERRUPT: Duration = Duration::from_millis(500);
 pub(super) struct Input {
     pub(super) menu: Menu,
     pub(super) edit_external: bool,
+    pub(super) suspend: bool,
     pub(super) close_hint_until: Option<Instant>,
     jump_forward: Option<bool>,
 }

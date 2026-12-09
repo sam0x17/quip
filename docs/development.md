@@ -430,6 +430,7 @@ reference. Full text remains stored for model replay and print output.
 | Shift-Enter or Ctrl-J | Insert a newline |
 | Alt-Enter | Queue a follow-up during a turn |
 | Ctrl-G | Edit the draft in your external editor |
+| Ctrl-Z | Suspend the terminal client. Use `fg` to return to the same draft while the daemon continues working |
 | Ctrl-X | Copy the last assistant reply on the active branch |
 | Up / Down | Move through the draft or browse input history |
 | Alt-Up | Restore queued messages to the editor |
