@@ -150,6 +150,7 @@ fn apply_with_waiting(
                 ));
             }
             unused(c, "nodes", &id.to_string())?;
+            user_shell::require_unreserved(c, *id)?;
             validate_node(c, &branch, payload)?;
             let consumption = if let Some(consumption) = consume_mail {
                 if lease.is_none() {
@@ -179,22 +180,7 @@ fn apply_with_waiting(
                 payload: payload.clone(),
                 created_at: now,
             };
-            c.execute("INSERT INTO nodes(id,session_id,branch_id,parent_id,record) VALUES (?1,?2,?3,?4,?5)",
-                params![id.to_string(), session_id.to_string(), branch_id.to_string(), node.parent.map(|v|v.to_string()), json(&node)?])?;
-            branch.head = Some(*id);
-            branch.context_revision = increment(branch.context_revision)?;
-            put_branch(c, &branch)?;
-            session.updated_at = session.updated_at.max(now);
-            put_session(c, &session)?;
-            emit(
-                c,
-                *session_id,
-                Event::NodeAppended {
-                    node: node.clone(),
-                    context_revision: branch.context_revision,
-                },
-                now,
-            )?;
+            append_node(c, &mut session, &mut branch, &node)?;
             if let Some(consumption) = consumption {
                 c.execute(
                     "UPDATE mailbox_cursors SET consumed = ?1 WHERE session_id = ?2",
@@ -455,6 +441,9 @@ fn apply_with_waiting(
             };
             put_run(c, &run)?;
             emit(c, run.session_id, Event::RunChanged(run.clone()), now)?;
+            if !matches!(run.state, RunState::Running | RunState::Waiting) {
+                user_shell::publish_ready(c, run.branch_id, now)?;
+            }
             Ok(CommandResult::Run(run))
         }
         Command::ResumeRun {
@@ -930,6 +919,40 @@ pub(super) fn insert_branch(c: &Connection, branch: &Branch) -> Result<()> {
     )?;
     Ok(())
 }
+/// Append a validated node and update the journal, branch, and session together.
+pub(super) fn append_node(
+    c: &Connection,
+    session: &mut Session,
+    branch: &mut Branch,
+    node: &ConversationNode,
+) -> Result<()> {
+    c.execute(
+        "INSERT INTO nodes(id,session_id,branch_id,parent_id,record) VALUES (?1,?2,?3,?4,?5)",
+        params![
+            node.id.to_string(),
+            session.id.to_string(),
+            branch.id.to_string(),
+            node.parent.map(|v| v.to_string()),
+            json(node)?
+        ],
+    )?;
+    branch.head = Some(node.id);
+    branch.context_revision = increment(branch.context_revision)?;
+    put_branch(c, branch)?;
+    session.updated_at = session.updated_at.max(node.created_at);
+    put_session(c, session)?;
+    emit(
+        c,
+        session.id,
+        Event::NodeAppended {
+            node: node.clone(),
+            context_revision: branch.context_revision,
+        },
+        node.created_at,
+    )?;
+    Ok(())
+}
+
 fn validate_node(c: &Connection, branch: &Branch, payload: &NodePayload) -> Result<()> {
     let content = match payload {
         NodePayload::Message(message) => Some(message.content.as_slice()),

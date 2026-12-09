@@ -17,6 +17,7 @@ mod migration;
 mod pi_import;
 mod schema;
 mod session_tree;
+mod user_shell;
 
 pub use agents::turns::{AgentTurnClaim, AgentTurnTrigger};
 pub use agents::{AgentActor, AgentExecution, AgentPolicy};
@@ -464,6 +465,7 @@ impl Store {
                 changed.push(run);
             }
         }
+        user_shell::recover(&tx, now)?;
         tx.commit()?;
         Ok(changed)
     }

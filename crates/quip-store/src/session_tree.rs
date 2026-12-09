@@ -621,6 +621,17 @@ fn preview(node: ConversationNode, on_active_path: bool, tool: Option<String>) -
             };
             (kind, text)
         }
+        NodePayload::UserShell(result) => {
+            let prefix = if result.exclude_from_context {
+                "!!"
+            } else {
+                "!"
+            };
+            (
+                TreeEntryKind::CustomMessage,
+                shorten(&format!("{prefix}{}", result.command)),
+            )
+        }
         NodePayload::InterruptedAssistant {
             content, reason, ..
         } => {

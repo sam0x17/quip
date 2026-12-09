@@ -11,6 +11,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("agents/schema.sql"),
     include_str!("ephemeral/schema.sql"),
     include_str!("input_queue.sql"),
+    include_str!("user_shell.sql"),
 ];
 pub const SCHEMA_VERSION: u32 = BASE_SCHEMA_VERSION + MIGRATIONS.len() as u32;
 pub(super) const PI_IMPORT_SCHEMA_VERSION: u32 = 2;
@@ -18,6 +19,7 @@ pub(super) const GOAL_SCHEMA_VERSION: u32 = 3;
 pub(super) const AGENT_SCHEMA_VERSION: u32 = 4;
 pub(super) const EPHEMERAL_EFFECT_SCHEMA_VERSION: u32 = 5;
 pub(super) const INPUT_QUEUE_SCHEMA_VERSION: u32 = 6;
+pub(super) const USER_SHELL_SCHEMA_VERSION: u32 = 7;
 const APPLICATION_ID: u32 = 0x5354_5250;
 const FORMAT: &str = "strapon-sqlite-journal";
 
@@ -136,6 +138,16 @@ pub(super) fn activate_input_queue(tx: &Transaction<'_>, path: Option<&Path>) ->
         path,
         validate(tx, SCHEMA_VERSION)?,
         INPUT_QUEUE_SCHEMA_VERSION,
+        MIGRATIONS,
+    )
+}
+
+pub(super) fn activate_user_shell(tx: &Transaction<'_>, path: Option<&Path>) -> Result<()> {
+    apply_steps(
+        tx,
+        path,
+        validate(tx, SCHEMA_VERSION)?,
+        USER_SHELL_SCHEMA_VERSION,
         MIGRATIONS,
     )
 }
