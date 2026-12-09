@@ -135,8 +135,9 @@ pub const IMPORTED_SYSTEM_PROMPT: &str = "imported system prompt (not used)";
 /// otherwise become the system prompt of every later turn and keep this
 /// machine's from being applied. They are kept only as inert markers, and a
 /// compaction keeps its summary without the system state it recorded, so the
-/// first native turn applies the local system prompt and tools.
-fn without_system_prompt(payload: NodePayload) -> NodePayload {
+/// first native turn applies the local system prompt and tools. Native and
+/// Pi file imports both apply this.
+pub fn without_system_prompt(payload: NodePayload) -> NodePayload {
     match payload {
         NodePayload::SystemPatch(_)
         | NodePayload::Message(Message {

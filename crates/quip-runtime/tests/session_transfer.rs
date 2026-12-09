@@ -143,6 +143,39 @@ async fn sessions(client: &mut Client) -> usize {
     }
 }
 
+/// Every node payload in a chat, oldest first.
+async fn payloads(client: &mut Client, session_id: SessionId) -> Vec<NodePayload> {
+    let ServerResult::SessionTree(page) = ask(
+        client,
+        ClientAction::ReadSessionTree {
+            session_id,
+            after: None,
+            limit: 256,
+        },
+    )
+    .await
+    else {
+        panic!("expected the session tree");
+    };
+    assert!(page.next.is_none());
+    let mut payloads = Vec::new();
+    for entry in page.entries.iter().rev() {
+        let ServerResult::SessionNode(node) = ask(
+            client,
+            ClientAction::GetSessionNode {
+                session_id,
+                node_id: entry.id,
+            },
+        )
+        .await
+        else {
+            panic!("expected a node");
+        };
+        payloads.push(node.payload);
+    }
+    payloads
+}
+
 /// A chat whose environment snapshot holds a credential-like value.
 async fn chat_with_secret_environment(fixture: &Fixture, client: &mut Client) -> Session {
     let environment = EnvironmentStore::open(&fixture.paths.state)
@@ -391,6 +424,23 @@ async fn pi_sessions_import_once_and_invalid_files_create_nothing() {
     assert_eq!(receipt.format, SessionImportFormat::PiV3);
     assert_eq!(receipt.session.cwd, fixture.work().to_str().unwrap());
     assert!(receipt.session.environment.is_some());
+    // The file's system message becomes an inert marker, so the chat runs
+    // under this machine's system prompt.
+    let payloads = payloads(&mut client, receipt.session.id).await;
+    assert!(
+        payloads.contains(&NodePayload::ImportedMetadata(ImportedMetadata::Custom {
+            kind: "imported system prompt (not used)".into(),
+        }))
+    );
+    assert!(!payloads.iter().any(|payload| matches!(
+        payload,
+        NodePayload::SystemPatch(_)
+            | NodePayload::Message(Message {
+                role: Role::System,
+                ..
+            })
+    )));
+    assert!(!format!("{payloads:?}").contains("Base fixture instructions."));
     let again = bounded(import_session(&mut client, &fixture.paths, &pi, None))
         .await
         .unwrap();

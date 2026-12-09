@@ -15,7 +15,7 @@ mod import;
 
 pub use html::HtmlHeader;
 pub(crate) use import::is_transferred_session;
-pub use import::{IMPORTED_SYSTEM_PROMPT, SessionImportRequest};
+pub use import::{IMPORTED_SYSTEM_PROMPT, SessionImportRequest, without_system_prompt};
 
 use crate::{pi_import::PiImportRevision, *};
 use base64::{Engine as _, engine::general_purpose::STANDARD};

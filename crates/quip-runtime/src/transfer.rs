@@ -572,7 +572,17 @@ async fn commit_pi(
                         "the import changed after it was inspected",
                     ));
                 }
-                prepare_pi_file(&bytes, &sha256, &blobs).map_err(import_error)
+                let mut prepared =
+                    prepare_pi_file(&bytes, &sha256, &blobs).map_err(import_error)?;
+                // A file from elsewhere must not set this machine's system prompt.
+                for entry in &mut prepared.entries {
+                    let payload = std::mem::replace(
+                        &mut entry.payload,
+                        NodePayload::ImportedMetadata(ImportedMetadata::ExcludedShell),
+                    );
+                    entry.payload = quip_store::without_system_prompt(payload);
+                }
+                Ok(prepared)
             })
             .await?,
         )

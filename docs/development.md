@@ -639,10 +639,11 @@ A deleted chat can still be exported.
 The checksum detects accidental damage, such as a truncated download or a
 corrupted copy. It is not a signature: anyone who edits a file can recompute
 it. Quip validates the content as untrusted input, but it cannot tell whether
-the recorded history is what really happened. Quip drops the file's system
-prompt records and the system state saved with its compactions, keeping only
-a marker in the tree, so an imported chat runs under this machine's system
-prompt and tools. The rest of its history, including tool results, becomes
+the recorded history is what really happened. Quip drops the system prompt
+records of an imported Quip or Pi file and the system state saved with its
+compactions, keeping only a marker in the tree, so an imported chat runs under
+this machine's system prompt and tools. `quip migration` keeps them, because
+it reads your own Pi sessions. The rest of its history, including tool results, becomes
 model context once you continue the chat. Import only files you would trust
 as your own history.
 
