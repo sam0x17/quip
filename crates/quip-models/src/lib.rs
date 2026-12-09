@@ -9,6 +9,7 @@ mod request;
 mod sse;
 mod token_count;
 mod types;
+pub mod vision;
 
 pub use provider::{CompletionStream, EndpointConfig, OpenAiProvider, ProxyPolicy};
 pub use request::{CompletionRequest, ImageSource, RequestMessage, UserContent};
