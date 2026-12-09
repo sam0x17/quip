@@ -1,7 +1,6 @@
 //! Delegation waits with exact run authority and durable wake decisions.
 
 use super::*;
-use std::collections::HashSet;
 
 pub(super) struct StoredWait {
     lease: RunLease,
@@ -129,7 +128,7 @@ fn register(
         retire(c, run.session_id)?;
         return Ok(false);
     }
-    admit_wait(c, run.session_id, dependency)?;
+    admit_wait(c, run.session_id, condition, dependency)?;
     c.execute(
         "INSERT INTO agent_waits(session_id, run_id, epoch, invocation_id, dependency_id, wait, goal_id, retired)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)
@@ -168,39 +167,53 @@ fn typed_question(c: &Connection, id: MailId) -> Result<AgentMail> {
     Ok(serde_json::from_str::<MailItem>(&record)?.mail)
 }
 
-fn admit_wait(c: &Connection, owner: SessionId, target: SessionId) -> Result<()> {
-    let mut visited = HashSet::new();
-    let mut current = target;
-    let mut woken_peer = None;
-    loop {
-        if current == owner {
-            // A queued question can let the parent run and answer while the
-            // child waits. Retire that parent's old wait in this transaction
-            // so the durable graph never contains a cycle.
-            if let Some(peer) = woken_peer {
-                retire(c, peer)?;
-                return Ok(());
-            }
-            return Err(StoreError::Conflict(format!(
-                "agent wait from {owner} to {target} would create a dependency cycle"
-            )));
-        }
-        if !visited.insert(current) {
-            return Err(StoreError::Corrupt(
-                "persisted agent waits contain a dependency cycle".into(),
-            ));
-        }
-        let Some(wait) = stored(c, current)? else {
-            return Ok(());
-        };
-        if resolved(c, &wait)? {
-            return Ok(());
-        }
-        if woken_peer.is_none() && wake_mail(c, current)?.is_some() {
-            woken_peer = Some(current);
-        }
-        current = wait.dependency;
+/// An answer wait is always admitted: its owner is woken by the answer
+/// itself, so that edge cannot deadlock. A child wait is refused only when
+/// the child is waiting for this agent's answer to a question this agent has
+/// already read, since neither side would ever run again. Mail goes one level
+/// at a time, so only the child itself can have sent that question.
+fn admit_wait(
+    c: &Connection,
+    owner: SessionId,
+    condition: &AgentWait,
+    target: SessionId,
+) -> Result<()> {
+    if matches!(condition, AgentWait::Answer { .. }) {
+        return Ok(());
     }
+    let question = c
+        .query_row(
+            "SELECT q.id FROM mail q
+                 JOIN agent_mail a ON a.id = q.id
+                 JOIN mailbox_cursors b ON b.session_id = q.recipient
+             WHERE q.recipient = ?1 AND q.sender = ?2
+               AND json_extract(q.record, '$.mail.kind') = 'question'
+               AND json_extract(a.record, '$.origin') = 'agent'
+               AND q.sequence <= b.consumed
+               AND NOT EXISTS(SELECT 1 FROM mail reply WHERE reply.reply_to = q.id
+                              AND json_extract(reply.record, '$.mail.kind') = 'answer')
+               AND (EXISTS(SELECT 1 FROM agent_waits w WHERE w.session_id = q.sender
+                           AND w.retired = 0 AND json_extract(w.wait, '$.kind') = 'answer'
+                           AND json_extract(w.wait, '$.correlation_id') = q.id)
+                    OR EXISTS(SELECT 1 FROM agents x WHERE x.id = q.sender
+                              AND x.state = 'waiting'
+                              AND json_extract(x.record, '$.reason') = 'awaiting answer'))
+             ORDER BY q.sequence LIMIT 1",
+            params![owner.to_string(), target.to_string()],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    let Some(question) = question else {
+        return Ok(());
+    };
+    let name = session_label(c, target)?;
+    Err(StoreError::Conflict(format!(
+        "Not waiting: answer question {} from {name} first. {name} is waiting for your answer, so waiting for it to finish would never end. Reply with agent_send {}.",
+        short_id(&question),
+        format_args!(
+            r#"{{"recipient": "{target}", "kind": "answer", "reply_to": "{question}", "body": "..."}}"#
+        )
+    )))
 }
 
 pub(crate) fn condition(c: &Connection, id: SessionId) -> Result<Option<AgentWait>> {
@@ -307,7 +320,7 @@ pub(super) fn wake_mail(c: &Connection, id: SessionId) -> Result<Option<MailSequ
         "SELECT m.sequence FROM mail m JOIN mailbox_cursors b ON b.session_id = m.recipient
             JOIN agent_mail a ON a.id = m.id
          WHERE m.recipient = ?1 AND m.sequence > b.consumed
-           AND json_extract(m.record, '$.mail.kind') IN ('question','redirect','result')
+           AND json_extract(m.record, '$.mail.kind') IN ('question','answer','redirect','result')
          ORDER BY m.sequence LIMIT 1",
         [id.to_string()],
         |row| read_u64(row, 0),

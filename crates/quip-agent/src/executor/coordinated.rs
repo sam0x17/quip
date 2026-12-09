@@ -189,7 +189,7 @@ impl ModelTool {
                 &[],
             ),
             Self::Send => schema(
-                "Send a durable message to your parent or a direct child. For an answer, set reply_to to the question's message ID.",
+                "Send a durable message to your parent or a direct child. It reaches the recipient automatically as part of its conversation and wakes it if it is idle. Use question when you need a reply; for an answer, set reply_to to the question's message ID. Do not send acknowledgement-only messages.",
                 json!({"recipient": id(), "kind": {"enum": ["update", "question", "answer", "redirect", "result"]},
                 "body": text(), "reply_to": id(), "attachments": {"type": "array", "items": {
                     "type": "object", "properties": {"sha256": {"type": "string"},
@@ -199,7 +199,7 @@ impl ModelTool {
                 &["recipient", "kind", "body"],
             ),
             Self::Wait => schema(
-                "Wait for a child to reach a terminal state or for an answer to a sent question. The turn closes and the daemon wakes it when the dependency settles.",
+                "Wait for a child to reach a terminal state, or for the answer to a question you sent. The turn closes and Quip wakes it when the dependency settles. Answers arrive automatically: ending your turn with an unanswered question already waits for it.",
                 json!({"kind": {"enum": ["child", "answer"]}, "agent_id": id(), "correlation_id": id()}),
                 &["kind"],
             ),

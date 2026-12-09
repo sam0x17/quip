@@ -727,6 +727,16 @@ and `agent_result`. `quip agents SESSION_ID --help` lists the same controls for
 a user acting as that chat. Mail goes one level at a time, between a parent and
 its direct child. Mail to a cancelled or deleted agent is refused.
 
+Questions, answers, redirects, and results wake an idle recipient, which reads
+them as part of its next turn. A child that ends its turn with an unanswered
+question it sent does not finish: it waits as `awaiting answer`, and the answer
+wakes it, so it needs no `agent_wait` call. If the question's recipient is
+cancelled, finished, or deleted first, the child is woken with a note naming
+the questions that will not be answered. `agent_wait` on an answer is always
+admitted. `agent_wait` on a child is refused only when that child is waiting
+for the caller's answer to a question the caller has already read. The refusal
+names the question and shows the `agent_send` call that answers it.
+
 Coordination calls have known outcomes. The daemon commits each call together
 with its receipt in one journal transaction. When the journal refuses a call,
 the model gets an error result saying what did not happen and why, and the turn

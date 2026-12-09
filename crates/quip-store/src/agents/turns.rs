@@ -12,8 +12,16 @@ pub(super) use waits::recover_registered_wait;
 pub enum AgentTurnTrigger {
     Initial,
     ChildrenSettled,
-    Mailbox { sequence: MailSequence },
-    WaitResolved { wait: AgentWait },
+    Mailbox {
+        sequence: MailSequence,
+    },
+    WaitResolved {
+        wait: AgentWait,
+    },
+    /// An agent kept waiting for answers whose recipients can no longer reply.
+    AnswerWaitEnded {
+        questions: Vec<MailId>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -32,6 +40,12 @@ impl Store {
         }
         Ok(self.agent_wait_is_ready(session_id)?
             || waits::wake_mail(&self.connection, session_id)?.is_some())
+    }
+
+    /// Whether the agent sent a question that is unanswered and that its
+    /// recipient can still answer. Such an agent waits instead of finishing.
+    pub fn agent_has_open_question(&self, session_id: SessionId) -> Result<bool> {
+        Ok(!mail::open_questions(&self.connection, session_id, None, true, 1)?.is_empty())
     }
 
     /// Return a bounded page of potential candidates. Claiming rechecks the
@@ -72,7 +86,20 @@ impl Store {
                      JOIN agent_mail a ON a.id = m.id
                      JOIN mailbox_cursors c ON c.session_id = m.recipient
                      WHERE m.sequence > c.consumed
-                       AND json_extract(m.record, '$.mail.kind') IN ('question','redirect','result')
+                       AND json_extract(m.record, '$.mail.kind') IN ('question','answer','redirect','result')
+                 UNION
+                 SELECT a.id FROM agents a WHERE a.state = 'waiting'
+                       AND json_extract(a.record, '$.reason') = 'awaiting answer'
+                       AND NOT EXISTS(SELECT 1 FROM mail q JOIN agent_mail qa ON qa.id = q.id
+                                          JOIN sessions s ON s.id = q.recipient
+                                      WHERE q.sender = a.id
+                                        AND json_extract(q.record, '$.mail.kind') = 'question'
+                                        AND json_extract(qa.record, '$.origin') = 'agent'
+                                        AND s.archived = 0
+                                        AND NOT EXISTS(SELECT 1 FROM agents r WHERE r.id = q.recipient
+                                                       AND r.state IN ('complete','failed','cancelled'))
+                                        AND NOT EXISTS(SELECT 1 FROM mail reply WHERE reply.reply_to = q.id
+                                                       AND json_extract(reply.record, '$.mail.kind') = 'answer'))
              )
              SELECT json_quote(id) FROM candidates
              WHERE id > ?1
@@ -253,12 +280,27 @@ fn claim(
         }
         None => {
             let wake = take_agent_wake(c, id)?;
-            let implicit_child_completion = agent.as_ref().is_some_and(|agent| {
-                agent.state == AgentState::Waiting
-                    && agent.reason.as_deref() == Some("awaiting delegated work")
-            }) && !has_pending_children(c, id)?;
-            let Some(trigger) =
-                wake.or(implicit_child_completion.then_some(AgentTurnTrigger::ChildrenSettled))
+            let waiting_for = |reason: &str| {
+                agent.as_ref().is_some_and(|agent| {
+                    agent.state == AgentState::Waiting && agent.reason.as_deref() == Some(reason)
+                })
+            };
+            let implicit_child_completion =
+                waiting_for("awaiting delegated work") && !has_pending_children(c, id)?;
+            // Every answer wakes its asker as mail, so an implicit answer wait
+            // ends here only when no open question remains to be answered.
+            let answer_wait_ended = waiting_for("awaiting answer")
+                && mail::open_questions(c, id, None, true, 1)?.is_empty();
+            let Some(trigger) = wake
+                .or(implicit_child_completion.then_some(AgentTurnTrigger::ChildrenSettled))
+                .map(Ok)
+                .or_else(|| {
+                    answer_wait_ended.then(|| {
+                        ended_questions(c, id)
+                            .map(|questions| AgentTurnTrigger::AnswerWaitEnded { questions })
+                    })
+                })
+                .transpose()?
             else {
                 return Ok(None);
             };
@@ -301,6 +343,26 @@ fn claim(
         agent,
         trigger,
     }))
+}
+
+/// The agent's unanswered questions whose recipients were cancelled, finished
+/// or deleted, newest first.
+fn ended_questions(c: &Connection, asker: SessionId) -> Result<Vec<MailId>> {
+    page_records(
+        c,
+        "SELECT json_quote(q.id) FROM mail q
+             JOIN agent_mail a ON a.id = q.id
+             JOIN sessions s ON s.id = q.recipient
+         WHERE q.sender = ?1
+           AND json_extract(q.record, '$.mail.kind') = 'question'
+           AND json_extract(a.record, '$.origin') = 'agent'
+           AND (s.archived = 1 OR EXISTS(SELECT 1 FROM agents r WHERE r.id = q.recipient
+                                         AND r.state IN ('complete','failed','cancelled')))
+           AND NOT EXISTS(SELECT 1 FROM mail reply WHERE reply.reply_to = q.id
+                          AND json_extract(reply.record, '$.mail.kind') = 'answer')
+         ORDER BY a.first_event DESC LIMIT 8",
+        [asker.to_string()],
+    )
 }
 
 fn parse_run_id(raw: &str) -> Result<RunId> {

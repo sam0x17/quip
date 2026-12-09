@@ -959,3 +959,381 @@ async fn spawn_over_the_fan_out_limit_is_a_refusal() {
     );
     daemon.stop().await;
 }
+
+fn from_child(body: &Value) -> bool {
+    body["messages"].as_array().unwrap().iter().any(|message| {
+        message["role"] == "system"
+            && message["content"]
+                .to_string()
+                .contains("You are delegated agent")
+    })
+}
+
+/// Accept two concurrent provider requests and return them as (parent, child).
+async fn parent_and_child(listener: &TcpListener) -> ((TcpStream, Value), (TcpStream, Value)) {
+    let first = request(listener).await;
+    let second = request(listener).await;
+    match (from_child(&first.1), from_child(&second.1)) {
+        (false, true) => (first, second),
+        (true, false) => (second, first),
+        other => panic!("expected one parent and one child request, got {other:?}"),
+    }
+}
+
+/// Audit regression (agent comms): with concurrent runs allowed (the default
+/// is 64), a parent that registered agent_wait(child) wakes on the child's
+/// question and consumes it before the child can register agent_wait(answer).
+/// The child's wait is then refused as a dependency cycle, the refusal is
+/// treated as an uncertain mutating effect, and the child is paused behind an
+/// unknown tool outcome that the CLI/TUI cannot reconcile.
+#[tokio::test]
+async fn audit_child_answer_wait_survives_a_parent_wait_on_that_child() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let mut config = ExecutionConfig::qwen(
+        &endpoint,
+        "fixture-qwen",
+        std::env::current_exe().unwrap(),
+        65_536,
+        4096,
+    )
+    .unwrap();
+    config.max_active_runs = 4;
+    // Two provider requests are held open at once below.
+    config.inference_slots = 2;
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let parent = fixture.session(&mut client).await;
+    ask(
+        &mut client,
+        ClientAction::StartTurn(Box::new(prompt(&parent, 0))),
+    )
+    .await;
+    let (mut call, _) = request(&listener).await;
+    reply(
+        &mut call,
+        &tool(
+            "spawn",
+            "agent_spawn",
+            json!({"objective": "Find the fixture value", "workspace": "research"}),
+        ),
+    )
+    .await;
+    let ((mut parent_call, _), (mut child_call, _)) = parent_and_child(&listener).await;
+    let child = list(&mut client, parent.id).await.pop().unwrap();
+    wait_for_child(&mut parent_call, child.id, "parent-waits-on-child").await;
+    // Let the parent's wait commit before the child asks.
+    bounded(async {
+        loop {
+            let ServerResult::ActiveRun(run) = ask(
+                &mut client,
+                ClientAction::GetActiveRun {
+                    session_id: parent.id,
+                },
+            )
+            .await
+            else {
+                panic!("expected active run response");
+            };
+            if run.is_none() {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    ask_parent(&mut child_call, parent.id).await;
+    // The parent wakes on the question while the child prepares its wait.
+    let ((parent_call, parent_body), (mut child_call, _)) = parent_and_child(&listener).await;
+    assert_model_mail(&parent_body, QUESTION, AgentMailOrigin::Agent);
+    let question = inbox(&mut client, parent.id).await.pop().unwrap();
+    let correlation = question.context.unwrap().correlation_id;
+    wait_for_answer(&mut child_call, correlation).await;
+    let record = bounded(async {
+        loop {
+            let ServerResult::Agent(record) =
+                ask(&mut client, ClientAction::GetAgent { agent_id: child.id }).await
+            else {
+                panic!("expected child");
+            };
+            if matches!(record.state, AgentState::Waiting | AgentState::Paused) {
+                break *record;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert_eq!(
+        (record.state, record.reason.as_deref()),
+        (AgentState::Waiting, None),
+        "the child's answer wait must not be refused as a cycle"
+    );
+    drop(parent_call);
+    daemon.stop().await;
+}
+
+/// Design probe (agent comms): the same exchange under the shipped defaults
+/// (64 active runs, ONE inference slot). The parent is claimed when the
+/// child's question commits and stages (consumes) it before it waits for the
+/// inference slot, so the child's later agent_wait(answer) still sees a
+/// consumed question and is refused as a cycle.
+#[tokio::test]
+async fn audit_single_slot_child_answer_wait_after_parent_wait() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let mut config = ExecutionConfig::qwen(
+        &endpoint,
+        "fixture-qwen",
+        std::env::current_exe().unwrap(),
+        65_536,
+        4096,
+    )
+    .unwrap();
+    config.max_active_runs = 64;
+    config.inference_slots = 1;
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let parent = fixture.session(&mut client).await;
+    ask(
+        &mut client,
+        ClientAction::StartTurn(Box::new(prompt(&parent, 0))),
+    )
+    .await;
+    let (mut call, _) = request(&listener).await;
+    reply(
+        &mut call,
+        &tool(
+            "spawn",
+            "agent_spawn",
+            json!({"objective": "Find the fixture value", "workspace": "research"}),
+        ),
+    )
+    .await;
+    let mut order = Vec::new();
+    let mut child = None;
+    let mut parent_waited = false;
+    let mut child_asked = false;
+    loop {
+        let (mut stream, body) = request(&listener).await;
+        let child_id = match child {
+            Some(id) => id,
+            None => {
+                let id = list(&mut client, parent.id).await.pop().unwrap().id;
+                child = Some(id);
+                id
+            }
+        };
+        if from_child(&body) {
+            if !child_asked {
+                order.push("child:ask");
+                child_asked = true;
+                ask_parent(&mut stream, parent.id).await;
+            } else {
+                order.push("child:wait-answer");
+                let question = inbox(&mut client, parent.id).await.pop().unwrap();
+                let correlation = question.context.unwrap().correlation_id;
+                wait_for_answer(&mut stream, correlation).await;
+                break;
+            }
+        } else if !parent_waited {
+            order.push("parent:wait-child");
+            parent_waited = true;
+            wait_for_child(&mut stream, child_id, "parent-waits-on-child").await;
+        } else {
+            order.push("parent:woken");
+            // Hold the parent's woken request open so it cannot answer yet;
+            // with one slot the child cannot run until we release it.
+            say(&mut stream, "I will answer shortly.").await;
+        }
+    }
+    let child_id = child.unwrap();
+    let record = bounded(async {
+        loop {
+            let ServerResult::Agent(record) =
+                ask(&mut client, ClientAction::GetAgent { agent_id: child_id }).await
+            else {
+                panic!("expected child");
+            };
+            if matches!(record.state, AgentState::Waiting | AgentState::Paused) {
+                break *record;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    eprintln!(
+        "order={order:?} state={:?} reason={:?}",
+        record.state, record.reason
+    );
+    assert_eq!(
+        (record.state, record.reason.as_deref()),
+        (AgentState::Waiting, None),
+        "order {order:?}: the child's answer wait must not be refused as a cycle"
+    );
+    daemon.stop().await;
+}
+
+async fn spawn_research_child(
+    client: &mut Client,
+    parent: SessionId,
+    objective: &str,
+) -> AgentRecord {
+    let spawn = AgentControlRequest {
+        id: CommandId::new(),
+        session_id: parent,
+        command: AgentUserCommand::Spawn(Box::new(AgentSpawnArgs {
+            name: None,
+            objective: objective.into(),
+            model: None,
+            workspace: Some(AgentWorkspaceChoice::Research),
+            permissions: None,
+        })),
+    };
+    let AgentCommandResult::Agent(child) = control(client, &spawn).await.result else {
+        panic!("expected a child receipt");
+    };
+    *child
+}
+
+async fn answer_child(stream: &mut TcpStream, child: AgentId, question: MailId) {
+    reply(
+        stream,
+        &tool(
+            "answer",
+            "agent_send",
+            json!({
+                "recipient": child, "kind": "answer", "body": ANSWER, "reply_to": question,
+            }),
+        ),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn ask_and_wait_with_one_active_run() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let parent = fixture.session(&mut client).await;
+    let child = spawn_research_child(&mut client, parent.id, "Ask for the fixture value.").await;
+    let (mut call, _) = request(&listener).await;
+    ask_parent(&mut call, parent.id).await;
+    let (mut call, _) = request(&listener).await;
+    let question = inbox(&mut client, parent.id).await.pop().unwrap();
+    let correlation = question.context.unwrap().correlation_id;
+    wait_for_answer(&mut call, correlation).await;
+
+    // The single run slot passes to the idle parent, woken by the question.
+    let (mut call, body) = request(&listener).await;
+    assert!(!from_child(&body));
+    assert_model_mail(&body, QUESTION, AgentMailOrigin::Agent);
+    assert_eq!(
+        child_at(&mut client, child.id, AgentState::Waiting)
+            .await
+            .reason,
+        None
+    );
+    answer_child(&mut call, child.id, correlation).await;
+    let (mut call, _) = request(&listener).await;
+    say(&mut call, "Answered the child.").await;
+
+    let (mut call, body) = request(&listener).await;
+    assert!(from_child(&body));
+    assert_model_mail(&body, ANSWER, AgentMailOrigin::Agent);
+    say(&mut call, RESULT).await;
+    let done = child_at(&mut client, child.id, AgentState::Complete).await;
+    assert_eq!(done.result.unwrap().summary, RESULT);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn child_that_asks_without_waiting_waits_for_the_answer() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let parent = fixture.session(&mut client).await;
+    let child = spawn_research_child(
+        &mut client,
+        parent.id,
+        "Ask the parent for the fixture value, then report it.",
+    )
+    .await;
+    let (mut call, body) = request(&listener).await;
+    assert!(
+        body["messages"]
+            .to_string()
+            .contains("you do not need agent_wait")
+    );
+    ask_parent(&mut call, parent.id).await;
+    let (mut call, _) = request(&listener).await;
+    // A common habit: promise to wait instead of calling agent_wait.
+    say(&mut call, "I will wait for the parent's answer.").await;
+
+    let (mut call, body) = request(&listener).await;
+    assert!(!from_child(&body));
+    let waiting = child_at(&mut client, child.id, AgentState::Waiting).await;
+    assert_eq!(waiting.reason.as_deref(), Some("awaiting answer"));
+    assert_eq!(waiting.result, None);
+    let question = inbox(&mut client, parent.id).await.pop().unwrap();
+    answer_child(&mut call, child.id, question.context.unwrap().id).await;
+    let (mut call, _) = request(&listener).await;
+    say(&mut call, "Answered the child.").await;
+
+    // The answer wakes the child, which then reports the real result.
+    let (mut call, body) = request(&listener).await;
+    assert!(from_child(&body));
+    assert_model_mail(&body, ANSWER, AgentMailOrigin::Agent);
+    say(&mut call, RESULT).await;
+    let done = child_at(&mut client, child.id, AgentState::Complete).await;
+    assert_eq!(done.result.unwrap().summary, RESULT);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn parent_wait_on_a_child_awaiting_its_read_question_is_refused_with_text() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let parent = fixture.session(&mut client).await;
+    let child = spawn_research_child(&mut client, parent.id, "Ask for the fixture value.").await;
+    let (mut call, _) = request(&listener).await;
+    ask_parent(&mut call, parent.id).await;
+    let (mut call, _) = request(&listener).await;
+    say(&mut call, "I will wait for the parent's answer.").await;
+
+    // The parent reads the question, then tries to wait on the child.
+    let (mut call, body) = request(&listener).await;
+    assert_model_mail(&body, QUESTION, AgentMailOrigin::Agent);
+    let run = active_run(&mut client, parent.id).await;
+    wait_for_child(&mut call, child.id, "deadlocked-wait").await;
+    let (mut call, body) = request(&listener).await;
+    let question = inbox(&mut client, parent.id).await.pop().unwrap();
+    let question = question.context.unwrap().id;
+    let short: String = question.to_string().chars().take(8).collect();
+    let refusal = known_refusal(&mut client, run.id).await;
+    assert_eq!(
+        refusal,
+        format!(
+            "Not waiting: answer question {short} from Agent first. Agent is waiting for your answer, so waiting for it to finish would never end. Reply with agent_send {{\"recipient\": \"{}\", \"kind\": \"answer\", \"reply_to\": \"{question}\", \"body\": \"...\"}}.",
+            child.id
+        )
+    );
+    assert!(
+        body["messages"]
+            .to_string()
+            .contains("Not waiting: answer question")
+    );
+    answer_child(&mut call, child.id, question).await;
+    let (mut call, _) = request(&listener).await;
+    say(&mut call, "Answered the child.").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+
+    let (mut call, body) = request(&listener).await;
+    assert!(from_child(&body));
+    assert_model_mail(&body, ANSWER, AgentMailOrigin::Agent);
+    say(&mut call, RESULT).await;
+    let done = child_at(&mut client, child.id, AgentState::Complete).await;
+    assert_eq!(done.result.unwrap().summary, RESULT);
+    daemon.stop().await;
+}

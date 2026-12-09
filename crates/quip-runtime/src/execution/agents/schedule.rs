@@ -226,6 +226,11 @@ impl Supervisor {
                             Some("awaiting delegated work".into()),
                             None,
                         ),
+                        // A child that ends its turn with an unanswered question
+                        // waits for the answer, which wakes it as mail.
+                        RunState::Completed if store.agent_has_open_question(child.id)? => {
+                            (AgentState::Waiting, Some("awaiting answer".into()), None)
+                        }
                         RunState::Completed => match child_result(store, &run)? {
                             Some(mut result) => {
                                 match git_result {
@@ -294,6 +299,7 @@ impl Supervisor {
                     || store.agent_wait(run.session_id)?.is_some()
                     || store.agent_wake_pending(run.session_id)?
                     || store.has_pending_agent_children(child.id)?
+                    || store.agent_has_open_question(child.id)?
                 {
                     return Ok(None);
                 }
@@ -324,6 +330,17 @@ impl Coordination {
     ) -> quip_store::Result<Option<String>> {
         if matches!(trigger, AgentTurnTrigger::ChildrenSettled) {
             return Ok(Some("The delegated agents have reached terminal states. Inspect their results with agent_result before closing your assignment.".into()));
+        }
+        if let AgentTurnTrigger::AnswerWaitEnded { questions } = trigger {
+            let questions = if questions.is_empty() {
+                "Your questions".to_owned()
+            } else {
+                let ids = questions.iter().map(MailId::to_string).collect::<Vec<_>>();
+                format!("Your questions {}", ids.join(", "))
+            };
+            return Ok(Some(format!(
+                "{questions} will not be answered: their recipients were cancelled, finished, or deleted. Continue without those answers, and report what you could not settle in your final message."
+            )));
         }
         let AgentTurnTrigger::WaitResolved {
             wait: AgentWait::Child { agent_id },
