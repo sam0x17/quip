@@ -719,6 +719,27 @@ The first successful goal creation advances the journal to schema 3 and saves
 a verified backup of the previous schema. Use a schema 3 binary when rolling
 back a daemon that has accepted a goal.
 
+### Coordinated agents and agent mail
+
+A persistent chat delegates work through the model tools `agent_spawn`,
+`agent_send`, `agent_wait`, `agent_follow_up`, `agent_interrupt`, `agent_list`
+and `agent_result`. `quip agents SESSION_ID --help` lists the same controls for
+a user acting as that chat. Mail goes one level at a time, between a parent and
+its direct child. Mail to a cancelled or deleted agent is refused.
+
+Coordination calls have known outcomes. The daemon commits each call together
+with its receipt in one journal transaction. When the journal refuses a call,
+the model gets an error result saying what did not happen and why, and the turn
+continues. Examples are `Not sent: Builder has 256 unread messages (limit 256).
+...` and `Not started: you already have 4 active agents (limit 4).` When the
+journal fails for any other reason, the daemon looks up the receipt. If there
+is one, the call's result comes from it; if not, the result is `Not sent:
+<error>. Nothing was changed.` A call that a stopped turn never dispatched
+settles as `Not run: the turn was stopped before this call ran.` Two cases can
+still need reconciliation: a worktree child whose checkout exists but whose
+registration did not commit, and a `git_integrate` or `git_worktree` call whose
+Git command may have run.
+
 ### Terminal controls
 
 The terminal client displays the transcript, current model progress, run state,

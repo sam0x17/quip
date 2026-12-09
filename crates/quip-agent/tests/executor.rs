@@ -53,6 +53,8 @@ struct MemoryJournal {
     pause_before_start: AtomicBool,
     pause_before_completion: AtomicBool,
     expected_custom_prompt_before_tool: Mutex<Option<String>>,
+    /// Cancelled once the next tool start commits, before the tool is dispatched.
+    cancel_after_start: Mutex<Option<Cancellation>>,
 }
 
 impl Journal for MemoryJournal {
@@ -154,6 +156,11 @@ impl Journal for MemoryJournal {
                 )?;
             }
             let applied = store.execute_with_disposition(&request, 1_000)?;
+            if matches!(request.command, Command::StartTool { .. })
+                && let Some(cancellation) = self.cancel_after_start.lock().unwrap().take()
+            {
+                cancellation.cancel();
+            }
             if replay {
                 // Simulate an already committed start whose original receipt
                 // did not reach this executor. It grants no new launch authority.
@@ -409,6 +416,7 @@ impl Fixture {
             pause_before_start: AtomicBool::new(false),
             pause_before_completion: AtomicBool::new(false),
             expected_custom_prompt_before_tool: Mutex::new(None),
+            cancel_after_start: Mutex::new(None),
         });
         let executor = Executor {
             journal: journal.clone(),

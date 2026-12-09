@@ -5,7 +5,7 @@ mod workspace;
 
 use super::*;
 use quip_agent::executor::{
-    CoordinatedCall, CoordinatedFuture, CoordinatedResult, CoordinatedTools,
+    CoordinatedCall, CoordinatedFuture, CoordinatedResult, CoordinatedTools, NOT_RUN,
 };
 use quip_store::{AgentActor, AgentPolicy, Store, StoreError};
 use quip_tools::ToolResult;
@@ -119,6 +119,40 @@ impl Coordination {
         Ok(result.outcome)
     }
 
+    /// Apply a model's coordination command and report a known outcome. A
+    /// refused command changed nothing. After any other error the receipt,
+    /// written in the same transaction as the effect, says whether it applied.
+    async fn apply_known(
+        &self,
+        actor: AgentActor,
+        request: AgentRequest,
+        policy: AgentPolicy,
+        act: Act,
+    ) -> std::result::Result<AgentOutcome, ToolError> {
+        let (id, command) = (request.id, request.command.clone());
+        let error = match self.apply_with_policy(actor, request, policy).await {
+            Ok(outcome) => return Ok(outcome),
+            Err(error) if refusable(&error) => {
+                return Err(ToolError::Refused(refusal(act, &error)));
+            }
+            Err(error) => error,
+        };
+        match self
+            .journal
+            .call(move |store| store.replay_agent(id, &command, actor))
+            .await
+        {
+            Ok(Some(outcome)) => {
+                self.signal();
+                Ok(outcome)
+            }
+            Ok(None) => Err(ToolError::Refused(not_applied(act, &error))),
+            Err(lookup) => Err(ToolError::Uncertain(format!(
+                "{error}; checking whether it was applied also failed: {lookup}"
+            ))),
+        }
+    }
+
     async fn registered(&self, id: SessionId) -> quip_store::Result<Option<AgentRecord>> {
         self.journal
             .call(move |store| match store.get_agent(id) {
@@ -140,7 +174,7 @@ impl Coordination {
         let permissions = self
             .registered(operation.session_id)
             .await
-            .map_err(tool_error)?
+            .map_err(|error| refused(Act::Change, &error))?
             .map_or(ceiling, |agent| agent.permissions.intersect(ceiling));
         if !permissions.shell || permissions.files != AgentFileAccess::ReadWrite {
             return Err(ToolError::Refused(
@@ -163,10 +197,15 @@ impl Coordination {
     ) -> std::result::Result<AgentOutcome, ToolError> {
         let id = SessionId(operation.0);
         let _serial = tokio::select! {
-            _ = checkout.cancellation.cancelled() => return Err(ToolError::Cancelled),
+            _ = checkout.cancellation.cancelled() => return Err(ToolError::Refused(NOT_RUN.into())),
             lock = self.spawn_lock.lock() => lock,
         };
-        let current = self.registered(id).await.map_err(tool_error)?;
+        // Everything before the registration command only reads, so its
+        // failures are refusals: nothing has changed yet.
+        let current = self
+            .registered(id)
+            .await
+            .map_err(|error| refused(Act::Start, &error))?;
         let settings = self.settings();
         let workspace_choice = args.workspace.unwrap_or_else(|| {
             current
@@ -180,7 +219,7 @@ impl Coordination {
         let ceiling = self
             .registered(parent)
             .await
-            .map_err(tool_error)?
+            .map_err(|error| refused(Act::Start, &error))?
             .map_or(settings.permissions, |record| {
                 record.permissions.intersect(settings.permissions)
             });
@@ -199,7 +238,7 @@ impl Coordination {
                     .journal
                     .call(move |store| store.active_goal(parent))
                     .await
-                    .map_err(tool_error)?
+                    .map_err(|error| refused(Act::Start, &error))?
                     .map(|goal| goal.id),
             }
         } else {
@@ -228,13 +267,14 @@ impl Coordination {
             .journal
             .call(move |store| store.replay_agent(operation, &replay, actor))
             .await
-            .map_err(tool_error)?
+            .map_err(|error| refused(Act::Start, &error))?
         {
             return Ok(outcome);
         }
         if !limit.spawn || !limit.allows(permissions) {
             return Err(ToolError::Refused(
-                "child permissions exceed the parent or workspace policy".into(),
+                "Not started: the child's permissions exceed yours or its workspace's. Nothing was changed."
+                    .into(),
             ));
         }
         let check = spec.clone();
@@ -243,10 +283,10 @@ impl Coordination {
         self.journal
             .call(move |store| store.preflight_agent_spawn(actor, &preflight_policy, &check))
             .await
-            .map_err(|error| ToolError::Refused(error.to_string()))?;
+            .map_err(|error| refused(Act::Start, &error))?;
         if workspace_choice == AgentWorkspaceChoice::Worktree {
             if !ceiling.shell || ceiling.files != AgentFileAccess::ReadWrite {
-                return Err(ToolError::Refused("Git worktree creation requires write and process access in the parent checkout".into()));
+                return Err(ToolError::Refused("Not started: a Git worktree needs write and process access in the parent checkout. Nothing was changed.".into()));
             }
             spec.workspace = self
                 .workspaces
@@ -263,24 +303,21 @@ impl Coordination {
                 )
                 .await?;
         }
-        self.apply_with_policy(
-            actor,
-            AgentRequest {
-                id: operation,
-                command: AgentCommand::Spawn(Box::new(spec)),
-            },
-            policy,
-        )
-        .await
-        .map_err(|error| {
-            if workspace_choice == AgentWorkspaceChoice::Worktree {
+        let request = AgentRequest {
+            id: operation,
+            command: AgentCommand::Spawn(Box::new(spec)),
+        };
+        if workspace_choice != AgentWorkspaceChoice::Worktree {
+            return self.apply_known(actor, request, policy, Act::Start).await;
+        }
+        // The checkout exists on disk whether or not registration commits.
+        self.apply_with_policy(actor, request, policy)
+            .await
+            .map_err(|error| {
                 ToolError::Uncertain(format!(
                     "checkout prepared but agent registration did not commit: {error}"
                 ))
-            } else {
-                tool_error(error)
-            }
-        })
+            })
     }
 
     async fn send(
@@ -290,20 +327,23 @@ impl Coordination {
         from: SessionId,
         args: AgentSendArgs,
     ) -> quip_store::Result<AgentOutcome> {
-        self.apply(
+        self.apply(actor, mail_request(operation, from, args)).await
+    }
+
+    /// A model's message, with its outcome known: sent, or refused unchanged.
+    async fn send_known(
+        &self,
+        actor: AgentActor,
+        operation: CommandId,
+        from: SessionId,
+        args: AgentSendArgs,
+    ) -> std::result::Result<AgentOutcome, ToolError> {
+        let policy = self.policy(self.settings());
+        self.apply_known(
             actor,
-            AgentRequest {
-                id: operation,
-                command: AgentCommand::SendMail(Box::new(AgentMail {
-                    id: MailId(operation.0),
-                    from,
-                    to: args.recipient,
-                    reply_to: args.reply_to,
-                    kind: args.kind,
-                    body: args.body,
-                    attachments: args.attachments,
-                })),
-            },
+            mail_request(operation, from, args),
+            policy,
+            Act::Send,
         )
         .await
     }
@@ -323,22 +363,46 @@ impl Coordination {
             .await?;
         self.apply(
             actor,
-            AgentRequest {
-                id: operation,
-                command: AgentCommand::Update {
-                    id,
-                    expected_revision,
-                    state,
-                    reason: match state {
-                        AgentState::Paused => Some("requested pause".into()),
-                        AgentState::Cancelled => Some("requested cancellation".into()),
-                        _ => None,
-                    },
-                    result: None,
-                },
-            },
+            change_request(operation, id, expected_revision, state),
         )
         .await
+    }
+}
+
+fn mail_request(operation: CommandId, from: SessionId, args: AgentSendArgs) -> AgentRequest {
+    AgentRequest {
+        id: operation,
+        command: AgentCommand::SendMail(Box::new(AgentMail {
+            id: MailId(operation.0),
+            from,
+            to: args.recipient,
+            reply_to: args.reply_to,
+            kind: args.kind,
+            body: args.body,
+            attachments: args.attachments,
+        })),
+    }
+}
+
+fn change_request(
+    operation: CommandId,
+    id: AgentId,
+    expected_revision: Revision,
+    state: AgentState,
+) -> AgentRequest {
+    AgentRequest {
+        id: operation,
+        command: AgentCommand::Update {
+            id,
+            expected_revision,
+            state,
+            reason: match state {
+                AgentState::Paused => Some("requested pause".into()),
+                AgentState::Cancelled => Some("requested cancellation".into()),
+                _ => None,
+            },
+            result: None,
+        },
     }
 }
 
@@ -366,7 +430,7 @@ impl CoordinatedTools for ModelCoordination {
         let cancellation = cancellation.clone();
         Box::pin(async move {
             if cancellation.is_cancelled() {
-                return Err(ToolError::Cancelled);
+                return Err(ToolError::Refused(NOT_RUN.into()));
             }
             let coordination = &self.coordination;
             let session = self.session;
@@ -391,9 +455,8 @@ impl CoordinatedTools for ModelCoordination {
                 }
                 CoordinatedCall::Send(args) => {
                     let outcome = coordination
-                        .send(actor, operation, session, args)
-                        .await
-                        .map_err(tool_error)?;
+                        .send_known(actor, operation, session, args)
+                        .await?;
                     let AgentCommandResult::Mail(mail) = outcome.result else {
                         return Err(ToolError::Uncertain(
                             "unexpected coordinated mail receipt".into(),
@@ -403,7 +466,7 @@ impl CoordinatedTools for ModelCoordination {
                 }
                 CoordinatedCall::FollowUp(args) => {
                     let outcome = coordination
-                        .send(
+                        .send_known(
                             actor,
                             operation,
                             session,
@@ -415,8 +478,7 @@ impl CoordinatedTools for ModelCoordination {
                                 attachments: Vec::new(),
                             },
                         )
-                        .await
-                        .map_err(tool_error)?;
+                        .await?;
                     let AgentCommandResult::Mail(mail) = outcome.result else {
                         return Err(ToolError::Uncertain(
                             "unexpected coordinated follow-up receipt".into(),
@@ -435,7 +497,7 @@ impl CoordinatedTools for ModelCoordination {
                             )
                         })
                         .await
-                        .map_err(tool_error)?;
+                        .map_err(|error| refused(Act::Read, &error))?;
                     let summaries = records.iter().map(|child| serde_json::json!({
                         "id": child.id, "state": child.state, "objective": child.objective.chars().take(512).collect::<String>(),
                         "workspace": child.workspace,
@@ -447,7 +509,7 @@ impl CoordinatedTools for ModelCoordination {
                         .journal
                         .call(move |store| direct_child(store, session, args.agent_id))
                         .await
-                        .map_err(tool_error)?;
+                        .map_err(|error| refused(Act::Read, &error))?;
                     output(&(result.id, result.state, result.reason, result.result))?
                 }
                 CoordinatedCall::Interrupt(args) => {
@@ -455,18 +517,16 @@ impl CoordinatedTools for ModelCoordination {
                         .journal
                         .call(move |store| direct_child(store, session, args.agent_id))
                         .await
-                        .map_err(tool_error)?;
+                        .map_err(|error| refused(Act::Pause, &error))?;
+                    let policy = coordination.policy(coordination.settings());
                     let outcome = coordination
-                        .change_child(
+                        .apply_known(
                             actor,
-                            session,
-                            operation,
-                            child.id,
-                            child.revision,
-                            AgentState::Paused,
+                            change_request(operation, child.id, child.revision, AgentState::Paused),
+                            policy,
+                            Act::Pause,
                         )
-                        .await
-                        .map_err(tool_error)?;
+                        .await?;
                     output(&outcome)?
                 }
                 CoordinatedCall::Workspace(child, change) => {
@@ -485,13 +545,33 @@ impl CoordinatedTools for ModelCoordination {
                         .await?
                 }
                 CoordinatedCall::Wait(wait) => {
-                    let waiting = coordination
+                    let registered = coordination
                         .journal
                         .call(move |store| {
                             store.register_agent_wait(lease, invocation, &wait, crate::now_ms())
                         })
-                        .await
-                        .map_err(tool_error)?;
+                        .await;
+                    let waiting = match registered {
+                        Ok(waiting) => waiting,
+                        Err(error) if refusable(&error) => {
+                            return Err(ToolError::Refused(refusal(Act::Wait, &error)));
+                        }
+                        Err(error) => match coordination
+                            .journal
+                            .call(move |store| store.registered_agent_wait(lease, invocation))
+                            .await
+                        {
+                            Ok(Some(waiting)) => waiting,
+                            Ok(None) => {
+                                return Err(ToolError::Refused(not_applied(Act::Wait, &error)));
+                            }
+                            Err(lookup) => {
+                                return Err(ToolError::Uncertain(format!(
+                                    "{error}; checking whether the wait was registered also failed: {lookup}"
+                                )));
+                            }
+                        },
+                    };
                     coordination.signal();
                     return Ok(CoordinatedResult {
                         result: output(
@@ -516,9 +596,9 @@ pub(super) fn direct_child(
 ) -> quip_store::Result<AgentRecord> {
     let record = store.get_agent(id)?;
     if record.parent_id != parent {
-        return Err(StoreError::Invalid(
-            "coordination control requires a direct child".into(),
-        ));
+        return Err(StoreError::Invalid(format!(
+            "agent {id} is not your direct child; you can only control agents you started"
+        )));
     }
     Ok(record)
 }
@@ -531,14 +611,76 @@ fn output(value: &impl Serialize) -> std::result::Result<ToolResult, ToolError> 
     Ok(result)
 }
 
-fn tool_error(error: StoreError) -> ToolError {
-    match error {
-        StoreError::Invalid(_)
-        | StoreError::NotFound { .. }
-        | StoreError::Conflict(_)
-        | StoreError::Busy(_) => ToolError::Invalid(error.to_string()),
-        _ => ToolError::Uncertain(error.to_string()),
+/// What a refused coordination call did not do, for its result text.
+#[derive(Clone, Copy)]
+enum Act {
+    Send,
+    Start,
+    Wait,
+    Pause,
+    Read,
+    Change,
+}
+
+impl Act {
+    const fn verb(self) -> &'static str {
+        match self {
+            Self::Send => "Not sent",
+            Self::Start => "Not started",
+            Self::Wait => "Not waiting",
+            Self::Pause => "Not paused",
+            Self::Read => "Not read",
+            Self::Change => "Not changed",
+        }
     }
+}
+
+/// The store rejected a command before changing anything.
+fn refusable(error: &StoreError) -> bool {
+    matches!(
+        error,
+        StoreError::Invalid(_)
+            | StoreError::NotFound { .. }
+            | StoreError::Conflict(_)
+            | StoreError::Busy(_)
+    )
+}
+
+/// The model reads the store's own refusal when it already says what did not
+/// happen; any other refusal is framed by what the call would have done.
+fn refusal(act: Act, error: &StoreError) -> String {
+    let detail = match error {
+        StoreError::Invalid(detail) | StoreError::Conflict(detail) | StoreError::Busy(detail) => {
+            detail.clone()
+        }
+        _ => error.to_string(),
+    };
+    if detail.starts_with("Not ") {
+        return detail;
+    }
+    format!(
+        "{}: {}. Nothing was changed.",
+        act.verb(),
+        detail.trim_end_matches('.')
+    )
+}
+
+fn not_applied(act: Act, error: &StoreError) -> String {
+    format!(
+        "{}: {}. Nothing was changed.",
+        act.verb(),
+        error.to_string().trim_end_matches('.')
+    )
+}
+
+/// Reads before a coordination command change nothing, so any failure is a
+/// refusal the model can act on.
+fn refused(act: Act, error: &StoreError) -> ToolError {
+    ToolError::Refused(if refusable(error) {
+        refusal(act, error)
+    } else {
+        not_applied(act, error)
+    })
 }
 
 impl Supervisor {

@@ -1,8 +1,9 @@
 use super::*;
 use quip_agent::executor::{
-    CoordinatedCall, CoordinatedFuture, CoordinatedResult, CoordinatedTools,
+    CoordinatedCall, CoordinatedFuture, CoordinatedResult, CoordinatedTools, NOT_RUN,
 };
-use quip_tools::ToolResult;
+use quip_tools::{ToolError, ToolResult};
+use std::collections::VecDeque;
 
 struct RecordingWait {
     lease: RunLease,
@@ -211,4 +212,156 @@ async fn narrowing_permissions_hides_existing_tool_schemas_and_refuses_stale_cal
     assert!(tools.iter().all(|tool| {
         tool.state == ToolState::Settled && tool.outcome.as_ref().unwrap().is_error
     }));
+}
+
+/// Fails each coordination call with the next scripted error.
+struct Refusing {
+    errors: Mutex<VecDeque<ToolError>>,
+    calls: Mutex<usize>,
+}
+
+impl Refusing {
+    fn new(errors: impl IntoIterator<Item = ToolError>) -> Arc<Self> {
+        Arc::new(Self {
+            errors: Mutex::new(errors.into_iter().collect()),
+            calls: Mutex::new(0),
+        })
+    }
+}
+
+impl CoordinatedTools for Refusing {
+    fn call<'a>(
+        &'a self,
+        _: RunLease,
+        _: ToolInvocationId,
+        _: CoordinatedCall,
+        _: &'a Cancellation,
+    ) -> CoordinatedFuture<'a> {
+        Box::pin(async move {
+            *self.calls.lock().unwrap() += 1;
+            Err(self
+                .errors
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("no further coordination call was expected"))
+        })
+    }
+}
+
+fn known_errors(fixture: &Fixture) -> Vec<String> {
+    fixture
+        .tools()
+        .into_iter()
+        .map(|tool| {
+            assert_eq!(tool.state, ToolState::Settled, "{}", tool.name);
+            let outcome = tool.outcome.unwrap();
+            assert!(outcome.is_error, "{}", tool.name);
+            assert_ne!(outcome.structured_content["outcome_unknown"], true);
+            assert_ne!(outcome.structured_content["agent_wait_registered"], true);
+            match &outcome.content[..] {
+                [ContentBlock::Text { text }] => text.clone(),
+                other => panic!("unexpected tool result content {other:?}"),
+            }
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn refused_send_is_a_tool_result_and_the_turn_continues() {
+    let parent = AgentId::new();
+    let send = json!({"recipient": parent, "kind": "update", "body": "Progress."});
+    let full = "Not sent: your parent has 256 unread messages (limit 256). They are delivered at its next turn. Send again after it reads them.";
+    let server = FakeServer::start(vec![
+        tool_reply("full", "agent_send", send.clone()),
+        tool_reply("broken", "agent_send", send),
+        answer("I will report in my final message instead."),
+    ])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let coordinator = Refusing::new([
+        ToolError::Refused(full.into()),
+        // Any other non-uncertain coordination error is also a known result.
+        ToolError::Invalid("attachment is unreadable".into()),
+    ]);
+    fixture.executor.coordinated = Some(coordinator.clone());
+    assert_eq!(
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new())
+            .await
+            .unwrap(),
+        TurnOutcome::Completed,
+    );
+    assert_eq!(*coordinator.calls.lock().unwrap(), 2);
+    assert_eq!(fixture.saved_run().state, RunState::Completed);
+    let texts = known_errors(&fixture);
+    assert_eq!(
+        texts,
+        [full, "invalid tool input: attachment is unreadable"]
+    );
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 3);
+    assert!(requests[1]["messages"].to_string().contains(full));
+    assert!(
+        requests[2]["messages"]
+            .to_string()
+            .contains("attachment is unreadable")
+    );
+}
+
+#[tokio::test]
+async fn refused_wait_is_a_tool_result_and_the_turn_continues() {
+    let child = AgentId::new();
+    let refusal = "Not waiting: answer question 91c2ab34 from Builder first.";
+    let server = FakeServer::start(vec![
+        tool_reply(
+            "wait",
+            "agent_wait",
+            json!({"kind": "child", "agent_id": child}),
+        ),
+        answer("Answering Builder first."),
+    ])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    fixture.executor.coordinated = Some(Refusing::new([ToolError::Refused(refusal.into())]));
+    assert_eq!(
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new())
+            .await
+            .unwrap(),
+        TurnOutcome::Completed,
+    );
+    assert_eq!(fixture.saved_run().state, RunState::Completed);
+    assert_eq!(known_errors(&fixture), [refusal]);
+    // A refused wait does not end the turn: the model sees the refusal.
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1]["messages"].to_string().contains(refusal));
+}
+
+#[tokio::test]
+async fn coordination_call_cancelled_before_dispatch_is_not_unknown() {
+    let server = FakeServer::start(vec![tool_reply(
+        "send",
+        "agent_send",
+        json!({"recipient": AgentId::new(), "kind": "update", "body": "Progress."}),
+    )])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let coordinator = Refusing::new([]);
+    fixture.executor.coordinated = Some(coordinator.clone());
+    let cancellation = Cancellation::new();
+    *fixture.journal.cancel_after_start.lock().unwrap() = Some(cancellation.clone());
+    let outcome = fixture
+        .executor
+        .execute(fixture.run.lease(), cancellation)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, TurnOutcome::Paused { .. }), "{outcome:?}");
+    assert_eq!(fixture.saved_run().state, RunState::Paused);
+    assert_eq!(*coordinator.calls.lock().unwrap(), 0);
+    assert_eq!(known_errors(&fixture), [NOT_RUN]);
+    assert_eq!(server.finish().await.len(), 1);
 }

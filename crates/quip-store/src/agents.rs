@@ -349,9 +349,11 @@ fn check_spawn(
         }
     };
     if depth > policy.max_depth.get() {
-        return Err(StoreError::Busy(
-            "the configured agent depth limit was reached".into(),
-        ));
+        return Err(StoreError::Busy(format!(
+            "Not started: agents at depth {} cannot start children (depth limit {}).",
+            depth - 1,
+            policy.max_depth.get()
+        )));
     }
     if !inherited.spawn
         || !policy.root_permissions.spawn
@@ -384,9 +386,10 @@ fn check_spawn(
             |row| row.get(0),
         )?;
         if siblings >= policy.max_fan_out.get() {
-            return Err(StoreError::Busy(
-                "the parent's active agent limit was reached".into(),
-            ));
+            return Err(StoreError::Busy(format!(
+                "Not started: {}.",
+                active_agents(siblings, policy.max_fan_out.get())
+            )));
         }
     }
     if session_exists(tx, spec.id)? {
@@ -771,6 +774,40 @@ fn validate_text(value: &str, max: usize, field: &str) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// The name a refusal gives a session: its chat name, or its ID when unnamed.
+fn session_label(c: &Connection, id: SessionId) -> Result<String> {
+    let name: Option<String> = c
+        .query_row(
+            "SELECT json_extract(record, '$.name') FROM sessions WHERE id = ?1",
+            [id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(name
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| id.to_string()))
+}
+
+/// How `viewer` sees `peer` in a refusal: its own parent is "your parent".
+fn peer_label(c: &Connection, viewer: SessionId, peer: SessionId) -> Result<String> {
+    if find_agent(c, viewer)?.is_some_and(|agent| agent.parent_id == peer) {
+        return Ok("your parent".into());
+    }
+    session_label(c, peer)
+}
+
+/// The leading characters of an ID, for prose that also names it in full or
+/// that echoes an ID the reader supplied.
+fn short_id(id: impl std::fmt::Display) -> String {
+    id.to_string().chars().take(8).collect()
+}
+
+fn active_agents(active: u16, limit: u16) -> String {
+    let plural = if active == 1 { "" } else { "s" };
+    format!("you already have {active} active agent{plural} (limit {limit})")
 }
 
 fn missing_agent(id: AgentId) -> StoreError {

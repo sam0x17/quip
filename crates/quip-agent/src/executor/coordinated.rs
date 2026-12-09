@@ -72,6 +72,10 @@ struct WorkspaceTarget {
 
 const WAIT_MARKER: &str = "agent_wait_registered";
 
+/// The result of a coordination call that a stopped turn never dispatched.
+/// Nothing ran, so the call is a known refusal rather than an unknown effect.
+pub const NOT_RUN: &str = "Not run: the turn was stopped before this call ran.";
+
 /// Schemas a persistent chat's coordinated-agent tools add to every request.
 pub fn coordinated_tool_definitions() -> Vec<ToolDefinition> {
     ModelTool::ALL
@@ -108,6 +112,12 @@ impl ModelTool {
 
     pub(super) fn named(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|tool| tool.name() == name)
+    }
+
+    /// Agent coordination commits in one journal transaction, so its outcome
+    /// is always known. Git workspace changes run Git and can stay uncertain.
+    pub(super) const fn coordination(self) -> bool {
+        !matches!(self, Self::GitIntegrate | Self::GitCleanup)
     }
 
     const fn name(self) -> &'static str {
@@ -362,9 +372,7 @@ impl Executor {
             ));
         };
         if cancellation.is_cancelled() {
-            return Ok(refusal(
-                "The turn was cancelled before coordinated dispatch.",
-            ));
+            return Ok(refusal(NOT_RUN));
         }
         let CoordinatedResult {
             mut result,

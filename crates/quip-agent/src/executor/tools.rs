@@ -195,6 +195,11 @@ impl Executor {
                     .and_then(serde_json::Value::as_bool)
                     == Some(true) =>
             {
+                debug_assert!(
+                    !ModelTool::named(&tool.name).is_some_and(ModelTool::coordination),
+                    "coordination tool {} reported an unknown outcome",
+                    tool.name
+                );
                 self.persist_uncertain(lease, branch, &tool, &result)
                     .await?;
                 return self
@@ -204,10 +209,24 @@ impl Executor {
             }
             Ok(result) => bridge::tool_outcome(result),
             Err(ToolError::Refused(reason)) => bridge::tool_outcome(refusal(reason)),
+            // Coordination calls journal their effect atomically and report
+            // anything uncertain explicitly, so every other error is a result.
+            Err(error)
+                if ModelTool::named(&tool.name).is_some()
+                    && !matches!(error, ToolError::Uncertain(_)) =>
+            {
+                bridge::tool_outcome(refusal(error.to_string()))
+            }
             Err(error)
                 if matches!(error, ToolError::Uncertain(_))
                     || tool.effect != EffectKind::ReadOnly =>
             {
+                debug_assert!(
+                    ModelTool::named(&tool.name).is_none()
+                        || matches!(error, ToolError::Uncertain(_)),
+                    "coordination tool {} reached the unknown-outcome branch",
+                    tool.name
+                );
                 return self
                     .uncertain(lease, tool.id, error.to_string())
                     .await

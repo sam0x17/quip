@@ -31,6 +31,23 @@ impl Store {
         Ok(waiting)
     }
 
+    /// Whether this `agent_wait` call committed a registration and, if so,
+    /// whether it still holds the turn. `None` means the call changed nothing.
+    pub fn registered_agent_wait(
+        &self,
+        lease: RunLease,
+        invocation: ToolInvocationId,
+    ) -> Result<Option<bool>> {
+        let session_id = run(&self.connection, lease.run_id)?.session_id;
+        let Some(wait) = last_registration(&self.connection, session_id)? else {
+            return Ok(None);
+        };
+        if wait.lease != lease || wait.invocation != invocation {
+            return Ok(None);
+        }
+        Ok(Some(!wait.retired && !resolved(&self.connection, &wait)?))
+    }
+
     pub fn agent_wait(&self, session_id: SessionId) -> Result<Option<AgentWait>> {
         condition(&self.connection, session_id)
     }

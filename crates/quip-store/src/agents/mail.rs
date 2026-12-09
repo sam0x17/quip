@@ -118,22 +118,33 @@ pub(super) fn send(
         }
         return Ok(saved);
     }
+    let recipient = find_agent(c, mail.to)?;
+    let deleted = session(c, mail.to)?.archived;
+    if deleted || recipient.as_ref().map(|agent| agent.state) == Some(AgentState::Cancelled) {
+        return Err(StoreError::Conflict(format!(
+            "Not sent: {} was {} and cannot receive mail. Use agent_spawn for new work.",
+            session_label(c, mail.to)?,
+            if deleted { "deleted" } else { "cancelled" }
+        )));
+    }
     let child_to_parent = find_agent(c, mail.from)?.is_some_and(|agent| agent.parent_id == mail.to);
-    let parent_to_child = find_agent(c, mail.to)?.is_some_and(|agent| agent.parent_id == mail.from);
+    let parent_to_child = recipient.is_some_and(|agent| agent.parent_id == mail.from);
     if !child_to_parent && !parent_to_child {
-        return Err(StoreError::Invalid(
-            "coordinated mail requires a direct parent and child".into(),
-        ));
+        return Err(StoreError::Invalid(format!(
+            "Not sent: {} is not your parent or direct child. Mail goes one level at a time.",
+            session_label(c, mail.to)?
+        )));
     }
     match mail.kind {
         MailKind::Result if !child_to_parent || origin != AgentMailOrigin::Agent => {
             return Err(StoreError::Invalid(
-                "only a child executor can send its result".into(),
+                "Not sent: only a child's own turn can send its result, and only to its parent."
+                    .into(),
             ));
         }
         MailKind::Redirect if !parent_to_child => {
             return Err(StoreError::Invalid(
-                "only a parent can redirect a child".into(),
+                "Not sent: only a parent can redirect its child.".into(),
             ));
         }
         _ => {}
@@ -151,10 +162,13 @@ pub(super) fn send(
     validate_attachments(blobs, &mail.attachments)?;
     let correlation_id = correlation(c, mail)?;
     let cursor = mailbox(c, mail.to)?;
-    if cursor.accepted.saturating_sub(cursor.consumed) >= u64::from(policy.max_pending_mail.get()) {
-        return Err(StoreError::Busy(
-            "recipient's unconsumed agent mailbox is full".into(),
-        ));
+    let unread = cursor.accepted.saturating_sub(cursor.consumed);
+    let limit = policy.max_pending_mail.get();
+    if unread >= u64::from(limit) {
+        return Err(StoreError::Busy(format!(
+            "Not sent: {} has {unread} unread messages (limit {limit}). They are delivered at its next turn. Send again after it reads them.",
+            peer_label(c, mail.from, mail.to)?
+        )));
     }
     let first_event = increment(last_sequence(c)?)?;
     if parent_to_child && mail.kind == MailKind::Redirect {
@@ -191,18 +205,20 @@ fn follow_up(
     let mut child = find_agent(c, child_id)?.ok_or_else(|| missing_agent(child_id))?;
     match child.state {
         AgentState::Cancelled => {
-            return Err(StoreError::Conflict(
-                "a cancelled assignment cannot be redirected".into(),
-            ));
+            return Err(StoreError::Conflict(format!(
+                "Not sent: {} was cancelled and cannot receive a new objective. Use agent_spawn for new work.",
+                session_label(c, child_id)?
+            )));
         }
         AgentState::Complete | AgentState::Failed => {}
         _ => return Ok(()),
     }
     require_agent_parent(c, &child)?;
     if commands::session_has_unknown(c, child_id)? || commands::live_run(c, child_id)?.is_some() {
-        return Err(StoreError::Conflict(
-            "resolve the child's previous run before following up".into(),
-        ));
+        return Err(StoreError::Conflict(format!(
+            "Not sent: {}'s previous run must be resolved before it can be reopened.",
+            session_label(c, child_id)?
+        )));
     }
     let active: u16 = c.query_row(
         "SELECT count(*) FROM agents WHERE parent_id = ?1
@@ -211,9 +227,11 @@ fn follow_up(
         |row| row.get(0),
     )?;
     if active >= policy.max_fan_out.get() {
-        return Err(StoreError::Busy(
-            "the parent's active agent limit was reached".into(),
-        ));
+        return Err(StoreError::Busy(format!(
+            "Not sent: reopening {} needs a free agent slot, and {}.",
+            session_label(c, child_id)?,
+            active_agents(active, policy.max_fan_out.get())
+        )));
     }
     child.state = AgentState::Pending;
     child.reason = None;
@@ -224,29 +242,90 @@ fn follow_up(
 fn correlation(c: &Connection, mail: &AgentMail) -> Result<MailId> {
     let Some(reply_to) = mail.reply_to else {
         if mail.kind == MailKind::Answer {
-            return Err(StoreError::Invalid(
-                "an answer requires a question to reply to".into(),
-            ));
+            return Err(StoreError::Invalid(format!(
+                "Not sent: an answer needs reply_to set to the question it answers. {}",
+                open_question_list(c, mail.to, mail.from)?
+            )));
         }
         return Ok(mail.id);
     };
-    let source = lookup(c, reply_to)?.ok_or_else(|| StoreError::NotFound {
-        kind: "coordinated mail reply target",
-        id: reply_to.to_string(),
-    })?;
+    let Some(source) = lookup(c, reply_to)? else {
+        return Err(bad_reply(c, mail, reply_to)?);
+    };
     let reply = source.envelope.item.mail;
     let reversed = reply.from == mail.to && reply.to == mail.from;
     if mail.kind == MailKind::Answer && (!reversed || reply.kind != MailKind::Question) {
-        return Err(StoreError::Invalid(
-            "an answer must reply to the other agent's question".into(),
-        ));
+        return Err(bad_reply(c, mail, reply_to)?);
     }
     if !reversed && (reply.from != mail.from || reply.to != mail.to) {
-        return Err(StoreError::Invalid(
-            "a reply cannot change the correlation participants".into(),
-        ));
+        return Err(bad_reply(c, mail, reply_to)?);
     }
     Ok(source.envelope.context.correlation_id)
+}
+
+/// A reply must name a message on the same edge; an answer must name the
+/// other side's question. The refusal lists what the sender can answer.
+fn bad_reply(c: &Connection, mail: &AgentMail, reply_to: MailId) -> Result<StoreError> {
+    let peer = peer_label(c, mail.from, mail.to)?;
+    Ok(StoreError::Invalid(if mail.kind == MailKind::Answer {
+        format!(
+            "Not sent: {} is not an open question from {peer} to you. {}",
+            short_id(reply_to),
+            open_question_list(c, mail.to, mail.from)?
+        )
+    } else {
+        format!(
+            "Not sent: {} is not a message between you and {peer}. A reply goes to the other participant of the message it names.",
+            short_id(reply_to)
+        )
+    }))
+}
+
+fn open_question_list(c: &Connection, asker: SessionId, owner: SessionId) -> Result<String> {
+    let open = open_questions(c, asker, Some(owner), false, 8)?;
+    Ok(if open.is_empty() {
+        "Open questions: none.".into()
+    } else {
+        let ids = open.iter().map(MailId::to_string).collect::<Vec<_>>();
+        format!("Open questions: {}.", ids.join(", "))
+    })
+}
+
+/// Questions `asker` sent that have no answer and whose recipient can still
+/// answer: its chat is not deleted and it is not a finished or cancelled agent.
+/// With `agent_only`, a question the user sent while acting as `asker` is not
+/// the asker's own.
+pub(super) fn open_questions(
+    c: &Connection,
+    asker: SessionId,
+    owner: Option<SessionId>,
+    agent_only: bool,
+    limit: u32,
+) -> Result<Vec<MailId>> {
+    if !schema_available(c)? {
+        return Ok(Vec::new());
+    }
+    page_records(
+        c,
+        "SELECT json_quote(q.id) FROM mail q
+             JOIN agent_mail a ON a.id = q.id
+             JOIN sessions s ON s.id = q.recipient
+         WHERE q.sender = ?1 AND (?2 IS NULL OR q.recipient = ?2)
+           AND json_extract(q.record, '$.mail.kind') = 'question'
+           AND (?3 = 0 OR json_extract(a.record, '$.origin') = 'agent')
+           AND s.archived = 0
+           AND NOT EXISTS(SELECT 1 FROM agents r WHERE r.id = q.recipient
+                          AND r.state IN ('complete','failed','cancelled'))
+           AND NOT EXISTS(SELECT 1 FROM mail answer WHERE answer.reply_to = q.id
+                          AND json_extract(answer.record, '$.mail.kind') = 'answer')
+         ORDER BY a.first_event LIMIT ?4",
+        params![
+            asker.to_string(),
+            owner.map(|id| id.to_string()),
+            agent_only,
+            limit
+        ],
+    )
 }
 
 fn validate_attachments(blobs: &BlobStore, attachments: &[BlobRef]) -> Result<()> {

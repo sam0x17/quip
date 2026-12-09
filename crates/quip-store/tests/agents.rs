@@ -1540,3 +1540,74 @@ fn deleting_the_root_cancels_unfinished_agents_and_their_dormant_turns() {
             .is_none()
     );
 }
+
+#[test]
+fn mailbox_limit_is_busy() {
+    let mut fixture = Fixture::new();
+    fixture.policy.max_pending_mail = NonZeroU16::new(2).unwrap();
+    let root = fixture.root;
+    let child = fixture.spawn(root);
+    for body in ["First note.", "Second note."] {
+        let note = send(root, child.id, MailKind::Update, None, body);
+        accepted(fixture.operation(AgentActor::User, &note).unwrap());
+    }
+    let full = send(root, child.id, MailKind::Update, None, "Third note.");
+    let error = fixture.operation(AgentActor::User, &full).unwrap_err();
+    assert!(
+        matches!(&error, StoreError::Busy(text) if text == "Not sent: Research child has 2 unread messages (limit 2). They are delivered at its next turn. Send again after it reads them."),
+        "{error:?}"
+    );
+    // A refusal journals nothing, so the receipt lookup finds no effect.
+    assert_eq!(
+        fixture
+            .store
+            .replay_agent(full.id, &full.command, AgentActor::User)
+            .unwrap(),
+        None
+    );
+    assert_eq!(fixture.store.mailbox_cursor(child.id).unwrap().accepted, 2);
+
+    // A child is told about its own parent by role, not by chat name.
+    let lease = fixture.run_agent(&child);
+    let actor = AgentActor::Session {
+        id: child.id,
+        lease,
+    };
+    for body in ["Progress one.", "Progress two."] {
+        accepted(
+            fixture
+                .operation(actor, &send(child.id, root, MailKind::Update, None, body))
+                .unwrap(),
+        );
+    }
+    let error = fixture
+        .operation(
+            actor,
+            &send(child.id, root, MailKind::Update, None, "Progress three."),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&error, StoreError::Busy(text) if text.starts_with("Not sent: your parent has 2 unread messages (limit 2).")),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn mail_to_a_cancelled_agent_is_refused_with_text() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let child = fixture.spawn(root);
+    fixture
+        .operation(AgentActor::User, &change(&child, AgentState::Cancelled))
+        .unwrap();
+    let error = fixture
+        .operation(
+            AgentActor::User,
+            &send(root, child.id, MailKind::Update, None, "Are you there?"),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&error, StoreError::Conflict(text) if text == "Not sent: Research child was cancelled and cannot receive mail. Use agent_spawn for new work."),
+        "{error:?}"
+    );
+}

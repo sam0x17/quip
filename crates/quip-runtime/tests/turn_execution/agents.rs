@@ -569,7 +569,10 @@ async fn live_spawn_limits_and_workspace_preserve_a_childs_permission_ceiling() 
     let (mut call, first) = request(&provider).await;
     assert_research_tools(&first);
     let run = active_run(&mut client, child.id).await;
-    for (session, reason) in [(parent.id, "active agent limit"), (child.id, "depth limit")] {
+    for (session, reason) in [
+        (parent.id, "you already have 1 active agent (limit 1)"),
+        (child.id, "depth limit 1"),
+    ] {
         let error = client
             .request(ClientAction::AgentCommand(Box::new(spawn(session))))
             .await
@@ -823,6 +826,136 @@ async fn cancelling_a_running_child_cancels_its_queued_descendant_before_restart
         timeout(Duration::from_millis(80), listener.accept())
             .await
             .is_err()
+    );
+    daemon.stop().await;
+}
+
+/// The text of the run's latest tool call, settled as a known refusal.
+async fn known_refusal(client: &mut Client, run: RunId) -> String {
+    let tools = invocations(client, run).await;
+    let tool = tools.last().unwrap();
+    assert_eq!(tool.state, ToolState::Settled, "{tool:?}");
+    let outcome = tool.outcome.as_ref().unwrap();
+    assert!(outcome.is_error, "{outcome:?}");
+    assert_ne!(outcome.structured_content["outcome_unknown"], true);
+    let [ContentBlock::Text { text }] = &outcome.content[..] else {
+        panic!("expected one text block: {outcome:?}");
+    };
+    text.clone()
+}
+
+fn single_slot_config(endpoint: &str) -> ExecutionConfig {
+    let mut config = ExecutionConfig::qwen(
+        endpoint,
+        "fixture-qwen",
+        std::env::current_exe().unwrap(),
+        65_536,
+        4096,
+    )
+    .unwrap();
+    config.max_active_runs = 1;
+    config
+}
+
+#[tokio::test]
+async fn full_mailbox_refusal_reaches_the_model_as_text() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let parent = fixture.session(&mut client).await;
+    ask(
+        &mut client,
+        ClientAction::StartTurn(Box::new(prompt(&parent, 0))),
+    )
+    .await;
+    let (mut call, _) = request(&listener).await;
+    let run = active_run(&mut client, parent.id).await;
+    reply(
+        &mut call,
+        &tool(
+            "spawn",
+            "agent_spawn",
+            json!({"objective": "Find the fixture value", "workspace": "research"}),
+        ),
+    )
+    .await;
+    // The parent's next request is held while the user fills the child's
+    // mailbox; one active run keeps the child from reading it meanwhile.
+    let (mut call, _) = request(&listener).await;
+    let child = list(&mut client, parent.id).await.pop().unwrap();
+    for index in 0..256 {
+        control(
+            &mut client,
+            &AgentControlRequest {
+                id: CommandId::new(),
+                session_id: parent.id,
+                command: AgentUserCommand::Send(Box::new(AgentSendArgs {
+                    recipient: child.id,
+                    kind: MailKind::Update,
+                    body: format!("Context note {index}."),
+                    reply_to: None,
+                    attachments: Vec::new(),
+                })),
+            },
+        )
+        .await;
+    }
+    reply(
+        &mut call,
+        &tool(
+            "full",
+            "agent_send",
+            json!({"recipient": child.id, "kind": "update", "body": "One more note."}),
+        ),
+    )
+    .await;
+    let (mut call, body) = request(&listener).await;
+    let refusal = known_refusal(&mut client, run.id).await;
+    assert_eq!(
+        refusal,
+        "Not sent: Agent has 256 unread messages (limit 256). They are delivered at its next turn. Send again after it reads them."
+    );
+    assert!(body["messages"].to_string().contains(&refusal));
+    assert_eq!(mailbox(&mut client, child.id).await.accepted, 256);
+    say(&mut call, "The child will read its notes first.").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn spawn_over_the_fan_out_limit_is_a_refusal() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let mut config = single_slot_config(&endpoint);
+    config.agents.max_fan_out = std::num::NonZeroU16::MIN;
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let parent = fixture.session(&mut client).await;
+    ask(
+        &mut client,
+        ClientAction::StartTurn(Box::new(prompt(&parent, 0))),
+    )
+    .await;
+    let (mut call, _) = request(&listener).await;
+    let run = active_run(&mut client, parent.id).await;
+    let spawn = json!({"objective": "Find the fixture value", "workspace": "research"});
+    reply(&mut call, &tool("first", "agent_spawn", spawn.clone())).await;
+    let (mut call, _) = request(&listener).await;
+    reply(&mut call, &tool("second", "agent_spawn", spawn)).await;
+    let (mut call, body) = request(&listener).await;
+    let refusal = known_refusal(&mut client, run.id).await;
+    assert_eq!(
+        refusal,
+        "Not started: you already have 1 active agent (limit 1)."
+    );
+    assert!(body["messages"].to_string().contains(&refusal));
+    assert_eq!(list(&mut client, parent.id).await.len(), 1);
+    say(&mut call, "One child is enough.").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
     );
     daemon.stop().await;
 }
