@@ -69,6 +69,19 @@ pub(super) fn command(key: KeyEvent) -> Option<Command> {
     }
 }
 
+/// `tui.altScreen.previousPrompt` / `nextPrompt`: Ctrl+Up or Ctrl+Shift+Up
+/// (Ctrl+Up only with Windows key bindings), and the same for Down.
+pub(super) fn prompt_jump(key: KeyEvent) -> Option<Direction> {
+    let control = KeyModifiers::CONTROL;
+    let accepted = key.modifiers == control
+        || (!windows_keybindings() && key.modifiers == control | KeyModifiers::SHIFT);
+    match key.code {
+        KeyCode::Up if accepted => Some(Direction::Previous),
+        KeyCode::Down if accepted => Some(Direction::Next),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     /// The query changed: select the first match at or below the anchor row.

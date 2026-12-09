@@ -361,8 +361,8 @@ impl App {
         }
     }
 
-    /// Pi 1.8.0 `tui.altScreen` page and top/bottom keys. Plain Home/End
-    /// and Ctrl+PageUp/PageDown stay with the editor.
+    /// Pi 1.8.0 `tui.altScreen` page, top/bottom and prompt keys. Plain
+    /// Home/End and Ctrl+PageUp/PageDown stay with the editor.
     fn viewport_key(&mut self, key: KeyEvent) -> bool {
         if !self.fullscreen {
             return false;
@@ -373,9 +373,27 @@ impl App {
             (KeyCode::PageDown, KeyModifiers::NONE) => self.scroll.scroll_by(page),
             (KeyCode::Home, KeyModifiers::CONTROL) => self.scroll.scroll_to_start(),
             (KeyCode::End, KeyModifiers::CONTROL) => self.scroll.scroll_to_end(),
-            _ => return false,
+            _ => match search::prompt_jump(key) {
+                Some(direction) => self.jump_to_prompt(direction),
+                None => return false,
+            },
         }
         true
+    }
+
+    /// Scroll the nearest prompt above or below the top row to the top, as
+    /// Pi's `scrollToPrompt` does with OSC 133 marks. A prompt on the last
+    /// page lands there and follows output again.
+    fn jump_to_prompt(&mut self, direction: search::Direction) {
+        let top = self.scroll.top();
+        let prompts = &self.view.prompts;
+        let target = match direction {
+            search::Direction::Previous => prompts.iter().rev().find(|&&row| row < top),
+            search::Direction::Next => prompts.iter().find(|&&row| row > top),
+        };
+        if let Some(&row) = target {
+            self.scroll.scroll_to(row, false);
+        }
     }
 
     pub(super) fn refresh_completion(&mut self) {

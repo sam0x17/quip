@@ -413,6 +413,7 @@ struct App {
     /// until it attaches, even when the chat will be fullscreen.
     fullscreen: bool,
     search: Option<search::Search>,
+    view: render::TranscriptView,
 }
 
 impl Default for App {
@@ -471,6 +472,7 @@ impl Default for App {
             logo_visible: false,
             fullscreen: false,
             search: None,
+            view: render::TranscriptView::default(),
         }
     }
 }
@@ -683,8 +685,8 @@ impl App {
         self.search = None;
     }
 
-    /// Settings modal clicks and wheel, then transcript wheel scrolling.
-    /// Returns whether the screen needs a redraw.
+    /// Settings modal clicks and wheel, then the jump button and transcript
+    /// wheel scrolling. Returns whether the screen needs a redraw.
     fn mouse(&mut self, mouse: crossterm::event::MouseEvent) -> bool {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton};
         if let Some(modal) = &mut self.settings {
@@ -703,6 +705,14 @@ impl App {
             if effect == settings::Effect::Close {
                 self.settings = None;
             }
+            return true;
+        }
+        if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+            && let Some((row, columns)) = &self.view.jump_button
+            && mouse.row == *row
+            && columns.contains(&mouse.column)
+        {
+            self.scroll.scroll_to_end();
             return true;
         }
         match mouse.kind {
@@ -2371,7 +2381,7 @@ mod tests {
             assert!(table.contains("Ctrl+X") && table.contains("Ctrl+G"));
             if width == 140 {
                 assert!(table.contains("Fullscreen") && table.contains("Search transcript"));
-                assert!(table.contains("Ctrl+Home") && table.contains("Close search"));
+                assert!(table.contains("Ctrl+Home") && table.contains("Jump to previous"));
             }
             assert!(lines.iter().all(|line| line.width() <= usize::from(width)));
         }
@@ -2807,6 +2817,107 @@ mod tests {
     }
 
     #[test]
+    fn scrolled_fullscreen_offers_a_jump_to_latest_button() {
+        let (mut app, mut terminal) = fullscreen_chat(12, 60, 20);
+        let (tx, _rx) = mpsc::channel(4);
+        assert!(app.view.jump_button.is_none());
+        app.key(key(KeyCode::PageUp, KeyModifiers::NONE), &tx);
+        redraw(&mut app, &mut terminal);
+        // Centered on the last transcript row, left of the scrollbar.
+        let label = " ↓ Jump to latest message · Ctrl+End ";
+        let rows = screen(&terminal);
+        let row: Vec<char> = rows[13].chars().collect();
+        assert_eq!(row[11..48].iter().collect::<String>(), label);
+        assert_eq!(&rows[13][..11], " Reply 10 l");
+        assert_eq!(row[59], '│');
+        assert_eq!(app.view.jump_button, Some((13, 11..48)));
+        let left = MouseEventKind::Down(crossterm::event::MouseButton::Left);
+        assert_eq!(app.event(wheel(left, 10, 13), &tx), (false, false));
+        assert_eq!(app.scroll.top(), 80);
+        assert_eq!(app.event(wheel(left, 11, 13), &tx), (false, true));
+        assert!(app.scroll.following());
+        redraw(&mut app, &mut terminal);
+        assert_eq!(app.scroll.top(), 90);
+        assert!(app.view.jump_button.is_none());
+        assert!(!screen(&terminal)[13].contains("Jump to latest"));
+        // A narrow terminal clips the label before the scrollbar.
+        let mut narrow = Terminal::new(TestBackend::new(30, 20)).unwrap();
+        app.key(key(KeyCode::PageUp, KeyModifiers::NONE), &tx);
+        redraw(&mut app, &mut narrow);
+        let (row, columns) = app.view.jump_button.clone().unwrap();
+        assert_eq!(columns, 0..29);
+        assert!(screen(&narrow)[usize::from(row)].starts_with(" ↓ Jump to latest message · C"));
+    }
+
+    #[test]
+    fn fullscreen_prompt_jumps_move_the_nearest_prompt_to_the_top() {
+        let (mut app, mut terminal) = fullscreen_chat(12, 60, 20);
+        let (tx, _rx) = mpsc::channel(4);
+        // Each turn marks the user message's padding row and the reply.
+        assert_eq!(&app.view.prompts[18..], &[81, 84, 89, 92, 97, 100]);
+        let control = KeyModifiers::CONTROL;
+        let mut jump = |code, modifiers, top| {
+            app.key(key(code, modifiers), &tx);
+            redraw(&mut app, &mut terminal);
+            assert_eq!(app.scroll.top(), top);
+            (app.scroll.following(), screen(&terminal)[1].clone())
+        };
+        let (_, second) = jump(KeyCode::Up, control, 89);
+        assert!(second.starts_with(" Prompt 10 about opal "));
+        jump(KeyCode::Up, control | KeyModifiers::SHIFT, 84);
+        jump(KeyCode::Up, control, 81);
+        jump(KeyCode::Down, control | KeyModifiers::SHIFT, 84);
+        assert!(!jump(KeyCode::Down, control, 89).0);
+        // A prompt below the last page lands on the last page and follows.
+        assert!(jump(KeyCode::Down, control, 90).0);
+        jump(KeyCode::Down, control, 90);
+        jump(KeyCode::Home, control, 0);
+        jump(KeyCode::Up, control, 0);
+        jump(KeyCode::Down, control, 9);
+    }
+
+    #[test]
+    fn prompt_jumps_stop_at_a_streaming_reply_without_tool_calls() {
+        let (mut app, mut terminal) = fullscreen_chat(12, 60, 20);
+        let (tx, _rx) = mpsc::channel(4);
+        let marks = app.view.prompts.len();
+        let run = running(&app);
+        app.run = Some(run.clone());
+        let mut preview = TurnPreview {
+            lease: run.lease(),
+            stream_id: "live".into(),
+            revision: 1,
+            phase: TurnPhase::Generating,
+            text: (1..=20)
+                .map(|line| format!("Streaming line {line:02}"))
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+            thinking: String::new(),
+            tools: Vec::new(),
+            usage: TokenUsage::default(),
+            truncated: false,
+        };
+        app.preview = Some(preview.clone());
+        redraw(&mut app, &mut terminal);
+        assert_eq!(app.view.prompts.len(), marks + 1);
+        let streaming = *app.view.prompts.last().unwrap();
+        app.key(key(KeyCode::Up, KeyModifiers::CONTROL), &tx);
+        redraw(&mut app, &mut terminal);
+        assert_eq!(app.scroll.top(), streaming);
+        assert!(screen(&terminal)[1].starts_with(" Streaming line 01 "));
+        // A streaming tool call removes the mark, as in Pi.
+        preview.tools.push(PreviewToolCall {
+            index: 0,
+            call_id: "call-1".into(),
+            name: "read".into(),
+            arguments: "{\"path\":\"a.txt\"}".into(),
+        });
+        app.preview = Some(preview);
+        redraw(&mut app, &mut terminal);
+        assert_eq!(app.view.prompts.len(), marks);
+    }
+
+    #[test]
     fn scrolled_transcript_stays_put_while_rows_arrive() {
         let (mut app, mut terminal) = fullscreen_chat(12, 60, 20);
         let (tx, _rx) = mpsc::channel(4);
@@ -2847,6 +2958,7 @@ mod tests {
         assert!(app.scroll.following());
         assert!(app.scroll.end() > end);
         assert_eq!(app.scroll.top(), app.scroll.end());
+        assert!(app.view.jump_button.is_none());
     }
 
     #[test]
@@ -2899,6 +3011,7 @@ mod tests {
         redraw(&mut app, &mut terminal);
         assert!(screen(&terminal)[2].contains(" 12/12 │"));
         assert_eq!((app.scroll.top(), app.scroll.following()), (90, false));
+        assert!(app.view.jump_button.is_some());
         // Closing search leaves the view alone; Ctrl+End follows again.
         app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
         redraw(&mut app, &mut terminal);
@@ -2906,13 +3019,15 @@ mod tests {
         app.key(key(KeyCode::End, KeyModifiers::CONTROL), &tx);
         redraw(&mut app, &mut terminal);
         assert!(app.scroll.following());
+        assert!(app.view.jump_button.is_none());
         // A match already on the last page is selected without scrolling,
-        // yet the view stops following.
+        // yet the view stops following and offers the jump button.
         app.key(key(KeyCode::Char('f'), SEARCH), &tx);
         type_text(&mut app, "Prompt 11", &tx);
         redraw(&mut app, &mut terminal);
         assert!(screen(&terminal)[2].contains(" 1/1 │"));
         assert_eq!((app.scroll.top(), app.scroll.following()), (90, false));
+        assert!(app.view.jump_button.is_some());
         // The scrollbar thumb moves as rows arrive; the text stays put.
         let text = |terminal: &Terminal<TestBackend>| {
             screen(terminal)[4..14]
@@ -2931,6 +3046,7 @@ mod tests {
         app.key(key(KeyCode::PageDown, KeyModifiers::NONE), &tx);
         redraw(&mut app, &mut terminal);
         assert!(app.scroll.following());
+        assert!(app.view.jump_button.is_none());
     }
 
     #[test]

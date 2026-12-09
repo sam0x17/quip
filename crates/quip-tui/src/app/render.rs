@@ -22,10 +22,25 @@ use std::path::Path;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+/// Pi 1.8.0 `scrollToEndIndicator`, centered on the last transcript row while
+/// a scrolled fullscreen view is not following new output.
+const JUMP_TO_LATEST: &str = " ↓ Jump to latest message · Ctrl+End ";
+
 struct Surface {
     document: Vec<Line<'static>>,
+    /// Document rows where a user prompt or tool-free reply starts.
+    prompts: Vec<usize>,
     dock: Vec<Line<'static>>,
     cursor: Option<(u16, u16)>,
+}
+
+/// What the last fullscreen frame showed besides the viewport itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct TranscriptView {
+    /// Document rows where prompt jumps stop.
+    pub prompts: Vec<usize>,
+    /// The row and columns of the "Jump to latest message" button.
+    pub jump_button: Option<(u16, std::ops::Range<u16>)>,
 }
 
 impl App {
@@ -61,6 +76,10 @@ impl App {
         } else {
             self.visible_document(&mut surface.document, area.width, height, top, scrollbar)
         };
+        self.view = TranscriptView {
+            prompts: std::mem::take(&mut surface.prompts),
+            jump_button: None,
+        };
         render_rows(frame, area, 0, document);
         // Pi highlights the scroll view before compositing overlays, and
         // leaves the scrollbar column alone.
@@ -70,6 +89,11 @@ impl App {
             let width = area.width - u16::from(scrollbar);
             let transcript = Rect::new(area.x, area.y, width, document_height);
             search.highlight(frame.buffer_mut(), transcript, top);
+        }
+        if self.fullscreen && !self.scroll.following() && document_height > 0 {
+            let row = area.y + document_height - 1;
+            let right = area.right() - u16::from(scrollbar);
+            self.view.jump_button = jump_button(frame.buffer_mut(), area, row, right);
         }
         if dock_height > 0 {
             let dock_y = area.y + document_height;
@@ -131,11 +155,12 @@ impl App {
     }
 
     fn surface(&mut self, width: u16, height: u16) -> Surface {
-        let document = self.document(width);
+        let (document, prompts) = self.document(width);
         if self.screen == Screen::Picker {
             let (dock, cursor) = self.picker(width, height);
             return Surface {
                 document,
+                prompts,
                 dock,
                 cursor: Some(cursor),
             };
@@ -167,6 +192,7 @@ impl App {
             dock.extend(self.footer(width));
             return Surface {
                 document,
+                prompts,
                 dock,
                 cursor: Some((view.cursor.0 + 2, 5)),
             };
@@ -182,6 +208,7 @@ impl App {
             dock.extend(self.footer(width));
             return Surface {
                 document,
+                prompts,
                 dock,
                 cursor: Some((cursor.0, cursor.1.saturating_add(2))),
             };
@@ -198,6 +225,7 @@ impl App {
             dock.extend(self.footer(width));
             return Surface {
                 document,
+                prompts,
                 dock,
                 cursor: cursor.map(|(column, row)| (column, row.saturating_add(2))),
             };
@@ -210,6 +238,7 @@ impl App {
             dock.extend(self.footer(width));
             return Surface {
                 document,
+                prompts,
                 dock,
                 cursor,
             };
@@ -255,16 +284,26 @@ impl App {
         dock.extend(self.footer(width));
         Surface {
             document,
+            prompts,
             dock,
             cursor,
         }
     }
 
-    fn document(&mut self, width: u16) -> Vec<Line<'static>> {
+    fn document(&mut self, width: u16) -> (Vec<Line<'static>>, Vec<usize>) {
         let mut lines = header(width, self.tools, self.logo_frame, &self.resources);
+        let offset = lines.len();
         lines.extend_from_slice(self.transcript.rows(width));
+        let mut prompts: Vec<usize> = self
+            .transcript
+            .prompt_rows()
+            .iter()
+            .map(|row| row + offset)
+            .collect();
         if !self.older {
-            lines.extend(self.preview_rows(width));
+            let (preview, mark) = self.preview_rows(width);
+            prompts.extend(mark.map(|row| row + lines.len()));
+            lines.extend(preview);
             for shell in &self.shells {
                 lines.extend(
                     self.transcript
@@ -310,7 +349,7 @@ impl App {
             }));
             lines.push(Line::styled("↳ Alt+Up to edit all queued messages", dim));
         }
-        lines
+        (lines, prompts)
     }
 
     fn logo_in_view(&self, width: u16, first_visible: usize) -> bool {
@@ -485,9 +524,11 @@ impl App {
         spinner[frame]
     }
 
-    fn preview_rows(&self, width: u16) -> Vec<Line<'static>> {
+    /// The streaming reply, and its prompt mark: like Pi's streaming
+    /// assistant message, a reply without tool calls marks its first row.
+    fn preview_rows(&self, width: u16) -> (Vec<Line<'static>>, Option<usize>) {
         let Some(preview) = &self.preview else {
-            return Vec::new();
+            return (Vec::new(), None);
         };
         let mut lines = Vec::new();
         if preview.truncated {
@@ -496,19 +537,21 @@ impl App {
                 role("dim"),
             ));
         }
+        let first = lines.len();
         lines.extend(self.transcript.assistant_preview_rows(
             &preview.text,
             &preview.thinking,
             self.thinking,
             width,
         ));
+        let mark = (preview.tools.is_empty() && lines.len() > first).then_some(first);
         for tool in &preview.tools {
             lines.extend(
                 self.transcript
                     .tool_preview_rows(&tool.name, &tool.arguments, width),
             );
         }
-        lines
+        (lines, mark)
     }
 
     fn picker(&mut self, width: u16, height: u16) -> (Vec<Line<'static>>, (u16, u16)) {
@@ -846,6 +889,31 @@ fn paint_inline_cursor(line: &mut Line<'static>, column: usize) {
     ));
 }
 
+/// Draw the jump button on `row` between `area` and the scrollbar column at
+/// `right`, the way Pi composites it over the transcript.
+fn jump_button(
+    buffer: &mut ratatui::buffer::Buffer,
+    area: Rect,
+    row: u16,
+    right: u16,
+) -> Option<(u16, std::ops::Range<u16>)> {
+    let label = truncate(JUMP_TO_LATEST, usize::from(area.width), "");
+    let column = area.x + (area.width - label.width() as u16) / 2;
+    let text = truncate(&label, usize::from(right.saturating_sub(column)), "");
+    let end = column + text.width() as u16;
+    if end == column {
+        return None;
+    }
+    if column > area.x && buffer[(column - 1, row)].symbol().width() > 1 {
+        buffer[(column - 1, row)].set_symbol(" ");
+    }
+    for x in column..end {
+        buffer[(x, row)].reset();
+    }
+    let style = role("text").patch(role("selectedBg"));
+    buffer.set_stringn(column, row, &text, usize::from(end - column), style);
+    Some((row, column..end))
+}
 fn render_rows(frame: &mut Frame, area: Rect, offset: u16, lines: Vec<Line<'static>>) {
     for (row, line) in lines.into_iter().enumerate() {
         frame.render_widget(

@@ -457,6 +457,7 @@ reference. Full text remains stored for model replay and print output.
 | Ctrl-T / Ctrl-O | Toggle reasoning / tool display |
 | Page Up / Page Down | Scroll the transcript. Fullscreen pages keep four rows of overlap. While the completion menu is open, they move its selection instead |
 | Ctrl-Home / Ctrl-End | Fullscreen only: scroll to the top or bottom of the transcript |
+| Ctrl-Up / Ctrl-Down | Fullscreen only: move the previous or next prompt to the top. Ctrl-Shift-Up and Ctrl-Shift-Down do the same except on WSL |
 | Ctrl-Shift-F | Fullscreen only: search the transcript. On WSL, use Ctrl-F |
 | Esc | Interrupt an active turn or return from the picker to an attached chat |
 | Ctrl-C | Clear the draft and show “Press Ctrl+C again to close” for 500 ms |
@@ -480,8 +481,12 @@ current scroll position. Search also closes when the client suspends or opens
 the external editor.
 
 While you are scrolled up in fullscreen, or after search selects a match, new
-output and committed messages do not move the view, and the scrollbar stays
-visible. Press Ctrl-End or scroll down to the end to follow output again.
+output and committed messages do not move the view. The scrollbar and a
+**Jump to latest message** button on the last transcript row stay visible
+until the view follows output again. Click the button, press Ctrl-End, or
+scroll down to the end to return to the newest output. Prompt jumps stop at
+each user prompt and at each reply without tool calls, including one that is
+still streaming.
 
 `/rename` opens a blank chat-name field. Enter saves the name and Esc cancels.
 You can also supply the name inline with `/rename NAME`. Use `/copy` to copy
