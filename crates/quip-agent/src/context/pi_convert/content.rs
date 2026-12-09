@@ -182,6 +182,18 @@ pub(super) fn system_patch(raw: &Value) -> Result<SystemPatch, ContentError> {
     let tools_added = optional_array(&raw["toolsAdded"], "tool additions need an array")?
         .iter()
         .map(|tool| {
+            if let Some(sampling) = tool.get("constrainedSampling")
+                && sampling.as_bool() != Some(false)
+                && !sampling.as_object().is_some_and(|fields| {
+                    fields.len() == 2
+                        && sampling["type"] == "json_schema"
+                        && sampling["strict"] == "prefer"
+                })
+            {
+                return Err(ContentError::Invalid(
+                    "unsupported tool sampling constraint",
+                ));
+            }
             if !tool["parameters"].is_object() {
                 return Err(ContentError::Invalid("tool schema needs object parameters"));
             }

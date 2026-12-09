@@ -424,16 +424,11 @@ fn validate_branches(
 
 /// Pi's optional JSON-schema sampling falls back to the ordinary function
 /// schema on a provider without strict tool decoding. The original declaration
-/// stays in the source blob. Keep required or unknown constraints in the
-/// comparison so we cannot authorize a replay that discarded them.
+/// stays in the source blob. Conversion already checked every tool addition,
+/// including declarations that were subsequently removed or replaced.
 fn local_tools_match(mut pi: Vec<Value>, native: &[ToolDefinition]) -> bool {
-    let prefer = json!({"type": "json_schema", "strict": "prefer"});
     for tool in &mut pi {
-        if let Some(fields) = tool.as_object_mut()
-            && fields
-                .get("constrainedSampling")
-                .is_some_and(|value| value == &prefer || value.as_bool() == Some(false))
-        {
+        if let Some(fields) = tool.as_object_mut() {
             fields.remove("constrainedSampling");
         }
     }
