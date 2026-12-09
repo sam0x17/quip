@@ -5,6 +5,7 @@ mod chat_import;
 mod cutover;
 mod format;
 mod lifecycle;
+mod linger;
 mod manager;
 mod ownership;
 mod qwen_pi;
@@ -17,6 +18,7 @@ mod update;
 pub use chat_import::{ChatImportFailure, ChatImportReceipt, ChatImportReport};
 pub use cutover::MigrationRollbackReport;
 pub use lifecycle::{LifecycleControl, LifecycleFuture};
+pub use linger::{ENABLE_LINGER_COMMAND, Linger, SHOW_LINGER_COMMAND, linger};
 pub use runner::{
     CommandFuture, CommandOutput, CommandRunner, ManagerCommand, SystemCommandRunner,
 };
@@ -158,6 +160,17 @@ impl ServiceManager {
     pub fn with_lifecycle(mut self, lifecycle: Arc<dyn LifecycleControl>) -> Self {
         self.lifecycle = Some(lifecycle);
         self
+    }
+
+    /// Whether systemd keeps this user's service running after logout. Returns
+    /// `None` for launchd, whose agents follow the GUI login session.
+    pub async fn linger(&self) -> Option<Linger> {
+        match self.spec.platform {
+            ServicePlatform::Launchd => None,
+            ServicePlatform::Systemd => {
+                Some(linger(self.runner.as_ref(), self.spec.uid, &self.spec.home).await)
+            }
+        }
     }
 
     /// Install an owned registration, disabled and inhibited until explicit start.

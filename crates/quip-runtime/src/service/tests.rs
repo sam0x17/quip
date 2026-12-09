@@ -284,3 +284,74 @@ async fn uncertain_commit_retries_the_exact_ticket_and_waits_for_its_receipt() {
     assert!(restored.shutdown_ticket.is_none());
     assert!(restored.operation_before.is_none());
 }
+
+/// Answers only `loginctl show-user` and counts every command.
+struct FakeLoginctl {
+    reply: &'static str,
+    calls: AtomicUsize,
+}
+
+impl CommandRunner for FakeLoginctl {
+    fn run(&self, command: ManagerCommand) -> CommandFuture<'_> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(command.program, Path::new("/usr/bin/loginctl"));
+        assert_eq!(command.arguments[0], "show-user");
+        let stdout = self.reply.as_bytes().to_vec();
+        Box::pin(async move {
+            Ok(CommandOutput {
+                code: Some(0),
+                stdout,
+                stderr: Vec::new(),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn setup_reads_systemd_lingering_and_never_queries_launchd() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path();
+    let source = home.join("test executable");
+    fs::write(&source, b"fixture executable").unwrap();
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o700)).unwrap();
+    for (platform, reply, expected, calls) in [
+        (
+            ServicePlatform::Systemd,
+            "Linger=no\n",
+            Some(Linger::Disabled),
+            1,
+        ),
+        (
+            ServicePlatform::Systemd,
+            "Linger=yes\n",
+            Some(Linger::Enabled),
+            1,
+        ),
+        (ServicePlatform::Launchd, "Linger=no\n", None, 0),
+    ] {
+        let runner = Arc::new(FakeLoginctl {
+            reply,
+            calls: AtomicUsize::new(0),
+        });
+        let manager = ServiceManager::new(
+            ServiceSpec {
+                platform,
+                executable: source.clone(),
+                home: home.to_owned(),
+                paths: RuntimePaths::new(home.join("state"), home.join("config")).unwrap(),
+                uid: 1000,
+            },
+            runner.clone(),
+        )
+        .unwrap();
+        assert_eq!(manager.linger().await, expected);
+        assert_eq!(runner.calls.load(Ordering::SeqCst), calls);
+    }
+    assert!(
+        Linger::Disabled
+            .notice()
+            .unwrap()
+            .contains(ENABLE_LINGER_COMMAND)
+    );
+    assert_eq!(Linger::Enabled.notice(), None);
+}

@@ -19,7 +19,7 @@ use quip_runtime::{
         ChatImportSelection, InventoryLimits, QwenPiPreferences, QwenPiSource, ReviewedChatBatch,
         SettingsImportReview,
     },
-    service::{ChatImportReport, ServiceManager, ServiceSpec, SystemCommandRunner},
+    service::{ChatImportReport, Linger, ServiceManager, ServiceSpec, SystemCommandRunner},
     settings::{ExecutionSettings, Settings, SettingsError, SettingsStore},
 };
 use quip_types::Revision;
@@ -372,6 +372,9 @@ async fn run_setup(
     } else {
         service.activate_setup(expected, settings).await?
     };
+    if let Some(notice) = service.linger().await.and_then(Linger::notice) {
+        eprintln!("Notice: {notice}");
+    }
     if let Some(chats) = import.and_then(|import| import.chats) {
         check_cancelled(token)?;
         eprintln!("Importing the reviewed chats");
