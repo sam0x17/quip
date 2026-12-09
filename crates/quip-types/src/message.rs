@@ -102,6 +102,17 @@ impl Message {
     }
 }
 
+/// Recorded output from a shell command the user ran directly.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserShellResult {
+    pub command: String,
+    pub output: String,
+    pub exit_code: Option<i32>,
+    pub cancelled: bool,
+    pub exclude_from_context: bool,
+    pub truncated: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolDefinition {
     pub name: String,
@@ -149,6 +160,7 @@ pub enum ImportedMetadata {
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum NodePayload {
     Message(Message),
+    UserShell(UserShellResult),
     /// Visible diagnostic history; never projected into executable context.
     InterruptedAssistant {
         run_id: crate::RunId,
@@ -191,4 +203,17 @@ pub enum NodePayload {
         source_format: String,
         original: Value,
     },
+}
+
+impl NodePayload {
+    /// Excluded shell records appear in history but consume no provider context budget.
+    pub fn is_excluded_user_shell(&self) -> bool {
+        matches!(
+            self,
+            Self::UserShell(UserShellResult {
+                exclude_from_context: true,
+                ..
+            })
+        )
+    }
 }
