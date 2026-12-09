@@ -5,6 +5,7 @@ pub(crate) mod filesystem;
 mod mcp;
 mod store;
 pub use mcp::{McpServerSettings, McpSettings};
+pub use quip_types::Appearance;
 pub use store::SettingsStore;
 pub(crate) use store::{SettingsActivation, SetupSettings};
 
@@ -66,7 +67,7 @@ pub struct Settings {
     pub prompt_paths: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_editor: Option<String>,
-    #[serde(default, skip_serializing_if = "Appearance::is_default")]
+    #[serde(default, skip_serializing_if = "appearance_is_default")]
     pub appearance: Appearance,
     #[serde(default)]
     pub skills: SkillPreferences,
@@ -111,17 +112,8 @@ impl Default for Settings {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
-pub struct Appearance {
-    pub hide_thinking: bool,
-    pub expand_tool_output: bool,
-}
-
-impl Appearance {
-    fn is_default(&self) -> bool {
-        *self == Self::default()
-    }
+fn appearance_is_default(appearance: &Appearance) -> bool {
+    *appearance == Appearance::default()
 }
 
 fn lightpanda_enabled_by_default() -> bool {

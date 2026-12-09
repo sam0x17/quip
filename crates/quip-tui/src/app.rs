@@ -455,7 +455,7 @@ impl App {
         });
     }
 
-    fn apply_appearance(&mut self, appearance: quip_runtime::settings::Appearance) {
+    fn apply_appearance(&mut self, appearance: quip_types::Appearance) {
         self.thinking = !appearance.hide_thinking;
         self.tools = appearance.expand_tool_output;
         self.transcript.set_visibility(self.thinking, self.tools);
