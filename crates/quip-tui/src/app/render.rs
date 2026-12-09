@@ -171,7 +171,7 @@ impl App {
                 cursor: Some((cursor.0, cursor.1.saturating_add(2))),
             };
         }
-                if let Some(modal) = &mut self.settings {
+        if let Some(modal) = &mut self.settings {
             let border = role("border");
             let (body, cursor) =
                 modal.rows(width, height.saturating_sub(5), logo()[0], role("muted"));
