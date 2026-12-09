@@ -58,11 +58,21 @@ pub struct McpServerStatus {
     pub last_error: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionShellActivity {
+    Running,
+    Finished,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionCard {
     pub active_run: Option<Run>,
     pub first_prompt: Option<String>,
     pub message_count: u64,
+    /// Shell-only chats can be resumed without exposing commands or output in the picker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<SessionShellActivity>,
     /// The active goal, or the most recently updated historical goal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<GoalCard>,

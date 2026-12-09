@@ -44,12 +44,7 @@ impl Store {
         schema::activate_user_shell(&tx, self.path.as_deref())?;
         commands::unused(&tx, "nodes", &request.id.to_string())?;
         commands::unused(&tx, "queued_inputs", &request.id.to_string())?;
-        let running: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM user_shells WHERE session_id = ?1 AND state = 'running')",
-            [session.id.to_string()],
-            |row| row.get(0),
-        )?;
-        if running {
+        if running_in_session(&tx, session.id)? {
             return Err(StoreError::Busy(
                 "a shell command is already running in this chat".into(),
             ));
@@ -174,6 +169,17 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+}
+
+pub(super) fn running_in_session(c: &Connection, id: SessionId) -> Result<bool> {
+    if !available(c)? {
+        return Ok(false);
+    }
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM user_shells WHERE session_id = ?1 AND state = 'running')",
+        [id.to_string()],
+        |row| row.get(0),
+    )?)
 }
 
 fn available(c: &Connection) -> Result<bool> {

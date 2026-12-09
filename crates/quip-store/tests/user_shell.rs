@@ -130,6 +130,26 @@ fn resume(store: &mut Store, current: &Run) -> Run {
 }
 
 #[test]
+fn session_card_can_list_shell_only_chats_without_disclosing_their_contents() {
+    let mut store = Store::in_memory().unwrap();
+    let scope = chat(&mut store, None);
+    assert_eq!(store.session_card(scope.session_id).unwrap().shell, None);
+    let req = request(scope, "echo private-command", true);
+    store.start_user_shell(&req, 1).unwrap();
+    let card = store.session_card(scope.session_id).unwrap();
+    assert_eq!(card.shell, Some(SessionShellActivity::Running));
+    assert_eq!(card.message_count, 0);
+    assert_eq!(card.first_prompt, None);
+    store
+        .finish_user_shell(&result(&req, "private-output"), 2)
+        .unwrap();
+    let card = store.session_card(scope.session_id).unwrap();
+    assert_eq!(card.shell, Some(SessionShellActivity::Finished));
+    assert_eq!(card.message_count, 0);
+    assert!(!serde_json::to_string(&card).unwrap().contains("private"));
+}
+
+#[test]
 fn only_one_admission_survives_a_race_and_receipts_remain_scoped() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("journal.db");

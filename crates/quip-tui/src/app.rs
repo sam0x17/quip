@@ -1429,6 +1429,7 @@ mod tests {
         other.state = RunState::Waiting;
         app.update(Update::Picker(vec![PickerRow {
             ephemeral: false,
+            shell: None,
             session: session.clone(),
             run: Some(other.clone()),
             goal: None,
@@ -1446,6 +1447,7 @@ mod tests {
         other.state = RunState::Paused;
         app.update(Update::Picker(vec![PickerRow {
             ephemeral: false,
+            shell: None,
             session,
             run: Some(other),
             goal: None,
@@ -1465,6 +1467,7 @@ mod tests {
         };
         app.update(Update::Picker(vec![PickerRow {
             ephemeral: false,
+            shell: None,
             session: session.clone(),
             run: None,
             goal: Some(GoalCard {

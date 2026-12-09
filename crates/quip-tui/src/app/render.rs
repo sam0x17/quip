@@ -7,7 +7,7 @@ use crate::{
     palette::{editor_border, logo, role},
     transcript::{safe_text, wrap_preview},
 };
-use quip_types::{QueuedInputKind, ResourceInventory, RunState, TurnPhase};
+use quip_types::{QueuedInputKind, ResourceInventory, RunState, SessionShellActivity, TurnPhase};
 use ratatui::{
     Frame,
     layout::Rect,
@@ -577,6 +577,7 @@ impl App {
                 row.first_prompt
                     .as_deref()
                     .or(objective)
+                    .or_else(|| row.shell.map(|_| "Shell command"))
                     .unwrap_or("(empty session)")
             } else {
                 &row.session.name
@@ -658,7 +659,7 @@ impl App {
             } else {
                 state
             };
-            let right = match &row.goal {
+            let mut right = match &row.goal {
                 Some(goal) => {
                     let status = status_label(goal.status);
                     let run_state = if state.trim_start() == status {
@@ -670,6 +671,9 @@ impl App {
                 }
                 None => format!("{right}{state}"),
             };
+            if row.shell == Some(SessionShellActivity::Running) {
+                right.push_str(" shell running");
+            }
             let right = if let Some((agent, label)) = agent.zip(agent_state) {
                 format!("agent {label} · {} · {right}", agent.model)
             } else {

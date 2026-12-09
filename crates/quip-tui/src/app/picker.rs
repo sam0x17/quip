@@ -357,6 +357,7 @@ mod tests {
     fn row(id: SessionId, parent: Option<SessionId>, cwd: &str) -> PickerRow {
         PickerRow {
             ephemeral: false,
+            shell: None,
             session: Session {
                 id,
                 root_id: parent.unwrap_or(id),
