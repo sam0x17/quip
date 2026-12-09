@@ -877,6 +877,179 @@ async fn truncated_response_preserves_partial_text_and_never_dispatches_tool() {
     daemon.stop().await;
 }
 
+/// Sends `ArchiveSession` for the chat at its current revision.
+async fn archive(client: &mut Client, session: &Session) -> Result<ServerResult, RuntimeError> {
+    let ServerResult::Session(current) = ask(
+        client,
+        ClientAction::GetSession {
+            session_id: session.id,
+        },
+    )
+    .await
+    else {
+        panic!("expected session");
+    };
+    let archive = CommandRequest::new(Command::ArchiveSession {
+        session_id: session.id,
+        expected_revision: current.metadata_revision,
+    });
+    bounded(client.request(ClientAction::Execute(Box::new(archive)))).await
+}
+
+fn busy(result: Result<ServerResult, RuntimeError>, expected: &str) {
+    assert!(
+        matches!(
+            &result,
+            Err(RuntimeError::Remote(ProtocolError { code: ErrorCode::Busy, message }))
+                if message.contains(expected)
+        ),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn deleting_a_chat_is_refused_while_it_compacts_or_runs_a_shell() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    // An older turn larger than the recent tokens a 64K window keeps gives
+    // `/compact` something to summarize.
+    let padding = "older-turn-padding|".repeat(480);
+    for answer in [padding.as_str(), "newest-turn-marker"] {
+        let ServerResult::Branch(branch) = ask(
+            &mut client,
+            ClientAction::GetBranch {
+                branch_id: session.active_branch,
+            },
+        )
+        .await
+        else {
+            panic!("expected branch");
+        };
+        let receipt = command(
+            ask(
+                &mut client,
+                ClientAction::StartTurn(Box::new(prompt(&session, branch.context_revision))),
+            )
+            .await,
+        );
+        let (mut stream, _) = request(&listener).await;
+        reply(
+            &mut stream,
+            &(delta(json!({ "content": answer }), json!("stop")) + "data: [DONE]\n\n"),
+        )
+        .await;
+        assert_eq!(
+            finished_run(&mut client, receipt_run(&receipt).id)
+                .await
+                .state,
+            RunState::Completed
+        );
+    }
+
+    // The store knows nothing of a summary in progress, so the daemon is the
+    // only guard against deleting the chat under it.
+    let ServerResult::Session(current) = ask(
+        &mut client,
+        ClientAction::GetSession {
+            session_id: session.id,
+        },
+    )
+    .await
+    else {
+        panic!("expected session");
+    };
+    let ServerResult::Branch(branch) = ask(
+        &mut client,
+        ClientAction::GetBranch {
+            branch_id: session.active_branch,
+        },
+    )
+    .await
+    else {
+        panic!("expected branch");
+    };
+    let compaction = CompactionRequest {
+        id: CommandId::new(),
+        session_id: session.id,
+        expected_revision: current.metadata_revision,
+        expected_context_revision: branch.context_revision,
+        summary_node_id: NodeId::new(),
+        instructions: None,
+    };
+    let compact = |action: fn(CompactionRequest) -> CompactionAction| {
+        ClientAction::Compact(Box::new(action(compaction.clone())))
+    };
+    let started = ask(&mut client, compact(CompactionAction::Start)).await;
+    assert!(
+        matches!(started, ServerResult::Compaction(CompactionStatus::Running)),
+        "{started:?}"
+    );
+    let (mut stream, _) = request(&listener).await;
+    busy(archive(&mut client, &session).await, "still summarizing");
+    reply(
+        &mut stream,
+        &(delta(
+            json!({"content":"Summary of the earlier turns."}),
+            json!("stop"),
+        ) + "data: [DONE]\n\n"),
+    )
+    .await;
+    bounded(async {
+        loop {
+            match ask(&mut client, compact(CompactionAction::Inspect)).await {
+                ServerResult::Compaction(CompactionStatus::Completed(_)) => break,
+                ServerResult::Compaction(CompactionStatus::Running) => {
+                    sleep(Duration::from_millis(5)).await;
+                }
+                other => panic!("unexpected compaction status: {other:?}"),
+            }
+        }
+    })
+    .await;
+
+    // A `!` command holds the chat until it ends.
+    let shell = UserShellRequest {
+        id: CommandId::new(),
+        session_id: session.id,
+        branch_id: session.active_branch,
+        command: "sleep 30".into(),
+        exclude_from_context: true,
+    };
+    let scope = shell.scope();
+    let id = shell.id;
+    ask(
+        &mut client,
+        ClientAction::UserShell(Box::new(UserShellAction::Start(shell))),
+    )
+    .await;
+    busy(archive(&mut client, &session).await, "shell command");
+    ask(
+        &mut client,
+        ClientAction::UserShell(Box::new(UserShellAction::Cancel { scope, id })),
+    )
+    .await;
+    let deleted = bounded(async {
+        loop {
+            match archive(&mut client, &session).await {
+                Ok(result) => break command(result),
+                Err(RuntimeError::Remote(ProtocolError {
+                    code: ErrorCode::Busy,
+                    ..
+                })) => sleep(Duration::from_millis(10)).await,
+                Err(error) => panic!("unexpected delete failure: {error:?}"),
+            }
+        }
+    })
+    .await;
+    let CommandResult::Session(deleted) = deleted.result else {
+        panic!("expected the deleted chat");
+    };
+    assert!(deleted.archived);
+    daemon.stop().await;
+}
+
 #[tokio::test]
 async fn deleting_a_chat_waits_for_its_turn_and_requires_an_ephemeral_binding() {
     let (listener, endpoint) = listener().await;
