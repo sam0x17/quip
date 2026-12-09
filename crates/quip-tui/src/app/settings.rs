@@ -686,7 +686,9 @@ impl Modal {
                         _ => unreachable!(),
                     };
                     rows.push(Line::raw(""));
-                    let selection_is_checkbox = options[self.selected].starts_with(['☐', '☑']);
+                    let selection_is_checkbox = [CHECKED, UNCHECKED]
+                        .iter()
+                        .any(|marker| options[self.selected].starts_with(marker));
                     let footer = if selection_is_checkbox {
                         let escape = if matches!(self.mode, Mode::Main) {
                             "cancel"
@@ -827,8 +829,12 @@ fn push_text(rows: &mut Vec<Line<'static>>, text: &str, prefix: &str, width: u16
     }
 }
 
+const CHECKED: &str = "[✔]";
+const UNCHECKED: &str = "[ ]";
+
 fn checkbox(label: &str, checked: bool) -> String {
-    format!("{}  {label}", if checked { '☑' } else { '☐' })
+    let marker = if checked { CHECKED } else { UNCHECKED };
+    format!("{marker}  {label}")
 }
 
 fn push_choices(
@@ -1044,7 +1050,7 @@ mod tests {
         assert!(text[4].starts_with(" ▸ External model") && text[4].ends_with("local-qwen4"));
         assert_eq!(text[5], "");
         assert!(text[6].contains("Separate model instances"));
-        assert!(text.iter().any(|row| row.contains("☑  Codex skills")));
+        assert!(text.iter().any(|row| row.contains("[✔]  Codex skills")));
         select(&mut modal, 0);
         assert_eq!(modal.model_options().len(), 3);
         modal.key(key(KeyCode::Enter));
@@ -1139,9 +1145,9 @@ mod tests {
         assert!(matches!(modal.mode, Mode::Main));
         assert_eq!(modal.selected, 3);
         assert_eq!(modal.draft.lightpanda, Some(false));
-        assert_eq!(modal.main_options()[3], "☐  Lightpanda browsing");
+        assert_eq!(modal.main_options()[3], "[ ]  Lightpanda browsing");
         modal.key(key(KeyCode::Char(' ')));
-        assert_eq!(modal.main_options()[3], "☑  Lightpanda browsing");
+        assert_eq!(modal.main_options()[3], "[✔]  Lightpanda browsing");
         assert_eq!(modal.original.lightpanda, Some(true));
     }
 
