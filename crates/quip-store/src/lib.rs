@@ -38,8 +38,9 @@ pub use pi_import::{
 };
 pub use schema::SCHEMA_VERSION;
 pub use transfer::{
-    HtmlHeader, InspectedSessionExport, MAX_EXPORT_BLOBS, MAX_EXPORT_BRANCHES, MAX_EXPORT_NODES,
-    SessionExportSummary, SessionImportRequest, inspect_session_export, is_session_export_header,
+    HtmlHeader, IMPORTED_SYSTEM_PROMPT, InspectedSessionExport, MAX_EXPORT_BLOBS,
+    MAX_EXPORT_BRANCHES, MAX_EXPORT_NODES, SessionExportSummary, SessionImportRequest,
+    inspect_session_export, is_session_export_header,
 };
 
 use quip_types::*;

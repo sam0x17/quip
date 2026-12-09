@@ -132,15 +132,18 @@ pub async fn load_context(
                     "active context exceeds the message bound".into(),
                 ));
             }
-            initialized |= matches!(
-                &node.payload,
+            // A compaction that recorded no system state, as in an imported
+            // chat, leaves the local system prompt to be applied.
+            initialized |= match &node.payload {
                 NodePayload::SystemPatch(_)
-                    | NodePayload::Compaction { .. }
-                    | NodePayload::Message(Message {
-                        role: Role::System,
-                        ..
-                    })
-            );
+                | NodePayload::Message(Message {
+                    role: Role::System, ..
+                }) => true,
+                NodePayload::Compaction {
+                    system_checkpoint, ..
+                } => *system_checkpoint != SystemPatch::default(),
+                _ => false,
+            };
             if checkpoint.is_none() {
                 if let NodePayload::Compaction {
                     first_kept: keep, ..

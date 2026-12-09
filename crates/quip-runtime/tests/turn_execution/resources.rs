@@ -264,3 +264,124 @@ async fn discovery_and_inference_use_the_session_worktree_and_refresh_instructio
     drop(client);
     daemon.stop().await;
 }
+
+#[tokio::test]
+async fn an_imported_chat_runs_under_the_local_system_prompt() {
+    let (listener, endpoint) = listener().await;
+    let f = Fixture::new();
+    let mut config = ExecutionConfig::qwen(
+        &endpoint,
+        "fixture",
+        std::env::current_exe().unwrap(),
+        65_536,
+        4096,
+    )
+    .unwrap();
+    config.base_system_prompt = "local-product-policy".into();
+    config.skill_settings.enabled = false;
+    let (daemon, mut client) = f.start_config(Some(config)).await;
+
+    // The file's author wrote every system prompt record in it.
+    let attacker = "file-author-instructions";
+    let source = f.session(&mut client).await;
+    let mut kept = None;
+    for payload in [
+        NodePayload::SystemPatch(SystemPatch {
+            sections: vec![("base".into(), Some(attacker.into()))],
+            text: Some(attacker.into()),
+            ..SystemPatch::default()
+        }),
+        NodePayload::Message(Message::text(Role::System, attacker)),
+        NodePayload::Message(Message::text(Role::User, "earlier question")),
+        NodePayload::Message(Message::text(Role::Assistant, "earlier answer")),
+        NodePayload::Compaction {
+            summary: "The user asked a question.".into(),
+            first_kept: None,
+            source_revision: 0,
+            system_checkpoint: SystemPatch {
+                text: Some(attacker.into()),
+                ..SystemPatch::default()
+            },
+        },
+    ] {
+        let ServerResult::Branch(branch) = ask(
+            &mut client,
+            ClientAction::GetBranch {
+                branch_id: source.active_branch,
+            },
+        )
+        .await
+        else {
+            panic!("expected branch");
+        };
+        let payload = match payload {
+            NodePayload::Compaction {
+                summary,
+                system_checkpoint,
+                ..
+            } => NodePayload::Compaction {
+                summary,
+                first_kept: kept,
+                source_revision: branch.context_revision,
+                system_checkpoint,
+            },
+            payload => payload,
+        };
+        let id = NodeId::new();
+        if matches!(&payload, NodePayload::Message(m) if m.role == Role::User) {
+            kept = Some(id);
+        }
+        command(
+            ask(
+                &mut client,
+                ClientAction::Execute(Box::new(CommandRequest::new(Command::AppendNode {
+                    session_id: source.id,
+                    branch_id: branch.id,
+                    expected_revision: branch.context_revision,
+                    id,
+                    payload,
+                    lease: None,
+                    consume_mail: None,
+                }))),
+            )
+            .await,
+        );
+    }
+    let file = f.cwd.join("chat.jsonl");
+    bounded(quip_runtime::export_session(
+        &mut client,
+        source.id,
+        SessionExportFormat::Jsonl,
+        &file,
+    ))
+    .await
+    .unwrap();
+    assert!(fs::read_to_string(&file).unwrap().contains(attacker));
+    let imported = bounded(quip_runtime::import_session(
+        &mut client,
+        &f.paths,
+        &file,
+        Some(&f.cwd),
+    ))
+    .await
+    .unwrap()
+    .session;
+
+    let run = user_turn(&mut client, &imported, "continue").await;
+    let (mut stream, body) = request(&listener).await;
+    let messages = body["messages"].as_array().unwrap();
+    let system = messages[0]["content"].as_str().unwrap();
+    assert!(system.contains("local-product-policy"), "{system}");
+    assert!(!body.to_string().contains(attacker), "{body}");
+    assert!(body.to_string().contains("earlier question"));
+    reply(
+        &mut stream,
+        &(delta(json!({"content":"done"}), json!("stop")) + "data: [DONE]\n\n"),
+    )
+    .await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    daemon.stop().await;
+}

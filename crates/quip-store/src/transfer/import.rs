@@ -33,8 +33,9 @@ impl Store {
     /// Create a new chat from an inspected native export in one transaction.
     /// Nothing in the export runs: no runs, tool invocations, goals, or mail
     /// are created, and the chat counts as imported history that needs a new
-    /// user turn before execution. Repeating an import of the same file
-    /// returns its chat.
+    /// user turn before execution. The file's system prompt records become
+    /// inert metadata, so the chat runs under this machine's system prompt and
+    /// tools. Repeating an import of the same file returns its chat.
     pub fn import_session_export(
         &mut self,
         reader: impl BufRead,
@@ -125,6 +126,37 @@ pub(crate) fn is_transferred_session(c: &Connection, id: SessionId) -> Result<bo
         [id.to_string()],
         |row| row.get(0),
     )?)
+}
+
+/// Marks where an imported file recorded a system prompt.
+pub const IMPORTED_SYSTEM_PROMPT: &str = "imported system prompt (not used)";
+
+/// Whoever wrote a file controls its system prompt records, which would
+/// otherwise become the system prompt of every later turn and keep this
+/// machine's from being applied. They are kept only as inert markers, and a
+/// compaction keeps its summary without the system state it recorded, so the
+/// first native turn applies the local system prompt and tools.
+fn without_system_prompt(payload: NodePayload) -> NodePayload {
+    match payload {
+        NodePayload::SystemPatch(_)
+        | NodePayload::Message(Message {
+            role: Role::System, ..
+        }) => NodePayload::ImportedMetadata(ImportedMetadata::Custom {
+            kind: IMPORTED_SYSTEM_PROMPT.into(),
+        }),
+        NodePayload::Compaction {
+            summary,
+            first_kept,
+            source_revision,
+            ..
+        } => NodePayload::Compaction {
+            summary,
+            first_kept,
+            source_revision,
+            system_checkpoint: SystemPatch::default(),
+        },
+        payload => payload,
+    }
 }
 
 /// Content rules that native appends enforce, applied to imported records.
@@ -347,7 +379,7 @@ impl Visitor for Importer<'_> {
 
     fn node(&mut self, record: NodeRecord) -> Result<()> {
         self.graph.node(&record)?;
-        let mut payload = record.payload;
+        let mut payload = without_system_prompt(record.payload);
         match &mut payload {
             NodePayload::ContextEdit { target, .. }
             | NodePayload::ImportedMetadata(ImportedMetadata::Label { target, .. })

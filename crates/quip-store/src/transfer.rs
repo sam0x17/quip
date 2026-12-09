@@ -14,8 +14,8 @@ mod html;
 mod import;
 
 pub use html::HtmlHeader;
-pub use import::SessionImportRequest;
 pub(crate) use import::is_transferred_session;
+pub use import::{IMPORTED_SYSTEM_PROMPT, SessionImportRequest};
 
 use crate::{pi_import::PiImportRevision, *};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
