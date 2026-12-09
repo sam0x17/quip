@@ -226,8 +226,17 @@ fn optional_tool_sampling_uses_the_declared_schema_and_preserves_source_bytes() 
         let prepared = prepare("source", &input, &blobs);
         assert_eq!(prepared.read_only(), read_only, "{sampling}");
         assert_original_source(&prepared, &input, &blobs);
-        let native = project_native(&native_path(&prepared, prepared.reopened_head)).unwrap();
-        assert_eq!(native.system.tools[0].parameters, parameters);
+        if read_only {
+            let removal = json!({
+                "type": "message", "id": "remove", "parentId": "declarations", "timestamp": TIME,
+                "message": {"role":"system","timestamp":1,"toolsRemoved":[{"name":"read"}]}
+            });
+            // The user can navigate back to a declaration even after its tool was removed.
+            assert!(prepare("source", &format!("{input}{removal}\n"), &blobs).read_only());
+        } else {
+            let native = project_native(&native_path(&prepared, prepared.reopened_head)).unwrap();
+            assert_eq!(native.system.tools[0].parameters, parameters);
+        }
     }
 }
 

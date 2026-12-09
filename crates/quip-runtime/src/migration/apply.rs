@@ -13,7 +13,8 @@ use quip_store::{
 };
 use quip_types::{CommandId, Revision, Session, SessionId};
 use std::{
-    fs, io,
+    fs,
+    io::{self, Read},
     path::{Path, PathBuf},
 };
 
@@ -44,6 +45,8 @@ pub enum SessionImportError {
     Io(#[from] io::Error),
     #[error("could not serialize Pi compatibility findings: {0}")]
     Findings(#[from] serde_json::Error),
+    #[error("saved Pi source exceeds the size limit or cannot be parsed as a Pi v3 session")]
+    InvalidSavedSource,
     #[error("choose a lowercase SHA-256 digest from quip migration inventory")]
     InvalidDigest,
     #[error("Quip state and config must be outside both qwen-pi source directories")]
@@ -135,6 +138,46 @@ pub(super) fn import_captured(
     let prepared =
         prepare_incremental_pi_import(session, blobs, &mappings, PiConversionOptions::default())?;
     Ok(store.import_pi(request, prepared_records(prepared)?, now_ms())?)
+}
+
+/// Reconvert a read-only import using the verified original in Quip's blob
+/// store. This is an offline operation and preserves the chat's identity.
+pub fn reconvert_imported_session(
+    paths: &RuntimePaths,
+    id: SessionId,
+) -> Result<PiImportOutcome, SessionImportError> {
+    let guard = StateGuard::acquire(paths)?;
+    let mut store = open_existing(&guard)?;
+    let prior = store.session_pi_import(id)?;
+    if !prior.read_only || prior.converter_version >= PI_CONVERTER_VERSION {
+        return Ok(PiImportOutcome {
+            revision: prior,
+            applied: false,
+        });
+    }
+    let limits = PiImportLimits::default();
+    if prior.source.byte_length > limits.max_source_bytes as u64 {
+        return Err(SessionImportError::InvalidSavedSource);
+    }
+    let blobs = BlobStore::open(guard.paths.state.join("blobs"))?;
+    let mut text = String::new();
+    blobs
+        .open_reader(&prior.source)?
+        .take(prior.source.byte_length + 1)
+        .read_to_string(&mut text)?;
+    let session = PiSession::parse_with_limits(&prior.source_identity, &text, limits)
+        .map_err(|_| SessionImportError::InvalidSavedSource)?;
+    let prepared =
+        prepare_incremental_pi_import(&session, &blobs, &[], PiConversionOptions::default())?;
+    Ok(store.reconvert_pi(
+        &PiImportRequest {
+            command_id: CommandId::new(),
+            expected_revision: Some(prior.revision),
+            cwd_override: None,
+        },
+        prepared_records(prepared)?,
+        now_ms(),
+    )?)
 }
 
 /// Bind an imported chat to a directory and the environment of the invoking
@@ -233,5 +276,118 @@ fn working_directory(path: &Path) -> Result<String, SessionImportError> {
     match canonical.to_str() {
         Some(cwd) if canonical.is_dir() && cwd.len() <= 16_384 => Ok(cwd.to_owned()),
         _ => Err(SessionImportError::InvalidWorkingDirectory(path.to_owned())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quip_types::{Command, CommandRequest, Message, NodeId, NodePayload, Role};
+
+    #[test]
+    fn reconvert_saved_source_preserves_history_and_switches_the_matching_branch_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::new(dir.path().join("state"), dir.path().join("config")).unwrap();
+        let source = concat!(
+            r#"{"type":"session","version":3,"id":"example","cwd":"/tmp","timestamp":"2026-01-01T00:00:00Z"}"#,
+            "\n",
+            r#"{"type":"message","id":"first","parentId":null,"timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"First"}}"#,
+            "\n",
+            r#"{"type":"message","id":"other","parentId":null,"timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"Other"}}"#,
+            "\n",
+        );
+        let identity = "synthetic-import";
+        let session = PiSession::parse(identity, source).unwrap();
+        let guard = StateGuard::acquire(&paths).unwrap();
+        let blobs = BlobStore::open(guard.paths.state.join("blobs")).unwrap();
+        let mut store = Store::open(guard.paths.database()).unwrap();
+        let first_command = PiImportRequest {
+            command_id: CommandId::new(),
+            expected_revision: None,
+            cwd_override: None,
+        };
+        let records = || {
+            prepared_records(
+                prepare_incremental_pi_import(
+                    &session,
+                    &blobs,
+                    &[],
+                    PiConversionOptions::default(),
+                )
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let mut older = records();
+        older.read_only = true;
+        older.converter_version = 1;
+        older
+            .issue_counts
+            .insert("unsupported_imported_node".into(), 1);
+        let initial = store.import_pi(&first_command, older, 1).unwrap().revision;
+        let alternate = store.pi_import_branches(identity, 1, None, 10).unwrap()[1].clone();
+        let chat = store.get_session(initial.session_id).unwrap();
+        store
+            .execute(
+                &CommandRequest::new(Command::SelectBranch {
+                    session_id: chat.id,
+                    branch_id: alternate.branch_id,
+                    expected_revision: chat.metadata_revision,
+                }),
+                2,
+            )
+            .unwrap();
+        assert!(reconvert_imported_session(&paths, chat.id).is_err());
+        drop(store);
+        drop(guard);
+
+        let result = reconvert_imported_session(&paths, chat.id).unwrap();
+        assert!(result.applied);
+        let upgraded = result.revision;
+        assert!(!upgraded.read_only);
+        assert_eq!(upgraded.source, initial.source);
+        assert_eq!(upgraded.revision, 2);
+        assert_eq!(upgraded.session_id, chat.id);
+        assert_ne!(upgraded.reopened_branch, initial.reopened_branch);
+        let repeat = reconvert_imported_session(&paths, chat.id).unwrap();
+        assert!(!repeat.applied);
+        assert_eq!(repeat.revision, upgraded);
+
+        let mut store = Store::open(paths.database()).unwrap();
+        assert_eq!(store.get_pi_import(identity, 1).unwrap(), initial);
+        let active = store.get_session(chat.id).unwrap().active_branch;
+        let new_alternate = store.pi_import_branches(identity, 2, None, 10).unwrap()[1].clone();
+        assert_eq!(active, new_alternate.branch_id);
+        assert_ne!(active, alternate.branch_id);
+        assert_eq!(
+            store
+                .import_pi(&first_command, records(), 3)
+                .unwrap()
+                .revision,
+            initial
+        );
+        assert_eq!(store.read_branch(active, None, 100).unwrap().len(), 1);
+        assert_eq!(
+            store.pi_import_branches(identity, 1, None, 10).unwrap()[1],
+            alternate
+        );
+        let append = |branch_id| {
+            CommandRequest::new(Command::AppendNode {
+                session_id: chat.id,
+                branch_id,
+                expected_revision: 1,
+                id: NodeId::new(),
+                payload: NodePayload::Message(Message::text(Role::User, "Continue")),
+                lease: None,
+                consume_mail: None,
+            })
+        };
+        assert!(
+            matches!(store.execute(&append(alternate.branch_id), 4), Err(StoreError::Conflict(message)) if message.contains("read-only"))
+        );
+        store.execute(&append(active), 4).unwrap();
+        let mut exported = Vec::new();
+        write_imported_jsonl(&paths, identity, 2, &mut exported).unwrap();
+        assert_eq!(exported, source.as_bytes());
     }
 }

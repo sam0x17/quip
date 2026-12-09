@@ -110,20 +110,42 @@ impl Store {
         input: PreparedImport,
         now: TimestampMs,
     ) -> Result<PiImportOutcome> {
+        self.publish_pi(request, input, now, false)
+    }
+
+    /// Reprocess the latest preserved source with a newer converter. The old
+    /// verdict and branches remain available under the previous revision.
+    pub fn reconvert_pi(
+        &mut self,
+        request: &PiImportRequest,
+        input: PreparedImport,
+        now: TimestampMs,
+    ) -> Result<PiImportOutcome> {
+        self.publish_pi(request, input, now, true)
+    }
+
+    fn publish_pi(
+        &mut self,
+        request: &PiImportRequest,
+        input: PreparedImport,
+        now: TimestampMs,
+        reconvert: bool,
+    ) -> Result<PiImportOutcome> {
         validate_header(request, &input)?;
-        let request_hash = import_request_hash(request, &input)?;
+        let request_hash =
+            import_request_hash(request, &input, input.converter_version, reconvert)?;
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let available = schema_available(&tx)?;
         let latest = if available {
-            if let Some(saved) = import_receipt(&tx, request.command_id, &request_hash)? {
+            if let Some(saved) = import_receipt(&tx, request, &input, &request_hash, reconvert)? {
                 return Ok(PiImportOutcome {
                     revision: saved,
                     applied: false,
                 });
             }
-            if let Some(saved) = digest_revision(&tx, &input)? {
+            if !reconvert && let Some(saved) = digest_revision(&tx, &input)? {
                 if request.cwd_override.is_some() && request.cwd_override != saved.cwd_override {
                     return Err(StoreError::Conflict(
                         "use explicit environment binding to change an imported working directory"
@@ -145,6 +167,17 @@ impl Store {
         if latest.as_ref().map(|revision| revision.revision) != request.expected_revision {
             return Err(StoreError::Conflict(
                 "the source import revision changed after preparation".into(),
+            ));
+        }
+        if reconvert
+            && !latest.as_ref().is_some_and(|saved| {
+                saved.read_only
+                    && input.source == saved.source
+                    && input.converter_version > saved.converter_version
+            })
+        {
+            return Err(StoreError::Conflict(
+                "reconversion requires the newest read-only source and a newer converter".into(),
             ));
         }
         if let Some(latest) = &latest {
@@ -169,10 +202,12 @@ impl Store {
             }
         }
         let graph = ImportGraph::new(&input)?;
-        if !available {
+        if reconvert {
+            schema::activate_pi_reconversion(&tx, self.path.as_deref())?;
+        } else if !available {
             schema::activate_pi_import(&tx, self.path.as_deref())?;
         }
-        let saved = publish(&tx, request, input, graph, latest.as_ref(), now)?;
+        let saved = publish(&tx, request, input, graph, latest.as_ref(), reconvert, now)?;
         insert_receipt(&tx, request.command_id, &request_hash, &saved)?;
         tx.commit()?;
         Ok(PiImportOutcome {
@@ -186,6 +221,23 @@ impl Store {
             return Ok(None);
         }
         latest_revision(&self.connection, identity)
+    }
+
+    pub fn session_pi_import(&self, id: SessionId) -> Result<PiImportRevision> {
+        if schema_available(&self.connection)? {
+            let record: Option<String> = self.connection.query_row(
+                "SELECT r.record FROM pi_import_sources s JOIN pi_import_revisions r
+                 ON r.identity = s.identity AND r.revision = s.latest_revision WHERE s.session_id = ?1",
+                [id.to_string()], |row| row.get(0),
+            ).optional()?;
+            if let Some(record) = record {
+                return Ok(serde_json::from_str(&record)?);
+            }
+        }
+        Err(StoreError::NotFound {
+            kind: "Pi import for session",
+            id: id.to_string(),
+        })
     }
 
     pub fn get_pi_import(&self, identity: &str, revision: Revision) -> Result<PiImportRevision> {
@@ -384,6 +436,55 @@ pub(super) fn is_imported_session(connection: &Connection, id: SessionId) -> Res
     )?)
 }
 
+fn select_reconverted_branch(
+    connection: &Connection,
+    previous: &PiImportRevision,
+    branches: &[Branch],
+    entries: &[PreparedImportEntry],
+    graph: &ImportGraph,
+    now: TimestampMs,
+) -> Result<()> {
+    let chat = session(connection, previous.session_id)?;
+    if chat.archived {
+        return Ok(());
+    }
+    // Match the active source entry even if a newer converter orders its
+    // branches differently. A native or advanced branch has no matching row.
+    let source_id: Option<Option<String>> = connection
+        .query_row(
+            "SELECT e.source_id FROM pi_import_branches b
+         JOIN branches active ON active.id = b.branch_id AND active.head IS b.imported_head
+         LEFT JOIN pi_import_entries e ON e.identity = b.identity
+             AND e.revision = b.revision AND e.node_id = b.imported_head
+         WHERE b.branch_id = ?1 AND b.revision = ?2",
+            params![
+                chat.active_branch.to_string(),
+                sql_integer(previous.revision)?
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(id) = source_id
+        && let Some(branch) = branches.iter().find(|branch| {
+            branch
+                .head
+                .map(|head| entries[graph.by_id[&head]].source_id.as_str())
+                == id.as_deref()
+        })
+    {
+        commands::apply(
+            connection,
+            &Command::SelectBranch {
+                session_id: chat.id,
+                expected_revision: chat.metadata_revision,
+                branch_id: branch.id,
+            },
+            now,
+        )?;
+    }
+    Ok(())
+}
+
 fn get_revision(
     connection: &Connection,
     identity: &str,
@@ -428,7 +529,7 @@ fn digest_revision(
     source: &PreparedImport,
 ) -> Result<Option<PiImportRevision>> {
     let row: Option<String> = connection.query_row(
-        "SELECT record FROM pi_import_revisions WHERE identity = ?1 AND source_sha256 = ?2 AND format_version = ?3",
+        "SELECT record FROM pi_import_revisions WHERE identity = ?1 AND source_sha256 = ?2 AND format_version = ?3 ORDER BY revision DESC LIMIT 1",
         params![source.source_identity, source.source.sha256, source.format_version],
         |row| row.get(0),
     ).optional()?;
@@ -438,13 +539,17 @@ fn digest_revision(
 
 fn import_receipt(
     connection: &Connection,
-    id: CommandId,
+    request: &PiImportRequest,
+    input: &PreparedImport,
     request_hash: &str,
+    reconvert: bool,
 ) -> Result<Option<PiImportRevision>> {
-    let Some((stored, revision)) = recorded_receipt(connection, id)? else {
+    let Some((stored, revision)) = recorded_receipt(connection, request.command_id)? else {
         return Ok(None);
     };
-    if stored != request_hash {
+    if stored != request_hash
+        && stored != import_request_hash(request, input, revision.converter_version, reconvert)?
+    {
         return Err(StoreError::Conflict(
             "import request ID was used with different input".into(),
         ));
@@ -515,16 +620,27 @@ fn entry_mappings(
     .collect()
 }
 
-fn import_request_hash(request: &PiImportRequest, input: &PreparedImport) -> Result<String> {
+fn import_request_hash(
+    request: &PiImportRequest,
+    input: &PreparedImport,
+    converter: u32,
+    reconvert: bool,
+) -> Result<String> {
     let bytes = serde_json::to_vec(&(
         &input.source_identity,
         &input.original_session_id,
         &input.source,
         input.format_version,
-        input.converter_version,
+        converter,
         &request.cwd_override,
     ))?;
-    Ok(Sha256::digest(bytes)
+    let mut hash = Sha256::new();
+    if reconvert {
+        hash.update(b"quip:reconvert-pi:");
+    }
+    hash.update(bytes);
+    Ok(hash
+        .finalize()
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect())
@@ -611,6 +727,7 @@ fn publish(
     mut prepared: PreparedImport,
     graph: ImportGraph,
     latest: Option<&PiImportRevision>,
+    reconvert: bool,
     now: TimestampMs,
 ) -> Result<PiImportRevision> {
     let before = last_sequence(tx)?;
@@ -671,6 +788,9 @@ fn publish(
             now,
         )?;
         created_nodes += 1;
+    }
+    if reconvert && let Some(previous) = latest {
+        select_reconverted_branch(tx, previous, &branches, &prepared.entries, &graph, now)?;
     }
     let last_event = emit(
         tx,

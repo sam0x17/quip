@@ -3,7 +3,7 @@ use quip_runtime::{
     RuntimePaths,
     migration::{
         ImportSessionRequest, InventoryLimits, QwenPiSource, bind_imported_session,
-        list_imported_branches, write_imported_jsonl,
+        list_imported_branches, reconvert_imported_session, write_imported_jsonl,
     },
 };
 use quip_types::{CommandId, Revision, SessionId};
@@ -35,6 +35,9 @@ pub enum MigrationAction {
         #[arg(long)]
         command_id: Option<CommandId>,
     },
+    /// Retry a read-only import with a newer converter using Quip's saved source.
+    /// Stop the daemon first. The original import revision remains available.
+    ReconvertSession { id: SessionId },
     /// Bind a directory and this client's environment to an imported session.
     BindSession {
         id: SessionId,
@@ -113,6 +116,9 @@ pub async fn run(
                 cwd_override: cwd.as_deref(),
             },
         )?)?,
+        MigrationAction::ReconvertSession { id } => {
+            serde_json::to_value(reconvert_imported_session(&paths, id)?)?
+        }
         MigrationAction::BindSession {
             id,
             expected_revision,
