@@ -42,10 +42,12 @@ impl Client {
             )
         })?;
         framing::write_frame(stream.get_mut(), &request).await?;
+        // A daemon older than this client cannot decode requests it does not
+        // know and closes the connection without a reply.
         let frame = framing::read_frame(&mut stream).await?.ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
-                "daemon closed the connection",
+                "daemon closed the connection without a reply; if Quip was updated, run `quip restart` so the daemon matches this client",
             )
         })?;
         let response: ServerResponse = serde_json::from_slice(&frame)?;

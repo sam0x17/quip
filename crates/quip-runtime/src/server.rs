@@ -460,7 +460,21 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         let Some(frame) = frame else {
             return Ok(());
         };
-        let request: ClientRequest = serde_json::from_slice(&frame)?;
+        let request: ClientRequest = match serde_json::from_slice(&frame) {
+            Ok(request) => request,
+            Err(error) => {
+                let Some(response) = undecodable(&frame, &error) else {
+                    return Err(error.into());
+                };
+                tokio::time::timeout(
+                    Duration::from_secs(30),
+                    framing::write_frame(stream.get_mut(), &response),
+                )
+                .await
+                .map_err(|_| RuntimeError::State("slow local client timed out".into()))??;
+                continue;
+            }
+        };
         let journal = bound.as_ref().map_or(&durable, |chat| &chat.journal);
         let blobs = bound.as_ref().map_or(&durable_blobs, |chat| &chat.blobs);
         let previews = bound
@@ -496,13 +510,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         let accepts_lifecycle = request.version == LIFECYCLE_PROTOCOL_VERSION
             && matches!(request.action, ClientAction::Lifecycle(_));
         let result = if request.version != PROTOCOL_VERSION && !accepts_lifecycle {
-            Err(ProtocolError {
-                code: ErrorCode::VersionMismatch,
-                message: format!(
-                    "protocol {} is unsupported; daemon uses {}; upgrade client/daemon together",
-                    request.version, PROTOCOL_VERSION
-                ),
-            })
+            Err(version_mismatch(request.version))
         } else if let Err(error) = &activity {
             Err(error.clone())
         } else if let ClientAction::SessionTransfer(action) = request.action {
@@ -818,6 +826,47 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             let _ = written.send(());
         }
     }
+}
+
+fn version_mismatch(version: u32) -> ProtocolError {
+    ProtocolError {
+        code: ErrorCode::VersionMismatch,
+        message: format!(
+            "protocol {version} is unsupported; daemon uses {PROTOCOL_VERSION}; upgrade client/daemon together"
+        ),
+    }
+}
+
+/// The reply to a request whose envelope this daemon can read but whose action
+/// it cannot, as when the client is newer. Without an envelope there is no
+/// request ID to answer, so the connection closes instead.
+fn undecodable(frame: &[u8], error: &serde_json::Error) -> Option<ServerResponse> {
+    #[derive(serde::Deserialize)]
+    struct Envelope {
+        version: u32,
+        request_id: CommandId,
+    }
+    let envelope: Envelope = serde_json::from_slice(frame).ok()?;
+    let result = if envelope.version != PROTOCOL_VERSION {
+        version_mismatch(envelope.version)
+    } else {
+        let detail: String = error.to_string().escape_debug().take(256).collect();
+        protocol(
+            ErrorCode::InvalidRequest,
+            format!(
+                "the daemon cannot read this request ({detail}); if Quip was updated, run `quip restart` so the daemon matches this client"
+            ),
+        )
+    };
+    Some(ServerResponse {
+        version: if envelope.version == LIFECYCLE_PROTOCOL_VERSION {
+            LIFECYCLE_PROTOCOL_VERSION
+        } else {
+            PROTOCOL_VERSION
+        },
+        request_id: envelope.request_id,
+        result: Err(result),
+    })
 }
 
 fn mutation_session(action: &ClientAction) -> Option<SessionId> {

@@ -572,6 +572,85 @@ async fn previous_clients_can_manage_lifecycle_but_cannot_read_new_journal_event
     daemon.stop().await;
 }
 
+/// A newer client's unknown request gets a correlated explanation and leaves
+/// the connection usable, instead of a silently closed socket.
+#[tokio::test]
+async fn requests_with_unknown_actions_are_answered_with_their_request_id() {
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start().await;
+    let stream = bounded(UnixStream::connect(fixture.paths.socket()))
+        .await
+        .unwrap();
+    let mut stream = BufReader::new(stream);
+    for (version, code) in [
+        (PROTOCOL_VERSION, ErrorCode::InvalidRequest),
+        (PROTOCOL_VERSION + 1, ErrorCode::VersionMismatch),
+    ] {
+        let request_id = CommandId::new();
+        let frame = serde_json::json!({
+            "version": version,
+            "request_id": request_id,
+            "action": {"type": "frobnicate_session", "data": {"session_id": SessionId::new()}},
+        });
+        let mut bytes = serde_json::to_vec(&frame).unwrap();
+        bytes.push(b'\n');
+        stream.get_mut().write_all(&bytes).await.unwrap();
+        let mut line = Vec::new();
+        bounded(stream.read_until(b'\n', &mut line)).await.unwrap();
+        let response: ServerResponse = serde_json::from_slice(&line).unwrap();
+        assert_eq!(response.request_id, request_id);
+        assert_eq!(response.version, PROTOCOL_VERSION);
+        let error = response.result.unwrap_err();
+        assert_eq!(error.code, code, "{}", error.message);
+        if code == ErrorCode::InvalidRequest {
+            assert!(
+                error.message.contains("frobnicate_session"),
+                "{}",
+                error.message
+            );
+            assert!(error.message.contains("quip restart"), "{}", error.message);
+        }
+    }
+    // The same connection still serves known requests.
+    let request_id = CommandId::new();
+    let mut bytes = serde_json::to_vec(&ClientRequest {
+        version: PROTOCOL_VERSION,
+        request_id,
+        action: ClientAction::Status,
+    })
+    .unwrap();
+    bytes.push(b'\n');
+    stream.get_mut().write_all(&bytes).await.unwrap();
+    let mut line = Vec::new();
+    bounded(stream.read_until(b'\n', &mut line)).await.unwrap();
+    let response: ServerResponse = serde_json::from_slice(&line).unwrap();
+    assert_eq!(response.request_id, request_id);
+    assert!(matches!(response.result, Ok(ServerResult::Status { .. })));
+    drop(stream);
+    assert_eq!(last_event(&mut client).await, 0);
+    drop(client);
+    daemon.stop().await;
+}
+
+/// A daemon older than the client closes the connection without replying.
+#[tokio::test]
+async fn a_daemon_that_hangs_up_without_a_reply_suggests_a_restart() {
+    let fixture = Fixture::new();
+    let listener = UnixListener::bind(fixture.paths.socket()).unwrap();
+    let responder = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut frame = Vec::new();
+        stream.read_until(b'\n', &mut frame).await.unwrap();
+    });
+    let mut client = bounded(Client::connect(&fixture.paths)).await.unwrap();
+    let error = bounded(client.request(ClientAction::Status))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("quip restart"), "{error}");
+    bounded(responder).await.unwrap();
+}
+
 #[tokio::test]
 async fn client_rejects_incompatible_or_uncorrelated_replies() {
     for wrong_version in [false, true] {

@@ -30,7 +30,9 @@ pub use protocol::*;
 pub use transfer::*;
 
 pub const JOURNAL_VERSION: u32 = 1;
-pub const PROTOCOL_VERSION: u32 = 2;
+/// Version 3 added chat deletion, transfer, and extension requests and the
+/// journal events they write, which earlier clients cannot decode.
+pub const PROTOCOL_VERSION: u32 = 3;
 /// Lifecycle requests must also work while replacing the previous executable.
 pub const LIFECYCLE_PROTOCOL_VERSION: u32 = 1;
 
