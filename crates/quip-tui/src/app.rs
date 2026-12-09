@@ -1,6 +1,7 @@
 mod compaction;
 pub(crate) mod completion;
 mod input;
+mod models;
 mod picker;
 pub(crate) mod render;
 mod settings;
@@ -146,6 +147,7 @@ pub(crate) async fn run(
                         layout = terminal_mode;
                     }
                     app.update(update);
+                    app.apply_requested_chat_model(&actions);
                     dirty = true;
                 },
                 None => return Err(TuiError::Message("terminal client worker stopped".into())),
@@ -162,7 +164,7 @@ pub(crate) async fn run(
                     app.update_theme();
                     dirty = true;
                 }
-                dirty |= app.poll_settings();
+                dirty |= app.poll_settings(&actions);
                 if dirty || app.is_working() || app.branch_summary_working() || app.compaction.is_some() {
                     if layout == TerminalMode::Regular {
                         let size = terminal.terminal.size()?;
@@ -277,6 +279,7 @@ struct App {
     paths: Option<RuntimePaths>,
     settings_source: Option<Arc<dyn crate::settings::Source>>,
     settings: Option<settings::Modal>,
+    models: models::Controls,
     tree: Option<tree::Picker>,
     compaction: Option<compaction::State>,
     rename_dialog: Option<Editor>,
@@ -328,6 +331,7 @@ impl Default for App {
             paths: None,
             settings_source: None,
             settings: None,
+            models: models::Controls::default(),
             tree: None,
             compaction: None,
             rename_dialog: None,
@@ -396,7 +400,7 @@ impl App {
         self.settings.as_ref().is_some_and(settings::Modal::pending)
     }
 
-    fn poll_settings(&mut self) -> bool {
+    fn poll_settings(&mut self, actions: &mpsc::Sender<Action>) -> bool {
         let Some(modal) = self.settings.as_mut() else {
             return false;
         };
@@ -405,6 +409,9 @@ impl App {
         };
         if let Some(profile) = outcome.profile {
             self.profile = Some(profile);
+            if let Some(session) = &self.session {
+                let _ = actions.try_send(Action::ReadChatModels(session.id));
+            }
         }
         if outcome.close {
             self.settings = None;
@@ -502,6 +509,8 @@ impl App {
                             self.status.clear();
                         }
                     }
+                } else if self.models.modal.is_some() {
+                    self.paste_model_search(&text);
                 } else if let Some(modal) = &mut self.settings {
                     modal.paste(&text);
                 } else if let Some(tree) = &mut self.tree
@@ -571,6 +580,7 @@ impl App {
                     }
                 }
                 self.model = None;
+                self.models = models::Controls::default();
                 self.usage = None;
                 self.totals = TokenUsage::default();
                 self.usage_tail = None;
@@ -618,6 +628,15 @@ impl App {
                 }
             }
             Update::Session(session) => self.update_session_metadata(session),
+            Update::ChatModels {
+                session_id,
+                state,
+                change,
+                error,
+            } => {
+                self.chat_models_update(session_id, state, change, error);
+            }
+
             Update::Renamed(session) => {
                 self.transcript.add_notice(
                     format!("Chat renamed to {}", safe_text(&session.name)),
@@ -1130,6 +1149,14 @@ impl App {
                 }
             }
             "/settings" | "/qwen-settings" => self.open_settings(),
+            "/model" => self.request_chat_model(actions, models::Request::Model(argument.into())),
+            "/thinking" => {
+                self.request_chat_model(actions, models::Request::Thinking(argument.into()))
+            }
+            "/scoped-models" if argument.is_empty() => {
+                self.request_chat_model(actions, models::Request::Scope);
+            }
+            "/scoped-models" => self.status = "Usage: /scoped-models".into(),
             "/compact" => {
                 if !self.start_compaction(argument, actions) {
                     return false;
@@ -1328,6 +1355,177 @@ mod tests {
     }
     fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
         KeyEvent::new(code, modifiers)
+    }
+
+    fn model_state(app: &App) -> ChatModelState {
+        use ReasoningLevel::*;
+        ChatModelState {
+            session_id: app.session.as_ref().unwrap().id,
+            preferences: ChatModelPreferences {
+                revision: 5,
+                thinking: Some(High),
+                ..Default::default()
+            },
+            models: vec![
+                ChatModel {
+                    id: "qwen-abliterated".into(),
+                    name: "Abliterated Qwen".into(),
+                    provider: "local".into(),
+                    thinking_levels: vec![Off, Low, High, Xhigh],
+                },
+                ChatModel {
+                    id: "qwen-standard".into(),
+                    name: "Standard Qwen".into(),
+                    provider: "local".into(),
+                    thinking_levels: vec![Off, Low, High, Xhigh],
+                },
+                ChatModel {
+                    id: "non-reasoning".into(),
+                    name: "Other model".into(),
+                    provider: "external".into(),
+                    thinking_levels: vec![Off],
+                },
+            ],
+            display: DisplayProfile {
+                model: "qwen-abliterated".into(),
+                thinking: "high".into(),
+                context_tokens: 1_048_576,
+                automatic_compaction: true,
+            },
+        }
+    }
+
+    fn chat_model_update(app: &mut App, state: &ChatModelState, change: Option<ChatModelChange>) {
+        app.update(Update::ChatModels {
+            session_id: state.session_id,
+            state: Some(Box::new(state.clone())),
+            change,
+            error: None,
+        });
+    }
+
+    #[test]
+    fn thinking_selection_updates_footer_after_the_acknowledged_revision() {
+        let mut app = attached();
+        let mut state = model_state(&app);
+        let (actions, mut messages) = mpsc::channel(4);
+        chat_model_update(&mut app, &state, None);
+        assert!(!app.key(key(KeyCode::BackTab, KeyModifiers::SHIFT), &actions));
+        let Action::SetChatModels(update) = messages.try_recv().unwrap() else {
+            panic!("expected a thinking update");
+        };
+        assert_eq!(update.expected_revision, 5);
+        assert_eq!(
+            update.change,
+            ChatModelChange::Thinking(ReasoningLevel::Xhigh)
+        );
+        assert_eq!(app.effective_profile().unwrap().thinking, "high");
+        state.preferences.revision = 6;
+        state.preferences.thinking = Some(ReasoningLevel::Xhigh);
+        state.display.thinking = "xhigh".into();
+        chat_model_update(&mut app, &state, Some(update.change));
+        let output = app.inline_document(120, 32);
+        assert!(
+            output
+                .last()
+                .unwrap()
+                .to_string()
+                .contains("qwen-abliterated • xhigh")
+        );
+        app.command("/thinking medium", &actions);
+        assert!(app.status.contains("off, low, high, xhigh"));
+        assert!(messages.try_recv().is_err());
+    }
+
+    #[test]
+    fn model_search_defaults_to_scope_and_tab_exposes_the_rest() {
+        let mut app = attached();
+        let mut state = model_state(&app);
+        state.preferences.scoped_models = vec!["qwen-abliterated".into()];
+        chat_model_update(&mut app, &state, None);
+        let (actions, mut messages) = mpsc::channel(4);
+        app.command("/model stand", &actions);
+        let contents = |app: &App| {
+            app.model_rows(110, 25)
+                .unwrap()
+                .0
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(
+                    "
+",
+                )
+        };
+        assert!(contents(&app).contains("No matches"));
+        app.key(key(KeyCode::Tab, KeyModifiers::NONE), &actions);
+        assert!(contents(&app).contains("qwen-standard"));
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+        let Action::SetChatModels(update) = messages.try_recv().unwrap() else {
+            panic!("expected a model update");
+        };
+        assert_eq!(
+            update.change,
+            ChatModelChange::Model("qwen-standard".into())
+        );
+        assert_eq!(update.session_id, state.session_id);
+        state.display.model = "qwen-standard".into();
+        state.preferences.model = Some("qwen-standard".into());
+        chat_model_update(&mut app, &state, Some(update.change));
+        assert!(app.models.modal.is_none());
+        assert_eq!(app.effective_profile().unwrap().model, "qwen-standard");
+        app.key(key(KeyCode::Char('p'), KeyModifiers::CONTROL), &actions);
+        assert!(
+            matches!(messages.try_recv().unwrap(), Action::SetChatModels(ChatModelUpdate {
+            change: ChatModelChange::Model(id), ..
+        }) if id == "qwen-abliterated")
+        );
+    }
+
+    #[test]
+    fn scoped_selector_saves_the_cycle_order_for_only_the_attached_chat() {
+        let mut app = attached();
+        let state = model_state(&app);
+        let mut unrelated = state.clone();
+        unrelated.session_id = SessionId::new();
+        unrelated.display.model = "non-reasoning".into();
+        chat_model_update(&mut app, &state, None);
+        chat_model_update(&mut app, &unrelated, None);
+        assert_eq!(app.effective_profile().unwrap().model, "qwen-abliterated");
+        let (actions, mut messages) = mpsc::channel(4);
+        app.command("/scoped-models", &actions);
+        app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
+        app.key(key(KeyCode::Up, KeyModifiers::ALT), &actions);
+        let Action::SetChatModels(update) = messages.try_recv().unwrap() else {
+            panic!("expected an ordered scope update");
+        };
+        assert_eq!(update.session_id, state.session_id);
+        assert_eq!(
+            update.change,
+            ChatModelChange::Scope(vec![
+                "qwen-standard".into(),
+                "qwen-abliterated".into(),
+                "non-reasoning".into(),
+            ])
+        );
+    }
+
+    #[test]
+    fn opening_the_model_picker_before_attach_snapshot_preserves_the_editor() {
+        let mut app = attached();
+        let state = model_state(&app);
+        let (actions, mut messages) = mpsc::channel(4);
+        app.editor.set_text("keep this draft").unwrap();
+        app.key(key(KeyCode::Char('l'), KeyModifiers::CONTROL), &actions);
+        assert!(
+            matches!(messages.try_recv().unwrap(), Action::ReadChatModels(id) if id == state.session_id)
+        );
+        chat_model_update(&mut app, &state, None);
+        app.apply_requested_chat_model(&actions);
+        assert!(app.models.modal.is_some());
+        app.key(key(KeyCode::Esc, KeyModifiers::NONE), &actions);
+        assert!(app.models.modal.is_none());
+        assert_eq!(app.editor.text(), "keep this draft");
     }
 
     #[test]

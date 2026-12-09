@@ -584,15 +584,24 @@ async fn initial_prompt_survives_lost_attachment_after_session_creation() {
             reply(&mut stream, &request, ServerResult::Command(Box::new(CommandOutcome { command_id: created.id, first_event: 1, last_event: 1, result: CommandResult::Session(session.clone()) }))).await;
             let request = read_request(&mut stream).await; assert!(matches!(request.action, ClientAction::BindSession { session_id } if session_id == session.id)); drop(stream);
             let (stream,_) = listener.accept().await.unwrap(); let mut stream = BufReader::new(stream);
-            for expected in 0..6 {
+            for expected in 0..7 {
                 let request = read_request(&mut stream).await;
                 let result = match (&request.action,expected) {
                     (ClientAction::BindSession {..},0) => ServerResult::BoundSession { session: session.clone(), ephemeral: false },
                     (ClientAction::GetBranch {..},1) => ServerResult::Branch(branch.clone()),
                     (ClientAction::ReadBranch {..},2) => ServerResult::Nodes(Vec::new()),
                     (ClientAction::GetActiveRun {..},3) => ServerResult::ActiveRun(None),
-                    (ClientAction::GetSessionResources {..},4) => ServerResult::SessionResources(Default::default()),
-                    (ClientAction::GetQueuedInputs {..},5) => ServerResult::QueuedInputs(Vec::new()),
+                    (ClientAction::GetChatModels {session_id},4) if *session_id == session.id => ServerResult::ChatModels(ChatModelState {
+                        session_id: session.id,
+                        preferences: ChatModelPreferences::default(),
+                        models: Vec::new(),
+                        display: DisplayProfile {
+                            model: "fixture".into(), thinking: "off".into(), context_tokens: 4_096,
+                            automatic_compaction: false,
+                        },
+                    }),
+                    (ClientAction::GetSessionResources {..},5) => ServerResult::SessionResources(Default::default()),
+                    (ClientAction::GetQueuedInputs {..},6) => ServerResult::QueuedInputs(Vec::new()),
                     _ => panic!("unexpected attach request {request:?}"),
                 }; reply(&mut stream,&request,result).await;
             }

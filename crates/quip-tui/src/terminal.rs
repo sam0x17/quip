@@ -2,7 +2,10 @@ use crate::{TerminalMode, TuiError, app::render::truncate};
 use base64::Engine;
 use crossterm::{
     cursor::{Hide, MoveDown, MoveTo, MoveToColumn, MoveUp, Show},
-    event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture},
+    event::{
+        DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    },
     execute, queue,
     style::{Attribute, Print, SetAttribute, SetStyle},
     terminal::{
@@ -75,6 +78,7 @@ pub(crate) struct TerminalGuard {
     mode: TerminalMode,
     previous_inline: Vec<Line<'static>>,
     inline_width: u16,
+    keyboard: bool,
     active: bool,
 }
 
@@ -87,6 +91,7 @@ impl TerminalGuard {
             ));
         }
         enable_raw_mode()?;
+        let mut keyboard = false;
         let setup = (|| -> io::Result<_> {
             let mut output = io::stdout();
             if mode == TerminalMode::Fullscreen {
@@ -98,6 +103,8 @@ impl TerminalGuard {
                     EnableMouseCapture
                 )?;
             }
+            enable_keyboard(&mut output)?;
+            keyboard = true;
             execute!(output, EnableBracketedPaste, Hide)?;
             Terminal::new(CrosstermBackend::new(output))
         })();
@@ -107,10 +114,11 @@ impl TerminalGuard {
                 mode,
                 previous_inline: Vec::new(),
                 inline_width: 0,
+                keyboard,
                 active: true,
             }),
             Err(error) => {
-                let _ = restore(mode);
+                let _ = restore(mode, &mut keyboard);
                 Err(error.into())
             }
         }
@@ -119,9 +127,15 @@ impl TerminalGuard {
     pub fn activate_fullscreen(&mut self) -> Result<(), TuiError> {
         let size = self.terminal.size()?;
         self.draw_inline(size.width, size.height, Vec::new())?;
-        self.mode = TerminalMode::Fullscreen;
         let mut output = io::stdout();
+        if self.keyboard {
+            execute!(output, PopKeyboardEnhancementFlags)?;
+            self.keyboard = false;
+        }
+        self.mode = TerminalMode::Fullscreen;
         execute!(output, EnterAlternateScreen, EnableMouseCapture, Hide)?;
+        enable_keyboard(&mut output)?;
+        self.keyboard = true;
         self.terminal = Terminal::new(CrosstermBackend::new(output))?;
         Ok(())
     }
@@ -190,7 +204,7 @@ impl TerminalGuard {
         } else {
             lines
         };
-        let result = restore(self.mode);
+        let result = restore(self.mode, &mut self.keyboard);
         self.active = result.is_err();
         result?;
         write_rows(&mut io::stdout().lock(), width, &lines)?;
@@ -202,7 +216,7 @@ impl TerminalGuard {
             let size = self.terminal.size()?;
             self.draw_inline(size.width, size.height, Vec::new())?;
         }
-        restore(self.mode)?;
+        restore(self.mode, &mut self.keyboard)?;
         self.active = false;
         Ok(())
     }
@@ -242,9 +256,23 @@ fn write_row(output: &mut impl Write, width: u16, line: &Line<'_>) -> io::Result
     queue!(output, SetAttribute(Attribute::Reset))
 }
 
-fn restore(mode: TerminalMode) -> io::Result<()> {
+fn enable_keyboard(output: &mut impl Write) -> io::Result<()> {
+    // Legacy terminals ignore this push. Terminals with CSI-u can report
+    // Shift+Ctrl+P distinctly from Ctrl+P without a startup probe.
+    execute!(
+        output,
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    )
+}
+
+fn restore(mode: TerminalMode, keyboard: &mut bool) -> io::Result<()> {
     let raw = disable_raw_mode();
     let mut output = io::stdout();
+    let restored_keyboard = if *keyboard {
+        execute!(output, PopKeyboardEnhancementFlags).map(|()| *keyboard = false)
+    } else {
+        Ok(())
+    };
     let alternate = if mode == TerminalMode::Fullscreen {
         execute!(output, DisableMouseCapture, LeaveAlternateScreen)
     } else {
@@ -256,13 +284,13 @@ fn restore(mode: TerminalMode) -> io::Result<()> {
         SetAttribute(Attribute::Reset),
         Show
     );
-    raw.and(alternate).and(screen)
+    raw.and(restored_keyboard).and(alternate).and(screen)
 }
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         if self.active {
-            let _ = restore(self.mode);
+            let _ = restore(self.mode, &mut self.keyboard);
         }
     }
 }

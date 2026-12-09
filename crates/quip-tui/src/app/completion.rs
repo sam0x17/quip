@@ -229,7 +229,7 @@ fn truncate(text: &str, width: usize) -> String {
 
 // Pi ranks both the first subsequence and each contiguous match.
 // Integer tenths avoid floating-point ties.
-fn match_score(needle: &str, name: &str) -> Option<i64> {
+pub(super) fn match_score(needle: &str, name: &str) -> Option<i64> {
     needle
         .split_whitespace()
         .map(|part| token_score(part, name))
