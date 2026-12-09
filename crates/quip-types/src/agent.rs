@@ -1,5 +1,6 @@
 use crate::*;
 use serde::{Deserialize, Serialize};
+use std::num::NonZeroU16;
 
 /// A coordinated agent keeps its session identity across turns and restarts.
 pub type AgentId = SessionId;
@@ -220,6 +221,41 @@ pub enum AgentWorkspaceChoice {
     Worktree,
     Shared,
     Research,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentSettings {
+    pub max_fan_out: NonZeroU16,
+    pub max_depth: NonZeroU16,
+    pub permissions: AgentPermissions,
+    pub default_workspace: AgentWorkspaceChoice,
+}
+
+impl Default for AgentSettings {
+    fn default() -> Self {
+        Self {
+            max_fan_out: NonZeroU16::new(4).unwrap(),
+            max_depth: NonZeroU16::new(2).unwrap(),
+            permissions: AgentPermissions::FULL,
+            default_workspace: AgentWorkspaceChoice::Worktree,
+        }
+    }
+}
+
+impl AgentSettings {
+    pub const MAX_FAN_OUT: u16 = 64;
+    pub const MAX_DEPTH: u16 = 16;
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn valid(self) -> bool {
+        self.max_fan_out.get() <= Self::MAX_FAN_OUT
+            && self.max_depth.get() <= Self::MAX_DEPTH
+            && (!self.permissions.shell || self.permissions.files == AgentFileAccess::ReadWrite)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

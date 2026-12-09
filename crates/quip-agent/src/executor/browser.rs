@@ -1,6 +1,6 @@
 use super::{Executor, Future, NativeProjection, Pin, ToolContext, ToolError, ToolResult};
 use quip_tools::native::{Cancellation, browser::LIGHTPANDA_TOOL_PREFIX};
-use quip_types::{SystemPatch, ToolDefinition};
+use quip_types::{AgentPermissions, SystemPatch, ToolDefinition};
 use serde_json::Value;
 
 pub type ExternalToolFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -36,14 +36,17 @@ impl Executor {
         &self,
         projection: &NativeProjection,
         cancellation: &Cancellation,
+        permissions: Option<AgentPermissions>,
     ) -> Option<SystemPatch> {
         let mut definitions = Vec::new();
         if let Some(browser) = &self.browser
-            && self.tool_permitted(LIGHTPANDA_TOOL_PREFIX)
+            && self.tool_permitted(LIGHTPANDA_TOOL_PREFIX, permissions)
         {
             definitions.extend(browser.definitions(cancellation).await);
         }
-        if let Some(mcp) = &self.mcp {
+        if let Some(mcp) = &self.mcp
+            && self.tool_permitted("mcp__", permissions)
+        {
             definitions.extend(mcp.definitions(cancellation).await);
         }
         let existing = &projection.system.tools;

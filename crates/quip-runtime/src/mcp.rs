@@ -32,6 +32,7 @@ type ServerSettings = BTreeMap<String, McpServerSettings>;
 
 pub(crate) struct McpServers {
     settings: SettingsStore,
+    agents_from_settings: bool,
     chats: HashMap<SessionId, Arc<Chat>>,
     server_admission: Arc<Semaphore>,
     cleanup: Option<JoinHandle<()>>,
@@ -63,6 +64,7 @@ struct Health {
 struct TurnTools {
     ephemeral: bool,
     settings: SettingsStore,
+    agents_from_settings: bool,
     chat: Arc<Chat>,
     lease: RunLease,
     environment: Vec<(OsString, OsString)>,
@@ -70,10 +72,11 @@ struct TurnTools {
 }
 
 impl McpServers {
-    pub(crate) fn new(paths: &RuntimePaths) -> Result<Self> {
+    pub(crate) fn new(paths: &RuntimePaths, agents_from_settings: bool) -> Result<Self> {
         let settings = SettingsStore::open(&paths.config).map_err(settings_error)?;
         Ok(Self {
             settings,
+            agents_from_settings,
             chats: HashMap::new(),
             server_admission: Arc::new(Semaphore::new(MAX_OPEN_SERVERS)),
             cleanup: None,
@@ -101,6 +104,7 @@ impl McpServers {
         Some(Arc::new(TurnTools {
             ephemeral,
             settings: self.settings.clone(),
+            agents_from_settings: self.agents_from_settings,
             chat: self.chats.entry(session).or_default().clone(),
             lease,
             environment: environment.to_vec(),
@@ -202,10 +206,15 @@ impl TurnTools {
         settings: &McpServerSettings,
         endpoint: &McpEndpoint,
     ) -> bool {
-        let Ok(servers) = load_servers(&self.settings) else {
+        let Ok(snapshot) = self.settings.load() else {
             return false;
         };
-        servers.get(name).is_some_and(|live| {
+        if self.agents_from_settings
+            && snapshot.settings.agents.permissions != quip_types::AgentPermissions::FULL
+        {
+            return false;
+        }
+        snapshot.settings.mcp.servers.get(name).is_some_and(|live| {
             live.enabled()
                 && live == settings
                 && live

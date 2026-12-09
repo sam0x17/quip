@@ -19,8 +19,7 @@ impl Executor {
         progress: &mut Progress,
     ) -> Result<Option<TurnOutcome>, ExecutorError> {
         let (call_id, name, arguments) = call;
-        let permitted = self.tool_permitted(&name);
-        let active_skills = if permitted && name == "load_skill" {
+        let active_skills = if name == "load_skill" {
             self.active_skills(branch.id).await?
         } else {
             Vec::new()
@@ -113,8 +112,8 @@ impl Executor {
         // observed result (or finds that the runtime already fenced its lease).
         let worker = tokio::task::spawn_blocking(move || {
             handle.block_on(async move {
-                let result = if !permitted {
-                    Ok(refusal(format!(
+                let result = if !owner.tool_permitted(&name, owner.current_permissions()) {
+                    Err(ToolError::Refused(format!(
                         "Tool {name} exceeds this agent's permissions."
                     )))
                 } else if let Some(model_tool) = ModelTool::named(&name) {
@@ -206,6 +205,7 @@ impl Executor {
                     .map(Some);
             }
             Ok(result) => bridge::tool_outcome(result),
+            Err(ToolError::Refused(reason)) => bridge::tool_outcome(refusal(reason)),
             Err(error)
                 if matches!(error, ToolError::Uncertain(_))
                     || tool.effect != EffectKind::ReadOnly =>

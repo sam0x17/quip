@@ -1,9 +1,9 @@
 use super::{Executor, Future, NativeProjection, Pin, ToolError, ToolResult};
 use quip_tools::native::Cancellation;
 use quip_types::{
-    AgentFileAccess, AgentId, AgentSendArgs, AgentSpawnArgs, AgentWait, AgentWorkspaceChange,
-    AgentWorkspaceChangeKind, RunLease, SystemPatch, ToolDefinition, ToolInvocation,
-    ToolInvocationId,
+    AgentFileAccess, AgentId, AgentPermissions, AgentSendArgs, AgentSpawnArgs, AgentWait,
+    AgentWorkspaceChange, AgentWorkspaceChangeKind, RunLease, SystemPatch, ToolDefinition,
+    ToolInvocation, ToolInvocationId,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -155,9 +155,9 @@ impl ModelTool {
         };
         let mut definition = match self {
             Self::Spawn => schema(
-                "Start a child agent with an explicit objective. Coding children default to isolated Git worktrees. Select research for read-only local analysis or shared to request the current directory explicitly.",
+                "Start a child agent with an explicit objective. Omit workspace to use the configured default, select research for read-only analysis, worktree for isolated Git edits, or shared to use the current directory.",
                 json!({"objective": text(), "name": text(), "model": text(),
-                    "workspace": {"enum": ["worktree", "research", "shared"], "default": "worktree"},
+                    "workspace": {"enum": ["worktree", "research", "shared"]},
                     "permissions": {"type": "object", "properties": {
                         "files": {"enum": ["none", "read", "read_write"]},
                         "shell": {"type": "boolean"}, "browser": {"type": "boolean"},
@@ -249,8 +249,19 @@ pub(super) fn refusal(message: impl Into<String>) -> ToolResult {
 }
 
 impl Executor {
-    pub(super) fn tool_permitted(&self, name: &str) -> bool {
-        let Some(permissions) = self.permissions else {
+    pub(super) fn current_permissions(&self) -> Option<AgentPermissions> {
+        match &self.permission_ceiling {
+            Some(current) => Some(
+                self.permissions
+                    .unwrap_or(AgentPermissions::FULL)
+                    .intersect(current()),
+            ),
+            None => self.permissions,
+        }
+    }
+
+    pub(super) fn tool_permitted(&self, name: &str, permissions: Option<AgentPermissions>) -> bool {
+        let Some(permissions) = permissions else {
             return true;
         };
         match name {
@@ -264,29 +275,37 @@ impl Executor {
             "agent_spawn" | "agent_follow_up" => permissions.spawn,
             _ if ModelTool::named(name).is_some() => true,
             _ if super::browser::is_browser_tool(name) => permissions.browser,
-            _ if super::browser::is_mcp_tool(name) => self.mcp.is_some(),
+            _ if super::browser::is_mcp_tool(name) => {
+                self.mcp.is_some() && permissions == AgentPermissions::FULL
+            }
             _ => false,
         }
     }
 
-    pub(super) fn tool_scope_patch(&self, projection: &NativeProjection, patch: &mut SystemPatch) {
+    pub(super) fn tool_scope_patch(
+        &self,
+        projection: &NativeProjection,
+        patch: &mut SystemPatch,
+        permissions: Option<AgentPermissions>,
+    ) {
         let existing = &projection.system.tools;
-        if self.permissions.is_some() {
+        if permissions.is_some() {
             patch
                 .tools_added
-                .retain(|tool| self.tool_permitted(&tool.name));
-            self.add_tool_changes(self.tools.definitions(), existing, patch);
+                .retain(|tool| self.tool_permitted(&tool.name, permissions));
+            self.add_tool_changes(self.tools.definitions(), existing, patch, permissions);
         }
         if self.coordinated.is_some() {
             self.add_tool_changes(
                 ModelTool::ALL.into_iter().map(ModelTool::definition),
                 existing,
                 patch,
+                permissions,
             );
         }
 
         for tool in existing {
-            if (!self.tool_permitted(&tool.name)
+            if (!self.tool_permitted(&tool.name, permissions)
                 || (self.coordinated.is_none() && ModelTool::named(&tool.name).is_some()))
                 && !patch.tools_removed.contains(&tool.name)
             {
@@ -300,9 +319,10 @@ impl Executor {
         definitions: impl IntoIterator<Item = ToolDefinition>,
         existing: &[ToolDefinition],
         patch: &mut SystemPatch,
+        permissions: Option<AgentPermissions>,
     ) {
         for tool in definitions {
-            if self.tool_permitted(&tool.name)
+            if self.tool_permitted(&tool.name, permissions)
                 && !existing.contains(&tool)
                 && !patch
                     .tools_added

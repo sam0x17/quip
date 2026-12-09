@@ -1,3 +1,5 @@
+mod agents;
+
 use crate::{
     editor::Editor,
     settings::{Draft, ModelSummary, SaveControl, SaveStatus, Session, Snapshot, Source},
@@ -51,6 +53,7 @@ pub(super) struct Modal {
     draft: Draft,
     selected: usize,
     main_selection: usize,
+    agents_selection: usize,
     hit_rows: Vec<(usize, usize)>,
     pub(super) body_origin: i64,
     mode: Mode,
@@ -77,6 +80,7 @@ enum Mode {
     Instances,
     Unavailable(&'static str, &'static str),
     Appearance,
+    Agents(agents::Page),
     Edit(Box<Edit>),
 }
 
@@ -86,6 +90,7 @@ enum Field {
     Directories,
     ModelAlias,
     IdleTimeout,
+    AgentLimit(agents::Limit),
 }
 
 struct Edit {
@@ -95,7 +100,7 @@ struct Edit {
 }
 
 impl Field {
-    fn title(self) -> &'static str {
+    fn title(self) -> String {
         match self {
             Self::Prompt => {
                 "System instructions appended to Quip's default prompt (empty restores default)"
@@ -103,11 +108,16 @@ impl Field {
             Self::Directories => "Additional skill directories, one absolute path per line",
             Self::ModelAlias => "Model alias served by the external inference backend",
             Self::IdleTimeout => IDLE_TITLE,
+            Self::AgentLimit(limit) => return limit.title(),
         }
+        .into()
     }
 
     fn single_line(self) -> bool {
-        matches!(self, Self::ModelAlias | Self::IdleTimeout)
+        matches!(
+            self,
+            Self::ModelAlias | Self::IdleTimeout | Self::AgentLimit(_)
+        )
     }
 }
 
@@ -132,6 +142,7 @@ impl Modal {
             session,
             selected: 0,
             main_selection: 0,
+            agents_selection: 0,
             hit_rows: Vec::new(),
             body_origin: 0,
             mode: Mode::Main,
@@ -210,7 +221,7 @@ impl Modal {
             if matches!(self.mode, Mode::Main) {
                 return Effect::Close;
             }
-            self.show(Mode::Main);
+            self.back();
             return Effect::Stay;
         }
         if let Mode::Edit(edit) = &mut self.mode {
@@ -227,7 +238,8 @@ impl Modal {
             _ => 0,
         };
         let size = match self.mode {
-            Mode::Main => 13,
+            Mode::Main => 14,
+            Mode::Agents(page) => page.len(),
             Mode::Model => self.model_choice_count(),
             Mode::Instances => self.max_instances.unwrap_or_default() as usize,
             Mode::Appearance => 3,
@@ -240,12 +252,15 @@ impl Modal {
             .min(size.saturating_sub(1));
         // Keep focus on a checkbox after changing it, including on repeated Space.
         if choose || (key.code == KeyCode::Char(' ') && controls.is_empty()) {
+            if matches!(self.mode, Mode::Agents(agents::Page::Permissions)) && self.agent_toggle() {
+                return Effect::Stay;
+            }
             let toggle = match (&self.mode, self.selected) {
                 (Mode::Main, 3) => self.draft.lightpanda.as_mut(),
                 (Mode::Main, 5) => Some(&mut self.draft.skills_enabled),
                 (Mode::Main, 6) => Some(&mut self.draft.codex_skills),
                 (Mode::Main, 7) => Some(&mut self.draft.claude_skills),
-                (Mode::Main, 10) => Some(&mut self.draft.auto_update),
+                (Mode::Main, 11) => Some(&mut self.draft.auto_update),
                 (Mode::Appearance, 0) => Some(&mut self.draft.appearance.hide_thinking),
                 (Mode::Appearance, 1) => Some(&mut self.draft.appearance.expand_tool_output),
                 _ => None,
@@ -281,8 +296,9 @@ impl Modal {
                 4 => self.edit(Field::Prompt),
                 8 => self.edit(Field::Directories),
                 9 => self.open_appearance(),
-                11 => self.save(),
-                12 => return Effect::Close,
+                10 => self.show(Mode::Agents(agents::Page::Permissions)),
+                12 => self.save(),
+                13 => return Effect::Close,
                 _ => unreachable!(),
             },
             Mode::Model if self.draft.managed_omlx.is_some() => {
@@ -306,6 +322,7 @@ impl Modal {
                 self.accept_edit(candidate);
             }
             Mode::Appearance => self.show(Mode::Main),
+            Mode::Agents(page) => self.select_agent_option(page),
             Mode::Unavailable(..) => self.show(Mode::Main),
             Mode::Edit(_) => unreachable!(),
         }
@@ -316,7 +333,9 @@ impl Modal {
         if let Mode::Edit(edit) = &mut self.mode {
             if edit.field.single_line() && text.contains(['\r', '\n']) {
                 self.error = Some(match edit.field {
-                    Field::IdleTimeout => "Enter idle seconds on one line.".into(),
+                    Field::IdleTimeout | Field::AgentLimit(_) => {
+                        "Enter a number on one line.".into()
+                    }
                     _ => "Enter a single model alias.".into(),
                 });
             } else if let Err(error) = edit.editor.insert(text) {
@@ -327,12 +346,29 @@ impl Modal {
         }
     }
 
+    fn back(&mut self) {
+        let parent = match &self.mode {
+            Mode::Agents(agents::Page::Files | agents::Page::Workspace) => {
+                Mode::Agents(agents::Page::Permissions)
+            }
+            Mode::Edit(edit) if matches!(edit.field, Field::AgentLimit(_)) => {
+                Mode::Agents(agents::Page::Permissions)
+            }
+            _ => Mode::Main,
+        };
+        self.show(parent);
+    }
+
     fn show(&mut self, mode: Mode) {
         if matches!(self.mode, Mode::Main) {
             self.main_selection = self.selected;
+            self.agents_selection = 0;
+        } else if matches!(self.mode, Mode::Agents(agents::Page::Permissions)) {
+            self.agents_selection = self.selected;
         }
         self.selected = match mode {
             Mode::Main => self.main_selection,
+            Mode::Agents(page) => page.selected(self.draft.agents, self.agents_selection),
             Mode::Model if self.draft.managed_omlx.is_some() => self
                 .models
                 .iter()
@@ -381,7 +417,7 @@ impl Modal {
                 .collect::<Vec<_>>()
                 .join("\n"),
             Field::ModelAlias => self.model_alias().unwrap_or_default().to_owned(),
-            Field::IdleTimeout => String::new(),
+            Field::IdleTimeout | Field::AgentLimit(_) => String::new(),
         };
         let mut editor = Editor::new();
         if let Err(error) = editor.set_text(&value) {
@@ -400,7 +436,8 @@ impl Modal {
             return;
         };
         let value = edit.editor.text();
-        if value == edit.initial && !matches!(edit.field, Field::IdleTimeout) {
+        if value == edit.initial && !matches!(edit.field, Field::IdleTimeout | Field::AgentLimit(_))
+        {
             self.show(Mode::Main);
             return;
         }
@@ -418,6 +455,12 @@ impl Modal {
             }
             Field::ModelAlias => {
                 candidate.model_alias = Some(value.trim().to_owned());
+            }
+            Field::AgentLimit(limit) => {
+                if let Err(error) = limit.set(&mut candidate.agents, value) {
+                    self.error = Some(error);
+                    return;
+                }
             }
             Field::IdleTimeout => {
                 let value = value.trim();
@@ -445,7 +488,7 @@ impl Modal {
             return;
         }
         self.draft = candidate;
-        self.show(Mode::Main);
+        self.back();
     }
 
     fn model_alias(&self) -> Option<&str> {
@@ -559,6 +602,7 @@ impl Modal {
                 self.draft.additional_skill_dirs.len()
             ),
             "Appearance".into(),
+            agents::Page::Permissions.title().into(),
             checkbox("Automatic Quip updates", self.draft.auto_update),
             if dirty {
                 "Save and apply changes"
@@ -622,7 +666,7 @@ impl Modal {
             }
         } else {
             match &self.mode {
-                Mode::Main | Mode::Model | Mode::Instances | Mode::Appearance => {
+                Mode::Main | Mode::Model | Mode::Instances | Mode::Appearance | Mode::Agents(_) => {
                     let options = match &self.mode {
                         Mode::Main => {
                             let title = if self.original == self.draft {
@@ -667,6 +711,16 @@ impl Modal {
                             (1..=self.max_instances.unwrap_or_default())
                                 .map(|count| count.to_string())
                                 .collect()
+                        }
+                        Mode::Agents(page) => {
+                            push_text(
+                                &mut rows,
+                                page.title(),
+                                " ",
+                                width,
+                                accent.add_modifier(Modifier::BOLD),
+                            );
+                            page.options(self.draft.agents)
                         }
                         Mode::Appearance => {
                             push_text(
@@ -733,7 +787,7 @@ impl Modal {
                     rows.push(hint(&[("escape/ctrl+c", "cancel")], muted));
                 }
                 Mode::Edit(edit) => {
-                    push_text(&mut rows, edit.field.title(), " ", width, accent);
+                    push_text(&mut rows, &edit.field.title(), " ", width, accent);
                     rows.push(Line::raw(""));
                     let max_rows = height.saturating_sub(rows.len() as u16 + 6).clamp(1, 8);
                     let single = edit.field.single_line();
@@ -750,7 +804,7 @@ impl Modal {
                         start + edit_view.cursor.1,
                     ));
                     rows.push(Line::raw(""));
-                    let keys = if matches!(edit.field, Field::IdleTimeout) {
+                    let keys = if edit.field.single_line() {
                         INPUT_HINT
                     } else {
                         EDIT_HINT
@@ -1154,23 +1208,89 @@ mod tests {
     }
 
     #[test]
+    fn agent_permissions_have_nested_navigation_and_keep_shell_within_file_access() {
+        use quip_types::{AgentFileAccess, AgentPermissions, AgentWorkspaceChoice};
+        let (host, mut modal) = fixture(false);
+        select(&mut modal, 10);
+        assert_eq!(modal.draft.agents.permissions, AgentPermissions::FULL);
+        select(&mut modal, 0);
+        assert_eq!(modal.selected, 2);
+        select(&mut modal, 1);
+        assert_eq!(modal.draft.agents.permissions.files, AgentFileAccess::Read);
+        assert!(!modal.draft.agents.permissions.shell);
+        select(&mut modal, 1);
+        assert!(modal.error.is_some());
+        assert!(!modal.draft.agents.permissions.shell);
+        select(&mut modal, 0);
+        select(&mut modal, 2);
+        assert!(!modal.draft.agents.permissions.shell);
+        select(&mut modal, 1);
+        assert!(modal.draft.agents.permissions.shell);
+        select(&mut modal, 2);
+        assert!(!modal.draft.agents.permissions.browser);
+        modal.rows(40, 18, Style::default(), Style::default());
+        let (row, _) = *modal.hit_rows.iter().find(|(_, idx)| *idx == 3).unwrap();
+        modal.click(row as u16);
+        assert!(!modal.draft.agents.permissions.spawn);
+        select(&mut modal, 6);
+        assert_eq!(modal.selected, 0);
+        select(&mut modal, 2);
+        assert_eq!(
+            modal.draft.agents.default_workspace,
+            AgentWorkspaceChoice::Research
+        );
+        assert_eq!(modal.selected, 6);
+        select(&mut modal, 6);
+        assert_eq!(modal.selected, 2);
+        modal.key(key(KeyCode::Esc));
+        assert_eq!(modal.selected, 6);
+        modal.key(key(KeyCode::Esc));
+        assert_eq!(modal.selected, 10);
+        assert_eq!(modal.key(key(KeyCode::Esc)), Effect::Close);
+        assert!(host.session.saved.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn agent_limits_validate_before_returning_to_the_focused_row() {
+        let (_, mut modal) = fixture(false);
+        select(&mut modal, 10);
+        for (row, invalid, valid) in [(4, "65", "64"), (5, "0", "16")] {
+            select(&mut modal, row);
+            let original = modal.draft.agents;
+            modal.paste(invalid);
+            modal.key(key(KeyCode::Enter));
+            assert!(modal.error.is_some());
+            assert_eq!(modal.draft.agents, original);
+            modal.key(key(KeyCode::Esc));
+            assert_eq!(modal.selected, row);
+            select(&mut modal, row);
+            modal.paste(valid);
+            modal.key(key(KeyCode::Enter));
+            assert_eq!(modal.selected, row);
+            assert!(!matches!(modal.mode, Mode::Edit(_)));
+        }
+        assert_eq!(modal.draft.agents.max_fan_out.get(), 64);
+        assert_eq!(modal.draft.agents.max_depth.get(), 16);
+    }
+
+    #[test]
     fn keyboard_and_mouse_toggle_automatic_updates_on_the_focused_row() {
         let (_, mut modal) = fixture(false);
         modal.draft.auto_update = true;
         modal.original.auto_update = true;
-        select(&mut modal, 10);
-        assert_eq!(modal.main_options()[10], "[ ]  Automatic Quip updates");
+        select(&mut modal, 11);
+        assert_eq!(modal.main_options()[11], "[ ]  Automatic Quip updates");
         modal.key(key(KeyCode::Char(' ')));
-        assert_eq!(modal.main_options()[10], "[✔]  Automatic Quip updates");
+        assert_eq!(modal.main_options()[11], "[✔]  Automatic Quip updates");
 
         modal.rows(40, 18, Style::default(), Style::default());
         let &(row, _) = modal
             .hit_rows
             .iter()
-            .find(|(_, index)| *index == 10)
+            .find(|(_, index)| *index == 11)
             .unwrap();
         assert_eq!(modal.click(row as u16), Effect::Stay);
-        assert_eq!(modal.selected, 10);
+        assert_eq!(modal.selected, 11);
         assert!(!modal.draft.auto_update);
         assert!(modal.original.auto_update);
     }
@@ -1257,7 +1377,7 @@ mod tests {
         for fail in [false, true] {
             let (host, mut modal) = fixture(fail);
             modal.draft.codex_skills = false;
-            select(&mut modal, 11);
+            select(&mut modal, 12);
             assert!(modal.pending());
             let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), async {
                 loop {

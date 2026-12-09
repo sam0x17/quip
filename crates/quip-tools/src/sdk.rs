@@ -27,6 +27,9 @@ impl ToolResult {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ToolError {
+    /// Admission was refused before any external effect.
+    #[error("{0}")]
+    Refused(String),
     #[error("invalid tool input: {0}")]
     Invalid(String),
     #[error("{0}")]

@@ -99,7 +99,7 @@ impl Supervisor {
                 if self.workspace_busy(&prepared) {
                     continue;
                 }
-                let model = self.coordination.policy.model.clone();
+                let model = self.coordination.model.clone();
                 match self
                     .journal
                     .call(move |store| store.claim_agent_turn(id, &model, crate::now_ms()))
@@ -165,7 +165,7 @@ impl Supervisor {
         recover: bool,
     ) -> Result<()> {
         let coordination = &self.coordination;
-        let policy = coordination.policy.clone();
+        let policy = coordination.policy(coordination.settings());
         let blobs = self.blobs.clone();
         let git_result = self.inspect_agent_result(run_id).await?;
         self.journal

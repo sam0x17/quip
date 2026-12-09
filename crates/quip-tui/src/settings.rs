@@ -4,7 +4,7 @@
 //! complete configuration and the revision used to detect concurrent edits.
 
 use quip_runtime::RuntimePaths;
-use quip_types::DisplayProfile;
+use quip_types::{AgentSettings, DisplayProfile};
 use std::{future::Future, num::NonZeroU32, path::PathBuf, pin::Pin, sync::Arc};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -14,6 +14,7 @@ pub struct Draft {
     pub model_alias: Option<String>,
     pub lightpanda: Option<bool>,
     pub auto_update: bool,
+    pub agents: AgentSettings,
     pub managed_omlx: Option<ManagedOmlxDraft>,
     pub system_prompt: String,
     pub appearance: quip_types::Appearance,

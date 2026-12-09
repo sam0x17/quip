@@ -439,6 +439,7 @@ impl Fixture {
             browser: None,
             mcp: None,
             permissions: None,
+            permission_ceiling: None,
             coordinated: None,
         };
         Self {

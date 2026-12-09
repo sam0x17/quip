@@ -50,11 +50,12 @@ pub use browser::LightpandaConfig;
 pub use client::{Client, proxy_rpc};
 pub use environment::EnvironmentStore;
 #[cfg(feature = "server")]
-pub use execution::{AgentSettings, ExecutionConfig};
+pub use execution::ExecutionConfig;
 pub use lifecycle::read_shutdown_receipt;
 #[cfg(feature = "client")]
 pub use lifecycle::{abort_shutdown, commit_shutdown, lifecycle_status, prepare_shutdown};
 pub use paths::RuntimePaths;
+pub use quip_types::AgentSettings;
 #[cfg(feature = "server")]
 pub use server::{ReadyCallback, ServeOptions, serve, serve_with_executor, serve_with_options};
 #[cfg(feature = "server")]

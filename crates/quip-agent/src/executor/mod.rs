@@ -161,7 +161,10 @@ pub struct Executor {
     pub skill_catalog: Option<Arc<quip_tools::skills::SkillCatalog>>,
     pub browser: Option<Arc<dyn BrowserTools>>,
     pub mcp: Option<Arc<dyn ExternalTools>>,
+    /// Durable upper bound assigned to this chat.
     pub permissions: Option<AgentPermissions>,
+    /// Current global ceiling, sampled again immediately before tool dispatch.
+    pub permission_ceiling: Option<Arc<dyn Fn() -> AgentPermissions + Send + Sync>>,
     pub coordinated: Option<Arc<dyn CoordinatedTools>>,
 }
 
@@ -233,7 +236,7 @@ impl Executor {
         if let Err(error) = self.tool_context.validate() {
             return self.block(lease, error.to_string()).await;
         }
-        let mut system_initialized = false;
+        let mut initialized_permissions = None;
         let mut skills_refreshed = false;
         let mut mail_staged = false;
         let mut steering_checked = false;
@@ -246,6 +249,7 @@ impl Executor {
                 Err(ExecutorError::Invariant(reason)) => return self.block(lease, reason).await,
                 Err(error) => return Err(error),
             };
+            let permissions = self.current_permissions();
             if !skills_refreshed {
                 skills_refreshed = true;
                 match self
@@ -270,7 +274,7 @@ impl Executor {
                         .await;
                 }
             }
-            if !system_initialized {
+            if initialized_permissions != Some(permissions) {
                 let mut patch = if loaded.initialized {
                     SystemPatch::default()
                 } else {
@@ -293,11 +297,13 @@ impl Executor {
                         .sections
                         .push(("active_goal".into(), goal_prompt.map(str::to_owned)));
                 }
-                if let Err(error) = self.skill_index_patch(&loaded.projection, &mut patch) {
+                if let Err(error) =
+                    self.skill_index_patch(&loaded.projection, &mut patch, permissions)
+                {
                     return self.block(lease, error.to_string()).await;
                 }
-                self.tool_scope_patch(&loaded.projection, &mut patch);
-                system_initialized = true;
+                self.tool_scope_patch(&loaded.projection, &mut patch, permissions);
+                initialized_permissions = Some(permissions);
                 if patch != SystemPatch::default() {
                     self.append(lease, &loaded.branch, NodePayload::SystemPatch(patch))
                         .await?;
@@ -344,7 +350,7 @@ impl Executor {
                     .await;
             }
             let external_patch = self
-                .external_tools_patch(&loaded.projection, &cancellation)
+                .external_tools_patch(&loaded.projection, &cancellation, permissions)
                 .await;
             if cancellation.is_cancelled() {
                 return self

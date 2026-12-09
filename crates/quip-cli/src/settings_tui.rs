@@ -65,6 +65,7 @@ impl Source for SettingsSource {
                 .as_ref()
                 .map(|_| original.lightpanda),
             auto_update: original.auto_update,
+            agents: original.agents,
             system_prompt: original.system_prompt.clone(),
             appearance: original.appearance,
             skills_enabled: original.skills.enabled,
@@ -126,6 +127,7 @@ impl Session for EditSession {
                 && *candidate
                     == (Settings {
                         auto_update: candidate.auto_update,
+                        agents: candidate.agents,
                         appearance: candidate.appearance,
                         lightpanda: candidate.lightpanda,
                         ..self.original.clone()
@@ -133,11 +135,13 @@ impl Session for EditSession {
             {
                 let message = match (
                     candidate.auto_update != self.original.auto_update,
+                    candidate.agents != self.original.agents,
                     candidate.appearance != self.original.appearance,
                     candidate.lightpanda != self.original.lightpanda,
                 ) {
-                    (false, true, false) => "Appearance saved.",
-                    (false, false, true) => "Lightpanda setting saved.",
+                    (false, false, true, false) => "Appearance saved.",
+                    (false, false, false, true) => "Lightpanda setting saved.",
+                    (false, true, false, false) => "Agent settings saved.",
                     _ => "Settings saved.",
                 };
                 control.begin_apply()?;
@@ -345,6 +349,7 @@ impl EditSession {
         }
         settings.system_prompt.clone_from(&draft.system_prompt);
         settings.auto_update = draft.auto_update;
+        settings.agents = draft.agents;
         settings.appearance = draft.appearance;
         settings.skills.enabled = draft.skills_enabled;
         settings.skills.codex = draft.codex_skills;
@@ -565,6 +570,44 @@ mod tests {
             }
         }
         assert!(SettingsSource.open(&paths).unwrap().draft.auto_update);
+    }
+
+    #[tokio::test]
+    async fn agent_settings_save_in_place_and_reject_a_stale_draft() {
+        use quip_types::{AgentPermissions, AgentWorkspaceChoice};
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let original = Settings {
+            execution: ExecutionSettings::ManagedOmlx(ManagedOmlxSettings::new(
+                "/fixture/python".into(),
+            )),
+            ..Settings::default()
+        };
+        store.initialize(original.clone()).unwrap();
+        let mut panel = SettingsSource.open(&paths).unwrap();
+        let mut stale = SettingsSource.open(&paths).unwrap();
+        panel.draft.agents.permissions = AgentPermissions::RESEARCH;
+        panel.draft.agents.permissions.spawn = false;
+        panel.draft.agents.max_depth = 5u16.try_into().unwrap();
+        panel.draft.agents.max_fan_out = 12u16.try_into().unwrap();
+        panel.draft.agents.default_workspace = AgentWorkspaceChoice::Research;
+        let desired = panel.draft.agents;
+        assert_eq!(
+            panel.session.save(Some(panel.draft)).await.unwrap().message,
+            "Agent settings saved."
+        );
+        let saved = store.load().unwrap();
+        assert_eq!(saved.settings.agents, desired);
+        assert_eq!(saved.settings.execution, original.execution);
+        assert_eq!(SettingsSource.open(&paths).unwrap().draft.agents, desired);
+        stale.draft.agents.permissions.browser = false;
+        assert_eq!(
+            stale.session.save(Some(stale.draft)).await.err().unwrap(),
+            SettingsError::Conflict.to_string()
+        );
+        assert_eq!(store.load().unwrap().stamp, saved.stamp);
     }
 
     #[tokio::test]

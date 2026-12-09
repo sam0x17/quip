@@ -1,4 +1,7 @@
 use super::*;
+use quip_runtime::{
+    CredentialMode, ExecutionSettings, ExternalQwenSettings, Settings, SettingsStore,
+};
 
 const QUESTION: &str = "Which fixture value should I report?";
 const ANSWER: &str = "Report the fixture value 42.";
@@ -394,6 +397,237 @@ async fn coordinated_exchange(with_goal: bool) {
             .await
             .is_err()
     );
+    daemon.stop().await;
+}
+
+fn policy_store(fixture: &Fixture, endpoint: String) -> SettingsStore {
+    let store = SettingsStore::open(&fixture.paths.config).unwrap();
+    store
+        .initialize(Settings {
+            execution: ExecutionSettings::ExternalQwen(ExternalQwenSettings {
+                model: "fixture-qwen".into(),
+                endpoint,
+                context_tokens: 65_536,
+                output_tokens: 4096,
+                ..ExternalQwenSettings::default()
+            }),
+            ..Settings::default()
+        })
+        .unwrap();
+    store
+}
+
+async fn start_from_settings(fixture: &Fixture, store: &SettingsStore) -> (Daemon, Client) {
+    let config = store
+        .load()
+        .unwrap()
+        .settings
+        .execution_config(std::env::current_exe().unwrap(), CredentialMode::Foreground)
+        .unwrap()
+        .unwrap();
+    fixture.start_config(Some(config)).await
+}
+
+fn update_agents(store: &SettingsStore, edit: impl FnOnce(&mut AgentSettings)) {
+    let snapshot = store.load().unwrap();
+    let mut settings = snapshot.settings;
+    edit(&mut settings.agents);
+    store.update(&snapshot.stamp, settings).unwrap();
+}
+
+fn advertised(request: &Value, name: &str) -> bool {
+    request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tool| tool["function"]["name"] == name)
+}
+
+async fn assert_refused(client: &mut Client, run: RunId, name: &str) {
+    let tools = invocations(client, run).await;
+    let tool = tools.iter().find(|tool| tool.name == name).unwrap();
+    assert_eq!(tool.state, ToolState::Settled, "{tool:?}");
+    let outcome = tool.outcome.as_ref().unwrap();
+    assert!(outcome.is_error, "{outcome:?}");
+    assert!(
+        outcome.content.iter().any(|part| matches!(
+            part,
+            ContentBlock::Text { text } if text.contains("permissions")
+        )),
+        "{outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn settings_revoke_an_advertised_write_and_resume_restores_access() {
+    let fixture = Fixture::new();
+    let (provider, endpoint) = listener().await;
+    let store = policy_store(&fixture, endpoint);
+    let (daemon, mut client) = start_from_settings(&fixture, &store).await;
+    let session = fixture.session(&mut client).await;
+    let run = receipt_run(&command(
+        ask(
+            &mut client,
+            ClientAction::StartTurn(Box::new(prompt(&session, 0))),
+        )
+        .await,
+    ));
+    let (mut call, first) = request(&provider).await;
+    assert!(advertised(&first, "write"));
+    update_agents(&store, |agents| {
+        agents.permissions = AgentPermissions::RESEARCH
+    });
+    let write = json!({"path":"output.txt","content":"saved after resume"});
+    reply(&mut call, &tool("stale-write", "write", write.clone())).await;
+
+    let (pending_reply, restricted) = request(&provider).await;
+    assert_research_tools(&restricted);
+    assert_refused(&mut client, run.id, "write").await;
+    assert!(!fixture.cwd.join("output.txt").exists());
+    let shell = UserShellRequest {
+        id: CommandId::new(),
+        session_id: session.id,
+        branch_id: session.active_branch,
+        command: ":".into(),
+        exclude_from_context: true,
+    };
+    assert!(matches!(
+        client.request(ClientAction::UserShell(Box::new(UserShellAction::Start(shell)))).await,
+        Err(RuntimeError::Remote(ProtocolError { code: ErrorCode::InvalidRequest, message, .. }))
+            if message.contains("shell")
+    ));
+    ask(
+        &mut client,
+        ClientAction::CancelTurn(Box::new(CommandRequest::new(Command::RequestRunPause {
+            lease: run.lease(),
+        }))),
+    )
+    .await;
+    let paused = finished_run(&mut client, run.id).await;
+    assert_eq!(paused.state, RunState::Paused);
+    drop(pending_reply);
+    drop(client);
+    daemon.stop().await;
+
+    // Reconnect to the original chat and grant access after the replacement daemon started.
+    let (daemon, mut client) = start_from_settings(&fixture, &store).await;
+    update_agents(&store, |agents| agents.permissions = AgentPermissions::FULL);
+    ask(
+        &mut client,
+        ClientAction::ResumeTurn(Box::new(CommandRequest::new(Command::ResumeRun {
+            run_id: run.id,
+            expected_epoch: paused.epoch,
+        }))),
+    )
+    .await;
+    let (mut call, resumed) = request(&provider).await;
+    assert!(advertised(&resumed, "write"));
+    reply(&mut call, &tool("allowed-write", "write", write)).await;
+    let (mut call, _) = request(&provider).await;
+    assert_eq!(
+        fs::read_to_string(fixture.cwd.join("output.txt")).unwrap(),
+        "saved after resume"
+    );
+    say(&mut call, "Saved.").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    assert_eq!(invocations(&mut client, run.id).await.len(), 2);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn live_spawn_limits_and_workspace_preserve_a_childs_permission_ceiling() {
+    let fixture = Fixture::new();
+    let (provider, endpoint) = listener().await;
+    let store = policy_store(&fixture, endpoint);
+    let (daemon, mut client) = start_from_settings(&fixture, &store).await;
+    let parent = fixture.session(&mut client).await;
+    update_agents(&store, |agents| {
+        agents.default_workspace = AgentWorkspaceChoice::Research;
+        agents.max_fan_out = std::num::NonZeroU16::MIN;
+        agents.max_depth = std::num::NonZeroU16::MIN;
+    });
+    let spawn = |session_id| AgentControlRequest {
+        id: CommandId::new(),
+        session_id,
+        command: AgentUserCommand::Spawn(Box::new(AgentSpawnArgs {
+            objective: "Inspect the fixture".into(),
+            model: None,
+            name: None,
+            permissions: None,
+            workspace: None,
+        })),
+    };
+    let AgentCommandResult::Agent(child) = control(&mut client, &spawn(parent.id)).await.result
+    else {
+        panic!("expected child");
+    };
+    assert_eq!(child.workspace, AgentWorkspace::Research);
+    assert_eq!(child.permissions, AgentPermissions::RESEARCH);
+    let (mut call, first) = request(&provider).await;
+    assert_research_tools(&first);
+    let run = active_run(&mut client, child.id).await;
+    for (session, reason) in [(parent.id, "active agent limit"), (child.id, "depth limit")] {
+        let error = client
+            .request(ClientAction::AgentCommand(Box::new(spawn(session))))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, RuntimeError::Remote(ref refusal) if refusal.message.contains(reason)),
+            "{error}"
+        );
+    }
+
+    reply(
+        &mut call,
+        &tool(
+            "too-deep",
+            "agent_spawn",
+            json!({"objective":"Inspect the fixture"}),
+        ),
+    )
+    .await;
+    let (mut call, rejected) = request(&provider).await;
+    assert!(rejected["messages"].to_string().contains("depth limit"));
+    assert!(list(&mut client, child.id).await.is_empty());
+    let tools = invocations(&mut client, run.id).await;
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].state, ToolState::Settled);
+    assert!(tools[0].outcome.as_ref().unwrap().is_error);
+
+    let secret = "child read marker";
+    fs::write(fixture.cwd.join("private.txt"), secret).unwrap();
+    update_agents(&store, |agents| {
+        agents.permissions.files = AgentFileAccess::None;
+        agents.permissions.shell = false;
+    });
+    reply(
+        &mut call,
+        &tool("stale-read", "read", json!({"path":"private.txt"})),
+    )
+    .await;
+    let (mut call, restricted) = request(&provider).await;
+    assert!(!advertised(&restricted, "read"));
+    assert!(!restricted["messages"].to_string().contains(secret));
+    assert_refused(&mut client, run.id, "read").await;
+    update_agents(&store, |agents| agents.permissions = AgentPermissions::FULL);
+    reply(
+        &mut call,
+        &tool(
+            "above-child-ceiling",
+            "write",
+            json!({"path":"child.txt","content":"surprise"}),
+        ),
+    )
+    .await;
+    let (mut call, restored) = request(&provider).await;
+    assert_research_tools(&restored);
+    assert_refused(&mut client, run.id, "write").await;
+    assert!(!fixture.cwd.join("child.txt").exists());
+    say(&mut call, "Finished.").await;
+    child_at(&mut client, child.id, AgentState::Complete).await;
     daemon.stop().await;
 }
 

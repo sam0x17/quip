@@ -10,46 +10,17 @@ use quip_agent::executor::{
 use quip_store::{AgentActor, AgentPolicy, Store, StoreError};
 use quip_tools::ToolResult;
 use serde::Serialize;
-use std::{num::NonZeroU16, path::Path};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{Mutex, Notify};
 
 const PAGE: u32 = 32;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct AgentSettings {
-    pub max_fan_out: NonZeroU16,
-    pub max_depth: NonZeroU16,
-    pub permissions: AgentPermissions,
-    pub default_workspace: AgentWorkspaceChoice,
-}
-
-impl Default for AgentSettings {
-    fn default() -> Self {
-        Self {
-            max_fan_out: NonZeroU16::new(4).unwrap(),
-            max_depth: NonZeroU16::new(2).unwrap(),
-            permissions: AgentPermissions::FULL,
-            default_workspace: AgentWorkspaceChoice::Worktree,
-        }
-    }
-}
-
-impl AgentSettings {
-    pub(crate) fn is_default(&self) -> bool {
-        *self == Self::default()
-    }
-
-    pub(crate) fn valid(self) -> bool {
-        self.max_fan_out.get() <= 64
-            && self.max_depth.get() <= 16
-            && (!self.permissions.shell || self.permissions.files == AgentFileAccess::ReadWrite)
-    }
-}
-
 pub(super) struct Coordination {
     journal: JournalHandle,
-    policy: AgentPolicy,
+    model: String,
+    initial_settings: AgentSettings,
+    saved_settings: Option<crate::SettingsStore>,
+    settings_seen: AtomicBool,
     blobs: Arc<BlobStore>,
     workspaces: workspace::Workspaces,
     signal: Arc<Notify>,
@@ -60,23 +31,62 @@ impl Coordination {
     pub(super) fn new(
         journal: JournalHandle,
         blobs: Arc<BlobStore>,
-        state: &Path,
+        paths: &RuntimePaths,
         tools: Arc<NativeTools>,
-        model: String,
-        settings: AgentSettings,
+        config: &ExecutionConfig,
     ) -> Result<Self> {
-        let mut policy = AgentPolicy::new(model);
-        policy.max_fan_out = settings.max_fan_out;
-        policy.max_depth = settings.max_depth;
-        policy.root_permissions = settings.permissions;
+        let saved_settings = config
+            .agents_from_settings
+            .then(|| crate::SettingsStore::open(&paths.config))
+            .transpose()
+            .map_err(|error| RuntimeError::State(error.to_string()))?;
+        let settings_seen = saved_settings
+            .as_ref()
+            .is_some_and(|store| !matches!(store.load(), Err(crate::SettingsError::Missing)));
         Ok(Self {
-            workspaces: workspace::Workspaces::new(state, journal.clone(), tools),
+            workspaces: workspace::Workspaces::new(&paths.state, journal.clone(), tools),
             journal,
-            policy,
+            model: config.provider.profile().model.clone(),
+            initial_settings: config.agents,
+            saved_settings,
+            settings_seen: AtomicBool::new(settings_seen),
             blobs,
             signal: Arc::new(Notify::new()),
             spawn_lock: Mutex::new(()),
         })
+    }
+
+    pub(super) fn settings(&self) -> AgentSettings {
+        let Some(store) = &self.saved_settings else {
+            return self.initial_settings;
+        };
+        match store.load() {
+            Ok(snapshot) => {
+                self.settings_seen.store(true, Ordering::Relaxed);
+                snapshot.settings.agents
+            }
+            Err(crate::SettingsError::Missing) if !self.settings_seen.load(Ordering::Relaxed) => {
+                self.initial_settings
+            }
+            // Once configured, a deleted or unreadable policy cannot grant tools.
+            Err(_) => AgentSettings {
+                permissions: AgentPermissions {
+                    files: AgentFileAccess::None,
+                    shell: false,
+                    browser: false,
+                    spawn: false,
+                },
+                ..self.initial_settings
+            },
+        }
+    }
+
+    fn policy(&self, settings: AgentSettings) -> AgentPolicy {
+        let mut policy = AgentPolicy::new(self.model.clone());
+        policy.max_fan_out = settings.max_fan_out;
+        policy.max_depth = settings.max_depth;
+        policy.root_permissions = settings.permissions;
+        policy
     }
 
     fn signal(&self) {
@@ -88,7 +98,16 @@ impl Coordination {
         actor: AgentActor,
         request: AgentRequest,
     ) -> quip_store::Result<AgentOutcome> {
-        let policy = self.policy.clone();
+        self.apply_with_policy(actor, request, self.policy(self.settings()))
+            .await
+    }
+
+    async fn apply_with_policy(
+        &self,
+        actor: AgentActor,
+        request: AgentRequest,
+        policy: AgentPolicy,
+    ) -> quip_store::Result<AgentOutcome> {
         let blobs = self.blobs.clone();
         let result = self
             .journal
@@ -117,14 +136,14 @@ impl Coordination {
         change: AgentWorkspaceChange,
         cancellation: Cancellation,
     ) -> std::result::Result<ToolResult, ToolError> {
-        let ceiling = self.policy.root_permissions;
+        let ceiling = self.settings().permissions;
         let permissions = self
             .registered(operation.session_id)
             .await
             .map_err(tool_error)?
             .map_or(ceiling, |agent| agent.permissions.intersect(ceiling));
         if !permissions.shell || permissions.files != AgentFileAccess::ReadWrite {
-            return Err(ToolError::Invalid(
+            return Err(ToolError::Refused(
                 "Git workspace changes require write and process access in the parent checkout"
                     .into(),
             ));
@@ -148,10 +167,11 @@ impl Coordination {
             lock = self.spawn_lock.lock() => lock,
         };
         let current = self.registered(id).await.map_err(tool_error)?;
+        let settings = self.settings();
         let workspace_choice = args.workspace.unwrap_or_else(|| {
             current
                 .as_ref()
-                .map_or(checkout.default_workspace, |agent| match agent.workspace {
+                .map_or(settings.default_workspace, |agent| match agent.workspace {
                     AgentWorkspace::Research => AgentWorkspaceChoice::Research,
                     AgentWorkspace::Shared => AgentWorkspaceChoice::Shared,
                     AgentWorkspace::Worktree { .. } => AgentWorkspaceChoice::Worktree,
@@ -161,8 +181,8 @@ impl Coordination {
             .registered(parent)
             .await
             .map_err(tool_error)?
-            .map_or(self.policy.root_permissions, |record| {
-                record.permissions.intersect(self.policy.root_permissions)
+            .map_or(settings.permissions, |record| {
+                record.permissions.intersect(settings.permissions)
             });
         let limit = if workspace_choice == AgentWorkspaceChoice::Research {
             ceiling.intersect(AgentPermissions::RESEARCH)
@@ -213,19 +233,20 @@ impl Coordination {
             return Ok(outcome);
         }
         if !limit.spawn || !limit.allows(permissions) {
-            return Err(ToolError::Invalid(
+            return Err(ToolError::Refused(
                 "child permissions exceed the parent or workspace policy".into(),
             ));
         }
         let check = spec.clone();
-        let policy = self.policy.clone();
+        let policy = self.policy(settings);
+        let preflight_policy = policy.clone();
         self.journal
-            .call(move |store| store.preflight_agent_spawn(actor, &policy, &check))
+            .call(move |store| store.preflight_agent_spawn(actor, &preflight_policy, &check))
             .await
-            .map_err(tool_error)?;
+            .map_err(|error| ToolError::Refused(error.to_string()))?;
         if workspace_choice == AgentWorkspaceChoice::Worktree {
             if !ceiling.shell || ceiling.files != AgentFileAccess::ReadWrite {
-                return Err(ToolError::Invalid("Git worktree creation requires write and process access in the parent checkout".into()));
+                return Err(ToolError::Refused("Git worktree creation requires write and process access in the parent checkout".into()));
             }
             spec.workspace = self
                 .workspaces
@@ -242,12 +263,13 @@ impl Coordination {
                 )
                 .await?;
         }
-        self.apply(
+        self.apply_with_policy(
             actor,
             AgentRequest {
                 id: operation,
                 command: AgentCommand::Spawn(Box::new(spec)),
             },
+            policy,
         )
         .await
         .map_err(|error| {
@@ -322,7 +344,6 @@ impl Coordination {
 
 struct SpawnCheckout<'a> {
     context: &'a ToolContext,
-    default_workspace: AgentWorkspaceChoice,
     model_tool: Option<(RunLease, ToolInvocationId)>,
     cancellation: Cancellation,
 }
@@ -332,7 +353,6 @@ struct ModelCoordination {
     coordination: Arc<Coordination>,
     session: SessionId,
     tool_context: ToolContext,
-    default_workspace: AgentWorkspaceChoice,
 }
 
 impl CoordinatedTools for ModelCoordination {
@@ -362,7 +382,6 @@ impl CoordinatedTools for ModelCoordination {
                             args,
                             SpawnCheckout {
                                 context: &self.tool_context,
-                                default_workspace: self.default_workspace,
                                 model_tool: Some((lease, invocation)),
                                 cancellation,
                             },
@@ -532,7 +551,6 @@ impl Supervisor {
             coordination: self.coordination.clone(),
             session,
             tool_context: context.clone(),
-            default_workspace: self.config.agents.default_workspace,
         })
     }
 
@@ -565,7 +583,6 @@ impl Supervisor {
                         *args,
                         SpawnCheckout {
                             context: &prepared.tool_context,
-                            default_workspace: self.config.agents.default_workspace,
                             model_tool: None,
                             cancellation: Cancellation::new(),
                         },

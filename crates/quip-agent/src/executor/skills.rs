@@ -62,7 +62,7 @@ impl Executor {
         let catalog = self
             .skill_catalog
             .clone()
-            .filter(|_| self.tool_permitted("load_skill"));
+            .filter(|_| self.tool_permitted("load_skill", self.current_permissions()));
         let artifacts = StoredArtifacts(self.blobs.clone());
         let journal_lifetime = self.journal.clone();
         let worker_cancellation = cancellation.child_token();
@@ -167,11 +167,12 @@ impl Executor {
         &self,
         projection: &NativeProjection,
         patch: &mut SystemPatch,
+        permissions: Option<AgentPermissions>,
     ) -> Result<(), ExecutorError> {
         let catalog = self
             .skill_catalog
             .as_ref()
-            .filter(|_| self.tool_permitted("load_skill"));
+            .filter(|_| self.tool_permitted("load_skill", permissions));
         let index = catalog
             .map(|catalog| catalog.prompt_index())
             .transpose()

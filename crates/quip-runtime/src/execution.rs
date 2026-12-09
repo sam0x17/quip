@@ -5,7 +5,6 @@ mod branch_summary;
 mod chat_models;
 pub(crate) mod goals;
 mod user_shell;
-pub use agents::AgentSettings;
 pub(crate) use branch_summary::SummaryHistory;
 
 use crate::{
@@ -49,6 +48,7 @@ pub struct ExecutionConfig {
     pub(crate) engine_routes: Option<Arc<crate::engine::EngineRoutes>>,
     pub(crate) chat_models: Arc<[ChatModel]>,
     pub agents: AgentSettings,
+    pub(crate) agents_from_settings: bool,
 }
 
 impl ExecutionConfig {
@@ -135,6 +135,7 @@ impl ExecutionConfig {
             engine_routes: None,
             chat_models: Arc::from([model]),
             agents: AgentSettings::default(),
+            agents_from_settings: false,
         })
     }
 
@@ -227,10 +228,9 @@ impl Supervisor {
             coordination: Arc::new(agents::Coordination::new(
                 journal.clone(),
                 blobs.clone(),
-                &paths.state,
+                paths,
                 tools,
-                config.provider.profile().model.clone(),
-                config.agents,
+                &config,
             )?),
             blobs,
             stopping: false,
@@ -239,9 +239,9 @@ impl Supervisor {
             browsers: config
                 .lightpanda
                 .clone()
-                .map(|browser| Browsers::new(browser, paths))
+                .map(|browser| Browsers::new(browser, paths, config.agents_from_settings))
                 .transpose()?,
-            mcp: McpServers::new(paths)?,
+            mcp: McpServers::new(paths, config.agents_from_settings)?,
             config,
             journal,
             active: HashMap::new(),
@@ -654,9 +654,8 @@ impl Supervisor {
             (goal, wake) => goal.or(wake),
         };
         let lease = run.lease();
-        // Generic MCP servers can perform arbitrary operations. Only an unrestricted
-        // root chat receives the adapter for its approved server definitions.
-        let mcp = if root_session && self.config.agents.permissions == AgentPermissions::FULL {
+        // Only roots receive this adapter. Discovery and dispatch both require full access.
+        let mcp = if root_session {
             self.mcp.for_turn(
                 run.session_id,
                 lease,
@@ -674,9 +673,8 @@ impl Supervisor {
         });
         let permissions = child
             .as_ref()
-            .map_or(self.config.agents.permissions, |child| {
-                child.permissions.intersect(self.config.agents.permissions)
-            });
+            .map_or(AgentPermissions::FULL, |child| child.permissions);
+        let coordination = self.coordination.clone();
         // A coordinated child's durable mailbox and worktree belong to a persistent chat.
         let coordinated = ephemeral
             .is_none()
@@ -717,6 +715,7 @@ impl Supervisor {
             observer: Some(previews.begin(lease)),
             skill_catalog: None,
             permissions: Some(permissions),
+            permission_ceiling: Some(Arc::new(move || coordination.settings().permissions)),
             coordinated,
             browser: self
                 .browsers

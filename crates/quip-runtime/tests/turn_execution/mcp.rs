@@ -1,5 +1,8 @@
 use super::*;
-use quip_runtime::{Settings, SettingsStore, settings::McpServerSettings};
+use quip_runtime::{
+    CredentialMode, ExecutionSettings, ExternalQwenSettings, Settings, SettingsStore,
+    settings::McpServerSettings,
+};
 
 const NOTE_TOOL: &str = "mcp__notes__write_note";
 const STORED: &str = "saved by configured MCP";
@@ -247,6 +250,50 @@ async fn lost_mcp_result_requires_reconciliation_without_repeating_the_call() {
         "disconnect\n"
     );
     provider.finish().await;
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn tightening_agent_permissions_refuses_an_advertised_external_tool() {
+    let fixture = Fixture::new();
+    let (store, original) = initialize(&fixture);
+    let (provider, endpoint) = listener().await;
+    let mut settings = original.settings;
+    settings.execution = ExecutionSettings::ExternalQwen(ExternalQwenSettings {
+        endpoint,
+        model: "fixture-qwen".into(),
+        ..ExternalQwenSettings::default()
+    });
+    let snapshot = store.update(&original.stamp, settings).unwrap();
+    let config = snapshot
+        .settings
+        .execution_config(std::env::current_exe().unwrap(), CredentialMode::Foreground)
+        .unwrap();
+    let (daemon, mut client) = fixture.start_config(config).await;
+    let session = chat(&fixture, &mut client, "restricted").await;
+    let run = start_turn(&mut client, &session).await;
+    let (mut call, first) = request(&provider).await;
+    assert!(has_tool(&first));
+    let mut restricted = snapshot.settings;
+    restricted.agents.permissions.shell = false;
+    store.update(&snapshot.stamp, restricted).unwrap();
+    reply(&mut call, &tool("stale-mcp", NOTE_TOOL, json!({}))).await;
+    let (mut call, next) = request(&provider).await;
+    assert!(!has_tool(&next));
+    assert!(!fixture.cwd.join("notes-calls").exists());
+    let tools = invocations(&mut client, run.id).await;
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].state, ToolState::Settled);
+    assert!(tools[0].outcome.as_ref().unwrap().is_error);
+    reply(
+        &mut call,
+        &(delta(json!({"content":"Done."}), json!("stop")) + "data: [DONE]\n\n"),
+    )
+    .await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
     daemon.stop().await;
 }
 

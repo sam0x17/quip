@@ -78,7 +78,7 @@ done
             ))),
             process_observer: Arc::new(NoProcesses),
         };
-        let pool = Browsers::new(config, &paths).unwrap();
+        let pool = Browsers::new(config, &paths, true).unwrap();
         Self {
             root,
             executable,
@@ -92,17 +92,11 @@ done
         self.root.path().join(name)
     }
 
-    fn update_enabled(&self, enabled: bool) {
+    fn update_settings(&self, edit: impl FnOnce(&mut Settings)) {
         let original = self.settings.load().unwrap();
-        self.settings
-            .update(
-                &original.stamp,
-                Settings {
-                    lightpanda: enabled,
-                    ..original.settings
-                },
-            )
-            .unwrap();
+        let mut settings = original.settings;
+        edit(&mut settings);
+        self.settings.update(&original.stamp, settings).unwrap();
     }
 }
 
@@ -118,6 +112,15 @@ async fn wait_for_path(path: &Path) {
 
 #[tokio::test]
 async fn disabling_during_startup_refuses_before_browser_dispatch() {
+    check_startup_refusal(|settings| settings.lightpanda = false).await;
+}
+
+#[tokio::test]
+async fn revoking_browser_permission_during_startup_refuses_before_browser_dispatch() {
+    check_startup_refusal(|settings| settings.agents.permissions.browser = false).await;
+}
+
+async fn check_startup_refusal(edit: impl FnOnce(&mut Settings)) {
     let mut fixture = Fixture::new();
     let browser = fixture.pool.session(SessionId::new());
     let cancellation = Cancellation::new();
@@ -131,7 +134,7 @@ async fn disabling_during_startup_refuses_before_browser_dispatch() {
         ),
         async {
             wait_for_path(&fixture.marker("profile")).await;
-            fixture.update_enabled(false);
+            fixture.update_settings(edit);
             fs::write(fixture.marker("ready"), []).unwrap();
         },
     );

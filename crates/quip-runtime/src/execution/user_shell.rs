@@ -216,13 +216,14 @@ impl Supervisor {
                 "daemon is busy; retry the shell command",
             ));
         }
-        if !self.config.agents.permissions.shell
-            || self.config.agents.permissions.files != AgentFileAccess::ReadWrite
-        {
-            return Err(protocol(
-                ErrorCode::InvalidRequest,
-                "shell commands require write and process access in settings",
-            ));
+        let coordination = self.coordination.clone();
+        let shell_allowed = move || {
+            let permissions = coordination.settings().permissions;
+            permissions.shell && permissions.files == AgentFileAccess::ReadWrite
+        };
+        const DENIED: &str = "shell commands require write and process access in settings";
+        if !shell_allowed() {
+            return Err(protocol(ErrorCode::InvalidRequest, DENIED));
         }
         let session = journal
             .get_session(scope.session_id)
@@ -296,6 +297,9 @@ impl Supervisor {
             .user_shells
             .tasks
             .spawn(async move {
+                if !shell_allowed() {
+                    return ShellOutcome::empty(UserShellStatus::Failed(DENIED.into()), false);
+                }
                 ShellOutcome::from_native(tools.user_shell(command, &context, worker_cancel).await)
             })
             .id();

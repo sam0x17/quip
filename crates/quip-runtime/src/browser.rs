@@ -32,11 +32,16 @@ struct Shared {
     config: LightpandaConfig,
     settings: SettingsStore,
     settings_optional: bool,
+    agents_from_settings: bool,
     catalog: OnceCell<Vec<ToolDefinition>>,
 }
 
 impl Browsers {
-    pub(crate) fn new(mut config: LightpandaConfig, paths: &RuntimePaths) -> Result<Self> {
+    pub(crate) fn new(
+        mut config: LightpandaConfig,
+        paths: &RuntimePaths,
+        agents_from_settings: bool,
+    ) -> Result<Self> {
         if !config.executable.is_absolute() || config.idle_timeout.is_zero() {
             return Err(RuntimeError::State(
                 "invalid Lightpanda configuration".into(),
@@ -56,6 +61,7 @@ impl Browsers {
                 config,
                 settings,
                 settings_optional,
+                agents_from_settings,
                 catalog: OnceCell::new(),
             }),
             sessions: HashMap::new(),
@@ -121,7 +127,10 @@ impl Browsers {
 impl Shared {
     fn enabled(&self) -> bool {
         match self.settings.load() {
-            Ok(snapshot) => snapshot.settings.lightpanda,
+            Ok(snapshot) => {
+                snapshot.settings.lightpanda
+                    && (!self.agents_from_settings || snapshot.settings.agents.permissions.browser)
+            }
             Err(SettingsError::Missing) => self.settings_optional,
             Err(_) => false,
         }

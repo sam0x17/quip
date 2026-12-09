@@ -678,6 +678,7 @@ impl Settings {
     ) {
         config.custom_system_prompt = self.system_prompt.clone();
         config.agents = self.agents;
+        config.agents_from_settings = true;
         config.request_options.replay_thinking = replay_thinking;
         config.policy.replay_thinking = replay_thinking;
         config.skill_settings = quip_tools::skills::SkillSettings {
