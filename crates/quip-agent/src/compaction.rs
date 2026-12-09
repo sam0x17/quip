@@ -56,10 +56,11 @@ pub fn estimate_text(text: &str) -> TokenEstimate {
     TokenEstimate::new(byte_tokens(text.len() as u64))
 }
 
-/// Costs outside serialized conversation text. Image tokens must come from the
-/// selected provider's image preprocessing/tokenizer, or a conservative bound.
-/// These costs remain fixed during this compaction; they are never discarded to
-/// make an otherwise impossible context appear to fit.
+/// Costs outside serialized conversation text that compaction cannot reduce.
+/// They are never discarded to make an otherwise impossible context appear to
+/// fit. Images that belong to a message are charged in
+/// [`ContextCosts::message_images`] instead, because summarizing the message
+/// removes them; `images` holds only image tokens no message carries.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FixedContextCosts {
     pub system_prompt: u64,
@@ -101,6 +102,44 @@ impl FixedContextCosts {
             tool_schemas: tools,
             images: image_tokens,
             other: other_tokens,
+        }
+    }
+}
+
+/// Every prompt cost of one projection: fixed costs plus the tokens each
+/// message carries beyond its serialized text.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContextCosts {
+    pub fixed: FixedContextCosts,
+    /// Vision tokens of the images in each message, indexed like
+    /// `NativeProjection::messages`. Empty means no message has images. Image
+    /// tokens must come from the selected provider's image preprocessing, or
+    /// a conservative bound. A summarized message takes its images with it,
+    /// while a retained message keeps charging them.
+    pub message_images: Vec<u64>,
+}
+
+impl ContextCosts {
+    pub fn total(&self) -> u64 {
+        self.fixed
+            .total()
+            .saturating_add(self.images(0..self.message_images.len()))
+    }
+
+    fn images(&self, messages: std::ops::Range<usize>) -> u64 {
+        self.message_images
+            .get(messages)
+            .unwrap_or_default()
+            .iter()
+            .fold(0_u64, |sum, tokens| sum.saturating_add(*tokens))
+    }
+}
+
+impl From<FixedContextCosts> for ContextCosts {
+    fn from(fixed: FixedContextCosts) -> Self {
+        Self {
+            fixed,
+            message_images: Vec::new(),
         }
     }
 }
@@ -188,6 +227,11 @@ pub enum CompactionReason {
     Threshold,
     Manual,
     CapacityRecovery,
+    /// The provider request exceeds a bound that is not a token count, such
+    /// as the number or total size of images. Everything before the newest
+    /// message or tool group is summarized, so its images still reach the
+    /// model and as few images as possible remain.
+    RequestLimit,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -198,6 +242,10 @@ pub enum CompactionError {
     InvalidProjection(&'static str),
     #[error("fixed prompt, tool and image costs leave no room for a summary")]
     FixedContextTooLarge,
+    #[error(
+        "the newest message and its images need about {tokens} tokens, but at most {limit} fit beside a summary in this context; send fewer images"
+    )]
+    NewestMessageTooLarge { tokens: u64, limit: u64 },
     #[error("the provider context cannot hold summary controls, output and a transcript segment")]
     NoSummaryCapacity,
     #[error("a complete UTF-8 character cannot fit in this transcript chunk")]
@@ -455,13 +503,21 @@ fn summary_fixed_tokens() -> u64 {
 /// Select a closed prefix while retaining whole source nodes and tool groups.
 /// Capacity recovery summarizes the entire closed active projection so a giant
 /// newest tool result cannot remain unchanged in the retried request.
+///
+/// Each message's image tokens count only while it is retained. A summary
+/// carries text, not images, so automatic compaction never summarizes a final
+/// user message that has images: the summary budget shrinks to make room for
+/// it, and planning fails when even a minimal summary cannot fit beside it.
+/// Only manual compaction, which the user asks for, may summarize it.
 pub fn plan_compaction<'a>(
     projection: &'a NativeProjection,
     source_revision: Revision,
     policy: CompactionPolicy,
-    fixed: FixedContextCosts,
+    costs: impl Into<ContextCosts>,
     reason: CompactionReason,
 ) -> Result<Option<CompactionPlan<'a>>, CompactionError> {
+    let costs = costs.into();
+    let fixed = costs.fixed;
     policy.validate()?;
     if !projection.issues.is_empty() || projection.tool_groups.iter().any(|group| !group.complete) {
         return Err(CompactionError::InvalidProjection(
@@ -475,6 +531,19 @@ pub fn plan_compaction<'a>(
             "source/message counts differ",
         ));
     }
+    if !costs.message_images.is_empty() && costs.message_images.len() != count {
+        return Err(CompactionError::InvalidProjection(
+            "image costs do not match the projection's messages",
+        ));
+    }
+    let estimate = |messages: std::ops::Range<usize>| {
+        estimate_messages_for_context(
+            &projection.messages[messages.clone()],
+            policy.replay_thinking,
+        )
+        .tokens
+        .saturating_add(costs.images(messages))
+    };
     let mut end = 0;
     let mut boundaries = vec![0];
     for group in &projection.tool_groups {
@@ -493,11 +562,7 @@ pub fn plan_compaction<'a>(
             "tool groups omit messages",
         ));
     }
-    let estimated = TokenEstimate::new(
-        estimate_messages_for_context(&projection.messages, policy.replay_thinking)
-            .tokens
-            .saturating_add(fixed.total()),
-    );
+    let estimated = TokenEstimate::new(estimate(0..count).saturating_add(fixed.total()));
     if reason == CompactionReason::Threshold && estimated.tokens <= policy.trigger_tokens() {
         return Ok(None);
     }
@@ -515,7 +580,7 @@ pub fn plan_compaction<'a>(
         .and_then(|value| value.checked_sub(policy.summary_retry_output_tokens))
         .and_then(|value| value.checked_sub(8))
         .ok_or(CompactionError::NoSummaryCapacity)?;
-    let summary_limit = 32_768
+    let mut summary_limit = 32_768
         .min(policy.context_window / 4)
         .min(summary_room)
         .min(available);
@@ -532,7 +597,10 @@ pub fn plan_compaction<'a>(
     let mut start = usize::from(carry_prior);
     let mut previous_summary = if carry_prior { prior } else { "" };
     let retain_capacity = available - summary_limit;
-    let recent_target = if reason == CompactionReason::CapacityRecovery {
+    let recent_target = if matches!(
+        reason,
+        CompactionReason::CapacityRecovery | CompactionReason::RequestLimit
+    ) {
         0
     } else {
         policy.keep_recent_tokens.min(retain_capacity)
@@ -543,12 +611,7 @@ pub fn plan_compaction<'a>(
         if boundary < start {
             break;
         }
-        let candidate = estimate_messages_for_context(
-            &projection.messages[boundary..keep],
-            policy.replay_thinking,
-        )
-        .tokens
-        .saturating_add(retained);
+        let candidate = estimate(boundary..keep).saturating_add(retained);
         if candidate > recent_target {
             break;
         }
@@ -556,16 +619,29 @@ pub fn plan_compaction<'a>(
         keep = boundary;
     }
     if keep == count
-        && reason != CompactionReason::CapacityRecovery
         && let Some(&last) = boundaries
             .iter()
             .rev()
             .find(|&&boundary| boundary >= start && boundary < count)
     {
-        let candidate =
-            estimate_messages_for_context(&projection.messages[last..], policy.replay_thinking)
-                .tokens;
-        if candidate <= retain_capacity {
+        let candidate = estimate(last..count);
+        if reason != CompactionReason::CapacityRecovery && candidate <= retain_capacity {
+            keep = last;
+            retained = candidate;
+        } else if reason != CompactionReason::Manual && newest_image_prompt(projection, last) {
+            // The summarizer sees only a placeholder for each image, so the
+            // model would answer a prompt whose images it never received.
+            // Shrink the summary to make room, but not below one initial
+            // summary response.
+            let floor = policy.summary_initial_output_tokens.min(summary_limit);
+            let limit = available - floor;
+            if candidate > limit {
+                return Err(CompactionError::NewestMessageTooLarge {
+                    tokens: candidate,
+                    limit,
+                });
+            }
+            summary_limit = summary_limit.min(available - candidate);
             keep = last;
             retained = candidate;
         }
@@ -597,6 +673,19 @@ pub fn plan_compaction<'a>(
         blob_store: None,
         instructions: None,
     }))
+}
+
+/// Whether the newest source unit, starting at `first`, is user input with
+/// images rather than a tool group or the projected checkpoint summary.
+fn newest_image_prompt(projection: &NativeProjection, first: usize) -> bool {
+    (first > 0 || projection.checkpoint_summary.is_none())
+        && projection.messages[first..].iter().any(|message| {
+            message.role == Role::User
+                && message
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::Image { .. }))
+        })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

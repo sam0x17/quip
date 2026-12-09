@@ -38,13 +38,13 @@ quip --print 'Inspect the failing tests'
 quip --json 'Inspect the failing tests'
 ```
 
-Attach files at launch with `quip "@notes for review.md" @screenshot.png "Compare these"`. In a chat, drop files into the editor or press Ctrl-V to paste from the clipboard. Quip sends the captured contents, including when you queue the message for later. Each file can be up to 4 MiB. Images can be PNG, JPEG, GIF, or WebP.
+Attach files at launch with `quip "@notes for review.md" @screenshot.png "Compare these"`. In a chat, drop files into the editor or press Ctrl-V to paste from the clipboard. Quip sends the captured contents, including when you queue the message for later. Each file can be up to 4 MiB. Images can be PNG, JPEG, GIF, or WebP. Context sizing charges an image for its pixel dimensions, not its file size: a 1920 x 1080 screenshot counts as 2,042 tokens however it is encoded. Quip sends images at their original size. The oMLX and llama.cpp servers that Quip manages scale large ones down. An endpoint that Quip does not manage is charged as if it might not.
 
 Inside a chat, use `/rename`, `/tree`, `/fork`, and `/clone` to manage its history. Use `/goal` to start or inspect ongoing work and `/agents` to see delegated tasks or send a reply. Coding agents use separate Git worktrees by default. While a turn runs, Enter steers after its current tool group, Alt+Enter queues a follow-up, and Alt+Up brings queued text back into the editor. Use Ctrl-X or `/copy` to copy the last assistant reply. Double Ctrl-C detaches the terminal. Type `/hotkeys` for the keyboard shortcuts.
 
 Open **Agent permissions and coordination** in `/settings` to change file, shell, browser, and subagent access for all chats. Saved permissions take effect on the next tool call. The same panel sets the maximum number of active children per agent (default 4), the maximum nesting depth (default 2), and the workspace for new subagents.
 
-Quip compacts context automatically as a chat fills up. In an idle chat, use `/compact` to summarize older messages now. You can tell it what to preserve, for example `/compact keep the failing tests and the attempted fixes`. The original messages and tool results stay in the transcript.
+Quip compacts context automatically as a chat fills up. In an idle chat, use `/compact` to summarize older messages now. You can tell it what to preserve, for example `/compact keep the failing tests and the attempted fixes`. The original messages and tool results stay in the transcript. A summary keeps text but not images, so automatic compaction never summarizes the message you just sent if it has images. If that message is too large to fit beside a summary, the turn stops and asks you to send fewer images.
 
 The development daemon also runs on x86_64 Linux with an existing Qwen-compatible endpoint. The macOS migration command supports explicit qwen-pi service cutover and rollback. Additional Pi interface controls are under development. [Development guide](docs/development.md) · [Implementation progress](docs/progress.md) · [Reviewed plan](docs/implementation-plan.md)
 

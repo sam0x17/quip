@@ -56,6 +56,29 @@ match the backend's rendered chat template. Without it, context sizing uses a
 conservative estimate. Tokenization can load model weights and shares inference
 admission with generation and compaction.
 
+Tokenizer routes accept only text. When images are in context, Quip counts the
+request with its image parts removed and adds an estimate for each image. Each
+image is charged the Qwen4 vision tokens for the width and height in its stored
+header, plus two delimiter tokens. Without a tokenizer, the same image estimate
+is added to the text estimate. An external endpoint, saved or given with
+`--endpoint`, may not downscale like the oMLX server. It is charged the largest
+of the oMLX, unscaled processor, and llama.cpp counts: 11,752 tokens for a
+4000 x 3000 photo instead of oMLX's 3,074. An unreadable header costs the
+profile's largest image (16,386 tokens for an unmanaged endpoint). Unlike Pi,
+which resizes images to at most 2000 x 2000 pixels before sending them, Quip
+sends stored images unchanged and leaves resizing to the server.
+
+Compaction charges each image to the message that carries it. Summarizing older
+turns therefore frees their images, and only images in retained messages count
+against the room left for a summary. A summary cannot carry an image, so when
+the last message in context is user input with images, automatic compaction
+keeps it. It shrinks the summary budget to make room, but not below the
+summary's initial output limit (4,096 tokens on the Mac and 32K profiles). If
+the message still does not fit, the run blocks with an explanation instead of
+answering a summary of it. A request over a request size limit, such as 16
+images or 32 MiB of images, summarizes everything before its newest message or
+tool group, then retries once.
+
 The CLI defaults to model `local-qwen4`, a 1,048,576-token context, and a
 32,768-token output ceiling. These are the existing Mac profile's settings.
 Use `--model`, `--context-tokens`, and `--output-tokens` for another supported

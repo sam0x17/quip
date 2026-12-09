@@ -41,6 +41,9 @@ mod mail_execution;
 #[path = "executor_coordinated/mod.rs"]
 mod coordinated_execution;
 
+#[path = "executor_images/mod.rs"]
+mod image_execution;
+
 struct MemoryJournal {
     store: Mutex<Store>,
     replay_next_start: AtomicBool,
@@ -566,7 +569,8 @@ async fn read_request(stream: TcpStream) -> (TcpStream, Value) {
         }
     }
     let length = length.expect("provider request needs a bounded content length");
-    assert!(length < 2 * 1024 * 1024);
+    // Image tests send multi-MiB data URLs.
+    assert!(length < 8 * 1024 * 1024);
     let mut bytes = vec![0; length];
     reader.read_exact(&mut bytes).await.unwrap();
     (reader.into_inner(), serde_json::from_slice(&bytes).unwrap())

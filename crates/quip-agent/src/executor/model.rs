@@ -57,7 +57,7 @@ impl Executor {
         (lease, provider): (RunLease, &OpenAiProvider),
         loaded: &LoadedContext,
         policy: CompactionPolicy,
-        fixed: FixedContextCosts,
+        costs: &ContextCosts,
         reason: CompactionReason,
         (cancellation, revoked): (&Cancellation, Option<&Cancellation>),
     ) -> Result<bool, ExecutorError> {
@@ -65,10 +65,15 @@ impl Executor {
             &loaded.projection,
             loaded.branch.context_revision,
             policy,
-            fixed,
+            costs.clone(),
             reason,
         )
-        .map_err(|error| ExecutorError::Invariant(error.to_string()))?;
+        .map_err(|error| match error {
+            CompactionError::NewestMessageTooLarge { .. } => {
+                ExecutorError::Context(error.to_string())
+            }
+            error => ExecutorError::Invariant(error.to_string()),
+        })?;
         let Some(plan) = plan else {
             return Ok(false);
         };
@@ -114,17 +119,54 @@ impl Executor {
         }
     }
 }
-pub fn fixed_costs(projection: &NativeProjection) -> FixedContextCosts {
-    let image_tokens = projection
+
+/// Image sizes read from stored headers, keyed by content hash. Blobs are
+/// immutable, so each distinct image is opened and verified once per run
+/// instead of before every model request.
+#[derive(Debug, Default)]
+pub struct ImageSizes(HashMap<String, Option<ImageDimensions>>);
+
+impl ImageSizes {
+    fn get(&mut self, blobs: &BlobStore, source: &BlobRef) -> Option<ImageDimensions> {
+        *self
+            .0
+            .entry(source.sha256.clone())
+            .or_insert_with(|| bridge::stored_image_dimensions(blobs, source))
+    }
+}
+
+/// Prompt costs outside the serialized conversation text. The system prompt
+/// and tool schemas are fixed. Each image in a user message, tool result, or
+/// delivered queued input is charged to its message as its Qwen4 vision
+/// expansion for the provider's preprocessing, using the size in the stored
+/// header, so compaction frees it with the message. An unreadable header is
+/// charged that backend's largest image, never the blob's byte length.
+pub fn context_costs(
+    projection: &NativeProjection,
+    blobs: &BlobStore,
+    images: ImageTokenProfile,
+    sizes: &mut ImageSizes,
+) -> ContextCosts {
+    let message_images = projection
         .messages
         .iter()
-        .flat_map(|message| &message.content)
-        .filter_map(|block| match block {
-            ContentBlock::Image { source } => Some(source.byte_length),
-            _ => None,
+        .map(|message| {
+            message
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::Image { source } => {
+                        Some(images.image_tokens(sizes.get(blobs, source)))
+                    }
+                    _ => None,
+                })
+                .fold(0_u64, u64::saturating_add)
         })
-        .fold(0_u64, u64::saturating_add);
-    FixedContextCosts::from_system(&projection.system, image_tokens, 0)
+        .collect();
+    ContextCosts {
+        fixed: FixedContextCosts::from_system(&projection.system, 0, 0),
+        message_images,
+    }
 }
 pub(super) fn is_capacity(error: &ModelError) -> bool {
     matches!(

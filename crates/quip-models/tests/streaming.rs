@@ -493,14 +493,13 @@ async fn configured_tokenizer_uses_identical_text_tool_history_and_reasoning_map
 }
 
 #[tokio::test]
-async fn counting_requires_explicit_endpoint_and_refuses_images_without_http() {
+async fn counting_requires_an_explicit_endpoint_and_makes_no_request_without_one() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!(
         "http://{}/v1/chat/completions",
         listener.local_addr().unwrap()
     );
-    let config = EndpointConfig::new(&endpoint).unwrap();
-    let unconfigured = provider(config.clone());
+    let unconfigured = provider(EndpointConfig::new(&endpoint).unwrap());
     assert!(!unconfigured.supports_token_counting());
     assert_eq!(
         unconfigured
@@ -510,32 +509,76 @@ async fn counting_requires_explicit_endpoint_and_refuses_images_without_http() {
             .kind,
         ErrorKind::Unsupported
     );
-    let model = provider(
-        config
-            .with_tokenizer_endpoint(&format!(
-                "http://{}/tokenize",
-                listener.local_addr().unwrap()
-            ))
-            .unwrap(),
-    );
-    let req = CompletionRequest {
-        messages: vec![RequestMessage::User {
-            content: vec![UserContent::Image(ImageSource::Inline {
-                media_type: "image/png".into(),
-                bytes: vec![1, 2, 3],
-            })],
-        }],
-        ..Default::default()
-    };
-    assert_eq!(
-        model.count_tokens(&req).await.unwrap_err().kind,
-        ErrorKind::Unsupported
-    );
     assert!(
         tokio::time::timeout(Duration::from_millis(30), listener.accept())
             .await
             .is_err()
     );
+}
+
+/// A PNG signature and IHDR declaring the given size.
+fn png(width: u32, height: u32) -> Vec<u8> {
+    let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+    bytes.extend_from_slice(&width.to_be_bytes());
+    bytes.extend_from_slice(&height.to_be_bytes());
+    bytes.extend_from_slice(&[8, 2, 0, 0, 0]);
+    bytes
+}
+
+#[tokio::test]
+async fn counting_sends_text_only_and_adds_labeled_image_estimates() {
+    let image = |width, height| {
+        UserContent::Image(ImageSource::Inline {
+            media_type: "image/png".into(),
+            bytes: png(width, height),
+        })
+    };
+    let req = CompletionRequest {
+        messages: vec![RequestMessage::User {
+            content: vec![
+                UserContent::Text("Compare these".into()),
+                image(1920, 1080),
+                image(4000, 3000),
+            ],
+        }],
+        ..Default::default()
+    };
+    let (config, generation_server) = fake_server(
+        200,
+        "text/event-stream",
+        vec![
+            delta(json!({"content":"ok"}), json!("stop")),
+            b"data: [DONE]\n\n".to_vec(),
+        ],
+    )
+    .await;
+    provider(config).complete(req.clone()).await.unwrap();
+    let generation = generation_server.await.unwrap();
+    let (config, counting_server) = fake_server_route(
+        200,
+        "application/json",
+        vec![br#"{"count":9,"max_model_len":1048576,"tokens":[1,2,3,4,5,6,7,8,9]}"#.to_vec()],
+        Some(OMLX_COUNT_PATH),
+    )
+    .await;
+    let count = provider(config).count_tokens(&req).await.unwrap();
+    // oMLX: 1920 x 1080 is 2,042 tokens; 4000 x 3000 is thumbnailed to
+    // 2048 x 1536, or 3,074 tokens.
+    assert_eq!(count.input_tokens, 9 + 2_042 + 3_074);
+    assert_eq!(count.backend_max_model_len, Some(1_048_576));
+    assert_eq!(
+        count.exactness,
+        TokenCountExactness::BackendTextAndToolsWithEstimatedImages
+    );
+    let counting = counting_server.await.unwrap();
+    assert_eq!(
+        counting["messages"],
+        json!([{"role":"user","content":[{"type":"text","text":"Compare these"}]}])
+    );
+    let sent = generation["messages"][0]["content"].as_array().unwrap();
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[0], counting["messages"][0]["content"][0]);
+    assert!(sent[1..].iter().all(|part| part["type"] == "image_url"));
 }
 
 #[tokio::test]
@@ -757,18 +800,30 @@ async fn llama_preserves_media_in_its_tool_reply_before_backend_file_collection(
             })
         );
     }
-    let config = EndpointConfig::new("http://127.0.0.1:1/v1/chat/completions")
-        .unwrap()
-        .with_tokenizer_endpoint("http://127.0.0.1:1/v1/chat/completions/input_tokens")
-        .unwrap();
+    // Counting sends the same replies without their media. Neither byte
+    // string has a readable header, so each image costs llama.cpp's largest.
+    let (config, count_server) = fake_server_route(
+        200,
+        "application/json",
+        vec![br#"{"input_tokens":739,"object":"response.input_tokens"}"#.to_vec()],
+        Some(LLAMA_COUNT_PATH),
+    )
+    .await;
+    let count = llama_provider(config).count_tokens(&req).await.unwrap();
+    assert_eq!(count.input_tokens, 739 + 2 * 2_118);
     assert_eq!(
-        llama_provider(config)
-            .count_tokens(&req)
-            .await
-            .unwrap_err()
-            .kind,
-        ErrorKind::Unsupported
+        count.exactness,
+        TokenCountExactness::BackendTextAndToolsWithEstimatedImages
     );
+    let counted = count_server.await.unwrap();
+    let mut expected = wire.clone();
+    for index in [3, 4] {
+        expected["messages"][index]["content"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(1);
+    }
+    assert_eq!(counted, expected);
 }
 
 /// The pinned llama.cpp chat parser copies `tool_call_id` and each tool call's

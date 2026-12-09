@@ -1,3 +1,4 @@
+use crate::vision::ImageTokenProfile;
 use quip_types::TokenUsage;
 use std::fmt;
 
@@ -62,6 +63,8 @@ pub struct ProviderProfile {
     pub qwen_reasoning: bool,
     pub stream_usage: bool,
     pub require_done: bool,
+    /// Vision preprocessing used to charge image prompt tokens before dispatch.
+    pub image_tokens: ImageTokenProfile,
 }
 
 impl ProviderProfile {
@@ -75,6 +78,7 @@ impl ProviderProfile {
             qwen_reasoning: true,
             stream_usage: true,
             require_done: true,
+            image_tokens: ImageTokenProfile::Qwen4Omlx,
         }
     }
 
@@ -85,6 +89,7 @@ impl ProviderProfile {
     pub fn qwen_llama_cpp(model: impl Into<String>) -> Self {
         Self {
             protocol: ProviderProtocol::LlamaCpp,
+            image_tokens: ImageTokenProfile::Qwen4LlamaCpp,
             ..Self::qwen_omlx(model)
         }
     }
@@ -100,6 +105,7 @@ impl ProviderProfile {
             qwen_reasoning: false,
             stream_usage: false,
             require_done: true,
+            image_tokens: ImageTokenProfile::Qwen4Conservative,
         }
     }
 }
@@ -220,6 +226,10 @@ pub enum TokenCountExactness {
     /// Uses the backend's generation template for text and tool messages. This
     /// is not an independent hardware-capacity or backend-version measurement.
     BackendTextAndTools,
+    /// The backend counted text and tools with every image part removed, and
+    /// each image added the profile's vision-token estimate for its header
+    /// dimensions. The image share has not been confirmed by a backend.
+    BackendTextAndToolsWithEstimatedImages,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
