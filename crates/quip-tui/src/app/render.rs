@@ -309,6 +309,7 @@ impl App {
         if self.session.is_none() {
             return Vec::new();
         }
+        self.input.close_hint_until = None;
         let surface = self.surface(width, height);
         let mut lines: Vec<_> = surface.document.into_iter().chain(surface.dock).collect();
         if let Some(session) = &self.session
@@ -403,8 +404,16 @@ impl App {
             .or_else(|| self.model.clone())
             .unwrap_or_else(|| "no-model".into());
 
+        let location = if self.input.close_hint_until.is_some() {
+            Line::styled(
+                truncate("Press Ctrl+C again to close", width, "..."),
+                role("accent"),
+            )
+        } else {
+            Line::styled(truncate(&safe_text(&cwd), width, "..."), role("dim"))
+        };
         [
-            Line::styled(truncate(&safe_text(&cwd), width, "..."), role("dim")),
+            location,
             footer_stats(parts.join(" "), &safe_text(&model), width),
         ]
     }
