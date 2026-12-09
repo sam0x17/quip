@@ -314,12 +314,10 @@ mod tests {
                 media_type: "image/png".into(),
             },
         };
-        let steer_node = if let Command::QueueInput { input, .. } = &mut steer.command {
-            input.attachments.push(attachment.clone());
-            input.id
-        } else {
+        let Command::QueueInput { input, .. } = &mut steer.command else {
             unreachable!()
         };
+        input.attachments.push(attachment.clone());
         store.execute(&follow_up, 3).unwrap();
         let receipt = store.execute(&steer, 4).unwrap();
         drop(store);
@@ -330,9 +328,6 @@ mod tests {
             store.advance_input(lease, false, 6).unwrap(),
             InputAdvance::Appended
         ));
-        let node = store.get_session_node(session_id, steer_node).unwrap();
-        assert!(matches!(node.payload, NodePayload::Message(message)
-            if message.role == Role::User && message.content[1] == attachment.block()));
         assert!(matches!(
             store.advance_input(lease, false, 7).unwrap(),
             InputAdvance::Empty
@@ -366,9 +361,8 @@ mod tests {
         );
         let history = store.read_branch(branch_id, None, 100).unwrap();
         assert_eq!(history.len(), 2);
-        assert_eq!(
-            history[0].payload,
-            NodePayload::Message(Message::text(Role::User, "steering"))
-        );
+        let mut expected = Message::text(Role::User, "steering");
+        expected.content.push(attachment.block());
+        assert_eq!(history[0].payload, NodePayload::Message(expected));
     }
 }
