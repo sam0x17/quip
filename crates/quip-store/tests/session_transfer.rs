@@ -739,7 +739,11 @@ fn damaged_files_are_rejected_without_a_partial_chat() {
             record["unexpected"] = json!(true);
         }
     });
-    check(&mut target, &unknown, "not valid");
+    check(
+        &mut target,
+        &unknown,
+        "record 2 does not match the export format",
+    );
 
     let reordered = {
         let text = std::str::from_utf8(&bytes).unwrap();
@@ -963,10 +967,25 @@ fn limits_are_enforced_before_reading_unbounded_input() {
     let inspected = inspect_session_export(&extended[..]);
     assert!(
         matches!(&inspected, Err(StoreError::Invalid(message))
-            if message == &format!(
-                "export format {} is not supported; this build reads format {SESSION_EXPORT_VERSION}",
-                SESSION_EXPORT_VERSION + 1
-            )),
+        if message == &format!(
+            "export format {} is not supported; this build reads format {SESSION_EXPORT_VERSION}",
+            SESSION_EXPORT_VERSION + 1
+        )),
+        "{inspected:?}"
+    );
+    // Parser messages quote the file's strings, so they are not repeated.
+    let mut hostile = bytes[..header_end].to_vec();
+    hostile.extend_from_slice(b"{\"type\":\"\\u001b]0;PWNED\\u0007\\u001b[2J\"}\n");
+    let inspected = inspect_session_export(&hostile[..]);
+    assert!(
+        matches!(&inspected, Err(StoreError::Invalid(message))
+            if message == "export record 2 does not match the export format"),
+        "{inspected:?}"
+    );
+    let inspected = inspect_session_export(&b"{\"type\": \x1b[2J\n"[..]);
+    assert!(
+        matches!(&inspected, Err(StoreError::Invalid(message))
+            if message == "export record 1 is not valid JSON"),
         "{inspected:?}"
     );
     // The current format still rejects an unknown header field.

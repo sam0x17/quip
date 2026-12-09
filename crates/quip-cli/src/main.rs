@@ -395,12 +395,26 @@ enum SessionAction {
     },
 }
 
+/// Errors can carry text from files and peers. Escape control characters other
+/// than line breaks and tabs so they cannot drive the terminal.
+fn terminal_safe(text: &str) -> String {
+    text.chars()
+        .map(|character| {
+            if character.is_control() && !matches!(character, '\n' | '\t') {
+                character.escape_default().collect()
+            } else {
+                character.to_string()
+            }
+        })
+        .collect()
+}
+
 fn main() {
     if let Err(error) = launch() {
         if error.is::<doctor_cli::ChecksFailed>() {
             std::process::exit(1);
         }
-        eprintln!("quip: {error}");
+        eprintln!("quip: {}", terminal_safe(&error.to_string()));
         let code = if let Some(error) = error.downcast_ref::<print::PrintExitError>() {
             i32::from(error.exit_code())
         } else if matches!(
@@ -458,7 +472,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         {
             Ok(exported) => println!("Exported to: {}", exported.path.display()),
             Err(error) => {
-                eprintln!("Error: {error}");
+                eprintln!("Error: {}", terminal_safe(&error.to_string()));
                 std::process::exit(1);
             }
         }
@@ -1050,6 +1064,14 @@ async fn fork_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_safe_errors_escape_control_characters_but_keep_line_breaks() {
+        assert_eq!(
+            terminal_safe("bad \u{1b}[2J\r\u{7}name\n\tnext λ"),
+            "bad \\u{1b}[2J\\r\\u{7}name\n\tnext λ"
+        );
+    }
 
     #[test]
     fn export_destinations_follow_pi_extension_rules() {

@@ -218,4 +218,15 @@ fn top_level_export_renders_session_files_like_pi() {
     assert!(failed.stdout.is_empty());
     let stderr = String::from_utf8(failed.stderr).unwrap();
     assert!(stderr.starts_with("Error: "), "{stderr}");
+
+    // Text from the file system or a file's contents cannot drive the terminal.
+    let hostile = "evil\u{1b}]0;PWNED\u{7}\u{1b}[2J.jsonl";
+    let failed = fixture.run(&["--export", hostile]);
+    assert_eq!(failed.status.code(), Some(1));
+    let stderr = String::from_utf8(failed.stderr).unwrap();
+    assert!(
+        !stderr.contains('\u{1b}') && !stderr.contains('\u{7}'),
+        "{stderr:?}"
+    );
+    assert!(stderr.contains("\\u{1b}]0;PWNED"), "{stderr:?}");
 }

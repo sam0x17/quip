@@ -340,11 +340,14 @@ impl<R: BufRead> Decoder<R> {
                 return Err(unsupported_format(probe.format_version));
             }
         }
+        // The parser's message can quote the file's own strings, including
+        // terminal control characters, so only its category is reported.
         let record: Record = serde_json::from_slice(&self.line).map_err(|error| {
-            invalid(format!(
-                "export record {} is not valid: {error}",
-                self.records
-            ))
+            let reason = match error.classify() {
+                serde_json::error::Category::Data => "does not match the export format",
+                _ => "is not valid JSON",
+            };
+            invalid(format!("export record {} {reason}", self.records))
         })?;
         self.file.update(&self.line);
         match &record {
