@@ -99,6 +99,7 @@ fn busy_or_ambiguous_router_status_never_authorizes_shutdown() {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
+    use quip_types::EngineActivity;
     use std::io::{BufRead, BufReader};
 
     #[test]
@@ -153,11 +154,7 @@ mod linux {
         }
     }
 
-    #[tokio::test]
-    async fn ownership_admission_and_busy_stop_are_enforced_by_the_router() {
-        let root = private_temp();
-        let config = fixture(root.path());
-        let generation = config.working_directory.clone();
+    async fn launch_router(config: LlamaConfig, check_gpu: LlamaGpuCheck) -> LlamaEngine {
         let runner = std::env::current_exe().unwrap();
         let wrapper = format!(
             "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do\n\
@@ -168,11 +165,18 @@ mod linux {
         fs::write(&config.executable, wrapper).unwrap();
         fs::set_permissions(&config.executable, Permissions::from_mode(0o700)).unwrap();
 
+        LlamaEngine::launch(config, None, check_gpu).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn ownership_admission_and_busy_stop_are_enforced_by_the_router() {
+        let root = private_temp();
+        let config = fixture(root.path());
+        let generation = config.working_directory.clone();
         let foreign = Arc::new(AtomicBool::new(false));
         let flag = foreign.clone();
-        let mut engine = LlamaEngine::launch(
+        let mut engine = launch_router(
             config,
-            None,
             Arc::new(move |_| {
                 if flag.load(Ordering::Acquire) {
                     Err("foreign job".into())
@@ -181,8 +185,7 @@ mod linux {
                 }
             }),
         )
-        .await
-        .unwrap();
+        .await;
         let address = engine.control.address;
         assert!(owns_listener(engine.pid(), address).unwrap());
         assert!(!owns_listener(std::process::id(), address).unwrap());
@@ -190,6 +193,15 @@ mod linux {
             engine_lease(generation.parent().unwrap()),
             Err(LlamaError::PreviousEngineAlive)
         ));
+        assert_eq!(
+            engine.status().await.unwrap(),
+            Some(EngineActivity {
+                loaded_models: 0,
+                loading_models: 0,
+                active_requests: 0,
+                queued_requests: 0,
+            })
+        );
         let gate = engine.gate();
         let lease = gate.acquire().unwrap();
         assert!(matches!(engine.prepare_stop().await, Err(LlamaError::Busy)));
@@ -204,20 +216,64 @@ mod linux {
         assert!(gate.check_dispatch().await.is_ok());
         drop(lease);
         fs::write(generation.join("model-state"), "loading").unwrap();
+        assert_eq!(
+            engine.status().await.unwrap(),
+            Some(EngineActivity {
+                loaded_models: 0,
+                loading_models: 1,
+                active_requests: 0,
+                queued_requests: 0,
+            })
+        );
         assert!(matches!(engine.prepare_stop().await, Err(LlamaError::Busy)));
         fs::write(generation.join("model-state"), "loaded").unwrap();
         fs::write(
             generation.join("metrics"),
-            "llamacpp:requests_processing 0\nllamacpp:requests_deferred 1\n",
+            "llamacpp:requests_processing 1\nllamacpp:requests_deferred 2\n",
         )
         .unwrap();
+        assert_eq!(
+            engine.status().await.unwrap(),
+            Some(EngineActivity {
+                loaded_models: 1,
+                loading_models: 0,
+                active_requests: 1,
+                queued_requests: 2,
+            })
+        );
         assert!(matches!(engine.prepare_stop().await, Err(LlamaError::Busy)));
         fs::write(generation.join("model-state"), "sleeping").unwrap();
+        fs::remove_file(generation.join("metrics")).unwrap();
+        let sleeping = engine.status().await.unwrap().unwrap();
+        assert_eq!(sleeping.loaded_models, 0);
+        assert_eq!(sleeping.loading_models, 0);
+        assert_eq!(sleeping.active_requests, 0);
+        assert_eq!(sleeping.queued_requests, 0);
         let permit = engine.prepare_stop().await.unwrap();
         assert!(gate.acquire().is_err());
         engine.stop_prepared(permit).await.unwrap();
         assert!(gate.acquire().is_err());
+        assert_eq!(engine.status().await.unwrap(), None);
         assert!(engine_lease(generation.parent().unwrap()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn forced_engine_stop_reaps_the_owned_router_while_inference_is_admitted() {
+        let root = private_temp();
+        let config = fixture(root.path());
+        let generation = config.working_directory.clone();
+        let mut engine = launch_router(config, Arc::new(|_| Ok(()))).await;
+        let gate = engine.gate();
+        let lease = gate.acquire().unwrap();
+        fs::write(generation.join("model-state"), "loading").unwrap();
+        assert!(matches!(engine.prepare_stop().await, Err(LlamaError::Busy)));
+
+        engine.stop_owned().await.unwrap();
+
+        assert_eq!(engine.status().await.unwrap(), None);
+        assert!(gate.acquire().is_err());
+        assert!(engine_lease(generation.parent().unwrap()).is_ok());
+        drop(lease);
     }
 
     #[tokio::test]
