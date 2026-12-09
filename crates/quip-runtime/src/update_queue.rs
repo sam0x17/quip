@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const RECORD: &str = "pending-update.json";
 const LOCK: &str = "pending-update.lock";
 const MAX_RECORD_BYTES: usize = 16 * 1024;
@@ -43,6 +43,7 @@ pub struct QueuedUpdate {
     pub id: CommandId,
     pub sha256: String,
     pub executable: PathBuf,
+    pub install_path: Option<PathBuf>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -60,6 +61,8 @@ struct Record {
 struct Approval {
     id: CommandId,
     sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    install_path: Option<PathBuf>,
 }
 
 pub struct UpdateQueue {
@@ -118,13 +121,27 @@ impl UpdateQueue {
         sha256: &str,
         stage: impl FnOnce(&str) -> ServiceResult<PathBuf>,
     ) -> Result<QueuedUpdate> {
+        self.stage_for_install(expected_stamp, sha256, None, stage)
+    }
+
+    /// Bind the candidate to its PATH entry so later attempts publish the same command.
+    pub fn stage_for_install(
+        &self,
+        expected_stamp: Option<CommandId>,
+        sha256: &str,
+        install_path: Option<&Path>,
+        stage: impl FnOnce(&str) -> ServiceResult<PathBuf>,
+    ) -> Result<QueuedUpdate> {
         validate_digest(sha256)?;
         let _lock = self.lock()?;
         let before = self.read()?;
         let current = before.as_ref().map(|(_, record)| record);
         let stale = expected_stamp != current.map(|record| record.latest.id);
-        let reused =
-            current.filter(|record| record.latest.sha256 == sha256 && (record.pending || stale));
+        let reused = current.filter(|record| {
+            record.latest.sha256 == sha256
+                && record.latest.install_path.as_deref() == install_path
+                && (record.pending || stale)
+        });
         if stale && reused.is_none() {
             return Err(UpdateQueueError::Stale);
         }
@@ -139,6 +156,7 @@ impl UpdateQueue {
                 Approval {
                     id,
                     sha256: sha256.to_owned(),
+                    install_path: install_path.map(Path::to_owned),
                 },
                 true,
             )?;
@@ -148,6 +166,7 @@ impl UpdateQueue {
             id,
             sha256: sha256.to_owned(),
             executable,
+            install_path: install_path.map(Path::to_owned),
         })
     }
 
@@ -172,7 +191,11 @@ impl UpdateQueue {
         if !record.pending {
             return Ok(None);
         }
-        let Approval { id, sha256 } = record.latest;
+        let Approval {
+            id,
+            sha256,
+            install_path,
+        } = record.latest;
         let executable = verify(&sha256)?;
         self.verify_path(&sha256, &executable)?;
         Ok(Some(UpdateClaim {
@@ -181,6 +204,7 @@ impl UpdateQueue {
                 id,
                 sha256,
                 executable,
+                install_path,
             },
             before,
             _lock: lock,
@@ -202,7 +226,7 @@ impl UpdateQueue {
         };
         let record: Record = serde_json::from_slice(&bytes)
             .map_err(|_| UpdateQueueError::Invalid("malformed queue record"))?;
-        if record.version != VERSION
+        if !(1..=VERSION).contains(&record.version)
             || record.state != self.state
             || record.config != self.config.path()
         {
@@ -263,6 +287,7 @@ impl UpdateClaim<'_> {
             Approval {
                 id: self.candidate.id,
                 sha256: self.candidate.sha256,
+                install_path: self.candidate.install_path,
             },
             false,
         )

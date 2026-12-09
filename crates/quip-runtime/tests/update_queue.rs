@@ -50,6 +50,59 @@ impl Fixture {
 }
 
 #[test]
+fn queued_update_retains_its_install_path_across_retries() {
+    let fixture = Fixture::new();
+    let queue = fixture.queue();
+    let directory = fixture.paths.state.parent().unwrap();
+    let cargo = directory.join(".cargo/bin/quip");
+    let other = directory.join("bin/quip");
+    let initial = queue
+        .stage_for_install(None, FIRST, Some(&cargo), |digest| {
+            Ok(fixture.staged(digest))
+        })
+        .unwrap();
+    assert!(matches!(
+        queue.stage_for_install(None, FIRST, Some(&other), |_| panic!("stale install path")),
+        Err(UpdateQueueError::Stale)
+    ));
+    let reopened = fixture.queue();
+    let retry = reopened
+        .stage_for_install(None, FIRST, Some(&cargo), |digest| {
+            Ok(fixture.staged(digest))
+        })
+        .unwrap();
+    assert_eq!(retry, initial);
+    let claim = reopened
+        .claim(|digest| Ok(fixture.staged(digest)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        claim.candidate().install_path.as_deref(),
+        Some(cargo.as_path())
+    );
+    claim.complete().unwrap();
+}
+
+#[test]
+fn opens_legacy_pending_approvals_without_a_destination() {
+    let fixture = Fixture::new();
+    let queue = fixture.queue();
+    let expected = queue
+        .stage(None, FIRST, |digest| Ok(fixture.staged(digest)))
+        .unwrap();
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&fs::read(fixture.record()).unwrap()).unwrap();
+    record["version"] = 1.into();
+    assert!(record["latest"].get("install_path").is_none());
+    fs::write(fixture.record(), serde_json::to_vec(&record).unwrap()).unwrap();
+    let claim = queue
+        .claim(|digest| Ok(fixture.staged(digest)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim.candidate(), &expected);
+}
+
+#[test]
 fn queue_accepts_the_quip_executable_at_the_approved_digest() {
     let fixture = Fixture::new();
     let queue = fixture.queue();

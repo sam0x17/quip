@@ -25,7 +25,7 @@ pub(crate) struct UpdateArgs {
     /// Required SHA-256 of the candidate binary.
     #[arg(long, requires = "from_binary")]
     sha256: Option<String>,
-    /// PATH entry for this Quip installation.
+    /// Override the installed quip command found on PATH.
     #[arg(long)]
     install_path: Option<PathBuf>,
     /// Wait for an active turn to finish before applying the update.
@@ -37,9 +37,6 @@ pub(crate) async fn run(paths: RuntimePaths, options: UpdateArgs) -> Result<()> 
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or("HOME is unset; a user service needs its home directory")?;
-    let install_path = options
-        .install_path
-        .unwrap_or_else(|| home.join(".local/bin/quip"));
     let queue = UpdateQueue::open(&paths)?.ok_or("install a Quip user service before updating")?;
     let running_cli = manager(&paths, &home, std::env::current_exe()?)?;
     let before = running_cli.status().await?;
@@ -47,14 +44,27 @@ pub(crate) async fn run(paths: RuntimePaths, options: UpdateArgs) -> Result<()> 
         return Err("install a Quip user service before updating".into());
     }
     if let (Some(binary), Some(sha256)) = (options.from_binary, options.sha256) {
+        let destination = match &options.install_path {
+            Some(path) => path.clone(),
+            None => default_install_entry(&home)?,
+        };
+        let install_path = install_entry(&destination, &paths.config)?;
         verify_destination(&install_path, &before)?;
         let source = manager(&paths, &home, binary)?;
-        queue.stage(queue.stamp()?, &sha256, |digest| {
+        queue.stage_for_install(queue.stamp()?, &sha256, Some(&install_path), |digest| {
             source.stage_update(digest)
         })?;
     }
     loop {
-        match apply(&queue, &running_cli, &paths, &home, &install_path).await {
+        match apply(
+            &queue,
+            &running_cli,
+            &paths,
+            &home,
+            options.install_path.as_deref(),
+        )
+        .await
+        {
             Ok(Some(status)) => {
                 println!("{}", serde_json::to_string_pretty(&status)?);
                 return Ok(());
@@ -93,19 +103,27 @@ async fn apply(
     installed: &ServiceManager,
     paths: &RuntimePaths,
     home: &Path,
-    destination: &Path,
+    requested_path: Option<&Path>,
 ) -> Result<Option<ServiceStatus>> {
     let Some(claim) = queue.claim(|digest| installed.staged_update(digest))? else {
         return Ok(None);
     };
+    let queued = claim.candidate().install_path.as_deref();
+    // A queue created by an older CLI used ~/.local/bin/quip unless the caller
+    // supplied --install-path. Its record does not identify the command.
+    let legacy = home.join(".local/bin/quip");
+    let destination = install_entry(requested_path.or(queued).unwrap_or(&legacy), &paths.config)?;
+    if queued.is_some_and(|path| path != destination) {
+        return Err("the requested PATH entry differs from the queued update".into());
+    }
     let before = installed.status().await?;
-    let entry = verify_destination(destination, &before)?;
+    let entry = verify_destination(&destination, &before)?;
     let candidate = &claim.candidate().executable;
     let status = manager(paths, home, candidate.clone())?.update().await?;
     if status.pending.is_some() || status.executable.as_ref() != Some(candidate) {
         return Err("service did not activate the queued executable".into());
     }
-    publish(destination, candidate, entry.as_ref())?;
+    publish(&destination, candidate, entry.as_ref())?;
     claim.complete()?;
     Ok(Some(status))
 }
@@ -120,14 +138,39 @@ fn busy(error: &(dyn std::error::Error + 'static)) -> bool {
     )
 }
 
-fn verify_destination(path: &Path, status: &ServiceStatus) -> Result<Option<Metadata>> {
+fn default_install_entry(home: &Path) -> io::Result<PathBuf> {
+    let search = std::env::var_os("PATH").unwrap_or_default();
+    let cargo_root = std::env::var_os("CARGO_INSTALL_ROOT")
+        .or_else(|| std::env::var_os("CARGO_HOME"))
+        .map_or_else(|| home.join(".cargo"), PathBuf::from);
+    let local = home.join(".local/bin/quip");
+    let path = std::env::split_paths(&search)
+        .map(|dir| dir.join("quip"))
+        .chain([cargo_root.join("bin/quip"), local.clone()])
+        .find(|path| {
+            path.is_file() && rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
+        })
+        .unwrap_or(local);
+    std::path::absolute(path)
+}
+
+fn install_entry(path: &Path, config: &Path) -> Result<PathBuf> {
     if !path.is_absolute() || path.file_name().is_none() {
         return Err("the Quip PATH entry must be an absolute file path".into());
     }
-    let parent = path.parent().expect("absolute file path has a parent");
-    if !fs::metadata(parent)?.is_dir() {
-        return Err("the directory for the Quip PATH entry does not exist".into());
+    // Preserve the launcher symlink itself and bind a queued approval to its
+    // directory even if PATH or a symlink in a parent directory changes.
+    let parent = path
+        .parent()
+        .expect("absolute file path has a parent")
+        .canonicalize()?;
+    if parent.starts_with(config.canonicalize()?.join("service/bin")) {
+        return Err("choose a PATH entry outside the service generation store".into());
     }
+    Ok(parent.join(path.file_name().expect("checked above")))
+}
+
+fn verify_destination(path: &Path, status: &ServiceStatus) -> Result<Option<Metadata>> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -141,7 +184,7 @@ fn verify_destination(path: &Path, status: &ServiceStatus) -> Result<Option<Meta
         if metadata.uid() != expected.uid() {
             continue;
         }
-        if metadata.is_symlink() && fs::read_link(path)? == *executable {
+        if metadata.is_symlink() && fs::canonicalize(path)? == *executable {
             return Ok(Some(metadata));
         }
         if metadata.is_file()
