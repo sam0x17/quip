@@ -72,6 +72,7 @@ impl ManagedEngine {
                     EngineActivity {
                         loaded_models: status.loaded_models,
                         loading_models: status.loading_models,
+                        sleeping_models: 0,
                         active_requests: status.active_requests,
                         queued_requests: status.queued_requests,
                     },

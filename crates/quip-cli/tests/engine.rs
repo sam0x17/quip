@@ -22,6 +22,7 @@ async fn engine_commands_forward_force_and_report_daemon_results() {
         activity: Some(EngineActivity {
             loaded_models: 1,
             loading_models: 0,
+            sleeping_models: 0,
             active_requests: 0,
             queued_requests: 0,
         }),

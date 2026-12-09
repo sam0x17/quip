@@ -43,15 +43,17 @@ fn private_temp() -> tempfile::TempDir {
 #[test]
 fn staged_preset_is_private_and_does_not_map_download_paths_into_ini() {
     let root = private_temp();
-    let mut config = fixture(root.path());
+    let config = fixture(root.path());
     fs::write(&config.executable, []).unwrap();
-    config.idle_timeout_seconds = 0;
+    assert_eq!(config.idle_timeout_seconds, 60);
     let device = "GPU-00000001-2345-6789-abcd-ef0123456789";
     let (command, key) = config.prepare(Some(device)).unwrap();
     assert_eq!(key.len(), 64);
     let root = &config.working_directory;
     let preset = fs::read_to_string(root.join("models.ini")).unwrap();
     assert!(preset.contains("[local-qwen4]\nmodel = weights/model.Q3_K_M.gguf\n"));
+    // Quip's idle controller unloads the model. llama.cpp sleep would keep
+    // the child process and its CUDA context resident.
     assert!(preset.contains("sleep-idle-seconds = -1\n"));
     assert!(preset.contains("device = CUDA0\n"));
     assert!(preset.contains("lazy-mode = auto\n"));
@@ -122,31 +124,71 @@ mod linux {
         let key = fs::read_to_string("api-key").unwrap();
         let expected = format!("Bearer {}", key.trim_end());
         let mut initializing = true;
+        // Stands in for the router's per-model llama-server child.
+        let mut model: Option<std::process::Child> = None;
         for incoming in listener.incoming() {
             let mut incoming = incoming.unwrap();
             let mut request = BufReader::new(&incoming);
             let mut line = String::new();
             request.read_line(&mut line).unwrap();
+            let method = line.split_whitespace().next().unwrap_or("").to_owned();
             let path = line.split_whitespace().nth(1).unwrap_or("").to_owned();
             let mut authorized = false;
+            let mut length = 0;
             loop {
                 line.clear();
                 if request.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
                     break;
                 }
-                if let Some((name, value)) = line.split_once(':')
-                    && name.eq_ignore_ascii_case("authorization")
-                {
-                    authorized = value.trim() == expected;
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("authorization") {
+                        authorized = value.trim() == expected;
+                    } else if name.eq_ignore_ascii_case("content-length") {
+                        length = value.trim().parse().unwrap();
+                    }
                 }
             }
+            let mut payload = vec![0; length];
+            std::io::Read::read_exact(&mut request, &mut payload).unwrap();
+            let state = fs::read_to_string("model-state").unwrap_or_else(|_| "unloaded".into());
             let (status, body) = if !authorized {
                 ("401 Unauthorized", "{}".to_owned())
             } else if path == "/v1/models" && initializing {
                 initializing = false;
                 ("503 Service Unavailable", "{}".to_owned())
+            } else if method == "POST" && path == "/v1/chat/completions" {
+                // The router loads an unloaded model in a new child process.
+                if state == "unloaded" {
+                    let child = std::process::Command::new("/bin/sleep")
+                        .arg("600")
+                        .spawn()
+                        .unwrap();
+                    fs::write("model-pid", child.id().to_string()).unwrap();
+                    fs::write("model-state", "loaded").unwrap();
+                    model = Some(child);
+                }
+                ("200 OK", "{}".into())
+            } else if method == "POST" && path == "/models/unload" {
+                let body: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+                if body != serde_json::json!({"model": "local-qwen4"}) {
+                    ("400 Bad Request", "{}".into())
+                } else if state == "loaded" || state == "sleeping" {
+                    if let Some(mut child) = model.take() {
+                        child.kill().unwrap();
+                        child.wait().unwrap();
+                    }
+                    let mut unloads = OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open("unloads")
+                        .unwrap();
+                    writeln!(unloads, "unload").unwrap();
+                    fs::write("model-state", "unloaded").unwrap();
+                    ("200 OK", r#"{"success":true}"#.into())
+                } else {
+                    ("400 Bad Request", "{}".into())
+                }
             } else if path == "/v1/models" {
-                let state = fs::read_to_string("model-state").unwrap_or_else(|_| "unloaded".into());
                 (
                     "200 OK",
                     serde_json::json!({"data": [{"id": "local-qwen4", "status": {"value": state}}]}).to_string(),
@@ -209,6 +251,7 @@ mod linux {
             Some(EngineActivity {
                 loaded_models: 0,
                 loading_models: 0,
+                sleeping_models: 0,
                 active_requests: 0,
                 queued_requests: 0,
             })
@@ -232,6 +275,7 @@ mod linux {
             Some(EngineActivity {
                 loaded_models: 0,
                 loading_models: 1,
+                sleeping_models: 0,
                 active_requests: 0,
                 queued_requests: 0,
             })
@@ -248,6 +292,7 @@ mod linux {
             Some(EngineActivity {
                 loaded_models: 1,
                 loading_models: 0,
+                sleeping_models: 0,
                 active_requests: 1,
                 queued_requests: 2,
             })
@@ -255,17 +300,125 @@ mod linux {
         assert!(matches!(engine.prepare_stop().await, Err(LlamaError::Busy)));
         fs::write(generation.join("model-state"), "sleeping").unwrap();
         fs::remove_file(generation.join("metrics")).unwrap();
-        let sleeping = engine.status().await.unwrap().unwrap();
-        assert_eq!(sleeping.loaded_models, 0);
-        assert_eq!(sleeping.loading_models, 0);
-        assert_eq!(sleeping.active_requests, 0);
-        assert_eq!(sleeping.queued_requests, 0);
+        // A sleeping child is resident without weights, unlike an unloaded model.
+        assert_eq!(
+            engine.status().await.unwrap(),
+            Some(EngineActivity {
+                loaded_models: 0,
+                loading_models: 0,
+                sleeping_models: 1,
+                active_requests: 0,
+                queued_requests: 0,
+            })
+        );
         let permit = engine.prepare_stop().await.unwrap();
         assert!(gate.acquire().is_err());
         engine.stop_prepared(permit).await.unwrap();
         assert!(gate.acquire().is_err());
         assert_eq!(engine.status().await.unwrap(), None);
         assert!(engine_lease(generation.parent().unwrap()).is_ok());
+    }
+
+    async fn wait_for_state(engine: &mut LlamaEngine, expected: EngineActivity) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let status = engine.status().await.unwrap();
+            if status == Some(expected) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "router stayed at {status:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn request(engine: &LlamaEngine) {
+        let response = engine
+            .control
+            .client
+            .post(format!(
+                "http://{}/v1/chat/completions",
+                engine.control.address
+            ))
+            .bearer_auth(&engine.control.api_key)
+            .body(r#"{"model":"local-qwen4"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    fn model_pid(generation: &Path) -> Pid {
+        let pid = fs::read_to_string(generation.join("model-pid")).unwrap();
+        Pid::from_raw(pid.parse().unwrap()).unwrap()
+    }
+
+    fn unloads(generation: &Path) -> usize {
+        fs::read_to_string(generation.join("unloads")).map_or(0, |unloads| unloads.lines().count())
+    }
+
+    #[tokio::test]
+    async fn idle_release_ends_the_model_child_and_the_next_request_reloads_it() {
+        let root = private_temp();
+        let mut config = fixture(root.path());
+        config.idle_timeout_seconds = 1;
+        let generation = config.working_directory.clone();
+        let mut engine = launch_router(config, Arc::new(|_| Ok(()))).await;
+        let idle = "llamacpp:requests_processing 0\nllamacpp:requests_deferred 0\n";
+        fs::write(generation.join("metrics"), idle).unwrap();
+        let loaded = EngineActivity {
+            loaded_models: 1,
+            loading_models: 0,
+            sleeping_models: 0,
+            active_requests: 0,
+            queued_requests: 0,
+        };
+        let unloaded = EngineActivity {
+            loaded_models: 0,
+            ..loaded
+        };
+        let gate = engine.gate();
+
+        let lease = gate.acquire().unwrap();
+        gate.check_dispatch().await.unwrap();
+        request(&engine).await;
+        let first = model_pid(&generation);
+        assert_eq!(engine.status().await.unwrap(), Some(loaded));
+        // A held lease covers admitted, queued, loading and running work.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert_eq!(engine.status().await.unwrap(), Some(loaded));
+        assert!(rustix::process::test_kill_process(first).is_ok());
+        drop(lease);
+
+        wait_for_state(&mut engine, unloaded).await;
+        assert_eq!(unloads(&generation), 1);
+        assert!(rustix::process::test_kill_process(first).is_err());
+
+        let lease = gate.acquire().unwrap();
+        gate.check_dispatch().await.unwrap();
+        request(&engine).await;
+        let second = model_pid(&generation);
+        assert_ne!(first, second);
+        assert_eq!(engine.status().await.unwrap(), Some(loaded));
+        // Router-reported work outside Quip's leases also keeps the model.
+        fs::write(
+            generation.join("metrics"),
+            "llamacpp:requests_processing 1\nllamacpp:requests_deferred 0\n",
+        )
+        .unwrap();
+        drop(lease);
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert_eq!(unloads(&generation), 1);
+        assert!(rustix::process::test_kill_process(second).is_ok());
+        fs::write(generation.join("metrics"), idle).unwrap();
+        wait_for_state(&mut engine, unloaded).await;
+        assert_eq!(unloads(&generation), 2);
+        assert!(rustix::process::test_kill_process(second).is_err());
+
+        engine.stop(false).await.unwrap();
+        assert_eq!(engine.status().await.unwrap(), None);
     }
 
     #[tokio::test]

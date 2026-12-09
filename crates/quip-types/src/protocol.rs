@@ -73,10 +73,16 @@ pub enum EngineBackend {
     LlamaCpp,
 }
 
+/// Model counts for the owned backend. All three model counts are zero when no
+/// model server process is resident.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineActivity {
     pub loaded_models: u32,
     pub loading_models: u32,
+    /// Models whose server process stays resident without loaded weights.
+    /// Older daemons omit this count.
+    #[serde(default)]
+    pub sleeping_models: u32,
     pub active_requests: u64,
     pub queued_requests: u64,
 }
