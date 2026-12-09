@@ -90,9 +90,7 @@ impl UserPrompt {
                         "attachments exceed 16 images or 32 MiB".into(),
                     ));
                 }
-                prompt
-                    .attachments
-                    .push(Attachment::image(name.to_owned(), bytes)?);
+                prompt.attachments.push(Attachment::image(escaped, bytes)?);
                 String::new()
             } else {
                 let text = std::str::from_utf8(&bytes).map_err(|_| {

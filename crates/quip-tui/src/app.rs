@@ -106,9 +106,32 @@ pub(crate) async fn run(
     let mut expiry = tokio::time::interval(Duration::from_secs(1));
     expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut dirty = true;
-    loop {
+    let mut paste_read: Option<attachments::Read> = None;
+    'ui: loop {
         tokio::select! {
             _ = interrupts.recv() => break,
+            result = async { paste_read.as_mut().expect("active paste").future.as_mut().await }, if paste_read.is_some() => {
+                let read = paste_read.take().expect("completed paste");
+                if app.session.as_ref().is_some_and(|s| s.id == read.target) {
+                    match result {
+                        Ok(pasted) => {
+                            app.status.clear();
+                            if !app.finish_paste(read.target, pasted) {
+                                app.attachments.discard_submits();
+                            }
+                        }
+                        Err(error) => {
+                            app.attachments.discard_submits();
+                            if let Some(text) = read.dropped_text { app.insert(&text); }
+                            app.status = safe_text(&error);
+                        }
+                    }
+                } else {
+                    app.attachments.cancel();
+                }
+                app.attachments.reading = false;
+                dirty = true;
+            }
             _ = expiry.tick(), if app.screen == Screen::Picker && !app.pending && !app.switching && app.rows.iter().any(|row| row.ephemeral) => {
                 let _ = actions.try_send(Action::CheckEphemeral);
             }
@@ -164,8 +187,25 @@ pub(crate) async fn run(
                 }
             },
         }
-        if let Some(paste) = app.attachments.paste.take() {
-            app.finish_paste(paste).await;
+        if !app.attachments.reading {
+            paste_read = None;
+            while app.attachments.paste.is_none()
+                && !app.input.edit_external
+                && let Some(event) = app.attachments.next_event()
+            {
+                let (exit, changed) = app.event(event, &actions);
+                if exit {
+                    break 'ui;
+                }
+                dirty |= changed;
+            }
+        }
+        if let Some(paste) = app.attachments.paste.take()
+            && let Some(session) = &app.session
+        {
+            app.attachments.reading = true;
+            app.status = "Reading attachment…".into();
+            paste_read = Some(attachments::Read::start(session.id, paste));
             dirty = true;
         }
         if std::mem::take(&mut app.input.edit_external) {
@@ -456,6 +496,22 @@ impl App {
     }
 
     fn event(&mut self, event: Event, actions: &mpsc::Sender<Action>) -> (bool, bool) {
+        if self.attachments.reading && matches!(event, Event::Key(_) | Event::Paste(_)) {
+            let cancel = matches!(&event, Event::Key(key) if key.kind != KeyEventKind::Release
+                && (key.code == crossterm::event::KeyCode::Esc || (key.code == crossterm::event::KeyCode::Char('c')
+                    && key.modifiers == crossterm::event::KeyModifiers::CONTROL)));
+            if !cancel {
+                if let Err(error) = self.attachments.queue(event) {
+                    self.status = error.into();
+                }
+                return (false, true);
+            }
+            self.attachments.cancel();
+            self.status = "Paste cancelled.".into();
+            if matches!(&event, Event::Key(key) if key.code == crossterm::event::KeyCode::Esc) {
+                return (false, true);
+            }
+        }
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => (self.key(key, actions), true),
             Event::Paste(text) => {
@@ -850,6 +906,7 @@ impl App {
             let text = self.editor.text();
             if text.is_empty() || text.starts_with("/new") || text.starts_with("/resume") {
                 self.drafts.remove(&session.id);
+                self.attachments.forget(session.id);
                 return true;
             }
             let other_bytes: usize = self
@@ -1346,6 +1403,41 @@ mod tests {
         assert!(app.picker_all);
         app.editor.set_text("λ parser").unwrap();
         assert_eq!(app.filtered_rows()[0].session.id, session.id);
+    }
+
+    #[test]
+    fn slow_paste_preserves_input_order_and_can_be_cancelled_before_submit() {
+        let mut app = attached();
+        let (actions, mut received) = mpsc::channel(4);
+        app.attachments.reading = true;
+        app.event(Event::Paste("later text".into()), &actions);
+        app.event(
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            &actions,
+        );
+        assert!(app.editor.is_empty());
+        assert!(received.try_recv().is_err());
+        let target = app.session.as_ref().unwrap().id;
+        app.attachments.reading = false;
+        assert!(app.finish_paste(target, attachments::Pasted::Text("first ".into())));
+        while let Some(event) = app.attachments.next_event() {
+            app.event(event, &actions);
+        }
+        assert!(
+            matches!(received.try_recv(), Ok(Action::Submit { text, .. }) if text == "first later text")
+        );
+
+        app.attachments.reading = true;
+        app.event(
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            &actions,
+        );
+        app.event(
+            Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            &actions,
+        );
+        assert!(!app.attachments.reading && app.attachments.next_event().is_none());
+        assert!(received.try_recv().is_err());
     }
 
     #[test]

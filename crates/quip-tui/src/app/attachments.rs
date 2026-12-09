@@ -1,11 +1,13 @@
 use super::App;
 use crate::clipboard::{self, Clipboard};
+use crossterm::event::{Event, KeyCode};
 use quip_runtime::prompt::{Attachment, UserPrompt};
 use quip_types::{MAX_PROMPT_IMAGE_BYTES, MAX_PROMPT_IMAGES, SessionId};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
 };
+use std::{collections::VecDeque, future::Future, pin::Pin};
 
 /// Draft data is confined to the chat where it was pasted. A queued attachment
 /// restored by another client uses its existing blob instead of rereading a path.
@@ -13,6 +15,9 @@ use std::{
 pub(super) struct Attachments {
     drafts: HashMap<SessionId, Vec<Attachment>>,
     pub(super) paste: Option<Paste>,
+    pub(super) reading: bool,
+    queued: VecDeque<Event>,
+    queued_bytes: usize,
     pub(super) submitted: Option<(SessionId, Vec<Attachment>)>,
 }
 
@@ -22,6 +27,45 @@ pub(super) enum Paste {
 }
 
 impl Attachments {
+    pub(super) fn queue(&mut self, event: Event) -> Result<(), &'static str> {
+        let bytes = if let Event::Paste(text) = &event {
+            text.len()
+        } else {
+            1
+        };
+        if self.queued.len() >= 256
+            || self.queued_bytes.saturating_add(bytes) > crate::editor::MAX_INPUT_BYTES
+        {
+            return Err("Too much input while reading the attachment.");
+        }
+        self.queued_bytes += bytes;
+        self.queued.push_back(event);
+        Ok(())
+    }
+
+    pub(super) fn next_event(&mut self) -> Option<Event> {
+        let event = self.queued.pop_front()?;
+        self.queued_bytes -= if let Event::Paste(text) = &event {
+            text.len()
+        } else {
+            1
+        };
+        Some(event)
+    }
+
+    pub(super) fn cancel(&mut self) {
+        self.reading = false;
+        self.queued.clear();
+        self.queued_bytes = 0;
+    }
+
+    pub(super) fn discard_submits(&mut self) {
+        let before = self.queued.len();
+        self.queued
+            .retain(|e| !matches!(e, Event::Key(k) if k.code == KeyCode::Enter));
+        self.queued_bytes -= before - self.queued.len();
+    }
+
     pub(super) fn selected(&self, id: SessionId, text: &str) -> Vec<Attachment> {
         self.drafts
             .get(&id)
@@ -129,7 +173,8 @@ async fn capture(paths: Vec<PathBuf>) -> Result<(String, Vec<Attachment>), Strin
             let file = prompt.attachments.pop().or_else(|| {
                 (!prompt.text.is_empty()).then(|| Attachment::text(label.clone(), prompt.text))
             });
-            if let Some(file) = file {
+            if let Some(mut file) = file {
+                file.item.label.clone_from(&label);
                 bytes += file.item.source.byte_length;
                 files.push(file);
             }
@@ -144,40 +189,63 @@ async fn capture(paths: Vec<PathBuf>) -> Result<(String, Vec<Attachment>), Strin
     .map_err(|e| e.to_string())?
 }
 
-impl App {
-    pub(super) async fn finish_paste(&mut self, paste: Paste) {
-        let Some(id) = self.session.as_ref().map(|session| session.id) else {
-            return;
+pub(super) struct Read {
+    pub(super) target: SessionId,
+    pub(super) dropped_text: Option<String>,
+    pub(super) future: Pin<Box<dyn Future<Output = Result<Pasted, String>> + Send>>,
+}
+
+impl Read {
+    pub(super) fn start(target: SessionId, paste: Paste) -> Self {
+        let dropped_text = match &paste {
+            Paste::Drop { text, .. } => Some(text.clone()),
+            Paste::Clipboard => None,
         };
-        let result = match paste {
-            Paste::Drop { text, paths } => {
-                let captured = capture(paths).await;
-                if captured.is_err() {
-                    self.insert(&text);
-                }
-                captured
-            }
-            Paste::Clipboard => match clipboard::read().await {
-                Ok(Clipboard::Image(bytes)) => {
+        Self {
+            target,
+            dropped_text,
+            future: Box::pin(paste.read()),
+        }
+    }
+}
+pub(super) enum Pasted {
+    Text(String),
+    Files(String, Vec<Attachment>),
+}
+
+impl Paste {
+    pub(super) async fn read(self) -> Result<Pasted, String> {
+        let (label, files) = match self {
+            Self::Drop { paths, .. } => capture(paths).await?,
+            Self::Clipboard => match clipboard::read().await? {
+                Clipboard::Image(bytes) => {
                     let label = format!("[Image {}]", quip_types::NodeId::new());
-                    Attachment::image(label.clone(), bytes)
-                        .map(|image| (label, vec![image]))
-                        .map_err(|e| e.to_string())
+                    let image =
+                        Attachment::image(label.clone(), bytes).map_err(|e| e.to_string())?;
+                    (label, vec![image])
                 }
-                Ok(Clipboard::Files(paths)) => capture(paths).await,
-                Ok(Clipboard::Text(text)) => {
-                    self.insert(&text);
-                    return;
-                }
-                Err(error) => Err(error),
+                Clipboard::Files(paths) => capture(paths).await?,
+                Clipboard::Text(text) => return Ok(Pasted::Text(text)),
             },
         };
-        let (label, files) = match result {
-            Ok(result) => result,
-            Err(error) => {
-                self.status = crate::transcript::safe_text(&error);
-                return;
+        Ok(Pasted::Files(label, files))
+    }
+}
+
+impl App {
+    pub(super) fn finish_paste(&mut self, id: SessionId, pasted: Pasted) -> bool {
+        let (label, files) = match pasted {
+            Pasted::Text(text) => {
+                if self.editor.text().len().saturating_add(text.len())
+                    > crate::editor::MAX_INPUT_BYTES
+                {
+                    self.status = "Clipboard text exceeds available editor space.".into();
+                    return false;
+                }
+                self.insert(&text);
+                return true;
             }
+            Pasted::Files(label, files) => (label, files),
         };
         let editor = self.editor.text();
         let (before, after) = editor.split_at(self.editor.cursor());
@@ -190,13 +258,14 @@ impl App {
         );
         if editor.len().saturating_add(insert.len()) > crate::editor::MAX_INPUT_BYTES {
             self.status = "Attachments exceed available editor space.".into();
-            return;
+            return false;
         }
         if let Err(error) = self.attachments.stage(id, &files, editor) {
             self.status = error;
-            return;
+            return false;
         }
         self.insert(&insert);
+        true
     }
 }
 

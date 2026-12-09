@@ -415,3 +415,56 @@ pub fn project_native(nodes: &[ConversationNode]) -> Result<NativeProjection, Pr
     }
     Ok(projection)
 }
+
+#[cfg(test)]
+mod mail_attachments {
+    use super::*;
+
+    #[test]
+    fn user_guidance_expands_attachments_within_the_mail_tool_result() {
+        let image = BlobRef {
+            sha256: "a0".repeat(32),
+            byte_length: 10,
+            media_type: "image/png".into(),
+        };
+        let text = BlobRef {
+            media_type: "text/plain".into(),
+            ..image.clone()
+        };
+        let id = MailId::new();
+        let make = |origin| AgentInboxItem {
+            context: Some(AgentMailContext {
+                id,
+                correlation_id: id,
+                origin,
+            }),
+            item: MailItem {
+                sequence: 1,
+                mail: AgentMail {
+                    id,
+                    from: SessionId::new(),
+                    to: SessionId::new(),
+                    reply_to: None,
+                    kind: MailKind::Redirect,
+                    body: "Inspect the samples.".into(),
+                    attachments: vec![text.clone(), image.clone()],
+                },
+            },
+        };
+        let [call, response] =
+            mailbox_messages(NodeId::new(), &[make(AgentMailOrigin::User)]).unwrap();
+        assert_eq!(call.role, Role::Assistant);
+        assert_eq!(response.role, Role::Tool);
+        assert!(matches!(response.content.as_slice(), [
+            ContentBlock::Text { .. },
+            ContentBlock::TextBlob { source: t, kind: TextBlobKind::Text, .. },
+            ContentBlock::Image { source: i },
+        ] if *t == text && *i == image));
+        let [_, response] =
+            mailbox_messages(NodeId::new(), &[make(AgentMailOrigin::Agent)]).unwrap();
+        assert!(matches!(
+            response.content.as_slice(),
+            [ContentBlock::Text { .. }]
+        ));
+    }
+}
