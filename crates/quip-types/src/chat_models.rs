@@ -20,6 +20,29 @@ impl ReasoningLevel {
             Self::Xhigh => "xhigh",
         }
     }
+
+    /// Qwen's reasoning overrides preserve the base top_k.
+    pub const fn sampling(self) -> Sampling {
+        match self {
+            Self::Off => Sampling {
+                temperature: 0.7,
+                top_p: 0.8,
+                top_k: Some(20),
+            },
+            Self::Low | Self::High | Self::Xhigh => Sampling {
+                temperature: 1.0,
+                top_p: 0.95,
+                top_k: Some(20),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sampling {
+    pub temperature: f64,
+    pub top_p: f64,
+    pub top_k: Option<u32>,
 }
 
 /// Per-chat overrides. An empty scope lets model cycling use every available model.

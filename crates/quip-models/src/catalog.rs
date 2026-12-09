@@ -13,31 +13,7 @@ pub use linux_download::{
 };
 pub use mac_download::mac_download_manifest;
 
-pub use quip_types::ReasoningLevel;
-
-/// Pi merges per-level overrides over the base sampling parameters, so
-/// reasoning off retains the base top_k.
-pub const fn reasoning_sampling(level: ReasoningLevel) -> Sampling {
-    match level {
-        ReasoningLevel::Off => Sampling {
-            temperature: 0.7,
-            top_p: 0.8,
-            top_k: Some(20),
-        },
-        ReasoningLevel::Low | ReasoningLevel::High | ReasoningLevel::Xhigh => Sampling {
-            temperature: 1.0,
-            top_p: 0.95,
-            top_k: Some(20),
-        },
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Sampling {
-    pub temperature: f64,
-    pub top_p: f64,
-    pub top_k: Option<u32>,
-}
+pub use quip_types::{ReasoningLevel, Sampling};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ModelVariant {
@@ -242,7 +218,7 @@ mod tests {
             ["off", "low", "high", "xhigh"]
         );
         assert_eq!(
-            reasoning_sampling(ReasoningLevel::Off),
+            ReasoningLevel::Off.sampling(),
             Sampling {
                 temperature: 0.7,
                 top_p: 0.8,
@@ -255,7 +231,7 @@ mod tests {
             ReasoningLevel::Xhigh,
         ] {
             assert_eq!(
-                reasoning_sampling(level),
+                level.sampling(),
                 Sampling {
                     temperature: 1.0,
                     top_p: 0.95,
