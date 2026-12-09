@@ -16,6 +16,7 @@ mod print;
 mod settings_cli;
 mod settings_tui;
 mod setup_cli;
+mod source_update;
 mod update_cli;
 
 use daemon_cli::DaemonAction;
@@ -131,7 +132,7 @@ enum Action {
         #[command(subcommand)]
         command: mcp_cli::McpAction,
     },
-    /// Apply a verified local CLI and daemon update.
+    /// Check for updates and switch the installed CLI and daemon together.
     Update(update_cli::UpdateArgs),
     /// Inspect qwen-pi sources before migration.
     Migration {
@@ -580,6 +581,7 @@ async fn run_chat(
             }
         }
     };
+    update_cli::on_launch(&paths);
     quip_tui::run_with_settings(
         paths,
         launch,

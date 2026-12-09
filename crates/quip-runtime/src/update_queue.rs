@@ -18,6 +18,18 @@ const VERSION: u32 = 2;
 const RECORD: &str = "pending-update.json";
 const LOCK: &str = "pending-update.lock";
 const MAX_RECORD_BYTES: usize = 16 * 1024;
+const SOURCE_CHECK_LOCK: &str = "source-update.lock";
+const SOURCE_CHECK_TIME: &str = "source-update-checked.json";
+const CHECK_INTERVAL_MS: u64 = 60 * 60 * 1000;
+
+/// Serializes source discovery and builds without holding the activation lock.
+pub struct SourceUpdateCheck(File);
+
+impl Drop for SourceUpdateCheck {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum UpdateQueueError {
@@ -95,6 +107,40 @@ impl UpdateQueue {
             return Err(UpdateQueueError::Invalid("state path is not a directory"));
         }
         Ok(Some(Self { config, state }))
+    }
+
+    pub fn has_pending(&self) -> Result<bool> {
+        Ok(self.read()?.is_some_and(|(_, record)| record.pending))
+    }
+
+    pub fn source_check_due(&self, now: u64) -> Result<bool> {
+        let Some(last) = self.config.read(SOURCE_CHECK_TIME, 64)? else {
+            return Ok(true);
+        };
+        let previous: u64 = serde_json::from_slice(&last)
+            .map_err(|_| UpdateQueueError::Invalid("invalid source update timestamp"))?;
+        Ok(now
+            .checked_sub(previous)
+            .is_none_or(|age| age >= CHECK_INTERVAL_MS))
+    }
+
+    /// Manual checks bypass the hourly launch interval. A clock adjustment
+    /// backwards allows a fresh check, and a failed network request is throttled.
+    pub fn begin_source_check(
+        &self,
+        automatic: bool,
+        now: u64,
+    ) -> Result<Option<SourceUpdateCheck>> {
+        let check = SourceUpdateCheck(self.try_lock(SOURCE_CHECK_LOCK)?);
+        if self.has_pending()? {
+            return Ok(Some(check));
+        }
+        if automatic && !self.source_check_due(now)? {
+            return Ok(None);
+        }
+        self.config
+            .write(SOURCE_CHECK_TIME, now.to_string().as_bytes(), || Ok(()))?;
+        Ok(Some(check))
     }
 
     /// Capture this stamp when approving a candidate, and keep it on retries.
@@ -212,7 +258,11 @@ impl UpdateQueue {
     }
 
     fn lock(&self) -> Result<File> {
-        self.config.try_lock(LOCK).map_err(|error| match error {
+        self.try_lock(LOCK)
+    }
+
+    fn try_lock(&self, name: &str) -> Result<File> {
+        self.config.try_lock(name).map_err(|error| match error {
             SettingsError::Io(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 UpdateQueueError::Busy
             }

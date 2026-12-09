@@ -367,3 +367,26 @@ fn queue_reads_are_private_and_bound_to_the_canonical_state_and_config() {
         Err(UpdateQueueError::Storage(_))
     ));
 }
+
+#[test]
+fn automatic_source_checks_share_the_interval_and_prioritize_queued_work() {
+    let fixture = Fixture::new();
+    let queue = fixture.queue();
+    let now = 100_000;
+    assert!(queue.source_check_due(now).unwrap());
+    let check = queue.begin_source_check(true, now).unwrap().unwrap();
+    assert!(matches!(
+        fixture.queue().begin_source_check(true, now),
+        Err(UpdateQueueError::Busy)
+    ));
+    drop(check);
+    assert!(!fixture.queue().source_check_due(now + 1).unwrap());
+    assert!(queue.begin_source_check(true, now + 1).unwrap().is_none());
+    assert!(queue.begin_source_check(false, now + 1).unwrap().is_some());
+    assert!(queue.source_check_due(now).unwrap());
+    assert!(queue.source_check_due(now + 1 + 3_600_000).unwrap());
+    queue
+        .stage(None, FIRST, |digest| Ok(fixture.staged(digest)))
+        .unwrap();
+    assert!(queue.begin_source_check(true, now + 2).unwrap().is_some());
+}

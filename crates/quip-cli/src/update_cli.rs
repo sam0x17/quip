@@ -1,5 +1,6 @@
 //! Apply an approved binary to the user service and its PATH entry.
 
+use crate::source_update;
 use clap::Args;
 use quip_runtime::{
     RuntimePaths,
@@ -11,6 +12,7 @@ use std::{
     io::{self, Read},
     os::unix::fs::{MetadataExt, symlink},
     path::{Path, PathBuf},
+    process::Stdio,
     sync::Arc,
     time::Duration,
 };
@@ -31,6 +33,51 @@ pub(crate) struct UpdateArgs {
     /// Wait for an active turn to finish before applying the update.
     #[arg(long)]
     wait: bool,
+    #[arg(long, hide = true, conflicts_with = "from_binary")]
+    automatic: bool,
+}
+
+/// A terminal can exit while Cargo is building or a turn is draining. Run
+/// the update independently of the terminal and keep its output off the TUI.
+pub(crate) fn on_launch(paths: &RuntimePaths) {
+    if !paths.config.join("service/owner.json").is_file() || !auto_enabled(paths) {
+        return;
+    }
+    let Ok(Some(queue)) = UpdateQueue::open(paths) else {
+        return;
+    };
+    if !queue.has_pending().unwrap_or(false)
+        && !queue
+            .source_check_due(quip_runtime::now_ms())
+            .unwrap_or(false)
+    {
+        return;
+    }
+    let Ok(executable) = std::env::current_exe() else {
+        return;
+    };
+    let mut command = tokio::process::Command::new(executable);
+    command
+        .args(["--state-dir"])
+        .arg(&paths.state)
+        .args(["--config-dir"])
+        .arg(&paths.config)
+        .args(["update", "--automatic", "--wait"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    if let Ok(mut child) = command.spawn() {
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+        });
+    }
+}
+
+fn auto_enabled(paths: &RuntimePaths) -> bool {
+    quip_runtime::settings::SettingsStore::open(&paths.config)
+        .and_then(|store| store.load())
+        .is_ok_and(|snapshot| snapshot.settings.auto_update)
 }
 
 pub(crate) async fn run(paths: RuntimePaths, options: UpdateArgs) -> Result<()> {
@@ -43,6 +90,10 @@ pub(crate) async fn run(paths: RuntimePaths, options: UpdateArgs) -> Result<()> 
     if !before.installed {
         return Err("install a Quip user service before updating".into());
     }
+    if options.automatic && (!before.enabled || before.inhibited || !auto_enabled(&paths)) {
+        return Ok(());
+    }
+    let _source_check;
     if let (Some(binary), Some(sha256)) = (options.from_binary, options.sha256) {
         let destination = match &options.install_path {
             Some(path) => path.clone(),
@@ -54,8 +105,33 @@ pub(crate) async fn run(paths: RuntimePaths, options: UpdateArgs) -> Result<()> 
         queue.stage_for_install(queue.stamp()?, &sha256, Some(&install_path), |digest| {
             source.stage_update(digest)
         })?;
+    } else if options.automatic || !queue.has_pending()? {
+        _source_check = match queue.begin_source_check(options.automatic, quip_runtime::now_ms()) {
+            Ok(Some(guard)) => guard,
+            Ok(None) => return Ok(()),
+            Err(UpdateQueueError::Busy) if options.automatic => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        if !queue.has_pending()? {
+            let destination = match &options.install_path {
+                Some(path) => path.clone(),
+                None => default_install_entry(&home)?,
+            };
+            discover(
+                &paths,
+                &home,
+                &queue,
+                &before,
+                &destination,
+                options.automatic,
+            )
+            .await?;
+        }
     }
     loop {
+        if options.automatic && !auto_enabled(&paths) {
+            return Ok(());
+        }
         match apply(
             &queue,
             &running_cli,
@@ -89,6 +165,57 @@ pub(crate) async fn run(paths: RuntimePaths, options: UpdateArgs) -> Result<()> 
             Err(error) => return Err(error),
         }
     }
+}
+
+async fn discover(
+    paths: &RuntimePaths,
+    home: &Path,
+    queue: &UpdateQueue,
+    before: &ServiceStatus,
+    destination: &Path,
+    automatic: bool,
+) -> Result<()> {
+    let destination = install_entry(destination, &paths.config)?;
+    let stamp = queue.stamp()?;
+    if queue.has_pending()? {
+        return Ok(());
+    }
+    let Some(installation) = source_update::Installation::detect(&destination, &paths.config)?
+    else {
+        return Ok(());
+    };
+    verify_destination(&destination, before)?;
+    let revision = source_update::latest().await?;
+    if installation.revision() == revision {
+        return Ok(());
+    }
+    if !automatic {
+        eprintln!("Building Quip at {}", &revision[..12]);
+    }
+    let candidate = installation.build(&revision).await?;
+    // A local Cargo reinstall, manual update, or settings change can win while
+    // Cargo compiles. Only publish the source revision we started tracking.
+    if automatic && !auto_enabled(paths) {
+        return Ok(());
+    }
+    let current = source_update::Installation::detect(&destination, &paths.config)?;
+    if current
+        .as_ref()
+        .is_none_or(|active| active.revision() != installation.revision())
+    {
+        return Err("the installed Quip source changed during the build".into());
+    }
+    let source = manager(paths, home, candidate.executable)?;
+    let status = source.status().await?;
+    verify_destination(&destination, &status)?;
+    if automatic && (!status.enabled || status.inhibited) {
+        return Ok(());
+    }
+    installation.record_candidate(&revision, &candidate.sha256)?;
+    queue.stage_for_install(stamp, &candidate.sha256, Some(&destination), |digest| {
+        source.stage_update(digest)
+    })?;
+    Ok(())
 }
 
 fn manager(paths: &RuntimePaths, home: &Path, executable: PathBuf) -> Result<ServiceManager> {

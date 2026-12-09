@@ -172,6 +172,17 @@ and available activity. External endpoints support inspection through this
 command. `quip daemon status` reports the service registration and lifecycle.
 `quip status` reports the daemon and its durable event cursor.
 
+The Cargo install from the official Git repository follows `main`. Opening
+a terminal chat starts a background check at most once an hour. If a new
+commit is available, Quip builds that revision with Cargo and the locked
+dependencies. It waits for active work to finish, starts the new daemon, then
+switches the installed command. Open a new terminal chat to use the new CLI.
+An open chat can reconnect to the daemon. To check immediately, run
+`quip update --wait`. To disable checks on launch, clear **Automatic Quip
+updates** in `/settings` or set `auto_update = false` in `~/.quip/settings.toml`.
+Cargo installs pinned to a tag, commit, or another branch keep their selected
+source.
+
 On a development installation, `quip update --from-binary PATH --sha256 DIGEST
 --wait` stages an approved build and applies it when the service is idle. It
 switches the executable on PATH after the replacement daemon starts. If you
