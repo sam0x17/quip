@@ -4,6 +4,7 @@ mod input;
 mod picker;
 pub(crate) mod render;
 mod settings;
+mod shell;
 mod tree;
 
 use crate::{
@@ -140,7 +141,7 @@ pub(crate) async fn run(
                 },
                 None => return Err(TuiError::Message("terminal client worker stopped".into())),
             },
-            _ = draw.tick(), if dirty || app.is_working() || app.branch_summary_working() || app.compaction.is_some() || palette.needs_tick() || app.settings_pending() => {
+            _ = draw.tick(), if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() || palette.needs_tick() || app.settings_pending() => {
                 let mut exit = false;
                 let changed = palette.tick(|event| {
                     let (quit, redraw) = app.event(event, &actions);
@@ -153,7 +154,7 @@ pub(crate) async fn run(
                     dirty = true;
                 }
                 dirty |= app.poll_settings();
-                if dirty || app.is_working() || app.branch_summary_working() || app.compaction.is_some() {
+                if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() {
                     if layout == TerminalMode::Regular {
                         let size = terminal.terminal.size()?;
                         terminal.draw_inline(size.width, size.height, app.inline_document(size.width, size.height))?;
@@ -251,6 +252,7 @@ struct App {
     settings: Option<settings::Modal>,
     tree: Option<tree::Picker>,
     compaction: Option<compaction::State>,
+    shells: Vec<UserShellRecord>,
     rename_dialog: Option<Editor>,
     editor: Editor,
     transcript: Transcript,
@@ -300,6 +302,7 @@ impl Default for App {
             settings: None,
             tree: None,
             compaction: None,
+            shells: Vec::new(),
             rename_dialog: None,
             editor: Editor::new(),
             transcript: Transcript::new(),
@@ -520,6 +523,7 @@ impl App {
                     self.editor = Editor::new();
                 }
                 self.ephemeral = ephemeral;
+                self.shells.clear();
                 self.resources = ResourceInventory::default();
                 self.input.menu.set_templates(&[]);
                 self.input.menu.close();
@@ -576,6 +580,10 @@ impl App {
                     }
                     self.observe_messages(&nodes);
                 }
+                self.shells.retain(|record| {
+                    record.request.branch_id == branch.id
+                        && !nodes.iter().any(|node| node.id.0 == record.request.id.0)
+                });
                 self.branch = Some(branch);
                 self.transcript.replace(&nodes);
                 self.older = older;
@@ -703,6 +711,8 @@ impl App {
                 );
             }
             Update::TreeApplied { .. } => {}
+            Update::Shell(record) => self.update_shell(*record),
+            Update::ShellProblem { request, message } => self.shell_problem(request, message),
             Update::Clipboard(message) => {
                 self.pending = false;
                 self.notice(safe_text(&message));
@@ -936,6 +946,13 @@ impl App {
     }
 
     fn submit(&mut self, actions: &mpsc::Sender<Action>, kind: QueuedInputKind) -> bool {
+        if (!self.pending || self.compaction.is_some())
+            && !(kind == QueuedInputKind::FollowUp
+                && (self.is_working() || self.compaction.is_some()))
+            && self.submit_shell(actions)
+        {
+            return false;
+        }
         if self.pending {
             if self.compaction.is_some() && self.editor.text().trim() == "/quit" {
                 return true;
@@ -1280,6 +1297,108 @@ mod tests {
     }
     fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
         KeyEvent::new(code, modifiers)
+    }
+
+    #[test]
+    fn shell_enter_strips_bangs_and_runs_outside_the_agent_queue() {
+        for (draft, command, excluded) in [
+            ("  !  echo hello  ", "echo hello", false),
+            ("!!printf 'a\nb' ", "printf 'a\nb'", true),
+            ("!!!cmd", "!cmd", true),
+        ] {
+            let mut app = attached();
+            let (tx, mut rx) = mpsc::channel(2);
+            app.run = Some(running(&app));
+            app.editor.set_text(draft).unwrap();
+            app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+            let Action::RunShell(request) = rx.try_recv().unwrap() else {
+                panic!("expected direct shell");
+            };
+            assert_eq!(request.command, command);
+            assert_eq!(request.exclude_from_context, excluded);
+            assert_eq!(app.running_shell().unwrap().request.id, request.id);
+            assert!(app.editor.is_empty());
+            app.editor.history_previous();
+            assert_eq!(app.editor.text(), draft.trim());
+            app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+            assert!(rx.try_recv().is_err());
+            assert!(app.status.contains("already running"));
+            assert_eq!(app.editor.text(), draft.trim());
+            // A streaming model handles Escape first. Once it settles, Escape cancels the shell.
+            app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+            assert!(matches!(rx.try_recv(), Ok(Action::Pause(_))));
+            app.run = None;
+            app.pending = false;
+            app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+            assert!(
+                matches!(rx.try_recv(), Ok(Action::CancelShell { scope, id }) if id == request.id && scope == request.scope())
+            );
+        }
+    }
+
+    #[test]
+    fn shell_bare_bangs_and_active_followup_keep_prompt_semantics() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut app = attached();
+        app.editor.set_text("!!").unwrap();
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(matches!(rx.try_recv(), Ok(Action::Submit { text, .. }) if text == "!!"));
+        app.pending = false;
+        app.run = Some(running(&app));
+        app.editor.set_text("!!echo literal").unwrap();
+        app.key(key(KeyCode::Enter, KeyModifiers::ALT), &tx);
+        assert!(
+            matches!(rx.try_recv(), Ok(Action::QueueInput { text, kind: QueuedInputKind::FollowUp, .. }) if text == "!!echo literal")
+        );
+        app.run = None;
+        app.pending = false;
+        app.editor.set_text(" !echo unsent").unwrap();
+        app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+        assert!(app.editor.is_empty());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn shell_live_output_is_replaced_by_the_journal_and_respects_chat_scope() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut app = attached();
+        app.editor.set_text("!!echo hello").unwrap();
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        let Action::RunShell(request) = rx.try_recv().unwrap() else {
+            panic!("expected shell");
+        };
+        let mut record = app.running_shell().unwrap().clone();
+        record.output = "hello".into();
+        record.status = UserShellStatus::Completed { exit_code: 0 };
+        app.update(Update::Shell(Box::new(record.clone())));
+        assert!(app.running_shell().is_none());
+        let branch = app.branch.clone().unwrap();
+        let node = ConversationNode {
+            id: NodeId(request.id.0),
+            parent: None,
+            session_id: request.session_id,
+            branch_id: branch.id,
+            created_at: 1,
+            payload: NodePayload::UserShell(UserShellResult {
+                command: request.command.clone(),
+                output: record.output.clone(),
+                exit_code: Some(0),
+                cancelled: false,
+                exclude_from_context: true,
+                truncated: false,
+            }),
+        };
+        app.update(Update::History {
+            branch,
+            nodes: vec![node],
+            older: false,
+        });
+        assert!(app.shells.is_empty());
+        app.update(Update::Shell(Box::new(record.clone())));
+        assert!(app.shells.is_empty());
+        record.request.branch_id = BranchId::new();
+        app.update(Update::Shell(Box::new(record)));
+        assert!(app.shells.is_empty());
     }
 
     #[test]

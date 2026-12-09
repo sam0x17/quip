@@ -226,6 +226,12 @@ impl App {
         lines.extend_from_slice(self.transcript.rows(width));
         if !self.older {
             lines.extend(self.preview_rows(width));
+            for shell in &self.shells {
+                lines.extend(
+                    self.transcript
+                        .shell_preview_rows(shell, self.spinner(), width),
+                );
+            }
         }
         if visible_status(&self.status) {
             lines.push(Line::raw(""));
@@ -387,6 +393,9 @@ impl App {
     }
 
     fn border_style(&self) -> Style {
+        if self.editor.text().trim_start().starts_with('!') {
+            return role("bashMode");
+        }
         editor_border(
             self.profile
                 .as_ref()
