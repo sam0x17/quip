@@ -12,7 +12,7 @@ use std::{
     ffi::OsString,
     sync::{
         Arc, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
 };
 use tokio::sync::{Mutex, mpsc};
@@ -26,16 +26,20 @@ pub(crate) struct EphemeralChat {
     pub previews: LivePreviews,
     pub summaries: crate::execution::SummaryHistory,
     pub environment: Vec<(OsString, OsString)>,
-    active: AtomicBool,
+    active: AtomicUsize,
 }
 
 impl EphemeralChat {
     pub fn set_active(&self, active: bool) {
-        self.active.store(active, Ordering::Release);
+        if active {
+            self.active.fetch_add(1, Ordering::AcqRel);
+        } else {
+            self.active.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
     fn active(&self) -> bool {
-        self.active.load(Ordering::Acquire)
+        self.active.load(Ordering::Acquire) != 0
     }
 }
 
@@ -137,7 +141,7 @@ impl EphemeralChats {
             previews: LivePreviews::default(),
             summaries: Default::default(),
             environment,
-            active: AtomicBool::new(false),
+            active: AtomicUsize::new(0),
         });
         chats.insert(id, Arc::downgrade(&chat));
         Ok((chat, ServerResult::Command(Box::new(outcome))))

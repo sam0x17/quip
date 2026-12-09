@@ -369,7 +369,7 @@ pub(super) async fn execute_gated(
                 read = stdout.read(&mut stdout_chunk), if stdout_open => {
                     match read {
                         Ok(0) => stdout_open = false,
-                        Ok(length) => match capture.push(&stdout_chunk[..length]) {
+                        Ok(length) => match capture_shell_output(&mut capture, context, &stdout_chunk[..length]) {
                             Ok(true) => {},
                             Ok(false) => { stop = Stop::OutputLimit; break; },
                             Err(_) => { stop = Stop::CaptureFailed; break; }
@@ -380,7 +380,7 @@ pub(super) async fn execute_gated(
                 read = stderr.read(&mut stderr_chunk), if stderr_open => {
                     match read {
                         Ok(0) => stderr_open = false,
-                        Ok(length) => match capture.push(&stderr_chunk[..length]) {
+                        Ok(length) => match capture_shell_output(&mut capture, context, &stderr_chunk[..length]) {
                             Ok(true) => {},
                             Ok(false) => { stop = Stop::OutputLimit; break; },
                             Err(_) => { stop = Stop::CaptureFailed; break; }
@@ -490,6 +490,16 @@ pub(super) async fn execute_gated(
             .push(ContentBlock::text("Captured output is incomplete."));
     }
     Ok(result)
+}
+
+fn capture_shell_output(
+    capture: &mut OutputCapture,
+    context: &ToolContext,
+    bytes: &[u8],
+) -> Result<bool, ToolError> {
+    let keep_going = capture.push(bytes)?;
+    context.process_observer.output(bytes);
+    Ok(keep_going)
 }
 
 async fn drain_one(reader: &mut (impl AsyncRead + Unpin), buffer: &mut [u8]) -> io::Result<usize> {

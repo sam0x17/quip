@@ -278,6 +278,7 @@ async fn serve_inner(
                     let may_drain = matches!(control.action, ClientAction::CancelTurn(_) | ClientAction::GetMcpStatus)
                         || matches!(&control.action, ClientAction::BranchSummary(action)
                             if !matches!(action.as_ref(), BranchSummaryAction::Start(_)))
+                        || matches!(&control.action, ClientAction::UserShell(action) if !matches!(action.as_ref(), UserShellAction::Start(_)))
                         || matches!(&control.action, ClientAction::Compact(action)
                             if !matches!(action.as_ref(), CompactionAction::Start(_)));
                     if !admission.is_open() && !may_drain {
@@ -397,6 +398,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 | ClientAction::StoreTextBlob { .. }
         ) || matches!(&request.action, ClientAction::BranchSummary(action)
             if matches!(action.as_ref(), BranchSummaryAction::Start(_)))
+            || matches!(&request.action, ClientAction::UserShell(action) if matches!(action.as_ref(), UserShellAction::Start(_)))
             || matches!(&request.action, ClientAction::Compact(action)
                 if matches!(action.as_ref(), CompactionAction::Start(_)))
         {
@@ -592,7 +594,9 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             ) || (control.is_some()
                 && matches!(
                     &request.action,
-                    ClientAction::BranchSummary(_) | ClientAction::Compact(_)
+                    ClientAction::BranchSummary(_)
+                        | ClientAction::Compact(_)
+                        | ClientAction::UserShell(_)
                 ))
             {
                 if let Some(control) = &control {
@@ -676,6 +680,7 @@ fn mutation_session(action: &ClientAction) -> Option<SessionId> {
             | Command::NavigateTree { session_id, .. } => Some(*session_id),
             _ => None,
         },
+        ClientAction::UserShell(action) => Some(action.scope().session_id),
         ClientAction::GoalCommand(request) => Some(request.session_id),
         ClientAction::AgentCommand(request) => Some(request.session_id),
         ClientAction::BranchSummary(action) => match action.as_ref() {
@@ -792,6 +797,20 @@ fn dispatch(
             return Err(quip_store::StoreError::Invalid(
                 "execution control requires the supervisor".into(),
             ));
+        }
+        ClientAction::UserShell(action) => {
+            let record = match *action {
+                UserShellAction::Active(_) => None,
+                UserShellAction::Inspect { scope, id } | UserShellAction::Cancel { scope, id } => {
+                    store.inspect_user_shell(scope, id)?
+                }
+                UserShellAction::Start(_) => {
+                    return Err(quip_store::StoreError::Invalid(
+                        "shell execution requires the daemon execution supervisor".into(),
+                    ));
+                }
+            };
+            ServerResult::UserShell(record.map(Box::new))
         }
         ClientAction::BranchSummary(action) => {
             let request = match *action {

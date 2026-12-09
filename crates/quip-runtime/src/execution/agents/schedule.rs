@@ -14,11 +14,12 @@ impl Supervisor {
             matches!(child.workspace, AgentWorkspace::Shared)
                 && child.permissions.files == AgentFileAccess::ReadWrite
         });
-        self.active.values().any(|active| {
-            (shared_writer || active.shared_writer)
-                && (active.directory.starts_with(directory)
-                    || directory.starts_with(&active.directory))
-        })
+        (shared_writer && self.user_shells.overlaps_directory(directory))
+            || self.active.values().any(|active| {
+                (shared_writer || active.shared_writer)
+                    && (active.directory.starts_with(directory)
+                        || directory.starts_with(&active.directory))
+            })
     }
 
     pub(crate) async fn recover_agents(&mut self) -> Result<()> {

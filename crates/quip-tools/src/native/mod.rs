@@ -52,6 +52,9 @@ pub type ObserverFuture<'a> = Pin<Box<dyn Future<Output = Result<(), ToolError>>
 /// The caller must durably record StartTool before invoking NativeTools::execute.
 pub trait ProcessObserver: Send + Sync {
     fn spawned(&self, process: ProcessIdentity) -> ObserverFuture<'_>;
+
+    /// A live display can observe captured stdout and stderr before the final result.
+    fn output(&self, _bytes: &[u8]) {}
 }
 
 #[derive(Clone, Debug)]

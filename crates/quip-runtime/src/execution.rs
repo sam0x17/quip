@@ -3,6 +3,7 @@
 mod agents;
 mod branch_summary;
 pub(crate) mod goals;
+mod user_shell;
 pub use agents::AgentSettings;
 pub(crate) use branch_summary::SummaryHistory;
 
@@ -190,12 +191,14 @@ pub(crate) struct Supervisor {
     goal_wake_at: Option<TimestampMs>,
     tasks: JoinSet<(RunLease, std::result::Result<(), String>)>,
     branch_summaries: branch_summary::BranchSummaries,
+    user_shells: user_shell::UserShells,
     pub(crate) previews: LivePreviews,
 }
 
 pub(crate) enum TaskCompletion {
     Turn(std::result::Result<(RunLease, std::result::Result<(), String>), JoinError>),
     BranchSummary(branch_summary::SummaryCompletion),
+    UserShell(user_shell::Completion),
 }
 
 impl Supervisor {
@@ -238,12 +241,15 @@ impl Supervisor {
             goal_wake_at: None,
             tasks: JoinSet::new(),
             branch_summaries: branch_summary::BranchSummaries::default(),
+            user_shells: Default::default(),
             previews: LivePreviews::default(),
         })
     }
 
     pub fn has_tasks(&self) -> bool {
-        !self.tasks.is_empty() || !self.branch_summaries.tasks.is_empty()
+        !self.tasks.is_empty()
+            || !self.branch_summaries.tasks.is_empty()
+            || !self.user_shells.tasks.is_empty()
     }
 
     pub fn has_owners(&self) -> bool {
@@ -251,7 +257,8 @@ impl Supervisor {
     }
 
     fn at_active_work_limit(&self) -> bool {
-        self.active.len() + self.branch_summaries.len() >= self.config.max_active_runs
+        self.active.len() + self.branch_summaries.len() + self.user_shells.tasks.len()
+            >= self.config.max_active_runs
     }
 
     pub fn has_tool_sessions(&self) -> bool {
@@ -270,12 +277,14 @@ impl Supervisor {
             active.cancellation.cancel();
         }
         self.branch_summaries.cancel_all();
+        self.user_shells.cancel_all();
     }
 
     pub async fn next_completion(&mut self) -> Option<TaskCompletion> {
         tokio::select! {
             result = self.tasks.join_next(), if !self.tasks.is_empty() => result.map(TaskCompletion::Turn),
             result = self.branch_summaries.tasks.join_next_with_id(), if !self.branch_summaries.tasks.is_empty() => result.map(TaskCompletion::BranchSummary),
+            result = self.user_shells.tasks.join_next_with_id(), if !self.user_shells.tasks.is_empty() => result.map(TaskCompletion::UserShell),
             else => None,
         }
     }
@@ -283,6 +292,11 @@ impl Supervisor {
     pub async fn finished(&mut self, result: TaskCompletion) -> Result<()> {
         let result = match result {
             TaskCompletion::Turn(result) => result,
+            TaskCompletion::UserShell(result) => {
+                self.finish_user_shell(result).await?;
+                self.notify_agent_scheduler();
+                return Ok(());
+            }
             TaskCompletion::BranchSummary(result) => {
                 self.finish_branch_summary(result).await;
                 self.notify_agent_scheduler();
@@ -386,6 +400,7 @@ impl Supervisor {
             ClientAction::BranchSummary(action) => {
                 self.branch_summary(*action, control.ephemeral).await
             }
+            ClientAction::UserShell(action) => self.user_shell(*action, control.ephemeral).await,
             ClientAction::Compact(action) => self.compaction(*action, control.ephemeral).await,
             _ => Err(protocol(
                 ErrorCode::InvalidRequest,
