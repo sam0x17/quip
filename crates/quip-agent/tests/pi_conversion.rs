@@ -197,6 +197,41 @@ fn validation_limits_preserve_source_without_authorizing_work() {
 }
 
 #[test]
+fn optional_tool_sampling_uses_the_declared_schema_and_preserves_source_bytes() {
+    let (_temp, blobs) = fixture_store();
+    let parameters = json!({
+        "type": "object", "properties": {"constrainedSampling": {"type": "string"}}
+    });
+    for (sampling, read_only) in [
+        (json!({"type":"json_schema","strict":"prefer"}), false),
+        (json!(false), false),
+        (json!({"type":"json_schema","strict":"require"}), true),
+        (
+            json!({"type":"json_schema","strict":"prefer","newFlag":true}),
+            true,
+        ),
+        (
+            json!({"type":"grammar","variants":{"openai_regex":".*"}}),
+            true,
+        ),
+    ] {
+        let entry = json!({
+            "type": "message", "id": "declarations", "parentId": null, "timestamp": TIME,
+            "message": {"role":"system","timestamp":0,"content":"","toolsAdded":[{
+                "name":"read","description":"Read a path","parameters":parameters,
+                "constrainedSampling":sampling
+            }]}
+        });
+        let input = format!("{HEADER}\n{entry}\n");
+        let prepared = prepare("source", &input, &blobs);
+        assert_eq!(prepared.read_only(), read_only, "{sampling}");
+        assert_original_source(&prepared, &input, &blobs);
+        let native = project_native(&native_path(&prepared, prepared.reopened_head)).unwrap();
+        assert_eq!(native.system.tools[0].parameters, parameters);
+    }
+}
+
+#[test]
 fn divergent_system_section_order_remains_read_only() {
     let (_temp, blobs) = fixture_store();
     let system = |id: &str, parent: Option<&str>, sections: Value| {

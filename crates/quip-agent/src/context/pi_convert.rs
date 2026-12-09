@@ -19,7 +19,7 @@ use std::{
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-pub const PI_CONVERTER_VERSION: u32 = 1;
+pub const PI_CONVERTER_VERSION: u32 = 2;
 const MAX_PAYLOAD_BYTES: usize = MAX_RECORD_BYTES - 4096;
 const MAX_SOURCE_ID_BYTES: usize = 1024;
 
@@ -402,9 +402,10 @@ fn validate_branches(
                             *issues.entry(issue.kind).or_default() += 1;
                         }
                         expected.context.current_system_prompt == projection.system.render_prompt()
-                            && serde_json::to_value(&projection.system.tools).is_ok_and(|tools| {
-                                tools == Value::Array(expected.context.current_tools)
-                            })
+                            && local_tools_match(
+                                expected.context.current_tools,
+                                &projection.system.tools,
+                            )
                     });
                 if !matches_pi {
                     *issues
@@ -419,6 +420,24 @@ fn validate_branches(
         }
     }
     false
+}
+
+/// Pi's optional JSON-schema sampling falls back to the ordinary function
+/// schema on a provider without strict tool decoding. The original declaration
+/// stays in the source blob. Keep required or unknown constraints in the
+/// comparison so we cannot authorize a replay that discarded them.
+fn local_tools_match(mut pi: Vec<Value>, native: &[ToolDefinition]) -> bool {
+    let prefer = json!({"type": "json_schema", "strict": "prefer"});
+    for tool in &mut pi {
+        if let Some(fields) = tool.as_object_mut()
+            && fields
+                .get("constrainedSampling")
+                .is_some_and(|value| value == &prefer || value.as_bool() == Some(false))
+        {
+            fields.remove("constrainedSampling");
+        }
+    }
+    serde_json::to_value(native).is_ok_and(|tools| tools == Value::Array(pi))
 }
 
 struct EntryConverter<'a> {
