@@ -92,13 +92,51 @@ pub struct ToolCallIr {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolResultIr {
-    /// The output, with blob-stored parts as their previews.
+    /// The output's text, with blob-stored parts as their previews.
     pub text: String,
     pub is_error: bool,
-    /// The byte length of the full output, blob bodies included.
+    /// The byte length of the full text, blob bodies included.
     pub bytes: u64,
-    /// Part of the output is stored in a blob beyond its preview.
+    /// Part of the text is stored in a blob beyond its preview.
     pub truncated: bool,
+    /// What the output holds besides text, in order.
+    pub attachments: Vec<Attachment>,
+}
+
+/// Content that is not text: a text export names it with a placeholder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Attachment {
+    Image,
+    /// A `Resource` block: stored content and its description.
+    Stored {
+        description: String,
+        bytes: u64,
+    },
+    /// A loaded skill's instructions.
+    Skill {
+        name: String,
+    },
+}
+
+impl Attachment {
+    /// The attachments among content blocks, in order.
+    pub fn of(content: &[ContentBlock]) -> Vec<Self> {
+        content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Image { .. } => Some(Self::Image),
+                ContentBlock::Resource {
+                    source,
+                    description,
+                } => Some(Self::Stored {
+                    description: description.clone(),
+                    bytes: source.byte_length,
+                }),
+                ContentBlock::Skill { name, .. } => Some(Self::Skill { name: name.clone() }),
+                _ => None,
+            })
+            .collect()
+    }
 }
 
 impl Conversation {
@@ -202,8 +240,7 @@ impl Conversation {
                         }
                     }
                     Role::Tool => {
-                        let text = text_of(&message.content);
-                        let (bytes, truncated) = full_size(&message.content);
+                        let (text, bytes, truncated) = output_text(&message.content);
                         let is_error = text.starts_with("Tool reported an error:");
                         let id = message.tool_call_id.as_deref();
                         if let Some(Item::Tool { result, .. }) = turn.items.iter_mut().find(
@@ -214,6 +251,7 @@ impl Conversation {
                                 is_error,
                                 bytes,
                                 truncated,
+                                attachments: Attachment::of(&message.content),
                             });
                         }
                     }
@@ -305,6 +343,32 @@ pub fn full_size(content: &[ContentBlock]) -> (u64, bool) {
         parts += 1;
     }
     (bytes.saturating_add(parts.saturating_sub(1)), truncated)
+}
+
+/// A tool output's text, without the stored content it attaches, and its
+/// size as [`full_size`] measures it.
+fn output_text(content: &[ContentBlock]) -> (String, u64, bool) {
+    let mut parts: Vec<&str> = Vec::new();
+    let mut bytes = 0_u64;
+    let mut truncated = false;
+    for block in content {
+        match block {
+            ContentBlock::Text { text } => {
+                parts.push(text);
+                bytes = bytes.saturating_add(text.len() as u64);
+            }
+            ContentBlock::TextBlob {
+                source, preview, ..
+            } => {
+                parts.push(preview);
+                truncated |= source.byte_length > preview.len() as u64;
+                bytes = bytes.saturating_add(source.byte_length.max(preview.len() as u64));
+            }
+            _ => {}
+        }
+    }
+    let joins = (parts.len() as u64).saturating_sub(1);
+    (parts.join("\n"), bytes.saturating_add(joins), truncated)
 }
 
 /// The text a model would read from content blocks; blobs show their

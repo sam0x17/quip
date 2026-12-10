@@ -652,6 +652,36 @@ fn images_note(images: u32) -> String {
     }
 }
 
+/// A stored text loaded up to `room` bytes, and how many of its bytes are
+/// missing. Its preview stands in when the blob cannot be read.
+pub(crate) fn load_text(
+    blobs: &BlobStore,
+    source: &BlobRef,
+    preview: &str,
+    room: u64,
+) -> (String, u64) {
+    let length = usize::try_from(source.byte_length.min(room)).unwrap_or(usize::MAX);
+    let text = match blobs.read_range(source, 0, length) {
+        Ok(bytes) => match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(error) => {
+                let valid = error.utf8_error().valid_up_to();
+                let mut bytes = error.into_bytes();
+                bytes.truncate(valid);
+                String::from_utf8(bytes).unwrap_or_default()
+            }
+        },
+        Err(_) => preview.to_owned(),
+    };
+    let missing = source.byte_length.saturating_sub(text.len() as u64);
+    (text, missing)
+}
+
+/// The line after a request part that was not loaded in full.
+pub(crate) fn request_elided(missing: u64, place: &str) -> String {
+    format!("\n[… {missing} bytes of the request elided; full text in {place}]")
+}
+
 /// A request's full text, loading blob-stored parts up to `limit` bytes in
 /// all. A part that cannot be loaded keeps its preview and says how much is
 /// missing and that the full text is in `place`.
@@ -675,29 +705,11 @@ pub(crate) fn request_text(
             ContentBlock::TextBlob {
                 source, preview, ..
             } => {
-                let length = usize::try_from(source.byte_length.min(room)).unwrap_or(usize::MAX);
-                match blobs.read_range(source, 0, length) {
-                    Ok(bytes) => {
-                        let valid = match std::str::from_utf8(&bytes) {
-                            Ok(text) => text,
-                            Err(error) => std::str::from_utf8(&bytes[..error.valid_up_to()])
-                                .unwrap_or_default(),
-                        };
-                        let mut text = valid.to_owned();
-                        let missing = source.byte_length - valid.len() as u64;
-                        if missing > 0 {
-                            let _ = write!(
-                                text,
-                                "\n[… {missing} bytes of the request elided; full text in {place}]"
-                            );
-                        }
-                        text
-                    }
-                    Err(_) => format!(
-                        "{preview}\n[… {} bytes of the request elided; full text in {place}]",
-                        source.byte_length.saturating_sub(preview.len() as u64)
-                    ),
+                let (mut text, missing) = load_text(blobs, source, preview, room);
+                if missing > 0 {
+                    text.push_str(&request_elided(missing, place));
                 }
+                text
             }
             _ => continue,
         };

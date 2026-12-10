@@ -26,9 +26,9 @@
 
 use super::{
     extractive::{IndexEntry, SummaryInput, format_date, summary_block},
-    fit::{files_and_commands, request_text},
+    fit::{files_and_commands, load_text, request_elided},
     import::prior_label,
-    ir::{Conversation, Item, Turn},
+    ir::{Attachment, Conversation, Item, Prompt, Turn},
     plan::{ITEM_RESERVE, Plan, PlanInput, TurnCosts, plan, summary_reserve},
 };
 use crate::{
@@ -65,6 +65,8 @@ pub const OUTPUT_TAIL_CHARS: usize = 600;
 
 /// An exported chat name keeps at most this many characters.
 pub const EXPORT_NAME_CHARS: usize = 120;
+/// A stored content's description keeps at most this many characters.
+pub const DESCRIPTION_CHARS: usize = 200;
 
 /// Where the complete history is, for clipped requests.
 const PLACE: &str = "the Quip chat";
@@ -108,8 +110,13 @@ pub struct ExportStats {
     pub condensed: bool,
     /// Text pieces in which a secret was redacted.
     pub redactions: u32,
-    /// Images in the exported turns, written as placeholders.
+    /// Images in the exported turns' requests and tool outputs. None is
+    /// exported; a request or output that is shown names them with a
+    /// placeholder.
     pub images_omitted: u32,
+    /// Stored content (resources) and loaded skills in the exported turns,
+    /// named with placeholders where shown, as images are.
+    pub stored_omitted: u32,
     /// Thinking blocks in the exported turns, which are not written.
     pub thinking_omitted: u32,
     /// Messages (Claude Code) or response items (Codex) the document holds.
@@ -186,13 +193,18 @@ pub fn drop_in_flight_step(nodes: &mut Vec<ConversationNode>) -> bool {
 /// redacted with the chat's known secrets and token shapes, on one line and
 /// at most [`EXPORT_NAME_CHARS`] characters.
 pub fn export_name(name: &str, secrets: &KnownSecrets) -> String {
-    let redacted = secrets.redact(name);
-    let line = redacted
+    one_line(&secrets.redact(name), EXPORT_NAME_CHARS)
+}
+
+/// `text` on one line, its whitespace and control characters collapsed to
+/// single spaces, clipped to `limit` characters.
+fn one_line(text: &str, limit: usize) -> String {
+    let line = text
         .split(|character: char| character.is_whitespace() || character.is_control())
         .filter(|word| !word.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
-    clip_end(&line, EXPORT_NAME_CHARS)
+    clip_end(&line, limit)
 }
 
 /// The most items an export's turns may hold under an item cap: the cap less
@@ -272,10 +284,17 @@ struct Segment {
 /// A turn's text, redacted once and loaded in full.
 struct Prepared {
     prompt: Option<String>,
+    /// Images in the request.
     images: u32,
+    /// Placeholders for the request's stored content.
+    attachments: Vec<String>,
     items: Vec<PreparedItem>,
     thinking: u32,
     redactions: u32,
+    /// Images in the turn's tool outputs.
+    result_images: u32,
+    /// Stored content and skills in the request and the tool outputs.
+    stored: u32,
 }
 
 enum PreparedItem {
@@ -293,6 +312,8 @@ struct PreparedResult {
     is_error: bool,
     /// The full output's size when only a preview is held.
     stored_bytes: Option<u64>,
+    /// Placeholders for what the output holds besides text.
+    attachments: Vec<String>,
 }
 
 struct Redactor<'a> {
@@ -317,40 +338,124 @@ fn prepare(request: &ExportRequest<'_>, turn: &Turn, load_limit: u64) -> Prepare
         secrets: request.secrets,
         count: 0,
     };
+    let mut stored = 0;
+    let mut images = 0;
+    let mut attachments = Vec::new();
     let prompt = turn.prompt.as_ref().map(|prompt| {
-        let text = match request.blobs {
-            Some(blobs) if prompt.truncated => {
-                request_text(request.nodes, prompt, blobs, load_limit, PLACE)
-            }
-            _ => prompt.text.clone(),
-        };
-        redactor.redact(&text)
+        let (text, found) = request_parts(request, prompt, load_limit, &mut redactor);
+        let (count, lines) = placeholders(&found, &mut redactor);
+        images = count;
+        stored += lines.len() as u32;
+        attachments = lines;
+        text
     });
     let mut items = Vec::new();
     let mut thinking = 0;
+    let mut result_images = 0;
     for item in &turn.items {
         match item {
             Item::Assistant { text } => items.push(PreparedItem::Text(redactor.redact(text))),
             Item::Thinking { .. } => thinking += 1,
             Item::Note { text } => items.push(PreparedItem::Note(redactor.redact(text))),
-            Item::Tool { call, result } => items.push(PreparedItem::Tool {
-                name: call.name.clone(),
-                arguments: argument_pairs(&call.arguments, &mut redactor),
-                result: result.as_ref().map(|result| PreparedResult {
-                    text: redactor.redact(&result.text),
-                    is_error: result.is_error,
-                    stored_bytes: result.truncated.then_some(result.bytes),
-                }),
-            }),
+            Item::Tool { call, result } => {
+                let result = result.as_ref().map(|result| {
+                    let (count, mut lines) = placeholders(&result.attachments, &mut redactor);
+                    result_images += count;
+                    stored += lines.len() as u32;
+                    let images = images_placeholder(count);
+                    if !images.is_empty() {
+                        lines.insert(0, images);
+                    }
+                    PreparedResult {
+                        text: redactor.redact(&result.text),
+                        is_error: result.is_error,
+                        stored_bytes: result.truncated.then_some(result.bytes),
+                        attachments: lines,
+                    }
+                });
+                items.push(PreparedItem::Tool {
+                    name: call.name.clone(),
+                    arguments: argument_pairs(&call.arguments, &mut redactor),
+                    result,
+                });
+            }
         }
     }
     Prepared {
         prompt,
-        images: turn.prompt.as_ref().map_or(0, |prompt| prompt.images),
+        images,
+        attachments,
         items,
         thinking,
         redactions: redactor.count,
+        result_images,
+        stored,
     }
+}
+
+/// A request's text and what it holds besides text, read from its node:
+/// blob-stored parts loaded up to `limit` bytes in all (without a blob
+/// store, by their previews). Stored content is named apart rather than
+/// shown by its description.
+fn request_parts(
+    request: &ExportRequest<'_>,
+    prompt: &Prompt,
+    limit: u64,
+    redactor: &mut Redactor<'_>,
+) -> (String, Vec<Attachment>) {
+    let Some(NodePayload::Message(message)) =
+        request.nodes.get(prompt.node).map(|node| &node.payload)
+    else {
+        return (
+            redactor.redact(&prompt.text),
+            vec![Attachment::Image; prompt.images as usize],
+        );
+    };
+    let mut parts: Vec<String> = Vec::new();
+    let mut room = limit;
+    for block in &message.content {
+        let part = match block {
+            ContentBlock::Text { text } => redactor.redact(text),
+            ContentBlock::TextBlob {
+                source, preview, ..
+            } => match request.blobs {
+                Some(blobs) if source.byte_length > preview.len() as u64 => {
+                    let (text, missing) = load_text(blobs, source, preview, room);
+                    let mut text = redactor.redact(&text);
+                    if missing > 0 {
+                        text.push_str(&request_elided(missing, PLACE));
+                    }
+                    text
+                }
+                _ => redactor.redact(preview),
+            },
+            _ => continue,
+        };
+        room = room.saturating_sub(part.len() as u64);
+        parts.push(part);
+    }
+    (parts.join("\n"), Attachment::of(&message.content))
+}
+
+/// The images among `attachments`, and a placeholder line for each piece of
+/// stored content and each skill.
+fn placeholders(attachments: &[Attachment], redactor: &mut Redactor<'_>) -> (u32, Vec<String>) {
+    let mut images = 0;
+    let mut lines = Vec::new();
+    for attachment in attachments {
+        match attachment {
+            Attachment::Image => images += 1,
+            Attachment::Stored { description, bytes } => lines.push(format!(
+                "[stored content: {}, {bytes} bytes, not exported]",
+                one_line(&redactor.redact(description), DESCRIPTION_CHARS)
+            )),
+            Attachment::Skill { name } => lines.push(format!(
+                "[skill: {}, not exported]",
+                one_line(&redactor.redact(name), DESCRIPTION_CHARS)
+            )),
+        }
+    }
+    (images, lines)
 }
 
 /// `k=v` pairs: strings raw, other values as compact JSON, encrypted content
@@ -509,8 +614,14 @@ fn render_tool(
     if let Some(limit) = caps.output {
         output = clip_middle(&output, limit);
     }
-    if let Some(bytes) = result.stored_bytes {
-        let _ = write!(output, "\n[… the full output is in {PLACE}: {bytes} bytes]");
+    let marker = result
+        .stored_bytes
+        .map(|bytes| format!("[… the full output is in {PLACE}: {bytes} bytes]"));
+    for line in marker.iter().chain(&result.attachments) {
+        if !output.is_empty() {
+            output.push('\n');
+        }
+        output.push_str(line);
     }
     let fence = fence_for(&output);
     let _ = write!(text, "{fence}tool-output\n{output}\n{fence}");
@@ -599,11 +710,14 @@ fn render_turn(turn: &Prepared, tier: Tier, counter: TokenCounter) -> Vec<Segmen
             _ => clip_middle(prompt, caps.prompt.unwrap_or(FULL_PROMPT_CHARS)),
         };
         let images = images_placeholder(turn.images);
-        if !images.is_empty() {
+        for line in std::iter::once(&images)
+            .filter(|line| !line.is_empty())
+            .chain(&turn.attachments)
+        {
             if !text.is_empty() {
                 text.push('\n');
             }
-            text.push_str(&images);
+            text.push_str(line);
         }
         segments.push(Segment { user: true, text });
     }
@@ -1091,11 +1205,13 @@ pub fn render_export(request: &ExportRequest<'_>) -> Result<RenderedExport, Expo
     let mut segments: Vec<Segment> = Vec::new();
     let mut redactions = u32::from(name_redacted);
     let mut images_omitted = 0;
+    let mut stored_omitted = 0;
     let mut thinking_omitted = 0;
     for &(index, tier) in &shown_turns {
         let turn = &prepared[index];
         redactions += turn.redactions;
-        images_omitted += turn.images;
+        images_omitted += turn.images + turn.result_images;
+        stored_omitted += turn.stored;
         thinking_omitted += turn.thinking;
         segments.extend(render_turn(turn, tier, counter));
     }
@@ -1139,6 +1255,7 @@ pub fn render_export(request: &ExportRequest<'_>) -> Result<RenderedExport, Expo
             condensed,
             redactions,
             images_omitted,
+            stored_omitted,
             thinking_omitted,
             items,
             items_over_cap,

@@ -473,7 +473,12 @@ pub struct ExternalExportPrepared {
     pub items: u64,
     /// Text pieces in which a known secret value or token was replaced.
     pub redactions: u32,
+    /// Images in the exported turns; none is exported.
     pub images_omitted: u32,
+    /// Stored content (resources) and loaded skills in the exported turns;
+    /// none is exported.
+    #[serde(default)]
+    pub stored_omitted: u32,
     pub thinking_omitted: u32,
     /// A step still running when the branch was read was left out.
     pub in_flight_excluded: bool,

@@ -369,6 +369,7 @@ fn fences_are_longer_than_any_backtick_run_in_the_output() {
         text: "before\n````\ninside\n````\nafter".into(),
         is_error: false,
         stored_bytes: None,
+        attachments: Vec::new(),
     };
     let text = render_tool(
         "bash",
@@ -402,6 +403,7 @@ fn outputs_keep_a_head_and_tail_and_errors_drop_their_marker() {
         text: "Tool reported an error: old text not found in src/fetch.rs".into(),
         is_error: true,
         stored_bytes: Some(40_000),
+        attachments: Vec::new(),
     };
     let text = render_tool(
         "edit",
@@ -1047,4 +1049,141 @@ fn a_shortened_request_says_its_calls_already_ran() {
     assert_eq!(answered[1].text, ANSWERED);
     turn.items.clear();
     assert_eq!(render_turn(&turn, Tier::PromptOnly, counter).len(), 1);
+}
+
+#[test]
+fn tool_output_images_stored_content_and_skills_get_placeholders() {
+    let sentinel = "QUIP_SENTINEL_stored_9f3a77";
+    let secrets = KnownSecrets::from_vars([("DEPLOY_TOKEN", sentinel)]);
+    let blob = |byte_length: u64, media_type: &str| BlobRef {
+        sha256: "ab".repeat(32),
+        byte_length,
+        media_type: media_type.into(),
+    };
+    let call = |id: &str, name: &str| ContentBlock::ToolCall {
+        call_id: id.into(),
+        name: name.into(),
+        arguments: Value::Null,
+    };
+    let result = |id: &str, content: Vec<ContentBlock>| {
+        NodePayload::Message(Message {
+            role: Role::Tool,
+            content,
+            tool_call_id: Some(id.into()),
+            model: None,
+            usage: None,
+        })
+    };
+    let mut chat = Chat::new();
+    chat.push(NodePayload::Message(Message {
+        role: Role::User,
+        content: vec![
+            ContentBlock::text("Read the attached report."),
+            ContentBlock::Resource {
+                source: blob(52_000, "application/pdf"),
+                description: format!("PDF from Claude Code {sentinel}"),
+            },
+        ],
+        tool_call_id: None,
+        model: None,
+        usage: None,
+    }));
+    chat.push(NodePayload::Message(Message {
+        role: Role::Assistant,
+        content: vec![
+            call("call_shot", "screenshot"),
+            call("call_log", "bash"),
+            call("call_skill", "skill"),
+        ],
+        tool_call_id: None,
+        model: None,
+        usage: None,
+    }));
+    chat.push(result(
+        "call_shot",
+        vec![ContentBlock::Image {
+            source: blob(10, "image/png"),
+        }],
+    ));
+    chat.push(result(
+        "call_log",
+        vec![
+            ContentBlock::text("last lines of the log"),
+            ContentBlock::Resource {
+                source: blob(90_000, "text/plain"),
+                description: "Full tool output".into(),
+            },
+        ],
+    ));
+    chat.push(result(
+        "call_skill",
+        vec![ContentBlock::Skill {
+            name: "release-notes".into(),
+            source_path: "/skills/release-notes/SKILL.md".into(),
+            source: blob(4_000, "text/markdown"),
+        }],
+    ));
+    chat.reply("Done.");
+    let capacity = claude_capacity();
+    let rendered = render_export(&request(
+        ExternalAgent::ClaudeCode,
+        &chat.nodes,
+        &capacity,
+        FitPolicy::default(),
+        &secrets,
+    ))
+    .unwrap();
+    assert_eq!(rendered.stats.images_omitted, 1);
+    assert_eq!(rendered.stats.stored_omitted, 3);
+    let ExportDocument::Claude(entries) = &rendered.document else {
+        panic!("claude document");
+    };
+    let texts: Vec<&str> = entries
+        .iter()
+        .flat_map(|entry| match entry {
+            cw::Entry::User(blocks) => blocks
+                .iter()
+                .filter_map(|block| match block {
+                    cw::UserBlock::Text(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            cw::Entry::Assistant { content, .. } => content
+                .iter()
+                .filter_map(|block| match block {
+                    cw::AssistantBlock::Text(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        })
+        .collect();
+    let request_text = texts[0];
+    assert!(
+        request_text.ends_with(
+            "Read the attached report.\n[stored content: PDF from Claude Code \
+             <redacted:DEPLOY_TOKEN>, 52000 bytes, not exported]"
+        ),
+        "{request_text}"
+    );
+    let tools = texts[1];
+    assert!(
+        tools.contains("[tool: screenshot]\n[result]\n```tool-output\n[image not exported]\n```"),
+        "{tools}"
+    );
+    assert!(
+        tools.contains(
+            "[tool: bash]\n[result]\n```tool-output\nlast lines of the log\n[stored content: \
+             Full tool output, 90000 bytes, not exported]\n```"
+        ),
+        "{tools}"
+    );
+    assert!(
+        tools.contains(
+            "[tool: skill]\n[result]\n```tool-output\n[skill: release-notes, not exported]\n```"
+        ),
+        "{tools}"
+    );
+    let all = format!("{entries:?}");
+    assert!(!all.contains(sentinel));
 }

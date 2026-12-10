@@ -832,6 +832,7 @@ pub fn export_report(
         "notices": notices,
         "redactions": prepared.redactions,
         "images_omitted": prepared.images_omitted,
+        "stored_omitted": prepared.stored_omitted,
         "thinking_omitted": prepared.thinking_omitted,
         "in_flight_excluded": prepared.in_flight_excluded,
         "length": prepared.length,

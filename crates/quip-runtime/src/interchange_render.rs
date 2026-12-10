@@ -233,11 +233,22 @@ fn notices(
             item_allowance(agent, cap)
         ));
     }
-    if rendered.stats.images_omitted > 0 {
-        notices.push(format!(
-            "{} images were written as text placeholders.",
-            rendered.stats.images_omitted
-        ));
+    match rendered.stats.images_omitted {
+        0 => {}
+        1 => notices.push("1 image was not exported; a placeholder marks it where shown.".into()),
+        count => notices.push(format!(
+            "{count} images were not exported; placeholders mark them where shown."
+        )),
+    }
+    match rendered.stats.stored_omitted {
+        0 => {}
+        1 => notices.push(
+            "1 stored file or skill was not exported; a placeholder marks it where shown.".into(),
+        ),
+        count => notices.push(format!(
+            "{count} stored files and skills were not exported; placeholders mark them where \
+             shown."
+        )),
     }
     if rendered.stats.thinking_omitted > 0 {
         notices.push(format!(
@@ -342,6 +353,7 @@ pub(crate) async fn export(
             items: rendered.stats.items,
             redactions: rendered.stats.redactions,
             images_omitted: rendered.stats.images_omitted,
+            stored_omitted: rendered.stats.stored_omitted,
             thinking_omitted: rendered.stats.thinking_omitted,
             in_flight_excluded: in_flight,
             notices: notices(&rendered, agent, &request.capacity, in_flight),
@@ -456,6 +468,16 @@ mod tests {
                 false
             )
             .is_empty()
+        );
+        let mut omitted = rendered(tiered(false), 9_000, false);
+        omitted.stats.images_omitted = 2;
+        omitted.stats.stored_omitted = 1;
+        assert_eq!(
+            notices(&omitted, ExternalAgent::ClaudeCode, &capacity, false),
+            [
+                "2 images were not exported; placeholders mark them where shown.",
+                "1 stored file or skill was not exported; a placeholder marks it where shown."
+            ]
         );
         // The item limit names what the turns may hold: a Codex note turn and
         // the planner's reserve come off the cap.

@@ -986,7 +986,11 @@ counter and item cap; nothing is journaled.
   in Quip, not shown (bash ×2)]`; a latest request shortened to its text
   alone keeps that line, or `[This request was answered in Quip; the reply is
   not shown]`, so the agent does not do it again.
-  Thinking is dropped and images become `[image not exported]`.
+  Thinking is dropped. Images in a request or a tool output become `[image
+  not exported]`, stored content (a resource such as a full tool output or
+  an imported PDF) becomes `[stored content: <description>, N bytes, not
+  exported]` and a loaded skill `[skill: <name>, not exported]`; the report
+  counts them in `images_omitted` and `stored_omitted`.
 - **Identity.** The Claude session id is a UUIDv4 from
   `sha256("claude-session" ‖ command id)` and line ids hash
   `sha256("claude-line" ‖ command id)`; the Codex thread id is a UUIDv7 of the
@@ -1028,8 +1032,9 @@ Codex's legacy item shapes.
              "recent_threads_checked":20,"recent_threads_agree":true,
              "recent_threads_provider":null},
  "warnings":[],"notices":[],"redactions":1,"images_omitted":0,
- "thinking_omitted":0,"in_flight_excluded":false,"length":51234,
- "sha256":"…","resume":["codex","resume","…"],"resume_cwd":"/…"}
+ "stored_omitted":0,"thinking_omitted":0,"in_flight_excluded":false,
+ "length":51234,"sha256":"…","resume":["codex","resume","…"],
+ "resume_cwd":"/…"}
 ```
 
 `fit.over_budget` is true when the latest request alone did not fit and was
