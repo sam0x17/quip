@@ -34,8 +34,10 @@ Base modules:
   `Reply::with_schedule` writes each body piece at a deadline after the
   headers, so a fake can stream at a set rate. Every reply records when its
   request started and finished arriving, when its headers and each piece were
-  written and when it completed (`FakeHttp::timings`, `wait_for_replies`),
-  carrying the label `Reply::with_tag` gave it.
+  written and when it completed (`FakeHttp::timings`, `wait_for_replies`,
+  and `wait_for_timings` for a condition under the caller's own bound),
+  carrying the label `Reply::with_tag` gave it. `problems` lists the fixture
+  failures recorded so far.
   `refused_endpoint` names a loopback port that it bound and released, so
   connections are refused until something binds it. Nothing holds the port in
   between: another process can take it, and `FakeHttp::start_on` then fails.

@@ -19,6 +19,7 @@ use crate::{
     synth::{AssistantScript, MODEL_CONTEXT_TOKENS, image_tokens, nominal_tokens, token_pieces},
 };
 use quip_test_support::{
+    bounded::DEFAULT,
     http::{Body, CapturedRequest, FakeHttp, Reply, ReplyTiming},
     provider::{COMPLETIONS_PATH, TOKENIZE_PATH},
     sse,
@@ -108,6 +109,7 @@ impl BackendConfig {
 
     /// When each delta is due after the headers: the first at the time to
     /// first token, each later one a token interval after the previous.
+    /// The events after the deltas are due with the last one.
     fn delta_offsets(&self, deltas: usize) -> Vec<Duration> {
         let interval = match self.rate {
             Rate::TokensPerSecond(rate) => Duration::from_secs(1) / rate.get(),
@@ -227,6 +229,15 @@ impl Response {
         events
     }
 
+    /// How long after its headers the reply's last event is due.
+    pub fn duration(&self, config: &BackendConfig) -> Duration {
+        config
+            .delta_offsets(self.deltas.len())
+            .last()
+            .copied()
+            .unwrap_or(config.ttft)
+    }
+
     /// The reply, and the index of the last chunk of each delta.
     fn render(&self, config: &BackendConfig) -> (Reply, Vec<usize>) {
         let events = self.events();
@@ -315,6 +326,9 @@ struct State {
     queue: Mutex<VecDeque<Response>>,
     plans: Mutex<HashMap<u64, Plan>>,
     next_tag: AtomicU64,
+    /// The longest schedule of a reply served so far, which bounds how
+    /// long [`FakeBackend::finish`] waits.
+    longest: Mutex<Duration>,
 }
 
 impl State {
@@ -324,6 +338,12 @@ impl State {
 
     fn plans(&self) -> MutexGuard<'_, HashMap<u64, Plan>> {
         self.plans.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn longest(&self) -> MutexGuard<'_, Duration> {
+        self.longest
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
     }
 
     /// Joins each reply's timing with what the backend planned for it.
@@ -367,6 +387,9 @@ impl State {
                     "no scripted response is left for this completion request".to_owned()
                 })?;
                 let (reply, delta_ends) = response.render(&self.config);
+                let duration = response.duration(&self.config);
+                let mut longest = self.longest();
+                *longest = (*longest).max(duration);
                 (reply, Plan::Completion { delta_ends })
             }
             ("POST", TOKENIZE_PATH) => {
@@ -444,6 +467,7 @@ impl FakeBackend {
             queue: Mutex::new(VecDeque::new()),
             plans: Mutex::new(HashMap::new()),
             next_tag: AtomicU64::new(0),
+            longest: Mutex::new(Duration::ZERO),
         });
         let responder = state.clone();
         let http = FakeHttp::respond_with(move |request| responder.answer(request)).await;
@@ -489,16 +513,52 @@ impl FakeBackend {
         self.state.records(self.http.timings())
     }
 
-    /// Waits until `n` replies have ended and returns the records.
-    pub async fn wait_for_records(&self, n: usize) -> Vec<RequestRecord> {
-        self.state.records(self.http.wait_for_replies(n).await)
+    /// Waits up to `timeout` until `n` of the backend's replies have ended,
+    /// and returns the records. A request it could not answer (no response
+    /// queued, an unknown route) leaves no record and is not counted;
+    /// [`finish`](Self::finish) reports it.
+    pub async fn wait_for_records(
+        &self,
+        n: usize,
+        timeout: Duration,
+    ) -> Result<Vec<RequestRecord>, String> {
+        let answered = |timings: &[ReplyTiming]| {
+            timings.iter().filter(|timing| timing.tag.is_some()).count() >= n
+        };
+        match tokio::time::timeout(timeout, self.http.wait_for_timings(answered)).await {
+            Ok(timings) => Ok(self.state.records(timings)),
+            Err(_) => {
+                let mut error = format!(
+                    "the fake backend ended {} of {n} replies within {timeout:?}",
+                    self.records().len()
+                );
+                let problems = self.http.problems();
+                if !problems.is_empty() {
+                    error.push_str(&format!("; {}", problems.join("; ")));
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Waits for every reply to be sent, stops the server and returns the
-    /// records. Fails if a request was unexpected or malformed, or found no
-    /// response queued.
+    /// records. The wait is bounded by the longest reply's schedule plus
+    /// quip-test-support's [`DEFAULT`] bound, so a long paced stream can
+    /// end. Fails if a request was unexpected or malformed, or found no
+    /// response queued, or a reply was still being sent at the bound.
     pub async fn finish(self) -> Result<Vec<RequestRecord>, String> {
-        let (_, timings) = self.http.try_finish_timed().await?;
+        let bound = self.finish_bound();
+        self.finish_within(bound).await
+    }
+
+    fn finish_bound(&self) -> Duration {
+        DEFAULT + *self.state.longest()
+    }
+
+    /// [`finish`](Self::finish) with another bound on the wait for replies
+    /// still being sent.
+    pub async fn finish_within(self, timeout: Duration) -> Result<Vec<RequestRecord>, String> {
+        let (_, timings) = self.http.try_finish_timed_within(timeout).await?;
         Ok(self.state.records(timings))
     }
 }
@@ -512,6 +572,8 @@ mod tests {
         OpenAiProvider, ProviderProfile, RequestMessage, StreamLimits,
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const WAIT: Duration = Duration::from_secs(10);
 
     fn client(backend: &FakeBackend) -> OpenAiProvider {
         OpenAiProvider::new(
@@ -674,7 +736,7 @@ mod tests {
         let started = Instant::now();
         let (answer, arrivals) = complete(&client(&backend), "pace me").await;
         assert_eq!(answer.text, text);
-        let record = &backend.wait_for_records(1).await[0];
+        let record = &backend.wait_for_records(1, WAIT).await.unwrap()[0];
         assert_eq!(record.route, Route::Completion);
         assert_eq!(record.status, 200);
         assert!(record.request_bytes > 0);
@@ -714,7 +776,7 @@ mod tests {
         assert_eq!(count.input_tokens, nominal_request_tokens(&body));
         // 401 bytes are 101 tokens, the system prompt 3.
         assert_eq!(count.input_tokens, 101 + 3);
-        let record = &backend.wait_for_records(1).await[0];
+        let record = &backend.wait_for_records(1, WAIT).await.unwrap()[0];
         assert_eq!(record.route, Route::Tokenize);
         assert_eq!(record.tokens, Some(104));
         assert!(record.deltas.is_empty());
@@ -756,6 +818,16 @@ mod tests {
         assert!(error.contains("no scripted response"), "{error}");
 
         let backend = FakeBackend::start(unpaced(Chunking::Events)).await;
+        assert!(unknown_route(&backend).await.starts_with(b"HTTP/1.1 400"));
+        let error = backend.finish().await.unwrap_err();
+        assert!(
+            error.contains("unexpected request GET /v1/models"),
+            "{error}"
+        );
+    }
+
+    /// Sends a request the backend has no route for and reads the answer.
+    async fn unknown_route(backend: &FakeBackend) -> Vec<u8> {
         let mut stream = tokio::net::TcpStream::connect(backend.http().address())
             .await
             .unwrap();
@@ -765,11 +837,86 @@ mod tests {
             .unwrap();
         let mut response = Vec::new();
         stream.read_to_end(&mut response).await.unwrap();
-        assert!(response.starts_with(b"HTTP/1.1 400"));
-        let error = backend.finish().await.unwrap_err();
+        response
+    }
+
+    #[tokio::test]
+    async fn waiting_for_records_counts_only_answered_requests_and_fails_at_its_bound() {
+        let backend = FakeBackend::start(unpaced(Chunking::Events)).await;
+        // The refused request ends a reply but leaves no record.
+        assert!(unknown_route(&backend).await.starts_with(b"HTTP/1.1 400"));
+        assert_eq!(backend.http().timings().len(), 1);
+        assert!(backend.records().is_empty());
+        let error = backend
+            .wait_for_records(1, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(error.contains("ended 0 of 1 replies"), "{error}");
         assert!(
             error.contains("unexpected request GET /v1/models"),
             "{error}"
         );
+        backend.push(Response::text("an answer"));
+        let (answer, _) = complete(&client(&backend), "go").await;
+        assert_eq!(answer.text, "an answer");
+        let records = backend.wait_for_records(1, WAIT).await.unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].route, Route::Completion);
+        assert!(backend.finish().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn finish_waits_for_the_longest_scheduled_reply() {
+        // At the default 100 tokens per second, 1,200 tokens stream for
+        // longer than quip-test-support's bound.
+        let config = BackendConfig::default();
+        let long = Response::text(&"abcd".repeat(1_200));
+        assert_eq!(long.deltas(), 1_200);
+        assert_eq!(
+            long.duration(&config),
+            DEFAULT_TTFT + Duration::from_millis(11_990)
+        );
+        assert!(long.duration(&config) > DEFAULT);
+        assert_eq!(Response::new().duration(&config), DEFAULT_TTFT);
+
+        // A reply due over 390 ms: finish's bound covers it, a 50 ms bound
+        // does not.
+        let short = Response::text(&"abcd".repeat(20));
+        for bounded in [false, true] {
+            let backend = FakeBackend::start(config).await;
+            assert_eq!(backend.finish_bound(), DEFAULT);
+            backend.push(short.clone());
+            let client = client(&backend);
+            let streaming = tokio::spawn(async move {
+                let mut stream = client.stream(request("go")).await?;
+                while stream.next_event().await?.is_some() {}
+                Ok::<_, quip_models::ModelError>(())
+            });
+            backend.http().wait_for_request(1).await;
+            if bounded {
+                let error = backend
+                    .finish_within(Duration::from_millis(50))
+                    .await
+                    .unwrap_err();
+                assert!(
+                    error.contains("still being received or answered"),
+                    "{error}"
+                );
+                assert!(streaming.await.unwrap().is_err());
+            } else {
+                // The reply is planned once its request has been read.
+                tokio::time::timeout(WAIT, async {
+                    while backend.finish_bound() == DEFAULT {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert_eq!(backend.finish_bound(), DEFAULT + short.duration(&config));
+                let records = backend.finish().await.unwrap();
+                assert!(records[0].last_byte.is_some());
+                streaming.await.unwrap().unwrap();
+            }
+        }
     }
 }

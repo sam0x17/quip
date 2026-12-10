@@ -539,19 +539,39 @@ impl FakeHttp {
 
     /// [`Self::wait_for_replies`] with another bound.
     pub async fn wait_for_replies_within(&self, n: usize, timeout: Duration) -> Vec<ReplyTiming> {
-        let mut replies = self.shared.replies.subscribe();
-        bounded_for(timeout, &format!("{n} HTTP replies"), async {
-            loop {
-                if *replies.borrow_and_update() >= n {
-                    return self.timings();
-                }
-                replies
-                    .changed()
-                    .await
-                    .expect("the server outlives its handle");
-            }
-        })
+        bounded_for(
+            timeout,
+            &format!("{n} HTTP replies"),
+            self.wait_for_timings(|timings| timings.len() >= n),
+        )
         .await
+    }
+
+    /// Waits until `condition` holds for the timings of the replies that
+    /// have ended, and returns them ordered by request. It has no bound of
+    /// its own: the caller wraps it in one, such as `tokio::time::timeout`.
+    pub async fn wait_for_timings(
+        &self,
+        mut condition: impl FnMut(&[ReplyTiming]) -> bool,
+    ) -> Vec<ReplyTiming> {
+        let mut replies = self.shared.replies.subscribe();
+        loop {
+            replies.borrow_and_update();
+            let timings = self.timings();
+            if condition(&timings) {
+                return timings;
+            }
+            replies
+                .changed()
+                .await
+                .expect("the server outlives its handle");
+        }
+    }
+
+    /// The fixture failures recorded so far: unexpected or malformed
+    /// requests, and problems a [`Responder`] reported.
+    pub fn problems(&self) -> Vec<String> {
+        self.shared.state().problems.clone()
     }
 
     /// Waits up to [`DEFAULT`] until the `n`th request (counting from one)
@@ -618,8 +638,17 @@ impl FakeHttp {
     pub async fn try_finish_timed(
         self,
     ) -> Result<(Vec<CapturedRequest>, Vec<ReplyTiming>), String> {
+        self.try_finish_timed_within(DEFAULT).await
+    }
+
+    /// [`Self::try_finish_timed`] with another bound on the wait for unused
+    /// exchanges and unsent replies.
+    pub async fn try_finish_timed_within(
+        self,
+        timeout: Duration,
+    ) -> Result<(Vec<CapturedRequest>, Vec<ReplyTiming>), String> {
         let shared = self.shared.clone();
-        let requests = self.try_finish().await?;
+        let requests = self.try_finish_within(timeout).await?;
         let mut timings = shared.timings().clone();
         timings.sort_by_key(|timing| timing.request);
         Ok((requests, timings))

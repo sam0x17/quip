@@ -296,7 +296,12 @@ started and finished arriving, its size, when the headers, each delta and
 the last byte were written, and the nominal tokens. `backend_time()` is
 arrival to last byte, the backend share of a turn (design 4.10), and is
 `None` for a reply the client left. An unknown route or a request that finds
-the queue empty makes `finish` fail.
+the queue empty makes `finish` fail. `finish` waits for replies still being
+sent for the longest reply's schedule plus quip-test-support's 10 s bound, so
+a long paced stream can end; `finish_within(timeout)` sets another bound.
+`wait_for_records(n, timeout)` returns once `n` answered replies have ended
+and an error after `timeout`; a request the backend could not answer leaves no
+record and is not counted.
 `describe()` gives the report's `environment.backend`. The timestamps come
 from `quip_test_support::http`, whose `Reply::with_schedule` paces a body's
 pieces and whose `FakeHttp::timings` records each reply.
