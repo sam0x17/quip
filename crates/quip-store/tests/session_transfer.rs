@@ -1452,6 +1452,52 @@ fn html_pairs_each_result_with_the_latest_open_call_of_its_id() {
 }
 
 #[test]
+fn html_shows_a_system_md_override_in_place_of_the_replaced_base_text() {
+    let mut source = journal();
+    let chat = create(&mut source.store, "Overridden", EnvironmentId::new());
+    append(
+        &mut source.store,
+        chat.id,
+        NodePayload::SystemPatch(SystemPatch {
+            text: Some("Replaced product policy".into()),
+            sections: vec![
+                (
+                    SYSTEM_OVERRIDE_SECTION.into(),
+                    Some("User system file".into()),
+                ),
+                ("custom_prompt".into(), Some("Custom rule".into())),
+            ],
+            ..SystemPatch::default()
+        }),
+    );
+    append(
+        &mut source.store,
+        chat.id,
+        message(Role::User, vec![ContentBlock::text("Go")]),
+    );
+    append(
+        &mut source.store,
+        chat.id,
+        NodePayload::SystemPatch(SystemPatch {
+            sections: vec![(SYSTEM_OVERRIDE_SECTION.into(), None)],
+            ..SystemPatch::default()
+        }),
+    );
+    let page = html(&source, chat.id);
+    let body = transcript(&page);
+    in_order(
+        body,
+        &[
+            "System Prompt",
+            "User system file\n\nCustom rule",
+            "Go",
+            "Removed system prompt section &quot;quip:system&quot;.",
+        ],
+    );
+    assert!(!page.contains("Replaced product policy"));
+}
+
+#[test]
 fn html_renders_markdown_system_prompts_and_tools() {
     let mut source = journal();
     let chat = create(&mut source.store, "Prompted", EnvironmentId::new());

@@ -594,8 +594,9 @@ rendered as Markdown with headings, lists, tables, code blocks, links and
 images shown as their alt text. Raw HTML in Markdown is escaped, and links
 keep only the schemes Pi allows: http, https, mailto, tel, ftp and relative
 links. The first system prompt on a branch appears with its available tools
-and their parameters; later system entries show the sections and tools they
-change. Tool calls are collapsible and show their results. A result pairs with
+and their parameters, with a global `SYSTEM.md` in place of the built-in
+instructions it replaced; later system entries show the sections and tools
+they change. Tool calls are collapsible and show their results. A result pairs with
 the latest earlier call that has the same ID and no result yet. A checkbox
 hides thinking, and images up to 8 MiB are embedded as data URIs. The header
 gives the chat's dates, directory, models, message and token counts, and how

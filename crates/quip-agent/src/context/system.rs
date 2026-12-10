@@ -1,11 +1,7 @@
+pub use quip_types::SYSTEM_OVERRIDE_SECTION;
 use quip_types::{SystemPatch, ToolDefinition};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-
-/// The section holding the user's global `SYSTEM.md`. While present, its
-/// value replaces `content` as the prompt's base text. The colon keeps the
-/// name apart from every section Quip or Pi generates.
-pub const SYSTEM_OVERRIDE_SECTION: &str = "quip:system";
 
 /// Sections and tools preserve insertion order. Replacing a name keeps its slot;
 /// deleting and adding it again places it at the end.

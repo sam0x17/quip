@@ -1135,14 +1135,20 @@ impl<W: Write> Renderer<'_, W> {
     /// one shows what it changes, as in Pi.
     fn system_patch(&mut self, index: u32, patch: &SystemPatch) -> Result<()> {
         if self.tree.leading_system(index) {
-            let text = patch
-                .text
+            // A chat's SYSTEM.md replaces the recorded base text, as in its requests.
+            let base = patch
+                .sections
                 .iter()
-                .map(String::as_str)
+                .find(|(name, _)| name == SYSTEM_OVERRIDE_SECTION)
+                .and_then(|(_, value)| value.as_deref())
+                .or(patch.text.as_deref());
+            let text = base
+                .into_iter()
                 .chain(
                     patch
                         .sections
                         .iter()
+                        .filter(|(name, _)| name != SYSTEM_OVERRIDE_SECTION)
                         .filter_map(|(_, value)| value.as_deref()),
                 )
                 .filter(|part| !part.is_empty())

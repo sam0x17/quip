@@ -135,6 +135,11 @@ pub struct ToolDefinition {
     pub parameters: Value,
 }
 
+/// The system prompt section holding the user's global `SYSTEM.md`. While
+/// present, its value replaces the patched `text` as the prompt's base text.
+/// The colon keeps the name apart from every section Quip or Pi generates.
+pub const SYSTEM_OVERRIDE_SECTION: &str = "quip:system";
+
 /// Ordered sections preserve prompt replay order. None removes a section.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SystemPatch {
