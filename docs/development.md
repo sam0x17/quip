@@ -152,6 +152,9 @@ configuration can also use `kind = "environment"` and a variable `name`.
 quote a key that contains a dot. `VALUE` is read as a TOML literal (`false`,
 `5`, `"text"`) when the setting accepts it, and otherwise as text.
 `settings set PATH --unset` removes the key, which returns it to its default.
+It refuses a path that names a table, such as `mcp` or `agents`, so that a
+whole table and its comments are never removed by accident, and a path that
+names no setting, so that a misspelled key does not report success.
 `schema_version` and `revision` cannot be set. Every edit keeps comments and
 rejects concurrent changes to the underlying file. The custom prompt is limited
 to 64 KiB.

@@ -572,6 +572,11 @@ fn set_leaf(document: &str, path: &str, value: Option<&str>) -> SettingsResult<S
                 ))?;
         }
         match (item, table.get_mut(leaf.get())) {
+            (None, Some(existing)) if !existing.is_value() => {
+                return Err(SettingsError::Invalid(
+                    "a settings path names a table; unset one of its keys",
+                ));
+            }
             (None, _) => {
                 table.remove(leaf.get());
             }
@@ -590,7 +595,17 @@ fn set_leaf(document: &str, path: &str, value: Option<&str>) -> SettingsResult<S
         Ok(document)
     };
     let Some(value) = value else {
-        return edit(None);
+        let removed = edit(None)?;
+        // An absent key is at its default already, unless no setting has
+        // this path: a typo must not report success.
+        if removed == document
+            && let Err(SettingsError::UnknownSetting(_)) = edit(Some(toml_edit::value(false)))
+        {
+            return Err(SettingsError::Invalid(
+                "the settings path names no setting this build knows",
+            ));
+        }
+        return Ok(removed);
     };
     let text = || edit(Some(toml_edit::value(value)));
     match value.parse::<toml_edit::Value>() {
@@ -1007,6 +1022,42 @@ mod cache_tests {
             set_leaf(base, "execution", None),
             Err(SettingsError::Invalid(_))
         ));
+
+        // Unsetting a table would drop every key and comment in it.
+        let tables = "schema_version = 1\nrevision = 2\n\n[execution]\nmode = \"journal_only\"\n\n# my servers\n[mcp.servers.tools]\ntransport = \"streamable_http\"\nurl = \"http://127.0.0.1:1/mcp\"\n\n# agent limits\n[agents]\nmax_depth = 5\n";
+        for path in [
+            "mcp",
+            "mcp.servers",
+            "mcp.servers.tools",
+            "agents",
+            "execution",
+        ] {
+            assert!(
+                matches!(
+                    set_leaf(tables, path, None),
+                    Err(SettingsError::Invalid(message)) if message.contains("names a table")
+                ),
+                "{path}"
+            );
+        }
+        let depth = set_leaf(tables, "agents.max_depth", None).unwrap();
+        assert!(depth.contains("# agent limits\n[agents]"), "{depth}");
+        assert!(depth.contains("# my servers"), "{depth}");
+        // An absent key this build knows is a no-op; an unknown one is refused.
+        assert_eq!(set_leaf(tables, "ui.tui_mode", None).unwrap(), tables);
+        assert_eq!(
+            set_leaf(tables, "thinking.models.\"qwen3.5\"", None).unwrap(),
+            tables
+        );
+        for path in ["foo.bar", "ui.tui_mdoe", "nope", "agents.max_dpeth"] {
+            assert!(
+                matches!(
+                    set_leaf(tables, path, None),
+                    Err(SettingsError::Invalid(message)) if message.contains("no setting")
+                ),
+                "{path}"
+            );
+        }
     }
 
     #[test]

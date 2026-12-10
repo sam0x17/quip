@@ -319,6 +319,8 @@ fn set_changes_one_leaf_with_a_per_class_receipt_and_keeps_comments() {
         vec!["set", "context.reserve_tokens", "private-sentinel-value"],
         vec!["set", "ui.theme", "dark"],
         vec!["set", "ui.tui_mode"],
+        vec!["set", "thinking", "--unset"],
+        vec!["set", "ui.tui_mdoe", "--unset"],
     ] {
         let output = cli(root.path(), &arguments, None);
         assert!(!output.status.success(), "{arguments:?}");
