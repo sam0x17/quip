@@ -549,6 +549,53 @@ async fn a_browser_turned_off_while_queued_loses_its_tools_without_requeueing() 
     assert!(last.tools_added.is_empty());
 }
 
+/// Lightpanda and an MCP server both have tools when the request queues,
+/// and one is switched off in settings while it waits, the browser with
+/// `browser_off`. That leaves nothing to discover: the request keeps its
+/// place and loses only that one's tools.
+async fn switched_off_while_queued(browser_off: bool) {
+    let mut model = ScriptedModel::start(false).await;
+    let (mut fixture, _ceiling, gate) = queued_fixture(&model, AgentPermissions::FULL);
+    let browser = with_browser(&mut fixture, &gate);
+    let mcp = Arc::new(Discovering::new(&fixture, &gate, NOTE_TOOL.into(), true));
+    fixture.executor.mcp = Some(mcp.clone());
+    let goto = format!("{LIGHTPANDA_TOOL_PREFIX}goto");
+    let (off, removed, kept) = if browser_off {
+        (&browser, goto, NOTE_TOOL.to_owned())
+    } else {
+        (&mcp, NOTE_TOOL.to_owned(), goto)
+    };
+    let discoveries =
+        || browser.discoveries.lock().unwrap().len() + mcp.discoveries.lock().unwrap().len();
+    let mut discovered = 0;
+    let (request, waiting) = queued_turn(&fixture, &gate, &mut model, || {
+        discovered = discoveries();
+        off.enabled.store(false, Ordering::SeqCst);
+    })
+    .await;
+    assert!(waiting.iter().any(|patch| added(patch).contains(&removed)));
+    let tools = tool_names(&request);
+    assert!(
+        !tools.contains(&removed) && tools.contains(&kept),
+        "{tools:?}"
+    );
+    assert_eq!(discoveries(), discovered, "removal needs no discovery");
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1, "it keeps its place");
+    let last = system_patches(&fixture).pop().unwrap();
+    assert_eq!(last.tools_removed, [removed]);
+    assert!(last.tools_added.is_empty());
+}
+
+#[tokio::test]
+async fn lightpanda_switched_off_while_queued_loses_its_tools_without_requeueing() {
+    switched_off_while_queued(true).await;
+}
+
+#[tokio::test]
+async fn an_mcp_server_switched_off_while_queued_loses_its_tools_without_requeueing() {
+    switched_off_while_queued(false).await;
+}
+
 #[tokio::test]
 async fn an_mcp_server_enabled_while_queued_requeues_the_request_and_starts_without_a_permit() {
     let mut model = ScriptedModel::start(false).await;

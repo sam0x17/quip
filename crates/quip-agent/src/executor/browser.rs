@@ -8,6 +8,8 @@ use serde_json::Value;
 
 pub type ExternalToolFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+const MCP_TOOL_PREFIX: &str = "mcp__";
+
 /// Daemon-owned external tools and their current dispatch policy for one chat.
 pub trait ExternalTools: Send + Sync {
     fn definitions<'a>(
@@ -41,7 +43,7 @@ pub(super) fn is_browser_tool(name: &str) -> bool {
 }
 
 pub(super) fn is_mcp_tool(name: &str) -> bool {
-    name.starts_with("mcp__") && !is_browser_tool(name)
+    name.starts_with(MCP_TOOL_PREFIX) && !is_browser_tool(name)
 }
 
 pub(super) fn is_extension_tool(name: &str) -> bool {
@@ -52,13 +54,27 @@ pub(super) fn is_external_tool(name: &str) -> bool {
     is_browser_tool(name) || is_mcp_tool(name) || is_extension_tool(name)
 }
 
+/// The prefix [`Executor::external_families`] gives an external tool's
+/// family.
+fn family(name: &str) -> Option<&'static str> {
+    if is_browser_tool(name) {
+        Some(LIGHTPANDA_TOOL_PREFIX)
+    } else if is_mcp_tool(name) {
+        Some(MCP_TOOL_PREFIX)
+    } else if is_extension_tool(name) {
+        Some(EXTENSION_TOOL_PREFIX)
+    } else {
+        None
+    }
+}
+
 impl Executor {
     /// This chat's external tool adapters, each with a name prefix that
     /// [`Executor::tool_permitted`] checks for its whole family.
     fn external_families(&self) -> impl Iterator<Item = (&Arc<dyn ExternalTools>, &'static str)> {
         [
             (&self.browser, LIGHTPANDA_TOOL_PREFIX),
-            (&self.mcp, "mcp__"),
+            (&self.mcp, MCP_TOOL_PREFIX),
             (&self.extensions, EXTENSION_TOOL_PREFIX),
         ]
         .into_iter()
@@ -73,10 +89,12 @@ impl Executor {
             .collect()
     }
 
-    /// Whether the external tools `latest` allows may differ from those
+    /// Whether the external tools `latest` allows may include some not
     /// discovered under `previous`, when the families had the revisions
-    /// `seen`: a family with tools is newly permitted, or a permitted family's
-    /// revision changed. Discovering them can start the family's processes.
+    /// `seen`: a family with tools is newly permitted, or a permitted family
+    /// that still has tools changed its revision. Discovering them can start
+    /// the family's processes. A family switched off has nothing to discover;
+    /// [`Executor::switched_off_patch`] removes its tools.
     pub(super) fn external_tools_changed(
         &self,
         previous: Option<AgentPermissions>,
@@ -90,12 +108,41 @@ impl Executor {
                     return false;
                 }
                 let revision = tools.revision();
-                if self.tool_permitted(prefix, previous) {
-                    revision != *seen
-                } else {
-                    revision.is_some()
-                }
+                revision.is_some() && (revision != *seen || !self.tool_permitted(prefix, previous))
             })
+    }
+
+    /// Removes the tools of each family `latest` allows that has none now,
+    /// such as Lightpanda or the only MCP server or extension switched off
+    /// while the request waited. It reads settings and starts nothing, so it
+    /// may run under a permit. A family `latest` does not allow is left to
+    /// the permission re-check.
+    pub(super) fn switched_off_patch(
+        &self,
+        projection: &NativeProjection,
+        latest: Option<AgentPermissions>,
+    ) -> Option<SystemPatch> {
+        let existing = &projection.system.tools;
+        let off: Vec<_> = self
+            .external_families()
+            .filter(|(tools, prefix)| {
+                self.tool_permitted(prefix, latest)
+                    && existing
+                        .iter()
+                        .any(|tool| family(&tool.name) == Some(*prefix))
+                    && tools.revision().is_none()
+            })
+            .map(|(_, prefix)| prefix)
+            .collect();
+        let tools_removed: Vec<_> = existing
+            .iter()
+            .filter(|tool| family(&tool.name).is_some_and(|prefix| off.contains(&prefix)))
+            .map(|tool| tool.name.clone())
+            .collect();
+        (!tools_removed.is_empty()).then(|| SystemPatch {
+            tools_removed,
+            ..SystemPatch::default()
+        })
     }
 
     pub(super) async fn external_tools_patch(

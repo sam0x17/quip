@@ -452,13 +452,19 @@ impl Executor {
                 permit = admission.acquire() => permit.map_err(|_| ExecutorError::Invariant("model admission closed".into()))?,
             };
             let permit = (slot, inference_lease);
+            let latest = self.current_permissions();
             // Tools of a browser, MCP server or extension allowed, enabled or
             // changed while the request waited are discovered at the loop
             // top, never under a permit, so the request then queues again.
-            if self.external_tools_changed(permissions, self.current_permissions(), &external_seen)
-            {
+            if self.external_tools_changed(permissions, latest, &external_seen) {
                 drop(permit);
                 continue;
+            }
+            // Removing those of one switched off needs no discovery.
+            if let Some(patch) = self.switched_off_patch(&loaded.projection, latest) {
+                self.append(lease, &loaded.branch, NodePayload::SystemPatch(patch))
+                    .await?;
+                loaded = self.load_context(run.branch_id).await?;
             }
             if let Some(gate) = gate {
                 let dispatch = tokio::select! {

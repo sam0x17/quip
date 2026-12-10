@@ -257,12 +257,15 @@ request waited for its slot allows the browser, MCP servers or extensions, or
 you enable or edit an MCP server, an extension or Lightpanda during that wait,
 the request gives up its place in the queue while Quip loads their tools, then
 queues again. A change that leaves nothing new to load, such as full access
-with no MCP server or extension enabled, keeps its place. Their tools reach
-the next request when the change comes during a compaction or a token count. A
-tool that has already started is not stopped. With a managed model service, a
-`/settings` save that also changes a setting the service restarts for, such as
-the model, is refused as a whole while chats or goals run, permissions
-included. Save a permission change on its own to apply it at once.
+with no MCP server or extension enabled, or switching off Lightpanda or the
+last enabled MCP server or extension, keeps its place; the request drops the
+tools the change took away. Disabling one MCP server or extension while
+another stays enabled counts as an edit. Their tools reach the next request
+when the change comes during a compaction or a token count. A tool that has
+already started is not stopped. With a managed model service, a `/settings`
+save that also changes a setting the service restarts for, such as the model,
+is refused as a whole while chats or goals run, permissions included. Save a
+permission change on its own to apply it at once.
 
 ### Lightpanda browser tools
 
