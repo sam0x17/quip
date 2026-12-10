@@ -891,6 +891,7 @@ async fn lightpanda_switched_off_during_compaction_is_not_in_the_request_after_i
 }
 
 mod hold;
+mod mail;
 mod notes;
 mod quip_paths;
 mod refusals;
