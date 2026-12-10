@@ -113,15 +113,17 @@ fn register(
             }
             agent.id
         }
-        AgentWait::Answer { correlation_id } => {
-            let question = typed_question(c, *correlation_id)?;
-            if question.from != run.session_id {
-                return Err(StoreError::Invalid(
-                    "an answer wait requires the executor's own question".into(),
-                ));
+        AgentWait::Answer { correlation_id } => match typed_question(c, *correlation_id) {
+            Ok(question) if question.from == run.session_id => question.to,
+            Ok(_) | Err(StoreError::NotFound { .. }) => {
+                return Err(StoreError::Invalid(format!(
+                    "Not waiting: {} is not a question you sent. {}",
+                    short_id(correlation_id),
+                    mail::own_question_list(c, run.session_id)?
+                )));
             }
-            question.to
-        }
+            Err(error) => return Err(error),
+        },
     };
     let next = StoredWait {
         lease,
@@ -155,11 +157,13 @@ fn register(
     Ok(true)
 }
 
+/// An agent's question by its own mail ID. A question that replies to earlier
+/// mail shares that mail's correlation, so the wait names the question itself.
 fn typed_question(c: &Connection, id: MailId) -> Result<AgentMail> {
     let record = c
         .query_row(
             "SELECT m.record FROM mail m JOIN agent_mail a ON a.id = m.id
-         WHERE m.id = ?1 AND a.correlation_id = m.id
+         WHERE m.id = ?1
            AND json_extract(a.record, '$.origin') = 'agent'
            AND json_extract(m.record, '$.mail.kind') = 'question'",
             [id.to_string()],
@@ -347,9 +351,9 @@ fn resolved_on(c: &Connection, dependency: SessionId, condition: &AgentWait) -> 
     }
     match *condition {
         AgentWait::Child { .. } => Ok(false),
+        // An answer names the question it answers in reply_to.
         AgentWait::Answer { correlation_id } => Ok(c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM agent_mail a JOIN mail m ON m.id = a.id
-             WHERE a.correlation_id = ?1 AND m.reply_to = ?1
+            "SELECT EXISTS(SELECT 1 FROM mail m WHERE m.reply_to = ?1
                AND json_extract(m.record, '$.mail.kind') = 'answer')",
             [correlation_id.to_string()],
             |row| row.get(0),

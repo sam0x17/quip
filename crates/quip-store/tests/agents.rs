@@ -2782,3 +2782,133 @@ fn a_wait_that_resolved_at_once_recovers_as_not_waiting() {
         serde_json::json!({"waiting": false, "dependency": wait})
     );
 }
+
+#[test]
+fn an_answer_wait_on_a_question_that_replies_to_earlier_mail_is_admitted() {
+    use quip_store::AgentTurnTrigger;
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let child = fixture.spawn(root);
+    let update = accepted(
+        fixture
+            .operation(
+                AgentActor::User,
+                &send(root, child.id, MailKind::Update, None, "Use the new API."),
+            )
+            .unwrap(),
+    );
+    let run = fixture
+        .store
+        .claim_agent_turn(child.id, "fixture-qwen", 5)
+        .unwrap()
+        .unwrap()
+        .run;
+    let lease = run.lease();
+    // The question replies to the update, so it shares the update's
+    // correlation; the wait names the question itself.
+    let question = accepted(
+        fixture
+            .operation(
+                AgentActor::Session {
+                    id: child.id,
+                    lease,
+                },
+                &send(
+                    child.id,
+                    root,
+                    MailKind::Question,
+                    Some(update.context.id),
+                    "Including the tests?",
+                ),
+            )
+            .unwrap(),
+    );
+    assert_eq!(question.context.correlation_id, update.context.id);
+    let wrong = AgentWait::Answer {
+        correlation_id: update.context.id,
+    };
+    let refused = tool_call(
+        &mut fixture,
+        lease,
+        "agent_wait",
+        serde_json::to_value(wrong).unwrap(),
+        EffectKind::Mutating,
+    );
+    let error = fixture
+        .store
+        .register_agent_wait(lease, refused, &wrong, 9)
+        .unwrap_err();
+    let short: String = update.context.id.to_string().chars().take(8).collect();
+    assert!(
+        matches!(&error, StoreError::Invalid(text) if *text == format!(
+            "Not waiting: {short} is not a question you sent. Your open questions: {}.",
+            question.context.id
+        )),
+        "{error:?}"
+    );
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::SettleTool {
+                lease,
+                id: refused,
+                outcome: ToolOutcome {
+                    content: vec![ContentBlock::text("refused")],
+                    is_error: true,
+                    structured_content: serde_json::Value::Null,
+                },
+            }),
+            9,
+        )
+        .unwrap();
+
+    let wait = AgentWait::Answer {
+        correlation_id: question.context.id,
+    };
+    let invocation = tool_call(
+        &mut fixture,
+        lease,
+        "agent_wait",
+        serde_json::to_value(wait).unwrap(),
+        EffectKind::Mutating,
+    );
+    assert!(
+        fixture
+            .store
+            .register_agent_wait(lease, invocation, &wait, 10)
+            .unwrap()
+    );
+    settle_wait(&mut fixture, lease, invocation);
+    let current = fixture.store.get_agent(child.id).unwrap();
+    fixture
+        .operation(
+            AgentActor::Controller,
+            &change(&current, AgentState::Waiting),
+        )
+        .unwrap();
+    fixture.store.settle_agent_turn(run.id).unwrap();
+    assert!(!candidates(&fixture).contains(&child.id));
+
+    fixture
+        .operation(
+            AgentActor::User,
+            &send(
+                root,
+                child.id,
+                MailKind::Answer,
+                Some(question.context.id),
+                "Yes, the tests too.",
+            ),
+        )
+        .unwrap();
+    assert!(candidates(&fixture).contains(&child.id));
+    assert_eq!(
+        fixture
+            .store
+            .claim_agent_turn(child.id, "fixture-qwen", 11)
+            .unwrap()
+            .unwrap()
+            .trigger,
+        AgentTurnTrigger::WaitResolved { wait }
+    );
+}

@@ -282,24 +282,32 @@ fn bad_reply(c: &Connection, mail: &AgentMail, reply_to: MailId) -> Result<Store
 }
 
 fn open_question_list(c: &Connection, asker: SessionId, owner: SessionId) -> Result<String> {
-    let open = open_questions(c, asker, owner, 8)?;
+    question_list("Open questions", &open_questions(c, asker, Some(owner), 8)?)
+}
+
+/// The open questions `asker` sent to anyone, for a refused answer wait.
+pub(super) fn own_question_list(c: &Connection, asker: SessionId) -> Result<String> {
+    question_list("Your open questions", &open_questions(c, asker, None, 8)?)
+}
+
+fn question_list(label: &str, open: &[MailId]) -> Result<String> {
     Ok(if open.is_empty() {
-        "Open questions: none.".into()
+        format!("{label}: none.")
     } else {
         let ids = open.iter().map(MailId::to_string).collect::<Vec<_>>();
-        format!("Open questions: {}.", ids.join(", "))
+        format!("{label}: {}.", ids.join(", "))
     })
 }
 
-/// Questions `asker` sent to `owner`, including those the user sent acting as
-/// `asker`, that have no answer and whose recipient can still answer: its chat
-/// is not deleted and it is not a finished or cancelled agent. A question stays
-/// open for an answer after the asker read a reply in another form; only the
-/// asker's implicit wait ends then.
+/// Questions `asker` sent (to `owner`, if given), including those the user
+/// sent acting as `asker`, that have no answer and whose recipient can still
+/// answer: its chat is not deleted and it is not a finished or cancelled agent.
+/// A question stays open for an answer after the asker read a reply in another
+/// form; only the asker's implicit wait ends then.
 fn open_questions(
     c: &Connection,
     asker: SessionId,
-    owner: SessionId,
+    owner: Option<SessionId>,
     limit: u32,
 ) -> Result<Vec<MailId>> {
     if !schema_available(c)? {
@@ -309,7 +317,7 @@ fn open_questions(
         c,
         concat!(
             "SELECT json_quote(q.id) FROM mail q JOIN agent_mail qa ON qa.id = q.id
-             WHERE q.sender = ?1 AND q.recipient = ?2
+             WHERE q.sender = ?1 AND (?2 IS NULL OR q.recipient = ?2)
                AND json_extract(q.record, '$.mail.kind') = 'question'
                AND ",
             answerable!(),
@@ -317,7 +325,7 @@ fn open_questions(
             unanswered!(),
             " ORDER BY qa.first_event LIMIT ?3"
         ),
-        params![asker.to_string(), owner.to_string(), limit],
+        params![asker.to_string(), owner.map(|id| id.to_string()), limit],
     )
 }
 

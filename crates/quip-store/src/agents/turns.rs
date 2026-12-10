@@ -165,10 +165,8 @@ const CANDIDATES: &str = concat!(
              WHERE w.retired = 0 AND a.state IN ('complete','failed','cancelled')
          UNION
          SELECT w.session_id FROM agent_waits w
-             JOIN agent_mail a ON a.correlation_id = json_extract(w.wait, '$.correlation_id')
-             JOIN mail m ON m.id = a.id
+             JOIN mail m ON m.reply_to = json_extract(w.wait, '$.correlation_id')
              WHERE w.retired = 0 AND json_extract(w.wait, '$.kind') = 'answer'
-               AND m.reply_to = a.correlation_id
                AND json_extract(m.record, '$.mail.kind') = 'answer'
          UNION
          SELECT m.recipient FROM mail m

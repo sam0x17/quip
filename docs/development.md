@@ -737,8 +737,8 @@ recipient except a further question: guidance the user types into the child's
 chat, or a parent's update, counts as the reply. The question itself stays open
 for a formal answer. If the question's recipient is cancelled, finished, or
 deleted first, the child is woken with a note naming the questions that will not
-be answered. `agent_wait` on an answer is always admitted and waits for the
-answer itself. `agent_wait` on a child is refused only when that child is waiting
+be answered. `agent_wait` on an answer is admitted for any question the caller
+sent, named by that question's message ID, and waits for the answer itself. `agent_wait` on a child is refused only when that child is waiting
 for the caller's answer to a question the caller has already read. The refusal
 names the question and shows the `agent_send` call that answers it. The same
 deadlock can form after the fact: a parent that waits on a child, or awaits its
