@@ -698,6 +698,44 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 .await
                 .map_err(|_| RuntimeError::WorkerStopped)?
             }
+        } else if let ClientAction::GetToolPatch { tool_id, max_bytes } = &request.action {
+            if *max_bytes == 0 || *max_bytes > MAX_TOOL_PATCH_BYTES {
+                Err(protocol(
+                    ErrorCode::InvalidRequest,
+                    "tool patches require max_bytes between 1 and 1048576",
+                ))
+            } else {
+                let (tool_id, max_bytes) = (*tool_id, *max_bytes as usize);
+                match journal.call(move |store| store.tool_patch(tool_id)).await {
+                    Err(error) => Err(store_error(error)),
+                    Ok(record) => {
+                        let blobs = blobs.clone();
+                        let owner = journal.clone();
+                        // Only a moved patch reads a blob, off the connection task.
+                        let permit = match record.source {
+                            quip_store::PatchSource::Moved(_) => Some(
+                                blob_admission
+                                    .clone()
+                                    .acquire_owned()
+                                    .await
+                                    .map_err(|_| RuntimeError::WorkerStopped)?,
+                            ),
+                            _ => None,
+                        };
+                        tokio::task::spawn_blocking(move || {
+                            let (_permit, _owner) = (permit, owner);
+                            let text = record.read(&blobs, max_bytes).map_err(store_error)?;
+                            Ok(ServerResult::ToolPatch {
+                                patch: text.patch,
+                                truncated: text.truncated,
+                                blob: text.blob,
+                            })
+                        })
+                        .await
+                        .map_err(|_| RuntimeError::WorkerStopped)?
+                    }
+                }
+            }
         } else if let ClientAction::StoreTextBlob { base64 }
         | ClientAction::StoreImageBlob { base64 } = &request.action
         {
@@ -1181,6 +1219,7 @@ fn dispatch(
         }
         ClientAction::GetTurnPreview { .. }
         | ClientAction::ReadBlob { .. }
+        | ClientAction::GetToolPatch { .. }
         | ClientAction::StoreImageBlob { .. }
         | ClientAction::StoreTextBlob { .. } => {
             return Err(quip_store::StoreError::Invalid(

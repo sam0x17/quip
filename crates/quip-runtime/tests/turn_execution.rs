@@ -38,6 +38,8 @@ mod live;
 mod mcp;
 #[path = "turn_execution/resources.rs"]
 mod resources;
+#[path = "turn_execution/tool_patch.rs"]
+mod tool_patch;
 #[path = "turn_execution/tool_summaries.rs"]
 mod tool_summaries;
 

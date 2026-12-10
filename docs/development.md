@@ -998,6 +998,19 @@ these facts yet. The tests are in `crates/quip-store/tests/tool_summaries.rs`,
 `crates/quip-runtime/tests/turn_execution/tool_summaries.rs` (run with
 `--features server`) and `crates/quip-tui/src/network/summaries_tests.rs`.
 
+`GetToolPatch { tool_id, max_bytes }` returns the patch a settled `edit` call
+displayed, and nothing else of the call: `patch` is `None` for another tool, a
+failed edit or one still running, and an unknown ID is not found. The edit
+displays the first 50 KiB and 2000 lines of its patch and saves the whole patch
+as an artifact; the reply sets `truncated` and names that artifact in `blob`.
+When the call's structured content was moved to a blob, the daemon reads the
+patch from it, off the connection task, and holds only the patch while it
+parses. `max_bytes` is 1 to 1 MiB; a longer patch is cut after its last whole
+line, and `truncated` is set. The scope is that of `GetTool`: an ephemeral
+chat's patches are read only on its bound connection. The tests are in
+`crates/quip-store/tests/tool_patch.rs` and
+`crates/quip-runtime/tests/turn_execution/tool_patch.rs`.
+
 ### Skills and captured environments
 
 New sessions save their launching client's environment in private storage.

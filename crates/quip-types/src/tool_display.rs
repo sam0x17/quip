@@ -11,6 +11,8 @@ pub const MAX_TOOL_SUMMARY_IDS: usize = 256;
 pub const MAX_TOOL_SUMMARY_BYTES: usize = 64 * 1024;
 /// A larger `display` object is dropped when structured content moves to a blob.
 pub const MAX_TOOL_DISPLAY_BYTES: usize = 512;
+/// The most patch bytes one `GetToolPatch` request may ask for.
+pub const MAX_TOOL_PATCH_BYTES: u32 = 1024 * 1024;
 
 /// Facts a native tool records under `structured_content.display`. Each is
 /// counted over the whole result, not over the part shown to the model.

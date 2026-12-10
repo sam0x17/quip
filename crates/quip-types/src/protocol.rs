@@ -542,6 +542,14 @@ pub enum ClientAction {
         session_id: SessionId,
         call_ids: Vec<String>,
     },
+    /// The patch an `edit` call displayed, cut to at most `max_bytes` (1 to
+    /// [`MAX_TOOL_PATCH_BYTES`]) at a line boundary. Its arguments and other
+    /// output are never sent. A daemon too old for this request answers
+    /// `InvalidRequest`.
+    GetToolPatch {
+        tool_id: ToolInvocationId,
+        max_bytes: u32,
+    },
     ReadBranch {
         branch_id: BranchId,
         before: Option<NodeId>,
@@ -648,6 +656,15 @@ pub enum ServerResult {
     ToolSummaries {
         summaries: Vec<ToolSummary>,
         more: Vec<String>,
+    },
+    /// `patch` is `None` for a call that recorded none: another tool, a failed
+    /// edit, or one still running. `truncated` is set when the edit displayed
+    /// only the head of its patch or the reply was cut at `max_bytes`; `blob`
+    /// is the artifact holding the edit's whole patch, when it saved one.
+    ToolPatch {
+        patch: Option<String>,
+        truncated: bool,
+        blob: Option<BlobRef>,
     },
     Nodes(Vec<ConversationNode>),
     Events(Vec<JournalEvent>),
