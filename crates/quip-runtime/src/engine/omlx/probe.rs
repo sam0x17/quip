@@ -233,7 +233,7 @@ mod tests {
         assert_eq!(guard_rejection(&other), None);
         assert_eq!(
             OracleError::from(other),
-            OracleError::OutOfMemory("out of memory".into())
+            OracleError::OutOfMemory("during the response".into())
         );
     }
 }

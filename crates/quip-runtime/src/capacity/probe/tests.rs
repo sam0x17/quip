@@ -176,22 +176,55 @@ fn answers_pass_only_when_complete_recalled_and_counted_exactly() {
     assert_eq!(no_token.decode_tokens_per_second(), None);
 }
 
+/// A backend's own text can echo the request, so only the kind and status
+/// of a model error stay.
 #[test]
 fn model_errors_become_oracle_errors_without_payloads() {
     use quip_models::{ErrorKind, ModelError};
-    let error = |kind| OracleError::from(ModelError::new(kind, "sanitized"));
+    let echo = "Traceback (most recent call last):\n  input: {'system': 'Project notes: \
+                deploy with the staging key'}";
+    let error = |kind, status| {
+        OracleError::from(ModelError {
+            status,
+            ..ModelError::new(kind, echo)
+        })
+    };
     assert_eq!(
-        error(ErrorKind::MemoryAdmission),
-        OracleError::OutOfMemory("sanitized".into())
+        error(ErrorKind::MemoryAdmission, Some(507)),
+        OracleError::OutOfMemory("HTTP 507".into())
+    );
+    assert_eq!(
+        error(ErrorKind::MemoryAdmission, None).to_string(),
+        "the backend ran out of memory: during the response"
     );
     for kind in [ErrorKind::Transport, ErrorKind::UncertainResponse] {
-        assert_eq!(error(kind), OracleError::Disconnected);
+        assert_eq!(error(kind, None), OracleError::Disconnected);
     }
-    assert_eq!(error(ErrorKind::Cancelled), OracleError::Cancelled);
+    assert_eq!(error(ErrorKind::Cancelled, None), OracleError::Cancelled);
     assert_eq!(
-        error(ErrorKind::Protocol),
-        OracleError::Backend("sanitized".into())
+        error(ErrorKind::Protocol, None),
+        OracleError::Backend("the backend reported a protocol error".into())
     );
+    assert_eq!(
+        error(ErrorKind::Backend, Some(500)).to_string(),
+        "the backend reported an error (HTTP 500)"
+    );
+    for kind in [
+        ErrorKind::Unsupported,
+        ErrorKind::ContextOverflow,
+        ErrorKind::InvalidRequest,
+        ErrorKind::Authentication,
+        ErrorKind::RateLimited,
+        ErrorKind::Truncated,
+        ErrorKind::LimitExceeded,
+    ] {
+        let text = error(kind, Some(422)).to_string();
+        assert!(text.starts_with("the backend reported "), "{text}");
+        assert!(text.ends_with(" (HTTP 422)"), "{text}");
+        for secret in ["Traceback", "Project", "staging", "\n"] {
+            assert!(!text.contains(secret), "{text}");
+        }
+    }
 }
 
 /// A spec's debug output gives sizes, never the system prompt or the tool

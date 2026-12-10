@@ -262,14 +262,36 @@ pub enum OracleError {
     Backend(String),
 }
 
+/// Keeps only a model error's kind and HTTP status. A backend's own words,
+/// such as a traceback or a validation error, can echo the request and its
+/// system prompt, which may hold project context, so they never reach a
+/// probe record (design section 8.7).
 impl From<ModelError> for OracleError {
     fn from(error: ModelError) -> Self {
-        match error.kind {
-            ErrorKind::MemoryAdmission => Self::OutOfMemory(error.message),
-            ErrorKind::Transport | ErrorKind::UncertainResponse => Self::Disconnected,
-            ErrorKind::Cancelled => Self::Cancelled,
-            _ => Self::Backend(error.message),
-        }
+        let status = error
+            .status
+            .map(|status| format!(" (HTTP {status})"))
+            .unwrap_or_default();
+        let what = match error.kind {
+            ErrorKind::MemoryAdmission => {
+                return Self::OutOfMemory(match error.status {
+                    Some(status) => format!("HTTP {status}"),
+                    None => "during the response".into(),
+                });
+            }
+            ErrorKind::Transport | ErrorKind::UncertainResponse => return Self::Disconnected,
+            ErrorKind::Cancelled => return Self::Cancelled,
+            ErrorKind::Unsupported => "an unsupported request",
+            ErrorKind::ContextOverflow => "a context overflow",
+            ErrorKind::InvalidRequest => "an invalid request",
+            ErrorKind::Authentication => "an authentication failure",
+            ErrorKind::RateLimited => "rate limiting",
+            ErrorKind::Truncated => "a truncated response",
+            ErrorKind::Protocol => "a protocol error",
+            ErrorKind::LimitExceeded => "a response over its size limit",
+            ErrorKind::Backend => "an error",
+        };
+        Self::Backend(format!("the backend reported {what}{status}"))
     }
 }
 
