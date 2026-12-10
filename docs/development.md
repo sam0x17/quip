@@ -207,9 +207,9 @@ to an apply class:
 |---|---|---|
 | `client` | `auto_update`, `external_editor`, `[appearance]` | In the terminal that saved it; other terminals when they start |
 | `next_use` | `lightpanda`, `[agents]`, `[mcp]`, `[extensions]`, `prompt_paths` | The next time the daemon uses it, such as before a tool call |
-| `next_turn` | `system_prompt`, `[skills]`, `[context]` | When the next turn starts; a running turn keeps its prompt, skills and compaction policy |
+| `next_turn` | `system_prompt`, `[skills]`, `[context]`, `[thinking]` | When the next turn starts; a running turn keeps its prompt, skills, compaction policy and thinking levels |
 | `next_daemon_start` | `[execution]`, `[model_storage]`, `lightpanda_executable`, `lightpanda_idle_timeout_seconds` | When the daemon next starts |
-| `unused` | `[thinking]`, `[goals]`, `[ui]`, `[images]` | Saved; nothing reads them yet |
+| `unused` | `[goals]`, `[ui]`, `[images]` | Saved; nothing reads them yet |
 
 Each edit prints a receipt with the new `desired_stamp`, an `activation` naming
 the slowest class among the changes (or `none`), and a `changes` list of
@@ -320,11 +320,18 @@ Settings also accept the preference tables `[context]` (`auto_compaction`,
 `tree_filter_mode`, `quiet_startup`, `editor_padding_x`,
 `autocomplete_max_visible`, with Pi's values) and `[images]` (`auto_resize`,
 `block_images`). The daemon applies `[context]` at the next turn, as the
-compaction section above describes. The other tables are validated and saved,
+compaction section above describes, and `[thinking]` at the next turn, as the
+chat model section below describes. The other tables are validated and saved,
 but no behavior reads them yet; the features that use them will, and their
 apply class is `unused` until then. Defaults are never written. The same rollback
 limit applies: a build from before these tables refuses a file that contains
 one, even an empty one, and names it, so remove them before rolling back.
+`[thinking].default` takes any of Pi's levels, `off`, `minimal`, `low`,
+`medium`, `high`, `xhigh` and `max`. A build from before that refuses a file
+whose default is `minimal`, `medium` or `max` with "invalid settings: unknown
+fields or invalid field types" and leaves the file unchanged, and its daemon
+will not start; set the default to `off`, `low`, `high` or `xhigh`, or remove
+it, before rolling back.
 `applied-settings.json` keeps its own record format, version 1, so a rolled-back
 daemon still reads it.
 
@@ -1654,6 +1661,30 @@ applies only your changes. `/model ID` switches directly when the ID matches
 one model. `/effort` opens the same panel on the effort row, and
 `/effort LEVEL` sets the level directly. `/thinking` keeps Pi's thinking
 selector. Ctrl+P and Shift+Tab still cycle models and levels.
+
+A chat without a level of its own uses the level saved for its model in
+`[thinking.models]`, when that is one of Pi's levels, else `[thinking].default`,
+else the backend's default, `high`. Each is clamped to the levels the model
+offers as Pi clamps them: the level itself, else the first offered level above
+it, else the nearest below. On Quip's models `minimal` gives `low`, `medium`
+gives `high` and `max` gives `xhigh`. A chat's own level is clamped the same
+way, and a model without levels gets none. A `[thinking.models]` value that is
+not one of Pi's levels, such as an external provider's effort name, is kept
+but ignored here. As in Pi, a model switch that does not also set a level,
+such as Ctrl+P, a `/model` save with the effort row unchanged or `--model`
+without a level, drops the chat's own level when a saved level or default
+applies to the new model. The chat then follows the saved levels, so a later
+save reaches it. A switch that sets a level keeps it. The daemon reads
+`[thinking]` again when each turn starts, so a saved change applies from the
+next turn without a restart, and a running turn keeps its levels. A chat's
+model state reports `default_thinking`, the level the chat gets on its current
+model without its own, and `thinking_default`, the saved default as saved, or
+the backend's default, which Pi's selector marks. `GetDisplayProfile` reports
+the level a new chat gets on the daemon's default model. Until the settings
+panels edit them, save them in the settings file or with
+`quip settings set thinking.default medium` and
+`quip settings set thinking.models.ID LEVEL`, quoting an ID that contains a
+dot.
 
 The launch flags choose a model and level before the chat's first turn, as
 Pi's do. `--model PATTERN` takes an exact model ID, `provider/ID` or a pattern
