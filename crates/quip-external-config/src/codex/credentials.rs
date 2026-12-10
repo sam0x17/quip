@@ -30,8 +30,8 @@
 //!    `Refused(codex.chatgpt_backend)` for the ChatGPT backend. There is no
 //!    path rule, so a gateway on another host is direct;
 //! 6. the credential: `env_key`, `experimental_bearer_token` (even empty,
-//!    as Codex sends it), an `auth` command
-//!    (`Unsupported(codex.auth_command_not_yet)`), none when
+//!    as Codex sends it), an `auth` command (a [`CredentialValue::Command`]
+//!    the request path runs, EP §4.3.4), none when
 //!    `requires_openai_auth` is false, Quip's `credential_env`,
 //!    `CODEX_API_KEY`, else `NotConfigured(codex.needs_codex_login)`. A
 //!    FedRAMP key moves a provider named `OpenAI` without its own base URL
@@ -57,13 +57,17 @@ use super::provider::{ProviderChoice, effective_provider, printable};
 use crate::claude::credentials::{BaseUrl, Reason, TransportEnv, add_redaction};
 use crate::claude::env::EnvSource;
 use crate::{
-    ConfigError, ConfigErrorKind, EnvView, FileKind, Notice, PathLabel, Secret, guidance, label,
+    ConfigError, ConfigErrorKind, EnvView, FileKind, Notice, PathLabel, Secret,
+    command::{self, CommandCredential, CommandSpec, CredentialValue},
+    guidance, label,
     scrub::Scrubber,
 };
 use quip_secrets::Credentials;
 use quip_types::Billing;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 use toml_edit::{Item, TableLike};
 
 /// The base URL Codex uses for an API credential.
@@ -125,7 +129,7 @@ struct ProviderTable {
     env_key: Option<String>,
     env_key_instructions: Option<String>,
     bearer: Option<Secret>,
-    auth: bool,
+    auth: Option<AuthTable>,
     aws: bool,
     gateway_oauth: bool,
     wire_api: Option<String>,
@@ -166,7 +170,11 @@ impl ProviderTable {
         );
         take(&mut self.base_url_file, upper.base_url_file);
         take(&mut self.bearer_file, upper.bearer_file);
-        self.auth |= upper.auth;
+        match (&mut self.auth, upper.auth) {
+            (Some(lower), Some(upper)) => lower.merge(upper),
+            (lower, upper @ Some(_)) => *lower = upper,
+            (_, None) => {}
+        }
         self.aws |= upper.aws;
         self.gateway_oauth |= upper.gateway_oauth;
         self.query_params.extend(upper.query_params);
@@ -189,6 +197,12 @@ impl ProviderTable {
             .iter()
             .map(|secret| ("experimental_bearer_token", secret))
             .chain(
+                self.auth
+                    .iter()
+                    .flat_map(|auth| auth.args.iter().flatten())
+                    .map(|arg| ("auth.args", arg)),
+            )
+            .chain(
                 self.query_params
                     .values()
                     .map(|value| ("query_params", value)),
@@ -208,6 +222,40 @@ impl fmt::Debug for ProviderTable {
             .field("base_url_file", &self.base_url_file)
             .field("bearer_file", &self.bearer_file)
             .finish_non_exhaustive()
+    }
+}
+
+/// A provider's `[auth]` table (Codex's `ModelProviderAuthInfo`), merged
+/// key by key over the layers as Codex merges its TOML. The command and its
+/// arguments are secrets: an argument can carry one.
+#[derive(Default)]
+struct AuthTable {
+    command: Option<Secret>,
+    args: Option<Vec<Secret>>,
+    /// Positive.
+    timeout_ms: Option<u64>,
+    /// 0 turns the scheduled refresh off.
+    refresh_interval_ms: Option<u64>,
+    /// Resolved against the folder of the file that sets it, with `~`
+    /// expanded, as Codex resolves its `AbsolutePathBuf` keys per layer.
+    cwd: Option<PathBuf>,
+    /// The file whose `command` wins.
+    file: Option<PathLabel>,
+}
+
+impl AuthTable {
+    fn merge(&mut self, upper: Self) {
+        fn take<T>(lower: &mut Option<T>, upper: Option<T>) {
+            if upper.is_some() {
+                *lower = upper;
+            }
+        }
+        take(&mut self.command, upper.command);
+        take(&mut self.args, upper.args);
+        take(&mut self.timeout_ms, upper.timeout_ms);
+        take(&mut self.refresh_interval_ms, upper.refresh_interval_ms);
+        take(&mut self.cwd, upper.cwd);
+        take(&mut self.file, upper.file);
     }
 }
 
@@ -250,19 +298,24 @@ impl CodexConfig {
     pub fn load(input: &CodexInput<'_>) -> Self {
         let mut files: Vec<(VisitedFile, PathLabel, LayerSecrets)> = Vec::new();
         let mut errors = Vec::new();
-        let mut visit =
-            |visited: VisitedFile, file: &PathLabel, text: &str, root: &dyn TableLike| {
-                if visited == VisitedFile::Layer(LayerKind::Project) {
-                    return;
-                }
-                let mut reader = SecretReader {
-                    text,
-                    file,
-                    errors: &mut errors,
-                };
-                let secrets = reader.layer(root, visited);
-                files.push((visited, file.clone(), secrets));
+        let mut visit = |visited: VisitedFile,
+                         path: &Path,
+                         file: &PathLabel,
+                         text: &str,
+                         root: &dyn TableLike| {
+            if visited == VisitedFile::Layer(LayerKind::Project) {
+                return;
+            }
+            let mut reader = SecretReader {
+                text,
+                file,
+                dir: path.parent().unwrap_or(Path::new("/")),
+                env: input.env,
+                errors: &mut errors,
             };
+            let secrets = reader.layer(root, visited);
+            files.push((visited, file.clone(), secrets));
+        };
         let visitor: &mut LayerVisitor<'_> = &mut visit;
         let mut view = CodexConfigView::load_visiting(input, visitor);
         let precedence = |visited: &VisitedFile| match visited {
@@ -278,6 +331,9 @@ impl CodexConfig {
             for (id, mut table) in secrets.tables {
                 table.base_url_file = table.base_url.as_ref().map(|_| file.clone());
                 table.bearer_file = table.bearer.as_ref().map(|_| file.clone());
+                if let Some(auth) = &mut table.auth {
+                    auth.file = auth.command.as_ref().map(|_| file.clone());
+                }
                 if required {
                     // A required table replaces the layers' table of its id
                     // whole (`model_provider_requirements::apply`).
@@ -291,6 +347,24 @@ impl CodexConfig {
             }
             if let Some(url) = secrets.chatgpt_base_url {
                 chatgpt_base_url = Some((url, file.clone()));
+            }
+        }
+        // Codex can't deserialize an `[auth]` table without a command, and
+        // refuses to start.
+        for table in tables.values() {
+            if let Some(auth) = &table.auth
+                && auth.command.is_none()
+            {
+                let file = auth
+                    .file
+                    .clone()
+                    .unwrap_or_else(|| label(&input.home.path.join("config.toml"), input.env));
+                errors.push(ConfigError::new(
+                    file,
+                    ConfigErrorKind::WrongType {
+                        key_path: "model_providers.<id>.auth.command".into(),
+                    },
+                ));
             }
         }
         let profile = input.profile.map(str::to_owned);
@@ -436,6 +510,10 @@ impl CodexConfig {
 struct SecretReader<'a, 'e> {
     text: &'a str,
     file: &'a PathLabel,
+    /// The file's folder, which a relative `auth.cwd` is under.
+    dir: &'a Path,
+    /// For `~` in `auth.cwd`.
+    env: &'a EnvView,
     errors: &'e mut Vec<ConfigError>,
 }
 
@@ -576,7 +654,10 @@ impl SecretReader<'_, '_> {
                 "experimental_bearer_token",
                 &path("experimental_bearer_token"),
             ),
-            auth: table.contains_key("auth"),
+            auth: table
+                .get("auth")
+                .and_then(Item::as_table_like)
+                .map(|auth| self.auth(auth)),
             aws: table.contains_key("aws"),
             gateway_oauth: table.contains_key("gateway_oauth"),
             wire_api: self.string(table, "wire_api", &path("wire_api")),
@@ -611,6 +692,85 @@ impl SecretReader<'_, '_> {
         }
         provider
     }
+
+    /// An `[auth]` table, typed as Codex's `ModelProviderAuthInfo`: a
+    /// string `command`, string `args`, a positive `timeout_ms`, a
+    /// non-negative `refresh_interval_ms` and a string `cwd`. Codex ignores
+    /// other keys.
+    fn auth(&mut self, table: &dyn TableLike) -> AuthTable {
+        const PATH: &str = "model_providers.<id>.auth.";
+        let path = |key: &str| format!("{PATH}{key}");
+        let mut auth = AuthTable {
+            command: self.secret(table, "command", &path("command")),
+            ..AuthTable::default()
+        };
+        if let Some(item) = table.get("args") {
+            let args = item.as_array().and_then(|array| {
+                array
+                    .iter()
+                    .map(|value| value.as_str().map(Secret::new))
+                    .collect::<Option<Vec<_>>>()
+            });
+            match args {
+                Some(args) => auth.args = Some(args),
+                None => self.wrong(item, &path("args")),
+            }
+        }
+        for (key, slot, minimum) in [
+            ("timeout_ms", &mut auth.timeout_ms, 1),
+            ("refresh_interval_ms", &mut auth.refresh_interval_ms, 0),
+        ] {
+            if let Some(item) = table.get(key) {
+                match item
+                    .as_integer()
+                    .and_then(|value| u64::try_from(value).ok())
+                    .filter(|value| *value >= minimum)
+                {
+                    Some(value) => *slot = Some(value),
+                    None => self.wrong(item, &path(key)),
+                }
+            }
+        }
+        if let Some(item) = table.get("cwd") {
+            match item.as_str() {
+                Some(cwd) => auth.cwd = Some(self.resolve(cwd)),
+                None => self.wrong(item, &path("cwd")),
+            }
+        }
+        auth
+    }
+
+    /// A path from this file as Codex's `AbsolutePathBuf` reads it: `~`
+    /// and `~/…` under the home folder, a relative path under the file's
+    /// folder.
+    fn resolve(&self, value: &str) -> PathBuf {
+        let home = crate::home_dir(self.env);
+        let expanded = match (value.strip_prefix('~'), home) {
+            (Some(""), Some(home)) => home,
+            (Some(rest), Some(home)) if rest.starts_with('/') => {
+                home.join(rest.trim_start_matches('/'))
+            }
+            _ => PathBuf::from(value),
+        };
+        normalize(&self.dir.join(expanded))
+    }
+}
+
+/// `path` with `.` and `..` components folded, as Codex normalizes an
+/// `AbsolutePathBuf`. `..` never climbs above the root.
+fn normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut normal = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normal.pop();
+            }
+            other => normal.push(other),
+        }
+    }
+    normal
 }
 
 /// Whether `item` is `ModelProviderInfo::default()`'s value for `key`, as
@@ -640,11 +800,14 @@ pub enum CredentialSource {
     CredentialEnv,
     /// `CODEX_API_KEY`, which `codex exec` uses.
     CodexApiKey,
+    /// The provider's `[auth]` command.
+    AuthCommand,
 }
 
 /// The bearer credential and where it came from, as labels.
 pub struct CodexCredential {
-    pub secret: Secret,
+    /// The token, or the `[auth]` command that prints it.
+    pub value: CredentialValue,
     pub source: CredentialSource,
     /// The variable, or `experimental_bearer_token`. Printable.
     pub variable: String,
@@ -670,7 +833,15 @@ impl CodexCredential {
                 self.variable
             ),
             CredentialSource::CodexApiKey => "CODEX_API_KEY from the environment".into(),
+            CredentialSource::AuthCommand => {
+                format!("the auth command of model_providers.{id} in {}", self.layer)
+            }
         }
+    }
+
+    /// The token when it is fixed at resolution.
+    pub fn fixed(&self) -> Option<&Secret> {
+        self.value.fixed()
     }
 }
 
@@ -680,7 +851,8 @@ impl fmt::Debug for CodexCredential {
             .field("source", &self.source)
             .field("variable", &self.variable)
             .field("layer", &self.layer)
-            .finish_non_exhaustive()
+            .field("value", &self.value)
+            .finish()
     }
 }
 
@@ -1020,12 +1192,22 @@ fn verdict(
         Some(Builtin::Oss(_) | Builtin::Cloud(_)) => false,
         None => custom.is_some_and(|table| table.requires_openai_auth == Some(true)),
     };
-    let bearer = match credential(custom, snapshot, overrides, requires_openai_auth, shown) {
+    let bearer = match credential(
+        config,
+        custom,
+        snapshot,
+        overrides,
+        requires_openai_auth,
+        shown,
+    ) {
         Ok(bearer) => bearer,
         Err(verdict) => return verdict,
     };
+    // A command's token meets the same guard on the request path, at every
+    // refresh.
     if let Some(credential) = &bearer
-        && guards::holds_chatgpt_token(credential.secret.value())
+        && let Some(secret) = credential.fixed()
+        && guards::holds_chatgpt_token(secret.value())
     {
         return Verdict::Refused(reason(
             guidance::CODEX_CHATGPT_TOKEN,
@@ -1041,10 +1223,12 @@ fn verdict(
     };
     // Codex's `uses_fedramp_api_key` and `resolve_api_provider`: a FedRAMP
     // key goes to the FedRAMP API when the provider is OpenAI's by name and
-    // sets no base URL. An `auth` command never gets here.
+    // sets no base URL. An `auth` command's token is never a FedRAMP key
+    // there: Codex decides from the API key of its login.
     let fedramp = bearer
         .as_ref()
-        .is_some_and(|credential| is_fedramp_api_key(credential.secret.value()));
+        .and_then(CodexCredential::fixed)
+        .is_some_and(|secret| is_fedramp_api_key(secret.value()));
     let mut url_source = url_source;
     if fedramp
         && !explicit
@@ -1238,7 +1422,7 @@ fn table_problem(id: &str, table: &ProviderTable, selected: bool) -> Option<Verd
     let aws_conflict = table.aws
         && (table.env_key.is_some()
             || table.bearer.is_some()
-            || table.auth
+            || table.auth.is_some()
             || table.requires_openai_auth == Some(true));
     match builtin(id) {
         Some(Builtin::OpenAi) if table.changes_other_than(&["model_catalog_url"]) => {
@@ -1268,7 +1452,15 @@ fn table_problem(id: &str, table: &ProviderTable, selected: bool) -> Option<Verd
             invalid("its name is empty")
         }
         None if table.aws => invalid("aws is only for amazon-bedrock"),
-        None if table.auth
+        None if table
+            .auth
+            .as_ref()
+            .and_then(|auth| auth.command.as_ref())
+            .is_some_and(|command| command.value().trim().is_empty()) =>
+        {
+            invalid("its auth.command is empty")
+        }
+        None if table.auth.is_some()
             && (table.env_key.is_some()
                 || table.bearer.is_some()
                 || table.requires_openai_auth == Some(true)) =>
@@ -1284,6 +1476,7 @@ fn table_problem(id: &str, table: &ProviderTable, selected: bool) -> Option<Verd
 /// Step 6: the bearer credential, `None` when the provider needs none, or
 /// the verdict that ends resolution.
 fn credential(
+    config: &CodexConfig,
     table: Option<&ProviderTable>,
     snapshot: &EnvView,
     overrides: CodexOverrides<'_>,
@@ -1295,7 +1488,7 @@ fn credential(
             .get(variable)
             .filter(|value| !value.trim().is_empty())
             .map(|value| CodexCredential {
-                secret: Secret::new(value),
+                value: CredentialValue::Fixed(Secret::new(value)),
                 source,
                 variable: printable_variable(variable).to_owned(),
                 layer: "environment".into(),
@@ -1322,7 +1515,7 @@ fn credential(
         // (`bearer_auth_for_provider`) and never falls back to its login.
         if let Some(bearer) = &table.bearer {
             return Ok(Some(CodexCredential {
-                secret: bearer.duplicate(),
+                value: CredentialValue::Fixed(bearer.duplicate()),
                 source: CredentialSource::BearerToken,
                 variable: "experimental_bearer_token".into(),
                 layer: table
@@ -1331,11 +1524,33 @@ fn credential(
                     .map_or_else(|| "Codex configuration".into(), ToString::to_string),
             }));
         }
-        if table.auth {
-            return Err(Verdict::Unsupported(reason(
-                guidance::CODEX_AUTH_COMMAND_NOT_YET,
-                &[("id", shown), ("env_key or CODEX_API_KEY", "CODEX_API_KEY")],
-            )));
+        if let Some(auth) = &table.auth
+            && let Some(command) = &auth.command
+        {
+            let spec = CommandSpec::codex_auth(
+                shown,
+                command,
+                auth.args.as_deref().unwrap_or_default(),
+                auth.cwd.clone().unwrap_or_else(|| config.view.home.clone()),
+                auth.timeout_ms
+                    .map_or(command::CODEX_AUTH_TIMEOUT, Duration::from_millis),
+                match auth.refresh_interval_ms {
+                    None => Some(command::CODEX_AUTH_REFRESH),
+                    Some(0) => None,
+                    Some(ms) => Some(Duration::from_millis(ms)),
+                },
+                snapshot,
+                &config.scrubber(snapshot, overrides.credential_env),
+            );
+            return Ok(Some(CodexCredential {
+                value: CredentialValue::Command(CommandCredential::standalone(spec)),
+                source: CredentialSource::AuthCommand,
+                variable: "auth.command".into(),
+                layer: auth
+                    .file
+                    .as_ref()
+                    .map_or_else(|| "Codex configuration".into(), ToString::to_string),
+            }));
         }
     }
     if !requires_openai_auth {
@@ -1352,7 +1567,7 @@ fn credential(
         .filter(|value| !value.is_empty())
     {
         return Ok(Some(CodexCredential {
-            secret: Secret::new(value),
+            value: CredentialValue::Fixed(Secret::new(value)),
             source: CredentialSource::CodexApiKey,
             variable: "CODEX_API_KEY".into(),
             layer: "environment".into(),

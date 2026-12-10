@@ -316,7 +316,7 @@ impl ExternalChat {
     /// configurations hold.
     fn credentials(&self) -> Arc<quip_agent::secrets::Credentials> {
         let mut credentials = (*self.claude().credentials()).clone();
-        credentials.extend(self.codex().credentials());
+        credentials.extend(&self.codex().credentials());
         Arc::new(credentials)
     }
 }

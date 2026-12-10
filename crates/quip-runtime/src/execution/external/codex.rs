@@ -24,6 +24,7 @@ use quip_external_config::{
         },
         provider::printable,
     },
+    command::CommandCredential,
     spawn::{codex_version, find_program},
 };
 use quip_models::{
@@ -113,6 +114,8 @@ impl CodexModel {
 /// A usable Codex provider and the models it lists for one chat.
 pub(crate) struct ReadyCodex {
     provider: ResponsesProvider,
+    /// The `[auth]` command its bearer runs, on the daemon's cache.
+    commands: Vec<CommandCredential>,
     pub(crate) models: Vec<CodexModel>,
     /// The header it fills and where its value comes from, as labels.
     credentials: Vec<CredentialSlot>,
@@ -168,9 +171,19 @@ impl CodexResolution {
         self.models().iter().find(|model| model.row.id == id)
     }
 
-    /// The credential values a chat's redactor removes.
-    pub(crate) fn credentials(&self) -> &Arc<Credentials> {
-        &self.credentials
+    /// The credential values a chat's redactor removes, with the values its
+    /// `[auth]` command printed lately.
+    pub(crate) fn credentials(&self) -> Arc<Credentials> {
+        match &self.state {
+            CodexState::Ready(ready) if !ready.commands.is_empty() => {
+                let mut credentials = (*self.credentials).clone();
+                for command in &ready.commands {
+                    credentials.extend(&command.redaction_credentials());
+                }
+                Arc::new(credentials)
+            }
+            _ => Arc::clone(&self.credentials),
+        }
     }
 
     /// What `/login` and the model panel show for this chat: labels only.
@@ -571,7 +584,7 @@ impl ExternalProviders {
                 credential_env: settings.credential_env.as_deref(),
             },
         );
-        let endpoint = match resolved.verdict {
+        let mut endpoint = match resolved.verdict {
             resolver::Verdict::Ready(endpoint) => endpoint,
             resolver::Verdict::NotConfigured(reason) => {
                 return not_configured_codex(settings, reason.code, &reason.text);
@@ -604,7 +617,13 @@ impl ExternalProviders {
         let host = endpoint.base_url.host.clone();
         let slots = codex_slots(&endpoint);
         let idle = endpoint.stream_idle_timeout_ms;
-        let mut plan = HttpPlan::responses(ResponsesEndpoint::from_codex(*endpoint));
+        let mut commands = Vec::new();
+        if let Some(bearer) = &mut endpoint.bearer {
+            bearer.value.share(&self.commands);
+            commands.extend(bearer.value.command().cloned());
+        }
+        let mut plan = HttpPlan::responses(ResponsesEndpoint::from_codex(*endpoint))
+            .with_wait_notice(super::command_wait_notice());
         if let Some(ms) = idle {
             plan = plan.with_idle_timeout(Duration::from_millis(ms).max(MIN_IDLE_TIMEOUT));
         }
@@ -628,6 +647,7 @@ impl ExternalProviders {
         );
         CodexState::Ready(Box::new(ReadyCodex {
             provider: provider.with_memory(memory),
+            commands,
             models,
             credentials: slots,
             host,

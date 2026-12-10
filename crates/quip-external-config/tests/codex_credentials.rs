@@ -7,6 +7,7 @@
 
 mod support;
 
+use quip_external_config::command::CommandKind;
 use quip_external_config::{
     ConfigErrorKind, EnvView, Platform,
     codex::{
@@ -22,6 +23,7 @@ use quip_external_config::{
 };
 use serde_json::Value;
 use std::path::Path;
+use std::time::Duration;
 use support::{Tree, env, sentinel::Sentinel};
 
 const USER: &str = "/home/u/.codex/config.toml";
@@ -168,9 +170,9 @@ fn every_0_175_provider_fixture_resolves_as_codex_would() {
             .map(|bearer| serde_json::to_value(bearer.source).unwrap())
             .unwrap_or(Value::Null);
         assert_eq!(credential, ready["credential"], "{name}");
-        if let Some(bearer) = &endpoint.bearer {
-            let secret = fill(ready["secret"].as_str().unwrap_or("$SENTINEL"));
-            assert!(bearer.secret.matches(&secret), "{name}: wrong value");
+        if let Some(secret) = endpoint.bearer.as_ref().and_then(|bearer| bearer.fixed()) {
+            let expected = fill(ready["secret"].as_str().unwrap_or("$SENTINEL"));
+            assert!(secret.matches(&expected), "{name}: wrong value");
         }
         let headers: Vec<&str> = endpoint.headers.iter().map(|h| h.name.as_str()).collect();
         assert_eq!(
@@ -248,7 +250,7 @@ fn provider_tables_merge_key_by_key_over_the_layers_and_never_from_a_project() {
         "base_url of model_providers.gw in /etc/codex/managed_config.toml"
     );
     let bearer = endpoint.bearer.as_ref().unwrap();
-    assert!(bearer.secret.matches(token.as_str()));
+    assert!(bearer.fixed().unwrap().matches(token.as_str()));
     let headers: Vec<&str> = endpoint.headers.iter().map(|h| h.name.as_str()).collect();
     assert_eq!(headers, ["x-system", "x-user"]);
     // The project's values never reach the resolution, nor its redaction.
@@ -285,7 +287,7 @@ fn provider_tables_merge_key_by_key_over_the_layers_and_never_from_a_project() {
         "base_url of model_providers.gw in /etc/codex/config.toml"
     );
     let bearer = endpoint.bearer.as_ref().unwrap();
-    assert!(bearer.secret.matches(token.as_str()));
+    assert!(bearer.fixed().unwrap().matches(token.as_str()));
     assert_eq!(bearer.layer, "/etc/codex/config.toml");
     assert_eq!(
         bearer.label("gw"),
@@ -1000,4 +1002,199 @@ fn context_choices_and_the_cli_trigger_follow_the_window() {
         &WindowConfig::default(),
     );
     assert_eq!(context_choices(&small), [65_536, 95_000]);
+}
+
+/// The command a ready resolution's bearer runs.
+fn auth_command(resolved: &CodexCredentials) -> &quip_external_config::command::CommandCredential {
+    let Verdict::Ready(endpoint) = &resolved.verdict else {
+        panic!("not ready: {:?}", resolved.verdict.code());
+    };
+    let bearer = endpoint.bearer.as_ref().expect("a bearer");
+    bearer.value.command().expect("an auth command")
+}
+
+#[test]
+fn an_auth_command_takes_codexs_defaults_and_its_own_keys() {
+    let tree = Tree::new();
+    let argument = Sentinel::new();
+    tree.file(
+        USER,
+        &format!(
+            "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\n\
+             base_url = \"https://gw.example/v1\"\n[model_providers.gw.auth]\n\
+             command = \"bin/print-token\"\nargs = [\"--audience\", \"{}\"]\n",
+            argument.as_str()
+        ),
+    );
+    let view = view_with(&[("PATH", ".:/usr/bin")]);
+    let config = load(&tree, &view, None);
+    let resolved = resolve(&config, &view, CodexOverrides::default());
+    let command = auth_command(&resolved);
+    assert_eq!(command.kind(), CommandKind::CodexAuth);
+    assert_eq!(command.label(), "the auth command of model_providers.gw");
+    // The default cwd is CODEX_HOME, and a path with a `/` is under it.
+    assert_eq!(command.spec().cwd(), Path::new("/home/u/.codex"));
+    assert_eq!(command.spec().timeout(), Duration::from_millis(5_000));
+    assert_eq!(
+        command.spec().refresh(),
+        Some(Duration::from_millis(300_000))
+    );
+    assert_eq!(command.spec().env().get("PATH"), Some("/usr/bin"));
+    let Verdict::Ready(endpoint) = &resolved.verdict else {
+        unreachable!()
+    };
+    assert_eq!(
+        endpoint.provenance()[1],
+        "credential: the auth command of model_providers.gw in ~/.codex/config.toml -> \
+         Authorization: Bearer"
+    );
+    argument.assert_absent("the resolution", rendered(&config, &resolved));
+
+    // Every key, with the cwd relative to the file that sets it and `~`
+    // under HOME; 0 turns the scheduled refresh off.
+    for (cwd, expected) in [
+        ("tokens", "/home/u/.codex/tokens"),
+        ("../shared/./tokens", "/home/u/shared/tokens"),
+        ("~/tokens", "/home/u/tokens"),
+        ("/srv/tokens", "/srv/tokens"),
+    ] {
+        let tree = Tree::new();
+        tree.file(
+            USER,
+            &format!(
+                "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\n\
+                 [model_providers.gw.auth]\ncommand = \"/opt/bin/print-token\"\n\
+                 timeout_ms = 1500\nrefresh_interval_ms = 0\ncwd = \"{cwd}\"\n"
+            ),
+        );
+        let view = view_with(&[]);
+        let config = load(&tree, &view, None);
+        let resolved = resolve(&config, &view, CodexOverrides::default());
+        let command = auth_command(&resolved);
+        assert_eq!(command.spec().cwd(), Path::new(expected), "{cwd}");
+        assert_eq!(command.spec().timeout(), Duration::from_millis(1_500));
+        assert_eq!(command.spec().refresh(), None);
+    }
+}
+
+#[test]
+fn auth_tables_merge_key_by_key_and_requirements_replace_them() {
+    let tree = Tree::new();
+    tree.file(
+        "/etc/codex/config.toml",
+        "[model_providers.gw]\nname = \"Gateway\"\n[model_providers.gw.auth]\n\
+         command = \"/opt/bin/system-token\"\ncwd = \"tokens\"\n",
+    )
+    .file(
+        USER,
+        "model_provider = \"gw\"\n[model_providers.gw.auth]\ntimeout_ms = 9000\n",
+    );
+    let view = view_with(&[]);
+    let config = load(&tree, &view, None);
+    let resolved = resolve(&config, &view, CodexOverrides::default());
+    let command = auth_command(&resolved);
+    assert_eq!(command.spec().cwd(), Path::new("/etc/codex/tokens"));
+    assert_eq!(command.spec().timeout(), Duration::from_millis(9_000));
+    let Verdict::Ready(endpoint) = &resolved.verdict else {
+        unreachable!()
+    };
+    assert_eq!(
+        endpoint.bearer.as_ref().unwrap().layer,
+        "/etc/codex/config.toml"
+    );
+
+    // A required table replaces the layers' table whole, auth included.
+    tree.file(
+        "/etc/codex/requirements.toml",
+        "[model_providers.gw]\nname = \"Gateway\"\nenv_key = \"GW_KEY\"\n",
+    );
+    let view = view_with(&[("GW_KEY", "gw-key-0123")]);
+    let config = load(&tree, &view, None);
+    let resolved = resolve(&config, &view, CodexOverrides::default());
+    let Verdict::Ready(endpoint) = &resolved.verdict else {
+        panic!("{:?}", resolved.verdict.code());
+    };
+    assert!(endpoint.bearer.as_ref().unwrap().fixed().is_some());
+}
+
+#[test]
+fn an_auth_table_codex_cant_read_is_a_config_error() {
+    let secret_arg = Sentinel::new();
+    for (auth, key_path) in [
+        ("args = [\"--x\"]", "model_providers.<id>.auth.command"),
+        ("command = 7", "model_providers.<id>.auth.command"),
+        (
+            "command = \"t\"\ntimeout_ms = 0",
+            "model_providers.<id>.auth.timeout_ms",
+        ),
+        (
+            "command = \"t\"\nrefresh_interval_ms = -1",
+            "model_providers.<id>.auth.refresh_interval_ms",
+        ),
+        (
+            &format!("command = \"t\"\nargs = \"{}\"", secret_arg.as_str()),
+            "model_providers.<id>.auth.args",
+        ),
+        (
+            &format!("command = \"t\"\nargs = [\"{}\", 1]", secret_arg.as_str()),
+            "model_providers.<id>.auth.args",
+        ),
+        ("command = \"t\"\ncwd = 1", "model_providers.<id>.auth.cwd"),
+    ] {
+        let tree = Tree::new();
+        tree.file(
+            USER,
+            &format!(
+                "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\n\
+                 [model_providers.gw.auth]\n{auth}\n"
+            ),
+        );
+        let view = view_with(&[]);
+        let config = load(&tree, &view, None);
+        let resolved = resolve(&config, &view, CodexOverrides::default());
+        assert_eq!(
+            resolved.verdict.code(),
+            Some(guidance::CODEX_CONFIG_ERROR.code),
+            "{auth}"
+        );
+        assert!(
+            config.errors.iter().any(|error| matches!(
+                &error.kind,
+                ConfigErrorKind::WrongType { key_path: path } if path == key_path
+            )),
+            "{auth}: {:?}",
+            config.errors
+        );
+        secret_arg.assert_absent(auth, rendered(&config, &resolved));
+    }
+    // An empty command is Codex's validation error; unknown keys are
+    // ignored, as Codex ignores them outside --strict-config.
+    let tree = Tree::new();
+    tree.file(
+        USER,
+        "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\n\
+         [model_providers.gw.auth]\ncommand = \"  \"\n",
+    );
+    let view = view_with(&[]);
+    let resolved = resolve(&load(&tree, &view, None), &view, CodexOverrides::default());
+    assert_eq!(
+        resolved.verdict.code(),
+        Some(guidance::CODEX_PROVIDER_INVALID.code)
+    );
+    assert!(
+        resolved
+            .verdict
+            .reason()
+            .unwrap()
+            .text
+            .contains("its auth.command is empty")
+    );
+    let tree = Tree::new();
+    tree.file(
+        USER,
+        "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\n\
+         [model_providers.gw.auth]\ncommand = \"/opt/bin/t\"\nshell = true\n",
+    );
+    let resolved = resolve(&load(&tree, &view, None), &view, CodexOverrides::default());
+    auth_command(&resolved);
 }

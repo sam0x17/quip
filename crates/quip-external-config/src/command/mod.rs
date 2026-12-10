@@ -408,9 +408,14 @@ pub fn failure_reason(spec: &CommandSpec, failure: &CommandFailure) -> (&'static
         CommandKind::CodexAuth => guidance::CODEX_AUTH_COMMAND_FAILED,
         CommandKind::AntToken => guidance::CLAUDE_ANT_FAILED,
     };
+    // `the auth command of …` starts the sentence.
+    let mut source = spec.label().to_owned();
+    if let Some(first) = source.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
     (
         guidance.code,
-        guidance.render(&[("source", spec.label()), ("detail", &detail)]),
+        guidance.render(&[("source", &source), ("detail", &detail)]),
     )
 }
 

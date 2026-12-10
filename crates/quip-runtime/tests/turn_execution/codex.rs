@@ -276,3 +276,92 @@ async fn codex_credentials_are_redacted_and_off_blocks_a_codex_chat() {
     assert!(codex.requests().is_empty(), "nothing reached the gateway");
     daemon.stop().await;
 }
+
+/// A provider's `[auth]` command gives the chat's bearer (EP §4.3.4): it
+/// runs with its arguments in `CODEX_HOME` on the first request, again
+/// after a 401, and a tool that prints its token is journaled and sent on
+/// only redacted.
+#[tokio::test]
+async fn a_codex_auth_command_gives_the_bearer_and_its_token_is_redacted() {
+    const COMMAND_TOKEN: &str = "quip-sentinel-codex-command-0002";
+    let (_listener, endpoint) = listener().await;
+    let codex = FakeResponses::start().await;
+    let fixture = Fixture::new();
+    let mut config = local_config(&endpoint);
+    config.providers.codex.enabled = ProviderEnabled::On;
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let home = fixture._directory.path().join("auth command home");
+    fs::create_dir_all(&home).unwrap();
+    let catalog_path = home.join("catalog.json");
+    fs::write(&catalog_path, catalog().to_string()).unwrap();
+    let token_file = home.join("token.txt");
+    fs::write(&token_file, format!("{COMMAND_TOKEN}\n")).unwrap();
+    // The script reads the token from its working folder, CODEX_HOME.
+    fs::write(
+        home.join("config.toml"),
+        format!(
+            "model_catalog_json = {:?}\nmodel = \"gpt-5.5\"\nmodel_provider = \"gateway\"\n\n\
+             [model_providers.gateway]\nname = \"OpenAI\"\nbase_url = {:?}\n\
+             wire_api = \"responses\"\n\n[model_providers.gateway.auth]\n\
+             command = \"/bin/sh\"\nargs = [\"-c\", \"echo run >> runs.log; cat token.txt\"]\n",
+            catalog_path.to_str().unwrap(),
+            codex.base_url(),
+        ),
+    )
+    .unwrap();
+    let session = fixture
+        .session_with_environment(&mut client, codex_environment(&fixture, &home))
+        .await;
+    let initial = state(&mut client, session.id).await;
+    let status = initial
+        .providers
+        .iter()
+        .find(|status| status.provider_id == ExternalProviderId::Codex)
+        .unwrap();
+    assert_eq!(status.state, ProviderState::Ready, "{}", status.guidance);
+    assert_eq!(status.credentials[0].source, "auth.command");
+    assert!(!home.join("runs.log").exists(), "listing runs no command");
+    change(&mut client, &initial, ChatModelChange::Model(GPT.into()))
+        .await
+        .unwrap();
+
+    codex.push(responses::error(
+        401,
+        "invalid_request_error",
+        Some("invalid_api_key"),
+        "expired token",
+    ));
+    codex.push(responses::function_call_answer(
+        "gpt-5.5",
+        "call_read",
+        "read",
+        json!({"path": token_file.to_str().unwrap()}),
+    ));
+    codex.push(responses::text("gpt-5.5", "Read it."));
+    let run = turn(&mut client, &session, "read the token").await;
+    let run = finished_run(&mut client, run.id).await;
+    assert_eq!(run.state, RunState::Completed, "{:?}", run.reason);
+    let requests = codex.requests();
+    assert_eq!(requests.len(), 3);
+    for captured in &requests {
+        assert_eq!(
+            captured.header("authorization"),
+            Some(format!("Bearer {COMMAND_TOKEN}").as_str())
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(home.join("runs.log"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+    let journaled =
+        serde_json::to_string(&history(&mut client, session.active_branch).await).unwrap();
+    assert!(journaled.contains("<redacted:auth.command>"), "{journaled}");
+    assert!(!journaled.contains(COMMAND_TOKEN));
+    let body = String::from_utf8_lossy(&requests[2].body).into_owned();
+    assert!(body.contains("<redacted:auth.command>"), "{body}");
+    assert!(!body.contains(COMMAND_TOKEN));
+    daemon.stop().await;
+}

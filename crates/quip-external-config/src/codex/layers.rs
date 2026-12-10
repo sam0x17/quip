@@ -131,8 +131,10 @@ pub(crate) enum VisitedFile {
 }
 
 /// Shown each parsed file's document once, in the same read, so the
-/// credential pass never reads a file a second time.
-pub(crate) type LayerVisitor<'v> = dyn FnMut(VisitedFile, &PathLabel, &str, &dyn TableLike) + 'v;
+/// credential pass never reads a file a second time: what it is, its path
+/// (for paths relative to it), its label, its text and its root table.
+pub(crate) type LayerVisitor<'v> =
+    dyn FnMut(VisitedFile, &Path, &PathLabel, &str, &dyn TableLike) + 'v;
 
 /// Everything Quip reads from Codex configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -159,7 +161,7 @@ impl CodexConfigView {
     /// layer is skipped and recorded in `refusal`, because Codex 0.175
     /// refuses to start with it (`load_config_toml_for_required_layer_raw`).
     pub fn load(input: &CodexInput<'_>) -> Self {
-        Self::load_visiting(input, &mut |_, _, _, _| {})
+        Self::load_visiting(input, &mut |_, _, _, _, _| {})
     }
 
     /// [`Self::load`], showing `visit` each parsed requirements and layer
@@ -494,7 +496,7 @@ fn read_layer(
         problems.refusal = Some(refusal);
     }
     problems.errors.extend(parsed.problems);
-    visit(visited, &file, &text, document.as_table());
+    visit(visited, &path, &file, &text, document.as_table());
     Some(CodexLayer {
         kind,
         file,

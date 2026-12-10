@@ -252,7 +252,7 @@ impl ResponsesEndpoint {
         let bearer = bearer.map(|credential| Bearer {
             source: credential.label(&provider_id),
             variable: credential.variable,
-            value: CredentialValue::Fixed(credential.secret),
+            value: credential.value,
         });
         Self {
             provider_id,

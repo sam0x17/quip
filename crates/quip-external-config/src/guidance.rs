@@ -202,7 +202,8 @@ pub const CODEX_MISSING_ENV_KEY: Guidance = Guidance {
     text: "The Codex provider <id> reads its key from <VAR>, which isn't set in this chat's environment. <env_key_instructions>",
 };
 
-/// An `[auth]` command (slices 1-2).
+/// An `[auth]` command (slices 1-2). Since slice 3 Quip runs the command,
+/// and no resolution gives this code.
 pub const CODEX_AUTH_COMMAND_NOT_YET: Guidance = Guidance {
     code: "codex.auth_command_not_yet",
     text: "The Codex provider <id> gets its key from an auth command, which this version of Quip doesn't run yet. Set <env_key or CODEX_API_KEY> in this environment.",

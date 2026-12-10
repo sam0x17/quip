@@ -336,6 +336,31 @@ fn a_codex_command_takes_its_arguments_and_cwd_and_a_path_under_cwd() {
         command::run(&missing).unwrap_err().kind,
         FailureKind::NotFound
     );
+
+    // A failure names the command and keeps one line of its stderr.
+    let failing = CommandSpec::codex_auth(
+        "gateway",
+        &Secret::new("/bin/sh"),
+        &[
+            Secret::new("-c"),
+            Secret::new("echo 'token service unavailable' >&2; exit 2"),
+        ],
+        home.path(),
+        Duration::from_secs(5),
+        None,
+        &env,
+        &Scrubber::default(),
+    );
+    let failure = command::run(&failing).unwrap_err();
+    assert_eq!(failure.attempts, 1);
+    let (code, text) = command::failure_reason(&failing, &failure);
+    assert_eq!(code, "codex.auth_command_failed");
+    assert_eq!(
+        text,
+        "The auth command of model_providers.gateway failed (exited with status 2: token \
+         service unavailable), so Quip has no token to send. Codex would fail the same way; \
+         fix the command in your Codex configuration."
+    );
 }
 
 #[test]

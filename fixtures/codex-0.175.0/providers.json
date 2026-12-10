@@ -176,14 +176,20 @@
    }
   },
   {
-   "name": "an auth command waits for slice 3",
-   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://gw.example/v1\"\n[model_providers.gw.auth]\ncommand = \"print-token\"\n",
+   "name": "an auth command gives the bearer, and CODEX_API_KEY doesn't",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://gw.example/v1\"\n[model_providers.gw.auth]\ncommand = \"print-token\"\nargs = [\"--audience\", \"$SENTINEL2\"]\n",
    "env": {
     "CODEX_API_KEY": "$SENTINEL"
    },
    "expect": {
-    "code": "codex.auth_command_not_yet",
-    "text": "The Codex provider gw gets its key from an auth command, which this version of Quip doesn't run yet. Set CODEX_API_KEY in this environment."
+    "ready": {
+     "base_url": "https://gw.example/v1",
+     "credential": "auth_command",
+     "headers": [],
+     "query": [],
+     "billing": "unknown",
+     "name": "Gateway"
+    }
    }
   },
   {
