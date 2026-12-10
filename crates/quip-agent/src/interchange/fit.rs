@@ -21,9 +21,14 @@
 //! under `## Recent conversation (tool activity omitted)`, and the request
 //! under `## Latest request (verbatim)` when the anchor's request is not
 //! kept as a node.
+//!
+//! Imported text in the checkpoint (turns at the conversation tier and the
+//! copied request) is quoted like the summary block's, so it cannot close
+//! the block or start a line that reads as a checkpoint heading or a
+//! boundary notice.
 
 use super::{
-    extractive::{IndexEntry, SummaryInput, format_date, summary_block},
+    extractive::{IndexEntry, SummaryInput, format_date, quote_imported, summary_block},
     import::{PreparedForeign, prior_label},
     ir::{Conversation, Item, Prompt, Turn},
     plan::{Plan, PlanInput, TieredPlan, TurnCosts, plan},
@@ -179,6 +184,22 @@ pub fn fit_import(
             .iter()
             .fold(0_u64, |total, cost| total.saturating_add(*cost))
     };
+    // The anchor (the newest turn) is the only turn whose request can be
+    // copied; it is loaded and quoted once, and costed as rendered. No copy
+    // needs more bytes than about three per budget token.
+    let request = conversation
+        .turns
+        .last()
+        .and_then(|turn| turn.prompt.as_ref())
+        .map(|prompt| {
+            quote_imported(&request_text(
+                nodes,
+                prompt,
+                blobs,
+                budget.saturating_mul(3),
+            ))
+            .into_owned()
+        });
     let offset = prepared.indexed.len();
     let mut costs = Vec::new();
     let mut suffixes = Vec::new();
@@ -190,9 +211,14 @@ pub fn fit_import(
         // The copied request is costed at its full size, blob bodies
         // included, with its note about images.
         let copy_rest = format!("\n\n{LATEST_REQUEST_HEADING}\n\n").len() as u64;
+        let last = index + 1 == conversation.turns.len();
         let copy = turn.prompt.as_ref().map_or(copy_rest, |prompt| {
+            let text = match &request {
+                Some(request) if last => request.len() as u64,
+                _ => prompt.bytes,
+            };
             copy_rest
-                .saturating_add(prompt.bytes)
+                .saturating_add(text)
                 .saturating_add(images_note(prompt.images).len() as u64)
         });
         let (copy_rest, copy) = (count_bytes(counter, copy_rest), count_bytes(counter, copy));
@@ -291,9 +317,7 @@ pub fn fit_import(
                 .is_some_and(|(start, kept)| kept <= start);
             let summary = render_checkpoint(&Render {
                 prepared,
-                nodes,
-                blobs,
-                budget,
+                request: request.as_deref(),
                 // Keeping nothing drops the end notice node, so the
                 // checkpoint carries it after the imported material.
                 end: first_kept.is_none(),
@@ -397,9 +421,8 @@ fn shown_line(
 
 struct Render<'a> {
     prepared: &'a PreparedForeign,
-    nodes: &'a [ConversationNode],
-    blobs: &'a BlobStore,
-    budget: u64,
+    /// The anchor's request, loaded and quoted.
+    request: Option<&'a str>,
     end: bool,
     conversation: &'a Conversation,
     plan: &'a TieredPlan,
@@ -500,17 +523,11 @@ fn render_checkpoint(render: &Render<'_>) -> String {
     if let Some(anchor) = plan.anchor
         && !render.prompt_kept
         && let Some(prompt) = &turns[anchor].prompt
+        && let Some(full) = render.request
     {
-        // No copy needs more bytes than about three per budget token.
-        let full = request_text(
-            render.nodes,
-            prompt,
-            render.blobs,
-            render.budget.saturating_mul(3),
-        );
         let text = match plan.max_prompt_tokens {
-            Some(tokens) => clip_request(&full, tokens, render.counter),
-            None => full,
+            Some(tokens) => clip_request(full, tokens, render.counter),
+            None => full.to_owned(),
         };
         let _ = write!(
             body,
@@ -601,7 +618,10 @@ pub fn render_conversation_turn(turn: &Turn, number: usize, secrets: &KnownSecre
         let _ = write!(
             text,
             "User: {}",
-            clip(&secrets.redact(&prompt.text), CONVERSATION_CHARS)
+            clip(
+                &quote_imported(&secrets.redact(&prompt.text)),
+                CONVERSATION_CHARS
+            )
         );
         match prompt.images {
             0 => {}
@@ -616,7 +636,7 @@ pub fn render_conversation_turn(turn: &Turn, number: usize, secrets: &KnownSecre
         let _ = writeln!(
             text,
             "Assistant: {}",
-            clip(&secrets.redact(reply), CONVERSATION_CHARS)
+            clip(&quote_imported(&secrets.redact(reply)), CONVERSATION_CHARS)
         );
     }
     let mut tally: BTreeMap<&str, usize> = BTreeMap::new();
