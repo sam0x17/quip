@@ -1499,7 +1499,9 @@ max_concurrent_requests = 4
   ceiling does. Its estimate is
   the previous reply's usage plus a Claude counter over newer messages while
   the prefix is unchanged; otherwise Quip counts with `count_tokens` where the
-  endpoint answers it, else with the counter. Messages record the internal
+  endpoint answers it, else with the counter. A failed count falls back to
+  the estimate, except that a count that finds the request over the window
+  compacts before any request is sent. Messages record the internal
   id. A chat whose saved Claude model its configuration no longer serves
   blocks with `provider_unavailable: <code>` and the guidance; it is never
   sent to a local model.

@@ -58,6 +58,17 @@ pub struct EndpointMemory {
 }
 
 impl EndpointMemory {
+    /// A memory that already knows whether the endpoint answers
+    /// `count_tokens`, as one that has answered before would.
+    pub fn with_count_tokens(count_tokens: CountTokensSupport) -> Self {
+        Self {
+            state: Mutex::new(State {
+                count_tokens,
+                ..State::default()
+            }),
+        }
+    }
+
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.state
             .lock()

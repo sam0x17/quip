@@ -689,7 +689,9 @@ impl Executor {
                                 policy.replay_thinking = self.request_options.replay_thinking;
                             }
                         }
-                        Err(error) if error.kind == ErrorKind::Unsupported || on_demand => {}
+                        // A count that finds the request over the window
+                        // compacts at once, also for an external model,
+                        // rather than sending a request that must fail.
                         Err(error) if is_capacity(&error) && !retry.recovered_capacity => {
                             progress.phase(TurnPhase::Compacting);
                             match self
@@ -722,6 +724,9 @@ impl Executor {
                             drop(permit);
                             return self.block(lease, error.to_string()).await;
                         }
+                        // Otherwise an external model's failed count falls
+                        // back to the estimate (EP §5.5).
+                        Err(error) if error.kind == ErrorKind::Unsupported || on_demand => {}
                         // Counting belongs to the request, so any other
                         // failure is a failed attempt without output, kept
                         // and retried or finished as a generation's would be.

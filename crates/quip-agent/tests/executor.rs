@@ -1,16 +1,37 @@
+use fake_providers::{FakeAnthropic, Scripted, anthropic};
 use quip_agent::{
     bridge::{RequestOptions, StoredArtifacts},
     compaction::{
         CompactionPolicy, ContextCosts, EstimateMethod, FixedContextCosts, TokenEstimate,
     },
-    context::{ContextEstimator, LocalEstimator, NativeProjection, SystemState, project_native},
+    context::{
+        ContextEstimator, ExternalEstimator, LocalEstimator, NativeProjection, SystemState,
+        project_native,
+    },
     executor::{
         Executor, InferenceFuture, InferenceGate, InferenceRoute, InferenceRouter, Journal,
         JournalFuture, MAX_PREVIEW_TOOLS, PREVIEW_ARGUMENT_BYTES, PREVIEW_TEXT_BYTES,
         PREVIEW_THINKING_BYTES, TurnObserver, TurnOutcome,
     },
 };
-use quip_models::{EndpointConfig, ModelProvider, OpenAiProvider, ProviderProfile, StreamLimits};
+use quip_external_config::{
+    Secret,
+    claude::{
+        credentials::{
+            AuthPlan, BaseUrl, Billing, ClaudeEndpoint, Credential, Origin, TransportEnv,
+        },
+        env::EnvSource,
+        models::{ModelSource, ResolvedClaudeModel},
+    },
+};
+use quip_models::{
+    EndpointConfig, ModelProvider, OpenAiProvider, ProviderProfile, StreamLimits,
+    wire::anthropic::{
+        AnthropicProvider, AnthropicSettings,
+        memory::{CountTokensSupport, EndpointMemory},
+        model::ModelTraits,
+    },
+};
 use quip_store::{BlobStore, CommandExecution, Store};
 use quip_tools::{
     Cancellation, NativeTools, ObserverFuture, ProcessObserver, ToolContext, ToolLimits,
@@ -34,6 +55,10 @@ use tokio::{
 
 #[path = "executor_skills/mod.rs"]
 mod skill_execution;
+
+#[path = "../../quip-models/tests/support/fake_providers.rs"]
+#[allow(dead_code)]
+mod fake_providers;
 
 #[path = "executor_prompts/mod.rs"]
 mod prompt_execution;
@@ -1781,6 +1806,7 @@ async fn a_chat_ceiling_too_small_for_the_fixed_prompt_blocks_with_a_larger_choi
 /// A route with its own policy and context choices, as an external model's.
 struct PolicyRouter {
     provider: ModelProvider,
+    estimator: Option<Arc<dyn ContextEstimator>>,
     policy: CompactionPolicy,
     larger: Vec<CompactionPolicy>,
 }
@@ -1789,7 +1815,7 @@ impl InferenceRouter for PolicyRouter {
     fn route(&self, _: SessionId, _: Option<RunId>, _: bool) -> InferenceFuture<'_> {
         Box::pin(async move {
             Ok(Some(InferenceRoute {
-                estimator: None,
+                estimator: self.estimator.clone(),
                 provider: self.provider.clone(),
                 permit: Arc::new(Semaphore::new(1)),
                 gate: None,
@@ -1815,6 +1841,7 @@ async fn an_external_ceiling_too_small_for_the_fixed_prompt_blocks_with_a_larger
     let claude = |window| CompactionPolicy::for_external(window, 32_768, window - 33_000).unwrap();
     fixture.executor.inference_router = Some(Arc::new(PolicyRouter {
         provider: fixture.executor.provider.clone(),
+        estimator: None,
         policy: claude(49_384),
         larger: vec![claude(200_000), claude(400_000)],
     }));
@@ -1846,6 +1873,191 @@ async fn an_external_ceiling_too_small_for_the_fixed_prompt_blocks_with_a_larger
         "a hopeless compaction must not run"
     );
     assert!(server.finish().await.is_empty(), "no model request is sent");
+}
+
+const CLAUDE: &str = "claude-opus-5-5";
+
+/// A Claude route on the loopback fake whose endpoint memory already knows
+/// whether it counts, with the runtime's estimator and policy.
+fn claude_router(fake: &FakeAnthropic, counts: CountTokensSupport) -> PolicyRouter {
+    let endpoint = ClaudeEndpoint {
+        base_url: BaseUrl::parse(&fake.base_url()).unwrap(),
+        base_url_origin: None,
+        auth: AuthPlan {
+            bearer: None,
+            api_key: Some(Credential {
+                secret: Secret::new("quip-sentinel-executor-key-0001"),
+                origin: Origin {
+                    variable: "ANTHROPIC_API_KEY",
+                    source: EnvSource::Shell,
+                },
+            }),
+        },
+        headers: Vec::new(),
+        betas: Vec::new(),
+        transport: TransportEnv::default(),
+        billing: Billing::Metered,
+    };
+    let model = ResolvedClaudeModel {
+        id: CLAUDE.into(),
+        alias_of: None,
+        one_m: false,
+        source: ModelSource::Requested,
+    };
+    let provider = AnthropicProvider::new(
+        endpoint,
+        AnthropicSettings::new(CLAUDE, ModelTraits::from_table(&model)),
+    )
+    .unwrap()
+    .with_memory(Arc::new(EndpointMemory::with_count_tokens(counts)));
+    PolicyRouter {
+        provider: provider.into(),
+        estimator: Some(Arc::new(ExternalEstimator::new(
+            CLAUDE,
+            TokenCounter::ClaudeEstimate,
+            Arc::default(),
+        ))),
+        policy: CompactionPolicy::for_external(200_000, 64_000, 167_000).unwrap(),
+        larger: Vec::new(),
+    }
+}
+
+fn counted(tokens: u64) -> Scripted {
+    Scripted::json(200, json!({"input_tokens": tokens}))
+}
+
+fn paths(fake: &FakeAnthropic) -> Vec<String> {
+    fake.requests()
+        .iter()
+        .map(|request| request.path().to_owned())
+        .collect()
+}
+
+const COUNT: &str = "/v1/messages/count_tokens";
+const MESSAGES: &str = "/v1/messages";
+
+#[tokio::test]
+async fn an_unanchored_claude_request_is_counted_and_an_anchored_one_is_not() {
+    let local = FakeServer::start(Vec::new()).await;
+    let claude = FakeAnthropic::start().await;
+    let mut fixture = Fixture::new(local.endpoint.clone());
+    let notes = fixture.root.path().join("notes.txt");
+    std::fs::write(&notes, "fixture notes").unwrap();
+    // The first request has no usage to anchor on, so it is counted; the
+    // second extends the first and anchors on its reply's usage.
+    claude.push(counted(1_234));
+    claude.push(anthropic::tool_use(
+        CLAUDE,
+        "toolu_read",
+        "read",
+        json!({"path": notes.to_str().unwrap()}),
+    ));
+    claude.push(anthropic::text(CLAUDE, "Done."));
+    fixture.executor.inference_router = Some(Arc::new(claude_router(
+        &claude,
+        CountTokensSupport::Supported,
+    )));
+    let outcome = fixture
+        .executor
+        .execute(fixture.run.lease(), Cancellation::new())
+        .await
+        .unwrap();
+    assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+    assert_eq!(paths(&claude), [COUNT, MESSAGES, MESSAGES]);
+    let count = &claude.requests()[0].json();
+    assert!(count.get("max_tokens").is_none() && count.get("stream").is_none());
+    assert!(local.finish().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_claude_count_falls_back_to_the_estimate() {
+    for (failure, remembered) in [
+        (anthropic::error(500, "api_error", "Internal error"), false),
+        (anthropic::error(404, "not_found_error", "Not found"), true),
+    ] {
+        let local = FakeServer::start(Vec::new()).await;
+        let claude = FakeAnthropic::start().await;
+        let mut fixture = Fixture::new(local.endpoint.clone());
+        claude.push(failure);
+        claude.push(anthropic::text(CLAUDE, "Estimated."));
+        let router = claude_router(&claude, CountTokensSupport::Supported);
+        let ModelProvider::Anthropic(provider) = &router.provider else {
+            unreachable!()
+        };
+        let memory = Arc::clone(provider.memory());
+        fixture.executor.inference_router = Some(Arc::new(router));
+        let outcome = fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new())
+            .await
+            .unwrap();
+        assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+        assert_eq!(paths(&claude), [COUNT, MESSAGES]);
+        // Only a 404, 405 or 501 says the endpoint never counts.
+        assert_eq!(
+            memory.count_tokens() == CountTokensSupport::Unsupported,
+            remembered
+        );
+        assert!(local.finish().await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_claude_count_over_the_window_compacts_before_any_request_is_sent() {
+    let local = FakeServer::start(Vec::new()).await;
+    let claude = FakeAnthropic::start().await;
+    let mut fixture = Fixture::new(local.endpoint.clone());
+    // Earlier exchanges that a compaction can summarize, beyond what it
+    // keeps verbatim.
+    for turn in 0..4 {
+        fixture.append(NodePayload::Message(Message::text(
+            Role::User,
+            format!("Earlier request {turn}: {}", "context ".repeat(4_000)),
+        )));
+        fixture.append(NodePayload::Message(Message::text(
+            Role::Assistant,
+            format!("Earlier answer {turn}: {}", "result ".repeat(4_000)),
+        )));
+    }
+    fixture.append(NodePayload::Message(Message::text(
+        Role::User,
+        "Now report.",
+    )));
+    claude.push(anthropic::error(
+        400,
+        "invalid_request_error",
+        "prompt is too long: 250000 tokens > 200000 maximum",
+    ));
+    // The compaction summarizes the earlier exchanges in two parts.
+    claude.push(anthropic::text(CLAUDE, "Summary of the earlier requests."));
+    claude.push(anthropic::text(CLAUDE, "Summary of the earlier answers."));
+    claude.push(counted(4_000));
+    claude.push(anthropic::text(CLAUDE, "Reported."));
+    fixture.executor.inference_router = Some(Arc::new(claude_router(
+        &claude,
+        CountTokensSupport::Supported,
+    )));
+    let outcome = fixture
+        .executor
+        .execute(fixture.run.lease(), Cancellation::new())
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome, TurnOutcome::Completed),
+        "{outcome:?} after {:?}",
+        paths(&claude)
+    );
+    assert_eq!(paths(&claude), [COUNT, MESSAGES, MESSAGES, COUNT, MESSAGES]);
+    // The requests after the count are the summary, not a turn bound to
+    // fail.
+    let history = fixture.history();
+    assert!(
+        history
+            .iter()
+            .any(|node| matches!(node.payload, NodePayload::Compaction { .. })),
+        "the count's capacity error compacts first"
+    );
+    assert!(local.finish().await.is_empty());
 }
 
 #[tokio::test]

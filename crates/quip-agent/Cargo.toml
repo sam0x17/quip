@@ -30,5 +30,6 @@ tokio.workspace = true
 base64 = "0.22.1"
 
 [dev-dependencies]
+quip-external-config = { workspace = true, features = ["credentials"] }
 tempfile.workspace = true
 uuid.workspace = true
