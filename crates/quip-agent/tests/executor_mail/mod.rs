@@ -1,5 +1,9 @@
 use super::*;
+use quip_agent::executor::{
+    CoordinatedCall, CoordinatedFuture, CoordinatedResult, CoordinatedTools,
+};
 use quip_store::{AgentActor, AgentPolicy};
+use quip_tools::ToolResult;
 
 #[tokio::test]
 async fn agent_mail_consumption_and_its_projection_survive_a_failed_request_and_reopen() {
@@ -219,4 +223,234 @@ async fn agent_mail_consumption_and_its_projection_survive_a_failed_request_and_
         assert!(messages.iter().any(|message| message["role"] == "user"));
         assert!(messages.iter().any(|message| message["role"] == "system"));
     }
+}
+
+/// Spawn a research child of the fixture's root chat.
+pub(super) fn child_of(fixture: &Fixture) -> SessionId {
+    let child = SessionId::new();
+    fixture
+        .journal
+        .store
+        .lock()
+        .unwrap()
+        .execute_agent(
+            &AgentRequest {
+                id: CommandId::new(),
+                command: AgentCommand::Spawn(Box::new(SpawnAgent {
+                    id: child,
+                    parent_id: fixture.run.session_id,
+                    branch_id: BranchId::new(),
+                    parent_goal: None,
+                    name: "Research child".into(),
+                    objective: "Read the local fixture.".into(),
+                    model: None,
+                    permissions: AgentPermissions {
+                        files: AgentFileAccess::Read,
+                        shell: false,
+                        browser: false,
+                        spawn: false,
+                    },
+                    workspace: AgentWorkspace::Research,
+                })),
+            },
+            AgentActor::User,
+            &AgentPolicy::new("fixture-qwen".into()),
+            &fixture.executor.blobs,
+            1_001,
+        )
+        .unwrap();
+    child
+}
+
+/// Accept agent mail from the user acting as `from`.
+pub(super) fn send_mail(
+    store: &mut Store,
+    blobs: &BlobStore,
+    (from, to): (SessionId, SessionId),
+    kind: MailKind,
+    body: &str,
+) -> MailId {
+    let id = MailId::new();
+    store
+        .execute_agent(
+            &AgentRequest {
+                id: CommandId::new(),
+                command: AgentCommand::SendMail(Box::new(AgentMail {
+                    id,
+                    from,
+                    to,
+                    reply_to: None,
+                    kind,
+                    body: body.into(),
+                    attachments: Vec::new(),
+                })),
+            },
+            AgentActor::User,
+            &AgentPolicy::new("fixture-qwen".into()),
+            blobs,
+            1_001,
+        )
+        .unwrap();
+    id
+}
+
+type During = dyn Fn(&mut Store, RunLease, usize) + Send + Sync;
+
+/// Runs `during` against the journal inside each coordination call, as if
+/// another client acted while the tool ran. Each call reports `waiting`.
+pub(super) struct DuringTool {
+    journal: Arc<MemoryJournal>,
+    calls: AtomicUsize,
+    waiting: bool,
+    during: Box<During>,
+}
+
+impl DuringTool {
+    pub(super) fn new(
+        fixture: &Fixture,
+        waiting: bool,
+        during: impl Fn(&mut Store, RunLease, usize) + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            journal: fixture.journal.clone(),
+            calls: AtomicUsize::new(0),
+            waiting,
+            during: Box::new(during),
+        })
+    }
+}
+
+impl CoordinatedTools for DuringTool {
+    fn call<'a>(
+        &'a self,
+        lease: RunLease,
+        _: ToolInvocationId,
+        _: CoordinatedCall,
+        _: &'a Cancellation,
+    ) -> CoordinatedFuture<'a> {
+        Box::pin(async move {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            (self.during)(&mut self.journal.store.lock().unwrap(), lease, call);
+            let mut result = ToolResult::text("[]");
+            if self.waiting {
+                result.structured_content = json!({"agent_wait_registered": true});
+            }
+            Ok(CoordinatedResult {
+                result,
+                waiting: self.waiting,
+            })
+        })
+    }
+}
+
+/// The index of the first request message whose content contains `text`.
+pub(super) fn position(request: &Value, text: &str) -> Option<usize> {
+    request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|message| message["content"].to_string().contains(text))
+}
+
+#[tokio::test]
+async fn mail_reaches_the_request_after_the_current_tool_group() {
+    let server = FakeServer::start(vec![
+        tool_reply("list", "agent_list", json!({})),
+        tool_reply("list-again", "agent_list", json!({})),
+        answer("Both questions are noted."),
+    ])
+    .await;
+    let mut fixture = Fixture::with_storage(server.endpoint.clone(), true, true);
+    let (root, child) = (fixture.run.session_id, child_of(&fixture));
+    let blobs = fixture.executor.blobs.clone();
+    fixture.executor.coordinated = Some(DuringTool::new(&fixture, false, move |store, _, call| {
+        let body = format!("Question {call} asked during a tool call.");
+        send_mail(store, &blobs, (child, root), MailKind::Question, &body);
+    }));
+    assert_eq!(
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new())
+            .await
+            .unwrap(),
+        TurnOutcome::Completed
+    );
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 3);
+    let first = "Question 0 asked";
+    let second = "Question 1 asked";
+    assert_eq!(position(&requests[0], first), None);
+    // Mail accepted during a tool group is in the request after that group.
+    assert!(position(&requests[1], first).is_some());
+    assert_eq!(position(&requests[1], second), None);
+    assert!(position(&requests[2], second).is_some());
+    let cursor = fixture
+        .journal
+        .store
+        .lock()
+        .unwrap()
+        .mailbox_cursor(root)
+        .unwrap();
+    assert_eq!((cursor.accepted, cursor.consumed), (2, 2));
+}
+
+#[tokio::test]
+async fn steering_and_mail_share_a_request_in_pi_order() {
+    const STEER: &str = "Steer: prefer the cached fixture.";
+    const MAIL: &str = "Mail: the fixture value is 42.";
+    let server = FakeServer::start(vec![
+        tool_reply("list", "agent_list", json!({})),
+        answer("Used the cache and the value."),
+    ])
+    .await;
+    let mut fixture = Fixture::with_storage(server.endpoint.clone(), true, true);
+    let (root, branch, child) = (
+        fixture.run.session_id,
+        fixture.run.branch_id,
+        child_of(&fixture),
+    );
+    let blobs = fixture.executor.blobs.clone();
+    fixture.executor.coordinated =
+        Some(DuringTool::new(&fixture, false, move |store, lease, _| {
+            // The user steers and the child reports while the tool runs.
+            store
+                .execute(
+                    &CommandRequest::new(Command::QueueInput {
+                        session_id: root,
+                        branch_id: branch,
+                        lease,
+                        input: QueuedInput {
+                            id: NodeId::new(),
+                            kind: QueuedInputKind::Steering,
+                            text: STEER.into(),
+                            expanded: None,
+                            attachments: Vec::new(),
+                        },
+                    }),
+                    1_001,
+                )
+                .unwrap();
+            send_mail(store, &blobs, (child, root), MailKind::Update, MAIL);
+        }));
+    assert_eq!(
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new())
+            .await
+            .unwrap(),
+        TurnOutcome::Completed
+    );
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 2);
+    let messages = requests[1]["messages"].as_array().unwrap();
+    let steer = position(&requests[1], STEER).unwrap();
+    let mail = position(&requests[1], MAIL).unwrap();
+    // Pi applies steering after the tool group; mail follows it in the same request.
+    assert_eq!(messages[steer]["role"], "user");
+    assert_eq!(messages[mail]["role"], "tool");
+    assert_eq!(messages[steer - 1]["role"], "tool");
+    assert!(steer < mail, "steering {steer} must precede mail {mail}");
+    let store = fixture.journal.store.lock().unwrap();
+    assert!(store.queued_inputs(root, branch).unwrap().is_empty());
+    assert_eq!(store.mailbox_cursor(root).unwrap().consumed, 1);
 }

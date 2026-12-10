@@ -250,7 +250,6 @@ impl Executor {
         let mut image_sizes = ImageSizes::default();
         let mut initialized_permissions = None;
         let mut skills_refreshed = false;
-        let mut mail_staged = false;
         let mut steering_checked = false;
         loop {
             if cancellation.is_cancelled() {
@@ -391,12 +390,6 @@ impl Executor {
                     continue;
                 }
             }
-            if !mail_staged {
-                mail_staged = true;
-                if self.stage_pending_mail(lease, &loaded.branch).await? {
-                    continue;
-                }
-            }
             progress.phase(TurnPhase::WaitingForModel);
             let route = match &self.inference_router {
                 Some(router) => tokio::select! {
@@ -462,6 +455,19 @@ impl Executor {
                 if let Err(reason) = dispatch {
                     return self.block(lease, reason).await;
                 }
+            }
+            // Mail is staged here, after admission, so a message accepted
+            // while this request waited for the engine is part of it. Queued
+            // steering was appended before routing and stays ahead of the mail.
+            if self.stage_pending_mail(lease, &loaded.branch).await? {
+                loaded = match self.load_context(run.branch_id).await {
+                    Ok(context) => context,
+                    Err(ExecutorError::Invariant(reason)) => {
+                        drop(permit);
+                        return self.block(lease, reason).await;
+                    }
+                    Err(error) => return Err(error),
+                };
             }
             let mut recovered_capacity = false;
             let generation = loop {
@@ -714,7 +720,6 @@ impl Executor {
                     }
                     self.append(lease, &loaded.branch, NodePayload::Message(message))
                         .await?;
-                    mail_staged = false;
                     steering_checked = false;
                     if !has_tools {
                         match self.journal.advance_input(lease, true).await? {

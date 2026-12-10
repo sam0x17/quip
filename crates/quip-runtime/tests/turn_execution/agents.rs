@@ -1648,3 +1648,92 @@ async fn parent_woken_to_answer(configuration: (usize, usize)) {
     assert_no_unknown_effects(&mut client, &[parent.id, child_id]).await;
     daemon.stop().await;
 }
+
+/// Send `body` as the user acting as `from`.
+async fn user_mail(
+    client: &mut Client,
+    (from, to): (SessionId, SessionId),
+    kind: MailKind,
+    body: &str,
+) -> AgentMailEnvelope {
+    let outcome = control(
+        client,
+        &AgentControlRequest {
+            id: CommandId::new(),
+            session_id: from,
+            command: AgentUserCommand::Send(Box::new(AgentSendArgs {
+                recipient: to,
+                kind,
+                body: body.into(),
+                reply_to: None,
+                attachments: Vec::new(),
+            })),
+        },
+    )
+    .await;
+    let AgentCommandResult::Mail(envelope) = outcome.result else {
+        panic!("expected a mail receipt");
+    };
+    *envelope
+}
+
+/// Mail is staged after the session acquires its inference slot, so mail
+/// accepted while its request waits behind another session is in that request.
+#[tokio::test]
+async fn mail_accepted_while_queued_for_the_permit_is_in_that_request() {
+    const NOTE: &str = "Use the fixture value from the second file.";
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    // The shipped limits: many active runs share one inference slot.
+    let (daemon, mut client) = fixture
+        .start_config(Some(s6_config(&endpoint, (64, 1))))
+        .await;
+    let parent = fixture.session(&mut client).await;
+    let child = spawn_research_child(&mut client, parent.id, "Report the fixture value.").await;
+    // The child's request holds the only slot until the test replies.
+    let (mut child_call, body) = request(&listener).await;
+    assert!(from_child(&body));
+    let started = command(
+        ask(
+            &mut client,
+            ClientAction::StartTurn(Box::new(prompt(&parent, 0))),
+        )
+        .await,
+    );
+    let run = receipt_run(&started);
+    bounded(async {
+        loop {
+            let ServerResult::TurnPreview(preview) = ask(
+                &mut client,
+                ClientAction::GetTurnPreview {
+                    run_id: run.id,
+                    after: None,
+                },
+            )
+            .await
+            else {
+                panic!("expected a preview");
+            };
+            if preview.is_some_and(|preview| preview.phase == TurnPhase::WaitingForModel) {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    user_mail(&mut client, (child.id, parent.id), MailKind::Update, NOTE).await;
+    say(&mut child_call, RESULT).await;
+    let (mut call, body) = request(&listener).await;
+    assert!(!from_child(&body));
+    assert!(body["messages"].to_string().contains("Write output.txt"));
+    assert_model_mail(&body, NOTE, AgentMailOrigin::User);
+    say(&mut call, "Noted the child's update.").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    let cursor = mailbox(&mut client, parent.id).await;
+    assert_eq!((cursor.accepted, cursor.consumed), (1, 1));
+    child_at(&mut client, child.id, AgentState::Complete).await;
+    daemon.stop().await;
+}

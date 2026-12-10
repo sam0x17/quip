@@ -728,6 +728,11 @@ a user acting as that chat. Mail goes one level at a time, between a parent and
 its direct child. Mail to a cancelled or deleted agent is refused, and the
 refusal gives the UTC time the agent was cancelled or its chat deleted.
 
+A running recipient reads mail in its next model request. Mail accepted during
+a tool group is in the request after that group, and mail accepted while the
+session waits for an inference slot is in the request it is waiting to send.
+Queued steering is applied first, so it comes before the mail, as in Pi.
+
 Questions, answers, redirects, and results wake an idle recipient, which reads
 them as part of its next turn. So does any message that replies to a question
 the recipient asked and still waits for. A child that ends its turn with an
