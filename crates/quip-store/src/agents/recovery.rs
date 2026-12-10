@@ -135,7 +135,7 @@ fn original_command(
                     .is_some_and(|model| model != &child.model)
                 || args
                     .permissions
-                    .is_some_and(|permissions| permissions != child.permissions)
+                    .is_some_and(|permissions| !permissions.matches(child.permissions))
                 || args
                     .workspace
                     .is_some_and(|requested| requested != workspace)

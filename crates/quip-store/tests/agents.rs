@@ -299,6 +299,63 @@ fn a_child_is_bounded_by_its_parent_and_not_by_the_settings_ceiling() {
     ));
 }
 
+/// A spawn that named only some permissions is recovered after a restart
+/// like a complete one when the child has each field it named. One whose
+/// child contradicts a named field stays unknown.
+#[test]
+fn restart_recovers_a_spawn_that_named_only_some_permissions() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let lease = fixture.run(root, fixture.branch);
+    let no_shell = AgentPermissions {
+        shell: false,
+        ..AgentPermissions::FULL
+    };
+    let spawn = |fixture: &mut Fixture, named: serde_json::Value| {
+        let objective = format!("Edit the fixture without {named}.");
+        let id = tool_call(
+            fixture,
+            lease,
+            "agent_spawn",
+            serde_json::json!({"objective": objective, "workspace": "shared",
+                "permissions": named}),
+            EffectKind::Mutating,
+        );
+        fixture
+            .operation(
+                AgentActor::Session { id: root, lease },
+                &AgentRequest {
+                    id: CommandId(id.0),
+                    command: AgentCommand::Spawn(Box::new(SpawnAgent {
+                        id: SessionId(id.0),
+                        parent_id: root,
+                        branch_id: BranchId(id.0),
+                        parent_goal: None,
+                        name: "Agent".into(),
+                        objective,
+                        model: None,
+                        permissions: no_shell,
+                        workspace: AgentWorkspace::Shared,
+                    })),
+                },
+            )
+            .unwrap();
+        id
+    };
+    let named = spawn(&mut fixture, serde_json::json!({"shell": false}));
+    let contradicted = spawn(&mut fixture, serde_json::json!({"browser": false}));
+
+    fixture.reopen();
+    fixture.store.recover_interrupted(13).unwrap();
+    let recovered = fixture.store.get_tool(named).unwrap();
+    assert_eq!(recovered.state, ToolState::Settled);
+    assert!(!recovered.outcome.unwrap().is_error);
+    assert_eq!(
+        fixture.store.get_tool(contradicted).unwrap().state,
+        ToolState::OutcomeUnknown
+    );
+}
+
 #[test]
 fn active_children_respect_fan_out_depth_and_inherited_permissions() {
     let mut fixture = Fixture::new();

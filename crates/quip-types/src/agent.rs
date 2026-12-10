@@ -80,6 +80,61 @@ impl AgentPermissions {
     }
 }
 
+/// The permissions a spawn asks for. A field left out keeps the spawner's
+/// own, within the child's workspace, so a spawn that names only
+/// `{"shell": false}` restricts the shell and nothing else. A complete
+/// request reads and writes as [`AgentPermissions`] does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentPermissionRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<AgentFileAccess>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn: Option<bool>,
+}
+
+impl AgentPermissionRequest {
+    /// The permissions asked for, with each field left out taken from
+    /// `limit`. A shell needs file writes, so a request for narrower file
+    /// access that leaves the shell out gets none.
+    pub fn within(self, limit: AgentPermissions) -> AgentPermissions {
+        let files = self.files.unwrap_or(limit.files);
+        AgentPermissions {
+            files,
+            shell: self
+                .shell
+                .unwrap_or(limit.shell && files == AgentFileAccess::ReadWrite),
+            browser: self.browser.unwrap_or(limit.browser),
+            spawn: self.spawn.unwrap_or(limit.spawn),
+        }
+    }
+
+    /// Whether `permissions` has each field this request names.
+    pub fn matches(self, permissions: AgentPermissions) -> bool {
+        self.files.is_none_or(|files| files == permissions.files)
+            && self.shell.is_none_or(|shell| shell == permissions.shell)
+            && self
+                .browser
+                .is_none_or(|browser| browser == permissions.browser)
+            && self.spawn.is_none_or(|spawn| spawn == permissions.spawn)
+    }
+}
+
+impl From<AgentPermissions> for AgentPermissionRequest {
+    fn from(permissions: AgentPermissions) -> Self {
+        Self {
+            files: Some(permissions.files),
+            shell: Some(permissions.shell),
+            browser: Some(permissions.browser),
+            spawn: Some(permissions.spawn),
+        }
+    }
+}
+
 /// One thing the agent permissions allow or not, as a refusal names it.
 /// Serialized as its [`key`](Self::key).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -341,7 +396,9 @@ pub struct AgentSpawnArgs {
     pub objective: String,
     pub model: Option<String>,
     pub workspace: Option<AgentWorkspaceChoice>,
-    pub permissions: Option<AgentPermissions>,
+    /// Left out, the child gets the spawner's own permissions within its
+    /// workspace, and the settings limit it live like any agent.
+    pub permissions: Option<AgentPermissionRequest>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

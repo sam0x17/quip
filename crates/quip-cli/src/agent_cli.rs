@@ -24,9 +24,10 @@ enum AgentAction {
         model: Option<String>,
         #[arg(long, value_enum)]
         workspace: Option<Workspace>,
-        /// Narrow the assigned permissions with a JSON permission object.
+        /// Narrow the assigned permissions with a JSON permission object. A
+        /// field left out keeps the acting session's, within the workspace.
         #[arg(long, value_parser = parse_permissions)]
-        permissions: Option<AgentPermissions>,
+        permissions: Option<AgentPermissionRequest>,
         #[command(flatten)]
         request: RequestId,
     },
@@ -154,7 +155,9 @@ impl From<MailType> for MailKind {
     }
 }
 
-fn parse_permissions(value: &str) -> std::result::Result<AgentPermissions, serde_json::Error> {
+fn parse_permissions(
+    value: &str,
+) -> std::result::Result<AgentPermissionRequest, serde_json::Error> {
     serde_json::from_str(value)
 }
 

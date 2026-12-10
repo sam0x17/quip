@@ -213,7 +213,7 @@ async fn user_spawn_refusals_say_why_nothing_started() {
     let research = client
         .request(ClientAction::AgentCommand(Box::new(spawn(
             AgentWorkspaceChoice::Research,
-            Some(AgentPermissions::FULL),
+            Some(AgentPermissions::FULL.into()),
         ))))
         .await;
     assert_eq!(
