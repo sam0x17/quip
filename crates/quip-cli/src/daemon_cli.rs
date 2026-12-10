@@ -366,6 +366,8 @@ async fn foreground(
     // acquires its state directory or starts accepting any work.
     let executable = std::env::current_exe()?;
     let options = prepare_execution(&paths, &effective, executable.clone(), mode)?;
+    let baseline =
+        quip_runtime::SettingsBaseline::new(store.clone(), snapshot.clone(), effective.clone());
     let state = paths.state.clone();
     let ready_paths = paths.clone();
     let ready_service_id = service_id.clone();
@@ -396,6 +398,7 @@ async fn foreground(
         ServeOptions {
             service_id,
             on_ready: Some(on_ready),
+            settings: Some(baseline),
             ..options
         },
         async move {

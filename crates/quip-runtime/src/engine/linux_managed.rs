@@ -7,6 +7,7 @@ use super::{
 };
 use crate::{
     ExecutionConfig, Result as RuntimeResult, RuntimePaths,
+    execution::BackendModels,
     settings::{
         ExecutionSettings, ManagedLlamaSettings, Settings, SettingsError, SettingsResult,
         filesystem::Directory,
@@ -114,15 +115,11 @@ impl ManagedLlamaPlan {
     }
 
     pub(crate) fn execution(&self, endpoint: EndpointConfig) -> RuntimeResult<ExecutionConfig> {
-        let mut config = ExecutionConfig::llama_with_endpoint(
+        let mut config = ExecutionConfig::for_backend(
             endpoint,
-            self.catalog.id,
+            BackendModels::llama(&self.managed, self.catalog),
             self.exec_helper.clone(),
-            u64::from(self.managed.context_tokens),
-            self.managed.output_tokens,
         )?;
-        config.configure_chat_models("llama.cpp", [self.catalog.id]);
-        config.capacity_target = crate::capacity::CapacityTarget::llama(&self.managed);
         config.max_active_runs = self.managed.max_active_runs;
         self.settings
             .apply_execution_preferences(&mut config, self.managed.replay_thinking);
@@ -154,4 +151,60 @@ pub fn check_candidate_host() -> std::io::Result<()> {
         ));
     }
     super::llama::probe_llama_host().map_err(Error::other)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capacity::{CapacityReceipt, CapacityTarget, write_receipt};
+
+    /// A client without a daemon lists the managed model from the settings
+    /// with the limits the daemon would give it, receipt included.
+    #[test]
+    fn the_settings_catalog_matches_the_managed_execution() {
+        let state = tempfile::tempdir().unwrap();
+        let managed = ManagedLlamaSettings {
+            context_tokens: 65_536,
+            output_tokens: 4_096,
+            ..ManagedLlamaSettings::default()
+        };
+        let settings = Settings {
+            execution: ExecutionSettings::ManagedLlamaCpp(managed.clone()),
+            ..Settings::default()
+        };
+        let plan = ManagedLlamaPlan {
+            settings: settings.clone(),
+            managed: managed.clone(),
+            catalog: catalog_entry(&managed.model).unwrap(),
+            config_dir: state.path().into(),
+            state_dir: state.path().into(),
+            exec_helper: std::env::current_exe().unwrap(),
+        };
+        let endpoint = EndpointConfig::new("http://127.0.0.1:9/v1").unwrap();
+        for receipt in [None, Some(24_576)] {
+            if let Some(tokens) = receipt {
+                let target = CapacityTarget::llama(&managed).unwrap();
+                let receipt =
+                    CapacityReceipt::new(target.profile, tokens, 1_796_774_400_000, "fixture");
+                write_receipt(state.path(), &receipt).unwrap();
+            }
+            let mut execution = plan.execution(endpoint.clone()).unwrap();
+            execution.apply_capacity_receipt(state.path());
+            let listed = settings.chat_model_catalog(state.path()).unwrap();
+            assert_eq!(listed, execution.chat_model_catalog());
+            let [model] = &listed.models[..] else {
+                panic!("one managed model");
+            };
+            assert_eq!(model.provider, "llama.cpp");
+            assert_eq!(
+                (model.context_tokens, model.output_tokens),
+                // The output limit is an eighth of the window, below 4,096
+                // only once the receipt lowers it.
+                (
+                    receipt.unwrap_or(65_536),
+                    receipt.map_or(4_096, |tokens| tokens / 8) as u32
+                )
+            );
+        }
+    }
 }

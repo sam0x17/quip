@@ -13,7 +13,7 @@ use std::{
 
 /// The store's `ENVIRONMENT_BINDING_SCHEMA_VERSION`. The number is assigned
 /// when the branch merges, so it changes here and there together.
-const BINDING_SCHEMA: u32 = 12;
+const BINDING_SCHEMA: u32 = 13;
 const PROJECT: &str = "/work/project";
 const WORKTREE: &str = "/state/worktrees/child";
 

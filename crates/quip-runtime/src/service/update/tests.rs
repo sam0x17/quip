@@ -200,6 +200,7 @@ impl CommandRunner for FakeDaemon {
                             generation: 0,
                             admission_open: true,
                             operation: None,
+                            settings: None,
                         });
                     }
                 }

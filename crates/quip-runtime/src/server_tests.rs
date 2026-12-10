@@ -76,6 +76,7 @@ async fn disconnected_client_does_not_release_an_accepted_journal_jobs_admission
             blobs: Arc::new(BlobStore::open(guard.paths.state.join("blobs")).unwrap()),
             ephemeral: EphemeralChats::default(),
             permits: Arc::new(tokio::sync::Semaphore::new(1)),
+            foreign: crate::interchange::ForeignServices::new(None, None),
         },
         state: guard.paths.state.clone(),
     };
@@ -147,6 +148,7 @@ async fn queued_turn_holds_admission_until_control_dispatch_or_rejection() {
             blobs: Arc::new(BlobStore::open(guard.paths.state.join("blobs")).unwrap()),
             ephemeral: EphemeralChats::default(),
             permits: Arc::new(tokio::sync::Semaphore::new(1)),
+            foreign: crate::interchange::ForeignServices::new(None, None),
         },
         state: guard.paths.state.clone(),
     };
@@ -172,4 +174,37 @@ async fn queued_turn_holds_admission_until_control_dispatch_or_rejection() {
     drop(queued);
     assert_eq!(admission.pending(), 0);
     assert!(admission.enter().is_err());
+}
+
+#[test]
+fn clients_cannot_send_executor_retry_records() {
+    let lease = RunLease {
+        run_id: RunId::new(),
+        epoch: 1,
+    };
+    for update in [
+        ModelRetryUpdate::Schedule {
+            attempt: 1,
+            max_attempts: 2,
+            delay_ms: 2_000,
+            cause: TransientCause::ServerError,
+            error: String::new(),
+        },
+        ModelRetryUpdate::Begin,
+        ModelRetryUpdate::Succeeded,
+        ModelRetryUpdate::Fail {
+            attempt: 0,
+            max_attempts: 0,
+            cause: None,
+            error: String::new(),
+            reason: String::new(),
+        },
+    ] {
+        let action =
+            ClientAction::Execute(Box::new(CommandRequest::new(Command::RecordModelRetry {
+                lease,
+                update,
+            })));
+        assert!(actor_command(&action));
+    }
 }

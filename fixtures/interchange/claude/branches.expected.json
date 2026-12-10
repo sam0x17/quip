@@ -1,0 +1,100 @@
+{
+  "session_id": "5b0e8c1e-2f4a-4c1e-9a53-0d6f2c7e9b11",
+  "cwd": "/work/demo",
+  "git_branch": "main",
+  "version": "2.1.340",
+  "entrypoint": "cli",
+  "title": null,
+  "head": "00000000-0000-4000-8000-000000000006",
+  "sidechain": false,
+  "entries": [
+    {
+      "uuid": "00000000-0000-4000-8000-000000000001",
+      "parent": null,
+      "lines": [
+        1
+      ],
+      "timestamp_ms": 1796119200000,
+      "body": {
+        "user": [
+          {
+            "text": "Write a haiku about rain."
+          }
+        ],
+        "prompt": true
+      }
+    },
+    {
+      "uuid": "00000000-0000-4000-8000-000000000002",
+      "parent": "00000000-0000-4000-8000-000000000001",
+      "lines": [
+        2
+      ],
+      "timestamp_ms": 1796119201000,
+      "body": {
+        "assistant": [
+          {
+            "text": "Soft rain on the roof."
+          }
+        ],
+        "message_id": "msg_2",
+        "model": "claude-sonnet-5"
+      }
+    },
+    {
+      "uuid": "00000000-0000-4000-8000-000000000005",
+      "parent": "00000000-0000-4000-8000-000000000002",
+      "lines": [
+        5
+      ],
+      "timestamp_ms": 1796119204000,
+      "body": {
+        "user": [
+          {
+            "text": "Make it longer."
+          }
+        ],
+        "prompt": true
+      }
+    },
+    {
+      "uuid": "00000000-0000-4000-8000-000000000006",
+      "parent": "00000000-0000-4000-8000-000000000005",
+      "lines": [
+        6
+      ],
+      "timestamp_ms": 1796119205000,
+      "body": {
+        "assistant": [
+          {
+            "text": "Soft rain on the roof, falling all night long."
+          }
+        ],
+        "message_id": "msg_6",
+        "model": "claude-sonnet-5"
+      }
+    }
+  ],
+  "prior": null,
+  "compacted": [],
+  "unmaterialized": [],
+  "stats": {
+    "lines": 9,
+    "blank_lines": 0,
+    "invalid_lines": 0,
+    "oversized_lines": 0,
+    "partial_last_line": false,
+    "unknown_types": 0,
+    "metadata_lines": 0,
+    "unlinked_lines": 0,
+    "duplicate_uuids": 0,
+    "broken_links": 0,
+    "sidechain_entries": 1,
+    "harness_spliced": 0,
+    "other_branches": 2,
+    "merged_entries": 0,
+    "recovered_results": 0,
+    "compacted_entries": 0,
+    "agent_calls": 0
+  }
+}

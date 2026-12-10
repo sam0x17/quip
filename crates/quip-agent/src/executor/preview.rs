@@ -53,6 +53,14 @@ impl Progress {
     }
 
     pub(super) fn generation(&mut self) {
+        self.clear_stream();
+        self.phase(TurnPhase::Generating);
+    }
+
+    /// Drop the last stream's output under a new stream id. A failed attempt
+    /// is durable history once persisted, so it must not stay in the preview.
+    /// The next publish carries the cleared stream.
+    pub(super) fn clear_stream(&mut self) {
         let Some(state) = &mut self.state else {
             return;
         };
@@ -62,7 +70,6 @@ impl Progress {
         state.preview.tools.clear();
         state.preview.usage = TokenUsage::default();
         state.preview.truncated = false;
-        self.phase(TurnPhase::Generating);
     }
 
     pub(super) fn phase(&mut self, phase: TurnPhase) {

@@ -16,6 +16,8 @@ workspace = true
 
 [dependencies]
 quip-types.workspace = true
+quip-external-session.workspace = true
+quip-secrets.workspace = true
 quip-store.workspace = true
 quip-models.workspace = true
 quip-tools = { workspace = true, features = ["native"] }
@@ -29,3 +31,4 @@ base64 = "0.22.1"
 
 [dev-dependencies]
 tempfile.workspace = true
+uuid.workspace = true

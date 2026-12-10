@@ -1,5 +1,7 @@
 //! One-shot clients attach to daemon-owned turns. Dropping this client detaches.
 
+use crate::exit::ExitCode;
+use quip_runtime::chat_setup::{self, PreparedSetup};
 use quip_runtime::prompt::UserPrompt;
 use quip_runtime::{Client, EnvironmentStore, RuntimeError, RuntimePaths};
 use quip_types::*;
@@ -25,6 +27,8 @@ pub struct PrintOptions {
     pub selection: SessionSelection,
     pub prompt: UserPrompt,
     pub json: bool,
+    /// The model flags, applied to the selected chat before the turn.
+    pub setup: PreparedSetup,
 }
 
 #[derive(Debug)]
@@ -36,17 +40,27 @@ pub struct PrintExitError {
 }
 
 impl PrintExitError {
-    pub fn exit_code(&self) -> u8 {
+    pub fn exit_code(&self) -> ExitCode {
         if self.user_interrupt {
-            return 130;
+            return ExitCode::CtrlC;
         }
         match self.state {
-            Some(RunState::Completed) => 0,
-            Some(RunState::Paused) => 2,
-            Some(RunState::Blocked) => 3,
-            Some(RunState::Interrupted) => 4,
-            Some(RunState::Cancelled) => 5,
-            Some(RunState::Running | RunState::Waiting) | None => 1,
+            Some(RunState::Completed) => ExitCode::Ok,
+            Some(RunState::Paused) => ExitCode::Usage,
+            Some(RunState::Blocked) => ExitCode::Blocked,
+            Some(RunState::Interrupted) => ExitCode::Interrupted,
+            Some(RunState::Cancelled) => ExitCode::Cancelled,
+            Some(RunState::Running | RunState::Waiting) | None => ExitCode::Error,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(state: Option<RunState>, user_interrupt: bool) -> Self {
+        Self {
+            state,
+            reason: None,
+            user_interrupt,
+            detached: false,
         }
     }
 
@@ -85,11 +99,15 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
     options.prompt.validate_limits()?;
     let mut interrupts = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let mut client = tokio::select! {
-        result = connect(&paths) => result?,
+        result = crate::exit::connect(&paths) => result?,
         _ = interrupts.recv() => return Err(before_turn_interrupt()),
     };
     let (session, ephemeral) = tokio::select! {
         result = select_session(&mut client, &paths, options.selection) => result?,
+        _ = interrupts.recv() => return Err(before_turn_interrupt()),
+    };
+    tokio::select! {
+        result = apply_setup(&mut client, session.id, &options.setup) => result?,
         _ = interrupts.recv() => return Err(before_turn_interrupt()),
     };
     let private_scope = ephemeral.then_some(session.id);
@@ -216,20 +234,20 @@ fn observation_error(error: Box<dyn Error>, user_interrupt: bool) -> Box<dyn Err
     }
 }
 
-async fn connect(paths: &RuntimePaths) -> Result<Client> {
-    Client::connect(paths).await.map_err(|error| {
-        // A daemon would refuse a state directory bound elsewhere, so name
-        // the rebind command rather than suggesting a start.
-        if let Some(mismatch) = quip_runtime::binding::unreachable_mismatch(paths, &error) {
-            return mismatch.to_string().into();
-        }
-        match error {
-            RuntimeError::Io(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {
-                "quip daemon is unavailable; start `quip daemon run --endpoint <chat-completions-url>` first".into()
-            }
-            error => Box::new(error) as Box<dyn Error>,
-        }
-    })
+/// Gives the chat the model and thinking level the flags chose, as one
+/// revision, before its turn starts.
+async fn apply_setup(
+    client: &mut Client,
+    session_id: SessionId,
+    setup: &PreparedSetup,
+) -> Result<()> {
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        chat_setup::apply(client, session_id, setup, true),
+    )
+    .await
+    .map_err(|_| "daemon request timed out while applying the model flags")??;
+    Ok(())
 }
 
 async fn request(client: &mut Client, action: ClientAction) -> Result<ServerResult> {
@@ -530,7 +548,7 @@ async fn connect_for_pause(
     paths: &RuntimePaths,
     private_scope: Option<SessionId>,
 ) -> Result<Client> {
-    let mut client = connect(paths).await?;
+    let mut client = crate::exit::connect(paths).await?;
     if let Some(id) = private_scope
         && !bind(&mut client, id).await?.1
     {

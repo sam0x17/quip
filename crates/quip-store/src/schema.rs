@@ -16,6 +16,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("pi_import/reconversion.sql"),
     include_str!("transfer/schema.sql"),
     include_str!("archive.sql"),
+    include_str!("foreign_import/schema.sql"),
     include_str!("environment_binding.sql"),
 ];
 pub const SCHEMA_VERSION: u32 = BASE_SCHEMA_VERSION + MIGRATIONS.len() as u32;
@@ -29,9 +30,10 @@ pub(super) const CHAT_MODELS_SCHEMA_VERSION: u32 = 8;
 pub(super) const PI_RECONVERSION_SCHEMA_VERSION: u32 = 9;
 pub(super) const SESSION_TRANSFER_SCHEMA_VERSION: u32 = 10;
 pub(super) const ARCHIVE_SCHEMA_VERSION: u32 = 11;
+pub(super) const INTERCHANGE_SCHEMA_VERSION: u32 = 12;
 /// Provisional: the number is assigned when the branch merges, after any
 /// migration that reached `main` first.
-pub(super) const ENVIRONMENT_BINDING_SCHEMA_VERSION: u32 = 12;
+pub(super) const ENVIRONMENT_BINDING_SCHEMA_VERSION: u32 = 13;
 const APPLICATION_ID: u32 = 0x5354_5250;
 const FORMAT: &str = "strapon-sqlite-journal";
 
@@ -140,6 +142,19 @@ fn activate_archive(tx: &Transaction<'_>, path: Option<&Path>) -> Result<()> {
         path,
         validate(tx, SCHEMA_VERSION)?,
         ARCHIVE_SCHEMA_VERSION,
+        MIGRATIONS,
+    )
+}
+
+/// The Claude Code and Codex import ledger. It is created by the first
+/// import, so a journal that never imports one stays readable by older
+/// releases.
+pub(super) fn activate_interchange(tx: &Transaction<'_>, path: Option<&Path>) -> Result<()> {
+    apply_steps(
+        tx,
+        path,
+        validate(tx, SCHEMA_VERSION)?,
+        INTERCHANGE_SCHEMA_VERSION,
         MIGRATIONS,
     )
 }

@@ -1,0 +1,13 @@
+{"timestamp":"2026-12-02T09:00:01.000Z","type":"session_meta","payload":{"id":"0199a0b1-7c2d-7e3f-8a4b-5c6d7e8f9a0b","timestamp":"2026-12-02T09:00:00.000Z","cwd":"/work/demo","originator":"codex_cli_rs","cli_version":"0.175.0","model_provider":"openai","source":"cli","base_instructions":{"text":"You are a coding agent. (synthetic)"},"git":{"branch":"main","commit_hash":"0000000000000000000000000000000000000000"}}}
+{"timestamp":"2026-12-02T09:00:02.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1","model_context_window":272000}}
+{"timestamp":"2026-12-02T09:00:03.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Run the slow benchmark."}]}}
+{"timestamp":"2026-12-02T09:00:04.000Z","type":"event_msg","payload":{"type":"item_completed","thread_id":"0199a0b1-7c2d-7e3f-8a4b-5c6d7e8f9a0b","turn_id":"t","item":{"type":"UserMessage","id":"um","content":[{"type":"text","text":"Run the slow benchmark.","text_elements":[]}]}}}
+{"timestamp":"2026-12-02T09:00:05.000Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\": \"cargo bench\"}","call_id":"call_a1"}}
+{"timestamp":"2026-12-02T09:00:06.000Z","type":"event_msg","payload":{"type":"turn_aborted","turn_id":"turn-1","reason":"interrupted"}}
+{"timestamp":"2026-12-02T09:00:07.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-2","model_context_window":272000}}
+{"timestamp":"2026-12-02T09:00:08.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Never mind, run the quick one."}]}}
+{"timestamp":"2026-12-02T09:00:09.000Z","type":"event_msg","payload":{"type":"item_completed","thread_id":"0199a0b1-7c2d-7e3f-8a4b-5c6d7e8f9a0b","turn_id":"t","item":{"type":"UserMessage","id":"um","content":[{"type":"text","text":"Never mind, run the quick one.","text_elements":[]}]}}}
+{"timestamp":"2026-12-02T09:00:10.000Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\": \"cargo bench quick\"}","call_id":"call_a2"}}
+{"timestamp":"2026-12-02T09:00:11.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_a2","output":"quick: 1.2 ms"}}
+{"timestamp":"2026-12-02T09:00:12.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"1.2 ms."}]}}
+{"timestamp":"2026-12-02T09:00:13.000Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-2","last_agent_message":null}}

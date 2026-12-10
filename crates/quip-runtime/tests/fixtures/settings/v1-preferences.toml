@@ -1,0 +1,34 @@
+# Schema 1 with every preference table.
+schema_version = 1
+revision = 4
+
+[execution]
+mode = "journal_only"
+
+# Context policy.
+[context]
+auto_compaction = false # Compact by hand.
+reserve_tokens = 32768
+
+[thinking]
+default = "xhigh"
+
+# Per-model levels.
+[thinking.models]
+"local-qwen4" = "low"
+"qwen3.5" = "medium" # A dotted model ID needs quotes.
+
+[goals]
+resume_after_restart = false
+
+[ui]
+tui_mode = "regular"
+double_escape_action = "fork"
+tree_filter_mode = "no-tools"
+quiet_startup = "header"
+editor_padding_x = 2
+autocomplete_max_visible = 10
+
+[images]
+auto_resize = false
+block_images = true

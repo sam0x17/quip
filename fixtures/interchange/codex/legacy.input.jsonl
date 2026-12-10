@@ -1,0 +1,16 @@
+{"timestamp":"2026-12-02T09:00:01.000Z","type":"session_meta","payload":{"id":"0199a0b1-7c2d-7e3f-8a4b-5c6d7e8f9a0b","timestamp":"2026-12-02T09:00:00.000Z","cwd":"/work/demo","originator":"codex_cli_rs","cli_version":"0.175.0","model_provider":"openai","source":"cli","base_instructions":{"text":"You are a coding agent. (synthetic)"},"git":{"branch":"main","commit_hash":"0000000000000000000000000000000000000000"}}}
+{"timestamp":"2026-12-02T09:00:02.000Z","type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"<permissions instructions>synthetic</permissions instructions>"}]}}
+{"timestamp":"2026-12-02T09:00:03.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>\n  <cwd>/work/demo</cwd>\n</environment_context>"}]}}
+{"timestamp":"2026-12-02T09:00:04.000Z","type":"turn_context","payload":{"cwd":"/work/demo","model":"gpt-5.5","effort":"medium","approval_policy":"on-request"}}
+{"timestamp":"2026-12-02T09:00:05.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"List the files in the repo."}]}}
+{"timestamp":"2026-12-02T09:00:06.000Z","type":"event_msg","payload":{"type":"user_message","message":"List the files in the repo.","images":[]}}
+{"timestamp":"2026-12-02T09:00:07.000Z","type":"response_item","payload":{"type":"function_call","name":"shell","arguments":"{\"command\": [\"ls\"]}","call_id":"call_1"}}
+{"timestamp":"2026-12-02T09:00:08.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_1","output":"README.md\nsrc\n"}}
+{"timestamp":"2026-12-02T09:00:09.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"There is a README and a src folder."}]}}
+{"timestamp":"2026-12-02T09:00:10.000Z","type":"event_msg","payload":{"type":"agent_message","message":"There is a README and a src folder."}}
+{"timestamp":"2026-12-02T09:00:11.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1200,"cached_input_tokens":0,"output_tokens":40,"reasoning_output_tokens":0,"total_tokens":1240},"last_token_usage":{"input_tokens":1200,"cached_input_tokens":600,"output_tokens":40,"reasoning_output_tokens":3,"total_tokens":1240},"model_context_window":272000},"rate_limits":null}}
+{"timestamp":"2026-12-02T09:00:12.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Show the README."}]}}
+{"timestamp":"2026-12-02T09:00:13.000Z","type":"event_msg","payload":{"type":"user_message","message":"Show the README.","images":[]}}
+{"timestamp":"2026-12-02T09:00:14.000Z","type":"response_item","payload":{"type":"local_shell_call","call_id":"call_2","status":"completed","action":{"type":"exec","command":["cat","README.md"]}}}
+{"timestamp":"2026-12-02T09:00:15.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_2","output":{"content":"# Demo\n","success":true}}}
+{"timestamp":"2026-12-02T09:00:16.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"It says Demo."}]}}

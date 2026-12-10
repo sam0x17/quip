@@ -60,7 +60,7 @@ impl Executor {
         costs: &ContextCosts,
         reason: CompactionReason,
         (cancellation, revoked): (&Cancellation, Option<&Cancellation>),
-    ) -> Result<bool, ExecutorError> {
+    ) -> Result<Compacted, ExecutorError> {
         let plan = compaction::plan_compaction(
             &loaded.projection,
             loaded.branch.context_revision,
@@ -75,21 +75,40 @@ impl Executor {
             error => ExecutorError::Invariant(error.to_string()),
         })?;
         let Some(plan) = plan else {
-            return Ok(false);
+            return Ok(Compacted::Skipped);
         };
         let plan = plan.with_blob_store(&self.blobs);
         let summary_cancellation = compaction::Cancellation::default();
-        let mut provider = OpenAiSummarizer(provider);
-        let preparation =
-            compaction::prepare_checkpoint(plan, &mut provider, &summary_cancellation);
-        tokio::pin!(preparation);
-        let prepared = tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => { summary_cancellation.cancel(); preparation.await }
-            _ = wait_for_engine_revoke(revoked) => return Err(ExecutorError::EngineDisabled),
-            result = &mut preparation => result,
-        }
-        .map_err(|error| ExecutorError::Invariant(error.to_string()))?;
+        let mut summarizer = InTurnSummarizer::new(provider);
+        let prepared = {
+            let preparation =
+                compaction::prepare_checkpoint(plan, &mut summarizer, &summary_cancellation);
+            tokio::pin!(preparation);
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => { summary_cancellation.cancel(); preparation.await }
+                _ = wait_for_engine_revoke(revoked) => return Err(ExecutorError::EngineDisabled),
+                result = &mut preparation => result,
+            }
+        };
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let failure = ExecutorError::Invariant(error.to_string());
+                // The old projection and raw journal stay intact; the retried
+                // request plans compaction again from a stable revision.
+                if matches!(error, CompactionError::Provider(_))
+                    && !cancellation.is_cancelled()
+                    && let Some(error) = summarizer.transient.take()
+                {
+                    return Ok(Compacted::Transient(ModelFailure {
+                        error,
+                        reason: failure.to_string(),
+                    }));
+                }
+                return Err(failure);
+            }
+        };
         if cancellation.is_cancelled() {
             return Err(ExecutorError::Invariant("compaction cancelled".into()));
         }
@@ -98,7 +117,7 @@ impl Executor {
         }
         self.append(lease, &loaded.branch, prepared.into_payload())
             .await?;
-        Ok(true)
+        Ok(Compacted::Committed)
     }
 
     pub(super) async fn compaction_failure(
@@ -168,6 +187,16 @@ pub fn context_costs(
         message_images,
     }
 }
+/// The result of an in-turn compaction.
+pub(super) enum Compacted {
+    /// A checkpoint was appended; reload the context.
+    Committed,
+    /// Nothing could be removed.
+    Skipped,
+    /// A summary request failed transiently. Nothing was appended.
+    Transient(ModelFailure),
+}
+
 pub(super) fn is_capacity(error: &ModelError) -> bool {
     matches!(
         error.kind,

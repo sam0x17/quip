@@ -1,0 +1,329 @@
+//! Rewrites Pi's spellings that clap cannot read into ones it can, before
+//! parsing. Pi's multi-character short flags become their long flags, since
+//! clap would read `-nt` as `-n t`, and `--list-models SEARCH` becomes
+//! `--list-models=SEARCH`, since clap cannot make an option's value optional
+//! and still take it from the next argument.
+//!
+//! Only the chat's own arguments are rewritten: those before the first
+//! subcommand and after `resume` or `continue`. Nothing after `--` and no flag
+//! value changes, and how many values a flag takes comes from the clap
+//! definition itself.
+
+use clap::{Arg, Command};
+use std::ffi::{OsStr, OsString};
+
+/// Pi's multi-character short flags and the long flags they stand for. Each
+/// is rewritten only when its long flag exists, so the table can name flags
+/// that Quip does not define yet.
+const PI_SHORT_FLAGS: [(&str, &str); 8] = [
+    ("-nt", "no-tools"),
+    ("-nbt", "no-builtin-tools"),
+    ("-xt", "exclude-tools"),
+    ("-ne", "no-extensions"),
+    ("-ns", "no-skills"),
+    ("-np", "no-prompt-templates"),
+    ("-nc", "no-context-files"),
+    ("-na", "no-approve"),
+];
+
+/// The subcommands that take the chat flags, whose arguments are rewritten
+/// like the top-level ones.
+const CHAT_SUBCOMMANDS: [&str; 2] = ["resume", "continue"];
+
+const LIST_MODELS: &str = "list-models";
+
+/// Returns `args`, the program name first, in the form `command` parses.
+pub fn normalize(args: impl IntoIterator<Item = OsString>, mut command: Command) -> Vec<OsString> {
+    command.build();
+    let mut args = args.into_iter().peekable();
+    let mut normalized: Vec<OsString> = args.next().into_iter().collect();
+    let mut scope = &command;
+    while let Some(arg) = args.next() {
+        let Some(text) = arg.to_str() else {
+            normalized.push(arg);
+            continue;
+        };
+        if text == "--" {
+            normalized.push(arg);
+            normalized.extend(args);
+            break;
+        }
+        if let Some(long) = text.strip_prefix("--") {
+            let (name, attached) = match long.split_once('=') {
+                Some((name, _)) => (name, true),
+                None => (long, false),
+            };
+            match find_long(scope, name) {
+                Some(_) if name == LIST_MODELS && !attached => {
+                    // Pi's rule: the next argument is the search unless it
+                    // looks like a flag or a file attachment.
+                    match args.next_if(|next| is_search(next)) {
+                        Some(search) => {
+                            let mut joined = OsString::from("--list-models=");
+                            joined.push(search);
+                            normalized.push(joined);
+                        }
+                        None => normalized.push(arg),
+                    }
+                }
+                Some(flag) if !attached => {
+                    normalized.push(arg);
+                    skip_values(flag, &mut args, &mut normalized);
+                }
+                _ => normalized.push(arg),
+            }
+            continue;
+        }
+        if text.len() > 1 && text.starts_with('-') {
+            if let Some(flag) = PI_SHORT_FLAGS
+                .iter()
+                .find(|(short, _)| *short == text)
+                .and_then(|(_, long)| find_long(scope, long))
+            {
+                normalized.push(format!("--{}", flag.get_long().unwrap_or_default()).into());
+                skip_values(flag, &mut args, &mut normalized);
+                continue;
+            }
+            normalized.push(arg.clone());
+            // A cluster such as `-pq` ends at its first flag with a value,
+            // which is the rest of the cluster or the next argument.
+            for (index, short) in text.char_indices().skip(1) {
+                let Some(flag) = find_short(scope, short) else {
+                    break;
+                };
+                if takes_values(flag) {
+                    if index + short.len_utf8() == text.len() {
+                        skip_values(flag, &mut args, &mut normalized);
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
+        normalized.push(arg.clone());
+        if let Some(subcommand) = scope.find_subcommand(text) {
+            if !CHAT_SUBCOMMANDS.contains(&subcommand.get_name()) {
+                normalized.extend(args);
+                break;
+            }
+            scope = subcommand;
+        }
+    }
+    normalized
+}
+
+fn is_search(arg: &OsStr) -> bool {
+    let bytes = arg.as_encoded_bytes();
+    !bytes.starts_with(b"-") && !bytes.starts_with(b"@")
+}
+
+fn find_long<'c>(scope: &'c Command, name: &str) -> Option<&'c Arg> {
+    scope.get_arguments().find(|flag| {
+        flag.get_long() == Some(name)
+            || flag
+                .get_all_aliases()
+                .is_some_and(|aliases| aliases.contains(&name))
+    })
+}
+
+fn find_short(scope: &Command, short: char) -> Option<&Arg> {
+    scope.get_arguments().find(|flag| {
+        flag.get_short() == Some(short)
+            || flag
+                .get_all_short_aliases()
+                .is_some_and(|aliases| aliases.contains(&short))
+    })
+}
+
+/// Whether the flag takes its value from the next argument. A flag that
+/// requires `=` takes none from there.
+fn takes_values(flag: &Arg) -> bool {
+    flag.get_num_args()
+        .is_some_and(|range| range.takes_values())
+        && !flag.is_require_equals_set()
+}
+
+/// Copies the values `flag` takes from the arguments that follow it, as
+/// clap reads them: up to its maximum, stopping at an argument that looks
+/// like a flag unless the flag accepts those.
+fn skip_values(
+    flag: &Arg,
+    args: &mut std::iter::Peekable<impl Iterator<Item = OsString>>,
+    normalized: &mut Vec<OsString>,
+) {
+    if !takes_values(flag) {
+        return;
+    }
+    let maximum = flag.get_num_args().map_or(1, |range| range.max_values());
+    let hyphens = flag.is_allow_hyphen_values_set();
+    for _ in 0..maximum {
+        match args
+            .next_if(|next| hyphens || next == "-" || !next.as_encoded_bytes().starts_with(b"-"))
+        {
+            Some(value) => normalized.push(value),
+            None => break,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::{ArgAction, CommandFactory};
+
+    fn run(command: Command, argv: &[&str]) -> Vec<String> {
+        normalize(
+            std::iter::once("quip")
+                .chain(argv.iter().copied())
+                .map(OsString::from),
+            command,
+        )
+        .into_iter()
+        .skip(1)
+        .map(|arg| arg.into_string().unwrap())
+        .collect()
+    }
+
+    fn quip(argv: &[&str]) -> Vec<String> {
+        run(crate::Arguments::command(), argv)
+    }
+
+    /// Quip's command with the tool and name flags a later batch adds, so the
+    /// short-flag table can be exercised before those flags exist. Their
+    /// values may start with a dash, as Pi takes the next argument.
+    fn with_pi_flags() -> Command {
+        let flag = |name: &'static str| Arg::new(name).long(name).action(ArgAction::SetTrue);
+        let value = |name: &'static str| {
+            Arg::new(name)
+                .long(name)
+                .allow_hyphen_values(true)
+                .action(ArgAction::Set)
+        };
+        let resume = |command: Command| {
+            command.mut_subcommand("resume", |resume| resume.arg(flag("no-tools")))
+        };
+        resume(crate::Arguments::command())
+            .arg(flag("no-tools"))
+            .arg(flag("no-builtin-tools"))
+            .arg(value("exclude-tools"))
+            .arg(value("name").short('n'))
+    }
+
+    #[test]
+    fn rewrites_the_chat_arguments_and_leaves_the_rest() {
+        let table: &[(&[&str], &[&str])] = &[
+            // Pi's search argument, unless it looks like a flag or a file.
+            (&["--list-models", "qwen"], &["--list-models=qwen"]),
+            (&["--list-models"], &["--list-models"]),
+            (&["--list-models", "-p"], &["--list-models", "-p"]),
+            (
+                &["--list-models", "@notes.md"],
+                &["--list-models", "@notes.md"],
+            ),
+            (&["--list-models", ""], &["--list-models="]),
+            (&["--list-models=qwen"], &["--list-models=qwen"]),
+            (
+                &["-p", "--list-models", "qwen standard", "hello"],
+                &["-p", "--list-models=qwen standard", "hello"],
+            ),
+            // Values are never rewritten, even when they start with a dash.
+            (
+                &["--model", "--list-models", "x"],
+                &["--model", "--list-models", "x"],
+            ),
+            (
+                &["--thinking", "--list-models"],
+                &["--thinking", "--list-models"],
+            ),
+            (
+                &["--export", "a.jsonl", "--list-models", "x"],
+                &["--export", "a.jsonl", "--list-models=x"],
+            ),
+            (
+                &["--state-dir", "/tmp/s", "--list-models", "x"],
+                &["--state-dir", "/tmp/s", "--list-models=x"],
+            ),
+            // Nothing after `--`.
+            (&["--", "--list-models", "x"], &["--", "--list-models", "x"]),
+            // After resume and continue, but not after other subcommands.
+            (
+                &["resume", "ID", "--list-models", "x"],
+                &["resume", "ID", "--list-models=x"],
+            ),
+            (
+                &["continue", "--list-models", "x"],
+                &["continue", "--list-models=x"],
+            ),
+            (
+                &["session", "rename", "ID", "--list-models", "x"],
+                &["session", "rename", "ID", "--list-models", "x"],
+            ),
+            (
+                &["setup", "--list-models", "x"],
+                &["setup", "--list-models", "x"],
+            ),
+            // Without the flags that a later batch adds, Pi's short forms stay.
+            (&["-nt", "hello"], &["-nt", "hello"]),
+            (&["-x", "@file.md"], &["-x", "@file.md"]),
+        ];
+        for (argv, expected) in table {
+            assert_eq!(quip(argv), *expected, "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn rewrites_pis_multi_character_short_flags_where_the_long_flag_exists() {
+        let table: &[(&[&str], &[&str])] = &[
+            (&["-nt", "hello"], &["--no-tools", "hello"]),
+            (&["-nbt"], &["--no-builtin-tools"]),
+            // The rewritten flag's value is copied as is.
+            (
+                &["-xt", "-nt", "-nt"],
+                &["--exclude-tools", "-nt", "--no-tools"],
+            ),
+            // `-n` takes a value, so `-nt` after it is the name.
+            (&["-n", "-nt"], &["-n", "-nt"]),
+            (&["--name", "-nt", "-nt"], &["--name", "-nt", "--no-tools"]),
+            (&["-pn", "-nt"], &["-pn", "-nt"]),
+            // Flags Quip does not define stay as typed.
+            (&["-ne", "-na"], &["-ne", "-na"]),
+            (&["--", "-nt"], &["--", "-nt"]),
+            (&["resume", "-nt"], &["resume", "--no-tools"]),
+            (
+                &["session", "rename", "ID", "-nt"],
+                &["session", "rename", "ID", "-nt"],
+            ),
+        ];
+        for (argv, expected) in table {
+            assert_eq!(run(with_pi_flags(), argv), *expected, "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn the_rewritten_arguments_parse_as_pi_reads_them() {
+        let parse = |argv: &[&str]| {
+            use clap::FromArgMatches;
+            let matches = crate::Arguments::command()
+                .try_get_matches_from(normalize(
+                    std::iter::once("quip")
+                        .chain(argv.iter().copied())
+                        .map(OsString::from),
+                    crate::Arguments::command(),
+                ))
+                .unwrap();
+            crate::Arguments::from_arg_matches(&matches).unwrap()
+        };
+        let listed = parse(&["--list-models", "qwen", "hello"]);
+        assert_eq!(listed.chat.list_models, Some(Some("qwen".into())));
+        assert_eq!(listed.prompt, ["hello"]);
+        let bare = parse(&["--list-models", "@notes.md"]);
+        assert_eq!(bare.chat.list_models, Some(None));
+        assert_eq!(bare.prompt, ["@notes.md"]);
+        assert_eq!(
+            parse(&["--list-models", ""]).chat.list_models,
+            Some(Some(String::new()))
+        );
+        let resumed = parse(&["--list-models", "a", "resume", "--list-models"]);
+        assert_eq!(resumed.chat_flags().list_models, Some(None));
+    }
+}

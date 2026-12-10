@@ -475,66 +475,10 @@ fn apply_with_waiting(
             reason,
         } => {
             let mut run = matching_run(c, *lease)?;
-            if run.state.is_terminal() {
-                return Err(StoreError::Conflict(
-                    "terminal runs cannot be changed".into(),
-                ));
-            }
-            // The pause request can commit after an executor's last check but
-            // before completion. Preserve the user's durable intent atomically.
-            let paused_completion = *state == RunState::Completed && run.pause_requested;
-            let stopped = run.pause_requested
-                && run.pause_reason.as_deref() == Some("user_requested_stop")
-                && matches!(
-                    state,
-                    RunState::Paused
-                        | RunState::Blocked
-                        | RunState::Interrupted
-                        | RunState::Completed
-                );
-            let state = if paused_completion || stopped {
-                RunState::Paused
-            } else {
-                *state
-            };
-            if matches!(state, RunState::Running | RunState::Waiting)
-                && !matches!(run.state, RunState::Running | RunState::Waiting)
-            {
-                return Err(StoreError::Conflict(
-                    "use resume_run to obtain a fresh executor epoch".into(),
-                ));
-            }
-            if state == RunState::Completed {
-                let pending: bool = c.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM tools WHERE run_id = ?1 AND state != 'settled')",
-                    [run.id.to_string()],
-                    |r| r.get(0),
-                )?;
-                if pending {
-                    return Err(StoreError::Conflict(
-                        "cannot complete a run with unsettled tool invocations".into(),
-                    ));
-                }
-            }
-            if !matches!(state, RunState::Running | RunState::Waiting) {
-                mark_started_unknown(c, &run, now)?;
-                run.epoch = increment(run.epoch)?;
-            }
-            run.state = state;
-            run.reason = if stopped {
-                run.pause_reason.clone()
-            } else if paused_completion {
-                Some("user requested pause".into())
-            } else {
-                reason.clone()
-            };
-            put_run(c, &run)?;
-            emit(c, run.session_id, Event::RunChanged(run.clone()), now)?;
-            if !matches!(run.state, RunState::Running | RunState::Waiting) {
-                user_shell::publish_ready(c, run.branch_id, now)?;
-            }
+            transition_run(c, &mut run, *state, reason.clone(), now)?;
             Ok(CommandResult::Run(run))
         }
+        Command::RecordModelRetry { lease, update } => model_retry::record(c, *lease, update, now),
         Command::ResumeRun {
             run_id,
             expected_epoch,
@@ -569,6 +513,8 @@ fn apply_with_waiting(
             run.reason = None;
             run.pause_requested = false;
             run.pause_reason = None;
+            // Explicit recovery and goal re-claims start a fresh retry budget.
+            run.model_retry = None;
             put_run(c, &run)?;
             emit(c, run.session_id, Event::RunChanged(run.clone()), now)?;
             Ok(CommandResult::Run(run))
@@ -923,6 +869,7 @@ pub(super) fn begin_run(
         reason: None,
         pause_requested: false,
         pause_reason: None,
+        model_retry: None,
     };
     c.execute(
         "INSERT INTO runs(id,session_id,branch_id,epoch,state,record) VALUES (?1,?2,?3,?4,?5,?6)",
@@ -946,6 +893,71 @@ pub(super) fn check_cwd(cwd: &str) -> Result<()> {
         return Err(StoreError::Invalid(
             "session cwd must be an absolute bounded path".into(),
         ));
+    }
+    Ok(())
+}
+
+/// Move a run to `state` with `SetRunState` semantics: the pause and stop
+/// overrides, the epoch fence and unknown tool outcomes when leaving
+/// `Running`/`Waiting`, the model-retry stamping rule, and the change event.
+pub(super) fn transition_run(
+    c: &Connection,
+    run: &mut Run,
+    state: RunState,
+    reason: Option<String>,
+    now: TimestampMs,
+) -> Result<()> {
+    if run.state.is_terminal() {
+        return Err(StoreError::Conflict(
+            "terminal runs cannot be changed".into(),
+        ));
+    }
+    // The pause request can commit after an executor's last check but
+    // before completion. Preserve the user's durable intent atomically.
+    let paused_completion = state == RunState::Completed && run.pause_requested;
+    let stopped = run.pause_requested
+        && run.pause_reason.as_deref() == Some("user_requested_stop")
+        && matches!(
+            state,
+            RunState::Paused | RunState::Blocked | RunState::Interrupted | RunState::Completed
+        );
+    let state = if paused_completion || stopped {
+        RunState::Paused
+    } else {
+        state
+    };
+    if matches!(state, RunState::Running | RunState::Waiting)
+        && !matches!(run.state, RunState::Running | RunState::Waiting)
+    {
+        return Err(StoreError::Conflict(
+            "use resume_run to obtain a fresh executor epoch".into(),
+        ));
+    }
+    if state == RunState::Completed && has_unsettled(c, run.id)? {
+        return Err(StoreError::Conflict(
+            "cannot complete a run with unsettled tool invocations".into(),
+        ));
+    }
+    let leaving = !matches!(state, RunState::Running | RunState::Waiting);
+    if leaving {
+        mark_started_unknown(c, run, now)?;
+        run.epoch = increment(run.epoch)?;
+    }
+    run.state = state;
+    run.reason = if stopped {
+        run.pause_reason.clone()
+    } else if paused_completion {
+        Some("user requested pause".into())
+    } else {
+        reason
+    };
+    if leaving {
+        model_retry::stamp(run);
+    }
+    put_run(c, run)?;
+    emit(c, run.session_id, Event::RunChanged(run.clone()), now)?;
+    if leaving {
+        user_shell::publish_ready(c, run.branch_id, now)?;
     }
     Ok(())
 }
@@ -1088,8 +1100,14 @@ fn validate_node(c: &Connection, branch: &Branch, payload: &NodePayload) -> Resu
     }
     match payload {
         NodePayload::InterruptedAssistant {
-            run_id, content, ..
+            run_id,
+            content,
+            failure,
+            ..
         } => {
+            if let Some(failure) = failure {
+                model_retry::validate_failure(failure)?;
+            }
             let run = run(c, *run_id)?;
             if run.session_id != branch.session_id || run.branch_id != branch.id {
                 return Err(StoreError::Invalid(
@@ -1208,6 +1226,13 @@ fn own_tool(c: &Connection, lease: RunLease, id: ToolInvocationId) -> Result<Too
         ));
     }
     Ok(tool)
+}
+pub(super) fn has_unsettled(c: &Connection, id: RunId) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tools WHERE run_id = ?1 AND state != 'settled')",
+        [id.to_string()],
+        |r| r.get(0),
+    )?)
 }
 pub(super) fn has_unknown(c: &Connection, id: RunId) -> Result<bool> {
     Ok(c.query_row(
