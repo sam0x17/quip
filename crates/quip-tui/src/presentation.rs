@@ -14,12 +14,14 @@ pub(crate) struct Loaded {
     pub keybindings: Keybindings,
 }
 
-/// The keybinding file in use, what it sets, and what is wrong with it.
+/// The keybinding file in use, what it sets, and what is wrong with it. Messages leave out the
+/// file's path: `path` heads them wherever they are listed, as Pi heads a theme's diagnostics.
 pub(crate) struct Keybindings {
     /// The file the keymap came from: `<config>/keybindings.toml` or `.json`, or Pi's
     /// `<agent dir>/keybindings.json`. `None` when there is no file.
     pub path: Option<PathBuf>,
-    /// Pi's defaults for the platform with the file applied, or why the file could not be read.
+    /// Pi's defaults for the platform with the file applied, or why the file could not be read,
+    /// such as a parse error with the parser's line and column.
     pub keymap: Result<Keymap, String>,
     /// Entries the file sets that have no effect, conflicts, and an ignored second file.
     pub issues: Vec<String>,

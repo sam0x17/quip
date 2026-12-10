@@ -448,7 +448,8 @@ struct App {
     /// The keybinding file the keymap came from.
     #[allow(dead_code)]
     keybinding_file: Option<PathBuf>,
-    /// What is wrong with the keybinding file.
+    /// What is wrong with the keybinding file, without its path: `keybinding_file` heads the
+    /// list wherever it is shown.
     #[allow(dead_code)]
     keybinding_issues: Vec<String>,
 }
