@@ -1499,9 +1499,14 @@ max_concurrent_requests = 4
   sent to a local model.
 - **Redaction.** Every tool result and `!` command output is journaled with
   the chat's credential values replaced by `<redacted:NAME>`: secrets in its
-  snapshot and the credentials its Claude resolution sends, including ones
-  from Claude Code's settings files. Full raw output saved as a blob is kept
-  as captured; reading it back goes through the same redaction.
+  snapshot and every credential in the env blocks of Claude Code's settings
+  files, whether Claude is on or off and whether Quip sends, refuses or never
+  uses the credential. URL passwords, credential query values and custom
+  headers that carry a credential count; a routing header such as
+  `x-portkey-provider` does not, since tool output can hold a file the model
+  edits next. A credential added to the settings during a run is redacted
+  from then on. Full raw output saved as a blob is kept as captured; reading
+  it back goes through the same redaction.
 - **Goals.** `quip goal create`, `queue`, `replace` and `status` print
   "Goal runs on Claude claude-opus-5-5 (metered API usage)" on standard error
   when the chat's model is a metered or gateway-billed external model.

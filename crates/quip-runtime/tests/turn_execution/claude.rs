@@ -372,3 +372,108 @@ async fn provider_settings_apply_at_the_next_turn_and_unusable_claude_blocks_the
     );
     daemon.stop().await;
 }
+
+/// Runs one local turn in which the model reads `path` and then answers,
+/// and returns the journaled history and the second request's body.
+async fn read_on_the_local_model(
+    client: &mut Client,
+    listener: &TcpListener,
+    session: &Session,
+    path: &std::path::Path,
+) -> (String, String) {
+    let run = turn(client, session, "read the settings").await;
+    let (mut call, _) = request(listener).await;
+    reply(
+        &mut call,
+        &tool(
+            "read-settings",
+            "read",
+            json!({"path": path.to_str().unwrap()}),
+        ),
+    )
+    .await;
+    let (mut call, body) = request(listener).await;
+    reply(
+        &mut call,
+        &(delta(json!({"content":"Read it."}), json!("stop")) + "data: [DONE]\n\n"),
+    )
+    .await;
+    let run = finished_run(client, run.id).await;
+    assert_eq!(run.state, RunState::Completed, "{:?}", run.reason);
+    let journaled = serde_json::to_string(&history(client, session.active_branch).await).unwrap();
+    (journaled, body.to_string())
+}
+
+/// Every chat's tool output loses the credentials in Claude Code's settings,
+/// whatever Quip decides about them: with the provider off, with a
+/// subscription token Quip refuses to send, and for values a usable endpoint
+/// never sends. A routing header's value stays (EP §10.3).
+#[tokio::test]
+async fn settings_credentials_are_redacted_whatever_the_provider_decides() {
+    const OAUTH: &str = "sk-ant-oat01-quip-sentinel-refused-0003";
+    const UNSENT: &str = "quip-sentinel-unsent-setup-token-0004";
+    const HEADER: &str = "quip-sentinel-gateway-header-0005";
+    let claude = FakeAnthropic::start().await;
+    for enabled in [
+        quip_runtime::settings::ProviderEnabled::Off,
+        quip_runtime::settings::ProviderEnabled::On,
+    ] {
+        let (listener, endpoint) = listener().await;
+        let fixture = Fixture::new();
+        let mut config = local_config(&endpoint);
+        config.providers.claude.enabled = enabled;
+        let (daemon, mut client) = fixture.start_config(Some(config)).await;
+        let cases = [
+            // A gateway token and a routing header.
+            json!({
+                "ANTHROPIC_BASE_URL": claude.base_url(),
+                "ANTHROPIC_AUTH_TOKEN": SETTINGS_TOKEN,
+                "ANTHROPIC_CUSTOM_HEADERS":
+                    format!("x-portkey-provider: plain-routing-value\nx-gateway-key: {HEADER}"),
+                // Never sent while a header slot is filled.
+                "CLAUDE_CODE_OAUTH_TOKEN": UNSENT,
+            }),
+            // A subscription token Quip refuses to send.
+            json!({"ANTHROPIC_AUTH_TOKEN": OAUTH}),
+        ];
+        for (index, env) in cases.into_iter().enumerate() {
+            let home = home(&fixture, &format!("home {index}"));
+            let settings = home.join(".claude/settings.json");
+            fs::write(&settings, json!({ "env": env }).to_string()).unwrap();
+            let session = fixture
+                .session_with_environment(&mut client, environment(&home, &[]))
+                .await;
+            let listed = state(&mut client, session.id).await;
+            let claude_rows = listed.models.iter().any(|model| model.external.is_some());
+            assert_eq!(
+                claude_rows,
+                enabled == quip_runtime::settings::ProviderEnabled::On && index == 0,
+                "{enabled:?} {index}"
+            );
+            let (journaled, next_request) =
+                read_on_the_local_model(&mut client, &listener, &session, &settings).await;
+            for (place, text) in [("journal", &journaled), ("next request", &next_request)] {
+                for value in [SETTINGS_TOKEN, OAUTH, UNSENT, HEADER] {
+                    assert!(
+                        !text.contains(value),
+                        "{value} reached the {place} ({enabled:?}, case {index})"
+                    );
+                }
+            }
+            if index == 0 {
+                for name in [
+                    "<redacted:ANTHROPIC_AUTH_TOKEN>",
+                    "<redacted:CLAUDE_CODE_OAUTH_TOKEN>",
+                    "<redacted:ANTHROPIC_CUSTOM_HEADERS>",
+                ] {
+                    assert!(journaled.contains(name), "{name}: {journaled}");
+                }
+                assert!(next_request.contains("plain-routing-value"));
+            } else {
+                assert!(journaled.contains("<redacted:ANTHROPIC_AUTH_TOKEN>"));
+            }
+        }
+        daemon.stop().await;
+    }
+    assert!(claude.requests().is_empty(), "every turn ran locally");
+}

@@ -202,13 +202,10 @@ impl ClaudeModel {
 pub(crate) struct ReadyClaude {
     provider: AnthropicProvider,
     pub(crate) models: Vec<ClaudeModel>,
-    /// The credential values this resolution sends, for the chat's
-    /// redactor, in a set that gives none back.
-    credentials: Credentials,
 }
 
-/// What a chat's Claude configuration resolves to.
-pub(crate) enum ClaudeResolution {
+/// Whether a chat's Claude configuration is usable.
+pub(crate) enum ClaudeState {
     /// `enabled = "off"`, or `auto` with nothing configured.
     Disabled,
     /// Enabled but unusable: the reason code and its guidance, which hold
@@ -220,11 +217,31 @@ pub(crate) enum ClaudeResolution {
     Ready(Box<ReadyClaude>),
 }
 
+/// What a chat's Claude configuration resolves to.
+pub(crate) struct ClaudeResolution {
+    pub(crate) state: ClaudeState,
+    /// Every credential value the configuration holds, whatever the state
+    /// and whether or not a request sends it, for the chat's redactor (EP
+    /// §10.3), in a set that gives none back.
+    credentials: Arc<Credentials>,
+}
+
 impl ClaudeResolution {
+    fn new(state: ClaudeState, credentials: Credentials) -> Self {
+        Self {
+            state,
+            credentials: Arc::new(credentials),
+        }
+    }
+
+    pub(crate) fn is_disabled(&self) -> bool {
+        matches!(self.state, ClaudeState::Disabled)
+    }
+
     pub(crate) fn models(&self) -> &[ClaudeModel] {
-        match self {
-            Self::Ready(ready) => &ready.models,
-            Self::Disabled | Self::Unavailable { .. } => &[],
+        match &self.state {
+            ClaudeState::Ready(ready) => &ready.models,
+            ClaudeState::Disabled | ClaudeState::Unavailable { .. } => &[],
         }
     }
 
@@ -233,11 +250,8 @@ impl ClaudeResolution {
     }
 
     /// The credential values a chat's redactor removes.
-    pub(crate) fn credentials(&self) -> Option<&Credentials> {
-        match self {
-            Self::Ready(ready) => Some(&ready.credentials),
-            Self::Disabled | Self::Unavailable { .. } => None,
-        }
+    pub(crate) fn credentials(&self) -> &Arc<Credentials> {
+        &self.credentials
     }
 
     /// Why a chat whose model is `id` cannot route, when it names a Claude
@@ -246,14 +260,16 @@ impl ClaudeResolution {
         if !id.starts_with(CLAUDE_PREFIX) || self.model(id).is_some() {
             return None;
         }
-        Some(match self {
-            Self::Unavailable { code, text } => format!("provider_unavailable: {code}. {text}"),
-            Self::Disabled => "provider_unavailable: claude.disabled. Claude models are off \
-                 ([providers.claude] enabled); choose another model in /model."
+        Some(match &self.state {
+            ClaudeState::Unavailable { code, text } => {
+                format!("provider_unavailable: {code}. {text}")
+            }
+            ClaudeState::Disabled => "provider_unavailable: claude.disabled. Claude models are \
+                 off ([providers.claude] enabled); choose another model in /model."
                 .into(),
-            Self::Ready(_) => "provider_unavailable: claude.model_not_listed. The chat's Claude \
-                 model is not listed by this Claude configuration; choose another model in \
-                 /model."
+            ClaudeState::Ready(_) => "provider_unavailable: claude.model_not_listed. The chat's \
+                 Claude model is not listed by this Claude configuration; choose another model \
+                 in /model."
                 .into(),
         })
     }
@@ -291,7 +307,9 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 impl ExternalProviders {
     /// The chat's Claude resolution, from the cache while it is fresh and
-    /// was made under the same settings generation.
+    /// was made under the same settings generation. With the provider off
+    /// it lists nothing, but still holds the configuration's credentials
+    /// for the redactor.
     pub(crate) fn claude(
         &self,
         environment: &ChatEnvironment,
@@ -299,9 +317,6 @@ impl ExternalProviders {
         generation: u64,
     ) -> Arc<ClaudeResolution> {
         let settings = &settings.claude;
-        if settings.enabled == ProviderEnabled::Off {
-            return Arc::new(ClaudeResolution::Disabled);
-        }
         if let Some(cached) = lock(&self.cache).get(&environment.key)
             && cached.generation == generation
             && cached.settings == *settings
@@ -324,6 +339,9 @@ impl ExternalProviders {
         resolution
     }
 
+    /// Loads Claude Code's configuration for the chat, even with the
+    /// provider off: loading only reads its settings files and runs nothing,
+    /// and every chat's redactor needs the credentials they hold (EP §10.3).
     fn resolve(
         &self,
         environment: &ChatEnvironment,
@@ -331,21 +349,42 @@ impl ExternalProviders {
     ) -> ClaudeResolution {
         let view = environment.view();
         let Ok(dir) = claude_config::config_dir(&view) else {
-            return not_configured(
-                settings,
-                "claude.no_home",
-                "Quip found no HOME or CLAUDE_CONFIG_DIR in the chat's environment.",
+            return ClaudeResolution::new(
+                not_configured(
+                    settings,
+                    "claude.no_home",
+                    "Quip found no HOME or CLAUDE_CONFIG_DIR in the chat's environment.",
+                ),
+                Credentials::default(),
             );
         };
         let config = ClaudeConfig::load(&RealFs, &dir.path, Platform::current(), &view);
-        let resolved = credentials::resolve(&config, &view, &RealFs);
+        let mut credentials = config.redaction_credentials(&view);
+        let state = if settings.enabled == ProviderEnabled::Off {
+            ClaudeState::Disabled
+        } else {
+            self.endpoint(&config, &view, settings, &mut credentials)
+        };
+        ClaudeResolution::new(state, credentials)
+    }
+
+    /// The usable endpoint and models, or why there are none. The values a
+    /// usable endpoint sends join `credentials`.
+    fn endpoint(
+        &self,
+        config: &ClaudeConfig,
+        view: &EnvView,
+        settings: &ClaudeProviderSettings,
+        credentials: &mut Credentials,
+    ) -> ClaudeState {
+        let resolved = credentials::resolve(config, view, &RealFs);
         let endpoint = match resolved.verdict {
             Verdict::Ready(endpoint) => endpoint,
             Verdict::NotConfigured(reason) => {
                 return not_configured(settings, reason.code, &reason.text);
             }
             Verdict::Unsupported(reason) | Verdict::Refused(reason) => {
-                return ClaudeResolution::Unavailable {
+                return ClaudeState::Unavailable {
                     code: reason.code,
                     text: reason.text,
                 };
@@ -359,10 +398,10 @@ impl ExternalProviders {
         let models: Vec<ClaudeModel> =
             models::fallback_listing(&config.env, &config.settings, &settings.models)
                 .into_iter()
-                .map(|model| claude_model(&config, model, settings, billing, &host))
+                .map(|model| claude_model(config, model, settings, billing, &host))
                 .collect();
         let Some(first) = models.first() else {
-            return ClaudeResolution::Unavailable {
+            return ClaudeState::Unavailable {
                 code: "claude.no_models",
                 text: "Claude Code's availableModels allows no model Quip can list.".into(),
             };
@@ -372,7 +411,7 @@ impl ExternalProviders {
         let provider = match AnthropicProvider::new(*endpoint, base) {
             Ok(provider) => provider,
             Err(error) => {
-                return ClaudeResolution::Unavailable {
+                return ClaudeState::Unavailable {
                     code: "claude.client",
                     text: format!(
                         "Quip could not prepare the Claude client ({:?}).",
@@ -383,16 +422,15 @@ impl ExternalProviders {
         };
         // Values leave their `Secret`s only in quip-models' HTTP layer, into
         // a set that gives none back.
-        let credentials = provider.redaction_credentials();
+        credentials.extend(&provider.redaction_credentials());
         let memory = Arc::clone(
             lock(&self.memories)
                 .entry(provider.endpoint_key().as_str().to_owned())
                 .or_default(),
         );
-        ClaudeResolution::Ready(Box::new(ReadyClaude {
+        ClaudeState::Ready(Box::new(ReadyClaude {
             provider: provider.with_memory(memory),
             models,
-            credentials,
         }))
     }
 
@@ -428,7 +466,7 @@ impl ExternalProviders {
         preferences: &ChatModelPreferences,
         settings: &ProvidersSettings,
     ) -> Routing {
-        let ClaudeResolution::Ready(ready) = resolution else {
+        let ClaudeState::Ready(ready) = &resolution.state else {
             return Routing::Blocked(
                 resolution
                     .unavailable(&model.row.id)
@@ -485,11 +523,11 @@ fn not_configured(
     settings: &ClaudeProviderSettings,
     code: &'static str,
     text: &str,
-) -> ClaudeResolution {
-    if settings.enabled == ProviderEnabled::Auto {
-        ClaudeResolution::Disabled
+) -> ClaudeState {
+    if settings.enabled != ProviderEnabled::On {
+        ClaudeState::Disabled
     } else {
-        ClaudeResolution::Unavailable {
+        ClaudeState::Unavailable {
             code,
             text: text.to_owned(),
         }
@@ -759,7 +797,7 @@ mod tests {
     }
 
     fn endpoint(resolution: &ClaudeResolution) -> String {
-        let ClaudeResolution::Ready(ready) = resolution else {
+        let ClaudeState::Ready(ready) = &resolution.state else {
             panic!("expected a usable Claude endpoint");
         };
         ready.provider.endpoint_key().as_str().to_owned()
@@ -783,7 +821,7 @@ mod tests {
             &resolved,
             &providers.claude(&first, &settings, 0)
         ));
-        assert_eq!(resolved.credentials().map(Credentials::len), Some(1));
+        assert_eq!(resolved.credentials().len(), 1);
         // A refreshed snapshot has a new id, which resolves with its own
         // variables at once.
         let refreshed = ChatEnvironment::stored(
@@ -808,12 +846,23 @@ mod tests {
             &resolved,
             &providers.claude(&first, &settings, 1)
         ));
-        // Off lists nothing and needs no resolution.
+        // Off lists nothing, but its credentials still reach the redactor.
         settings.claude.enabled = ProviderEnabled::Off;
-        assert!(matches!(
-            *providers.claude(&first, &settings, 2),
-            ClaudeResolution::Disabled
-        ));
+        let off = providers.claude(&first, &settings, 2);
+        assert!(off.is_disabled() && off.models().is_empty());
+        assert!(off.credentials().is_empty(), "the snapshot's own are named");
+        std::fs::create_dir_all(home.path().join(".claude")).unwrap();
+        std::fs::write(
+            home.path().join(".claude/settings.json"),
+            r#"{"env":{"CLAUDE_CODE_OAUTH_TOKEN":"quip-sentinel-settings-token-0002"}}"#,
+        )
+        .unwrap();
+        let off = providers.claude(&first, &settings, 3);
+        assert!(off.is_disabled());
+        assert_eq!(
+            off.credentials().names().collect::<Vec<_>>(),
+            ["CLAUDE_CODE_OAUTH_TOKEN"]
+        );
     }
 
     #[test]

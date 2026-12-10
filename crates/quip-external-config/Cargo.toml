@@ -20,6 +20,7 @@ serde.workspace = true
 serde_json.workspace = true
 toml_edit.workspace = true
 zeroize = { workspace = true, optional = true }
+quip-secrets = { workspace = true, optional = true }
 
 [features]
 default = []
@@ -27,7 +28,7 @@ default = []
 # `claude::credentials` and the credential settings pass. The non-credential
 # views never deserialize credential keys either way, and client builds never
 # enable it.
-credentials = ["dep:zeroize"]
+credentials = ["dep:zeroize", "dep:quip-secrets"]
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -36,7 +36,11 @@ use super::auth_status::{AuthStatus, LoginState};
 use super::env::{ClaudeEnv, EnvSource, IGNORED_WHEN_MANAGED_BY_HOST, effective, managed_by_host};
 use super::settings::{ClaudeLayerKind, ClaudeSettings, JsString, plain_label};
 use super::transport::LoginKind;
-use crate::{EnvView, FileKind, Fs, Notice, Platform, Secret, guidance, home_dir, scrub::Scrubber};
+use crate::{
+    EnvView, FileKind, Fs, Notice, Platform, Secret, guidance, home_dir,
+    scrub::{HEADER_SECRET_NAMES, Scrubber, URL_SECRET_NAMES, is_secret_name, url_credentials},
+};
+use quip_secrets::Credentials;
 use serde::de::{DeserializeSeed, Deserializer};
 use std::{collections::BTreeMap, fmt, path::Path};
 
@@ -282,6 +286,58 @@ impl ClaudeConfig {
             }
         }
         scrubber
+    }
+
+    /// The credential values a chat's redactor removes from tool and `!`
+    /// command output (EP §10.3), whatever the resolution decides, so a
+    /// disabled provider, a refused or unsupported credential and one a
+    /// request never sends are covered too:
+    ///
+    /// - every credential in the env blocks of the settings layers Quip
+    ///   applied, whether or not the merge used it;
+    /// - there and in the snapshot, the password of an endpoint or proxy URL
+    ///   and its query values named like credentials, and each
+    ///   `ANTHROPIC_CUSTOM_HEADERS` value whose header carries a credential
+    ///   (`quip_secrets::is_credential_header`). Routing and tag headers stay
+    ///   in tool output, which can hold a file the model edits next.
+    ///
+    /// The snapshot's credential variables are left to the redactor's own
+    /// name rule. The values stay inside the returned set.
+    pub fn redaction_credentials(&self, snapshot: &EnvView) -> Credentials {
+        let mut credentials = Credentials::new();
+        for (name, value) in snapshot.iter() {
+            if let (Some(name), Some(value)) = (name.to_str(), value.to_str()) {
+                add_redaction(&mut credentials, name, value, false);
+            }
+        }
+        for (_, layer) in self.secrets.layers() {
+            for (name, value) in &layer.values {
+                add_redaction(&mut credentials, name, value.value(), true);
+            }
+        }
+        credentials
+    }
+}
+
+/// Adds one variable's credential values: the whole value for a credential
+/// name when `whole`, URL passwords and credential query values, and
+/// credential header values. `CLAUDE_CODE_CLIENT_KEY` names a key file, so
+/// its path is not a credential.
+fn add_redaction(credentials: &mut Credentials, name: &str, value: &str, whole: bool) {
+    if whole && is_secret_name(name) && name != "CLAUDE_CODE_CLIENT_KEY" {
+        credentials.add(name, value);
+    }
+    if URL_SECRET_NAMES.contains(&name) {
+        for part in url_credentials(value) {
+            credentials.add(name, part);
+        }
+    }
+    if HEADER_SECRET_NAMES.contains(&name) {
+        for line in value.lines() {
+            if let Some((header, header_value)) = line.split_once(':') {
+                credentials.add_header(name, header.trim(), header_value.trim());
+            }
+        }
     }
 }
 

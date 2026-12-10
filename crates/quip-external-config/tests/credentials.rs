@@ -1049,3 +1049,92 @@ fn values_only_in_user_settings_are_named_for_the_session() {
         "ANTHROPIC_BASE_URL comes from your Claude Code user settings, so the Claude-session transport loads them, with hooks and plugins turned off."
     );
 }
+
+/// The redactor's values cover every credential the layers hold, whatever
+/// the verdict and whether or not a request sends it, and leave routing
+/// headers and ordinary query values alone (EP §10.3).
+#[test]
+fn redaction_credentials_cover_every_layer_credential_whatever_the_verdict() {
+    let unsent = Sentinel::new();
+    let sent = Sentinel::new();
+    let oauth = Sentinel::oauth_shaped();
+    let header = Sentinel::new();
+    let password = Sentinel::new();
+    let query_key = Sentinel::new();
+    let tree = Tree::new();
+    let headers = format!(
+        "x-portkey-provider: anthropic-routing\nx-gateway-key: {}",
+        header.as_str()
+    );
+    let base = format!(
+        "https://gateway.example/v1?team=platform-routing&key={}",
+        query_key.as_str()
+    );
+    tree.file(
+        USER,
+        &settings_env(&[
+            ("ANTHROPIC_AUTH_TOKEN", unsent.as_str()),
+            ("CLAUDE_CODE_OAUTH_TOKEN", oauth.as_str()),
+            ("ANTHROPIC_CUSTOM_HEADERS", &headers),
+            ("ANTHROPIC_BASE_URL", &base),
+            ("CLAUDE_CODE_CLIENT_KEY", "certs/client-key.pem"),
+        ]),
+    );
+    // The managed layer's token replaces the user's, which is never sent.
+    tree.file(
+        MANAGED,
+        &settings_env(&[("ANTHROPIC_AUTH_TOKEN", sent.as_str())]),
+    );
+    let proxy = format!("http://proxy-user:{}@proxy.example:3128", password.as_str());
+    let (config, resolved) = run(&tree, &[("HTTPS_PROXY", &proxy)]);
+    let endpoint = ready(&resolved);
+    assert!(
+        endpoint
+            .auth
+            .bearer
+            .as_ref()
+            .unwrap()
+            .secret
+            .matches(sent.as_str())
+    );
+    let view = env(&[("HOME", "/home/u"), ("HTTPS_PROXY", &proxy)]);
+    let credentials = config.redaction_credentials(&view);
+    let debug = format!("{credentials:?}");
+    for value in [&unsent, &sent, &oauth, &header, &password, &query_key] {
+        value.assert_absent("the credential set's debug output", &debug);
+    }
+    let secrets = quip_secrets::KnownSecrets::with_credentials(
+        std::iter::empty::<(&str, &str)>(),
+        &credentials,
+    );
+    let text = format!(
+        "{} {} {} {} {} {} anthropic-routing platform-routing certs/client-key.pem proxy-user",
+        unsent.as_str(),
+        sent.as_str(),
+        oauth.as_str(),
+        header.as_str(),
+        password.as_str(),
+        query_key.as_str(),
+    );
+    assert_eq!(
+        secrets.redact_values(&text),
+        "<redacted:ANTHROPIC_AUTH_TOKEN> <redacted:ANTHROPIC_AUTH_TOKEN> \
+         <redacted:CLAUDE_CODE_OAUTH_TOKEN> <redacted:ANTHROPIC_CUSTOM_HEADERS> \
+         <redacted:HTTPS_PROXY> <redacted:ANTHROPIC_BASE_URL> anthropic-routing \
+         platform-routing certs/client-key.pem proxy-user"
+    );
+
+    // A refused credential is covered too.
+    let tree = Tree::new();
+    tree.file(
+        USER,
+        &settings_env(&[("ANTHROPIC_AUTH_TOKEN", oauth.as_str())]),
+    );
+    let (config, resolved) = run(&tree, &[]);
+    assert_eq!(resolved.verdict.code(), Some("claude.oauth_shaped_token"));
+    let credentials = config.redaction_credentials(&env(&[("HOME", "/home/u")]));
+    assert_eq!(
+        credentials.names().collect::<Vec<_>>(),
+        ["ANTHROPIC_AUTH_TOKEN"]
+    );
+}

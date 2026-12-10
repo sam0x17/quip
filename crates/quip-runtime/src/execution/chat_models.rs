@@ -1,6 +1,4 @@
-use super::external::{
-    CLAUDE_PREFIX, ChatEnvironment, ClaudeModel, ClaudeResolution, ExternalProviders,
-};
+use super::external::{CLAUDE_PREFIX, ChatEnvironment, ClaudeModel, ExternalProviders};
 use super::*;
 use crate::capacity::CapacityTarget;
 use crate::engine::EngineRoutes;
@@ -280,36 +278,39 @@ pub(super) struct ExternalChat {
 }
 
 impl ExternalChat {
-    fn claude(&self) -> Arc<ClaudeResolution> {
+    fn claude(&self) -> Arc<super::external::ClaudeResolution> {
         self.providers
             .claude(&self.environment, &self.settings, self.generation)
     }
 }
 
 /// The redactor for a chat's tool and `!` results: its snapshot's secrets
-/// and the credentials its Claude resolution sends.
+/// and every credential its Claude Code configuration holds, whether or not
+/// Claude is enabled or the credential is sent (EP §10.3). It asks the
+/// chat's resolution again at each redaction, so a credential the
+/// configuration gains during a run is redacted too.
 pub(super) fn secret_redactor(
     environment: &[(std::ffi::OsString, std::ffi::OsString)],
     external: Option<&ExternalChat>,
 ) -> SecretRedactor {
-    let claude = external.map(ExternalChat::claude);
-    let none = quip_agent::secrets::Credentials::default();
-    SecretRedactor::new(
-        environment
-            .iter()
-            .filter_map(|(name, value)| Some((name.to_str()?, value.to_str()?))),
-        claude
-            .as_deref()
-            .and_then(ClaudeResolution::credentials)
-            .unwrap_or(&none),
-    )
+    let pairs = environment
+        .iter()
+        .filter_map(|(name, value)| Some((name.to_str()?, value.to_str()?)));
+    let Some(external) = external else {
+        return SecretRedactor::new(pairs, &quip_agent::secrets::Credentials::default());
+    };
+    let redactor = SecretRedactor::new(pairs, external.claude().credentials());
+    let external = external.clone();
+    redactor.with_source(Arc::new(move || {
+        Some(Arc::clone(external.claude().credentials()))
+    }))
 }
 
 /// The models one chat can select now: the daemon's, then the Claude models
 /// its configuration lists.
 struct ChatView {
     models: Vec<ChatModel>,
-    claude: Option<Arc<ClaudeResolution>>,
+    claude: Option<Arc<super::external::ClaudeResolution>>,
 }
 
 impl ChatView {
@@ -349,7 +350,7 @@ impl ChatInference {
         let claude = self.external.as_ref().map(ExternalChat::claude);
         let claude_enabled = claude
             .as_deref()
-            .is_some_and(|claude| !matches!(claude, ClaudeResolution::Disabled));
+            .is_some_and(|claude| !claude.is_disabled());
         // `claude/` is reserved while Claude is enabled (EP §6.1).
         let mut models: Vec<ChatModel> = self
             .models

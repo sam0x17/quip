@@ -256,6 +256,36 @@ impl fmt::Debug for Scrubber<'_> {
 /// The userinfo, its password and each query value of a URL, as slices of
 /// it. The authority ends at the first `/`, `?`, `#` or `\`, as WHATWG
 /// URLs end it for http and https.
+/// The credential values in one URL, for tool-output redaction, which must
+/// not hit ordinary words: the password of its userinfo, or the whole
+/// userinfo when it has no password (a token as the user name), and the
+/// values of query parameters whose names mark a credential, such as `key`
+/// or `api-key` (`quip_secrets::is_credential_header`'s rule).
+#[cfg(feature = "credentials")]
+pub(crate) fn url_credentials(value: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let Some((_, rest)) = value.split_once("://") else {
+        return parts;
+    };
+    let end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
+    if let Some((userinfo, _)) = rest[..end].rsplit_once('@') {
+        parts.push(
+            userinfo
+                .split_once(':')
+                .map_or(userinfo, |(_, password)| password),
+        );
+    }
+    if let Some((_, query)) = rest.split_once('?') {
+        let query = query.split('#').next().unwrap_or_default();
+        parts.extend(query.split('&').filter_map(|pair| {
+            pair.split_once('=')
+                .filter(|(name, value)| quip_secrets::is_credential_header(name, value))
+                .map(|(_, value)| value)
+        }));
+    }
+    parts
+}
+
 fn url_secret_parts(value: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let Some((_, rest)) = value.split_once("://") else {
