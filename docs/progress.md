@@ -228,3 +228,18 @@ Verification:
 - On Rust 1.100, the build passed 1,915 workspace tests, with seven opt-in tests skipped, and the documentation test. fmt, strict Clippy, rustdoc, the client-only, SDK-only and no-SDK tools builds, the TUI and extension builds, the dependency-boundary and package checks, the external configuration tests (98 with credentials, 79 without) and a Rust 1.89 workspace check also passed.
 - In a Linux ARM64 container without network access, the workspace check passed. So did the configuration tests (98 and 79), the CLI's unit tests (63), its provider tests (12) and its doctor tests (5). The provider tests include one that interrupts a real `quip provider check` with Ctrl-C.
 - The tests use the fake `claude`, `FakeAnthropic`, temporary homes and sentinel credentials. No model was called. Hosted CI has not run on these changes.
+
+The eleventh external-providers batch lands commit 2.2 of that design: the OpenAI Responses provider, which commit 2.3 will route Codex chats to. Nothing routes to it yet, and Codex is not configurable.
+
+- **Requests.** A conversation becomes a Responses request: instructions, input items, function tools, reasoning effort and summary, verbosity and the chat's cache key, always with `store: false` and the encrypted reasoning included. No output limit or sampling is sent, as Codex sends none. Tool results can carry images.
+- **Reasoning replay.** Reasoning a response returned is sent back byte-exact only to the same endpoint and model, and only before the answer or call it led to. If the endpoint rejects it, the request is sent once more without any reasoning, and the chat leaves that reasoning out from then on.
+- **Streams.** Text, reasoning summaries, raw reasoning and function calls stream as they do for Claude. Usage counts cached input separately. A response cut short by its output limit fails as truncated, a content filter ends the turn, and any tool other than a declared function fails the stream.
+- **Errors.** Overload, rate limits (with the delay from `retry-after` or the message), usage limits with their reset time, quota and spend limits, policy refusals, context overflow and the 16,384-item cap are each classified as Codex classifies them. A request over the item cap fails before it is sent. Provider text is scrubbed of the endpoint's credentials.
+- **Guards.** The ChatGPT backend, and any header or query value holding a ChatGPT access token, are refused before anything is sent. A gateway whose answers carry Codex subscription headers is noted once for a later notice.
+- **Images.** An OpenAI image is estimated at one token per 32-pixel patch after Codex's high-detail fit.
+
+Verification:
+
+- On Rust 1.100, the build passed 1,979 workspace tests and the documentation test, with seven opt-in tests skipped. fmt, strict Clippy, the client-only, SDK-only and no-SDK tools builds, the TUI and extension builds, the dependency-boundary and package checks, the external configuration tests without credentials (79) and a Rust 1.89 workspace check also passed. rustdoc first failed on a doc comment that read as a link; after the fix it passed, with fmt, Clippy and the image tests.
+- In a Linux ARM64 container without network access, the workspace check passed. These passed: the model library (271), the agent's executor tests (73), the CLI's print tests (42) and configuration without credentials (79).
+- The tests use `FakeResponses`, request goldens and sentinel credentials. No model was called. Hosted CI has not run on these changes.
