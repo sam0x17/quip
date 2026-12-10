@@ -17,7 +17,8 @@ workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
-uuid.workspace = true
+sha2.workspace = true
+uuid = { workspace = true, features = ["v4"] }
 unicode-normalization.workspace = true
 rustix = { workspace = true, features = ["fs"] }
 

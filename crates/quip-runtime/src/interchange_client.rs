@@ -3,8 +3,13 @@
 //! The client reads external session stores itself; the daemon never opens
 //! those paths. Listing needs no Claude Code or Codex configuration beyond
 //! the store directory, so a broken or legacy config file never affects it.
+//! The transcript text a listing shows (titles, folders, branches) is
+//! redacted with the client environment's credential values and token shapes,
+//! as an import redacts the history.
 
-pub use quip_external_config::{DirSource, EnvView, HomeError, Notice, PathLabel};
+pub use quip_external_config::{
+    DirSource, EnvView, HomeError, Notice, PathLabel, ProcessSpawner, Spawner,
+};
 
 use quip_external_config::{RealFs, claude, codex, label};
 use quip_external_session::{
@@ -12,25 +17,25 @@ use quip_external_session::{
     claude::{discover as claude_discover, summary::TitleSource},
     codex::discover::{self as codex_discover, CodexTitleSource},
 };
+use quip_secrets::KnownSecrets;
 use serde::Serialize;
-use std::{fmt, io, path::PathBuf};
+use std::{borrow::Cow, fmt, io, path::PathBuf};
 
 /// The external agents Quip can read and write.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ExternalAgent {
-    ClaudeCode,
-    Codex,
-}
+pub use quip_types::ExternalAgent;
 
-impl ExternalAgent {
-    pub fn display_name(self) -> &'static str {
-        match self {
-            Self::ClaudeCode => "Claude Code",
-            Self::Codex => "Codex",
-        }
-    }
-}
+pub use crate::interchange_export::{
+    Destination, ExternalExportError, ExternalExportOptions, ExternalExportRequestOptions,
+    ProviderReport, ResolvedExport, UNKNOWN_CODEX_VERSION, WrittenExport, close_external_export,
+    export_report, git_branch, prepare_external_export, resolve_export_target, resume_command,
+    write_external_export,
+};
+pub use crate::interchange_import::{
+    ForeignImportError, ForeignImportOptions, ForeignSource, ForeignUpload,
+    capture_import_environment, close_foreign_import, commit_foreign_import,
+    discard_import_environment, import_report, prepare_foreign_import, sniff_transcript,
+    stage_foreign_import,
+};
 
 /// Which sessions to list.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,10 +57,15 @@ pub struct ExternalListOptions {
 }
 
 /// One listed external session.
+///
+/// `title`, `cwd`, `git_branch`, `source`, `model_provider` and `version` are
+/// text from the transcript, redacted ([`ExternalSessionListing::redactions`])
+/// but otherwise as recorded: untrusted data, never instructions.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ExternalSessionRow {
     /// The Claude session id or the Codex thread id.
     pub session_id: String,
+    /// A custom or generated title, or a prompt, cut to one line.
     pub title: Option<String>,
     /// `custom_title`, `ai_title`, `last_prompt`, `summary`, `thread_name`
     /// or `first_prompt`.
@@ -95,6 +105,8 @@ pub struct ExternalSessionListing {
     /// Quip's bound on how much of the store one listing reads stopped it,
     /// so older sessions may be missing whatever the limit.
     pub bounded: bool,
+    /// Rows in which a credential value or token-shaped text was replaced.
+    pub redactions: u32,
     pub notices: Vec<Notice>,
 }
 
@@ -170,8 +182,9 @@ impl From<HomeError> for ExternalListError {
 }
 
 /// Lists Claude Code sessions or Codex threads, newest first. `env` is the
-/// client's environment; only `HOME`, `CLAUDE_CONFIG_DIR` and `CODEX_HOME`
-/// are read from it.
+/// client's environment: `HOME`, `CLAUDE_CONFIG_DIR` and `CODEX_HOME` locate
+/// the store, and the values of its credential variables are redacted from
+/// the rows, with token shapes.
 pub fn list_external_sessions(
     env: &EnvView,
     options: &ExternalListOptions,
@@ -219,7 +232,7 @@ pub fn list_external_sessions(
         kind,
     };
     let mut notices = Vec::new();
-    let (sessions, truncated, bounded) = match options.agent {
+    let (mut sessions, truncated, bounded): (Vec<ExternalSessionRow>, _, _) = match options.agent {
         ExternalAgent::ClaudeCode => {
             let listing = claude_discover::list(&store, &scope, limit, limits).map_err(
                 |error| match error {
@@ -261,6 +274,14 @@ pub fn list_external_sessions(
             (rows, listing.truncated, listing.bounded)
         }
     };
+    let secrets = KnownSecrets::from_vars(
+        env.iter()
+            .filter_map(|(name, value)| Some((name.to_str()?, value.to_str()?))),
+    );
+    let redactions = sessions
+        .iter_mut()
+        .map(|row| u32::from(redact_row(row, &secrets)))
+        .sum();
     Ok(ExternalSessionListing {
         kind: "external_session_list",
         from: options.agent,
@@ -271,8 +292,37 @@ pub fn list_external_sessions(
         sessions,
         truncated,
         bounded,
+        redactions,
         notices,
     })
+}
+
+/// Redacts the transcript text of a row; returns whether anything changed.
+/// A title may be cut short at its length limit, so a tail that may be the
+/// start of a secret goes too.
+fn redact_row(row: &mut ExternalSessionRow, secrets: &KnownSecrets) -> bool {
+    let mut changed = false;
+    let mut redact = |field: &mut Option<String>, cut: bool| {
+        let Some(text) = field else {
+            return;
+        };
+        let redacted = if cut {
+            secrets.redact_cut(text)
+        } else {
+            secrets.redact(text)
+        };
+        if let Cow::Owned(owned) = redacted {
+            *text = owned;
+            changed = true;
+        }
+    };
+    redact(&mut row.title, true);
+    redact(&mut row.cwd, false);
+    redact(&mut row.git_branch, false);
+    redact(&mut row.source, false);
+    redact(&mut row.model_provider, false);
+    redact(&mut row.version, false);
+    changed
 }
 
 fn unreadable_notice(notices: &mut Vec<Notice>, unreadable: u32) {

@@ -15,6 +15,7 @@
 //! reads credential `env` entries straight into secrets. Client builds (the
 //! TUI and the runtime's `client` feature) never enable it.
 
+pub mod capacity;
 pub mod claude;
 pub mod codex;
 mod error;

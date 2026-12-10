@@ -50,8 +50,9 @@ pub enum ImageTier {
     AnthropicHighRes,
     /// Other Claude models: fit 1568 px and 1,568 tokens.
     AnthropicStandard,
-    /// OpenAI Responses models.
-    #[serde(rename = "openai")]
+    /// OpenAI Responses models. Interchange's first copy of this enum spelled
+    /// it `open_ai`, which is still read.
+    #[serde(rename = "openai", alias = "open_ai")]
     OpenAi,
 }
 

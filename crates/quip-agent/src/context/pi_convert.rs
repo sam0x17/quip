@@ -564,7 +564,8 @@ impl EntryConverter<'_> {
 
     fn custom(&self, raw: &Value) -> Result<NodePayload, ContentError> {
         Ok(NodePayload::CustomMessage {
-            kind: required(raw, "customType")?.into(),
+            // Pi never writes Quip's import notices; its kind is renamed.
+            kind: quip_types::foreign_custom_kind(required(raw, "customType")?.into()),
             content: self.content.blocks(&raw["content"], Role::User, true)?,
             display: raw["display"].as_bool().unwrap_or(false),
         })

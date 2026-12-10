@@ -3,6 +3,7 @@
 //! Only these fields are deserialized from a line; everything else, including
 //! the account identifiers on `session-owner` lines, is skipped unread.
 
+use super::is_harness_text;
 use crate::{
     one_line,
     scan::{ScanLimits, ScanStats, scan_file},
@@ -12,14 +13,6 @@ use std::{io, path::Path};
 
 /// Titles and prompts are kept to this many characters.
 pub const MAX_TITLE_CHARS: usize = 512;
-
-/// Prompts that start with these are Claude Code harness text, not a request.
-const HARNESS_PREFIXES: [&str; 4] = [
-    "<command-name>",
-    "<command-message>",
-    "<local-command-stdout>",
-    "<system-reminder>",
-];
 
 /// Where a title came from, in Claude Code's picker order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
@@ -194,11 +187,7 @@ fn prompt_text(message: Message) -> Option<String> {
         })?,
         _ => return None,
     };
-    let trimmed = text.trim_start();
-    if HARNESS_PREFIXES
-        .iter()
-        .any(|prefix| trimmed.starts_with(prefix))
-    {
+    if is_harness_text(&text) {
         return None;
     }
     Some(one_line(&text, MAX_TITLE_CHARS)).filter(|text| !text.is_empty())

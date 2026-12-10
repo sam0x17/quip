@@ -5,7 +5,9 @@
 //! preparation future cancels its in-flight summary future and creates no result.
 
 use crate::context::{
-    ContextEstimator, NativeProjection, SystemState, compaction_message, user_shell_message,
+    ContextEstimator, NativeProjection, SystemState, compaction_message,
+    notices::{neutralize_notice_lines, split_import_notices, with_import_notices_and_end},
+    user_shell_message,
 };
 use quip_store::BlobStore;
 use quip_types::{
@@ -482,6 +484,8 @@ pub struct CompactionPlan<'a> {
     estimator: &'a dyn ContextEstimator,
     messages: &'a [Message],
     previous_summary: &'a str,
+    import_notices: Vec<String>,
+    import_end: bool,
     system_checkpoint: SystemPatch,
     blob_store: Option<&'a BlobStore>,
     instructions: Option<&'a str>,
@@ -493,6 +497,16 @@ impl<'a> CompactionPlan<'a> {
     }
     pub fn previous_summary(&self) -> &'a str {
         self.previous_summary
+    }
+    /// Import start notices the checkpoint covers; the prepared summary
+    /// starts with them verbatim.
+    pub fn import_notices(&self) -> &[String] {
+        &self.import_notices
+    }
+    /// The checkpoint also covers the import end notice, which the prepared
+    /// summary ends with.
+    pub fn import_end(&self) -> bool {
+        self.import_end
     }
     /// Deferred bodies are verified only when their source is reached. Retained
     /// messages and later chunks are not opened while constructing the plan.
@@ -544,15 +558,18 @@ pub fn estimate_messages_for_context(messages: &[Message], replay_thinking: bool
     TokenEstimate::new(
         messages
             .iter()
-            .map(|message| {
-                let bytes = Fragments::messages(std::slice::from_ref(message))
-                    .with_replay_thinking(replay_thinking)
-                    .map(|piece| piece.byte_length())
-                    .fold(0_u64, u64::saturating_add);
-                byte_tokens(bytes)
-            })
+            .map(|message| byte_tokens(message_bytes(message, replay_thinking)))
             .fold(0_u64, u64::saturating_add),
     )
+}
+
+/// The bytes of one message as the estimate renders it, which every token
+/// counter in [`crate::context::counters`] starts from.
+pub fn message_bytes(message: &Message, replay_thinking: bool) -> u64 {
+    Fragments::messages(std::slice::from_ref(message))
+        .with_replay_thinking(replay_thinking)
+        .map(|piece| piece.byte_length())
+        .fold(0_u64, u64::saturating_add)
 }
 
 fn summary_fixed_tokens() -> u64 {
@@ -632,10 +649,27 @@ pub fn plan_compaction<'a>(
     if count == 0 {
         return Ok(None);
     }
+    // Start notices the checkpoint may have to keep are charged up front.
+    let all_notices: Vec<&str> = projection
+        .import_notices
+        .iter()
+        .map(|notice| notice.text.as_str())
+        .collect();
+    let notice_tokens = if all_notices.is_empty() {
+        0
+    } else {
+        estimate_text(&with_import_notices_and_end(
+            &all_notices,
+            "",
+            !projection.import_ends.is_empty(),
+        ))
+        .tokens
+    };
     let available = policy
         .trigger_tokens()
         .checked_sub(fixed.total())
         .and_then(|value| value.checked_sub(estimator.message_tokens(&compaction_message(""))))
+        .and_then(|value| value.checked_sub(notice_tokens))
         .ok_or(CompactionError::FixedContextTooLarge)?;
     let summary_room = policy
         .context_window
@@ -650,7 +684,9 @@ pub fn plan_compaction<'a>(
     if summary_limit == 0 {
         return Err(CompactionError::FixedContextTooLarge);
     }
-    let prior = projection.checkpoint_summary.as_deref().unwrap_or("");
+    // The summarizer sees the earlier summary without its kept notices,
+    // which the new checkpoint carries verbatim instead.
+    let prior = split_import_notices(projection.checkpoint_summary.as_deref().unwrap_or("")).body;
     // A previous summary can be larger than this profile's output limit and
     // still fit as request input. When it cannot fit, or has no later messages,
     // stream its already projected checkpoint message through bounded chunks.
@@ -722,6 +758,17 @@ pub fn plan_compaction<'a>(
             return Ok(None);
         }
     }
+    let import_notices: Vec<String> = projection
+        .import_notices
+        .iter()
+        .filter(|notice| notice.message_index.is_none_or(|index| index < keep))
+        .map(|notice| notice.text.clone())
+        .collect();
+    let import_end = !import_notices.is_empty()
+        && projection
+            .import_ends
+            .iter()
+            .any(|end| end.is_none_or(|index| index < keep));
     Ok(Some(CompactionPlan {
         source_revision,
         first_kept: ids.get(keep).copied(),
@@ -733,6 +780,8 @@ pub fn plan_compaction<'a>(
         estimator,
         messages: &projection.messages[start..keep],
         previous_summary,
+        import_notices,
+        import_end,
         system_checkpoint: projection.system.checkpoint(),
         blob_store: None,
         instructions: None,
@@ -864,9 +913,14 @@ pub async fn prepare_checkpoint_with_progress<P: SummaryProvider>(
         progress,
     )
     .await?;
-    let checkpoint_tokens = plan
-        .estimator
-        .message_tokens(&compaction_message(&result.text));
+    // The model's text cannot pose as a kept notice: a line that starts like
+    // one is escaped before the real notices are put on top.
+    let summary = with_import_notices_and_end(
+        &plan.import_notices,
+        &neutralize_notice_lines(&result.text),
+        plan.import_end,
+    );
+    let checkpoint_tokens = plan.estimator.message_tokens(&compaction_message(&summary));
     let checkpoint_limit = plan
         .policy
         .trigger_tokens()
@@ -882,7 +936,7 @@ pub async fn prepare_checkpoint_with_progress<P: SummaryProvider>(
     Ok(PreparedCheckpoint {
         source_revision: plan.source_revision,
         first_kept: plan.first_kept,
-        summary: result.text,
+        summary,
         system_checkpoint: plan.system_checkpoint,
         estimated_tokens_before: plan.estimated_tokens_before,
         summarized_bytes: result.progress.summarized_bytes,

@@ -6,7 +6,8 @@ use quip_external_session::{
         archived_root,
         discover::{self, CodexTitleSource},
         filename::{date_dir, parse_rollout_file_name, rollout_file_name},
-        index, is_injected, request_text, session_index_path, sessions_root, summary,
+        index, is_contextual_fragment, is_injected, request_text, session_index_path,
+        sessions_root, summary,
     },
 };
 use serde_json::json;
@@ -104,6 +105,38 @@ fn rollout_file_names_parse_and_render() {
 }
 
 #[test]
+fn contextual_fragments_match_as_codex_matches_them() {
+    // Markers match without regard to ASCII case; both ends are needed.
+    assert!(is_contextual_fragment(
+        "  <SUBAGENT_NOTIFICATION>{}</Subagent_Notification>\n"
+    ));
+    assert!(!is_contextual_fragment("<subagent_notification> started"));
+    // Internal context needs a lowercase source name.
+    assert!(is_contextual_fragment(
+        "<codex_internal_context source=\"memory_2\">\nx\n</codex_internal_context>"
+    ));
+    assert!(!is_contextual_fragment(
+        "<codex_internal_context source=\"Memory\">x</codex_internal_context>"
+    ));
+    assert!(!is_contextual_fragment(
+        "<codex_internal_context source=\"\">x</codex_internal_context>"
+    ));
+    // External context closes with its own key.
+    assert!(is_contextual_fragment("<external_ci>x</external_ci>"));
+    assert!(!is_contextual_fragment("<external_ci>x</external_cd>"));
+    // A hook prompt needs a run id.
+    assert!(is_contextual_fragment(
+        "<hook_prompt hook_run_id=\"r1\">x</hook_prompt>"
+    ));
+    assert!(!is_contextual_fragment(
+        "<hook_prompt hook_run_id=\" \">x</hook_prompt>"
+    ));
+    assert!(!is_contextual_fragment(
+        "Warning: apply_patch was requested via exec_command."
+    ));
+}
+
+#[test]
 fn injected_context_is_not_a_prompt() {
     assert!(is_injected("<environment_context>\n<cwd>/w</cwd>"));
     assert!(is_injected("  # AGENTS.md instructions for /w"));
@@ -111,6 +144,9 @@ fn injected_context_is_not_a_prompt() {
         "<codex_internal_context source=\"goal\">continue"
     ));
     assert!(!is_injected("Please fix the build"));
+    assert!(is_injected(
+        "<user_shell_command>\n<command>ls</command>\n</user_shell_command>"
+    ));
     assert_eq!(request_text("ctx\n## My request:\nDo it"), "Do it");
     assert_eq!(request_text("Do it"), "Do it");
 }

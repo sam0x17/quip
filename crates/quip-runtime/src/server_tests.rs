@@ -76,6 +76,10 @@ async fn disconnected_client_does_not_release_an_accepted_journal_jobs_admission
             blobs: Arc::new(BlobStore::open(guard.paths.state.join("blobs")).unwrap()),
             ephemeral: EphemeralChats::default(),
             permits: Arc::new(tokio::sync::Semaphore::new(1)),
+            foreign: crate::interchange::ForeignServices::new(
+                crate::interchange::ImportTarget::fallback(),
+                None,
+            ),
         },
     };
     let (mut client, server) = UnixStream::pair().unwrap();
@@ -146,6 +150,10 @@ async fn queued_turn_holds_admission_until_control_dispatch_or_rejection() {
             blobs: Arc::new(BlobStore::open(guard.paths.state.join("blobs")).unwrap()),
             ephemeral: EphemeralChats::default(),
             permits: Arc::new(tokio::sync::Semaphore::new(1)),
+            foreign: crate::interchange::ForeignServices::new(
+                crate::interchange::ImportTarget::fallback(),
+                None,
+            ),
         },
     };
     let (mut client, server) = UnixStream::pair().unwrap();

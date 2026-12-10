@@ -377,6 +377,62 @@ fn entry(slug: &str, context: Option<u64>, max: Option<u64>) -> CatalogEntry {
 }
 
 #[test]
+fn codex_export_capacity_matches_the_worked_budget() {
+    use quip_external_config::capacity::{CODEX_MAX_ITEMS_CAP, CapacityTarget, target_capacity};
+    use quip_types::{CapacitySource, FitPolicy, TokenCounter};
+
+    let model = CatalogEntry {
+        effective_context_window_percent: Some(95),
+        ..entry("m", Some(272_000), None)
+    };
+    let config = WindowConfig::default();
+    let base = window(Some(&model), &config);
+    let capacity = target_capacity(CapacityTarget::Codex {
+        window: &base,
+        config: &config,
+        max_items: None,
+    });
+    assert_eq!(
+        (
+            capacity.limit_tokens,
+            capacity.overhead_tokens,
+            capacity.first_turn_tokens,
+            capacity.item_cap,
+            capacity.image_tier,
+        ),
+        (244_800, 16_000, 16_000, Some(4_000), None)
+    );
+    assert_eq!(capacity.counter, TokenCounter::OpenAiEstimate);
+    assert_eq!(capacity.source, CapacitySource::Catalog);
+    assert_eq!(FitPolicy::default().budget(&capacity), Ok(106_400));
+
+    let capped = target_capacity(CapacityTarget::Codex {
+        window: &base,
+        config: &config,
+        max_items: Some(50_000),
+    });
+    assert_eq!(capped.item_cap, Some(CODEX_MAX_ITEMS_CAP));
+
+    let configured = WindowConfig {
+        model_context_window: Some(200_000),
+        ..WindowConfig::default()
+    };
+    let sized = target_capacity(CapacityTarget::Codex {
+        window: &window(Some(&model), &configured),
+        config: &configured,
+        max_items: None,
+    });
+    assert_eq!(sized.source, CapacitySource::Setting);
+    let assumed_config = WindowConfig::default();
+    let assumed = target_capacity(CapacityTarget::Codex {
+        window: &window(None, &assumed_config),
+        config: &assumed_config,
+        max_items: None,
+    });
+    assert_eq!(assumed.source, CapacitySource::Table);
+}
+
+#[test]
 fn the_window_formula_matches_codex() {
     let model = entry("m", Some(272_000), Some(272_000));
     let base = window(Some(&model), &WindowConfig::default());

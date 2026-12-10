@@ -6,6 +6,7 @@
 
 use super::{is_injected, request_text};
 use crate::{
+    de::lenient,
     one_line,
     scan::{ScanLimits, ScanStats, TAIL_BYTES, read_first_line, scan_file},
 };
@@ -103,9 +104,9 @@ struct Payload {
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-struct Git {
+pub(super) struct Git {
     #[serde(deserialize_with = "lenient")]
-    branch: Option<String>,
+    pub(super) branch: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -135,37 +136,18 @@ struct Part {
 /// `SessionSource`: a string, or an object keyed by the variant.
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum Source {
+pub(super) enum Source {
     Name(String),
     Tagged(std::collections::BTreeMap<String, serde::de::IgnoredAny>),
 }
 
 impl Source {
-    fn name(self) -> Option<String> {
+    pub(super) fn name(self) -> Option<String> {
         match self {
             Self::Name(name) => Some(name),
             Self::Tagged(map) => map.into_keys().next(),
         }
     }
-}
-
-/// Deserializes `T`, or `None` when the value has another shape, so one odd
-/// field never hides the rest of a line.
-fn lenient<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Lenient<T> {
-        Value(T),
-        Other(serde::de::IgnoredAny),
-    }
-    Ok(match Lenient::<T>::deserialize(deserializer)? {
-        Lenient::Value(value) => Some(value),
-        Lenient::Other(_) => None,
-    })
 }
 
 /// Summarizes head lines (in order) then tail lines (in order).

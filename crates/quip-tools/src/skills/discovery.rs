@@ -10,9 +10,10 @@ use std::{
     sync::atomic::AtomicBool,
 };
 
-/// Extra paths take precedence, then Codex, Claude, and installed Claude plugins.
-/// Duplicate names and aliases keep their first entry. Results are deterministic
-/// for a stable directory tree and settings snapshot.
+/// Extra paths take precedence, then Codex, Claude, installed Claude plugins,
+/// and last the skills shipped with Quip. Duplicate names and aliases keep
+/// their first entry. Results are deterministic for a stable directory tree
+/// and settings snapshot.
 pub fn discover(
     paths: &SkillPaths,
     settings: &SkillSettings,
@@ -106,6 +107,16 @@ pub fn discover_with_cancellation(
             Err(SkillError::Cancelled) => return Err(SkillError::Cancelled),
             Err(error) => walker.warn(&paths.claude.join("plugins"), error.to_string()),
         }
+    }
+    if settings.builtin
+        && let Some(root) = &paths.builtin
+    {
+        if !root.is_absolute() {
+            return Err(SkillError::Configuration(
+                "the built-in skill root must be absolute",
+            ));
+        }
+        roots.push((root.clone(), SkillSource::Builtin, None));
     }
     if roots.len() > limits.max_roots {
         return Err(SkillError::Configuration("too many total skill roots"));
@@ -319,10 +330,13 @@ impl Walker<'_> {
             return Ok(());
         }
         if self.names.contains_key(&metadata.name) {
-            self.warn(
-                origin,
-                "duplicate skill name; the earlier source takes precedence",
-            );
+            // Shadowing a built-in skill is the intended way to replace it.
+            if *source != SkillSource::Builtin {
+                self.warn(
+                    origin,
+                    "duplicate skill name; the earlier source takes precedence",
+                );
+            }
             return Ok(());
         }
         let descriptor = SkillDescriptor {

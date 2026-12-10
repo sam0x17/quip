@@ -2,6 +2,10 @@ use super::{
     BRANCH_PREFIX, BRANCH_SUFFIX, IssueKind, MessageGroup, ProjectionError, ProjectionIssue,
     SystemState, compaction_message,
     groups::{MessageShape, group_messages},
+    notices::{
+        IMPORT_BOUNDARY_KIND, IMPORT_END_NOTICE, ImportNotice, is_import_start_notice,
+        split_import_notices,
+    },
     system::SystemAccumulator,
     user_shell_message,
 };
@@ -27,6 +31,14 @@ pub struct NativeProjection {
     /// An empty list means this context's semantics are supported, not that a run
     /// has permissions, an environment binding, or sufficient model capacity.
     pub issues: Vec<ProjectionIssue>,
+    /// Import start notices in this context, which a checkpoint covering them
+    /// must keep (the compaction keep rule).
+    #[serde(default)]
+    pub import_notices: Vec<ImportNotice>,
+    /// Import end notices in this context: the projected message that
+    /// carries each, or `None` when the checkpoint summary keeps it.
+    #[serde(default)]
+    pub import_ends: Vec<Option<usize>>,
 }
 
 impl NativeProjection {
@@ -90,6 +102,8 @@ impl ProjectionBuilder {
             system: SystemState::default(),
             tool_groups: Vec::new(),
             issues: Vec::new(),
+            import_notices: Vec::new(),
+            import_ends: Vec::new(),
         };
         let mut system = SystemAccumulator::default();
         for (index, node) in self.nodes.iter().enumerate() {
@@ -135,6 +149,16 @@ impl ProjectionBuilder {
                     ..
                 } if index == 0 => {
                     result.checkpoint_summary = Some(summary.clone());
+                    let kept = split_import_notices(summary);
+                    result
+                        .import_notices
+                        .extend(kept.starts.into_iter().map(|text| ImportNotice {
+                            message_index: None,
+                            text: text.to_owned(),
+                        }));
+                    if kept.end {
+                        result.import_ends.push(None);
+                    }
                     system = SystemAccumulator::default();
                     system.apply(system_checkpoint);
                     if summary.trim().is_empty() {
@@ -189,6 +213,19 @@ impl ProjectionBuilder {
             }
             if let Some(message) = &message {
                 validate_native_message(message, node.id, &mut result.issues);
+                if let NodePayload::CustomMessage { kind, .. } = &node.payload
+                    && kind == IMPORT_BOUNDARY_KIND
+                    && let [ContentBlock::Text { text }] = message.content.as_slice()
+                {
+                    if is_import_start_notice(text) {
+                        result.import_notices.push(ImportNotice {
+                            message_index: Some(result.messages.len()),
+                            text: text.clone(),
+                        });
+                    } else if text == IMPORT_END_NOTICE {
+                        result.import_ends.push(Some(result.messages.len()));
+                    }
+                }
             }
             let message_count = usize::from(message.is_some());
             result.messages.extend(message);

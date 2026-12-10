@@ -97,3 +97,41 @@ pub fn date_dir(local: &LocalDateTime) -> PathBuf {
         .join(format!("{:02}", local.month))
         .join(format!("{:02}", local.day))
 }
+
+/// Of the files one thread has (a `_<rollout id>` rewrite adds another), the
+/// one an import reads: the newest by name time, then a rewrite over the
+/// original, then the larger rollout id. Returns its index in `names`.
+pub fn newest_rewrite(names: &[RolloutName]) -> Option<usize> {
+    names
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| {
+            (a.local, a.rollout_id.is_some(), &a.rollout_id).cmp(&(
+                b.local,
+                b.rollout_id.is_some(),
+                &b.rollout_id,
+            ))
+        })
+        .map(|(index, _)| index)
+}
+
+#[cfg(test)]
+mod rewrite_tests {
+    use super::*;
+
+    #[test]
+    fn the_newest_rewrite_is_chosen() {
+        let thread = "0199a0b1-7c2d-7e3f-8a4b-5c6d7e8f9a0b";
+        let names: Vec<RolloutName> = [
+            format!("rollout-2026-12-01T10-00-00-{thread}.jsonl"),
+            format!("rollout-2026-12-02T10-00-00-{thread}_ab12.jsonl"),
+            format!("rollout-2026-12-02T10-00-00-{thread}.jsonl.zst"),
+            format!("rollout-2026-11-30T10-00-00-{thread}_ff.jsonl"),
+        ]
+        .iter()
+        .map(|name| parse_rollout_file_name(name).unwrap())
+        .collect();
+        assert_eq!(newest_rewrite(&names), Some(1));
+        assert_eq!(newest_rewrite(&[]), None);
+    }
+}

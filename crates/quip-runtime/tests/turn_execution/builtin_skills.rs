@@ -1,0 +1,112 @@
+//! The skills shipped with Quip: written when the daemon starts and offered
+//! to the model after every other skill root.
+
+use super::*;
+use std::os::unix::fs::MetadataExt;
+
+const NAME: &str = "conversation-transfer";
+
+fn mode(path: &std::path::Path) -> u32 {
+    fs::symlink_metadata(path).unwrap().mode() & 0o7777
+}
+
+/// The system text of the first request of a turn in a chat whose captured
+/// HOME is empty, so only built-in skills can be offered.
+async fn first_request_system(fixture: &Fixture, builtin: bool) -> String {
+    let (listener, endpoint) = listener().await;
+    let mut config = config(&endpoint);
+    config.skill_settings.builtin = builtin;
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let home = fixture.paths.state.parent().unwrap().join("empty home");
+    fs::create_dir_all(&home).unwrap();
+    let session = fixture
+        .session_with_environment(
+            &mut client,
+            vec![
+                (OsString::from("HOME"), home.into_os_string()),
+                (OsString::from("SHELL"), OsString::from("/bin/sh")),
+            ],
+        )
+        .await;
+    let receipt = command(
+        ask(
+            &mut client,
+            ClientAction::StartTurn(Box::new(prompt(&session, 0))),
+        )
+        .await,
+    );
+    let run = receipt_run(&receipt);
+    let (mut stream, body) = request(&listener).await;
+    reply(
+        &mut stream,
+        &(delta(json!({"content": "Done."}), json!("stop")) + "data: [DONE]\n\n"),
+    )
+    .await;
+    finished_run(&mut client, run.id).await;
+    daemon.stop().await;
+    body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "system")
+        .map(|message| message["content"].as_str().unwrap_or_default().to_owned())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn config(endpoint: &str) -> ExecutionConfig {
+    ExecutionConfig::qwen(
+        endpoint,
+        "fixture-qwen",
+        std::env::current_exe().unwrap(),
+        65_536,
+        4096,
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn the_daemon_writes_the_built_in_skill_at_start_and_offers_it() {
+    let fixture = Fixture::new();
+    let system = first_request_system(&fixture, true).await;
+    let root = quip_tools::skills::builtin_root(&fixture.paths.state);
+    let file = root.join(NAME).join("SKILL.md");
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        quip_tools::skills::BUILTIN_SKILLS[0].markdown
+    );
+    assert_eq!(mode(&file), 0o644);
+    for directory in [
+        fixture.paths.state.join("skills"),
+        fixture.paths.state.join("skills/builtin"),
+        root.clone(),
+        root.join(NAME),
+    ] {
+        assert_eq!(mode(&directory), 0o700, "{}", directory.display());
+    }
+    assert!(
+        system.contains("\"name\":\"conversation-transfer\""),
+        "{system}"
+    );
+    assert!(system.contains("\"kind\":\"builtin\""), "{system}");
+    assert!(
+        !system.contains("Quip does the parsing, sizing and writing"),
+        "only the metadata is offered until the skill is loaded"
+    );
+
+    // A restart with the same bytes leaves the file alone.
+    let inode = fs::metadata(&file).unwrap().ino();
+    let (daemon, _client) = fixture
+        .start_config(Some(config("http://127.0.0.1:1/v1/chat/completions")))
+        .await;
+    daemon.stop().await;
+    assert_eq!(fs::metadata(&file).unwrap().ino(), inode);
+}
+
+#[tokio::test]
+async fn turning_the_built_in_skills_off_neither_writes_nor_offers_them() {
+    let fixture = Fixture::new();
+    let system = first_request_system(&fixture, false).await;
+    assert!(!fixture.paths.state.join("skills").exists());
+    assert!(!system.contains(NAME), "{system}");
+}

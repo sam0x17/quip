@@ -68,6 +68,13 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --no-deps --all-features --locked
+      - name: Session file writes on a full file system
+        if: runner.os == 'Linux'
+        run: |
+          sudo mkdir -p /mnt/quip-tiny
+          sudo mount -t tmpfs -o size=64k,mode=1777 tmpfs /mnt/quip-tiny
+          QUIP_TEST_TINY_FS=/mnt/quip-tiny cargo test -p quip-external-session --lib --locked \
+            fs::tests::a_full_file_system_reports_the_error_and_leaves_nothing_behind
       - name: Runtime client-only check
         run: cargo check -p quip-runtime --no-default-features --features client --all-targets --locked
       - name: Tools SDK-only check

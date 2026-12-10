@@ -40,12 +40,7 @@ impl Store {
         let status = if checkpoint_at_head {
             CompactionStatus::AlreadyCompacted
         } else if let Some(payload) = prepared {
-            if !matches!(&payload, NodePayload::Compaction { summary, .. } if !summary.trim().is_empty())
-            {
-                return Err(StoreError::Invalid(
-                    "expected a nonempty compaction checkpoint".into(),
-                ));
-            }
+            validate_checkpoint(&payload)?;
             commands::apply(
                 &tx,
                 &Command::AppendNode {
@@ -75,6 +70,35 @@ impl Store {
         tx.commit()?;
         Ok(status)
     }
+}
+
+/// The checkpoint node a compaction appends. `source_revision` is the
+/// branch's context revision before the checkpoint, and `first_kept` the
+/// oldest node kept verbatim after it. Native compaction and imports both
+/// build their checkpoints here.
+pub fn checkpoint_payload(
+    summary: String,
+    first_kept: Option<NodeId>,
+    source_revision: Revision,
+    system_checkpoint: SystemPatch,
+) -> Result<NodePayload> {
+    let payload = NodePayload::Compaction {
+        summary,
+        first_kept,
+        source_revision,
+        system_checkpoint,
+    };
+    validate_checkpoint(&payload)?;
+    Ok(payload)
+}
+
+fn validate_checkpoint(payload: &NodePayload) -> Result<()> {
+    if !matches!(payload, NodePayload::Compaction { summary, .. } if !summary.trim().is_empty()) {
+        return Err(StoreError::Invalid(
+            "expected a nonempty compaction checkpoint".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_instructions(request: &CompactionRequest) -> Result<()> {

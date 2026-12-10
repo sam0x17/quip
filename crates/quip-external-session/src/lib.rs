@@ -8,12 +8,19 @@
 //! `archived_sessions/` directory when that is a symlink, but never a symlink
 //! below them.
 
+pub mod bundle;
 mod civil;
 pub mod claude;
 pub mod codex;
+mod de;
+pub mod fs;
+pub mod lines;
+pub mod sanitize;
 pub mod scan;
+#[cfg(test)]
+mod test_support;
 
-pub use civil::LocalDateTime;
+pub use civil::{LocalDateTime, format_rfc3339_ms, parse_rfc3339_ms};
 
 use std::path::{Path, PathBuf};
 
