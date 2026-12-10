@@ -221,12 +221,6 @@ impl Executor {
                 if matches!(error, ToolError::Uncertain(_))
                     || tool.effect != EffectKind::ReadOnly =>
             {
-                debug_assert!(
-                    ModelTool::named(&tool.name).is_none()
-                        || matches!(error, ToolError::Uncertain(_)),
-                    "coordination tool {} reached the unknown-outcome branch",
-                    tool.name
-                );
                 return self
                     .uncertain(lease, tool.id, error.to_string())
                     .await

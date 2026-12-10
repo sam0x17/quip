@@ -1244,11 +1244,23 @@ async fn ask_and_wait_with_one_active_run() {
     daemon.stop().await;
 }
 
+/// A child that asks and promises to wait instead of calling agent_wait
+/// waits for the answer instead of completing with its promise, and reports
+/// once the answer arrives. Under concurrent runs the answer can also reach
+/// the child before its turn ends, which is equally correct.
 #[tokio::test]
 async fn child_that_asks_without_waiting_waits_for_the_answer() {
+    for configuration in S6_CONFIGS {
+        child_asks_without_waiting(configuration).await;
+    }
+}
+
+async fn child_asks_without_waiting(configuration: (usize, usize)) {
     let fixture = Fixture::new();
     let (listener, endpoint) = listener().await;
-    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(s6_config(&endpoint, configuration)))
+        .await;
     let parent = fixture.session(&mut client).await;
     let child = spawn_research_child(
         &mut client,
@@ -1256,85 +1268,156 @@ async fn child_that_asks_without_waiting_waits_for_the_answer() {
         "Ask the parent for the fixture value, then report it.",
     )
     .await;
-    let (mut call, body) = request(&listener).await;
-    assert!(
-        body["messages"]
-            .to_string()
-            .contains("you do not need agent_wait")
-    );
-    ask_parent(&mut call, parent.id).await;
-    let (mut call, _) = request(&listener).await;
-    // A common habit: promise to wait instead of calling agent_wait.
-    say(&mut call, "I will wait for the parent's answer.").await;
-
-    let (mut call, body) = request(&listener).await;
-    assert!(!from_child(&body));
-    let waiting = child_at(&mut client, child.id, AgentState::Waiting).await;
-    assert_eq!(waiting.reason.as_deref(), Some("awaiting answer"));
-    assert_eq!(waiting.result, None);
-    let question = inbox(&mut client, parent.id).await.pop().unwrap();
-    answer_child(&mut call, child.id, question.context.unwrap().id).await;
-    let (mut call, _) = request(&listener).await;
-    say(&mut call, "Answered the child.").await;
-
-    // The answer wakes the child, which then reports the real result.
-    let (mut call, body) = request(&listener).await;
-    assert!(from_child(&body));
-    assert_model_mail(&body, ANSWER, AgentMailOrigin::Agent);
-    say(&mut call, RESULT).await;
+    let mut child_turns = Vec::new();
+    let (mut answered, mut parent_done, mut saw_waiting) = (false, false, false);
+    while !(parent_done && child_turns.last() == Some(&"report")) {
+        let (mut stream, body) = request(&listener).await;
+        let text = body["messages"].to_string();
+        if from_child(&body) {
+            if child_turns.is_empty() {
+                assert!(text.contains("you do not need agent_wait"));
+                child_turns.push("ask");
+                ask_parent(&mut stream, parent.id).await;
+            } else if text.contains(ANSWER) {
+                assert_model_mail(&body, ANSWER, AgentMailOrigin::Agent);
+                child_turns.push("report");
+                say(&mut stream, RESULT).await;
+            } else {
+                // A common habit: promise to wait instead of calling agent_wait.
+                child_turns.push("promise");
+                say(&mut stream, "I will wait for the parent's answer.").await;
+            }
+        } else if !answered {
+            assert_model_mail(&body, QUESTION, AgentMailOrigin::Agent);
+            if child_turns.last() == Some(&"promise") {
+                // The promise ended the child's turn without the answer.
+                let waiting = child_at(&mut client, child.id, AgentState::Waiting).await;
+                assert_eq!(waiting.reason.as_deref(), Some("awaiting answer"));
+                assert_eq!(waiting.result, None);
+                saw_waiting = true;
+            }
+            let question = inbox(&mut client, parent.id).await.pop().unwrap();
+            answer_child(&mut stream, child.id, question.context.unwrap().id).await;
+            answered = true;
+        } else {
+            say(&mut stream, "Answered the child.").await;
+            parent_done = true;
+        }
+    }
+    // One active run orders the exchange: the child promises and waits first.
+    if configuration.0 == 1 {
+        assert!(saw_waiting, "{configuration:?}");
+        assert_eq!(child_turns, ["ask", "promise", "report"]);
+    }
     let done = child_at(&mut client, child.id, AgentState::Complete).await;
-    assert_eq!(done.result.unwrap().summary, RESULT);
+    assert_eq!(done.result.unwrap().summary, RESULT, "{configuration:?}");
+    assert_no_unknown_effects(&mut client, &[parent.id, child.id]).await;
     daemon.stop().await;
 }
 
+/// A parent that has read a child's question and then waits on that child
+/// while the child waits for the answer is refused with the call that answers.
+/// Under concurrent runs the parent can register its wait before the child
+/// settles; it is then woken once to answer instead. Both end with the child's
+/// report.
 #[tokio::test]
 async fn parent_wait_on_a_child_awaiting_its_read_question_is_refused_with_text() {
+    for configuration in S6_CONFIGS {
+        parent_wait_after_reading(configuration).await;
+    }
+}
+
+async fn parent_wait_after_reading(configuration: (usize, usize)) {
     let fixture = Fixture::new();
     let (listener, endpoint) = listener().await;
-    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(s6_config(&endpoint, configuration)))
+        .await;
     let parent = fixture.session(&mut client).await;
     let child = spawn_research_child(&mut client, parent.id, "Ask for the fixture value.").await;
-    let (mut call, _) = request(&listener).await;
-    ask_parent(&mut call, parent.id).await;
-    let (mut call, _) = request(&listener).await;
-    say(&mut call, "I will wait for the parent's answer.").await;
-
-    // The parent reads the question, then tries to wait on the child.
-    let (mut call, body) = request(&listener).await;
-    assert_model_mail(&body, QUESTION, AgentMailOrigin::Agent);
-    let run = active_run(&mut client, parent.id).await;
-    wait_for_child(&mut call, child.id, "deadlocked-wait").await;
-    let (mut call, body) = request(&listener).await;
-    let question = inbox(&mut client, parent.id).await.pop().unwrap();
-    let question = question.context.unwrap().id;
-    let short: String = question.to_string().chars().take(8).collect();
-    let refusal = known_refusal(&mut client, run.id).await;
+    let mut child_turns = Vec::new();
+    let mut parent_turns = Vec::new();
+    let mut waiting_run = None;
+    let mut refusal = None;
+    let mut parent_done = false;
+    while !(parent_done && child_turns.last() == Some(&"report")) {
+        let (mut stream, body) = request(&listener).await;
+        let text = body["messages"].to_string();
+        if from_child(&body) {
+            if child_turns.is_empty() {
+                child_turns.push("ask");
+                ask_parent(&mut stream, parent.id).await;
+            } else if text.contains(ANSWER) {
+                child_turns.push("report");
+                say(&mut stream, RESULT).await;
+            } else {
+                child_turns.push("promise");
+                say(&mut stream, "I will wait for the parent's answer.").await;
+            }
+            continue;
+        }
+        let question = inbox(&mut client, parent.id).await.pop().unwrap();
+        let question = question.context.unwrap().id;
+        if parent_turns.is_empty() {
+            // The parent reads the question, then tries to wait on the child.
+            assert_model_mail(&body, QUESTION, AgentMailOrigin::Agent);
+            parent_turns.push("wait");
+            waiting_run = Some(active_run(&mut client, parent.id).await.id);
+            wait_for_child(&mut stream, child.id, "deadlocked-wait").await;
+        } else if parent_turns.contains(&"refused") || parent_turns.contains(&"woken") {
+            // After answering; a registered wait wakes the parent once more
+            // when the child completes.
+            parent_done = parent_turns.contains(&"refused") || text.contains("The awaited child");
+            parent_turns.push("close");
+            say(&mut stream, "Answered the child.").await;
+        } else if text.contains("Not waiting: answer question") {
+            parent_turns.push("refused");
+            refusal = Some(known_refusal(&mut client, waiting_run.unwrap()).await);
+            answer_child(&mut stream, child.id, question).await;
+        } else {
+            assert!(text.contains("is still unanswered"), "{configuration:?}");
+            parent_turns.push("woken");
+            answer_child(&mut stream, child.id, question).await;
+        }
+    }
+    let short: String = inbox(&mut client, parent.id)
+        .await
+        .pop()
+        .unwrap()
+        .context
+        .unwrap()
+        .id
+        .to_string()
+        .chars()
+        .take(8)
+        .collect();
+    match parent_turns.as_slice() {
+        ["wait", "refused", "close"] => {
+            let question = inbox(&mut client, parent.id).await.pop().unwrap();
+            let question = question.context.unwrap().id;
+            assert_eq!(
+                refusal.unwrap(),
+                format!(
+                    "Not waiting: answer question {short} from Agent first. Agent is waiting for your answer, so waiting for it to finish would never end. Reply with agent_send {{\"recipient\": \"{}\", \"kind\": \"answer\", \"reply_to\": \"{question}\", \"body\": \"...\"}}.",
+                    child.id
+                )
+            );
+            assert_eq!(
+                finished_run(&mut client, waiting_run.unwrap()).await.state,
+                RunState::Completed
+            );
+        }
+        ["wait", "woken", "close", "close"] => assert_ne!(configuration.0, 1),
+        other => panic!("{configuration:?}: unexpected parent turns {other:?}"),
+    }
     assert_eq!(
-        refusal,
-        format!(
-            "Not waiting: answer question {short} from Agent first. Agent is waiting for your answer, so waiting for it to finish would never end. Reply with agent_send {{\"recipient\": \"{}\", \"kind\": \"answer\", \"reply_to\": \"{question}\", \"body\": \"...\"}}.",
-            child.id
-        )
+        child_turns,
+        ["ask", "promise", "report"],
+        "{configuration:?}"
     );
-    assert!(
-        body["messages"]
-            .to_string()
-            .contains("Not waiting: answer question")
-    );
-    answer_child(&mut call, child.id, question).await;
-    let (mut call, _) = request(&listener).await;
-    say(&mut call, "Answered the child.").await;
-    assert_eq!(
-        finished_run(&mut client, run.id).await.state,
-        RunState::Completed
-    );
-
-    let (mut call, body) = request(&listener).await;
-    assert!(from_child(&body));
-    assert_model_mail(&body, ANSWER, AgentMailOrigin::Agent);
-    say(&mut call, RESULT).await;
     let done = child_at(&mut client, child.id, AgentState::Complete).await;
-    assert_eq!(done.result.unwrap().summary, RESULT);
+    assert_eq!(done.result.unwrap().summary, RESULT, "{configuration:?}");
+    assert_no_unknown_effects(&mut client, &[parent.id, child.id]).await;
     daemon.stop().await;
 }
 

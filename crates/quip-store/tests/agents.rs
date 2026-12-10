@@ -1985,6 +1985,11 @@ fn child_wait_is_admitted_while_the_question_is_unread() {
     );
 }
 
+/// The claim wakes an asker whose questions can no longer be answered. The
+/// state is set directly: before finished agents answer mail, the scheduler
+/// settles an agent whose question went to its own pending child as awaiting
+/// delegated work, and an agent whose parent is terminal cannot run at all
+/// (see the next test). Finished children that answer make this reachable.
 #[test]
 fn cancelled_recipient_ends_an_implicit_answer_wait() {
     use quip_store::AgentTurnTrigger;
@@ -2911,4 +2916,129 @@ fn an_answer_wait_on_a_question_that_replies_to_earlier_mail_is_admitted() {
             .trigger,
         AgentTurnTrigger::WaitResolved { wait }
     );
+}
+
+/// The reachable way for an asker's question to lose its recipient: the
+/// parent agent it asked fails. The asker cannot run under a terminal parent,
+/// so it is not woken with a lost question; once the parent is reopened, the
+/// question is open again and the asker keeps waiting for it.
+#[test]
+fn an_asker_under_a_failed_parent_keeps_its_question_until_the_parent_reopens() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let middle = fixture.spawn(root);
+    let middle_run = fixture
+        .store
+        .claim_agent_turn(middle.id, "fixture-qwen", 5)
+        .unwrap()
+        .unwrap()
+        .run;
+    let AgentCommandResult::Agent(grandchild) = fixture
+        .operation(
+            AgentActor::Session {
+                id: middle.id,
+                lease: middle_run.lease(),
+            },
+            &child_request(middle.id),
+        )
+        .unwrap()
+        .outcome
+        .result
+    else {
+        panic!("expected agent receipt");
+    };
+    settle_waiting(
+        &mut fixture,
+        middle.id,
+        &middle_run,
+        "awaiting delegated work",
+    );
+    let asker_run = fixture
+        .store
+        .claim_agent_turn(grandchild.id, "fixture-qwen", 6)
+        .unwrap()
+        .unwrap()
+        .run;
+    fixture
+        .operation(
+            AgentActor::Session {
+                id: grandchild.id,
+                lease: asker_run.lease(),
+            },
+            &send(
+                grandchild.id,
+                middle.id,
+                MailKind::Question,
+                None,
+                "Which fixture?",
+            ),
+        )
+        .unwrap();
+    await_answer(&mut fixture, grandchild.id, &asker_run);
+    // The middle agent's next turn fails.
+    let failed_run = fixture
+        .store
+        .claim_agent_turn(middle.id, "fixture-qwen", 7)
+        .unwrap()
+        .unwrap()
+        .run;
+    run_state(&mut fixture, failed_run.lease(), RunState::Interrupted);
+    let running = fixture.store.get_agent(middle.id).unwrap();
+    fixture
+        .operation(
+            AgentActor::Controller,
+            &change(&running, AgentState::Failed),
+        )
+        .unwrap();
+    fixture.store.settle_agent_turn(failed_run.id).unwrap();
+
+    assert!(!fixture.store.agent_awaits_answer(grandchild.id).unwrap());
+    assert!(
+        fixture
+            .store
+            .claim_agent_turn(grandchild.id, "fixture-qwen", 8)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        fixture
+            .store
+            .get_agent(grandchild.id)
+            .unwrap()
+            .reason
+            .as_deref(),
+        Some("awaiting answer")
+    );
+
+    // Once the failed run is resolved (here directly; resuming or settling a
+    // failed child's run is later work), the root reopens the middle agent.
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::SetRunState {
+                lease: fixture.store.get_run(failed_run.id).unwrap().lease(),
+                state: RunState::Cancelled,
+                reason: None,
+            }),
+            9,
+        )
+        .unwrap();
+    fixture
+        .operation(
+            AgentActor::User,
+            &send(
+                root,
+                middle.id,
+                MailKind::Redirect,
+                None,
+                "Try again and answer your child.",
+            ),
+        )
+        .unwrap();
+    assert_eq!(
+        fixture.store.get_agent(middle.id).unwrap().state,
+        AgentState::Pending
+    );
+    assert!(fixture.store.agent_awaits_answer(grandchild.id).unwrap());
+    assert!(!candidates(&fixture).contains(&grandchild.id));
 }

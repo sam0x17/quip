@@ -56,6 +56,13 @@ impl Coordination {
         })
     }
 
+    /// Hold the lock that serializes spawns, so a test can stop a spawn
+    /// while it waits.
+    #[cfg(test)]
+    pub(super) async fn hold_spawn_lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.spawn_lock.lock().await
+    }
+
     pub(super) fn settings(&self) -> AgentSettings {
         let Some(store) = &self.saved_settings else {
             return self.initial_settings;
