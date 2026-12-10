@@ -239,6 +239,8 @@ struct PreparedExecution {
 
 pub(crate) struct Supervisor {
     resource_config_dir: PathBuf,
+    /// The settings and state directories a restricted agent may not write.
+    quip_paths: quip_agent::executor::QuipPaths,
     config: ExecutionConfig,
     journal: JournalHandle,
     environments: EnvironmentStore,
@@ -292,6 +294,11 @@ impl Supervisor {
         settings.start_with(config.agents);
         Ok(Self {
             resource_config_dir: paths.config.clone(),
+            quip_paths: quip_agent::executor::QuipPaths {
+                config: paths.config.clone(),
+                state: paths.state.clone(),
+                worktrees: agents::workspace::worktrees(&paths.state),
+            },
             environments: EnvironmentStore::open(&paths.state)?,
             tools: tools.clone(),
             coordination: Arc::new(agents::Coordination::new(
@@ -944,6 +951,7 @@ impl Supervisor {
             permissions: Some(permissions),
             research_workspace,
             permission_ceiling: Some(Arc::new(move || coordination.ceiling())),
+            quip_paths: Some(self.quip_paths.clone()),
             coordinated,
             browser: self
                 .browsers

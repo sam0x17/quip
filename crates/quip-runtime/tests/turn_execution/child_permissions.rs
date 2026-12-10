@@ -31,7 +31,7 @@ const NO_FILES: AgentPermissions = AgentPermissions {
 
 /// The task a child's request was delegated, from its system prompt, or
 /// `None` for a root chat's request.
-fn delegated(request: &Value) -> Option<String> {
+pub(super) fn delegated(request: &Value) -> Option<String> {
     let system = request["messages"][0]["content"].as_str()?;
     let (_, task) = system.split_once("Delegated task (JSON string): ")?;
     serde_json::Deserializer::from_str(task)
@@ -41,7 +41,7 @@ fn delegated(request: &Value) -> Option<String> {
 }
 
 /// The text of the last tool result a request carries.
-fn last_result(request: &Value) -> String {
+pub(super) fn last_result(request: &Value) -> String {
     let result = request["messages"]
         .as_array()
         .unwrap()
@@ -83,7 +83,7 @@ fn shell(request: &Value) -> bool {
     advertised(request, "bash")
 }
 
-async fn user_spawn(
+pub(super) async fn user_spawn(
     client: &mut Client,
     parent: SessionId,
     objective: &str,
@@ -113,7 +113,7 @@ async fn user_spawn(
 }
 
 /// A parent's children, oldest first.
-async fn children(client: &mut Client, parent: SessionId) -> Vec<AgentRecord> {
+pub(super) async fn children(client: &mut Client, parent: SessionId) -> Vec<AgentRecord> {
     let ServerResult::Agents(children) = ask(
         client,
         ClientAction::ListAgents {

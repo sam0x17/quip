@@ -1,7 +1,7 @@
 //! Daemon admission and control for coordinated local agents.
 
 mod schedule;
-mod workspace;
+pub(super) mod workspace;
 
 use super::*;
 use quip_agent::executor::{

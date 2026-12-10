@@ -449,6 +449,7 @@ impl Fixture {
             permissions: None,
             research_workspace: false,
             permission_ceiling: None,
+            quip_paths: None,
             coordinated: None,
         };
         Self {

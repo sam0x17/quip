@@ -9,7 +9,7 @@
 
 use super::browser::{is_browser_tool, is_extension_tool, is_mcp_tool};
 use super::coordinated::ModelTool;
-use super::{Ceiling, Executor, ToolResult, settings_unreadable};
+use super::{Ceiling, Executor, QUIP_PATHS_REFUSAL, ToolResult, settings_unreadable};
 use quip_types::{AgentCapability, AgentPermissions};
 use serde_json::{Value, json};
 
@@ -217,7 +217,9 @@ impl Executor {
     /// The most deliberate restriction that excludes what the call needs
     /// names the refusal (see [`Cause`]). The settings are consulted last,
     /// so while they cannot be read, only a call that nothing else refuses
-    /// and that needs a permission is held.
+    /// and that needs a permission is held. Under permissions narrower than
+    /// full access, a `write` or `edit` of Quip's settings or state is
+    /// refused last, without naming a permission (see [`super::QuipPaths`]).
     pub(super) fn dispatch_check(&self, name: &str, arguments: &Value) -> Dispatch {
         let ceiling = self.permission_ceiling.as_ref().map(|current| current());
         if self.permissions.is_none() && !self.research_workspace && ceiling.is_none() {
@@ -271,6 +273,16 @@ impl Executor {
         match (ceiling, needs.first()) {
             (Some(Ceiling::Held { keys }), Some(&capability)) => {
                 Dispatch::Hold { capability, keys }
+            }
+            _ if self.writes_quip_paths(
+                name,
+                arguments,
+                self.cap()
+                    .unwrap_or(AgentPermissions::FULL)
+                    .intersect(settings.unwrap_or(AgentPermissions::FULL)),
+            ) =>
+            {
+                Dispatch::Refuse(not_started(QUIP_PATHS_REFUSAL.into(), Value::Null))
             }
             _ => Dispatch::Run,
         }

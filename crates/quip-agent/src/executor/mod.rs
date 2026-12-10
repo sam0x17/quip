@@ -10,6 +10,7 @@ mod model;
 mod notice;
 mod output;
 mod preview;
+mod quip_paths;
 mod refusal;
 mod skills;
 mod tools;
@@ -33,6 +34,7 @@ pub use preview::{
     MAX_PREVIEW_TOOLS, PREVIEW_ARGUMENT_BYTES, PREVIEW_TEXT_BYTES, PREVIEW_THINKING_BYTES,
     TurnObserver,
 };
+pub use quip_paths::{QUIP_PATHS_REFUSAL, QuipPaths};
 pub use refusal::{Cause, permission_refusal, permission_refusal_with};
 use tools::pending_calls;
 
@@ -188,6 +190,11 @@ pub struct Executor {
     /// immediately before each tool dispatch. While it is held, the turn
     /// waits without an inference slot until it is ready again.
     pub permission_ceiling: Option<Arc<dyn Fn() -> Ceiling + Send + Sync>>,
+    /// Quip's settings and state directories, which `write` and `edit`
+    /// refuse to change while the effective permissions are narrower than
+    /// full access, except the sub-agents' worktrees in the state. `None`
+    /// refuses nothing.
+    pub quip_paths: Option<QuipPaths>,
     pub coordinated: Option<Arc<dyn CoordinatedTools>>,
 }
 
