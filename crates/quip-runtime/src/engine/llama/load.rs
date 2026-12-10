@@ -92,12 +92,12 @@ pub(super) const LOAD_TIMING: LoadTiming = LoadTiming {
 
 /// GPU memory kept free beside the worker: llama.cpp's fit target, which
 /// left 1,100-1,122 MiB free after full loads on the RTX 4090.
-const RESERVE_MIB: u64 = 1_024;
+pub(super) const RESERVE_MIB: u64 = 1_024;
 /// The CUDA context and compute buffers, added to the weights and projector
 /// when no full load of the preset and context is recorded and the build has
 /// no planning estimate. The KV cache is not counted, so this only catches
 /// clear shortfalls; the load decides the rest.
-const FALLBACK_OVERHEAD_MIB: u64 = 512;
+pub(super) const FALLBACK_OVERHEAD_MIB: u64 = 512;
 const MIB: u64 = 1 << 20;
 
 /// The time source of the GPU wait.

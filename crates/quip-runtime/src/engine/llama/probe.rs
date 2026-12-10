@@ -21,15 +21,17 @@
 //! router's memory figures, and sends recall prompts with `ignore_eos`.
 
 use super::{
-    Control, GpuDevice, Launch, ListenerCheck, LlamaConfig, LlamaError, ModelState, Prepared,
-    Router, STARTUP_TIMEOUT, STOP_TIMEOUT, Spawned, WeightPlacement,
+    Control, GpuDevice, GpuRead, Launch, ListenerCheck, LlamaConfig, LlamaError, ModelState,
+    Prepared, Router, STARTUP_TIMEOUT, STOP_TIMEOUT, Spawned, WeightPlacement,
+    gpu::{GpuState, MINIMUM_AVAILABLE_RAM_KIB},
+    load::{FALLBACK_OVERHEAD_MIB, RESERVE_MIB},
     placement::{self, Mark, MemoryReport, MemoryReports, PlacementCheck, SseTask, Verdict},
     wait_for_router,
 };
 use crate::{
     capacity::{
         PlacementFacts, PlacementSignal, PlacementVerdict,
-        probe::{Answer, Oracle, OracleError, RecallPrompt, collect},
+        probe::{Answer, GpuRefusal, Oracle, OracleError, RecallPrompt, collect},
     },
     engine::{ProbeEngineClaim, ProbeGenerations},
 };
@@ -123,6 +125,8 @@ pub struct ProbeRouter {
     endpoint: EndpointConfig,
     model_id: String,
     placement: WeightPlacement,
+    /// Reads the GPU before each load; `None` for the CPU fixture profile.
+    gpu: Option<GpuRead>,
     /// Given back once the router's process group has exited.
     claim: Option<ProbeEngineClaim>,
 }
@@ -131,6 +135,13 @@ impl ProbeRouter {
     /// Start a probe router for `config` on this host's supported GPU.
     /// `config.working_directory` must be a new generation in `preset`'s
     /// probe directory.
+    ///
+    /// The router's measure child creates a CUDA context as soon as it
+    /// starts, so the GPU is checked first: any compute process on it,
+    /// including a worker of an earlier router that is still exiting, less
+    /// than 16 GiB of available system memory, or less free GPU memory than
+    /// the model needs before any context refuses the start with
+    /// [`LlamaError::GpuRefused`] before anything is staged.
     pub async fn start(config: LlamaConfig, preset: ProbePreset) -> Result<Self, LlamaError> {
         Self::launch(config, preset, Some(GpuDevice::select().await?)).await
     }
@@ -140,6 +151,16 @@ impl ProbeRouter {
         preset: ProbePreset,
         device: Option<GpuDevice>,
     ) -> Result<Self, LlamaError> {
+        let gpu = device.as_ref().map(|device| device.read.clone());
+        if let Some(read) = &gpu {
+            // No process of this router exists yet, so whatever computes on
+            // the GPU is another's.
+            let mut state = read_gpu(read, std::process::id())
+                .await
+                .map_err(LlamaError::GpuRefused)?;
+            state.foreign.append(&mut state.owned);
+            admit(&state, load_need_mib(config.placement)).map_err(LlamaError::GpuRefused)?;
+        }
         let Prepared {
             command,
             api_key,
@@ -161,6 +182,7 @@ impl ProbeRouter {
             endpoint,
             model_id: config.model_id.clone(),
             placement: config.placement,
+            gpu,
             claim: probe_claim,
         };
         // The router leads its own process group, which its measure child
@@ -197,7 +219,7 @@ impl ProbeRouter {
             owned: self.owned.clone(),
         };
         let reports = MemoryReports::new();
-        LlamaOracle::new(
+        let oracle = LlamaOracle::new(
             router(),
             router(),
             self.pid,
@@ -205,7 +227,11 @@ impl ProbeRouter {
             reports,
             self.endpoint.clone(),
             PROBE_TIMING,
-        )
+        )?;
+        Ok(match &self.gpu {
+            Some(gpu) => oracle.with_gpu(gpu.clone()),
+            None => oracle,
+        })
     }
 
     /// Stop the router and every process of its group, and wait until none
@@ -330,6 +356,51 @@ pub(super) fn process_state(stat: &str) -> Option<(char, u32)> {
     Some((state, fields.next()?.parse().ok()?))
 }
 
+/// The free GPU memory a probe load needs at least: the weights and
+/// projector `placement` puts on the GPU, the fixed overhead a production
+/// load without an estimate assumes, and the reserve. The context is left
+/// out: its size is what the probe measures, and a planning estimate never
+/// sets a limit.
+fn load_need_mib(placement: WeightPlacement) -> u64 {
+    placement.gpu_mib() + FALLBACK_OVERHEAD_MIB + RESERVE_MIB
+}
+
+/// One reading of the host and GPU for router `router`, read off the async
+/// runtime because it runs `nvidia-smi`.
+async fn read_gpu(read: &GpuRead, router: u32) -> Result<GpuState, GpuRefusal> {
+    let read = read.clone();
+    tokio::task::spawn_blocking(move || read(router))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or(GpuRefusal::Unreadable)
+}
+
+/// Whether a probe may use the GPU as `state` shows it: no compute process
+/// outside the probe router's group, 16 GiB of available system memory, and
+/// `need_mib` free.
+fn admit(state: &GpuState, need_mib: u64) -> Result<(), GpuRefusal> {
+    if let Some(first) = state.foreign.first() {
+        return Err(GpuRefusal::ForeignCompute {
+            pid: first.pid,
+            used_mib: first.used_mib,
+            processes: state.foreign.len(),
+        });
+    }
+    if state.available_ram_kib < MINIMUM_AVAILABLE_RAM_KIB {
+        return Err(GpuRefusal::HostMemory {
+            available_mib: state.available_ram_kib / 1024,
+        });
+    }
+    if state.free_mib < need_mib {
+        return Err(GpuRefusal::InsufficientVram {
+            free_mib: state.free_mib,
+            need_mib,
+        });
+    }
+    Ok(())
+}
+
 /// Lower process group `group` to [`PROBE_NICE`].
 pub(super) fn lower_priority(group: u32) -> io::Result<()> {
     let group = i32::try_from(group)
@@ -383,6 +454,8 @@ pub struct LlamaOracle {
     router_pid: u32,
     placement: PlacementCheck,
     _reports: SseTask,
+    /// Reads the GPU before each load; `None` without GPU offload.
+    gpu: Option<GpuRead>,
     provider: OpenAiProvider,
     timing: ProbeTiming,
 }
@@ -410,9 +483,31 @@ impl LlamaOracle {
             router,
             router_pid,
             placement,
+            gpu: None,
             provider,
             timing,
         })
+    }
+
+    /// Check each load against the GPU `gpu` reads first.
+    pub(super) fn with_gpu(mut self, gpu: GpuRead) -> Self {
+        self.gpu = Some(gpu);
+        self
+    }
+
+    /// Check the GPU before a load: no compute process outside the router's
+    /// group, 16 GiB of available system memory, and room for the model
+    /// before its context. The router's own processes may hold memory, such
+    /// as its measure child, and a worker that is still exiting leaves too
+    /// little free.
+    async fn admit(&self) -> Result<(), OracleError> {
+        let Some(read) = &self.gpu else {
+            return Ok(());
+        };
+        let state = read_gpu(read, self.router_pid)
+            .await
+            .map_err(OracleError::Gpu)?;
+        admit(&state, load_need_mib(self.placement.expected())).map_err(OracleError::Gpu)
     }
 
     fn verify(&self) -> Result<(), OracleError> {
@@ -423,6 +518,7 @@ impl LlamaOracle {
 
     async fn request_load(&self) -> Result<(Mark, Instant), OracleError> {
         self.verify()?;
+        self.admit().await?;
         let mark = self.placement.mark().await;
         let started = Instant::now();
         match self.router.control.load(&self.router.model_id).await {
@@ -559,8 +655,9 @@ impl Oracle for LlamaOracle {
     }
 
     /// Load the model explicitly, check its placement, read the router's
-    /// memory figures and answer `warmup`. A load that is not on the GPU in
-    /// full is unloaded and fails.
+    /// memory figures and answer `warmup`. The GPU is checked first, and a
+    /// load it refuses fails with [`OracleError::Gpu`] without a load
+    /// request. A load that is not on the GPU in full is unloaded and fails.
     async fn load(&mut self, warmup: &RecallPrompt) -> Result<LlamaLoad, OracleError> {
         let (mark, started) = self.request_load().await?;
         self.wait_loaded(started).await?;

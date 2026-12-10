@@ -164,6 +164,8 @@ pub enum LlamaError {
     ShutdownTimeout,
     #[error("llama.cpp refused to load the model (HTTP {0})")]
     LoadRefused(u16),
+    #[error("the capacity probe did not start llama.cpp: {0}")]
+    GpuRefused(crate::capacity::probe::GpuRefusal),
 }
 
 pub struct LlamaEngine {

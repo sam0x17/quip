@@ -10,7 +10,7 @@ use crate::capacity::{
 use rustix::process::{Pid, getpgid};
 use std::{fs, sync::Arc};
 
-const MINIMUM_AVAILABLE_RAM_KIB: u64 = 16 * 1024 * 1024;
+pub(super) const MINIMUM_AVAILABLE_RAM_KIB: u64 = 16 * 1024 * 1024;
 
 /// The GPU full offload uses, read through a [`GpuInventory`].
 pub(super) struct NvidiaGpu {

@@ -117,6 +117,68 @@ pub struct GuardRejection {
     pub margin_bytes: Option<u64>,
 }
 
+/// Why a probe did not use the GPU. Like every production load, a probe
+/// never loads beside another compute job, never with less than 16 GiB of
+/// system memory available, and never when the GPU visibly cannot hold the
+/// model before any context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuRefusal {
+    /// Compute processes outside the probe engine are on the GPU: the first
+    /// one listed, with its GPU memory when the driver reports it, and how
+    /// many there are.
+    ForeignCompute {
+        pid: u32,
+        used_mib: Option<u64>,
+        processes: usize,
+    },
+    /// The GPU's free memory is below the weights, the projector, a fixed
+    /// overhead and the reserve. The context's own size is the probe's to
+    /// measure, so it is not part of the need.
+    InsufficientVram { free_mib: u64, need_mib: u64 },
+    /// `MemAvailable` is below 16 GiB.
+    HostMemory { available_mib: u64 },
+    /// The GPU's memory and compute processes could not be read.
+    Unreadable,
+}
+
+impl std::fmt::Display for GpuRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use super::grouped;
+        match *self {
+            Self::ForeignCompute {
+                pid,
+                used_mib,
+                processes,
+            } => {
+                write!(formatter, "process {pid} is using the GPU")?;
+                if let Some(used) = used_mib {
+                    write!(formatter, " ({} MiB)", grouped(used))?;
+                }
+                match processes.saturating_sub(1) {
+                    0 => {}
+                    1 => formatter.write_str(", and 1 more compute process")?,
+                    more => write!(formatter, ", and {more} more compute processes")?,
+                }
+                Ok(())
+            }
+            Self::InsufficientVram { free_mib, need_mib } => write!(
+                formatter,
+                "the GPU has {} MiB free; the model needs at least {} MiB before its context",
+                grouped(free_mib),
+                grouped(need_mib)
+            ),
+            Self::HostMemory { available_mib } => write!(
+                formatter,
+                "{} MiB of system memory is available; llama.cpp needs 16 GiB",
+                grouped(available_mib)
+            ),
+            Self::Unreadable => {
+                formatter.write_str("Quip could not read the GPU's memory and compute processes")
+            }
+        }
+    }
+}
+
 /// Why a load or a recall request gave no answer. Messages carry no prompt,
 /// response or backend output.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
@@ -134,6 +196,8 @@ pub enum OracleError {
         facts: super::PlacementFacts,
         message: String,
     },
+    #[error("the probe did not load the model: {0}")]
+    Gpu(GpuRefusal),
     #[error("the backend unloaded the model")]
     Evicted,
     #[error("the connection to the probe engine closed before the response finished")]

@@ -604,8 +604,22 @@ pub(crate) mod linux {
         fs::set_permissions(&config.executable, Permissions::from_mode(0o700)).unwrap();
     }
 
-    /// Start a probe router for `config` on the fixture router, with a GPU
-    /// device the fixture ignores, as a managed plan's probe would start
+    /// An RTX 4090 with no compute process and 24,066 MiB free, as the
+    /// qualification host idled, on a host with 64 GiB of available memory.
+    fn idle_gpu() -> GpuRead {
+        Arc::new(|_| {
+            Ok(gpu::GpuState {
+                available_ram_kib: 64 * 1024 * 1024,
+                free_mib: 24_066,
+                total_mib: Some(24_564),
+                owned: Vec::new(),
+                foreign: Vec::new(),
+            })
+        })
+    }
+
+    /// Start a probe router for `config` on the fixture router, with an idle
+    /// GPU device the fixture ignores, as a managed plan's probe would start
     /// `llama-server`. The router script goes into `runtime`.
     pub(crate) async fn launch_fixture_probe_router(
         mut config: LlamaConfig,
@@ -615,7 +629,7 @@ pub(crate) mod linux {
         config.executable = runtime.join("llama-server");
         config.library_directory = runtime;
         write_fixture_router(&config);
-        ProbeRouter::launch(config, preset, Some(device(unreadable_gpu()))).await
+        ProbeRouter::launch(config, preset, Some(device(idle_gpu()))).await
     }
 
     /// Start `config` on the fixture router without a GPU, as a managed

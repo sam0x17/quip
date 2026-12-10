@@ -3,7 +3,10 @@ use crate::{
     capacity::probe::{Calibration, Markers, ProbeImage, RecallSpec},
     engine::llama::{
         engine_lease,
-        fake_router::{FakeProc, FakeRouter, KEY, LoadScript, ROUTER_PID, RecallScript, memory},
+        fake_router::{
+            FakeGpu, FakeProc, FakeRouter, KEY, LoadScript, ROUTER_PID, RecallScript, memory,
+        },
+        gpu::ComputeApp,
         tests::{device, fixture, private_temp, unreadable_gpu},
     },
 };
@@ -296,6 +299,144 @@ async fn stopping_or_dropping_a_crashed_probe_router_kills_the_worker_it_left() 
     }
 }
 
+/// Before it spawns a router, which creates a CUDA context at once, the
+/// probe checks the GPU: any compute process counts as another's, including
+/// a worker still exiting. A refusal stages nothing and gives the probe's
+/// engine claim back.
+#[tokio::test]
+async fn a_probe_router_does_not_start_on_a_gpu_in_use() {
+    let app = |pid, used_mib| ComputeApp {
+        pid,
+        name: Some("python3".into()),
+        used_mib,
+    };
+    let idle = || GpuState {
+        available_ram_kib: 64 * 1024 * 1024,
+        free_mib: 24_066,
+        total_mib: Some(24_564),
+        owned: Vec::new(),
+        foreign: Vec::new(),
+    };
+    let need = 17_221 + 512 + 1_024;
+    let cases: Vec<(Option<GpuState>, GpuRefusal)> = vec![
+        (
+            Some(GpuState {
+                foreign: vec![app(48_213, Some(2_600)), app(48_214, None)],
+                ..idle()
+            }),
+            GpuRefusal::ForeignCompute {
+                pid: 48_213,
+                used_mib: Some(2_600),
+                processes: 2,
+            },
+        ),
+        // Read with Quip's own process ID before the spawn, a worker of an
+        // earlier router reads as Quip's own; it is still not the new
+        // router's.
+        (
+            Some(GpuState {
+                owned: vec![app(51_000, Some(22_944))],
+                free_mib: 1_122,
+                ..idle()
+            }),
+            GpuRefusal::ForeignCompute {
+                pid: 51_000,
+                used_mib: Some(22_944),
+                processes: 1,
+            },
+        ),
+        (
+            Some(GpuState {
+                free_mib: need - 1,
+                ..idle()
+            }),
+            GpuRefusal::InsufficientVram {
+                free_mib: need - 1,
+                need_mib: need,
+            },
+        ),
+        (
+            Some(GpuState {
+                available_ram_kib: 8 * 1024 * 1024,
+                ..idle()
+            }),
+            GpuRefusal::HostMemory {
+                available_mib: 8 * 1024,
+            },
+        ),
+        (None, GpuRefusal::Unreadable),
+    ];
+    for (reading, refusal) in cases {
+        let root = private_temp();
+        let mut config = fixture(root.path());
+        config.placement = EXPECTED;
+        let state = config.working_directory.parent().unwrap().to_owned();
+        let probe = probe_generations(&state, "refused");
+        config.working_directory = generation(&probe);
+        let work = config.working_directory.clone();
+        let read: GpuRead = Arc::new(move |_| reading.clone().ok_or_else(|| "no GPU".into()));
+        let error = ProbeRouter::launch(
+            config,
+            ProbePreset::new(&probe).unwrap(),
+            Some(device(read)),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(
+            matches!(&error, LlamaError::GpuRefused(found) if *found == refusal),
+            "{error:?}"
+        );
+        assert!(
+            error
+                .to_string()
+                .starts_with("the capacity probe did not start llama.cpp: ")
+        );
+        assert_eq!(
+            fs::read_dir(&work).unwrap().count(),
+            0,
+            "nothing was staged"
+        );
+        drop(ProbePreset::new(&probe).unwrap());
+        probe.finish().unwrap();
+    }
+}
+
+#[test]
+fn gpu_refusals_name_the_process_and_the_memory() {
+    let foreign = |processes| GpuRefusal::ForeignCompute {
+        pid: 48_213,
+        used_mib: Some(2_600),
+        processes,
+    };
+    assert_eq!(
+        foreign(1).to_string(),
+        "process 48213 is using the GPU (2,600 MiB)"
+    );
+    assert_eq!(
+        foreign(2).to_string(),
+        "process 48213 is using the GPU (2,600 MiB), and 1 more compute process"
+    );
+    assert_eq!(
+        GpuRefusal::ForeignCompute {
+            pid: 7,
+            used_mib: None,
+            processes: 3
+        }
+        .to_string(),
+        "process 7 is using the GPU, and 2 more compute processes"
+    );
+    assert_eq!(
+        OracleError::Gpu(GpuRefusal::InsufficientVram {
+            free_mib: 12_000,
+            need_mib: 18_757
+        })
+        .to_string(),
+        "the probe did not load the model: the GPU has 12,000 MiB free; the model needs at \
+         least 18,757 MiB before its context"
+    );
+}
+
 struct Harness {
     fake: FakeRouter,
     _proc: tempfile::TempDir,
@@ -343,7 +484,8 @@ impl Harness {
                 unresponsive_polls: 5,
             },
         )
-        .unwrap();
+        .unwrap()
+        .with_gpu(fake.gpu_read());
         Self {
             fake,
             _proc: proc,
@@ -447,6 +589,68 @@ async fn a_probe_load_reads_the_memory_report_and_figures_and_recall_is_checked(
     // The router reports no effective figure once the model is gone.
     harness.oracle.unload().await;
     assert_eq!(harness.oracle.memory().await.effective, None);
+}
+
+/// Every probe load is checked against the GPU first, as production's are:
+/// another compute job, low system memory, too little free GPU memory for
+/// the model before its context or an unreadable GPU refuses it without a
+/// load request. The router's own processes may hold memory.
+#[tokio::test]
+async fn a_probe_load_is_refused_on_a_gpu_another_job_uses() {
+    let mut harness = Harness::new(FULL_RSS_KIB).await;
+    let warmup = harness.prompt(4_096).await;
+    let foreign = ComputeApp {
+        pid: 48_213,
+        name: Some("python3".into()),
+        used_mib: Some(2_600),
+    };
+    let need = 17_221 + 512 + 1_024;
+    let refusals = [
+        (
+            Box::new(move |gpu: &mut FakeGpu| gpu.foreign = vec![foreign.clone()])
+                as Box<dyn Fn(&mut FakeGpu)>,
+            GpuRefusal::ForeignCompute {
+                pid: 48_213,
+                used_mib: Some(2_600),
+                processes: 1,
+            },
+        ),
+        (
+            Box::new(|gpu: &mut FakeGpu| gpu.non_compute_mib = 24_066 - (need - 1)),
+            GpuRefusal::InsufficientVram {
+                free_mib: need - 1,
+                need_mib: need,
+            },
+        ),
+        (
+            Box::new(|gpu: &mut FakeGpu| gpu.available_ram_kib = 4 * 1024 * 1024),
+            GpuRefusal::HostMemory {
+                available_mib: 4 * 1024,
+            },
+        ),
+        (
+            Box::new(|gpu: &mut FakeGpu| gpu.unreadable = true),
+            GpuRefusal::Unreadable,
+        ),
+    ];
+    for (change, refusal) in refusals {
+        harness.fake.with(|state| {
+            state.gpu = FakeGpu::default();
+            change(&mut state.gpu);
+        });
+        assert_eq!(
+            harness.oracle.load(&warmup).await.unwrap_err(),
+            OracleError::Gpu(refusal)
+        );
+        assert_eq!(harness.fake.load_requests(), 0);
+    }
+    // Memory a display holds is fine while the model still fits.
+    harness.fake.with(|state| {
+        state.gpu = FakeGpu::default();
+        state.gpu.non_compute_mib = 24_066 - need;
+    });
+    harness.oracle.load(&warmup).await.unwrap();
+    assert_eq!(harness.fake.load_requests(), 1);
 }
 
 #[tokio::test]
