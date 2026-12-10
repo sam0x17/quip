@@ -713,7 +713,11 @@ branch, absolute path, size, modification time, whether the file is archived
 or compressed, the Codex source and provider, and the writing version. Its
 `truncated` field says another session would have been listed past `--limit`;
 `bounded` says Quip's bound on how much of the store one listing reads stopped
-it, so older sessions may be missing whatever the limit.
+it, so older sessions may be missing whatever the limit. Titles, folders,
+branches and the other text a row takes from a transcript are redacted as an
+import is (see **Secrets** below), with the credential values of the listing
+client's own environment; `redactions` counts the rows that changed. The
+rest is printed as recorded and is untrusted text.
 
 The stores are `$CLAUDE_CONFIG_DIR` or `~/.claude`, and `$CODEX_HOME` or
 `~/.codex`. A missing store exits 7, as does a `CODEX_HOME` that names no
@@ -1145,9 +1149,10 @@ backslash in front, a Pi custom message of the boundary kind becomes
 `foreign:quip.import_boundary`, and a copied chat keeps only genuine notices
 (single-text messages in the exact template) under that kind.
 
-**Secrets** (`quip_agent::secrets::KnownSecrets`). Imported nodes and the
-prepared import's title, source summary, goals and indexed prompts are
-redacted. Values of environment
+**Secrets** (`quip_secrets::KnownSecrets`, also `quip_agent::secrets`).
+Imported nodes and the prepared import's title, source summary, goals and
+indexed prompts are redacted, and so is the transcript text of a listing
+row. Values of environment
 variables whose name has a `KEY`, `APIKEY`, `TOKEN`, `SECRET`, `PASSWORD`,
 `PASSWD`, `CREDENTIAL(S)` or `PAT` segment, or is one of the known credential
 names, are replaced wherever they occur with `<redacted:NAME>`; values under 8
@@ -1723,8 +1728,10 @@ cargo test -p quip-external-config --no-default-features --locked
 
 `quip-agent` depends on `quip-external-session` for the transcript readers.
 That crate stays a pure leaf: no regex, Tokio, clock or Quip server crate, so
-the runtime client can keep using it; the regular expressions for secret
-redaction live in `quip-agent`.
+the runtime client can keep using it. Secret redaction lives in
+`quip-secrets`, whose only dependencies are `regex` and `aho-corasick`: the
+runtime client redacts listings with it, and `quip-agent` re-exports it as
+`quip_agent::secrets` for imports and exports.
 
 ## CI and packaging
 

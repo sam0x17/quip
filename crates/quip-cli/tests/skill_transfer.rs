@@ -218,6 +218,7 @@ fn the_skill_drives_listing_importing_and_exporting_with_the_documented_exit_cod
     // Import, step 1: list, and read the fields the skill shows.
     let listing = json_of(&expect(&mut fixture.shell(list), 0));
     assert_eq!(listing["type"], "external_session_list");
+    assert_eq!(listing["redactions"], 0);
     let row = &listing["sessions"][0];
     assert_eq!(row["session_id"], SESSION);
     assert_eq!(row["cwd"], work.to_str().unwrap());

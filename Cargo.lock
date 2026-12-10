@@ -1781,14 +1781,13 @@ dependencies = [
 name = "quip-agent"
 version = "0.1.0-alpha.1"
 dependencies = [
- "aho-corasick",
  "base64 0.22.1",
  "quip-external-session",
  "quip-models",
+ "quip-secrets",
  "quip-store",
  "quip-tools",
  "quip-types",
- "regex",
  "serde",
  "serde_json",
  "sha2",
@@ -1892,6 +1891,7 @@ dependencies = [
  "quip-external-config",
  "quip-external-session",
  "quip-models",
+ "quip-secrets",
  "quip-store",
  "quip-tools",
  "quip-types",
@@ -1907,6 +1907,14 @@ dependencies = [
  "thiserror",
  "tokio",
  "toml_edit",
+]
+
+[[package]]
+name = "quip-secrets"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "aho-corasick",
+ "regex",
 ]
 
 [[package]]

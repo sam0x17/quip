@@ -6,4 +6,4 @@ pub mod context;
 pub mod executor;
 pub mod goals;
 pub mod interchange;
-pub mod secrets;
+pub use quip_secrets as secrets;

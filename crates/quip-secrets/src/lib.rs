@@ -1,4 +1,9 @@
-//! Redacting secrets from imported, exported and generated text.
+//! Redacting secrets from imported, exported, listed and generated text.
+//!
+//! One rule for the client (titles in `quip session external list`) and the
+//! daemon (imports, exports and the summaries Quip writes), so it lives in
+//! this leaf crate rather than in `quip-agent`, which re-exports it as
+//! `quip_agent::secrets`.
 //!
 //! Three rule sets, from most to least specific:
 //!

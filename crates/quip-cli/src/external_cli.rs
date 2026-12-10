@@ -241,6 +241,7 @@ mod tests {
             sessions: Vec::new(),
             truncated: false,
             bounded: true,
+            redactions: 0,
             notices: Vec::new(),
         };
         assert_eq!(

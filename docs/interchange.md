@@ -159,14 +159,14 @@ configuration and never edits a rollout after writing it.
 
 ## Secrets
 
-Import and export both redact:
+Listing, import and export all redact:
 
 - the values of credential variables (names with a `KEY`, `APIKEY`,
   `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `CREDENTIAL(S)` or `PAT` part, and
   the known provider key names) as `<redacted:NAME>`. An export takes them
   from the environment the chat captured, an import from the one the new chat
-  captures; an import's dry run captures none. Values under 8 characters and
-  paths are skipped;
+  captures, and a listing from its own; an import's dry run captures none.
+  Values under 8 characters and paths are skipped;
 - text shaped like an API key, a GitHub or Slack token, an AWS access key id,
   a JWT or a private key block, as `<redacted>`;
 - in text Quip generates (summaries and index lines), bearer tokens and
