@@ -895,8 +895,10 @@ The daemon decodes the bundle, decompresses a `.jsonl.zst` rollout with the
 pure-Rust `ruzstd` decoder (every frame, at most 256 MiB, cut at its last
 complete line), reads and converts it, and fits it to a new chat at the
 daemon's context ceiling: its compaction trigger, its fixed prompt and tool
-costs and 8,000 tokens for the first turn. A daemon without inference fits to
-a 64 Ki-token chat. `--fill` (0.2 to 0.95, default 0.5) and `--budget-tokens`
+costs and 8,000 tokens for the first turn. The fixed prompt holds the custom
+prompt that saved settings give the next turn, read again at the inspection
+and at the commit, so a prompt saved in between converts the import again. A
+daemon without inference fits to a 64 Ki-token chat. `--fill` (0.2 to 0.95, default 0.5) and `--budget-tokens`
 set the budget; `--fit none` keeps every imported node in context and leaves
 the first turn to native compaction, with a checkpoint that lists only the
 prompts before the source's own compaction or before the window, when there
