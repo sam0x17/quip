@@ -4,13 +4,15 @@
 //! Each [`Case`] is a [`Routine`] that times its own operations, so
 //! criterion only chooses iteration counts and summarizes. Setup happens
 //! outside every timing: fixtures, state copies and daemons while a group's
-//! cases are built, and connections before each run. At [`Scale::Test`], under `cargo test`, which runs
-//! each case once, every group works on the `tail` fixture and small inputs
-//! so that the whole target stays within seconds; at [`Scale::Full`], under
-//! `cargo bench`, on the fixtures and sizes the catalog names. Case IDs are
-//! the same at both scales. An operation that fails panics, which fails the
-//! benchmark.
+//! cases are built, and connections before each run. At [`Scale::Test`],
+//! under `cargo test`, which runs each case once, every group works on the
+//! `tail` fixture and small inputs so that the whole target stays within
+//! seconds; at [`Scale::Full`], under `cargo bench`, on the fixtures and
+//! sizes the catalog names. Case IDs are the same at both scales. An
+//! operation that fails panics, which fails the benchmark.
 
+mod ipc;
+mod mail;
 mod projection;
 mod store;
 mod stream;
@@ -29,7 +31,7 @@ use std::{
 use tempfile::TempDir;
 
 /// The groups this module provides, in the order the target runs them.
-pub const GROUPS: [&str; 3] = ["projection", "stream", "store"];
+pub const GROUPS: [&str; 5] = ["projection", "stream", "mail", "ipc", "store"];
 
 /// How large the inputs are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,6 +173,8 @@ pub fn cases(group: &str, context: &Context) -> Result<Vec<Case>, Error> {
     match group {
         "projection" => projection::cases(context),
         "stream" => stream::cases(context),
+        "mail" => mail::cases(context),
+        "ipc" => ipc::cases(context),
         "store" => store::cases(context),
         _ => Err(Error::Generation(format!("no benchmark group {group:?}"))),
     }
