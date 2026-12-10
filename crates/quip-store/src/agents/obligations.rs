@@ -168,6 +168,8 @@ pub(super) fn envelope(
         answered,
         owed: owed.iter().map(|q| obligation(q, q.asker)).collect(),
         awaited: awaited.iter().map(|q| obligation(q, q.owner)).collect(),
+        // The executor that stages the batch says where.
+        staging: None,
     }))
 }
 

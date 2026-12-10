@@ -464,6 +464,21 @@ impl Journal for LateMail {
     }
 }
 
+/// Where the run that staged each mail node on the fixture's branch says it
+/// staged it, oldest first.
+fn stagings(fixture: &Fixture) -> Vec<Option<MailStaging>> {
+    fixture
+        .history()
+        .into_iter()
+        .filter_map(|node| match node.payload {
+            NodePayload::AgentMail { envelope, .. } => {
+                Some(envelope.and_then(|envelope| envelope.staging))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 #[tokio::test]
 async fn mail_during_the_final_response_continues_the_run() {
     for kind in [MailKind::Update, MailKind::Question] {
@@ -491,6 +506,12 @@ async fn mail_during_the_final_response_continues_the_run() {
         let late = position(&requests[1], LATE).unwrap();
         let final_response = position(&requests[1], "The report is ready.").unwrap();
         assert!(final_response < late, "{kind:?}");
+        // The mail node records that it continued the turn.
+        assert_eq!(
+            stagings(&fixture),
+            [Some(MailStaging::FinalBoundary)],
+            "{kind:?}"
+        );
         assert_eq!(fixture.saved_run().state, RunState::Completed);
         let store = fixture.journal.store.lock().unwrap();
         let cursor = store.mailbox_cursor(root).unwrap();
@@ -534,6 +555,7 @@ async fn mail_during_a_wait_registering_group_continues_the_run() {
     assert_eq!(requests.len(), 3);
     assert_eq!(position(&requests[0], QUESTION), None);
     assert!(position(&requests[1], QUESTION).is_some());
+    assert_eq!(stagings(&fixture), [Some(MailStaging::FinalBoundary)]);
     assert_eq!(fixture.saved_run().state, RunState::Completed);
     let tools = fixture.tools();
     let wait = tools.iter().find(|tool| tool.name == "agent_wait").unwrap();
@@ -617,6 +639,12 @@ async fn staging_budget_splits_a_large_backlog_without_overflow() {
         );
         let requests = server.finish().await;
         assert_eq!(requests.len(), 2);
+        // The first batch opens the turn; the rest continue it after its
+        // final response.
+        assert_eq!(
+            stagings(&fixture),
+            [Some(MailStaging::Turn), Some(MailStaging::FinalBoundary)]
+        );
         let first = batches[0];
         for index in 0..count {
             let tag = format!("[Q{index:02}]");
@@ -846,6 +874,7 @@ async fn answer_run_skips_unstarted_and_unprepared_calls() {
     ));
     let requests = server.finish().await;
     assert_eq!(requests.len(), 1);
+    assert_eq!(stagings(&fixture), [Some(MailStaging::AnswerRun)]);
     let texts = tool_texts(&requests[0]);
     let not_run = texts
         .iter()

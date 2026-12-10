@@ -731,6 +731,8 @@ mod mail_formats {
                 asked_at: Some(asked - 60 * 60_000),
                 waiting: true,
             }],
+            // Where the batch was staged changes nothing the model reads.
+            staging: Some(MailStaging::FinalBoundary),
         };
         let items = vec![
             item(1, question.clone(), AgentMailOrigin::Agent),

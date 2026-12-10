@@ -766,10 +766,31 @@ pub struct MailEnvelope {
     /// Questions the recipient asked and still has no answer to.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub awaited: Vec<MailObligation>,
+    /// Which part of the recipient's run staged the batch. Nodes staged
+    /// before it was recorded have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging: Option<MailStaging>,
 }
 
 impl MailEnvelope {
     pub const FORMAT: u8 = 2;
+}
+
+/// Which part of its recipient's run staged a mail node, so that a
+/// transcript can tell the turns apart without guessing from its nodes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MailStaging {
+    /// A work run, before one of its model requests: the mail opens a turn
+    /// when the run's earlier turn ended, and is read within it otherwise.
+    Turn,
+    /// A work run at its final boundary: the mail continues the turn whose
+    /// final response comes before it, rather than starting one.
+    FinalBoundary,
+    /// A one-turn answer run.
+    AnswerRun,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

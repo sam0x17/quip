@@ -604,8 +604,15 @@ impl Executor {
                     ceiling.min(self.policy.context_window)
                 });
             let framing = answer.filter(|_| !framed).map(|mode| mode.framing.clone());
+            let staging = if answer.is_some() {
+                MailStaging::AnswerRun
+            } else if continuing {
+                MailStaging::FinalBoundary
+            } else {
+                MailStaging::Turn
+            };
             if self
-                .stage_pending_mail(lease, &loaded.branch, window, framing)
+                .stage_pending_mail(lease, &loaded.branch, window, framing, staging)
                 .await?
             {
                 framed = true;

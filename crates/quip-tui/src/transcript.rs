@@ -7,8 +7,8 @@ mod tool;
 use crate::markdown::{MarkdownOptions, render_markdown};
 
 use quip_types::{
-    ContentBlock, ConversationNode, MailEnvelope, NodeId, NodePayload, Role, SessionId,
-    TextBlobKind,
+    AnswerRun, ContentBlock, ConversationNode, MailEnvelope, MailStaging, NodeId, NodePayload,
+    Role, SessionId, TextBlobKind,
 };
 use ratatui::{
     style::{Color, Modifier, Style},
@@ -115,20 +115,24 @@ struct Entry {
 }
 
 /// What an entry tells the labels drawn around turns that agent mail
-/// started. Nodes carry no run, so a turn is read from its entries.
+/// started. Nodes carry no run; a turn is read from its entries and from
+/// where the run that staged each mail node says it staged it.
 #[derive(Default)]
 enum TurnMark {
     #[default]
     Other,
     /// A user message starts a turn.
     User,
-    /// An assistant message with tool calls, or a tool result.
+    /// A tool result.
     InTurn,
+    /// An assistant message with tool calls: one model request of a turn.
+    Request,
     /// Agent mail from these senders. With framing, it opens a one-turn
     /// answer run: its start label and the state it returns to.
     Mail {
         senders: Vec<String>,
         answer: Option<(String, &'static str)>,
+        staging: Option<MailStaging>,
     },
     /// Answer-run framing staged apart from the mail it frames.
     Framing(String, &'static str),
@@ -450,26 +454,67 @@ impl Transcript {
             // An unseen start of history may be mid-turn, so the first mail
             // in the window gets no header then.
             let mut turn_open = self.earlier_history;
+            // The open answer run's return, and the model requests it made.
             let mut back: Option<&'static str> = None;
+            let mut requests = 0u8;
+            // An answer run that ended without a final response, at its
+            // request limit or stopped, is closed by the next entry that
+            // another run wrote.
+            let close = |rows: &mut Rows, back: &mut Option<&'static str>| {
+                if let Some(end) = back.take() {
+                    turn_label(rows, &format!("Back to {end}"), width);
+                }
+            };
             for (entry_index, entry) in self.entries.iter().enumerate() {
                 match &entry.turn {
                     TurnMark::User => {
+                        close(&mut rows, &mut back);
                         turn_open = true;
-                        back = None;
                     }
                     TurnMark::InTurn => turn_open = true,
-                    TurnMark::Mail { senders, answer } => {
+                    TurnMark::Request => {
+                        if back.is_some() && requests >= AnswerRun::REQUEST_LIMIT {
+                            close(&mut rows, &mut back);
+                        }
+                        requests = requests.saturating_add(1);
+                        turn_open = true;
+                    }
+                    TurnMark::Mail {
+                        senders,
+                        answer,
+                        staging,
+                    } => {
                         if let Some((start, end)) = answer {
+                            close(&mut rows, &mut back);
                             turn_label(&mut rows, start, width);
                             back = Some(end);
-                        } else if !turn_open {
-                            turn_label(&mut rows, &crate::agent_lines::mail_turn(senders), width);
+                            requests = 0;
+                        } else {
+                            // A work run staged it, so an answer run before
+                            // it has ended.
+                            if matches!(
+                                staging,
+                                Some(MailStaging::Turn | MailStaging::FinalBoundary)
+                            ) {
+                                close(&mut rows, &mut back);
+                            }
+                            // Mail at a final boundary continues the turn
+                            // before it rather than starting one.
+                            if !turn_open && *staging != Some(MailStaging::FinalBoundary) {
+                                turn_label(
+                                    &mut rows,
+                                    &crate::agent_lines::mail_turn(senders),
+                                    width,
+                                );
+                            }
                         }
                         turn_open = true;
                     }
                     TurnMark::Framing(start, end) => {
+                        close(&mut rows, &mut back);
                         turn_label(&mut rows, start, width);
                         back = Some(end);
+                        requests = 0;
                         turn_open = true;
                     }
                     TurnMark::Ends | TurnMark::Other => {}
@@ -488,9 +533,7 @@ impl Transcript {
                     );
                 }
                 if matches!(entry.turn, TurnMark::Ends) {
-                    if let Some(end) = back.take() {
-                        turn_label(&mut rows, &format!("Back to {end}"), width);
-                    }
+                    close(&mut rows, &mut back);
                     turn_open = false;
                 }
                 self.render_notices(&mut rows, width, Some(entry.id));
@@ -1225,7 +1268,7 @@ fn turn_mark(node: &ConversationNode) -> TurnMark {
                     .iter()
                     .any(|block| matches!(block, ContentBlock::ToolCall { .. })) =>
             {
-                TurnMark::InTurn
+                TurnMark::Request
             }
             Role::Assistant => TurnMark::Ends,
             Role::Tool => TurnMark::InTurn,
@@ -1254,6 +1297,7 @@ fn turn_mark(node: &ConversationNode) -> TurnMark {
             TurnMark::Mail {
                 senders,
                 answer: framing.as_deref().map(crate::agent_lines::answer_run),
+                staging: envelope.as_ref().and_then(|envelope| envelope.staging),
             }
         }
         NodePayload::CustomMessage { kind, content, .. } if kind == "answer_framing" => {
@@ -2228,6 +2272,152 @@ mod tests {
             None,
         )));
         assert!(!lines(&mut transcript, 120).contains("Woken by mail"));
+    }
+
+    /// `named_mail`, as the run that staged it records where.
+    fn staged_mail(
+        from: (SessionId, &str),
+        to: SessionId,
+        body: &str,
+        framing: Option<&str>,
+        staging: MailStaging,
+    ) -> NodePayload {
+        let mut payload = named_mail(from, to, MailKind::Update, body, framing, None);
+        if let NodePayload::AgentMail {
+            envelope: Some(envelope),
+            ..
+        } = &mut payload
+        {
+            envelope.staging = Some(staging);
+        }
+        payload
+    }
+
+    fn call(name: &str) -> NodePayload {
+        let mut message = Message::text(Role::Assistant, "");
+        message.content = vec![ContentBlock::ToolCall {
+            call_id: format!("call-{name}"),
+            name: name.into(),
+            arguments: serde_json::json!({}),
+        }];
+        NodePayload::Message(message)
+    }
+
+    fn result(name: &str) -> NodePayload {
+        let mut message = Message::text(Role::Tool, "ok");
+        message.tool_call_id = Some(format!("call-{name}"));
+        NodePayload::Message(message)
+    }
+
+    #[test]
+    fn mail_at_a_final_boundary_continues_the_turn_and_mail_after_one_starts_a_turn() {
+        let (parent, child) = (SessionId::new(), SessionId::new());
+        for (staging, header) in [
+            (MailStaging::FinalBoundary, false),
+            (MailStaging::Turn, true),
+        ] {
+            let mut transcript = Transcript::new();
+            transcript.append(&node(NodePayload::Message(Message::text(
+                Role::User,
+                "Build it.",
+            ))));
+            transcript.append(&node(reply("Done.")));
+            transcript.append(&node(staged_mail(
+                (child, "Builder"),
+                parent,
+                "Tests pass.",
+                None,
+                staging,
+            )));
+            transcript.append(&node(reply("Noted.")));
+            let output = lines(&mut transcript, 120);
+            assert_eq!(
+                output.contains("Woken by mail from Builder"),
+                header,
+                "{staging:?}: {output}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_answer_run_without_a_final_response_ends_before_the_next_run_writes() {
+        let (parent, child) = (SessionId::new(), SessionId::new());
+        let framing = "You are paused by your parent. Quip woke you for one turn to read and answer the mail below.";
+        // Stopped after a tool call; the resumed run reads its note first.
+        let mut transcript = Transcript::new();
+        transcript.append(&node(staged_mail(
+            (parent, "Parent chat"),
+            child,
+            "Which grammar?",
+            Some(framing),
+            MailStaging::AnswerRun,
+        )));
+        transcript.append(&node(call("read")));
+        transcript.append(&node(result("read")));
+        // Mail the answer run read mid-turn keeps it open.
+        transcript.append(&node(staged_mail(
+            (parent, "Parent chat"),
+            child,
+            "Also the lexer?",
+            None,
+            MailStaging::AnswerRun,
+        )));
+        transcript.append(&node(staged_mail(
+            (child, "Builder"),
+            child,
+            "The user resumed you. Continue your assignment.",
+            None,
+            MailStaging::Turn,
+        )));
+        transcript.append(&node(reply("Parser built.")));
+        let output = lines(&mut transcript, 120);
+        let lexer = output.find("Also the lexer?").expect(&output);
+        let back = output.find("Back to paused").expect(&output);
+        let resumed = output.find("The user resumed you").expect(&output);
+        assert!(lexer < back && back < resumed, "{output}");
+        assert_eq!(output.matches("Back to").count(), 1, "{output}");
+        assert!(!output.contains("Woken by mail"), "{output}");
+
+        // At its request limit: the next request is the resumed run's.
+        let mut transcript = Transcript::new();
+        transcript.append(&node(staged_mail(
+            (parent, "Parent chat"),
+            child,
+            "Which grammar?",
+            Some(framing),
+            MailStaging::AnswerRun,
+        )));
+        for _ in 0..AnswerRun::REQUEST_LIMIT {
+            transcript.append(&node(call("read")));
+            transcript.append(&node(result("read")));
+        }
+        transcript.append(&node(call("write")));
+        transcript.append(&node(result("write")));
+        transcript.append(&node(reply("Parser built.")));
+        let output = lines(&mut transcript, 120);
+        let back = output.find("Back to paused").expect(&output);
+        assert!(back < output.find("write").unwrap(), "{output}");
+        assert!(back < output.find("Parser built.").unwrap(), "{output}");
+        assert_eq!(output.matches("Back to").count(), 1, "{output}");
+
+        // The user's next prompt also follows its end.
+        let mut transcript = Transcript::new();
+        transcript.append(&node(NodePayload::CustomMessage {
+            kind: "answer_framing".into(),
+            content: vec![ContentBlock::text(framing)],
+            display: false,
+        }));
+        transcript.append(&node(call("read")));
+        transcript.append(&node(result("read")));
+        transcript.append(&node(NodePayload::Message(Message::text(
+            Role::User,
+            "Carry on.",
+        ))));
+        transcript.append(&node(reply("Parser built.")));
+        let output = lines(&mut transcript, 120);
+        let back = output.find("Back to paused").expect(&output);
+        assert!(back < output.find("Carry on.").unwrap(), "{output}");
+        assert_eq!(output.matches("Back to").count(), 1, "{output}");
     }
 
     #[test]

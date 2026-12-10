@@ -23,6 +23,7 @@ impl Executor {
         branch: &Branch,
         window: u64,
         framing: Option<String>,
+        staging: MailStaging,
     ) -> Result<bool, ExecutorError> {
         let (cursor, pending) = self
             .journal
@@ -72,7 +73,12 @@ impl Executor {
             .journal
             .mail_envelope(branch.session_id, items.clone())
             .await?
-            .map(Box::new);
+            .map(|envelope| {
+                Box::new(MailEnvelope {
+                    staging: Some(staging),
+                    ..envelope
+                })
+            });
         // Append and consume in one transaction. A failed append leaves the
         // delivered prefix unread. After a successful append, retries rebuild
         // this exact input from the branch instead of adding the batch again.
