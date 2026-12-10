@@ -4,6 +4,7 @@
 
 use super::{Action, KeyId};
 use std::{
+    collections::{HashMap, HashSet},
     fs,
     io::Read,
     path::{Path, PathBuf},
@@ -105,14 +106,25 @@ enum Value {
 /// Entries in file order. A name given twice keeps its first position and its last value, as
 /// JSON objects do.
 #[derive(Default)]
-struct Entries(Vec<(String, Value)>);
+struct Entries {
+    list: Vec<(String, Value)>,
+    /// Each name's position in `list`.
+    positions: HashMap<String, usize>,
+}
 
 impl Entries {
     fn insert(&mut self, name: String, value: Value) {
-        match self.0.iter_mut().find(|(existing, _)| *existing == name) {
-            Some((_, existing)) => *existing = value,
-            None => self.0.push((name, value)),
+        match self.positions.get(&name) {
+            Some(&position) => self.list[position].1 = value,
+            None => {
+                self.positions.insert(name.clone(), self.list.len());
+                self.list.push((name, value));
+            }
         }
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        self.positions.contains_key(name)
     }
 }
 
@@ -160,12 +172,21 @@ fn toml_entries(text: &str) -> Result<Entries, String> {
     let mut entries = Entries::default();
     let mut tables = Vec::new();
     flatten("", document.as_table(), &mut entries, &mut tables);
-    let leaves: Vec<String> = entries.0.iter().map(|(name, _)| name.clone()).collect();
-    for (name, value) in &mut entries.0 {
-        let prefix = format!("{name}.");
-        if tables.contains(name) || leaves.iter().any(|leaf| leaf.starts_with(&prefix)) {
-            *value = Value::Other;
-        }
+    // A leaf's path is also a table's when a table has that path or another leaf's path
+    // continues it after a dot.
+    let mut table_paths: HashSet<&str> = tables.iter().map(String::as_str).collect();
+    for (name, _) in &entries.list {
+        table_paths.extend(name.match_indices('.').map(|(dot, _)| &name[..dot]));
+    }
+    let both: Vec<usize> = entries
+        .list
+        .iter()
+        .enumerate()
+        .filter(|(_, (name, _))| table_paths.contains(name.as_str()))
+        .map(|(index, _)| index)
+        .collect();
+    for index in both {
+        entries.list[index].1 = Value::Other;
     }
     Ok(entries)
 }
@@ -220,15 +241,14 @@ fn position(text: &str, offset: usize) -> (usize, usize) {
 ///   grammar leaves the action at its default.
 fn resolve(entries: Entries) -> Bindings {
     let mut bindings = Bindings::default();
-    let named = |id: &str| entries.0.iter().any(|(name, _)| name == id);
-    for (name, value) in &entries.0 {
+    for (name, value) in &entries.list {
         if name == "$schema" {
             continue;
         }
         let action = match Action::from_id(name) {
             Some(action) => action,
             None => match Action::from_legacy_name(name) {
-                Some(action) if named(action.id()) => continue,
+                Some(action) if entries.contains(action.id()) => continue,
                 Some(action) => action,
                 None => {
                     bindings
@@ -416,6 +436,20 @@ editor = { undo = "alt+z" }
             [
                 r#""app.exit": expected a key or a list of keys; using the default"#,
                 r#""app.exit.now": unknown keybinding action"#,
+            ]
+        );
+        // A quoted key that continues another key's path makes that key a table as well.
+        let flat = bindings(
+            "\"app.exit.now\" = \"ctrl+w\"\n\"app.exit\" = \"ctrl+q\"\n\"app.exits\" = \"x\"\n",
+            Format::Toml,
+        );
+        assert!(flat.overrides.is_empty());
+        assert_eq!(
+            flat.issues,
+            [
+                r#""app.exit.now": unknown keybinding action"#,
+                r#""app.exit": expected a key or a list of keys; using the default"#,
+                r#""app.exits": unknown keybinding action"#,
             ]
         );
     }

@@ -194,6 +194,47 @@ mod tests {
         assert!(loaded.issues.is_empty());
     }
 
+    #[test]
+    fn files_at_the_cap_load_without_stalling_startup() {
+        // Pad a document of repeated entries up to the cap.
+        fn fill(open: &str, entry: impl Fn(usize) -> String, close: &str) -> String {
+            let mut text = open.to_owned();
+            for index in 0.. {
+                let next = entry(index);
+                if text.len() + next.len() + close.len() > file::MAX_BYTES as usize {
+                    break;
+                }
+                text.push_str(&next);
+            }
+            text.trim_end_matches(',').to_owned() + close
+        }
+        let documents = [
+            (
+                "keybindings.json",
+                fill("{", |index| format!("\"k{index:06}\": \"a\","), "}"),
+            ),
+            (
+                "keybindings.toml",
+                fill("", |index| format!("k{index:06} = \"a\"\n"), ""),
+            ),
+            (
+                "keybindings.toml",
+                fill("", |index| format!("[t{index:05}]\nk = \"a\"\n"), ""),
+            ),
+        ];
+        let started = std::time::Instant::now();
+        for (name, text) in documents {
+            let config = tempfile::tempdir().unwrap();
+            fs::write(config.path().join(name), text).unwrap();
+            let loaded = keybindings(config.path(), None, Platform::default());
+            assert!(loaded.keymap.is_ok());
+            assert!(!loaded.issues.is_empty());
+        }
+        // Each took seconds while entries were compared pairwise.
+        let elapsed = started.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(5), "{elapsed:?}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_pipe_in_place_of_the_file_is_an_error() {

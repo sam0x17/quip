@@ -18,6 +18,7 @@ pub(crate) use actions::{Action, Platform};
 pub(crate) use key::KeyId;
 
 use crossterm::event::KeyEvent;
+use std::collections::HashSet;
 
 /// The keys of every action: Pi's defaults for the platform, replaced per action by the user's
 /// keybinding file.
@@ -61,15 +62,10 @@ impl Keymap {
             };
         }
         for binding in &mut bindings {
-            let mut index = 0;
-            while index < binding.keys.len() {
-                let raw = binding.keys[index].raw();
-                if binding.keys[..index].iter().any(|key| key.raw() == raw) {
-                    binding.keys.remove(index);
-                } else {
-                    index += 1;
-                }
-            }
+            let mut seen = HashSet::new();
+            binding
+                .keys
+                .retain(|key| seen.insert(Box::<str>::from(key.raw())));
         }
         Self { platform, bindings }
     }
