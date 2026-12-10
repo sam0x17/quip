@@ -218,11 +218,11 @@ to an apply class:
 
 | Class | Settings | Takes effect |
 |---|---|---|
-| `client` | `auto_update`, `external_editor`, `[appearance]` | In the terminal that saved it; other terminals when they start |
+| `client` | `auto_update`, `external_editor`, `[appearance]`, `[ui]` | In the terminal that saved it; other terminals when they start. Terminals read `[ui]` only when they start |
 | `next_use` | `lightpanda`, `[agents]`, `[mcp]`, `[extensions]`, `prompt_paths`, `[goals]`, `[images]` except `auto_resize` | The next time the daemon uses it, such as before a tool call or, for `[images]`, a model request; `[goals]` at the next daemon start's goal recovery, with no restart reported as pending |
 | `next_turn` | `system_prompt`, `[skills]`, `[context]`, `[thinking]` | When the next turn starts; a running turn keeps its prompt, skills, compaction policy and thinking levels |
 | `next_daemon_start` | `[execution]`, `[model_storage]`, `lightpanda_executable`, `lightpanda_idle_timeout_seconds` | When the daemon next starts |
-| `unused` | `[ui]`, `images.auto_resize` | Saved; nothing reads them yet |
+| `unused` | `images.auto_resize` | Saved; nothing reads it yet |
 
 Each edit prints a receipt with the new `desired_stamp`, an `activation` naming
 the slowest class among the changes (or `none`), and a `changes` list of
@@ -340,12 +340,14 @@ Settings also accept the preference tables `[context]` (`auto_compaction`,
 compaction section above describes, and `[thinking]` at the next turn, as the
 chat model section below describes. It reads `[goals]` when it starts, as
 "Persistent goals" below describes, and `[images] block_images` before each
-model request, as the image section above describes. `[ui]` and
-`images.auto_resize` are validated and saved, but no behavior reads them yet;
-the features that use them will, and their apply class is `unused` until then.
-Defaults are never written. The same rollback limit applies: a build from
-before these tables refuses a file that contains one, even an empty one, and
-names it, so remove them before rolling back.
+model request, as the image section above describes. Chat terminals read
+`[ui]` when they start, as "Terminal preferences" below describes.
+`images.auto_resize` is validated and saved, but no behavior reads it yet, and
+its apply class is `unused` until one does. Defaults are never written. The
+same rollback limit applies: a build from before these tables refuses a file
+that contains one, even an empty one, and names it, so remove them before
+rolling back. A build that has the tables but does not read `[ui]` accepts the
+table and ignores it, and reports its apply class as `unused`.
 `[thinking].default` takes any of Pi's levels, `off`, `minimal`, `low`,
 `medium`, `high`, `xhigh` and `max`. A build from before that refuses a file
 whose default is `minimal`, `medium` or `max` with "invalid settings: unknown
@@ -1597,6 +1599,7 @@ reference. Full text remains stored for model replay and print output.
 | Ctrl-Up / Ctrl-Down | Fullscreen only: move the previous or next prompt to the top. Ctrl-Shift-Up and Ctrl-Shift-Down do the same except on WSL |
 | Ctrl-Shift-F | Fullscreen only: search the transcript. On WSL, use Ctrl-F |
 | Esc | Interrupt an active turn or return from the picker to an attached chat |
+| Esc twice within 500 ms | On an idle chat with an empty draft, open `/tree`, `/fork` or nothing, as `[ui] double_escape_action` sets |
 | Ctrl-C | Clear the draft and show “Press Ctrl+C again to close” for 500 ms |
 | Ctrl-C twice, Ctrl-D on an empty draft, or `/quit` | Detach the client while accepted work continues |
 
@@ -1834,11 +1837,30 @@ resume picker marks a chat that waits to retry `retrying`. The daemon does not
 retry failed requests yet, so today only the `Error:` lines appear, and a
 failed request blocks the turn as before.
 
-Use `--tui-mode=regular` to keep the chat on the main terminal screen.
-The resume picker opens on that screen
-before entering the default fullscreen chat. `quip resume` opens the All view
+Use `--tui-mode=regular`, or `[ui] tui_mode = "regular"` in settings, to keep
+the chat on the main terminal screen. The flag wins over the setting. The
+resume picker opens on that screen before entering the default fullscreen
+chat. `quip resume` opens the All view
 when another project has a running or waiting chat. Use Tab to switch scopes.
 In-chat MCP server controls are in development.
+
+### Terminal preferences
+
+Chat terminals read the `[ui]` table of `~/.quip/settings.toml` when they
+start. The keys and values are Pi's. Change them with `quip settings set`, as
+in `quip settings set ui.quiet_startup true`, or by editing the file, then
+start the terminal again. An open chat keeps the values it started with. If
+the settings cannot be read, the terminal uses the defaults and says why once
+a chat opens.
+
+| Key | Values | Effect |
+|---|---|---|
+| `tui_mode` | `fullscreen` (default), `regular` | The screen chat uses. `--tui-mode` overrides it for one launch |
+| `double_escape_action` | `tree` (default), `fork`, `none` | What two Esc presses less than 500 ms apart do on an idle chat with an empty draft. As in Pi, Esc during a turn still interrupts it, and Esc with a draft opens nothing |
+| `tree_filter_mode` | `default` (default), `no-tools`, `user-only`, `labeled-only`, `all` | The filter `/tree` opens with. The filter keys still change it, and `/fork` lists every user message |
+| `quiet_startup` | `false` (default), `"header"`, `true` | `"header"` keeps the logo, version and key hints but leaves the loaded `[Context]` and `[Prompts]` lists out of the Ctrl+O view. `true` draws no header, so the chat starts with its transcript. Resource diagnostics and extension issues still appear when Ctrl+O expands the header |
+| `editor_padding_x` | 0 (default) to 3 | Columns of space on each side of the draft and the completion menu, narrowed on a small terminal as Pi narrows them |
+| `autocomplete_max_visible` | 3 to 20, default 5 | Rows the completion menu shows. Page Up and Page Down move its selection by that many |
 
 ### Print, piped input, and JSONL
 
