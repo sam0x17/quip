@@ -152,6 +152,24 @@ fn picker_row(session: Session, ephemeral: bool, first_prompt: &str) -> PickerRo
     }
 }
 
+/// Select a picker row and confirm its deletion, as Ctrl+D then `y` do.
+fn delete_picker_row(app: &mut App, id: SessionId, actions: &mpsc::Sender<Action>) {
+    app.selected = app
+        .filtered_rows()
+        .iter()
+        .position(|row| row.session.id == id)
+        .unwrap();
+    app.key(key(KeyCode::Char('d'), KeyModifiers::CONTROL), actions);
+    app.key(key(KeyCode::Char('y'), KeyModifiers::NONE), actions);
+}
+
+fn rows_section(log: &str) -> &str {
+    log.split("=== All rendered lines with visible widths ===\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\n\n=== Agent messages").next())
+        .unwrap()
+}
+
 #[test]
 fn the_log_holds_pis_three_parts_then_the_client_state() {
     let (session, branch, run) = (SessionId::new(), BranchId::new(), RunId::new());
@@ -172,6 +190,7 @@ fn the_log_holds_pis_three_parts_then_the_client_state() {
         lines: &lines,
         messages: &messages,
         ephemeral: false,
+        lists_ephemeral: false,
         client: client(session, branch, run),
     };
     let expected = format!(
@@ -213,6 +232,7 @@ fn a_detached_client_names_no_session_and_escapes_its_terminal_variables() {
         lines: &[],
         messages: &[],
         ephemeral: false,
+        lists_ephemeral: false,
         client: Client {
             fullscreen: false,
             term: Some("xterm\u{1b}[31m".into()),
@@ -257,6 +277,7 @@ fn a_message_line_over_a_mebibyte_keeps_only_its_id_and_size() {
         lines: &[],
         messages: &messages,
         ephemeral: false,
+        lists_ephemeral: false,
         client: client(session, branch, run),
     };
     let log = written(&report, MAX_LOG_BYTES);
@@ -287,6 +308,7 @@ fn messages_stop_with_a_truncation_line_at_the_size_limit() {
         lines: &[],
         messages: &messages,
         ephemeral: false,
+        lists_ephemeral: false,
         client: client(session, branch, run),
     };
     let full = written(&report, MAX_LOG_BYTES);
@@ -318,6 +340,7 @@ fn an_ephemeral_chat_keeps_only_row_widths() {
         lines: &lines,
         messages: &messages,
         ephemeral: true,
+        lists_ephemeral: false,
         client: client(session, branch, run),
     };
     let log = written(&report, MAX_LOG_BYTES);
@@ -345,6 +368,7 @@ fn saving_replaces_the_log_with_a_private_file_in_a_private_directory() {
         lines: &[],
         messages: &[],
         ephemeral: false,
+        lists_ephemeral: false,
         client: client(session, branch, run),
     };
     let path = save(state.path(), &report).unwrap();
@@ -588,6 +612,109 @@ fn an_ephemeral_chat_writes_widths_without_its_content() {
     assert!(log.contains("\n[0] (w="));
     assert!(log.contains("=== Agent messages (JSONL) ===\n<omitted: ephemeral chat>\n\n"));
     assert!(log.ends_with("ephemeral: true\n"));
+}
+
+#[test]
+fn the_resume_picker_over_a_chat_leaves_out_the_rows_that_name_an_ephemeral_chat() {
+    let (mut app, state) = chat_with_state();
+    let current = app.session.clone().unwrap();
+    let unnamed = other_chat(&app, "");
+    let named = other_chat(&app, "Secret name");
+    let rows = || {
+        vec![
+            picker_row(current.clone(), false, "Prompt about opal"),
+            picker_row(unnamed.clone(), true, "EPHEMERALSECRET prompt"),
+            picker_row(named.clone(), true, "hidden first prompt"),
+        ]
+    };
+    let (tx, mut rx) = mpsc::channel(4);
+    app.update(Update::Picker(rows()));
+    app.picker_all = true;
+    let shown = draw(&mut app, 100, 30).join("\n");
+    assert!(shown.contains("EPHEMERALSECRET prompt"), "{shown}");
+    assert!(shown.contains("Secret name"), "{shown}");
+
+    app.key(debug_key('d', SHIFT_CTRL), &tx);
+    let log = read_log(&state);
+    assert!(!log.contains("EPHEMERALSECRET"), "{log}");
+    assert!(!log.contains("Secret name"), "{log}");
+    for row in rows_section(&log).lines() {
+        assert!(row.ends_with(" \"<omitted: ephemeral chat>\""), "{row}");
+    }
+    // The attached chat is persistent, so its messages stay.
+    assert!(log.contains("Reply about jade"), "{log}");
+    assert!(log.ends_with("ephemeral: false\n"), "{log}");
+
+    // Its rename prompt shows the name in the query.
+    app.selected = app
+        .filtered_rows()
+        .iter()
+        .position(|row| row.session.id == named.id)
+        .unwrap();
+    app.key(key(KeyCode::Char('r'), KeyModifiers::CONTROL), &tx);
+    assert_eq!(app.editor.text(), "Secret name");
+    app.key(debug_key('d', SHIFT_CTRL), &tx);
+    assert!(!read_log(&state).contains("Secret name"));
+    app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+
+    // After the last ephemeral row is deleted, the header names it for a moment.
+    app.update(Update::Picker(vec![
+        picker_row(current.clone(), false, "Prompt about opal"),
+        picker_row(named.clone(), true, "hidden first prompt"),
+    ]));
+    app.picker_all = true;
+    delete_picker_row(&mut app, named.id, &tx);
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        Action::Delete {
+            ephemeral: true,
+            ..
+        }
+    ));
+    let mut deleted = named.clone();
+    deleted.archived = true;
+    app.update(Update::Deleted(deleted));
+    assert!(app.rows.iter().all(|row| !row.ephemeral));
+    let shown = draw(&mut app, 100, 30).join("\n");
+    assert!(shown.contains("Deleted chat Secret name."), "{shown}");
+    app.key(debug_key('d', SHIFT_CTRL), &tx);
+    assert!(!read_log(&state).contains("Secret name"));
+    // Once the header clears, the picker's rows are written.
+    app.picker_flash = None;
+    app.key(debug_key('d', SHIFT_CTRL), &tx);
+    let log = read_log(&state);
+    assert!(log.contains("Resume Session"), "{log}");
+
+    // A persistent chat's deletion is written as shown.
+    let old = other_chat(&app, "Old plans");
+    app.update(Update::Picker(vec![
+        picker_row(current.clone(), false, "Prompt about opal"),
+        picker_row(old.clone(), false, "old prompt"),
+    ]));
+    app.picker_all = true;
+    delete_picker_row(&mut app, old.id, &tx);
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        Action::Delete {
+            ephemeral: false,
+            ..
+        }
+    ));
+    let mut deleted = old;
+    deleted.archived = true;
+    app.update(Update::Deleted(deleted));
+    app.key(debug_key('d', SHIFT_CTRL), &tx);
+    assert!(read_log(&state).contains("Deleted chat Old plans."));
+
+    // Back in the chat, the ephemeral rows are off screen and the transcript is written.
+    app.update(Update::Picker(rows()));
+    app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+    assert!(app.screen == super::super::Screen::Chat);
+    app.key(debug_key('d', SHIFT_CTRL), &tx);
+    let log = read_log(&state);
+    assert!(rows_section(&log).contains("opal"), "{log}");
+    assert!(!log.contains("EPHEMERALSECRET"), "{log}");
+    assert!(rx.try_recv().is_err());
 }
 
 #[test]

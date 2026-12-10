@@ -1317,6 +1317,10 @@ impl App {
     fn forget_deleted_chat(&mut self, session: &Session, notice: &str) {
         let family =
             |row: &PickerRow| row.session.id == session.id || row.session.root_id == session.id;
+        let ephemeral = self
+            .rows
+            .iter()
+            .any(|row| row.session.id == session.id && row.ephemeral);
         let removed: Vec<_> = self
             .rows
             .iter()
@@ -1407,7 +1411,7 @@ impl App {
             self.status = notice.to_owned();
             self.picker_notice = Some(notice.to_owned());
         } else {
-            self.flash(notice, delete::FlashKind::Done);
+            self.flash_naming(notice, delete::FlashKind::Done, ephemeral);
         }
     }
 

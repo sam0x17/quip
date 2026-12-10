@@ -882,7 +882,10 @@ not redacted: it holds the transcript as shown, though no environment values
 other than `TERM` and `TERM_PROGRAM`, settings or credentials. The directory
 is created private and the file is readable only by you. For an ephemeral
 chat, every row and the messages read `<omitted: ephemeral chat>`, and only
-the row widths remain. As in Pi, `/debug` works while a turn runs, is not in
+the row widths remain. The rows are left out the same way while the resume
+picker names an ephemeral chat, in a row, a row's rename or delete prompt, or
+the note that it was deleted; a persistent chat's messages are still written.
+As in Pi, `/debug` works while a turn runs, is not in
 the slash menu or the input history, and only the exact text counts:
 `/debug` with arguments is ordinary input, so a prompt template named `debug`
 still runs. A write that fails shows `Debug log failed:` and the error in the

@@ -2,7 +2,7 @@
 //! each row's visible width, then the loaded messages as JSON lines. Quip adds a section of client
 //! state. The exact submitted text `/debug` and Shift+Ctrl+D write it, as in Pi.
 
-use super::App;
+use super::{App, Screen};
 use crate::{
     keymap::{KeyId, Platform},
     terminal::line_to_ansi,
@@ -60,8 +60,11 @@ struct Report<'a> {
     lines: &'a [Line<'static>],
     /// The history page the client holds, oldest first.
     messages: &'a [ConversationNode],
-    /// An ephemeral chat's rows and messages are left out of the file.
+    /// The attached chat is ephemeral, so its rows and messages are left out of the file.
     ephemeral: bool,
+    /// The resume picker names an ephemeral chat, so the rows are left out though the attached
+    /// chat is persistent. Its messages stay.
+    lists_ephemeral: bool,
     client: Client,
 }
 
@@ -95,8 +98,9 @@ fn write_limited(out: &mut impl Write, report: &Report<'_>, limit: usize) -> io:
     writeln!(out, "Total lines: {}", report.lines.len())?;
     writeln!(out)?;
     writeln!(out, "=== All rendered lines with visible widths ===")?;
+    let private_rows = report.ephemeral || report.lists_ephemeral;
     for (index, line) in report.lines.iter().enumerate() {
-        let text = if report.ephemeral {
+        let text = if private_rows {
             json(OMITTED)
         } else {
             json(&line_to_ansi(line))
@@ -204,6 +208,7 @@ impl App {
             lines: &lines,
             messages: &self.nodes,
             ephemeral: self.ephemeral,
+            lists_ephemeral: self.picker_names_ephemeral(),
             client: Client {
                 fullscreen: self.fullscreen,
                 term: environment("TERM"),
@@ -224,6 +229,14 @@ impl App {
             }
             Err(error) => self.status = safe_text(&format!("{FAILED}{error}")),
         }
+    }
+
+    /// Whether the resume picker on screen names an ephemeral chat: in a row (its name, first
+    /// prompt or goal), in a row's rename or delete prompt, or in the header after deleting it.
+    fn picker_names_ephemeral(&self) -> bool {
+        self.screen == Screen::Picker
+            && (self.rows.iter().any(|row| row.ephemeral)
+                || self.live_flash().is_some_and(|flash| flash.ephemeral))
     }
 }
 
