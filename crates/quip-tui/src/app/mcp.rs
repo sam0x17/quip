@@ -670,6 +670,9 @@ pub(super) struct Manager {
     /// Reconnects that subcommands picked from an update, which the app
     /// sends after it.
     reconnects: Vec<McpReconnect>,
+    /// The attached chat's latest view, which completes `/mcp reconnect`'s
+    /// server as Pi completes it from its live servers.
+    view: Option<McpSessionView>,
 }
 
 impl Manager {
@@ -827,8 +830,15 @@ impl App {
                 }
                 return;
             }
-            (McpUpdate::View(view), Some(panel)) => return panel.update(view.map(|view| *view)),
-            (McpUpdate::View(_), None) => return,
+            (McpUpdate::View(view), panel) => {
+                if attached && let Ok(view) = &view {
+                    self.mcp.view = Some(view.as_ref().clone());
+                }
+                if let Some(panel) = panel {
+                    panel.update(view.map(|view| *view));
+                }
+                return;
+            }
             (McpUpdate::SwitchFailed { name, message }, Some(panel)) => {
                 panel.messages.insert(name, message);
                 return;
@@ -843,6 +853,48 @@ impl App {
                 kept => *kept = Some((session_id, BTreeMap::from([(name, message)]))),
             }
         }
+    }
+
+    /// Pi's `getArgumentCompletions` for `/mcp` over the chat's latest view:
+    /// the subcommands for the first word, and after `reconnect ` the
+    /// servers with a connection whose names start with the second word.
+    /// Nothing completes a server to sign in to or a third word.
+    pub(super) fn mcp_arguments(&self, text: &str) -> Option<Vec<SelectItem>> {
+        // JavaScript's `trimStart().split(/\s+/)`, which ends with an empty
+        // word after a space.
+        let text = text.trim_start();
+        let mut words: Vec<_> = text.split_whitespace().collect();
+        if text.is_empty() || text.ends_with(char::is_whitespace) {
+            words.push("");
+        }
+        let items: Vec<_> = match words.as_slice() {
+            [action] => ["login", "logout", "reconnect"]
+                .into_iter()
+                .filter(|item| item.starts_with(action))
+                .map(|item| SelectItem::new(format!("{item} "), item, ""))
+                .collect(),
+            ["reconnect", server] => self
+                .mcp
+                .view
+                .iter()
+                .filter(|view| {
+                    self.session
+                        .as_ref()
+                        .is_some_and(|session| session.id == view.session_id)
+                })
+                .flat_map(|view| &view.servers)
+                .filter(|row| reconnectable(row) && row.name.starts_with(server))
+                .map(|row| {
+                    SelectItem::new(
+                        format!("reconnect {}", row.name),
+                        &row.name,
+                        state_text(row, true),
+                    )
+                })
+                .collect(),
+            _ => return None,
+        };
+        (!items.is_empty()).then_some(items)
     }
 
     /// Acts on a subcommand once the chat's view arrived.

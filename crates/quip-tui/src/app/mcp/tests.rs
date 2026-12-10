@@ -1450,6 +1450,132 @@ fn a_settled_chat_warns_about_settings_errors_and_failed_servers() {
     assert_eq!(attention(&overridden), None);
 }
 
+/// `/mcp`'s argument items for `text`, as value, label and description.
+fn arguments(app: &App, text: &str) -> Option<Vec<(String, String, String)>> {
+    app.mcp_arguments(text).map(|items| {
+        items
+            .into_iter()
+            .map(|item| (item.value, item.label, item.description))
+            .collect()
+    })
+}
+
+fn item(value: &str, label: &str, description: &str) -> (String, String, String) {
+    (value.into(), label.into(), description.into())
+}
+
+#[test]
+fn mcp_arguments_complete_like_pi_from_the_chats_latest_view() {
+    let mut app = attached();
+    let session_id = app.session.as_ref().unwrap().id;
+    let subcommands = [
+        item("login ", "login", ""),
+        item("logout ", "logout", ""),
+        item("reconnect ", "reconnect", ""),
+    ];
+    assert_eq!(arguments(&app, "").unwrap(), subcommands);
+    assert_eq!(arguments(&app, "  lo").unwrap(), subcommands[..2]);
+    assert_eq!(arguments(&app, "re").unwrap(), subcommands[2..]);
+    assert_eq!(arguments(&app, "x"), None);
+    // Servers complete from the chat's latest view, which any view brings,
+    // also with the manager closed.
+    assert_eq!(arguments(&app, "reconnect "), None);
+    app.update(viewed(session_id));
+    assert!(app.mcp.panel.is_none());
+    assert_eq!(
+        arguments(&app, "reconnect ").unwrap(),
+        [
+            item("reconnect notes", "notes", "connected · 1 tool"),
+            item("reconnect broken", "broken", "failed: spawn /nope ENOENT"),
+            item("reconnect lightpanda", "lightpanda", "connecting…"),
+            item("reconnect Zed_1", "Zed_1", "disconnected"),
+            item("reconnect zed-2", "zed-2", "disconnected"),
+        ]
+    );
+    // Pi's `startsWith`, which minds case, after any run of spaces.
+    assert_eq!(
+        arguments(&app, "reconnect  z").unwrap(),
+        [item("reconnect zed-2", "zed-2", "disconnected")]
+    );
+    for text in [
+        "reconnect nope",
+        "reconnect notes ",
+        "reconnect notes now",
+        "login ",
+        "logout n",
+        "status ",
+    ] {
+        assert_eq!(arguments(&app, text), None, "{text}");
+    }
+    // A failed request keeps the last view; another chat's view is not this
+    // chat's, and attaching another chat forgets it.
+    app.update(Update::McpSession {
+        session_id,
+        update: McpUpdate::View(Err(crate::network::MCP_LOST.into())),
+    });
+    assert_eq!(arguments(&app, "reconnect n").unwrap().len(), 1);
+    let mut other = view(SessionId::new());
+    other.servers.truncate(1);
+    other.servers[0].name = "elsewhere".into();
+    app.update(Update::McpSession {
+        session_id: other.session_id,
+        update: McpUpdate::View(Ok(Box::new(other))),
+    });
+    assert_eq!(arguments(&app, "reconnect e"), None);
+    let mut another = app.session.clone().unwrap();
+    another.id = SessionId::new();
+    another.root_id = another.id;
+    app.update(Update::Attached {
+        ephemeral: false,
+        session: Box::new(another),
+        branch: app.branch.clone().unwrap(),
+        nodes: Vec::new(),
+        run: None,
+    });
+    assert_eq!(arguments(&app, "reconnect "), None);
+}
+
+#[test]
+fn typing_mcp_arguments_opens_pis_menu_and_tab_completes_them() {
+    let mut app = attached();
+    let session_id = app.session.as_ref().unwrap().id;
+    app.update(viewed(session_id));
+    let (actions, mut messages) = mpsc::channel(4);
+    let press = |app: &mut App, code| app.key(key(code, KeyModifiers::NONE), &actions);
+    let menu = |app: &App| -> Vec<String> {
+        app.input
+            .menu
+            .render(80, Default::default(), Default::default())
+            .iter()
+            .map(|line| line.to_string().trim_end().to_owned())
+            .collect()
+    };
+    for ch in "/mcp rec".chars() {
+        press(&mut app, KeyCode::Char(ch));
+    }
+    assert_eq!(menu(&app), ["→ reconnect"]);
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.editor.text(), "/mcp reconnect ");
+    press(&mut app, KeyCode::Char('b'));
+    assert_eq!(
+        menu(&app),
+        ["→ broken                          failed: spawn /nope ENOENT"]
+    );
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.editor.text(), "/mcp reconnect broken");
+    assert!(
+        messages.try_recv().is_err(),
+        "Enter completed without submitting"
+    );
+    press(&mut app, KeyCode::Enter);
+    match messages.try_recv() {
+        Ok(Action::McpCommand { command, .. }) => {
+            assert_eq!(command, McpCommand::Reconnect(Some("broken".into())));
+        }
+        _ => panic!("the subcommand did not run"),
+    }
+}
+
 #[test]
 fn names_sort_like_javascript_locale_compare() {
     let mut names = ["zed-2", "Zed_1", "b", "B", "a10", "a9", "a-b", "ab", "a_b"];
