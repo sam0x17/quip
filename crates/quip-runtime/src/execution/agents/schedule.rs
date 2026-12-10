@@ -581,7 +581,11 @@ fn capture_reply(
     policy: &AgentPolicy,
     now: TimestampMs,
 ) -> quip_store::Result<()> {
-    if let Some(reply) = final_reply(store, run.branch_id, child, answer)? {
+    // Only this run's own final response is a reply; an answer run that
+    // ended before generating leaves an earlier one at the end of the branch.
+    if let Some(reply) = final_reply(store, run.branch_id, child, answer)?
+        && run.final_response == Some(reply.node)
+    {
         store.capture_reply(run.id, &reply, policy, now)?;
     }
     Ok(())
