@@ -408,7 +408,7 @@ fn validate_instances(
     let instances = imported
         .and_then(QwenPiPreferences::instances)
         .or(match execution {
-            ExecutionSettings::ManagedOmlx(active) => Some(active.instances),
+            ExecutionSettings::ManagedOmlx(active) => active.instances,
             _ => None,
         });
     if let Some(instances) = instances {
@@ -646,8 +646,8 @@ mod linux_tests {
         let settings = Settings {
             execution: ExecutionSettings::ManagedLlamaCpp(ManagedLlamaSettings {
                 model: "qwen4-standard".into(),
-                context_tokens: 16_384,
-                output_tokens: 2_048,
+                context_tokens: Some(16_384),
+                output_tokens: Some(2_048),
                 max_active_runs: 3,
                 replay_thinking: false,
                 ..ManagedLlamaSettings::default()
@@ -672,7 +672,7 @@ mod linux_tests {
         assert_eq!(managed.model, "qwen4-standard");
         assert_eq!(
             (managed.context_tokens, managed.output_tokens),
-            (16_384, 2_048)
+            (Some(16_384), Some(2_048))
         );
         assert_eq!(
             (managed.max_active_runs, managed.replay_thinking),
@@ -696,8 +696,12 @@ mod linux_tests {
             panic!("expected managed Linux")
         };
         assert_eq!(managed.model, DEFAULT_MODEL_ID);
-        assert_eq!(managed.context_tokens, 32_768);
-        assert_eq!(managed.output_tokens, 1_024);
+        assert_eq!(
+            (managed.context_tokens, managed.output_tokens),
+            (None, None)
+        );
+        assert_eq!(managed.configured_context_tokens(), 32_768);
+        assert_eq!(managed.configured_output_tokens(), 1_024);
         assert_eq!(managed.max_active_runs, 2);
         assert!(!managed.replay_thinking);
         assert!(settings.validate().is_ok());
@@ -720,7 +724,7 @@ mod linux_tests {
         };
         assert_eq!(
             (managed.context_tokens, managed.output_tokens),
-            (8_192, 1_024)
+            (Some(8_192), Some(1_024))
         );
         let notice = capacity_notice(&execution).unwrap();
         for expected in [
@@ -742,13 +746,14 @@ mod linux_tests {
         let ExecutionSettings::ManagedLlamaCpp(managed) = &execution else {
             panic!("expected managed Linux")
         };
-        assert_eq!(managed.context_tokens, 32_768);
+        assert_eq!(managed.context_tokens, None);
+        assert_eq!(managed.configured_context_tokens(), 32_768);
         assert_eq!(capacity_notice(&execution), None);
 
         for chosen in [4_096, 16_384, 65_536] {
             let execution = linux_settings(
                 ExecutionSettings::ManagedLlamaCpp(ManagedLlamaSettings {
-                    context_tokens: chosen,
+                    context_tokens: Some(chosen),
                     ..ManagedLlamaSettings::default()
                 }),
                 DEFAULT_MODEL_ID,
@@ -757,7 +762,7 @@ mod linux_tests {
             let ExecutionSettings::ManagedLlamaCpp(managed) = &execution else {
                 panic!("expected managed Linux")
             };
-            assert_eq!(managed.context_tokens, chosen);
+            assert_eq!(managed.context_tokens, Some(chosen));
             assert_eq!(capacity_notice(&execution), None);
         }
     }

@@ -160,8 +160,9 @@ in the current client.
 
 With
 managed oMLX, it also selects the model, sets the RAM-limited instance count,
-and sets the idle unload interval in seconds. Use `0` to keep models loaded
-while the daemon runs. When you select a model whose weights are missing,
+and sets the idle unload interval in seconds. A changed count is saved as a
+pin; saving an automatic count unchanged keeps it automatic. Use `0` to
+keep models loaded while the daemon runs. When you select a model whose weights are missing,
 choose **Save and apply changes** to download and verify it. The panel shows
 bytes, speed and ETA. Esc cancels the transfer and keeps the draft. Saving
 again resumes a partial download when the source still matches.
@@ -196,6 +197,23 @@ receipts when it starts. When the running daemon uses a different ceiling,
 the doctor reports a notice with both values. Quip does not run capacity
 measurements yet; until a probe writes a receipt, the configured limit is
 unmeasured.
+
+Capacity values in the settings file are pins, and a missing value is
+automatic. Quip does not measure capacity yet, so automatic values match
+earlier releases:
+
+- Managed oMLX `instances`: without it, one instance runs. Earlier releases
+  always saved this key, so an existing file keeps its count as a pin. Remove
+  the line to make the count automatic; earlier builds read a missing count as
+  one instance.
+- Managed oMLX `context_tokens`: a context pin from 16,384 tokens to the
+  model's limit. Without it, the model limit applies. Builds before this one
+  refuse a managed oMLX file that sets it, so remove the line before rolling
+  back to one.
+- Managed llama.cpp `context_tokens` and `output_tokens`: without them, the
+  shipped defaults of 32,768 and 1,024 tokens apply. An explicit value stays
+  in the file as a pin, even when it equals the default. Earlier builds read
+  both keys the same way, so a rollback needs no edit.
 
 `quip start`, `quip stop`, and `quip restart` use the same service controls as
 their `quip daemon` counterparts. Stop and restart refuse while work is active.

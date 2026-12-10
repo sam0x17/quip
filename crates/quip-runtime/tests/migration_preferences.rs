@@ -71,7 +71,7 @@ fn reviewed_preferences_overlay_supported_fields_and_preserve_source_and_quip_ov
     );
     let mut engine = ManagedOmlxSettings::new("/python".into());
     preferences.apply_engine(&mut engine);
-    assert_eq!(engine.instances.get(), 2);
+    assert_eq!(engine.instances, std::num::NonZeroU32::new(2));
     assert_eq!(engine.idle_timeout_seconds, 0);
     let report = serde_json::to_string(&preferences.review).unwrap();
     assert!(report.contains("qwen_pi.future_setting"));

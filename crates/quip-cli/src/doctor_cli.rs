@@ -657,7 +657,8 @@ fn check_backend(
                     Status::Ok,
                     format!(
                         "Managed oMLX preflight passed for {} ({} instances). Weights match the local verification receipt.",
-                        managed.model, managed.instances
+                        managed.model,
+                        managed.instance_count()
                     ),
                 ),
                 Err(SettingsError::ManagedOmlx(OmlxError::Io(error)))

@@ -51,7 +51,7 @@ impl Source for SettingsSource {
             ExecutionSettings::ManagedOmlx(managed) => (
                 Some(managed.model.clone()),
                 Some(ManagedOmlxDraft {
-                    instances: managed.instances,
+                    instances: managed.instance_count(),
                     idle_timeout_seconds: managed.idle_timeout_seconds,
                 }),
                 maximum_instances().ok(),
@@ -332,7 +332,8 @@ impl EditSession {
                 external.model.clone_from(alias);
             }
             (ExecutionSettings::ManagedOmlx(managed), Some(model), Some(preferences)) => {
-                if preferences.instances != managed.instances {
+                // An unchanged count keeps an automatic count automatic.
+                if preferences.instances != managed.instance_count() {
                     let limit = self
                         .max_instances
                         .ok_or("Could not determine the RAM limit for separate model instances.")?;
@@ -341,9 +342,9 @@ impl EditSession {
                             "This Mac supports at most {limit} separate model instances."
                         ));
                     }
+                    managed.instances = Some(preferences.instances);
                 }
                 managed.model.clone_from(model);
-                managed.instances = preferences.instances;
                 managed.idle_timeout_seconds = preferences.idle_timeout_seconds;
             }
             (ExecutionSettings::ManagedLlamaCpp(managed), Some(model), Some(preferences)) => {
@@ -723,10 +724,22 @@ mod tests {
         assert!(session.validate(&draft).unwrap_err().contains("60"));
         draft.managed_omlx.as_mut().unwrap().idle_timeout_seconds = 0;
         let candidate = session.candidate(&draft).unwrap();
-        managed.instances = NonZeroU32::new(2).unwrap();
-        managed.model = "qwen4-standard".into();
-        managed.idle_timeout_seconds = 0;
-        assert_eq!(candidate.execution, ExecutionSettings::ManagedOmlx(managed));
+        let mut expected = managed.clone();
+        expected.instances = NonZeroU32::new(2);
+        expected.model = "qwen4-standard".into();
+        expected.idle_timeout_seconds = 0;
+        assert_eq!(
+            candidate.execution,
+            ExecutionSettings::ManagedOmlx(expected)
+        );
+
+        // Saving without changing the count leaves an automatic count automatic.
+        draft.managed_omlx.as_mut().unwrap().instances = managed.instance_count();
+        let candidate = session.candidate(&draft).unwrap();
+        let ExecutionSettings::ManagedOmlx(saved) = candidate.execution else {
+            panic!("expected managed oMLX");
+        };
+        assert_eq!(saved.instances, None);
     }
 
     #[tokio::test]
@@ -767,7 +780,7 @@ mod tests {
             RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
         let store = SettingsStore::open(&paths.config).unwrap();
         let managed = quip_runtime::settings::ManagedLlamaSettings {
-            context_tokens: 12_288,
+            context_tokens: Some(12_288),
             max_active_runs: 4,
             ..Default::default()
         };

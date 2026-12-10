@@ -242,7 +242,7 @@ impl QwenPiPreferences {
 
     pub fn apply_engine(&self, settings: &mut ManagedOmlxSettings) {
         if let Some(instances) = self.instances() {
-            settings.instances = instances;
+            settings.instances = Some(instances);
         }
         if let Some(timeout) = self.qwen.idle_timeout_seconds {
             settings.idle_timeout_seconds = timeout;
@@ -290,7 +290,7 @@ fn parse_qwen(
     }
     let defaults = ManagedOmlxSettings::new(PathBuf::new());
     validate_preferences(
-        values.instances.unwrap_or(defaults.instances),
+        values.instances.unwrap_or(defaults.instance_count()),
         values
             .idle_timeout_seconds
             .unwrap_or(defaults.idle_timeout_seconds),

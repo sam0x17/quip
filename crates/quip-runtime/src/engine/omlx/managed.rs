@@ -47,7 +47,7 @@ impl ManagedOmlxPlan {
         exec_helper: PathBuf,
     ) -> SettingsResult<Self> {
         let memory = host_memory()?;
-        check_capacity(managed.instances, memory)?;
+        check_capacity(managed.instance_count(), memory)?;
         check_python(&managed.python)?;
         if !exec_helper.is_absolute() || !exec_helper.is_file() {
             return Err(SettingsError::Invalid(
@@ -105,7 +105,7 @@ impl ManagedOmlxPlan {
                 model_id: self.managed.model.clone(),
                 weights: weights.clone(),
                 port,
-                instances: self.managed.instances,
+                instances: self.managed.instance_count(),
                 idle_timeout_seconds: self.managed.idle_timeout_seconds,
             };
             let generation = root.join(format!("generation-{}", CommandId::new()));

@@ -172,17 +172,22 @@ pub enum ExecutionSettings {
 /// earlier 8,192-token default could not hold an agent turn. Reasoning tokens
 /// count against the output limit.
 ///
-/// Saved settings omit capacities equal to the current default. A missing value
-/// follows the shipped default, including later measured changes.
+/// `context_tokens` and `output_tokens` are pins. Saved settings omit a
+/// capacity the user did not choose, and a missing value follows the shipped
+/// default, including later measured changes. An explicit value stays in the
+/// file and is a pin, even when it equals the default. Builds from before
+/// pins read both keys the same way, so a binary rollback needs no edit.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ManagedLlamaSettings {
     pub model: String,
     pub idle_timeout_seconds: u32,
-    #[serde(skip_serializing_if = "ManagedLlamaSettings::default_context")]
-    pub context_tokens: u32,
-    #[serde(skip_serializing_if = "ManagedLlamaSettings::default_output")]
-    pub output_tokens: u32,
+    /// Context pin in tokens. `None` uses [`Self::DEFAULT_CONTEXT_TOKENS`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u32>,
+    /// Output pin in tokens. `None` uses [`Self::DEFAULT_OUTPUT_TOKENS`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u32>,
     pub max_active_runs: usize,
     pub replay_thinking: bool,
 }
@@ -192,8 +197,8 @@ impl Default for ManagedLlamaSettings {
         Self {
             model: default_managed_model(),
             idle_timeout_seconds: default_idle_timeout(),
-            context_tokens: Self::DEFAULT_CONTEXT_TOKENS,
-            output_tokens: Self::DEFAULT_OUTPUT_TOKENS,
+            context_tokens: None,
+            output_tokens: None,
             max_active_runs: default_active_runs(),
             replay_thinking: true,
         }
@@ -208,18 +213,20 @@ impl ManagedLlamaSettings {
     /// how to adopt the current default.
     pub const PREVIOUS_DEFAULT_CONTEXT_TOKENS: u32 = 8_192;
 
-    fn default_context(tokens: &u32) -> bool {
-        *tokens == Self::DEFAULT_CONTEXT_TOKENS
+    /// The `ctx-size` the engine launches with: the pin or the default.
+    pub fn configured_context_tokens(&self) -> u32 {
+        self.context_tokens.unwrap_or(Self::DEFAULT_CONTEXT_TOKENS)
     }
 
-    fn default_output(tokens: &u32) -> bool {
-        *tokens == Self::DEFAULT_OUTPUT_TOKENS
+    /// The output limit: the pin or the default.
+    pub fn configured_output_tokens(&self) -> u32 {
+        self.output_tokens.unwrap_or(Self::DEFAULT_OUTPUT_TOKENS)
     }
 
     /// Explain how to adopt the current default when the saved context is the
     /// earlier default, which is too small for Quip's prompt and tools.
     pub fn previous_default_context_notice(&self) -> Option<String> {
-        (self.context_tokens == Self::PREVIOUS_DEFAULT_CONTEXT_TOKENS).then(|| {
+        (self.context_tokens == Some(Self::PREVIOUS_DEFAULT_CONTEXT_TOKENS)).then(|| {
             format!(
                 "The saved RTX 4090 profile uses 8,192 context tokens, the previous default. \
                  Quip's system prompt and tools need about 10,000 tokens, so agent turns cannot fit. \
@@ -241,11 +248,9 @@ impl ManagedLlamaSettings {
                 "active-run limit must be between 1 and 64",
             ));
         }
-        if self.context_tokens < 2
-            || self.context_tokens > 1_048_576
-            || self.output_tokens == 0
-            || self.output_tokens >= self.context_tokens
-        {
+        let context = self.configured_context_tokens();
+        let output = self.configured_output_tokens();
+        if !(2..=1_048_576).contains(&context) || output == 0 || output >= context {
             return Err(SettingsError::Invalid(
                 "invalid context or output capacity for the CUDA profile",
             ));
@@ -266,8 +271,19 @@ pub struct ManagedOmlxSettings {
     pub python: PathBuf,
     #[serde(default = "default_managed_model")]
     pub model: String,
-    #[serde(default = "one_instance")]
-    pub instances: NonZeroU32,
+    /// Instance pin. `None` is automatic: one instance until a capacity
+    /// measurement chooses the count. Earlier releases always saved this
+    /// key, so an existing file keeps its count as a pin, and a new file
+    /// omits it. A build from before automatic counts reads a missing key
+    /// as one instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instances: Option<NonZeroU32>,
+    /// Context pin in tokens, from 16,384 to the model's limit. `None` is
+    /// automatic: a capacity measurement for this host sets the ceiling.
+    /// Builds from before this key refuse a file that sets it, so remove the
+    /// line before rolling back to one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u32>,
     #[serde(default = "default_idle_timeout")]
     pub idle_timeout_seconds: u32,
     /// If absent, use an available private loopback port selected at startup.
@@ -286,7 +302,8 @@ impl ManagedOmlxSettings {
         Self {
             python,
             model: default_managed_model(),
-            instances: one_instance(),
+            instances: None,
+            context_tokens: None,
             idle_timeout_seconds: default_idle_timeout(),
             port: None,
             max_active_runs: default_active_runs(),
@@ -295,31 +312,43 @@ impl ManagedOmlxSettings {
         }
     }
 
+    /// The pinned instance count, or one when the count is automatic.
+    pub fn instance_count(&self) -> NonZeroU32 {
+        self.instances.unwrap_or(NonZeroU32::MIN)
+    }
+
     fn validate(&self) -> SettingsResult<()> {
         if !self.python.is_absolute() || self.python.as_os_str().len() > 4096 {
             return Err(SettingsError::Invalid(
                 "managed oMLX requires an absolute Python executable path",
             ));
         }
-        if quip_models::catalog::catalog_entry(&self.model).is_none() {
+        let Some(entry) = quip_models::catalog::catalog_entry(&self.model) else {
             return Err(SettingsError::Invalid("unknown model for managed oMLX"));
+        };
+        if self.context_tokens.is_some_and(|tokens| {
+            u64::from(tokens) < quip_agent::compaction::MINIMUM_CONTEXT_CEILING
+                || tokens > entry.mac_profile.context_tokens
+        }) {
+            return Err(SettingsError::Invalid(
+                "the oMLX context pin must be between 16,384 tokens and the model's limit",
+            ));
         }
         if !(1..=64).contains(&self.max_active_runs) {
             return Err(SettingsError::Invalid(
                 "active-run limit must be between 1 and 64",
             ));
         }
-        crate::engine::omlx::validate_preferences(self.instances, self.idle_timeout_seconds)?;
+        crate::engine::omlx::validate_preferences(
+            self.instance_count(),
+            self.idle_timeout_seconds,
+        )?;
         Ok(())
     }
 }
 
 fn default_managed_model() -> String {
     quip_models::catalog::DEFAULT_MODEL_ID.to_owned()
-}
-
-fn one_instance() -> NonZeroU32 {
-    NonZeroU32::MIN
 }
 
 fn default_idle_timeout() -> u32 {

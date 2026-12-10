@@ -155,10 +155,12 @@ impl CapacityTarget {
                 ),
                 model: entry.id.into(),
                 weights: format!("{}@{}", artifact.repository, artifact.revision),
-                instances: managed.instances.get(),
+                instances: managed.instance_count().get(),
                 ple_ssd_offload: managed.qwen4_ple_ssd_offload,
             },
-            configured: u64::from(entry.mac_profile.context_tokens),
+            configured: managed
+                .context_tokens
+                .map_or(u64::from(entry.mac_profile.context_tokens), u64::from),
             model_limit: Some(u64::from(entry.mac_profile.context_tokens)),
         })
     }
@@ -181,7 +183,7 @@ impl CapacityTarget {
                 instances: 1,
                 ple_ssd_offload: false,
             },
-            configured: u64::from(managed.context_tokens),
+            configured: u64::from(managed.configured_context_tokens()),
             model_limit: Some(u64::from(entry.mac_profile.context_tokens)),
         })
     }
@@ -794,6 +796,18 @@ mod tests {
             fingerprint(&["memory_gib=24".into()]),
             fingerprint(&["memory_gib=128".into()])
         );
+    }
+
+    #[test]
+    fn an_omlx_context_pin_is_the_configured_ceiling() {
+        let mut managed = ManagedOmlxSettings::new("/python".into());
+        let automatic = CapacityTarget::omlx(&managed).unwrap();
+        assert_eq!(automatic.configured, 1_048_576);
+        managed.context_tokens = Some(65_536);
+        let pinned = CapacityTarget::omlx(&managed).unwrap();
+        assert_eq!(pinned.configured, 65_536);
+        assert_eq!(pinned.profile, automatic.profile);
+        assert_eq!(pinned.resolve(Path::new("/nonexistent")).limit, 65_536);
     }
 
     #[test]
