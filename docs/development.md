@@ -453,19 +453,24 @@ though no command runs them yet:
   seven eighths. A pass whose peak stayed within 85% of `B` steps up 6.25%
   once if the soft budget allows. After three validations without a pass,
   the largest calibration that passed stands, 131,072 tokens when both
-  did. When another backend loads a model,
+  did. Calibrations reused from an earlier run are asked again first,
+  largest first, and the first that passes in this run stands; when none
+  does, the run fails. When another backend loads a model,
   or free memory falls under 12% while the probe's own peak stayed within
   `B`, the probe stops its engine, waits 30 seconds and retries the step
   once if the start gate passes over the last 10 seconds; otherwise the run
   is deferred for memory pressure. An automatic instance count is planned
   again with the measured `R` and `s`, and a new count relaunches the
-  engine. PLE SSD offload is validated as an alternative only when the run
-  asks for it.
+  engine. Every engine runs with the profile's PLE SSD offload, off unless
+  pinned. Without the pin, offload is validated as an alternative only when
+  the run asks for it; with it, the resident profile is listed unmeasured.
 - The Linux search. `A` comes from the lowest `memory.free` during the
   gate, and the first load is at the VRAM model's ceiling for `A`, each load
-  in a router of its own. A load passes when the worker loaded entirely on
-  the GPU and its short request left at least 1,056 MiB free, the reserve
-  and the creep allowance. Each measured load corrects the model: a line
+  in a router of its own. A load passes when its placement was verified
+  entirely on the GPU and its short request left at least 1,056 MiB free,
+  the reserve and the creep allowance. A spilled, unknown or unreported
+  placement fails the load, and the report keeps its placement with the
+  VRAM the search predicted. Each measured load corrects the model: a line
   through two measured points, else the planning model moved by the error
   of the largest one, or 3% higher when a load failed before anything was
   measured. A failed load after a measurement that missed the planning
@@ -479,14 +484,19 @@ though no command runs them yet:
   tokens once.
 - The probe controller. It refuses a run while `probe-run.json` holds an
   unfinished one, and records each phase there before it changes and the
-  probe engine's identity once it starts. It waits for the drain barrier
+  probe engine's identity once it starts. Each request carries its own
+  cancel, which the daemon keeps a clone of. It waits for the drain barrier
   (10 minutes by default, then `Deferred: busy`), stops production,
   measures, writes the report, and in `Applying` writes the receipt with
   the previous one kept in the run record before launching production. A
   cancel, deferral or failure after production stopped passes through
-  `Restoring`, which relaunches production with the receipt in place; in
-  `Applying`, a cancel before the launch or a failed launch restores the
-  previous receipt first. A dry run writes a candidate and ends `Proposed`.
+  `Restoring`, which relaunches production with the receipt in place, and so
+  does a stop that failed; in `Applying`, a cancel before the launch or a
+  failed launch restores the previous receipt first. However a run ends, it
+  reopens the dispatch the drain barrier closed, last. Details are cleaned
+  of control characters and cut short before they are recorded, and a
+  backend's error keeps only its kind and HTTP status, since its own words
+  can echo the request. A dry run writes a candidate and ends `Proposed`.
   At the hard time budget a validated result applies, and with nothing
   validated the previous limits stay. Calibrations and VRAM points stay in
   the run record, and a later run of the same profile within 7 days reuses
@@ -495,7 +505,8 @@ though no command runs them yet:
 - Decisions. The receipt names the measured profile with the chosen
   instance count, and its method reads `quip-probe v1 omlx resident k=1:
   validated <C> (recall 4/4, peak <X> GiB of B <B> GiB, min free <F>%);
-  quip <build>; run <id>`, or `calibrated <C> after failed validations`,
+  quip <version> (<commit>); run <id>`, with `omlx offload` for a pinned
+  offload, or `calibrated <C> after failed validations`,
   cut to 1,024 bytes without control characters. Output tokens are 32,768
   on a Mac and `min(32,768, C / 8)` on Linux. The report records the instance count, one slot, the reasons for
   both, which on Linux name the one-router and one-slot bounds, every

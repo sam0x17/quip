@@ -201,7 +201,7 @@ impl<H: ProbeHost> ProbeController<H> {
     /// `cancel`. The run is refused while another run's record is
     /// unfinished. Once recorded as pending it always ends with an outcome:
     /// production is relaunched whenever it was stopped, with the previous
-    /// receipt unless the new one applied.
+    /// receipt unless the new one applied, and then dispatch reopens.
     pub async fn run<M: Measurement>(
         &mut self,
         request: ProbeRequest,
