@@ -67,7 +67,9 @@ impl HostFact {
         gpu.unwrap_or_else(|| name.to_owned())
     }
 
-    /// The value for people, with byte counts in GiB.
+    /// The value for people, with byte counts in GiB and GPU UUIDs cut to
+    /// their first 8 hexadecimal digits, such as `GPU-0b3c56a1…`, so output
+    /// that people paste elsewhere does not carry the whole hardware ID.
     pub fn display_value(name: &str, value: &str) -> String {
         match name {
             "hw.memsize" => value
@@ -77,8 +79,22 @@ impl HostFact {
             "memory_gib" => format!("{value} GiB"),
             "iogpu.wired_limit_mb" if value == "0" => "OS default".into(),
             "iogpu.wired_limit_mb" => format!("{value} MB"),
+            _ if Self::is_gpu_uuid(name) => {
+                const SHOWN: usize = "GPU-".len() + 8;
+                if value.chars().count() > SHOWN {
+                    format!("{}…", value.chars().take(SHOWN).collect::<String>())
+                } else {
+                    value.to_owned()
+                }
+            }
             _ => value.to_owned(),
         }
+    }
+
+    fn is_gpu_uuid(name: &str) -> bool {
+        name.strip_prefix("gpu.")
+            .and_then(|rest| rest.split_once('.'))
+            .is_some_and(|(index, field)| field == "uuid" && index.parse::<usize>().is_ok())
     }
 }
 
@@ -497,6 +513,18 @@ mod tests {
         assert_eq!(
             HostFact::display_value("hw.memsize", "206158430208"),
             "192 GiB"
+        );
+        assert_eq!(
+            HostFact::display_value("gpu.1.uuid", "GPU-0b3c56a1-8d2e-4f7a-9c11-2e5d6f708192"),
+            "GPU-0b3c56a1…"
+        );
+        assert_eq!(
+            HostFact::display_value("gpu.0.uuid", "GPU-0b3c56a1"),
+            "GPU-0b3c56a1"
+        );
+        assert_eq!(
+            HostFact::display_value("gpu.0.model", "NVIDIA GeForce RTX 4090"),
+            "NVIDIA GeForce RTX 4090"
         );
         assert_eq!(
             driver_version("NVRM version: NVIDIA UNIX x86_64 Kernel Module  550.54.14  Thu\n")

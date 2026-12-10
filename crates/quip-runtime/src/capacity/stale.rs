@@ -335,5 +335,27 @@ mod tests {
             )
             .is_empty()
         );
+
+        // A replaced GPU is named by the first digits of each UUID.
+        let mut replaced = facts("595.91.07");
+        replaced[4].value = "GPU-e97ced9a-8975-3c69-2ee4-b5506c58b591".into();
+        let mut swapped = replaced.clone();
+        swapped[4].value = "GPU-0b3c56a1-8d2e-4f7a-9c11-2e5d6f708192".into();
+        let receipt = CapacityReceipt::new(
+            linux_profile(&replaced, "rev", "Q3_K_M"),
+            184_320,
+            1,
+            "probe",
+        );
+        let report = report_for(&receipt, replaced);
+        let target = CapacityTarget {
+            profile: linux_profile(&swapped, "rev", "Q3_K_M"),
+            ..target
+        };
+        let lines: Vec<String> = staleness_with_facts(&receipt, Some(&report), &target, &swapped)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(lines, ["GPU UUID GPU-e97ced9a… → GPU-0b3c56a1…"]);
     }
 }
