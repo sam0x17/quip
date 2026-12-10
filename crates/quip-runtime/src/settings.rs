@@ -170,7 +170,8 @@ pub enum ExecutionSettings {
 /// It is a measured lower bound; the usable ceiling is not established yet.
 /// Quip's system prompt and tool definitions take about 10,000 tokens, so the
 /// earlier 8,192-token default could not hold an agent turn. Reasoning tokens
-/// count against the output limit.
+/// count against the output limit, which follows the launched context unless
+/// it is pinned.
 ///
 /// `context_tokens` and `output_tokens` are pins. Saved settings omit a
 /// capacity the user did not choose, and a missing value follows the shipped
@@ -185,7 +186,8 @@ pub struct ManagedLlamaSettings {
     /// Context pin in tokens. `None` uses [`Self::DEFAULT_CONTEXT_TOKENS`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_tokens: Option<u32>,
-    /// Output pin in tokens. `None` uses [`Self::DEFAULT_OUTPUT_TOKENS`].
+    /// Output pin in tokens. `None` derives the limit from the launched
+    /// context; see [`Self::output_tokens_for`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_tokens: Option<u32>,
     pub max_active_runs: usize,
@@ -207,7 +209,9 @@ impl Default for ManagedLlamaSettings {
 
 impl ManagedLlamaSettings {
     pub const DEFAULT_CONTEXT_TOKENS: u32 = 32_768;
-    pub const DEFAULT_OUTPUT_TOKENS: u32 = 1_024;
+    /// The largest output limit derived from a context ceiling, the most
+    /// output a request reserves.
+    pub const MAX_DERIVED_OUTPUT_TOKENS: u32 = 32_768;
     /// Earlier setup releases saved this default explicitly. A saved value
     /// cannot show whether the user chose it, so setup keeps it and explains
     /// how to adopt the current default.
@@ -218,9 +222,16 @@ impl ManagedLlamaSettings {
         self.context_tokens.unwrap_or(Self::DEFAULT_CONTEXT_TOKENS)
     }
 
-    /// The output limit: the pin or the default.
-    pub fn configured_output_tokens(&self) -> u32 {
-        self.output_tokens.unwrap_or(Self::DEFAULT_OUTPUT_TOKENS)
+    /// The `predict` limit of an engine launched with this context: the
+    /// pin, or an eighth of the context up to 32,768 tokens, which is what
+    /// a request at that ceiling reserves for output. A pin at or above the
+    /// context, which a smaller measured ceiling can leave, gives way to the
+    /// derived value so the engine can still start.
+    pub fn output_tokens_for(&self, context_tokens: u32) -> u32 {
+        match self.output_tokens {
+            Some(pin) if pin < context_tokens => pin,
+            _ => (context_tokens / 8).clamp(1, Self::MAX_DERIVED_OUTPUT_TOKENS),
+        }
     }
 
     /// Explain how to adopt the current default when the saved context is the
@@ -249,8 +260,11 @@ impl ManagedLlamaSettings {
             ));
         }
         let context = self.configured_context_tokens();
-        let output = self.configured_output_tokens();
-        if !(2..=1_048_576).contains(&context) || output == 0 || output >= context {
+        if !(2..=1_048_576).contains(&context)
+            || self
+                .output_tokens
+                .is_some_and(|output| output == 0 || output >= context)
+        {
             return Err(SettingsError::Invalid(
                 "invalid context or output capacity for the CUDA profile",
             ));

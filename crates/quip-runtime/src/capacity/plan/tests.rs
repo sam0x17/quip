@@ -674,7 +674,8 @@ fn the_linux_plan_predicts_the_qualified_decision_without_an_engine() {
         Some("predicted GPU memory at full offload")
     );
     assert_eq!((prediction.instances, prediction.parallel), (1, 1));
-    assert_eq!(prediction.output_tokens, Some(1_024));
+    // Unpinned, the output limit is an eighth of the predicted ceiling.
+    assert_eq!(prediction.output_tokens, Some(23_040));
     assert_eq!(prediction.error, None);
     assert_eq!(prediction.quantizations.len(), 2);
     assert_eq!(prediction.instance_options.len(), 2);

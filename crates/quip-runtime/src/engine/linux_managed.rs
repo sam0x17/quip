@@ -126,7 +126,9 @@ impl ManagedLlamaPlan {
             projector: weights.directory.join(files.projector),
             model_id: self.catalog.id.to_owned(),
             context_tokens: self.managed.configured_context_tokens(),
-            output_tokens: self.managed.configured_output_tokens(),
+            output_tokens: self
+                .managed
+                .output_tokens_for(self.managed.configured_context_tokens()),
             idle_timeout_seconds: self.managed.idle_timeout_seconds,
             placement: WeightPlacement::full_offload(files.weights_bytes, files.projector_bytes),
             overhead: OverheadEstimate::find(
@@ -165,7 +167,8 @@ impl ManagedLlamaPlan {
             self.catalog.id,
             self.exec_helper.clone(),
             u64::from(self.managed.configured_context_tokens()),
-            self.managed.configured_output_tokens(),
+            self.managed
+                .output_tokens_for(self.managed.configured_context_tokens()),
         )?;
         config.configure_chat_models("llama.cpp", [self.catalog.id]);
         config.capacity_target = crate::capacity::CapacityTarget::llama(&self.managed, tier);

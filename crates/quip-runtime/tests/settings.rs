@@ -417,18 +417,62 @@ fn omitted_agent_defaults_survive_unrelated_edits_and_accept_a_permission_change
 }
 
 #[test]
+fn the_linux_output_limit_follows_the_launched_context_unless_pinned() {
+    use quip_runtime::settings::ManagedLlamaSettings;
+    let automatic = ManagedLlamaSettings::default();
+    // An eighth of the context, as a request at that ceiling reserves.
+    for (context, output) in [
+        (16_384, 2_048),
+        (32_768, 4_096),
+        (184_320, 23_040),
+        (262_144, 32_768),
+        (1_048_576, 32_768),
+    ] {
+        assert_eq!(automatic.output_tokens_for(context), output, "{context}");
+    }
+    // An explicit output limit wins at every context it fits.
+    let pinned = ManagedLlamaSettings {
+        output_tokens: Some(1_024),
+        ..ManagedLlamaSettings::default()
+    };
+    for context in [16_384, 184_320, 1_048_576] {
+        assert_eq!(pinned.output_tokens_for(context), 1_024);
+    }
+    // A pin the launched context cannot hold gives way so the engine starts.
+    let large = ManagedLlamaSettings {
+        output_tokens: Some(20_000),
+        ..ManagedLlamaSettings::default()
+    };
+    assert_eq!(large.output_tokens_for(32_768), 20_000);
+    assert_eq!(large.output_tokens_for(16_384), 2_048);
+    // Validation still checks a pin against the configured context.
+    let settings = |managed| Settings {
+        execution: ExecutionSettings::ManagedLlamaCpp(managed),
+        ..Settings::default()
+    };
+    assert!(settings(large).validate().is_ok());
+    assert!(
+        settings(ManagedLlamaSettings {
+            output_tokens: Some(32_768),
+            ..ManagedLlamaSettings::default()
+        })
+        .validate()
+        .is_err()
+    );
+}
+
+#[test]
 fn linux_capacities_follow_the_shipped_default_unless_saved_explicitly() {
     use quip_runtime::settings::ManagedLlamaSettings;
     let managed = |settings: &Settings| match &settings.execution {
         ExecutionSettings::ManagedLlamaCpp(managed) => managed.clone(),
         _ => panic!("expected managed Linux"),
     };
+    // The launch limits at the configured context.
     let capacity = |settings: &Settings| {
         let managed = managed(settings);
-        (
-            managed.configured_context_tokens(),
-            managed.configured_output_tokens(),
-        )
+        let context = managed.configured_context_tokens();
+        (context, managed.output_tokens_for(context))
     };
     let pins = |settings: &Settings| {
         let managed = managed(settings);
@@ -455,7 +499,7 @@ fn linux_capacities_follow_the_shipped_default_unless_saved_explicitly() {
     let keys = execution_keys(&created.toml);
     assert!(!keys.contains(&"context_tokens".to_owned()), "{keys:?}");
     assert!(!keys.contains(&"output_tokens".to_owned()), "{keys:?}");
-    assert_eq!(capacity(&created.settings), (32_768, 1_024));
+    assert_eq!(capacity(&created.settings), (32_768, 4_096));
     assert_eq!(pins(&created.settings), (None, None));
 
     // Earlier releases saved the old default explicitly. Typed updates, which

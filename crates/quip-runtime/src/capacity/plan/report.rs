@@ -849,7 +849,6 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
     let model_limit = target.model_limit.unwrap_or(target.configured);
     let pin = managed.context_tokens.map(u64::from);
     let mut prediction = empty_prediction();
-    prediction.output_tokens = Some(managed.configured_output_tokens());
     let candidate = entry.linux_candidate;
     let overhead = OverheadEstimate::find(
         candidate.gguf_architecture,
@@ -915,6 +914,13 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
                 Some("Quip has no GPU memory estimate for this model and backend".into());
         }
     }
+    // The output limit follows the context a launch would stage: the
+    // predicted ceiling, or the fallback without a prediction.
+    let context = prediction.context_tokens.map_or_else(
+        || managed.configured_context_tokens(),
+        |tokens| u32::try_from(tokens).unwrap_or(u32::MAX),
+    );
+    prediction.output_tokens = Some(managed.output_tokens_for(context));
     let instances = plan_linux_instances(
         chosen_model.as_ref(),
         plan_free_mib.map(|mib| mib.saturating_mul(super::MIB)),

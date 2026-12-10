@@ -709,7 +709,8 @@ mod linux_tests {
             (None, None)
         );
         assert_eq!(managed.configured_context_tokens(), 32_768);
-        assert_eq!(managed.configured_output_tokens(), 1_024);
+        // The output limit follows the launched context.
+        assert_eq!(managed.output_tokens_for(32_768), 4_096);
         assert_eq!(managed.max_active_runs, 2);
         assert!(!managed.replay_thinking);
         assert!(settings.validate().is_ok());
