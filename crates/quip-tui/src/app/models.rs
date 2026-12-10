@@ -1440,3 +1440,6 @@ fn model_id(item: &Item) -> Option<&String> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests;

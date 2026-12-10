@@ -2010,7 +2010,7 @@ mod tests {
         KeyEvent::new(code, modifiers)
     }
 
-    fn model_state(app: &App) -> ChatModelState {
+    pub(super) fn model_state(app: &App) -> ChatModelState {
         use ReasoningLevel::*;
         ChatModelState {
             session_id: app.session.as_ref().unwrap().id,
@@ -2060,7 +2060,11 @@ mod tests {
         }
     }
 
-    fn chat_model_update(app: &mut App, state: &ChatModelState, change: Option<ChatModelChange>) {
+    pub(super) fn chat_model_update(
+        app: &mut App,
+        state: &ChatModelState,
+        change: Option<ChatModelChange>,
+    ) {
         app.update(Update::ChatModels {
             session_id: state.session_id,
             state: Some(Box::new(state.clone())),
@@ -2157,7 +2161,7 @@ mod tests {
             .join("\n")
     }
 
-    fn sent_change(messages: &mut mpsc::Receiver<Action>) -> ChatModelChange {
+    pub(super) fn sent_change(messages: &mut mpsc::Receiver<Action>) -> ChatModelChange {
         let Action::SetChatModels(update) = messages.try_recv().unwrap() else {
             panic!("expected a chat model update");
         };
@@ -2541,31 +2545,6 @@ mod tests {
             ChatModelChange::Batch(vec![
                 ChatModelChange::Model("qwen-abliterated".into()),
                 ChatModelChange::Thinking(ReasoningLevel::Low),
-            ])
-        );
-    }
-
-    /// A model switch without a level takes the level saved for the new
-    /// model, so a level the user chose travels with the switch even when
-    /// the chat already has it.
-    #[test]
-    fn a_chosen_level_goes_with_a_model_switch_even_when_the_chat_has_it() {
-        let mut app = attached();
-        let state = model_state(&app);
-        assert_eq!(state.preferences.thinking, Some(ReasoningLevel::High));
-        chat_model_update(&mut app, &state, None);
-        let (actions, mut messages) = mpsc::channel(4);
-        app.command("/model", &actions);
-        app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
-        app.key(key(KeyCode::Tab, KeyModifiers::NONE), &actions);
-        app.key(key(KeyCode::Left, KeyModifiers::NONE), &actions);
-        app.key(key(KeyCode::Right, KeyModifiers::NONE), &actions);
-        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
-        assert_eq!(
-            sent_change(&mut messages),
-            ChatModelChange::Batch(vec![
-                ChatModelChange::Model("qwen-standard".into()),
-                ChatModelChange::Thinking(ReasoningLevel::High),
             ])
         );
     }
