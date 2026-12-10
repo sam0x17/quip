@@ -527,6 +527,7 @@ fn check_settings(
             credential_mode,
         );
         check_context(report, &snapshot.settings, paths, live_context, runs_saved);
+        check_previous_defaults(report, &snapshot.settings);
         check_lightpanda(report, &snapshot.settings);
     }
 }
@@ -630,6 +631,17 @@ fn context_detail(
     }
     detail.push_str(" Chats can choose a lower ceiling in /model.");
     (status, detail)
+}
+
+/// Earlier setup releases saved managed llama.cpp's defaults explicitly, and
+/// the saved values now pin the context too small for Quip's prompt or the
+/// output at 1,024 tokens. Setup explains this too.
+fn check_previous_defaults(report: &mut Report, settings: &Settings) {
+    if let ExecutionSettings::ManagedLlamaCpp(managed) = &settings.execution
+        && let Some(notice) = managed.previous_defaults_notice()
+    {
+        report.record("previous_defaults", Status::Notice, notice);
+    }
 }
 
 fn check_lightpanda(report: &mut Report, settings: &Settings) {
@@ -914,6 +926,42 @@ mod tests {
                        applies a new one; settings apply when the daemon starts."
                     + choose
             )
+        );
+    }
+
+    #[test]
+    fn the_doctor_explains_a_saved_previous_default_output_pin() {
+        let mut report = Report {
+            version: "test",
+            os: "linux",
+            architecture: "x86_64",
+            checks: Vec::new(),
+        };
+        let managed = |output_tokens| Settings {
+            execution: ExecutionSettings::ManagedLlamaCpp(
+                quip_runtime::settings::ManagedLlamaSettings {
+                    output_tokens,
+                    ..Default::default()
+                },
+            ),
+            ..Settings::default()
+        };
+        check_previous_defaults(&mut report, &managed(Some(4_096)));
+        check_previous_defaults(&mut report, &managed(None));
+        check_previous_defaults(&mut report, &Settings::default());
+        assert!(report.checks.is_empty());
+        check_previous_defaults(&mut report, &managed(Some(1_024)));
+        let [check] = &report.checks[..] else {
+            panic!("one check")
+        };
+        assert_eq!(
+            (check.name, check.status),
+            ("previous_defaults", Status::Notice)
+        );
+        assert!(
+            check.detail.contains("`output_tokens = 1024` line"),
+            "{}",
+            check.detail
         );
     }
 

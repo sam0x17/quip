@@ -390,10 +390,11 @@ async fn run_setup(
 }
 
 /// Setup keeps saved capacities. It explains how to replace the earlier
-/// 8,192-token default, which cannot hold Quip's prompt and tools.
+/// defaults that earlier setup releases saved: the 8,192-token context, which
+/// cannot hold Quip's prompt and tools, and the 1,024-token output pin.
 fn capacity_notice(execution: &ExecutionSettings) -> Option<String> {
     match execution {
-        ExecutionSettings::ManagedLlamaCpp(managed) => managed.previous_default_context_notice(),
+        ExecutionSettings::ManagedLlamaCpp(managed) => managed.previous_defaults_notice(),
         _ => None,
     }
 }
@@ -718,7 +719,7 @@ mod linux_tests {
     }
 
     #[test]
-    fn linux_setup_keeps_a_saved_previous_default_context_and_explains_the_change() {
+    fn linux_setup_keeps_saved_previous_defaults_and_explains_the_change() {
         // Earlier setup releases saved the old default explicitly. The saved
         // value cannot show whether the user chose it, so setup keeps it.
         let previous = Settings::from_toml(
@@ -735,15 +736,44 @@ mod linux_tests {
             (managed.context_tokens, managed.output_tokens),
             (Some(8_192), Some(1_024))
         );
-        let notice = capacity_notice(&execution).unwrap();
-        for expected in [
-            "8,192",
-            "32,768",
-            "`quip settings edit`",
-            "`context_tokens = 8192`",
-            "`quip setup --linux-candidate`",
+        assert_eq!(
+            capacity_notice(&execution).unwrap(),
+            "The saved RTX 4090 profile uses 8,192 context tokens, the previous default. Quip's \
+             system prompt and tools need about 10,000 tokens, so agent turns cannot fit; \
+             without the pin the context is 32,768 tokens or a capacity measurement. It also \
+             pins output at 1,024 tokens, the previous default. Every reply, reasoning \
+             included, stops there; without the pin a request can use an eighth of the chat's \
+             context ceiling, up to 32,768 tokens. Setup keeps saved values because it cannot \
+             tell whether you chose them. To use the current defaults, run `quip settings \
+             edit`, delete the `context_tokens = 8192` and `output_tokens = 1024` lines under \
+             [execution], and run `quip setup --linux-candidate` again."
+        );
+        // Either earlier default alone is explained alone.
+        for (managed, line) in [
+            (
+                ManagedLlamaSettings {
+                    context_tokens: Some(8_192),
+                    ..ManagedLlamaSettings::default()
+                },
+                "`context_tokens = 8192` line",
+            ),
+            (
+                ManagedLlamaSettings {
+                    output_tokens: Some(1_024),
+                    ..ManagedLlamaSettings::default()
+                },
+                "`output_tokens = 1024` line",
+            ),
         ] {
-            assert!(notice.contains(expected), "{notice}");
+            let notice =
+                capacity_notice(&ExecutionSettings::ManagedLlamaCpp(managed.clone())).unwrap();
+            assert!(
+                notice.starts_with("The saved RTX 4090 profile")
+                    && notice.contains("whether you chose this one. To use the current default,")
+                    && notice.contains(line),
+                "{notice}"
+            );
+            assert_eq!(notice.matches("previous default").count(), 1, "{notice}");
         }
 
         // A file without a context value never chose one and uses the current default.
@@ -763,6 +793,7 @@ mod linux_tests {
             let execution = linux_settings(
                 ExecutionSettings::ManagedLlamaCpp(ManagedLlamaSettings {
                     context_tokens: Some(chosen),
+                    output_tokens: Some(2_048),
                     ..ManagedLlamaSettings::default()
                 }),
                 DEFAULT_MODEL_ID,

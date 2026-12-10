@@ -219,6 +219,10 @@ impl ManagedLlamaSettings {
     /// cannot show whether the user chose it, so setup keeps it and explains
     /// how to adopt the current default.
     pub const PREVIOUS_DEFAULT_CONTEXT_TOKENS: u32 = 8_192;
+    /// The output limit earlier releases used. Setup releases before the
+    /// 32,768-token default saved it explicitly beside the context, and it
+    /// is kept and explained the same way.
+    pub const PREVIOUS_DEFAULT_OUTPUT_TOKENS: u32 = 1_024;
 
     /// The context pin, or the shipped default that an automatic context
     /// falls back to without a matching capacity receipt.
@@ -238,20 +242,52 @@ impl ManagedLlamaSettings {
         }
     }
 
-    /// Explain how to adopt the current default when the saved context is the
-    /// earlier default, which is too small for Quip's prompt and tools.
-    pub fn previous_default_context_notice(&self) -> Option<String> {
-        (self.context_tokens == Some(Self::PREVIOUS_DEFAULT_CONTEXT_TOKENS)).then(|| {
-            format!(
+    /// Explain how to adopt the current defaults when the saved context or
+    /// output is an earlier release's default, which setup saved explicitly.
+    /// The earlier context is too small for Quip's prompt and tools, and the
+    /// earlier output pin caps every reply at 1,024 tokens however large a
+    /// measured context is.
+    pub fn previous_defaults_notice(&self) -> Option<String> {
+        let mut found = Vec::new();
+        let mut lines = Vec::new();
+        if self.context_tokens == Some(Self::PREVIOUS_DEFAULT_CONTEXT_TOKENS) {
+            found.push(
                 "The saved RTX 4090 profile uses 8,192 context tokens, the previous default. \
-                 Quip's system prompt and tools need about 10,000 tokens, so agent turns cannot fit. \
-                 Setup keeps saved values because it cannot tell whether you chose this one. \
-                 To use the current 32,768-token default, run `quip settings edit`, delete the \
-                 `context_tokens = {}` line under [execution], and run \
-                 `quip setup --linux-candidate` again.",
-                Self::PREVIOUS_DEFAULT_CONTEXT_TOKENS,
-            )
-        })
+                 Quip's system prompt and tools need about 10,000 tokens, so agent turns cannot \
+                 fit; without the pin the context is 32,768 tokens or a capacity measurement.",
+            );
+            lines.push(format!(
+                "`context_tokens = {}`",
+                Self::PREVIOUS_DEFAULT_CONTEXT_TOKENS
+            ));
+        }
+        if self.output_tokens == Some(Self::PREVIOUS_DEFAULT_OUTPUT_TOKENS) {
+            found.push(if found.is_empty() {
+                "The saved RTX 4090 profile pins output at 1,024 tokens, the previous default. \
+                 Every reply, reasoning included, stops there; without the pin a request can \
+                 use an eighth of the chat's context ceiling, up to 32,768 tokens."
+            } else {
+                "It also pins output at 1,024 tokens, the previous default. Every reply, \
+                 reasoning included, stops there; without the pin a request can use an eighth \
+                 of the chat's context ceiling, up to 32,768 tokens."
+            });
+            lines.push(format!(
+                "`output_tokens = {}`",
+                Self::PREVIOUS_DEFAULT_OUTPUT_TOKENS
+            ));
+        }
+        let (chosen, defaults, line) = match lines.len() {
+            0 => return None,
+            1 => ("this one", "default", "line"),
+            _ => ("them", "defaults", "lines"),
+        };
+        Some(format!(
+            "{} Setup keeps saved values because it cannot tell whether you chose {chosen}. To \
+             use the current {defaults}, run `quip settings edit`, delete the {} {line} under \
+             [execution], and run `quip setup --linux-candidate` again.",
+            found.join(" "),
+            lines.join(" and "),
+        ))
     }
 
     fn validate(&self) -> SettingsResult<()> {

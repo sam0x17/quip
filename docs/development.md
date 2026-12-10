@@ -260,9 +260,16 @@ earlier releases:
   router's `ctx-size`, up to the model limit, and without one the shipped
   default of 32,768 tokens applies.
 - Managed llama.cpp `output_tokens`: without it, `predict` is an eighth of the
-  launched context, at most 32,768 tokens, so 4,096 at the default context.
-  Earlier builds used 1,024. A pin applies whenever it is below the launched
-  context; otherwise the derived value does.
+  launched context, at most 32,768 tokens, so 4,096 at the default context,
+  and each request asks for at most an eighth of the chat's ceiling. A pin
+  sets `predict` when it is below the launched context, and otherwise the
+  derived value does. It also caps every request at the pin or an eighth of
+  the chat's ceiling, whichever is smaller; the pinned llama.cpp lets a
+  request's `max_tokens` override `predict`. Earlier builds used 1,024, and
+  setup releases before the 32,768-token default saved `output_tokens = 1024`
+  explicitly, next to `context_tokens = 8192`. Setup keeps such lines, since
+  it cannot tell whether you chose them, and setup and `quip doctor` explain
+  how to remove them.
 
 An explicit value stays in the file as a pin, even when it equals the default.
 Earlier builds read the llama.cpp keys the same way, so a rollback needs no
