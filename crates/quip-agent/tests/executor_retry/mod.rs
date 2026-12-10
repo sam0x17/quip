@@ -105,6 +105,14 @@ fn answers(fixture: &Fixture, text: &str) -> usize {
         .count()
 }
 
+fn checkpoints(fixture: &Fixture) -> usize {
+    fixture
+        .history()
+        .iter()
+        .filter(|node| matches!(node.payload, NodePayload::Compaction { .. }))
+        .count()
+}
+
 async fn run(fixture: &Fixture, cancellation: Cancellation) -> TurnOutcome {
     tokio::time::timeout(
         Duration::from_secs(10),
@@ -624,6 +632,104 @@ async fn a_transient_token_count_failure_uses_the_same_budget() {
 }
 
 #[tokio::test]
+async fn a_transient_summary_failure_after_capacity_compacts_once_after_the_retry() {
+    let summary = "The user asked for a file write, a read, and a report.";
+    let server = FakeServer::start(vec![
+        capacity_error(),
+        unavailable(),
+        capacity_error(),
+        answer(summary),
+        answer("Continued after compaction."),
+    ])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let clock = Arc::new(TestClock::default());
+    enable_retry(&mut fixture, clock.clone());
+    assert_eq!(
+        run(&fixture, Cancellation::new()).await,
+        TurnOutcome::Completed
+    );
+    assert_eq!(clock.delays(), [2_000]);
+    assert_eq!(checkpoints(&fixture), 1);
+    assert_eq!(answers(&fixture, "Continued after compaction."), 1);
+    assert!(
+        attempts(&fixture).is_empty(),
+        "a failed summary request is not an assistant attempt"
+    );
+    assert_eq!(fixture.saved_run().model_retry, None);
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 5);
+    assert!(requests[1].get("tools").is_none(), "summary request");
+    assert_eq!(
+        requests[1], requests[3],
+        "the same summary is requested again"
+    );
+    assert!(requests[4]["messages"].to_string().contains(summary));
+}
+
+#[tokio::test]
+async fn a_transient_summary_failure_at_the_threshold_compacts_once_after_the_retry() {
+    let summary = "The user asked for a report after a long padded exchange.";
+    let server = FakeServer::start(vec![
+        unavailable(),
+        answer(summary),
+        answer("Threshold report complete."),
+    ])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let clock = Arc::new(TestClock::default());
+    enable_retry(&mut fixture, clock.clone());
+    // About 54K estimated tokens: above the 49,152-token trigger of a 64K
+    // chat ceiling.
+    fixture.append(NodePayload::Message(Message::text(
+        Role::Assistant,
+        "ceiling-padding|".repeat(3_000),
+    )));
+    fixture.append(NodePayload::Message(Message::text(
+        Role::User,
+        "Continue the report.",
+    )));
+    fixture.executor.inference_router = Some(Arc::new(CeilingRouter {
+        provider: fixture.executor.provider.clone(),
+        ceiling: Some(65_536),
+    }));
+    assert_eq!(
+        run(&fixture, Cancellation::new()).await,
+        TurnOutcome::Completed
+    );
+    assert_eq!(clock.delays(), [2_000]);
+    assert_eq!(checkpoints(&fixture), 1);
+    assert_eq!(answers(&fixture, "Threshold report complete."), 1);
+    assert!(attempts(&fixture).is_empty());
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0], requests[1]);
+    assert!(requests[0].get("tools").is_none(), "summary request");
+    assert!(requests[2]["messages"].to_string().contains(summary));
+}
+
+#[tokio::test]
+async fn a_retry_does_not_renew_the_compaction_budget() {
+    let server = FakeServer::start(vec![
+        capacity_error(),
+        answer("The user asked for a file write, a read, and a report."),
+        unavailable(),
+        capacity_error(),
+    ])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let clock = Arc::new(TestClock::default());
+    enable_retry(&mut fixture, clock.clone());
+    let TurnOutcome::Blocked { reason } = run(&fixture, Cancellation::new()).await else {
+        panic!("a second overflow of the same request must block");
+    };
+    assert!(reason.starts_with("ContextOverflow: "), "{reason}");
+    assert_eq!(clock.delays(), [2_000]);
+    assert_eq!(checkpoints(&fixture), 1, "one compaction per request");
+    assert_eq!(server.finish().await.len(), 4);
+}
+
+#[tokio::test]
 async fn the_failed_attempt_leaves_the_preview_before_the_backoff() {
     let server = FakeServer::start(vec![
         cut_short(json!({"content":"Partial answer that failed"})),
@@ -661,7 +767,12 @@ async fn the_failed_attempt_leaves_the_preview_before_the_backoff() {
     );
     let (content, _, _) = attempts(&fixture).remove(0);
     assert_eq!(content, [ContentBlock::text("Partial answer that failed")]);
-    assert_eq!(server.finish().await.len(), 2);
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[0], requests[1],
+        "the failed partial text is not sent with the retry"
+    );
 }
 
 #[tokio::test]

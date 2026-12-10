@@ -33,7 +33,7 @@ pub use retry::{RETRY_CANCELLED_REASON, RetryClock, RetryPolicy};
 use tools::pending_calls;
 
 use crate::{
-    bridge::{self, OpenAiSummarizer, RequestOptions, StoredArtifacts},
+    bridge::{self, InTurnSummarizer, RequestOptions, StoredArtifacts},
     compaction::{
         self, CompactionError, CompactionPolicy, CompactionReason, ContextCosts, FixedContextCosts,
     },
@@ -199,6 +199,14 @@ enum Generation {
         partial: PartialResponse,
         error: ModelError,
     },
+}
+
+/// How one pass of the generation loop ended.
+enum Attempt {
+    Generated(Generation),
+    /// A summary request of in-turn compaction failed transiently. It leaves
+    /// no history node; the retried request plans compaction again.
+    Summary(ModelFailure),
 }
 
 /// The typed record of a failed model attempt kept as history.
@@ -481,7 +489,7 @@ impl Executor {
                     return self.block(lease, reason).await;
                 }
             }
-            let generation = loop {
+            let attempt = loop {
                 if revoked.is_some_and(Cancellation::is_cancelled) {
                     return self.block(lease, ENGINE_DISABLED_RUN_REASON).await;
                 }
@@ -540,6 +548,9 @@ impl Executor {
                                     }
                                     // Nothing to remove: the request blocks below.
                                     Ok(Compacted::Skipped) => {}
+                                    Ok(Compacted::Transient(failure)) => {
+                                        break Attempt::Summary(failure);
+                                    }
                                     Err(error) => {
                                         drop(permit);
                                         return self
@@ -607,6 +618,9 @@ impl Executor {
                                     continue;
                                 }
                                 Ok(Compacted::Skipped) => {}
+                                Ok(Compacted::Transient(failure)) => {
+                                    break Attempt::Summary(failure);
+                                }
                                 Err(error) => {
                                     drop(permit);
                                     return self
@@ -620,10 +634,10 @@ impl Executor {
                         // Counting belongs to the request, so a transient
                         // failure is a failed attempt without output.
                         Err(error) if error.is_transient() => {
-                            break Generation::Interrupted {
+                            break Attempt::Generated(Generation::Interrupted {
                                 partial: PartialResponse::default(),
                                 error,
-                            };
+                            });
                         }
                         Err(error) => {
                             drop(permit);
@@ -648,6 +662,7 @@ impl Executor {
                             continue;
                         }
                         Ok(Compacted::Skipped) => retry.recovered_capacity = true,
+                        Ok(Compacted::Transient(failure)) => break Attempt::Summary(failure),
                         Err(error) => {
                             drop(permit);
                             return self.compaction_failure(lease, error, &cancellation).await;
@@ -666,10 +681,10 @@ impl Executor {
                 let mut request = request;
                 request.max_output_tokens =
                     Some(u32::try_from(policy.output_tokens).unwrap_or(u32::MAX));
-                let attempt = self
+                let generation = self
                     .generate(provider, request, &cancellation, revoked, progress)
                     .await;
-                if let Generation::Interrupted { partial, error } = &attempt
+                if let Generation::Interrupted { partial, error } = &generation
                     && is_capacity(error)
                     && !retry.recovered_capacity
                 {
@@ -704,17 +719,18 @@ impl Executor {
                             drop(permit);
                             return self.block(lease, error.to_string()).await;
                         }
+                        Ok(Compacted::Transient(failure)) => break Attempt::Summary(failure),
                         Err(error) => {
                             drop(permit);
                             return self.compaction_failure(lease, error, &cancellation).await;
                         }
                     }
                 }
-                break attempt;
+                break Attempt::Generated(generation);
             };
             drop(permit);
-            let (partial, failure) = match generation {
-                Generation::Complete(response) => {
+            let (partial, failure) = match attempt {
+                Attempt::Generated(Generation::Complete(response)) => {
                     if revoked.is_some_and(Cancellation::is_cancelled) {
                         return self.block(lease, ENGINE_DISABLED_RUN_REASON).await;
                     }
@@ -767,7 +783,7 @@ impl Executor {
                     }
                     continue;
                 }
-                Generation::Interrupted { partial, error } => {
+                Attempt::Generated(Generation::Interrupted { partial, error }) => {
                     let cancelled = cancellation.is_cancelled();
                     let engine_stopped =
                         !cancelled && revoked.is_some_and(Cancellation::is_cancelled);
@@ -786,19 +802,30 @@ impl Executor {
                         };
                     }
                     let reason = error.to_string();
-                    (partial, ModelFailure { error, reason })
+                    (Some(partial), ModelFailure { error, reason })
+                }
+                Attempt::Summary(failure) => {
+                    if cancellation.is_cancelled() {
+                        return self.pause(lease, "compaction cancelled").await;
+                    }
+                    if revoked.is_some_and(Cancellation::is_cancelled) {
+                        return self.block(lease, ENGINE_DISABLED_RUN_REASON).await;
+                    }
+                    (None, failure)
                 }
             };
             // Decide first, so the failed attempt records the retry it caused.
             let decision = decide(self.sample_retry_policy(), &retry, &failure.error);
-            self.persist_partial(
-                lease,
-                &mut loaded.branch,
-                &partial,
-                &failure.reason,
-                Some(attempt_failure(&failure.error, decision.retry_attempt())),
-            )
-            .await?;
+            if let Some(partial) = partial {
+                self.persist_partial(
+                    lease,
+                    &mut loaded.branch,
+                    &partial,
+                    &failure.reason,
+                    Some(attempt_failure(&failure.error, decision.retry_attempt())),
+                )
+                .await?;
+            }
             let (attempt, max_attempts, delay_ms) = match decision {
                 Decision::Final { max_attempts } => {
                     return self

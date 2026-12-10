@@ -78,7 +78,9 @@ pub(super) struct RequestRetry {
     /// Retries already scheduled for this request.
     pub attempt: u32,
     /// The request's one compaction (plan line 154), kept across its retries.
-    /// Spent when a compaction commits or finds nothing to remove.
+    /// Spent when a compaction commits or finds nothing to remove. A transient
+    /// summary failure leaves it unspent, so the retried request plans
+    /// compaction again.
     pub recovered_capacity: bool,
     /// A retried request is in flight; its accepted response clears the record.
     pub live: bool,
