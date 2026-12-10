@@ -524,6 +524,53 @@ fn a_selector_matches_pi_wrapping_scrolling_and_hints() {
 }
 
 #[test]
+fn a_selector_description_follows_the_title_after_a_blank_row() {
+    let options = || vec!["broken".to_owned(), "notes".to_owned()];
+    let rule = |width: usize| "─".repeat(width);
+    let selector = Selector::new("MCP server", options())
+        .with_description("Pick the server to reconnect. It will drop its open session first.");
+    assert_eq!(
+        plain(&selector.render(40)),
+        [
+            &rule(40),
+            "",
+            " MCP server",
+            "",
+            " Pick the server to reconnect. It will",
+            " drop its open session first.",
+            "",
+            " → broken",
+            "   notes",
+            "",
+            " ↑↓ navigate  enter select",
+            " escape/ctrl+c cancel",
+            "",
+            &rule(40),
+        ]
+    );
+    let lines = selector.render(40);
+    assert!(
+        lines[4..6]
+            .iter()
+            .flat_map(|line| &line.spans)
+            .filter(|span| !span.content.trim().is_empty())
+            .all(|span| span.style == role("text"))
+    );
+    let selector =
+        Selector::new("MCP server", options()).with_description("line one\nline two\u{1b}[2J");
+    assert_eq!(
+        plain(&selector.render(30))[2..7],
+        [" MCP server", "", " line one", " line two", ""]
+    );
+    assert_eq!(
+        Selector::new("MCP server", options())
+            .with_description("")
+            .render(40),
+        Selector::new("MCP server", options()).render(40)
+    );
+}
+
+#[test]
 fn selector_keys_stop_at_the_ends_and_pass_ctrl_o_on() {
     let mut selector = Selector::new("MCP server", vec!["a".into(), "b".into(), "c".into()]);
     assert_eq!(selector.key(key(KeyCode::Up)), SelectorKey::Moved);

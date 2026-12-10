@@ -277,7 +277,9 @@ pub(crate) enum ListKey {
 
 /// pi-tui's `SelectList` with its keys: Up and Down wrap around, Page Up and
 /// Page Down move by the visible count and stop at the ends, and the mouse
-/// wheel moves one row without wrapping.
+/// wheel moves one row without wrapping. Pi's row clicks (a press selects
+/// the row, a click confirms it) are not handled yet; the first dialog that
+/// takes clicks adds them here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SelectList {
     items: Vec<SelectItem>,
@@ -548,12 +550,14 @@ pub(crate) enum SelectorKey {
 }
 
 /// Pi's extension selector, used for questions such as `/mcp reconnect`'s
-/// server choice: a `border` rule, the `accent` bold title, up to ten
-/// options with `→ ` in `accent` before the selected one, the navigation
-/// hints and a closing rule. Up/`k` and Down/`j` stop at the ends.
+/// server choice: a `border` rule, the `accent` bold title, an optional
+/// description in `text`, up to ten options with `→ ` in `accent` before
+/// the selected one, the navigation hints and a closing rule. Up/`k` and
+/// Down/`j` stop at the ends.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Selector {
     title: String,
+    description: String,
     options: Vec<String>,
     selected: usize,
 }
@@ -562,9 +566,17 @@ impl Selector {
     pub(crate) fn new(title: impl Into<String>, options: Vec<String>) -> Self {
         Self {
             title: title.into(),
+            description: String::new(),
             options,
             selected: 0,
         }
+    }
+
+    /// Pi's `opts.description`: a blank row and this text, wrapped, between
+    /// the title and the options. An empty description shows nothing.
+    pub(crate) fn with_description(mut self, description: impl Into<String>) -> Self {
+        self.description = description.into();
+        self
     }
 
     pub(crate) fn selected_index(&self) -> usize {
@@ -610,6 +622,10 @@ impl Selector {
             width,
             accent.add_modifier(Modifier::BOLD),
         ));
+        if !self.description.is_empty() {
+            lines.push(Line::raw(""));
+            lines.extend(text_rows(&self.description, width, role("text")));
+        }
         lines.push(Line::raw(""));
         let view = ListView {
             count: self.options.len(),
