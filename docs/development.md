@@ -843,7 +843,11 @@ no mail, and a session woken because its children settled or its wait on a
 child ended reads the report instead of a generic instruction. Models cannot
 send status mail.
 It may exceed the recipient's limit on unread messages, 256 by default, by 64;
-past that, Quip drops the notice rather than fail the change it reports.
+past that, Quip drops the notice rather than fail the change it reports. Quiet
+notes, such as copies of what the user sent as a session, wait for its next
+turn that starts for another reason, so they do not count toward the limit
+that refuses agent mail or waking notices; a quiet note counts every unread
+message, so they stay bounded too.
 
 A child that ends its turn with an unanswered question it sent does not finish:
 it waits as `awaiting answer`, and the reply wakes it, so it needs no
@@ -874,14 +878,19 @@ each notice's ID derives from the question and its number.
 An idle agent that owes an answer to an asker that waits for it, with no
 deadlock and nothing passed on, is reminded 5 minutes after the question
 arrived and again 5 minutes later, and then no more. Each reminder wakes it
-with the call that answers. A root chat's reminders start no turn: the root's
-model has usually asked the user already, so they are quiet notes in
-`/agents inbox` that the user can answer as the chat.
+with the call that answers. A paused agent is reminded the same way and reads
+each reminder in a one-turn answer run. A root chat's reminders start no turn,
+whether it is idle or the user stopped it: the root's model has usually asked
+the user already, so they are quiet notes in `/agents inbox` that the user can
+answer as the chat. A reminder a full mailbox drops is tried again 5 minutes
+later.
 
 `agent_wait` takes an optional `timeout_seconds`, from 1 to 86,400. When it
 passes, the wait ends and wakes its session with a note: a child wait says the
-child has not finished, and an answer wait says the question stays open and an
-answer still arrives. An answer wait on an agent that has finished stays until
+child has not finished, and an answer wait says the asker no longer waits for
+that answer, which still arrives as mail. The asker can then end its turn and
+report without it, rather than wait as `awaiting answer`; another
+`agent_wait` on the question waits again. An answer wait on an agent that has finished stays until
 the agent's answering turn answers; one on an agent that was cancelled, or
 whose chat was deleted, ends at once.
 
@@ -903,7 +912,13 @@ to its parent, ends with a final message while its session owes exactly one
 open question to an asker that waits for it, has read that question or a
 notice about it, and sent the asker nothing, Quip sends that final message as
 the answer. The asker sees it as an answer "captured from Builder's final
-message".
+message". This holds for the one-turn answer run of a paused child too: only
+what the answer run itself did counts, so an update the child sent before it
+was paused does not stop the capture, and a question its stopped turn had
+already staged counts as read. A long answer is sent whole up to 64 KiB, the
+most one message carries; past that it ends with a note such as `[Quip cut
+this answer after 65426 of its 88000 bytes, the most one message carries. Ask
+Builder for the rest.]`.
 
 Delegated agents are told: "Messages from your parent arrive automatically; do
 not poll. When you need an answer, send a question; you do not need
@@ -915,7 +930,8 @@ message." Root chats read the same in the descriptions of `agent_spawn` and
 
 Compaction keeps the newest mail the model has not answered yet. When context
 overflows, or a request limit forces compaction, the newest mail batch that no
-model response has followed stays verbatim after the summary. If that batch
+model response has followed stays verbatim after the summary, also when it
+already follows an earlier summary, which is then summarized again. If that batch
 alone does not fit, each message shows its first 2 KiB and a marker such as
 `[Excerpt: the first 2048 of 52113 bytes. Read the whole message with
 agent_mail_read {"mail": ["..."]}.]`; attachments are shown by reference only.
