@@ -79,6 +79,34 @@ pub(super) fn state_text(row: &McpServerView, with_error: bool) -> String {
     }
 }
 
+/// Pi's `reportProblems` once a chat's servers settled: its settings
+/// errors, then each failed server, or nothing when none needs the user. A
+/// chat that may not use MCP servers starts none, so it reports nothing.
+pub(super) fn attention(view: &McpSessionView) -> Option<String> {
+    if view.restriction.is_some() {
+        return None;
+    }
+    let lines: Vec<_> = view
+        .notices
+        .iter()
+        .filter(|notice| notice.starts_with("config: "))
+        .cloned()
+        .chain(
+            view.servers
+                .iter()
+                .filter(|row| matches!(row.state, McpConnectionState::Failed { .. }))
+                .map(|row| format!("{}: {}", row.name, state_text(row, true))),
+        )
+        .map(|line| format!("  {line}"))
+        .collect();
+    (!lines.is_empty()).then(|| {
+        format!(
+            "MCP servers need attention:\n{}\nRun /mcp to fix.",
+            lines.join("\n")
+        )
+    })
+}
+
 /// Pi's `attentionRank`: servers that need the user first.
 fn rank(state: &McpConnectionState) -> u8 {
     match state {
@@ -585,15 +613,27 @@ impl App {
         }
     }
 
-    /// A view for the manager, or a switch that was not saved, which shows
-    /// on the server's menu, also when the manager opens again later.
+    /// A view for the manager, a switch that was not saved, which shows on
+    /// the server's menu, also when the manager opens again later, or the
+    /// view once attaching the chat connected its servers, which warns
+    /// about the ones that need attention.
     pub(super) fn mcp_update(&mut self, session_id: SessionId, update: McpUpdate) {
+        let attached = self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.id == session_id);
         let panel = self
             .mcp
             .panel
             .as_mut()
             .filter(|panel| panel.session_id == session_id);
         let (name, message) = match (update, panel) {
+            (McpUpdate::Settled(view), _) => {
+                if attached && let Some(warning) = attention(&view) {
+                    self.transcript.add_warning(warning);
+                }
+                return;
+            }
             (McpUpdate::View(view), Some(panel)) => return panel.update(view.map(|view| *view)),
             (McpUpdate::View(_), None) => return,
             (McpUpdate::SwitchFailed { name, message }, Some(panel)) => {
@@ -602,11 +642,7 @@ impl App {
             }
             (McpUpdate::SwitchFailed { name, message }, None) => (name, message),
         };
-        if self
-            .session
-            .as_ref()
-            .is_some_and(|session| session.id == session_id)
-        {
+        if attached {
             match &mut self.mcp.kept {
                 Some((id, kept)) if *id == session_id => {
                     kept.insert(name, message);

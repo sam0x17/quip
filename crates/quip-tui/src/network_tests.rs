@@ -2340,3 +2340,227 @@ async fn mcp_switches_save_in_order_then_apply_and_a_failure_reaches_a_closed_ma
     .await
     .unwrap();
 }
+
+type McpAnswer = Result<Box<McpSessionView>, ProtocolError>;
+
+/// A daemon that answers each MCP request on one connection with `answer`,
+/// given the request's index and action. It reports each action with the
+/// time it arrived, and `None` once the connection closes.
+fn mcp_daemon(
+    listener: UnixListener,
+    mut answer: impl FnMut(usize, &McpSessionAction) -> McpAnswer + Send + 'static,
+) -> (
+    tokio::task::JoinHandle<()>,
+    mpsc::UnboundedReceiver<Option<(McpSessionAction, Instant)>>,
+) {
+    let (seen_tx, seen) = mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut stream = BufReader::new(socket);
+        for index in 0.. {
+            let mut line = String::new();
+            if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
+                let _ = seen_tx.send(None);
+                return;
+            }
+            let request: ClientRequest = serde_json::from_str(&line).unwrap();
+            let ClientAction::Mcp(mcp) = &request.action else {
+                panic!("unexpected request {:?}", request.action);
+            };
+            let _ = seen_tx.send(Some((mcp.action.clone(), Instant::now())));
+            let result = answer(index, &mcp.action).map(ServerResult::McpSession);
+            reply_result(&mut stream, &request, result).await;
+        }
+    });
+    (server, seen)
+}
+
+/// The next MCP update for `id`.
+async fn mcp_next(rx: &mut mpsc::Receiver<Update>, id: SessionId) -> McpUpdate {
+    match rx.recv().await {
+        Some(Update::McpSession { session_id, update }) if session_id == id => update,
+        _ => panic!("expected an MCP update"),
+    }
+}
+
+/// The view of one server in `state`, with the given connect attempt.
+fn mcp_row(id: SessionId, state: McpConnectionState, attempt: u64) -> Box<McpSessionView> {
+    let mut view = mcp_view(id, state);
+    view.servers[0].attempt = attempt;
+    view
+}
+
+const POLL: McpSessionAction = McpSessionAction::View {
+    connect: false,
+    keepalive: true,
+};
+const CONNECT: McpSessionAction = McpSessionAction::View {
+    connect: true,
+    keepalive: true,
+};
+
+#[test]
+fn the_mcp_watch_keeps_pi_cadences() {
+    assert_eq!(
+        mcp::Cadence::default(),
+        mcp::Cadence {
+            connecting: Duration::from_millis(250),
+            idle: Duration::from_secs(2),
+            keepalive: Duration::from_secs(20),
+            settle: Duration::from_secs(30),
+        }
+    );
+}
+
+#[tokio::test]
+async fn attaching_a_chat_connects_its_servers_reports_once_they_settle_and_keeps_them_open() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let id = session.id;
+        let (server, mut seen) = mcp_daemon(listener, move |index, _| {
+            Ok(mcp_row(
+                id,
+                if index == 0 {
+                    McpConnectionState::Connecting
+                } else {
+                    McpConnectionState::Failed {
+                        error: "spawn ENOENT".into(),
+                    }
+                },
+                1,
+            ))
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.mcp.set_cadence(mcp::Cadence {
+            keepalive: Duration::from_millis(700),
+            ..Default::default()
+        });
+        worker.attached = Some(session.clone());
+        worker.mcp_attached(id);
+        // The chat's servers connect, and their view is asked for four
+        // times a second until none connects.
+        let (first, attached_at) = seen.recv().await.unwrap().unwrap();
+        assert_eq!(first, CONNECT);
+        let (poll, polled_at) = seen.recv().await.unwrap().unwrap();
+        assert_eq!(poll, POLL);
+        let interval = polled_at - attached_at;
+        assert!(
+            (Duration::from_millis(200)..Duration::from_millis(1500)).contains(&interval),
+            "{interval:?}"
+        );
+        let McpUpdate::View(Ok(connecting)) = mcp_next(&mut rx, id).await else {
+            panic!("expected a view");
+        };
+        assert_eq!(connecting.servers[0].state, McpConnectionState::Connecting);
+        let McpUpdate::View(Ok(failed)) = mcp_next(&mut rx, id).await else {
+            panic!("expected a view");
+        };
+        // The settled view is reported once.
+        assert_eq!(mcp_next(&mut rx, id).await, McpUpdate::Settled(failed));
+        // Attaching the same chat again, as a tree change does, starts
+        // nothing new; the chat's sessions are kept open at the keepalive
+        // cadence, without another report.
+        worker.mcp_attached(id);
+        let mut previous = polled_at;
+        for _ in 0..2 {
+            let (keepalive, kept_at) = seen.recv().await.unwrap().unwrap();
+            assert_eq!(keepalive, POLL);
+            let interval = kept_at - previous;
+            assert!(
+                (Duration::from_millis(650)..Duration::from_secs(3)).contains(&interval),
+                "{interval:?}"
+            );
+            assert!(matches!(
+                mcp_next(&mut rx, id).await,
+                McpUpdate::View(Ok(_))
+            ));
+            previous = kept_at;
+        }
+        assert!(rx.try_recv().is_err());
+        // Leaving the chat ends the watch and its connection.
+        worker.leave_mcp(Some(SessionId::new()));
+        while let Some(Some((action, _))) = seen.recv().await {
+            assert_eq!(action, POLL);
+        }
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn the_attach_report_connects_until_a_view_succeeds_and_waits_at_most_its_bound() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let id = session.id;
+        // The daemon refuses the first connect, then a server keeps
+        // connecting.
+        let (server, mut seen) = mcp_daemon(listener, move |index, _| {
+            if index == 0 {
+                Err(ProtocolError {
+                    code: ErrorCode::Busy,
+                    message: "busy: the daemon is starting".into(),
+                })
+            } else {
+                Ok(mcp_row(id, McpConnectionState::Connecting, 1))
+            }
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.mcp.set_cadence(mcp::Cadence {
+            settle: Duration::from_millis(900),
+            keepalive: Duration::from_secs(60),
+            ..Default::default()
+        });
+        worker.attached = Some(session.clone());
+        worker.private_scope = None;
+        worker.mcp_attached(id);
+        let (first, attached_at) = seen.recv().await.unwrap().unwrap();
+        assert_eq!(first, CONNECT);
+        assert_eq!(
+            mcp_next(&mut rx, id).await,
+            McpUpdate::View(Err("the daemon is starting".into()))
+        );
+        // A refused connect is asked for again, and the polls after the
+        // first answered one only look.
+        assert_eq!(seen.recv().await.unwrap().unwrap().0, CONNECT);
+        let settled = loop {
+            match mcp_next(&mut rx, id).await {
+                McpUpdate::View(view) => assert_eq!(
+                    view.unwrap().servers[0].state,
+                    McpConnectionState::Connecting
+                ),
+                McpUpdate::Settled(view) => break view,
+                other => panic!("unexpected update {other:?}"),
+            }
+        };
+        let waited = attached_at.elapsed();
+        assert!(
+            (Duration::from_millis(850)..Duration::from_secs(3)).contains(&waited),
+            "{waited:?}"
+        );
+        assert_eq!(settled.servers[0].state, McpConnectionState::Connecting);
+        let mut polls = 0;
+        while let Ok(request) = seen.try_recv() {
+            assert_eq!(request.unwrap().0, POLL);
+            polls += 1;
+        }
+        assert!(polls >= 2, "{polls}");
+        // After the report, only the keepalive asks again.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(700), seen.recv())
+                .await
+                .is_err()
+        );
+        worker.leave_mcp(None);
+        assert_eq!(seen.recv().await, Some(None));
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}

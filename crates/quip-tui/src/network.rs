@@ -1654,6 +1654,7 @@ impl Worker {
         self.chat_models(id, None, false).await;
         self.resources(id, false).await;
         self.list_extension_commands(id, false);
+        self.mcp_attached(id);
         self.input_queue = None;
         self.refresh_input_queue(session.id, session.active_branch)
             .await?;

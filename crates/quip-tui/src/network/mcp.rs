@@ -1,13 +1,22 @@
-//! The `/mcp` manager's requests run on their own daemon connection, as
-//! extension commands do: neither a pending chat command nor the chat
-//! worker's two-second request cycle holds them up, and a slow answer never
-//! drops the connection that keeps an ephemeral chat bound. One task serves
-//! the attached chat. It sends the manager's controls and, while the manager
-//! is open, polls the chat's view: every 250 ms while a server connects, and
-//! every 2 seconds otherwise. The manager holds the sender of a channel while
-//! it is open, so it stops the polling by dropping it, without a message that
-//! a full action queue could lose. Leaving the chat ends the task and closes
-//! its connection.
+//! A chat's MCP requests run on their own daemon connection, as extension
+//! commands do: neither a pending chat command nor the chat worker's
+//! two-second request cycle holds them up, and a slow answer never drops the
+//! connection that keeps an ephemeral chat bound. One task watches the
+//! attached chat, as Pi's MCP extension serves one session:
+//!
+//! - Attaching a chat connects its enabled servers, asks for the view every
+//!   250 ms until none connects or 30 seconds pass, and reports that view
+//!   once, for Pi's startup warning about servers that need attention.
+//! - While the chat stays attached, a view every 20 seconds marks its
+//!   sessions used, so the daemon keeps them open as a Pi session keeps its
+//!   connections.
+//! - While the manager is open, the task polls the view: every 250 ms while a
+//!   server connects, and every 2 seconds otherwise. The manager holds the
+//!   sender of a channel while it is open, so it stops the polling by
+//!   dropping it, without a message that a full action queue could lose.
+//! - It sends the manager's controls.
+//!
+//! Leaving the chat ends the task and closes its connection.
 //!
 //! The manager's Enable and Disable save the global settings off the UI
 //! thread, one after another in the order the user chose them, and then ask
@@ -16,17 +25,40 @@
 //! switch the user made.
 use super::*;
 use std::sync::Arc;
-use tokio::sync::oneshot;
+use tokio::{sync::oneshot, time::Instant};
 
-/// Poll cadence while a server of the chat is connecting.
-const CONNECTING_POLL: Duration = Duration::from_millis(250);
-/// Poll cadence otherwise.
-const IDLE_POLL: Duration = Duration::from_secs(2);
 /// The daemon answers from what it already knows and never waits for a
 /// server, so a reply that takes this long means the daemon is gone.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 /// The manager's error line while requests fail for want of a daemon.
 pub(crate) const LOST: &str = "Lost connection to the Quip daemon; retrying…";
+
+/// How often the watch asks for the chat's view, and how long it waits for
+/// connects to settle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Cadence {
+    /// While a server connects in the open manager, or the attach-time
+    /// connects settle.
+    pub(super) connecting: Duration,
+    /// While the manager is open otherwise.
+    pub(super) idle: Duration,
+    /// While the chat is attached otherwise.
+    pub(super) keepalive: Duration,
+    /// The longest wait for the attach-time connects, the daemon's own
+    /// bound on a client's connect.
+    pub(super) settle: Duration,
+}
+
+impl Default for Cadence {
+    fn default() -> Self {
+        Self {
+            connecting: Duration::from_millis(250),
+            idle: Duration::from_secs(2),
+            keepalive: Duration::from_secs(20),
+            settle: Duration::from_secs(30),
+        }
+    }
+}
 
 /// An Enable or Disable from the `/mcp` manager.
 pub(crate) struct McpSwitch {
@@ -40,13 +72,17 @@ pub(crate) struct McpSwitch {
     pub(crate) source: Arc<dyn crate::settings::Source>,
 }
 
-/// What the `/mcp` manager learns about its chat.
+/// What the terminal learns about the attached chat's MCP servers.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum McpUpdate {
     /// The chat's view, or why the request for it failed.
     View(Result<Box<McpSessionView>, String>),
     /// A switch that was not saved, with Pi's message for the server's menu.
     SwitchFailed { name: String, message: String },
+    /// The view once the connects that attaching the chat started settled,
+    /// or 30 seconds passed, for the warning about servers that need
+    /// attention.
+    Settled(Box<McpSessionView>),
 }
 
 #[derive(Default)]
@@ -54,6 +90,7 @@ pub(super) struct Watch {
     task: Option<Task>,
     /// The newest switch's save, which the next one waits for.
     saving: Option<tokio::task::JoinHandle<()>>,
+    cadence: Cadence,
 }
 
 #[cfg(test)]
@@ -62,10 +99,17 @@ impl Watch {
     pub(super) fn is_idle(&self) -> bool {
         self.task.is_none()
     }
+
+    /// Shorter waits for tests; a task started earlier keeps its own.
+    pub(super) fn set_cadence(&mut self, cadence: Cadence) {
+        self.cadence = cadence;
+    }
 }
 
 struct Task {
     session_id: SessionId,
+    /// Whether the chat's attach-time connects were started.
+    attached: bool,
     commands: mpsc::UnboundedSender<Command>,
     handle: tokio::task::JoinHandle<()>,
 }
@@ -77,6 +121,9 @@ impl Drop for Task {
 }
 
 enum Command {
+    /// The chat was attached: connect its servers, report on them once they
+    /// settle, and keep them open while the chat stays attached.
+    Attach,
     /// The manager opened; it is open until `closed` ends.
     Open(oneshot::Receiver<()>),
     Control(McpSessionAction),
@@ -84,7 +131,7 @@ enum Command {
 
 impl Worker {
     /// The task for `session_id`, started when the chat is attached.
-    fn mcp_task(&mut self, session_id: SessionId) -> Option<&Task> {
+    fn mcp_task(&mut self, session_id: SessionId) -> Option<&mut Task> {
         let private = self
             .attached
             .as_ref()
@@ -101,16 +148,30 @@ impl Worker {
                 self.paths.clone(),
                 session_id,
                 private,
+                self.mcp.cadence,
                 receiver,
                 self.updates.clone(),
             ));
             self.mcp.task = Some(Task {
                 session_id,
+                attached: false,
                 commands,
                 handle,
             });
         }
-        self.mcp.task.as_ref()
+        self.mcp.task.as_mut()
+    }
+
+    /// Connects the attached chat's enabled servers, reports on them once
+    /// they settle and keeps them open while the chat stays attached. Only
+    /// the first attachment of a chat does this: attaching it again, as a
+    /// tree change does, keeps what the first started.
+    pub(super) fn mcp_attached(&mut self, session_id: SessionId) {
+        if let Some(task) = self.mcp_task(session_id)
+            && !std::mem::replace(&mut task.attached, true)
+        {
+            let _ = task.commands.send(Command::Attach);
+        }
     }
 
     /// Opening the manager connects the chat's enabled servers and polls
@@ -190,57 +251,135 @@ impl Worker {
     }
 }
 
-async fn watch(
-    paths: RuntimePaths,
-    session_id: SessionId,
-    private: bool,
-    mut commands: mpsc::UnboundedReceiver<Command>,
-    updates: mpsc::Sender<Update>,
-) {
-    let mut client = None;
-    // Ends when the open manager closes.
-    let mut open: Option<oneshot::Receiver<()>> = None;
-    let mut next_poll = None;
-    loop {
-        let action = tokio::select! {
-            command = commands.recv() => match command {
-                None => return,
-                Some(Command::Open(closed)) => {
-                    open = Some(closed);
-                    McpSessionAction::View { connect: true, keepalive: true }
-                }
-                Some(Command::Control(action)) => action,
-            },
-            () = closing(&mut open) => {
-                open = None;
-                next_poll = None;
-                continue;
-            }
-            () = until(next_poll) => McpSessionAction::View { connect: false, keepalive: true },
+type Viewed = Result<Box<McpSessionView>, String>;
+
+/// The attach-time connects, until none is running or `until` passes.
+struct Settling {
+    until: Instant,
+    /// Whether a view that connects succeeded; until then, polls connect.
+    connected: bool,
+}
+
+/// What the watch is doing for the chat.
+struct State {
+    cadence: Cadence,
+    /// Ends when the open manager closes.
+    open: Option<oneshot::Receiver<()>>,
+    /// Whether the chat was attached, which keeps its sessions open.
+    attached: bool,
+    settling: Option<Settling>,
+    /// Whether the last view showed a server connecting.
+    connecting: bool,
+    /// When the last request finished.
+    last: Instant,
+}
+
+impl State {
+    /// When to ask for the view next, if at all.
+    fn next(&self) -> Option<Instant> {
+        let wait = if self.settling.is_some() || (self.open.is_some() && self.connecting) {
+            self.cadence.connecting
+        } else if self.open.is_some() {
+            self.cadence.idle
+        } else if self.attached {
+            self.cadence.keepalive
+        } else {
+            return None;
         };
-        let view = view(&paths, &mut client, session_id, private, action).await;
-        let connecting = view.as_ref().is_ok_and(|view| {
+        Some(self.last + wait)
+    }
+
+    /// A poll, which connects only until the attach-time connects started.
+    fn poll(&self) -> McpSessionAction {
+        McpSessionAction::View {
+            connect: self
+                .settling
+                .as_ref()
+                .is_some_and(|settling| !settling.connected),
+            keepalive: true,
+        }
+    }
+
+    /// The updates for one answer: the view for the manager, then the
+    /// settled view when the attach-time connects end with it.
+    fn answer(&mut self, connect: bool, result: &Viewed) -> Vec<McpUpdate> {
+        let now = Instant::now();
+        self.last = now;
+        self.connecting = result.as_ref().is_ok_and(|view| {
             view.servers
                 .iter()
                 .any(|row| row.state == McpConnectionState::Connecting)
         });
-        next_poll = open.is_some().then(|| {
-            tokio::time::Instant::now()
-                + if connecting {
-                    CONNECTING_POLL
-                } else {
-                    IDLE_POLL
+        let mut updates = vec![McpUpdate::View(result.clone())];
+        if let Some(settling) = &mut self.settling {
+            settling.connected |= connect && result.is_ok();
+            if (settling.connected && result.is_ok() && !self.connecting) || now >= settling.until {
+                self.settling = None;
+                if let Ok(view) = result {
+                    updates.push(McpUpdate::Settled(view.clone()));
                 }
-        });
-        if updates
-            .send(Update::McpSession {
-                session_id,
-                update: McpUpdate::View(view),
-            })
-            .await
-            .is_err()
-        {
-            return;
+            }
+        }
+        updates
+    }
+}
+
+async fn watch(
+    paths: RuntimePaths,
+    session_id: SessionId,
+    private: bool,
+    cadence: Cadence,
+    mut commands: mpsc::UnboundedReceiver<Command>,
+    updates: mpsc::Sender<Update>,
+) {
+    const CONNECT: McpSessionAction = McpSessionAction::View {
+        connect: true,
+        keepalive: true,
+    };
+    let mut client = None;
+    let mut state = State {
+        cadence,
+        open: None,
+        attached: false,
+        settling: None,
+        connecting: false,
+        last: Instant::now(),
+    };
+    loop {
+        let next = state.next();
+        let action = tokio::select! {
+            command = commands.recv() => match command {
+                None => return,
+                Some(Command::Attach) => {
+                    state.attached = true;
+                    state.settling = Some(Settling {
+                        until: Instant::now() + cadence.settle,
+                        connected: false,
+                    });
+                    CONNECT
+                }
+                Some(Command::Open(closed)) => {
+                    state.open = Some(closed);
+                    CONNECT
+                }
+                Some(Command::Control(action)) => action,
+            },
+            () = closing(&mut state.open) => {
+                state.open = None;
+                continue;
+            }
+            () = until(next) => state.poll(),
+        };
+        let connect = action == CONNECT;
+        let result = view(&paths, &mut client, session_id, private, action).await;
+        for update in state.answer(connect, &result) {
+            if updates
+                .send(Update::McpSession { session_id, update })
+                .await
+                .is_err()
+            {
+                return;
+            }
         }
     }
 }
@@ -255,7 +394,7 @@ async fn closing(open: &mut Option<oneshot::Receiver<()>>) {
     }
 }
 
-async fn until(deadline: Option<tokio::time::Instant>) {
+async fn until(deadline: Option<Instant>) {
     match deadline {
         Some(deadline) => tokio::time::sleep_until(deadline).await,
         None => std::future::pending().await,
@@ -271,7 +410,7 @@ async fn view(
     session_id: SessionId,
     private: bool,
     action: McpSessionAction,
-) -> Result<Box<McpSessionView>, String> {
+) -> Viewed {
     let request = ClientAction::Mcp(Box::new(McpSessionRequest { session_id, action }));
     let result = async {
         if client.is_none() {

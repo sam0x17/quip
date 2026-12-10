@@ -972,6 +972,86 @@ fn closing_the_manager_stops_its_polling_even_with_a_full_action_queue() {
     assert_eq!(closed.try_recv(), Err(TryRecvError::Closed));
 }
 
+/// The transcript's rows at `width`, trimmed.
+fn transcript(app: &mut App, width: u16) -> Vec<String> {
+    app.transcript
+        .rows(width)
+        .iter()
+        .map(|row| row.to_string().trim_end().to_owned())
+        .collect()
+}
+
+fn settled(session_id: SessionId, view: McpSessionView) -> Update {
+    Update::McpSession {
+        session_id,
+        update: McpUpdate::Settled(Box::new(view)),
+    }
+}
+
+#[test]
+fn a_settled_chat_warns_about_settings_errors_and_failed_servers() {
+    let mut app = attached();
+    let session_id = app.session.as_ref().unwrap().id;
+    let mut problems = view(session_id);
+    problems.notices = vec!["config: TOML parse error at line 3".into()];
+    let mut lost = server(
+        "lost",
+        McpConnectionState::Failed {
+            error: String::new(),
+        },
+    );
+    lost.attempt = 4;
+    problems.servers.push(lost);
+    assert_eq!(
+        attention(&problems).as_deref(),
+        Some(
+            "MCP servers need attention:\n  config: TOML parse error at line 3\n  broken: failed: spawn /nope ENOENT\n  lost: failed: unknown error\nRun /mcp to fix."
+        )
+    );
+    app.update(settled(session_id, problems.clone()));
+    // Pi's warning, in the order of the view's servers.
+    assert_eq!(
+        transcript(&mut app, 100),
+        [
+            "",
+            " Warning: MCP servers need attention:",
+            "   config: TOML parse error at line 3",
+            "   broken: failed: spawn /nope ENOENT",
+            "   lost: failed: unknown error",
+            " Run /mcp to fix.",
+        ]
+    );
+    // Another chat's report is not this chat's.
+    app.transcript.clear_notices();
+    app.update(settled(SessionId::new(), problems.clone()));
+    assert!(transcript(&mut app, 100).is_empty());
+    // Servers that connect, connect still, are disabled or unavailable need
+    // nothing, and a chat that may not use MCP servers reports nothing.
+    let mut fine = view(session_id);
+    fine.servers
+        .retain(|row| !matches!(row.state, McpConnectionState::Failed { .. }));
+    fine.servers.push(server(
+        "far",
+        McpConnectionState::Unavailable {
+            reason: "too many chats are using MCP servers; retry shortly".into(),
+        },
+    ));
+    assert_eq!(attention(&fine), None);
+    let mut restricted = problems;
+    restricted.restriction =
+        Some("MCP servers are available only to unrestricted root chats.".into());
+    assert_eq!(attention(&restricted), None);
+    for view in [fine, restricted] {
+        app.update(settled(session_id, view));
+    }
+    assert!(transcript(&mut app, 100).is_empty());
+    // Only settings errors are reported among the notices, as in Pi.
+    let mut overridden = view(session_id);
+    overridden.servers.clear();
+    overridden.notices = vec!["overridden: notes by /project/.pi/mcp.json".into()];
+    assert_eq!(attention(&overridden), None);
+}
+
 #[test]
 fn names_sort_like_javascript_locale_compare() {
     let mut names = ["zed-2", "Zed_1", "b", "B", "a10", "a9", "a-b", "ab", "a_b"];
