@@ -539,6 +539,10 @@ async fn prepare_model(
     check_model_destination(settings, config, model.id, &destination)?;
     let manifest = platform_manifest(model)?;
     if let Ok(ready) = platform_weights::verified_model_path(config, model.id, &destination) {
+        // Verified GGUF files must still reproduce the GPU-resident bytes the
+        // capacity plan uses under this release's llama.cpp placement.
+        #[cfg(target_os = "linux")]
+        platform_weights::check_verified_layout(config, model.id, &destination)?;
         eprintln!("Using verified model files in {}", ready.display());
         return Ok(None);
     }

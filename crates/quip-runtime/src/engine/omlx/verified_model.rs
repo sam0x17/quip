@@ -27,6 +27,7 @@ pub fn verify_model_for_setup(
         weights,
         pin,
         &manifest,
+        &verified_model::no_content_check,
         cancellation,
         progress,
     )?)
@@ -64,6 +65,11 @@ impl From<ModelVerificationError> for OmlxError {
             ModelVerificationError::Invalid(message) => Self::Invalid(message),
             ModelVerificationError::Io(error) => Self::Io(error),
             ModelVerificationError::Json(error) => Self::Json(error),
+            // oMLX snapshots have no content facts beyond their digests.
+            ModelVerificationError::Content(message) => Self::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                message,
+            )),
         }
     }
 }
