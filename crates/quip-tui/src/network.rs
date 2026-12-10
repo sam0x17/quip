@@ -1424,6 +1424,9 @@ impl Worker {
                 {
                     *uncertain = true;
                 }
+                if let After::Directory(step) = &mut pending.after {
+                    step.went_unanswered();
+                }
                 let status = match (&pending.after, &error) {
                     (After::Delete { .. }, TuiError::Runtime(RuntimeError::Remote(error)))
                         if transient_busy(error) =>

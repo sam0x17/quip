@@ -167,6 +167,30 @@ pub(super) struct Step {
     /// conflict.
     source: Session,
     retried: bool,
+    /// An attempt of the command being sent got no reply, so the daemon may
+    /// have committed it.
+    unanswered: bool,
+}
+
+impl Step {
+    /// The command was sent and no reply came; it is sent again as is.
+    pub(super) fn went_unanswered(&mut self) {
+        self.unanswered = true;
+    }
+
+    /// Whether a refusal shows that the command did not commit. The daemon
+    /// replays a committed command before it checks one, so a failed check,
+    /// a revision conflict or an unknown chat is definite. A daemon that
+    /// cannot read the request (another protocol version, an action it
+    /// cannot decode) refuses before that lookup, so its refusal is definite
+    /// only while no earlier attempt went unanswered, as for `quip session
+    /// refresh-env`. An internal error never is.
+    fn definite(&self, error: &ProtocolError) -> bool {
+        match error.code {
+            ErrorCode::Busy | ErrorCode::Internal => false,
+            _ => !(self.unanswered && quip_runtime::refused_unread(error)),
+        }
+    }
 }
 
 enum StepKind {
@@ -415,11 +439,14 @@ impl Worker {
             kind,
             source,
             retried: false,
+            unanswered: false,
         })
         .await
     }
 
-    async fn commit_directory(&mut self, step: Step) -> Result<(), TuiError> {
+    async fn commit_directory(&mut self, mut step: Step) -> Result<(), TuiError> {
+        // Each call sends a new command.
+        step.unanswered = false;
         let fallback = step.question.fallback.clone();
         let source = &step.source;
         let action = match step.kind {
@@ -481,7 +508,7 @@ impl Worker {
     /// The daemon refused the choice. A chat changed by another client is
     /// read again and tried once more; a chat with nothing to copy becomes a
     /// new empty chat; any other refusal is final and deletes the snapshot
-    /// captured for it.
+    /// captured for it, unless the fork may have committed after all.
     pub(super) async fn directory_refused(
         &mut self,
         mut step: Step,
@@ -511,10 +538,20 @@ impl Worker {
             step.kind = StepKind::Empty { snapshot };
             return self.commit_directory(step).await;
         }
+        let mut message = refusal(&error);
         if let Some(snapshot) = step.kind.snapshot() {
-            self.discard_snapshot(snapshot);
+            if step.definite(&error) {
+                self.discard_snapshot(snapshot);
+            } else {
+                // A fork bound to the snapshot may exist: purge removes the
+                // snapshot once nothing uses it.
+                message = format!(
+                    "{}. The fork may already exist; check the session list before forking again.",
+                    message.trim_end_matches('.')
+                );
+            }
         }
-        self.directory_failed(&step.question, refusal(&error)).await;
+        self.directory_failed(&step.question, message).await;
         Ok(())
     }
 

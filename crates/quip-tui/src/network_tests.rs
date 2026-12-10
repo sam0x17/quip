@@ -2405,6 +2405,8 @@ struct DirectoryDaemon {
     chats: Vec<(Session, Branch)>,
     ephemeral: Vec<SessionId>,
     refusals: VecDeque<ProtocolError>,
+    /// Commands to commit and then close the connection without replying.
+    hang_ups: usize,
 }
 
 type SharedDaemon = std::sync::Arc<std::sync::Mutex<DirectoryDaemon>>;
@@ -2567,7 +2569,20 @@ fn serve_directory(
                     }
                     let request: ClientRequest = serde_json::from_str(&line).unwrap();
                     let _ = seen.send(request.action.clone());
-                    let result = daemon.lock().unwrap().answer(&request.action);
+                    let (result, hang_up) = {
+                        let mut daemon = daemon.lock().unwrap();
+                        let result = daemon.answer(&request.action);
+                        let command = matches!(
+                            request.action,
+                            ClientAction::Execute(_) | ClientAction::SessionEnvironment(_)
+                        );
+                        let hang_up = command && result.is_ok() && daemon.hang_ups > 0;
+                        daemon.hang_ups -= usize::from(hang_up);
+                        (result, hang_up)
+                    };
+                    if hang_up {
+                        return;
+                    }
                     reply_result(&mut stream, &request, result).await;
                 }
             });
@@ -2851,6 +2866,97 @@ async fn a_refused_fork_discards_its_snapshot_and_reports_the_store_text() {
             assert_eq!(case.snapshots(), 0, "the refused fork's snapshot is gone");
             assert_eq!(case.worker.attached.is_none(), startup);
         }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_fork_whose_reply_was_lost_keeps_its_snapshot_when_the_retry_is_unread() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for (startup, unread) in [
+            (
+                false,
+                ProtocolError::new(
+                    ErrorCode::VersionMismatch,
+                    "protocol 5 is unsupported; daemon uses 6; upgrade client/daemon together",
+                ),
+            ),
+            (
+                true,
+                ProtocolError::new(
+                    ErrorCode::InvalidRequest,
+                    "the daemon cannot read this request; if Quip was updated, run `quip restart`",
+                ),
+            ),
+        ] {
+            let mut case = directory_case(startup).await;
+            case.daemon.lock().unwrap().hang_ups = 1;
+            // The daemon commits the fork, and its reply is lost.
+            let updates = case.answer(DirectoryChoice::Fork).await;
+            assert!(shown(&updates).is_none());
+            assert!(case.worker.pending.is_some(), "the same command is retried");
+            let fork = case.daemon.lock().unwrap().chats[2].0.clone();
+            let snapshot = fork.environment.expect("the fork is bound to the snapshot");
+            assert_eq!(case.snapshots(), 1);
+
+            // A daemon on another build cannot read the retry, which says
+            // nothing about the first attempt.
+            case.daemon
+                .lock()
+                .unwrap()
+                .refusals
+                .push_back(unread.clone());
+            case.worker.finish_pending().await.unwrap();
+            let updates = drain(&mut case.updates);
+            assert!(case.worker.pending.is_none());
+            assert!(shown(&updates).is_none());
+            let message = updates
+                .iter()
+                .find_map(|update| match update {
+                    Update::DirectoryFailed {
+                        message,
+                        startup: actual,
+                    } if *actual == startup => Some(message.clone()),
+                    _ => None,
+                })
+                .expect("the outcome is reported");
+            assert!(message.contains(&unread.message), "{message}");
+            assert!(message.contains("The fork may already exist"), "{message}");
+            assert_eq!(message.starts_with("Error: "), startup, "{message}");
+            assert_eq!(case.snapshots(), 1, "the committed fork keeps its snapshot");
+            let store = EnvironmentStore::open(&case.worker.paths.state).unwrap();
+            assert!(!store.load(snapshot).unwrap().is_empty());
+        }
+
+        // The same refusal before any lost reply is definite.
+        let mut case = directory_case(false).await;
+        case.daemon
+            .lock()
+            .unwrap()
+            .refusals
+            .push_back(ProtocolError::new(
+                ErrorCode::VersionMismatch,
+                "protocol 5 is unsupported; daemon uses 6; upgrade client/daemon together",
+            ));
+        let updates = case.answer(DirectoryChoice::Fork).await;
+        assert!(updates.iter().any(|update| matches!(update,
+            Update::DirectoryFailed { message, startup: false }
+                if !message.contains("may already exist"))));
+        assert_eq!(case.snapshots(), 0);
+
+        // An internal error never shows that nothing was committed.
+        let mut case = directory_case(false).await;
+        case.daemon
+            .lock()
+            .unwrap()
+            .refusals
+            .push_back(ProtocolError::new(ErrorCode::Internal, "storage failed"));
+        let updates = case.answer(DirectoryChoice::Fork).await;
+        assert!(updates.iter().any(|update| matches!(update,
+            Update::DirectoryFailed { message, startup: false }
+                if message.contains("storage failed") && message.contains("may already exist"))));
+        assert_eq!(case.snapshots(), 1);
     })
     .await
     .unwrap();

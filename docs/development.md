@@ -2040,13 +2040,18 @@ only when it switches to or imports a session.
 A fork the daemon refuses, because a response is being generated or the path
 holds unresolved read-only Pi history, deletes the snapshot captured for it.
 At launch the client then prints the refusal as Pi's red `Error:` line and
-exits 1; in a chat the refusal is the status. A chat that another client
-changed meanwhile is read again and the choice tried once more. When the
-terminal's own directory is gone too, there is nothing to offer: at launch the
-client prints Pi's error for a removed working directory and exits 1, and in a
-chat that error is the status. Opening a chat whose stored directory exists
-again clears its override, and the override of the agent chats that share it,
-without a question or a status.
+exits 1; in a chat the refusal is the status. A lost reply or a busy daemon
+sends the same command again, so a fork that committed returns its receipt.
+When the daemon fails internally, or a retry meets a daemon that cannot read
+it (another protocol version, as after a restart into an update), the fork may
+have committed: the snapshot is kept, as `quip session refresh-env` keeps its
+own, and the error adds that the fork may already exist. A chat that another
+client changed meanwhile is read again and the choice tried once more. When
+the terminal's own directory is gone too, there is nothing to offer: at launch
+the client prints Pi's error for a removed working directory and exits 1, and
+in a chat that error is the status. Opening a chat whose stored directory
+exists again clears its override, and the override of the agent chats that
+share it, without a question or a status.
 
 If a prompt, `/run-resume`, a `!` command or an extension command is refused
 because the chat's directory disappeared meanwhile, the same question opens
