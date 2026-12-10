@@ -634,10 +634,11 @@ pub(super) fn switch_external_tools(store: &SettingsStore, mcp: bool, extension:
 }
 
 /// Whether the process whose PID the fixture wrote to `file` still runs.
+/// The shell's own `kill` asks, since not every system has `/bin/kill`.
 fn running(fixture: &Fixture, file: &str) -> bool {
     let pid = fs::read_to_string(fixture.cwd.join(file)).unwrap();
-    std::process::Command::new("/bin/kill")
-        .args(["-0", pid.trim()])
+    std::process::Command::new("/bin/sh")
+        .args(["-c", "kill -0 \"$1\"", "sh", pid.trim()])
         .stderr(std::process::Stdio::null())
         .status()
         .unwrap()
