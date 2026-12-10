@@ -176,8 +176,9 @@ mod tests {
         assert!(host_fingerprint().starts_with("sha256:"));
         assert_eq!(host_fingerprint().len(), "sha256:".len() + 64);
         assert!(valid_facts(host_facts()));
-        // A fresh detection, as `quip doctor` makes in its own process,
-        // digests the same facts as this process's cached ones.
+        // A fresh detection digests the same facts as this process's cached
+        // ones. `two_processes_detect_the_same_host_facts` checks another
+        // process.
         assert_eq!(HostFacts::detect().fingerprint_facts(), host_facts());
         let memory = if cfg!(target_os = "linux") {
             "memory_gib"

@@ -144,9 +144,10 @@ fn mac_facts_from_sysctl_keep_the_v2_golden_digest() {
 }
 
 #[test]
-fn the_doctor_and_the_daemon_detect_the_same_facts_in_different_cgroups() {
+fn cgroup_limits_are_read_per_process_and_stay_out_of_the_host_facts() {
     let root = linux_root();
     let base = root.path();
+    let without_cgroups = linux(LinuxRoot::at(base).facts_with(never_open));
     // The doctor runs in the terminal's session scope; the daemon in its
     // service, whose unit sets a memory limit, under a user manager with a
     // tighter one.
@@ -162,6 +163,12 @@ fn the_doctor_and_the_daemon_detect_the_same_facts_in_different_cgroups() {
         "proc/200/cgroup",
         "12:memory:/ignored-v1-hierarchy\n0::/user.slice/user-1000.slice/user@1000.service/\
          app.slice/quip.service\n",
+    );
+    // As the daemon's own `/proc/self` would read.
+    write(
+        base,
+        "proc/self/cgroup",
+        "0::/user.slice/user-1000.slice/user@1000.service/app.slice/quip.service\n",
     );
     write(base, &format!("{service}/memory.max"), "68719476736\n");
     write(base, &format!("{service}/memory.high"), "max\n");
@@ -179,11 +186,12 @@ fn the_doctor_and_the_daemon_detect_the_same_facts_in_different_cgroups() {
         "4096\n",
     );
 
+    // The limit files change no host fact. `two_processes_detect_the_same_host_facts`
+    // checks the facts across processes.
     let proc = LinuxRoot::at(base);
-    let doctor = linux(proc.facts_with(never_open));
-    let daemon = linux(proc.facts_with(never_open));
-    assert_eq!(doctor, daemon);
-    assert_eq!(fingerprint(&daemon.fingerprint_facts()), LINUX_V2);
+    let with_cgroups = linux(proc.facts_with(never_open));
+    assert_eq!(with_cgroups, without_cgroups);
+    assert_eq!(fingerprint(&with_cgroups.fingerprint_facts()), LINUX_V2);
 
     // The limits are per process and stay budget inputs.
     let daemon_limits = proc.cgroup_memory(200).unwrap();
@@ -345,6 +353,43 @@ fn a_gpu_listed_without_a_uuid_is_opened_once_and_read_again() {
             .gpus
             .is_empty()
     );
+}
+
+/// The test's own path, which the second process runs.
+const SECOND_PROCESS: &str = "capacity::host::tests::two_processes_detect_the_same_host_facts";
+/// Where the second process writes the facts it detected.
+const FACTS_FILE: &str = "QUIP_TEST_HOST_FACTS_FILE";
+
+#[test]
+fn two_processes_detect_the_same_host_facts() {
+    // `quip doctor` and the daemon detect the facts in separate processes,
+    // with different working directories, environments and, on Linux,
+    // cgroups. A per-process input in the facts would make every receipt
+    // stale from one of them.
+    let facts = HostFacts::detect().fingerprint_facts();
+    if let Some(path) = std::env::var_os(FACTS_FILE) {
+        fs::write(path, serde_json::to_vec(&facts).unwrap()).unwrap();
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let output = directory.path().join("facts.json");
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", SECOND_PROCESS, "--test-threads=1"])
+        .env_clear()
+        .env(FACTS_FILE, &output)
+        .current_dir(directory.path())
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        child.status.success() && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+        "{}{}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+    let theirs: Vec<HostFact> = serde_json::from_slice(&fs::read(&output).unwrap()).unwrap();
+    assert_eq!(theirs, facts);
+    assert_eq!(fingerprint(&theirs), fingerprint(&facts));
 }
 
 #[test]
