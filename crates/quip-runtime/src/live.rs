@@ -6,6 +6,7 @@ use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
 };
+use tokio::sync::watch;
 
 const RETAIN_COMPLETED: usize = 64;
 
@@ -13,6 +14,10 @@ const RETAIN_COMPLETED: usize = 64;
 struct State {
     slots: HashMap<RunId, Slot>,
     sequence: u64,
+    /// Made by a run's first watcher and dropped once no receiver remains.
+    /// Kept apart from the slots, so a watcher can wait for a run that has
+    /// not begun and keeps waking when a resumed epoch replaces its slot.
+    watches: HashMap<RunId, watch::Sender<u64>>,
 }
 
 struct Slot {
@@ -55,6 +60,7 @@ impl LivePreviews {
         {
             slot.completed_at = Some(sequence);
         }
+        state.watches.retain(|_, watch| watch.receiver_count() != 0);
         let mut completed: Vec<_> = state
             .slots
             .iter()
@@ -65,6 +71,25 @@ impl LivePreviews {
         for (_, id) in completed.into_iter().take(remove) {
             state.slots.remove(&id);
         }
+    }
+
+    /// A receiver that changes each time a newer snapshot of the run is
+    /// stored, from any epoch, including one that begins after this call.
+    /// The value only counts stores; read the snapshot with [`Self::get`].
+    /// A snapshot the observer drops on lock contention wakes nobody, and the
+    /// next one stored does. If the previews' lock is poisoned, the receiver
+    /// is already closed.
+    #[cfg_attr(not(test), allow(dead_code))] // The session RPC's WaitEvents waits on it.
+    pub fn watch(&self, run: RunId) -> watch::Receiver<u64> {
+        let Ok(mut state) = self.0.lock() else {
+            return watch::channel(0).1;
+        };
+        state.watches.retain(|_, watch| watch.receiver_count() != 0);
+        state
+            .watches
+            .entry(run)
+            .or_insert_with(|| watch::channel(0).0)
+            .subscribe()
     }
 
     pub fn get(&self, run: RunId, after: Option<&PreviewCursor>) -> Option<TurnPreview> {
@@ -94,8 +119,8 @@ impl TurnObserver for Observer {
         let Ok(mut state) = self.previews.0.try_lock() else {
             return;
         };
-        let Some(slot) = state
-            .slots
+        let State { slots, watches, .. } = &mut *state;
+        let Some(slot) = slots
             .get_mut(&self.lease.run_id)
             .filter(|slot| slot.lease == self.lease && slot.completed_at.is_none())
         else {
@@ -109,6 +134,11 @@ impl TurnObserver for Observer {
             return;
         }
         slot.preview = Some(preview.clone());
+        // Only `borrow` contends for a watch's own short lock, so this never
+        // waits on a watcher.
+        if let Some(watch) = watches.get(&self.lease.run_id) {
+            watch.send_modify(|stored| *stored = stored.wrapping_add(1));
+        }
     }
 }
 
@@ -191,6 +221,86 @@ mod tests {
         previews.finish(lease);
         current.observe(&preview(resumed, 4));
         assert_eq!(previews.get(lease.run_id, None).unwrap().revision, 4);
+    }
+
+    #[tokio::test]
+    async fn a_watcher_wakes_for_each_stored_snapshot_of_its_run_from_any_epoch() {
+        let previews = LivePreviews::default();
+        let lease = RunLease {
+            run_id: RunId::new(),
+            epoch: 1,
+        };
+        // Watching may start before the run begins.
+        let mut watch = previews.watch(lease.run_id);
+        let other = previews.watch(RunId::new());
+        let first = previews.begin(lease);
+        let waiting = tokio::spawn({
+            let mut watch = watch.clone();
+            async move { watch.changed().await }
+        });
+        first.observe(&preview(lease, 1));
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(watch.has_changed().unwrap());
+        watch.borrow_and_update();
+
+        // Nothing stored, nobody woken: a stale revision, an oversized
+        // snapshot, or one dropped while the previews were locked.
+        first.observe(&preview(lease, 1));
+        let mut oversized = preview(lease, 2);
+        oversized.thinking = "x".repeat(16 * 1024 + 1);
+        first.observe(&oversized);
+        let lock = previews.0.lock().unwrap();
+        first.observe(&preview(lease, 2));
+        drop(lock);
+        assert!(!watch.has_changed().unwrap());
+        first.observe(&preview(lease, 3));
+        assert!(watch.has_changed().unwrap());
+        watch.borrow_and_update();
+
+        // A resumed epoch's new slot keeps waking the same watcher; the old
+        // epoch's observer no longer stores anything.
+        let resumed = RunLease { epoch: 2, ..lease };
+        let current = previews.begin(resumed);
+        first.observe(&preview(lease, 9));
+        assert!(!watch.has_changed().unwrap());
+        current.observe(&preview(resumed, 1));
+        assert!(watch.has_changed().unwrap());
+        watch.borrow_and_update();
+        previews.finish(resumed);
+        current.observe(&preview(resumed, 2));
+        assert!(!watch.has_changed().unwrap());
+        assert!(!other.has_changed().unwrap());
+    }
+
+    #[test]
+    fn a_runs_watch_lasts_while_any_receiver_does() {
+        let previews = LivePreviews::default();
+        let watched = |previews: &LivePreviews| previews.0.lock().unwrap().watches.len();
+        let lease = RunLease {
+            run_id: RunId::new(),
+            epoch: 1,
+        };
+        let observer = previews.begin(lease);
+        let first = previews.watch(lease.run_id);
+        let mut second = previews.watch(lease.run_id);
+        assert_eq!(watched(&previews), 1);
+        drop(first);
+        observer.observe(&preview(lease, 1));
+        assert!(second.has_changed().unwrap());
+        second.borrow_and_update();
+        drop(second);
+        // The next watch of any run, or a finished run, drops the dead one.
+        let other = previews.watch(RunId::new());
+        assert_eq!(watched(&previews), 1);
+        drop(other);
+        previews.finish(lease);
+        assert_eq!(watched(&previews), 0);
+        let mut again = previews.watch(lease.run_id);
+        assert_eq!(*again.borrow_and_update(), 0);
     }
 
     #[test]
