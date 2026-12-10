@@ -100,6 +100,12 @@ impl App {
             }
             return false;
         }
+        // Pi's manager replaces the editor and takes every key; Ctrl+C goes
+        // back or closes it, as Escape does.
+        if self.mcp.panel.is_some() && !picker {
+            self.mcp_key(key, actions);
+            return false;
+        }
         if let Some(editor) = &mut self.rename_dialog {
             if ctrl_c && self.input.press_ctrl_c(Instant::now()) {
                 return true;

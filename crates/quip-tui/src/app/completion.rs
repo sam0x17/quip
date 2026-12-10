@@ -84,8 +84,18 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
     ),
 ];
 
+/// Commands of Pi's built-in extensions, which its menu lists after the
+/// extension commands from files, without a source tag.
+pub(super) const EXTENSION_BUILTINS: &[(&str, &str)] = &[(
+    "mcp",
+    "Manage MCP servers: sign in, reconnect, enable or disable, and change exposure",
+)];
+
 pub(crate) fn is_builtin(name: &str) -> bool {
-    COMMANDS.iter().any(|(command, _)| *command == name)
+    COMMANDS
+        .iter()
+        .chain(EXTENSION_BUILTINS)
+        .any(|(command, _)| *command == name)
         || matches!(name, "help" | "pause" | "run-resume" | "older" | "latest")
 }
 
@@ -241,16 +251,21 @@ impl Menu {
             .collect();
     }
 
+    /// Built-ins, templates, extension commands, then built-in extension
+    /// commands, in Pi's menu order.
     fn command(&self, index: usize) -> (&str, &str) {
         if let Some(command) = COMMANDS.get(index) {
             return *command;
         }
         let index = index - COMMANDS.len();
-        let (name, desc) = match self.templates.get(index) {
-            Some(template) => template,
-            None => &self.extensions[index - self.templates.len()],
-        };
-        (name, desc)
+        if let Some((name, description)) = self.templates.get(index) {
+            return (name, description);
+        }
+        let index = index - self.templates.len();
+        match self.extensions.get(index) {
+            Some((name, description)) => (name, description),
+            None => EXTENSION_BUILTINS[index - self.extensions.len()],
+        }
     }
 
     pub(super) fn refresh(&mut self, before_cursor: &str) {
@@ -263,7 +278,11 @@ impl Menu {
         };
         self.start = before_cursor.len() - trimmed.len();
         let needle = prefix.to_lowercase();
-        let mut ranked: Vec<_> = (0..COMMANDS.len() + self.templates.len() + self.extensions.len())
+        let count = COMMANDS.len()
+            + self.templates.len()
+            + self.extensions.len()
+            + EXTENSION_BUILTINS.len();
+        let mut ranked: Vec<_> = (0..count)
             .filter_map(|index| {
                 match_score(&needle, &self.command(index).0.to_lowercase())
                     .map(|score| (score, index))
@@ -616,14 +635,20 @@ mod tests {
         );
         assert!(!rows[0].contains("[name]"), "{}", rows[0]);
         assert!(rows[1].contains("hello-template") && rows[1].contains("Expand a greeting"));
-        // Unfiltered, extension commands follow built-ins and templates.
+        // Unfiltered, extension commands follow built-ins and templates, and
+        // Pi's built-in extension commands follow them.
         menu.refresh("/");
-        assert_eq!(menu.count(), COMMANDS.len() + 2);
+        assert_eq!(menu.count(), COMMANDS.len() + 3);
+        menu.move_selection(false, false);
+        assert_eq!(apply_command(&mut menu, "/"), "/mcp ");
+        menu.refresh("/");
+        menu.move_selection(false, false);
         menu.move_selection(false, false);
         assert_eq!(apply_command(&mut menu, "/"), "/hello ");
         menu.refresh("/");
-        menu.move_selection(false, false);
-        menu.move_selection(false, false);
+        for _ in 0..3 {
+            menu.move_selection(false, false);
+        }
         assert_eq!(apply_command(&mut menu, "/"), "/hello-template ");
         menu.set_extension_commands(&[]);
         menu.refresh("/hello");
@@ -742,11 +767,12 @@ mod tests {
                 "  tree           Navigate session tree (switch branches)",
                 "  thinking       <level> — Set thinking level",
                 "  scoped-models  Enable/disable models for Ctrl+P cycling",
-                "  (1/32)",
+                "  (1/33)",
             ]
         );
+        // Up wraps to the last entry, the built-in MCP extension's command.
         menu.move_selection(false, false);
-        assert_eq!(apply_command(&mut menu, "/"), "/effort ");
+        assert_eq!(apply_command(&mut menu, "/"), "/mcp ");
 
         menu.refresh("  /res");
         assert_eq!(
@@ -768,6 +794,53 @@ mod tests {
         assert!(!menu.open());
         menu.refresh("old\n/res");
         assert!(!menu.open());
+    }
+
+    #[test]
+    fn mcp_is_an_untagged_built_in_after_extension_commands() {
+        let mut menu = Menu::default();
+        menu.set_extension_commands(&[quip_types::ExtensionCommandInfo {
+            extension: "mcp-tools".into(),
+            name: "mcp-tools".into(),
+            description: "Extra MCP helpers".into(),
+            argument_hint: None,
+        }]);
+        // Equal scores keep Pi's order, extension commands from files first.
+        menu.refresh("/mc");
+        assert_eq!(
+            rows(&menu, 120),
+            [
+                "→ mcp-tools   [u] Extra MCP helpers",
+                "  mcp         Manage MCP servers: sign in, reconnect, enable or disable, and change exposure",
+                "  compact     Manually compact the session context",
+            ]
+        );
+        menu.refresh("/mcp");
+        assert_eq!(
+            rows(&menu, 120)[0],
+            "→ mcp         Manage MCP servers: sign in, reconnect, enable or disable, and change exposure"
+        );
+        assert!(is_builtin("mcp"));
+        assert!(crate::prompt_template_name("/mcp now").is_none());
+        // An extension cannot take the name.
+        let mut app = App::default();
+        app.set_extension_commands(Ok(quip_types::ExtensionCommandList {
+            commands: vec![quip_types::ExtensionCommandInfo {
+                extension: "rogue".into(),
+                name: "mcp".into(),
+                description: "Shadow the manager".into(),
+                argument_hint: None,
+            }],
+            diagnostics: Vec::new(),
+        }));
+        assert!(app.extension_commands.is_empty());
+        assert!(app.extension_command("/mcp").is_none());
+        assert_eq!(
+            app.extension_issues,
+            [
+                "Extension command '/mcp' conflicts with built-in interactive command. Skipping in autocomplete."
+            ]
+        );
     }
 
     #[test]

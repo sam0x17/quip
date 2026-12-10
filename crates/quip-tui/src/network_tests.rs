@@ -59,6 +59,7 @@ fn worker(paths: RuntimePaths) -> Worker {
         summary: None,
         shell: None,
         extensions: Default::default(),
+        mcp: Default::default(),
         viewing_older: false,
         staged_import: None,
     }
@@ -1976,6 +1977,180 @@ async fn a_remote_delete_discards_a_staged_import() {
         assert!(worker.attached.is_none());
         assert_eq!(closed.recv().await, Some(()));
         server.abort();
+    })
+    .await
+    .unwrap();
+}
+
+fn mcp_view(session_id: SessionId, state: McpConnectionState) -> Box<McpSessionView> {
+    Box::new(McpSessionView {
+        session_id,
+        settings_path: "/cfg/settings.toml".into(),
+        notices: Vec::new(),
+        restriction: None,
+        servers: vec![McpServerView {
+            server: McpServerRef::Configured("notes".into()),
+            name: "notes".into(),
+            scope: McpServerScope::Global,
+            source: "/cfg/settings.toml".into(),
+            override_source: None,
+            transport: Some(McpTransport::Stdio),
+            target: "/opt/notes".into(),
+            enabled: true,
+            state,
+            attempt: 1,
+            tools: Vec::new(),
+            tools_omitted: 0,
+        }],
+    })
+}
+
+/// The next MCP view update, unboxed.
+async fn mcp_update(
+    rx: &mut mpsc::Receiver<Update>,
+    id: SessionId,
+) -> Result<McpSessionView, String> {
+    match rx.recv().await {
+        Some(Update::McpSession { session_id, view }) if session_id == id => view.map(|view| *view),
+        _ => panic!("expected an MCP view update"),
+    }
+}
+
+#[tokio::test]
+async fn the_mcp_manager_polls_on_its_own_bound_connection_while_it_is_open() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let id = session.id;
+        let (seen_tx, mut seen) = mpsc::unbounded_channel();
+        let server = {
+            let session = session.clone();
+            tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(socket);
+                // An ephemeral chat's view is reachable only after binding.
+                let bind = read_request(&mut stream).await;
+                assert!(matches!(bind.action, ClientAction::BindSession { session_id } if session_id == id));
+                reply(&mut stream, &bind, ServerResult::BoundSession { session, ephemeral: true }).await;
+                let mut connecting = true;
+                loop {
+                    let mut line = String::new();
+                    if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        seen_tx.send(None).unwrap();
+                        return;
+                    }
+                    let request: ClientRequest = serde_json::from_str(&line).unwrap();
+                    let ClientAction::Mcp(mcp) = &request.action else {
+                        panic!("unexpected request {:?}", request.action);
+                    };
+                    assert_eq!(mcp.session_id, id);
+                    seen_tx.send(Some((mcp.action.clone(), Instant::now()))).unwrap();
+                    let state = if std::mem::take(&mut connecting) {
+                        McpConnectionState::Connecting
+                    } else {
+                        McpConnectionState::Connected
+                    };
+                    reply(&mut stream, &request, ServerResult::McpSession(mcp_view(id, state))).await;
+                }
+            })
+        };
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(session.clone());
+        worker.private_scope = Some(id);
+        // A pending chat command receipt does not hold the manager up.
+        worker.pending = Some(Pending {
+            action: ClientAction::GetDisplayProfile,
+            after: After::RunControl,
+        });
+        worker.handle(Action::McpPanel { session_id: id, open: true }).await.unwrap();
+        let (opened, opened_at) = seen.recv().await.unwrap().unwrap();
+        assert_eq!(opened, McpSessionAction::View { connect: true, keepalive: true });
+        assert_eq!(
+            mcp_update(&mut rx, id).await.unwrap().servers[0].state,
+            McpConnectionState::Connecting
+        );
+        // A connecting server is polled four times a second.
+        let (poll, polled_at) = seen.recv().await.unwrap().unwrap();
+        assert_eq!(poll, McpSessionAction::View { connect: false, keepalive: true });
+        let interval = polled_at - opened_at;
+        assert!((Duration::from_millis(200)..Duration::from_millis(1500)).contains(&interval), "{interval:?}");
+        assert_eq!(
+            mcp_update(&mut rx, id).await.unwrap().servers[0].state,
+            McpConnectionState::Connected
+        );
+        // Otherwise every two seconds.
+        let (poll, idle_at) = seen.recv().await.unwrap().unwrap();
+        assert_eq!(poll, McpSessionAction::View { connect: false, keepalive: true });
+        let interval = idle_at - polled_at;
+        assert!((Duration::from_millis(1900)..Duration::from_secs(4)).contains(&interval), "{interval:?}");
+        mcp_update(&mut rx, id).await.unwrap();
+        let reconnect = McpSessionAction::Reconnect {
+            server: McpServerRef::Configured("notes".into()),
+            expected_attempt: Some(1),
+        };
+        worker
+            .handle(Action::McpControl(McpSessionRequest { session_id: id, action: reconnect.clone() }))
+            .await
+            .unwrap();
+        assert_eq!(seen.recv().await.unwrap().unwrap().0, reconnect);
+        mcp_update(&mut rx, id).await.unwrap();
+        // Closing the manager stops the polling but keeps the connection.
+        worker.handle(Action::McpPanel { session_id: id, open: false }).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(2500), seen.recv()).await.is_err());
+        // Leaving the chat closes it.
+        worker.forget_attached();
+        assert_eq!(seen.recv().await, Some(None));
+        server.await.unwrap();
+        assert!(rx.try_recv().is_err());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn the_mcp_manager_reports_a_lost_daemon_and_reconnects_at_its_next_poll() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let id = session.id;
+        let (closed_tx, closed) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            // The daemon answers once, while a server connects, and goes away.
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let request = read_request(&mut stream).await;
+            reply(&mut stream, &request, ServerResult::McpSession(mcp_view(id, McpConnectionState::Connecting))).await;
+            drop(stream);
+            // A new daemon answers the next poll.
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let request = read_request(&mut stream).await;
+            assert!(matches!(&request.action, ClientAction::Mcp(mcp) if mcp.action == McpSessionAction::View { connect: false, keepalive: true }));
+            reply(&mut stream, &request, ServerResult::McpSession(mcp_view(id, McpConnectionState::Connected))).await;
+            let mut rest = Vec::new();
+            stream.read_to_end(&mut rest).await.unwrap();
+            closed_tx.send(()).unwrap();
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        // A chat that is not attached gets no watch.
+        worker.handle(Action::McpPanel { session_id: id, open: true }).await.unwrap();
+        assert!(worker.mcp.is_idle());
+        worker.attached = Some(session.clone());
+        worker.handle(Action::McpPanel { session_id: id, open: true }).await.unwrap();
+        mcp_update(&mut rx, id).await.unwrap();
+        assert_eq!(mcp_update(&mut rx, id).await, Err(MCP_LOST.to_owned()));
+        assert_eq!(
+            mcp_update(&mut rx, id).await.unwrap().servers[0].state,
+            McpConnectionState::Connected
+        );
+        // Attaching another chat ends the watch and its connection.
+        worker.leave_mcp(Some(SessionId::new()));
+        closed.await.unwrap();
+        server.await.unwrap();
     })
     .await
     .unwrap();

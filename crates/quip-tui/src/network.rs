@@ -3,10 +3,13 @@
 mod agents;
 mod extensions;
 mod goals;
+mod mcp;
 mod picker;
 mod shell;
 mod tree;
 
+#[cfg(test)]
+pub(crate) use mcp::LOST as MCP_LOST;
 pub(crate) use picker::PickerRow;
 
 use crate::{LaunchMode, TuiError, goal};
@@ -36,6 +39,14 @@ pub(crate) enum Action {
     RunExtensionCommand(ExtensionCommandRequest),
     /// Closes the running command's connection, which cancels it.
     CancelExtensionCommand(SessionId),
+    /// The `/mcp` manager opened or closed. Opening connects the chat's
+    /// enabled servers; while it is open, the chat's view arrives as updates.
+    McpPanel {
+        session_id: SessionId,
+        open: bool,
+    },
+    /// One `/mcp` control, sent on the manager's connection.
+    McpControl(McpSessionRequest),
     ReadChatModels(SessionId),
     SetChatModels(ChatModelUpdate),
     ReadTree {
@@ -192,6 +203,11 @@ pub(crate) enum Update {
     ExtensionCommandCancelled {
         session_id: SessionId,
         command: String,
+    },
+    /// A chat's MCP view, or why the manager's request failed.
+    McpSession {
+        session_id: SessionId,
+        view: Result<Box<McpSessionView>, String>,
     },
     ChatModels {
         session_id: SessionId,
@@ -408,6 +424,7 @@ pub(crate) async fn work(
         summary: None,
         shell: None,
         extensions: Default::default(),
+        mcp: Default::default(),
         viewing_older: false,
         staged_import: None,
     };
@@ -481,6 +498,7 @@ struct Worker {
     summary: Option<tree::SummaryJob>,
     shell: Option<shell::Job>,
     extensions: extensions::Tasks,
+    mcp: mcp::Watch,
     viewing_older: bool,
     staged_import: Option<StagedImport>,
 }
@@ -779,6 +797,15 @@ impl Worker {
             self.cancel_extension_command(session_id).await;
             return Ok(());
         }
+        // So does the `/mcp` manager.
+        if let Action::McpPanel { session_id, open } = action {
+            self.mcp_panel(session_id, open);
+            return Ok(());
+        }
+        if let Action::McpControl(request) = action {
+            self.mcp_control(request);
+            return Ok(());
+        }
         let model_session = match &action {
             Action::ReadChatModels(session_id) => Some(*session_id),
             Action::SetChatModels(update) => Some(update.session_id),
@@ -934,7 +961,9 @@ impl Worker {
             Action::ReadChatModels(_)
             | Action::SetChatModels(_)
             | Action::RunExtensionCommand(_)
-            | Action::CancelExtensionCommand(_) => {
+            | Action::CancelExtensionCommand(_)
+            | Action::McpPanel { .. }
+            | Action::McpControl(_) => {
                 unreachable!("handled before action admission")
             }
             Action::ReloadResources(id) => {
@@ -1589,6 +1618,7 @@ impl Worker {
         }
         self.private_scope = ephemeral.then_some(id);
         self.leave_extension_command(Some(id));
+        self.leave_mcp(Some(id));
         let branch = self.branch(session.active_branch).await?;
         let nodes = self.history(branch.id, None).await?;
         self.attached = Some(session.clone());
@@ -1705,6 +1735,7 @@ impl Worker {
         };
         let id = session.id;
         self.leave_extension_command(None);
+        self.leave_mcp(None);
         self.branch = None;
         self.run = None;
         self.goal_card = None;

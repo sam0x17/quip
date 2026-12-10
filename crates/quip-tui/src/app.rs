@@ -2,13 +2,10 @@ mod attachments;
 mod compaction;
 pub(crate) mod completion;
 mod delete;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "/mcp is the first user of most widgets")
-)]
 mod dialog;
 mod extensions;
 mod input;
+mod mcp;
 mod models;
 mod picker;
 pub(crate) mod render;
@@ -207,7 +204,7 @@ pub(crate) async fn run(
                 },
                 None => return Err(TuiError::Message("terminal client worker stopped".into())),
             },
-            _ = draw.tick(), if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() || palette.needs_tick() || app.settings_pending() || app.picker_flash.is_some() => {
+            _ = draw.tick(), if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() || palette.needs_tick() || app.settings_pending() || app.mcp_saving() || app.picker_flash.is_some() => {
                 let mut exit = false;
                 let changed = palette.tick(|event| {
                     let (quit, redraw) = app.event(event, &actions);
@@ -220,6 +217,7 @@ pub(crate) async fn run(
                     dirty = true;
                 }
                 dirty |= app.poll_settings(&actions);
+                dirty |= app.poll_mcp(&actions);
                 dirty |= app.poll_flash();
                 if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() {
                     if layout == TerminalMode::Regular {
@@ -375,6 +373,8 @@ struct App {
     paths: Option<RuntimePaths>,
     settings_source: Option<Arc<dyn crate::settings::Source>>,
     settings: Option<settings::Modal>,
+    /// The `/mcp` manager and its settings write.
+    mcp: mcp::Manager,
     models: models::Controls,
     tree: Option<tree::Picker>,
     compaction: Option<compaction::State>,
@@ -450,6 +450,7 @@ impl Default for App {
             paths: None,
             settings_source: None,
             settings: None,
+            mcp: mcp::Manager::default(),
             models: models::Controls::default(),
             tree: None,
             compaction: None,
@@ -695,6 +696,9 @@ impl App {
                     .filter(|_| self.screen != Screen::Picker)
                 {
                     modal.paste(&text);
+                } else if self.mcp.panel.is_some() && self.screen != Screen::Picker {
+                    // Pi's manager takes no pasted text, and the editor
+                    // behind it must not either.
                 } else if let Some(tree) = &mut self.tree
                     && tree.summary_progress().is_none()
                 {
@@ -757,6 +761,18 @@ impl App {
             }
             return true;
         }
+        if let Some(panel) = self
+            .mcp
+            .panel
+            .as_mut()
+            .filter(|_| self.screen != Screen::Picker)
+        {
+            match mouse.kind {
+                MouseEventKind::ScrollUp => return panel.wheel(false),
+                MouseEventKind::ScrollDown => return panel.wheel(true),
+                _ => {}
+            }
+        }
         if mouse.kind == MouseEventKind::Down(MouseButton::Left)
             && let Some((row, columns)) = &self.view.jump_button
             && mouse.row == *row
@@ -805,6 +821,8 @@ impl App {
                     .is_none_or(|current| current.id != session.id)
                 {
                     self.extension_running = None;
+                    // The worker stops polling another chat's manager.
+                    self.mcp.panel = None;
                 }
                 self.ephemeral = ephemeral;
                 self.shells.clear();
@@ -1010,6 +1028,9 @@ impl App {
                     }
                     self.resources = inventory;
                 }
+            }
+            Update::McpSession { session_id, view } => {
+                self.mcp_view(session_id, view.map(|view| *view));
             }
             Update::ExtensionCommands { session_id, result } => {
                 if self
@@ -1320,6 +1341,7 @@ impl App {
             // its modal, which closes itself when the save finishes.
             self.search = None;
             self.import_prompt = None;
+            self.mcp.panel = None;
             if !self.settings_pending() {
                 self.settings = None;
             }
@@ -1675,6 +1697,11 @@ impl App {
                     }
                     self.pending = true;
                     self.status = "Contacting the goal controller...".into();
+                }
+            }
+            "/mcp" => {
+                if !self.open_mcp(argument, actions) {
+                    return false;
                 }
             }
             "/settings" | "/qwen-settings" => self.open_settings(),

@@ -312,6 +312,13 @@ impl SelectList {
         Self::new(items, rows)
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "kept for the dialogs that reuse these widgets, such as the theme and trust prompts"
+        )
+    )]
     pub(crate) fn with_columns(mut self, columns: Columns) -> Self {
         self.columns = columns;
         self
@@ -321,6 +328,13 @@ impl SelectList {
         &self.items
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "kept for the dialogs that reuse these widgets, such as the theme and trust prompts"
+        )
+    )]
     pub(crate) fn selected_index(&self) -> usize {
         self.selected
     }
@@ -330,6 +344,13 @@ impl SelectList {
     }
 
     /// Clamped to the list, as pi-tui's `setSelectedIndex`.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "kept for the dialogs that reuse these widgets, such as the theme and trust prompts"
+        )
+    )]
     pub(crate) fn set_selected_index(&mut self, index: usize) {
         self.selected = index.min(self.items.len().saturating_sub(1));
     }
@@ -397,6 +418,13 @@ impl SelectList {
         self.selected != previous
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "kept for the dialogs that reuse these widgets, such as the theme and trust prompts"
+        )
+    )]
     pub(crate) fn render(&self, width: u16) -> Vec<Line<'static>> {
         self.render_rows(width, self.max_visible)
     }
@@ -497,6 +525,13 @@ impl<'a> Frame<'a> {
         self
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "kept for the dialogs that reuse these widgets, such as the theme and trust prompts"
+        )
+    )]
     pub(crate) fn render(&self, width: u16) -> Vec<Line<'static>> {
         self.render_within(width, usize::MAX)
     }
@@ -570,6 +605,13 @@ pub(crate) struct Selector {
     selected: usize,
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "/mcp reconnect's server choice is the selector's first user"
+    )
+)]
 impl Selector {
     pub(crate) fn new(title: impl Into<String>, options: Vec<String>) -> Self {
         Self {
