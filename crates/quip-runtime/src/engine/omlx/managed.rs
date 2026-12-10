@@ -206,16 +206,22 @@ impl ManagedOmlxPlan {
         ProbeGenerations::create(&root, lease, run).map_err(engine_error)
     }
 
-    /// Stage and start one probe engine in `probe` with one instance at
-    /// `context_tokens`: oMLX's idle timeout is off, its SSD cache is on in a
-    /// directory of the probe generation, it listens on an ephemeral port
+    /// Stage and start one probe engine in `probe` with `instances` resident
+    /// copies of the model at `context_tokens`, the copies production runs
+    /// with that count, so a probe step measures their memory. The oracle
+    /// sends to the first. oMLX's idle timeout is off, its SSD cache is on in
+    /// a directory of the probe generation, it listens on an ephemeral port
     /// even when the settings pin one, and its key is its own. Nothing routes
-    /// chats to it. The engine inherits the probe's engine lease.
+    /// chats to it. The engine inherits the probe's engine lease. A count
+    /// this Mac's memory does not allow is refused before anything is
+    /// staged.
     pub async fn start_probe(
         &self,
         probe: &ProbeGenerations,
+        instances: NonZeroU32,
         context_tokens: u32,
     ) -> RuntimeResult<OmlxEngine> {
+        check_capacity(instances, self.host_memory_bytes).map_err(engine_error)?;
         let weights = verified_model_path(&self.config_dir, self.catalog.id, &self.weights)
             .map_err(engine_error)?;
         let mut attempts = 0;
@@ -225,7 +231,7 @@ impl ManagedOmlxPlan {
                 model_id: self.managed.model.clone(),
                 weights: weights.clone(),
                 port: available_port().map_err(engine_error)?,
-                instances: NonZeroU32::MIN,
+                instances,
                 context_tokens,
                 idle_timeout_seconds: 0,
             };
@@ -613,7 +619,10 @@ mod tests {
 
         let probe = plan.begin_probe(&paths, "run-7").unwrap();
         assert_eq!(probe.directory(), lease_directory.join("probe-run-7"));
-        let mut engine = plan.start_probe(&probe, 262_144).await.unwrap();
+        let mut engine = plan
+            .start_probe(&probe, NonZeroU32::MIN, 262_144)
+            .await
+            .unwrap();
         let generations: Vec<_> = fs::read_dir(probe.directory())
             .unwrap()
             .map(|entry| entry.unwrap().path())
@@ -672,6 +681,74 @@ mod tests {
         engine.stop(true).await.unwrap();
         probe.finish().unwrap();
         assert!(!lease_directory.join("probe-run-7").exists());
+    }
+
+    /// A probe of two instances stages and starts both resident copies, as
+    /// production with that count runs them, and a count this Mac's memory
+    /// does not allow is refused before anything is staged.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[tokio::test]
+    async fn a_probe_engine_loads_the_instances_it_measures() {
+        use crate::{RuntimePaths, engine::omlx::tests::mock_python};
+        use std::os::unix::fs::DirBuilderExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let private = |name: &str| {
+            let path = root.path().join(name);
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            path.canonicalize().unwrap()
+        };
+        let managed = ManagedOmlxSettings::new(mock_python(&private("python")));
+        let two = NonZeroU32::new(2).unwrap();
+
+        // 128 GiB holds one instance.
+        let paths = RuntimePaths::new(private("small state"), private("small config")).unwrap();
+        let small = ManagedOmlxPlan::fixture(managed.clone(), &paths.config, 128 << 30);
+        let probe = small.begin_probe(&paths, "small").unwrap();
+        assert!(small.start_probe(&probe, two, 262_144).await.is_err());
+        assert_eq!(fs::read_dir(probe.directory()).unwrap().count(), 0);
+        probe.finish().unwrap();
+
+        // 256 GiB holds two.
+        let paths = RuntimePaths::new(private("large state"), private("large config")).unwrap();
+        let large = ManagedOmlxPlan::fixture(managed, &paths.config, 256 << 30);
+        let probe = large.begin_probe(&paths, "large").unwrap();
+        let mut engine = large.start_probe(&probe, two, 262_144).await.unwrap();
+        let generation = fs::read_dir(probe.directory())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let models: serde_json::Value =
+            serde_json::from_slice(&fs::read(generation.join("model_settings.json")).unwrap())
+                .unwrap();
+        let mut aliases: Vec<_> = models["models"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|model| {
+                assert_eq!(model["max_context_window"], 262_144);
+                model["model_alias"].as_str().unwrap().to_owned()
+            })
+            .collect();
+        aliases.sort();
+        assert_eq!(aliases, ["local-qwen4", "local-qwen4-2"]);
+        assert_eq!(
+            engine.admission().aliases(),
+            ["local-qwen4", "local-qwen4-2"]
+        );
+        assert_eq!(engine.status().await.unwrap().unwrap().discovered_models, 2);
+        // The oracle asks the first copy.
+        let oracle = super::super::OmlxOracle::new(&engine).unwrap();
+        assert_eq!(
+            crate::capacity::probe::Oracle::provider(&oracle)
+                .profile()
+                .model,
+            "local-qwen4"
+        );
+        engine.stop(true).await.unwrap();
+        probe.finish().unwrap();
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
