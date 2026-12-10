@@ -78,14 +78,28 @@ impl Executor {
                 .await
                 .map(Some);
         }
-        // A call prepared while the settings cannot be read neither starts
-        // nor is refused until they read again.
-        if let Err(keys) = self.current_permissions()
-            && let Some(outcome) = self
-                .hold(lease, keys, (&cancellation, None), progress)
-                .await?
-        {
-            return Ok(Some(outcome));
+        // Decided before the start, so a refused call never reaches the
+        // dispatch boundary: it settles from prepared, and a crash first
+        // leaves it prepared, to be decided again. A call that only the
+        // settings can decide while they cannot be read neither starts nor
+        // is refused until they read again.
+        loop {
+            match self.dispatch_check(&name) {
+                Dispatch::Run => break,
+                Dispatch::Refuse(result) => {
+                    self.settle(lease, branch, tool.id, bridge::tool_outcome(result))
+                        .await?;
+                    return Ok(None);
+                }
+                Dispatch::Hold { keys, .. } => {
+                    if let Some(outcome) = self
+                        .hold(lease, keys, (&cancellation, None), progress)
+                        .await?
+                    {
+                        return Ok(Some(outcome));
+                    }
+                }
+            }
         }
         let Some(started) = self
             .dispatch_command(lease, Command::StartTool { lease, id: tool.id })
@@ -122,6 +136,7 @@ impl Executor {
         // observed result (or finds that the runtime already fenced its lease).
         let worker = tokio::task::spawn_blocking(move || {
             handle.block_on(async move {
+                // Again, for a change in the moment since the check above.
                 let refused = match owner.dispatch_check(&name) {
                     Dispatch::Run => None,
                     Dispatch::Refuse(result) => Some(result),

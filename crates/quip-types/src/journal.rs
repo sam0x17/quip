@@ -150,15 +150,16 @@ impl ToolOutcome {
         }
     }
 
-    /// Whether this is the refusal of a call decided before it did
-    /// anything, marked `"not_started": true`.
+    /// Whether this is the refusal of a call decided before it started,
+    /// marked `"not_started": true`. Only such an outcome settles a prepared
+    /// invocation, which never reached the dispatch boundary.
     pub fn not_started(&self) -> bool {
         self.is_error && self.structured_content.get(NOT_STARTED) == Some(&Value::Bool(true))
     }
 }
 
 /// The structured-content key that marks a refusal decided before the call
-/// did anything.
+/// started.
 pub const NOT_STARTED: &str = "not_started";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

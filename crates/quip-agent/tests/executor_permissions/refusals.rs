@@ -1,5 +1,6 @@
 //! A refused call names what it needed and the most deliberate restriction
-//! that excluded it.
+//! that excluded it, and is decided before it starts: it settles from
+//! prepared, so a crash never leaves it started.
 use super::*;
 
 const NO_SPAWN: AgentPermissions = AgentPermissions {
@@ -242,7 +243,8 @@ async fn the_most_deliberate_restriction_names_a_refusal() {
     }
 }
 
-/// A tool the chat does not have is refused without naming a permission.
+/// A tool the chat does not have is refused before it starts, without
+/// naming a permission.
 #[tokio::test]
 async fn a_tool_the_chat_does_not_have_is_refused_without_naming_a_permission() {
     let mut model = ScriptedModel::start(false).await;
@@ -267,4 +269,157 @@ async fn a_tool_the_chat_does_not_have_is_refused_without_naming_a_permission() 
         tool.outcome.unwrap().structured_content,
         json!({"not_started": true})
     );
+}
+
+/// Runs the next daemon's recovery just before a call settles, as a crash
+/// there would leave the journal: the executor's lease is fenced, so
+/// nothing it does after deciding the call commits.
+struct CrashBeforeSettle {
+    inner: Arc<MemoryJournal>,
+    armed: AtomicBool,
+}
+
+impl Journal for CrashBeforeSettle {
+    fn advance_input(
+        &self,
+        lease: RunLease,
+        final_response: bool,
+    ) -> JournalFuture<'_, quip_store::InputAdvance> {
+        self.inner.advance_input(lease, final_response)
+    }
+
+    fn execute_with_disposition(
+        &self,
+        request: CommandRequest,
+    ) -> JournalFuture<'_, CommandExecution> {
+        if matches!(
+            request.command,
+            Command::SettleTool { .. } | Command::SettleToolAndAppend { .. }
+        ) && self.armed.swap(false, Ordering::SeqCst)
+        {
+            let recovered = self.inner.store.lock().unwrap().recover_interrupted(2_000);
+            assert_eq!(recovered.unwrap().len(), 1);
+        }
+        self.inner.execute_with_disposition(request)
+    }
+
+    fn get_session(&self, id: SessionId) -> JournalFuture<'_, Session> {
+        self.inner.get_session(id)
+    }
+
+    fn get_branch(&self, id: BranchId) -> JournalFuture<'_, Branch> {
+        self.inner.get_branch(id)
+    }
+
+    fn get_run(&self, id: RunId) -> JournalFuture<'_, Run> {
+        self.inner.get_run(id)
+    }
+
+    fn get_tool(&self, id: ToolInvocationId) -> JournalFuture<'_, ToolInvocation> {
+        self.inner.get_tool(id)
+    }
+
+    fn read_branch(
+        &self,
+        id: BranchId,
+        before: Option<NodeId>,
+        limit: u32,
+    ) -> JournalFuture<'_, Vec<ConversationNode>> {
+        self.inner.read_branch(id, before, limit)
+    }
+
+    fn list_run_tools(
+        &self,
+        id: RunId,
+        after: Option<ToolInvocationId>,
+        limit: u32,
+    ) -> JournalFuture<'_, Vec<ToolInvocation>> {
+        self.inner.list_run_tools(id, after, limit)
+    }
+}
+
+/// A call refused while still prepared settles from there. A crash after
+/// the decision and before the settlement leaves it prepared, so recovery
+/// interrupts the run instead of blocking it on an unknown outcome, and the
+/// resumed run decides the call again and settles it without reconciliation.
+#[tokio::test]
+async fn a_crash_after_the_refusal_is_decided_leaves_the_call_prepared() {
+    let mut model = ScriptedModel::start(false).await;
+    let (mut fixture, ceiling) = refusal_fixture(
+        &model,
+        Some(AgentPermissions::FULL),
+        false,
+        AgentPermissions::FULL,
+    );
+    fixture.executor.journal = Arc::new(CrashBeforeSettle {
+        inner: fixture.journal.clone(),
+        armed: AtomicBool::new(true),
+    });
+    let script = async {
+        let (stream, _) = model.next().await;
+        ceiling.set(NO_SHELL);
+        respond(
+            stream,
+            "text/event-stream",
+            &tool_reply("refused", "bash", json!({"command": "touch ran"})).bytes,
+        )
+        .await;
+    };
+    let (crashed, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            fixture
+                .executor
+                .execute(fixture.run.lease(), Cancellation::new()),
+            script
+        )
+    })
+    .await
+    .unwrap();
+    assert!(crashed.is_err(), "the crashed executor commits nothing");
+    let [tool] = <[ToolInvocation; 1]>::try_from(fixture.tools()).unwrap();
+    assert_eq!(tool.state, ToolState::Prepared, "never started");
+    let interrupted = fixture.saved_run();
+    assert_eq!(interrupted.state, RunState::Interrupted);
+
+    let resumed = {
+        let mut store = fixture.journal.store.lock().unwrap();
+        let receipt = store
+            .execute(
+                &CommandRequest::new(Command::ResumeRun {
+                    run_id: interrupted.id,
+                    expected_epoch: interrupted.epoch,
+                }),
+                3_000,
+            )
+            .expect("no outcome to reconcile");
+        let CommandResult::Run(run) = receipt.result else {
+            panic!("resume returns the run");
+        };
+        run
+    };
+    let script = async {
+        let (stream, next) = model.next().await;
+        say(stream, "Noted.").await;
+        next
+    };
+    let (outcome, next) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            fixture
+                .executor
+                .execute(resumed.lease(), Cancellation::new()),
+            script
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(outcome.unwrap(), TurnOutcome::Completed);
+    assert!(!tool_names(&next).contains("bash"));
+    let [tool] = <[ToolInvocation; 1]>::try_from(fixture.tools()).unwrap();
+    assert_eq!(tool.state, ToolState::Settled);
+    assert!(tool.outcome.as_ref().unwrap().not_started());
+    assert_eq!(
+        denied(&tool),
+        &json!({"capability": "shell", "source": "settings"})
+    );
+    assert!(!fixture.root.path().join("ran").exists());
 }

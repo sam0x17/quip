@@ -1,5 +1,5 @@
-//! Whether a call may run, and the refusal that names its cause when it
-//! may not.
+//! Whether a call may run, decided before it starts, and the refusal that
+//! names its cause when it may not.
 //!
 //! A refusal is an error result whose structured content says what was
 //! refused and why, for the journal and the goal checks, never the model:
@@ -160,7 +160,7 @@ impl Executor {
         })
     }
 
-    /// Decides a call as its worker begins.
+    /// Decides a call before it starts, and again as its worker begins.
     /// The most deliberate restriction that excludes what the call needs
     /// names the refusal (see [`Cause`]). The settings are consulted last,
     /// so while they cannot be read, only a call that nothing else refuses
