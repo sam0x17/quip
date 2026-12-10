@@ -275,6 +275,9 @@ impl App {
         modal.select_current(state);
         self.models.modal = Some(modal);
         self.status.clear();
+        // The context row shows whether a probe runs, which may have
+        // started elsewhere.
+        self.probe.check = true;
     }
 
     fn set_chat_model(&mut self, actions: &mpsc::Sender<Action>, change: ChatModelChange) {

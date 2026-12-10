@@ -2307,6 +2307,7 @@ async fn capacity_requests_go_to_the_daemon_and_a_started_run_is_followed() {
         let Update::Capacity {
             status: Ok(status),
             generation: Some(answered),
+            requested: true,
         } = received.try_recv().unwrap()
         else {
             panic!("expected a capacity update");
@@ -2357,6 +2358,131 @@ async fn capacity_requests_go_to_the_daemon_and_a_started_run_is_followed() {
             ClientAction::Lifecycle(LifecycleCommand::Inspect),
             ClientAction::Capacity(Box::new(CapacityCommand::Status)),
             ClientAction::Capacity(Box::new(CapacityCommand::Cancel)),
+        ]
+        .iter()
+        .map(|action| serde_json::to_string(action).unwrap())
+        .collect();
+        assert_eq!(asked, expected);
+    })
+    .await
+    .unwrap();
+}
+
+/// A background read, a daemon that keeps refusing it and a new
+/// connection: each answer, a refusal too, counts toward the poll
+/// interval, the updates say the user did not ask, and a new connection,
+/// which may reach a new daemon, reads its capacity again.
+#[tokio::test]
+async fn background_capacity_reads_are_throttled_and_repeated_on_a_new_connection() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        let identity = DaemonIdentity {
+            instance_id: CommandId::new(),
+            pid: 1,
+            state_dir: paths.state.clone(),
+            config_dir: paths.config.clone(),
+            executable: "/quip".into(),
+            service_id: None,
+        };
+        let lifecycle = move || {
+            Ok(ServerResult::Lifecycle(LifecycleStatus {
+                identity: identity.clone(),
+                generation: 1,
+                admission_open: true,
+                operation: None,
+            }))
+        };
+        let busy = || {
+            Err(ProtocolError {
+                code: ErrorCode::Busy,
+                message: "an engine transition is in progress".into(),
+            })
+        };
+        let server = tokio::spawn(async move {
+            let mut asked = Vec::new();
+            for answers in [
+                vec![
+                    Ok(capacity_status(Some(CapacityPhase::Measuring))),
+                    lifecycle(),
+                    busy(),
+                    busy(),
+                ],
+                vec![lifecycle(), Ok(capacity_status(None)), lifecycle()],
+            ] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(socket);
+                for answer in answers {
+                    let request = read_request(&mut stream).await;
+                    asked.push(request.action.clone());
+                    reply_result(&mut stream, &request, answer).await;
+                }
+            }
+            asked
+        });
+        let (updates, mut received) = mpsc::channel(8);
+        let mut worker = worker(paths);
+        worker.updates = updates;
+        worker.handle(Action::CapacityCheck).await.unwrap();
+        let Update::Capacity {
+            status: Ok(_),
+            requested: false,
+            ..
+        } = received.try_recv().unwrap()
+        else {
+            panic!("expected the background read");
+        };
+        assert!(worker.capacity.follow);
+
+        for _ in 0..2 {
+            worker.capacity.checked = Some(Instant::now() - CAPACITY_POLL);
+            worker.poll_capacity().await;
+            let Update::Capacity {
+                status: Err(refused),
+                requested: false,
+                ..
+            } = received.try_recv().unwrap()
+            else {
+                panic!("expected the refusal");
+            };
+            assert_eq!(refused, "an engine transition is in progress");
+            // A refusal counts toward the interval.
+            worker.poll_capacity().await;
+            assert!(received.try_recv().is_err());
+        }
+
+        // A new connection reads capacity again, once.
+        worker.client = None;
+        worker.capacity.follow = false;
+        worker
+            .ask(ClientAction::Lifecycle(LifecycleCommand::Inspect))
+            .await
+            .unwrap();
+        assert!(worker.capacity.reconnected);
+        worker.capacity.checked = Some(Instant::now() - CAPACITY_POLL);
+        worker.poll_capacity().await;
+        let Update::Capacity {
+            status: Ok(status),
+            generation: Some(_),
+            requested: false,
+        } = received.try_recv().unwrap()
+        else {
+            panic!("expected the read of the new connection");
+        };
+        assert!(status.run.is_none());
+        worker.capacity.checked = Some(Instant::now() - CAPACITY_POLL);
+        worker.poll_capacity().await;
+        assert!(received.try_recv().is_err());
+
+        let status = ClientAction::Capacity(Box::new(CapacityCommand::Status));
+        let inspect = ClientAction::Lifecycle(LifecycleCommand::Inspect);
+        let asked: Vec<String> = server
+            .await
+            .unwrap()
+            .iter()
+            .map(|action| serde_json::to_string(action).unwrap())
+            .collect();
+        let expected: Vec<String> = [
+            &status, &inspect, &status, &status, &inspect, &status, &inspect,
         ]
         .iter()
         .map(|action| serde_json::to_string(action).unwrap())

@@ -62,11 +62,22 @@ fn run(phase: CapacityPhase, step: u32) -> CapacityRun {
     }
 }
 
+/// A status as the worker's background reads and polls bring it.
 fn capacity(app: &mut App, status: CapacityStatus) {
     app.update(Update::Capacity {
         status: Ok(Box::new(status)),
         generation: Some(GENERATION.into()),
+        requested: false,
     });
+}
+
+/// Whether a background status read was asked for.
+fn checked(messages: &mut mpsc::Receiver<Action>) -> bool {
+    let mut checked = false;
+    while let Ok(action) = messages.try_recv() {
+        checked |= matches!(action, Action::CapacityCheck);
+    }
+    checked
 }
 
 /// The capacity commands sent so far.
@@ -401,6 +412,7 @@ fn the_probe_banner_shows_once_per_daemon_generation() {
     later.update(Update::Capacity {
         status: Ok(Box::new(status(None))),
         generation: Some("0193a0b0-0000-7000-8000-00000000000b".into()),
+        requested: false,
     });
     assert!(later.probe.banner.is_some());
     let mut measured = status(None);
@@ -509,6 +521,11 @@ fn the_context_row_is_read_only_while_probing_and_reread_after_applied() {
     assert!(!app.models.probing);
     app.send_probe_requests(&actions);
     let session = app.session.as_ref().unwrap().id;
+    // After the read `/model` asked for when it opened.
+    assert!(matches!(
+        messages.try_recv().unwrap(),
+        Action::CapacityCheck
+    ));
     assert!(matches!(
         messages.try_recv().unwrap(),
         Action::ReadChatModels(id) if id == session
@@ -624,6 +641,67 @@ fn probe_instances_decides_as_the_cli_does() {
         "{screen}"
     );
     assert!(screen.contains(" ▸ Start probe"), "{screen}");
+}
+
+/// A refused background read, such as an older daemon's, is said once on
+/// the status line and never in the transcript; a refused request the user
+/// made is a notice.
+#[test]
+fn a_refused_background_read_is_said_once_on_the_status_line() {
+    let mut app = attached();
+    let refused = |app: &mut App, requested: bool| {
+        app.update(Update::Capacity {
+            status: Err("an engine transition is in progress".into()),
+            generation: None,
+            requested,
+        });
+    };
+    let notices = |app: &mut App| {
+        app.transcript
+            .rows(2_000)
+            .iter()
+            .filter(|row| row.to_string().contains("an engine transition"))
+            .count()
+    };
+    refused(&mut app, false);
+    assert_eq!(app.status, "an engine transition is in progress");
+    app.status.clear();
+    for _ in 0..4 {
+        refused(&mut app, false);
+    }
+    assert_eq!(app.status, "");
+    assert_eq!(notices(&mut app), 0);
+    // An answer resets it, so a later refusal is said again.
+    capacity(&mut app, status(None));
+    refused(&mut app, false);
+    assert_eq!(app.status, "an engine transition is in progress");
+    assert_eq!(notices(&mut app), 0);
+    refused(&mut app, true);
+    assert_eq!(notices(&mut app), 1);
+}
+
+/// Capacity is read again in the background when `/model` opens and after
+/// a settings save, so a probe started elsewhere or a restarted daemon
+/// shows here.
+#[test]
+fn capacity_is_read_again_when_model_opens_and_after_a_settings_save() {
+    let mut app = attached();
+    let state = model_state(&app);
+    chat_model_update(&mut app, &state, None);
+    let (actions, mut messages) = mpsc::channel(8);
+    app.send_probe_requests(&actions);
+    checked(&mut messages);
+    app.command("/model", &actions);
+    app.event(Event::Key(key(KeyCode::Down, KeyModifiers::NONE)), &actions);
+    assert!(checked(&mut messages));
+    app.event(Event::Key(key(KeyCode::Down, KeyModifiers::NONE)), &actions);
+    assert!(!checked(&mut messages));
+    app.models.modal = None;
+
+    app.settings = Some(settings::saved_modal());
+    assert!(app.poll_settings(&actions));
+    assert!(app.settings.is_none());
+    assert!(checked(&mut messages));
 }
 
 /// Escape stops a running `!` command before it dismisses the banner, as

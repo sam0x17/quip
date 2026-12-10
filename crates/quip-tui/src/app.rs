@@ -543,7 +543,8 @@ impl App {
 
     /// Send the capacity requests the probe state queued, read the open
     /// chat's limits again after a probe applied a new ceiling, and ask for
-    /// the daemon's capacity once a chat is open, for the banner.
+    /// the daemon's capacity in the background once a chat is open, for
+    /// the banner, and whenever the probe state wants it read again.
     fn send_probe_requests(&mut self, actions: &mpsc::Sender<Action>) {
         if self.probe.status.is_none()
             && !self.probe.asked
@@ -551,12 +552,13 @@ impl App {
             && self.paths.is_some()
         {
             self.probe.asked = true;
-            self.probe
-                .requests
-                .push(quip_types::CapacityCommand::Status);
+            self.probe.check = true;
         }
         for command in std::mem::take(&mut self.probe.requests) {
             let _ = actions.try_send(Action::Capacity(command));
+        }
+        if std::mem::take(&mut self.probe.check) {
+            let _ = actions.try_send(Action::CapacityCheck);
         }
         if std::mem::take(&mut self.probe.refetch)
             && let Some(session) = &self.session
@@ -618,6 +620,9 @@ impl App {
             }
             self.notice(safe_text(&outcome.message));
         }
+        // A save may restart the daemon or change its memory mode.
+        self.probe.check = true;
+        self.send_probe_requests(actions);
         true
     }
 
@@ -720,7 +725,12 @@ impl App {
             }
         }
         match event {
-            Event::Key(key) if key.kind != KeyEventKind::Release => (self.key(key, actions), true),
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                let quit = self.key(key, actions);
+                // Such as the read when /model opens.
+                self.send_probe_requests(actions);
+                (quit, true)
+            }
             Event::Paste(text) => {
                 let had_hint = self.input.close_hint_until.take().is_some();
                 if self.restoring_inputs {
@@ -1020,13 +1030,21 @@ impl App {
                 self.run = run;
             }
             Update::GpuWait(message) => self.gpu_wait = message,
-            Update::Capacity { status, generation } => {
-                if let Some(message) = self.probe.update(status, generation) {
-                    if self.probe.modal.is_some() || self.models.modal.is_some() {
-                        self.status = safe_text(&message);
-                    } else {
+            Update::Capacity {
+                status,
+                generation,
+                requested,
+            } => {
+                match self.probe.update(status, generation, requested) {
+                    Some(probe::Said::Notice(message))
+                        if self.probe.modal.is_none() && self.models.modal.is_none() =>
+                    {
                         self.notice(safe_text(&message));
                     }
+                    Some(probe::Said::Notice(message) | probe::Said::Status(message)) => {
+                        self.status = safe_text(&message);
+                    }
+                    None => {}
                 }
                 self.models.probing = self.probe.running().is_some();
                 self.models.memory = self.probe.memory();

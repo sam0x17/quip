@@ -1498,6 +1498,26 @@ pub(super) fn test_modal() -> Modal {
     tests::fixture(false).1
 }
 
+/// A modal whose save has finished, closing it, for other tests of the
+/// app.
+#[cfg(test)]
+pub(super) fn saved_modal() -> Modal {
+    let mut modal = test_modal();
+    let (sender, result) = oneshot::channel();
+    let (control, progress) = SaveControl::new();
+    let _ = sender.send(Outcome {
+        message: "Settings saved.".into(),
+        close: true,
+        profile: None,
+    });
+    modal.result = Some(PendingSave {
+        result,
+        control,
+        progress,
+    });
+    modal
+}
+
 /// A managed oMLX modal with its hardware probe row focused.
 #[cfg(test)]
 pub(super) fn probe_row_modal() -> Modal {

@@ -38,10 +38,13 @@ pub(crate) enum Action {
     CancelExtensionCommand(SessionId),
     ReadChatModels(SessionId),
     SetChatModels(ChatModelUpdate),
-    /// A capacity request: `/probe`, its subcommands, the settings re-run
-    /// row and status reads. A status naming an unfinished run is followed
+    /// A capacity request the user made: `/probe`, its subcommands and the
+    /// re-probe actions. A status naming an unfinished run is followed
     /// until it ends.
     Capacity(CapacityCommand),
+    /// A capacity status read in the background: for the banner, after a
+    /// settings save and when `/model` opens. Its refusal is not a notice.
+    CapacityCheck,
     ReadTree {
         session_id: SessionId,
         after: Option<NodeId>,
@@ -245,10 +248,12 @@ pub(crate) enum Update {
     /// does not.
     GpuWait(Option<String>),
     /// The daemon's capacity and probe run, or why it refused the request,
-    /// with the daemon generation that answered.
+    /// with the daemon generation that answered, and whether the user made
+    /// the request or it was read in the background.
     Capacity {
         status: Result<Box<CapacityStatus>, String>,
         generation: Option<String>,
+        requested: bool,
     },
     SubmittingAttachments(SessionId, Vec<Attachment>),
     InputQueue {
@@ -510,8 +515,15 @@ const CAPACITY_POLL: Duration = Duration::from_secs(1);
 #[derive(Default)]
 struct CapacityPoll {
     follow: bool,
+    /// When the daemon last answered a capacity request, however it
+    /// answered.
     checked: Option<Instant>,
     generation: Option<String>,
+    /// The app reads capacity, so a new connection, which may reach a new
+    /// daemon, reads it again.
+    asked: bool,
+    /// A new connection since the last answer.
+    reconnected: bool,
 }
 
 /// How often the engine is asked why a run waiting for its model is held.
@@ -583,6 +595,7 @@ impl Worker {
             // A new connection may reach a daemon with another engine.
             self.gpu_wait.backend = None;
             self.capacity.generation = None;
+            self.capacity.reconnected = self.capacity.asked;
             let mut client = connect(&self.paths).await?;
             if let Some(session_id) = self.private_scope
                 && !scope_change
@@ -604,10 +617,13 @@ impl Worker {
         result
     }
 
-    /// Send a capacity request and report the answer. A refusal is the
-    /// daemon's sentence; the daemon generation is read once per connection
-    /// for the banner.
-    async fn capacity(&mut self, command: CapacityCommand) {
+    /// Send a capacity request, which the user made or which is read in
+    /// the background, and report the answer. A refusal is the daemon's
+    /// sentence; the daemon generation is read once per connection for the
+    /// banner. Every answer counts toward the poll interval, so a daemon
+    /// that keeps refusing is asked once a second at most.
+    async fn capacity(&mut self, command: CapacityCommand, requested: bool) {
+        self.capacity.asked = true;
         let answer = self.ask(ClientAction::Capacity(Box::new(command))).await;
         let status = match answer {
             Ok(ServerResult::Capacity(status)) => Ok(status),
@@ -615,12 +631,13 @@ impl Worker {
             Err(TuiError::Runtime(RuntimeError::Remote(error))) => Err(refusal(&error)),
             Err(error) => Err(error.to_string()),
         };
+        self.capacity.checked = Some(Instant::now());
+        self.capacity.reconnected = false;
         if let Ok(status) = &status {
             self.capacity.follow = status
                 .run
                 .as_ref()
                 .is_some_and(|run| !run.phase.is_finished());
-            self.capacity.checked = Some(Instant::now());
             if self.capacity.generation.is_none() {
                 let inspected = self
                     .ask(ClientAction::Lifecycle(LifecycleCommand::Inspect))
@@ -631,12 +648,18 @@ impl Worker {
             }
         }
         let generation = self.capacity.generation.clone();
-        self.emit(Update::Capacity { status, generation }).await;
+        self.emit(Update::Capacity {
+            status,
+            generation,
+            requested,
+        })
+        .await;
     }
 
-    /// Ask a followed probe for its progress, at most once a second.
+    /// Ask a followed probe for its progress, and a daemon reached on a new
+    /// connection for its capacity, at most once a second.
     async fn poll_capacity(&mut self) {
-        if !self.capacity.follow
+        if !(self.capacity.follow || self.capacity.reconnected)
             || self
                 .capacity
                 .checked
@@ -644,7 +667,7 @@ impl Worker {
         {
             return;
         }
-        self.capacity(CapacityCommand::Status).await;
+        self.capacity(CapacityCommand::Status, false).await;
     }
 
     async fn chat_models(
@@ -860,7 +883,11 @@ impl Worker {
             return self.cancel_summary(id).await;
         }
         if let Action::Capacity(command) = action {
-            self.capacity(command).await;
+            self.capacity(command, true).await;
+            return Ok(());
+        }
+        if let Action::CapacityCheck = action {
+            self.capacity(CapacityCommand::Status, false).await;
             return Ok(());
         }
         if let Action::CancelImport = action {
@@ -1033,6 +1060,7 @@ impl Worker {
             Action::ReadChatModels(_)
             | Action::SetChatModels(_)
             | Action::Capacity(_)
+            | Action::CapacityCheck
             | Action::RunExtensionCommand(_)
             | Action::CancelExtensionCommand(_) => {
                 unreachable!("handled before action admission")

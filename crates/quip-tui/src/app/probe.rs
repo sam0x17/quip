@@ -75,6 +75,16 @@ pub(super) struct Modal {
     note: Option<&'static str>,
 }
 
+/// What the app shows of a capacity answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Said {
+    /// A result or a refusal of a request the user made, for the
+    /// transcript.
+    Notice(String),
+    /// A background read the daemon refused, for the status line once.
+    Status(String),
+}
+
 /// The chat open in this terminal, for the chats a probe compacts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct OpenChat<'a> {
@@ -104,6 +114,11 @@ pub(super) struct Probe {
     pub(super) refetch: bool,
     /// The banner's text while it shows.
     pub(super) banner: Option<String>,
+    /// A background status read is wanted: for the banner once a chat is
+    /// open, after a settings save, and when `/model` opens.
+    pub(super) check: bool,
+    /// The last refusal of a background read, said once.
+    background_error: Option<String>,
     /// Generations whose banner this terminal dismissed or showed the probe
     /// for.
     dismissed: Vec<String>,
@@ -230,15 +245,17 @@ impl Probe {
         }
     }
 
-    /// A capacity status or refusal from the daemon.
+    /// A capacity status or refusal from the daemon, for a request the user
+    /// made or, unless `requested`, a background read.
     pub(super) fn update(
         &mut self,
         status: Result<Box<CapacityStatus>, String>,
         generation: Option<String>,
-    ) -> Option<String> {
+        requested: bool,
+    ) -> Option<Said> {
         let status = match status {
             Ok(status) => *status,
-            Err(error) => {
+            Err(error) if requested => {
                 // A refused start leaves the plan open with the reason.
                 let running = self.running().is_some();
                 if let Some(modal) = &mut self.modal
@@ -247,9 +264,19 @@ impl Probe {
                 {
                     modal.view = View::Plan;
                 }
-                return Some(error);
+                return Some(Said::Notice(error));
+            }
+            // A daemon that keeps refusing a background read, such as one
+            // from before capacity requests, is said once.
+            Err(error) => {
+                if self.background_error.as_ref() == Some(&error) {
+                    return None;
+                }
+                self.background_error = Some(error.clone());
+                return Some(Said::Status(error));
             }
         };
+        self.background_error = None;
         if generation.is_some() {
             self.generation = generation;
         }
@@ -298,7 +325,7 @@ impl Probe {
         }
         self.status = Some(status);
         self.refresh_banner();
-        notice.filter(|_| self.modal.is_none())
+        notice.filter(|_| self.modal.is_none()).map(Said::Notice)
     }
 
     fn refresh_banner(&mut self) {
