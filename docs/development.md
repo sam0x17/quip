@@ -1755,7 +1755,8 @@ Quip ships one skill, `conversation-transfer`, which drives `quip session
 external list`, `quip session import --from` and `quip session export --to`
 ([guide](interchange.md)). Its text
 is embedded in the binary (`crates/quip-tools/src/skills/builtin/`). When the
-daemon starts it writes the file to
+daemon starts, or at the first turn after saved settings turn the built-in
+skills on, it writes the file to
 `<state>/skills/builtin/<version>/conversation-transfer/SKILL.md`: the folders
 owner-only (0700), the file 0644, through a temporary file and a rename, and
 only when the bytes on disk differ. Discovery searches that root after every

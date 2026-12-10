@@ -298,9 +298,12 @@ pub(crate) struct Supervisor {
     /// The daemon's directories, canonical, which a `quip` run by a chat's
     /// processes connects to.
     quip_paths: RuntimePaths,
-    /// The skills shipped with Quip, written at start; `None` when turned
-    /// off or when they could not be written.
-    builtin_skills: Option<PathBuf>,
+    /// The state directory the skills shipped with Quip are written under.
+    state_dir: PathBuf,
+    /// The root of the skills shipped with Quip, written at start when the
+    /// settings turn them on, or else by the first turn whose live settings
+    /// do. Holds `None` when they could not be written.
+    builtin_skills: std::sync::OnceLock<Option<PathBuf>>,
     config: ExecutionConfig,
     journal: JournalHandle,
     environments: EnvironmentStore,
@@ -327,6 +330,19 @@ pub(crate) struct Supervisor {
     pub(crate) previews: LivePreviews,
 }
 
+/// Writes the skills shipped with Quip under `state` and returns their root,
+/// or `None` after reporting why they could not be written.
+fn write_builtin_skills(state: &std::path::Path) -> Option<PathBuf> {
+    match skills::materialize_builtin(state) {
+        Ok(materialized) => Some(materialized.root),
+        Err(error) => {
+            // Chats still run, without the built-in skills.
+            eprintln!("quip: the built-in skills could not be written: {error}");
+            None
+        }
+    }
+}
+
 pub(crate) enum TaskCompletion {
     Turn(std::result::Result<(RunLease, std::result::Result<(), String>), JoinError>),
     BranchSummary(branch_summary::SummaryCompletion),
@@ -347,20 +363,15 @@ impl Supervisor {
                 .map_err(|error| RuntimeError::State(error.to_string()))?,
         );
         let tools = Arc::new(NativeTools::new());
-        let builtin_skills = (config.skill_settings.enabled && config.skill_settings.builtin)
-            .then(|| match skills::materialize_builtin(&paths.state) {
-                Ok(materialized) => Some(materialized.root),
-                Err(error) => {
-                    // Chats still run, without the built-in skills.
-                    eprintln!("quip: the built-in skills could not be written: {error}");
-                    None
-                }
-            })
-            .flatten();
+        let builtin_skills = std::sync::OnceLock::new();
+        if config.skill_settings.enabled && config.skill_settings.builtin {
+            let _ = builtin_skills.set(write_builtin_skills(&paths.state));
+        }
         Ok(Self {
             resource_config_dir: paths.config.clone(),
             // `new` resolves the existing directories to canonical paths.
             quip_paths: RuntimePaths::new(&paths.state, &paths.config)?,
+            state_dir: paths.state.clone(),
             builtin_skills,
             environments: EnvironmentStore::open(&paths.state)?,
             tools: tools.clone(),
@@ -803,6 +814,18 @@ impl Supervisor {
         }
     }
 
+    /// The root of the skills shipped with Quip when `turn` offers them.
+    /// They are written at most once per daemon, so a turn that turns them
+    /// on after a start without them writes them first.
+    fn builtin_skills(&self, turn: &TurnSettings) -> Option<&PathBuf> {
+        if !(turn.skill_settings.enabled && turn.skill_settings.builtin) {
+            return None;
+        }
+        self.builtin_skills
+            .get_or_init(|| write_builtin_skills(&self.state_dir))
+            .as_ref()
+    }
+
     fn prepare_execution(
         &self,
         session: Session,
@@ -839,7 +862,7 @@ impl Supervisor {
                 None => SkillPaths::from_environment_snapshot(&environment)
                     .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()))?,
             }
-            .map(|paths| match (&paths.builtin, &self.builtin_skills) {
+            .map(|paths| match (&paths.builtin, self.builtin_skills(&turn)) {
                 (None, Some(root)) => paths.with_builtin(root),
                 _ => paths,
             })

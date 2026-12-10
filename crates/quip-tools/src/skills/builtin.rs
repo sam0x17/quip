@@ -1,8 +1,9 @@
 //! Skills shipped inside Quip.
 //!
 //! Each built-in skill is embedded in the binary and written to
-//! `<state>/skills/builtin/<version>/<name>/SKILL.md` when the daemon starts,
-//! so discovery and `load_skill` treat it like any skill on disk. The file is
+//! `<state>/skills/builtin/<version>/<name>/SKILL.md` when the daemon starts
+//! or, if the settings turn the skills on later, before the next turn, so
+//! discovery and `load_skill` treat it like any skill on disk. The file is
 //! rewritten only when its bytes differ from the embedded ones. Discovery
 //! searches this root last (see [`super::SkillSource::Builtin`]), so a user
 //! skill with the same name shadows the built-in one.

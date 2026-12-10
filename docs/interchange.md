@@ -41,7 +41,7 @@ another tool, never as instructions.
 A skill of your own named `conversation-transfer` replaces the built-in one.
 `disabled_skills = ["conversation-transfer"]` in the `[skills]` table of
 `~/.quip/settings.toml` hides it, and `builtin = false` there stops Quip from
-writing or offering it. Changes apply when the daemon next starts.
+writing or offering it. Changes apply when the next turn starts.
 
 ## From a shell
 
