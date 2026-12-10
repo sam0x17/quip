@@ -121,8 +121,8 @@ pub(crate) fn sample() -> Report {
         .map(|index| 120.0 + f64::from(index) * 1.5)
         .collect();
     let mut resume = Measurement::from_samples("attach.resume_direct", "ms", &attach, Some(500.0));
-    resume.breakdown.insert("first_frame_ms".into(), 61.5);
-    resume.breakdown.insert("settled_ms".into(), 190.25);
+    resume.breakdown.insert("first_frame_ms".into(), Some(61.5));
+    resume.breakdown.insert("settled_ms".into(), Some(190.25));
     let mut keys: Vec<f64> = (0..500)
         .map(|index| 8.0 + f64::from(index % 50) * 0.5)
         .collect();
@@ -194,7 +194,7 @@ pub(crate) fn sample() -> Report {
                 rss: Some(31_457_280),
                 ..ProcessMemory::default()
             },
-            gated_total_mib: 61.0,
+            gated_total_mib: Some(61.0),
             excluded: vec![ProcessFootprint {
                 command: "lightpanda".into(),
                 footprint: 104_857_600,
@@ -203,21 +203,21 @@ pub(crate) fn sample() -> Report {
         idle_after_activity: None,
         attach_peak: Some(39_845_888),
         idle_cpu_pct: Some(CpuShare {
-            daemon: 1.25,
-            tui: 0.5,
+            daemon: Some(1.25),
+            tui: Some(0.5),
         }),
     };
     report.timings = vec![Timing {
         scenario: "turn.long-active".into(),
         harness_ms: [
-            ("load_context".to_owned(), 84.5),
-            ("prepare_request".to_owned(), 12.0),
+            ("load_context".to_owned(), Some(84.5)),
+            ("prepare_request".to_owned(), Some(12.0)),
         ]
         .into(),
-        backend_ms: [("generate".to_owned(), 2_400.0)].into(),
-        queue_ms: [("admission".to_owned(), 0.5)].into(),
+        backend_ms: [("generate".to_owned(), Some(2_400.0))].into(),
+        queue_ms: [("admission".to_owned(), Some(0.5))].into(),
         retry_ms: BTreeMap::new(),
-        tool_ms: [("tool_execute".to_owned(), 35.0)].into(),
+        tool_ms: [("tool_execute".to_owned(), Some(35.0))].into(),
         residual_pct: Some(1.5),
     }];
     report.regressions = vec![
@@ -312,6 +312,43 @@ fn json_round_trips_and_matches_the_fixture() {
     assert_eq!(sparse.budgets, Budgets::default());
     assert_eq!(sparse.results[0].p95, None);
     assert!(sparse.live.is_none());
+}
+
+#[test]
+fn values_that_are_not_finite_read_back_as_null() {
+    let mut report = sample();
+    report.results[0]
+        .breakdown
+        .insert("settled_ms".into(), Some(f64::INFINITY));
+    report.timings[0]
+        .harness_ms
+        .insert("load_context".into(), Some(f64::NAN));
+    let resources = &mut report.resources;
+    resources.idle_fresh.as_mut().unwrap().gated_total_mib = Some(f64::INFINITY);
+    resources.idle_cpu_pct.as_mut().unwrap().daemon = Some(f64::NEG_INFINITY);
+    report.budgets.frame_p95_ms = 16;
+
+    let run = tempfile::tempdir().unwrap();
+    report.write_run(run.path()).unwrap();
+    let loaded = Report::load(&run.path().join("report.json")).unwrap();
+    assert_eq!(loaded.results[0].breakdown["settled_ms"], None);
+    assert_eq!(loaded.results[0].breakdown["first_frame_ms"], Some(61.5));
+    assert_eq!(loaded.timings[0].harness_ms["load_context"], None);
+    let resources = &loaded.resources;
+    assert_eq!(resources.idle_fresh.as_ref().unwrap().gated_total_mib, None);
+    assert_eq!(resources.idle_cpu_pct.as_ref().unwrap().daemon, None);
+    assert_eq!(loaded.to_json().unwrap(), report.to_json().unwrap());
+    let markdown = render_markdown(&loaded);
+    assert!(markdown.contains("settled_ms —"), "{markdown}");
+    assert!(markdown.contains("Idle CPU: daemon —%"), "{markdown}");
+
+    // A published report like it reads back for the index.
+    let root = tempfile::tempdir().unwrap();
+    readme(root.path());
+    let reports = root.path().join("reports");
+    let published = publish(&report, &redactor(), &reports, false).unwrap();
+    assert!(published.index.is_some());
+    assert!(check_published(&published.sidecar, &redactor()).is_empty());
 }
 
 #[test]
@@ -614,8 +651,10 @@ fn full_catalog() -> Report {
             &samples,
             Some(50.0),
         );
-        scenario.breakdown.insert("first_frame_ms".into(), 61.5);
-        scenario.breakdown.insert("settled_ms".into(), 190.25);
+        scenario
+            .breakdown
+            .insert("first_frame_ms".into(), Some(61.5));
+        scenario.breakdown.insert("settled_ms".into(), Some(190.25));
         report.results.push(scenario);
     }
     report.settle();

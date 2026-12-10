@@ -319,19 +319,7 @@ fn report_command(args: &[OsString]) -> Result<ExitCode, Failure> {
         }
     }
     let report = redactor.report(&report);
-    if path.file_name().is_some_and(|name| name == "report.json") {
-        let directory = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        report.write_run(directory)?;
-    } else {
-        report::write_file(&path, &report.to_json()?)?;
-        report::write_file(
-            &path.with_extension("md"),
-            &report::render_markdown(&report),
-        )?;
-    }
+    report.write_files(&path)?;
     println!("{}", summary(&report));
     for failure in report.failures() {
         println!("  {failure}");

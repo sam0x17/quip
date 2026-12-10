@@ -214,8 +214,10 @@ backend, fixtures and neighbouring processes); `budgets`; `results`, one per
 metric with its samples' summary, budget, status and breakdown; `ipc`;
 `resources` (idle footprints, the attach peak and idle CPU per process);
 `timings` (harness, backend, queue, retry and tool time per scenario);
-`live`; `regressions`; and `notes`. The Markdown page shows the same sections
-as tables in a fixed order.
+`live`; `regressions`; and `notes`. A number that is not finite, such as a
+statistic with a timed-out sample or a span that never ended, is written as
+`null` and shown as `—`. The Markdown page shows the same sections as tables
+in a fixed order.
 
 **Redaction.** Before a report is written, its free text is redacted: the
 command, the unqualified reasons and notes, the Rust flags, the command names

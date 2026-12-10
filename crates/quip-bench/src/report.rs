@@ -290,7 +290,9 @@ impl Status {
 }
 
 /// One metric's result. Statistics that are not finite (timeouts) or were
-/// not measured are `null`.
+/// not measured are `null`, here and in every other optional number of a
+/// report: JSON has no infinity, and a plain number written as `null` would
+/// not read back.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Measurement {
     pub id: String,
@@ -319,9 +321,10 @@ pub struct Measurement {
     #[serde(default)]
     pub budget: Option<f64>,
     pub status: Status,
-    /// Further finite values, such as `first_frame_ms` and `settled_ms`.
+    /// Further values, such as `first_frame_ms` and `settled_ms`; `null`
+    /// when not finite (a settle timeout).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub breakdown: BTreeMap<String, f64>,
+    pub breakdown: BTreeMap<String, Option<f64>>,
     /// Work per iteration of a microbenchmark.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub throughput: Option<Throughput>,
@@ -479,7 +482,7 @@ pub struct Resources {
 pub struct IdleFootprint {
     pub daemon: ProcessMemory,
     pub tui: ProcessMemory,
-    pub gated_total_mib: f64,
+    pub gated_total_mib: Option<f64>,
     /// Engines, Lightpanda, MCP servers and extensions.
     pub excluded: Vec<ProcessFootprint>,
 }
@@ -500,21 +503,21 @@ pub struct ProcessMemory {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CpuShare {
-    pub daemon: f64,
-    pub tui: f64,
+    pub daemon: Option<f64>,
+    pub tui: Option<f64>,
 }
 
 /// Where a turn's time went (design 4.10), in milliseconds per category and
-/// span.
+/// span; `null` for a span that did not end.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Timing {
     pub scenario: String,
-    pub harness_ms: BTreeMap<String, f64>,
-    pub backend_ms: BTreeMap<String, f64>,
-    pub queue_ms: BTreeMap<String, f64>,
-    pub retry_ms: BTreeMap<String, f64>,
-    pub tool_ms: BTreeMap<String, f64>,
+    pub harness_ms: BTreeMap<String, Option<f64>>,
+    pub backend_ms: BTreeMap<String, Option<f64>>,
+    pub queue_ms: BTreeMap<String, Option<f64>>,
+    pub retry_ms: BTreeMap<String, Option<f64>>,
+    pub tool_ms: BTreeMap<String, Option<f64>>,
     /// Turn wall time not covered by a category.
     pub residual_pct: Option<f64>,
 }
@@ -695,12 +698,28 @@ impl Report {
         Ok(serde_json::to_string_pretty(&value)? + "\n")
     }
 
+    /// The JSON and the Markdown of the report as the JSON reads back, so
+    /// the page shows a value JSON cannot hold (infinity) as `--check` will
+    /// read it.
+    fn to_files(&self) -> Result<(String, String), Error> {
+        let json = self.to_json()?;
+        let written: Report = serde_json::from_str(&json)?;
+        Ok((json, render_markdown(&written)))
+    }
+
+    /// Writes the report to `json` and its Markdown beside it, with the
+    /// extension `.md`.
+    pub fn write_files(&self, json: &Path) -> Result<(), Error> {
+        let (text, markdown) = self.to_files()?;
+        write_file(json, &text)?;
+        write_file(&json.with_extension("md"), &markdown)?;
+        Ok(())
+    }
+
     /// Writes `report.json` and `report.md` into a run directory.
     pub fn write_run(&self, run: &Path) -> Result<(), Error> {
         fs::create_dir_all(run)?;
-        write_file(&run.join("report.json"), &self.to_json()?)?;
-        write_file(&run.join("report.md"), &render_markdown(self))?;
-        Ok(())
+        self.write_files(&run.join("report.json"))
     }
 }
 
@@ -762,8 +781,7 @@ pub fn publish(
     let stem = report.published_stem()?;
     let markdown = destination.join(format!("{stem}.md"));
     let sidecar = destination.join(format!("{stem}.json"));
-    let json = report.to_json()?;
-    let rendered = render_markdown(&report);
+    let (json, rendered) = report.to_files()?;
     if json.len() as u64 > MAX_SIDECAR_BYTES {
         return Err(Error::Report(format!(
             "the sidecar would hold {} bytes, more than {MAX_SIDECAR_BYTES}",

@@ -124,6 +124,13 @@ fn decimal(value: f64) -> String {
     }
 }
 
+/// [`decimal`], or `—` for a value that is absent or not finite.
+fn maybe_decimal(value: Option<f64>) -> String {
+    value
+        .filter(|value| value.is_finite())
+        .map_or_else(|| "—".into(), decimal)
+}
+
 /// A nanosecond duration in the largest unit that keeps it at least 1.
 fn duration_ns(value: f64) -> String {
     if value < 1e3 {
@@ -408,7 +415,7 @@ fn results(out: &mut String, report: &Report) {
         .map(|result| {
             let mut id = code(&result.id);
             for (name, extra) in &result.breakdown {
-                let _ = write!(id, "<br>{} {}", cell(name), decimal(*extra));
+                let _ = write!(id, "<br>{} {}", cell(name), maybe_decimal(*extra));
             }
             vec![
                 id,
@@ -620,7 +627,10 @@ fn footprint_rows(name: &str, footprint: &IdleFootprint) -> Vec<Vec<String>> {
         .collect();
     vec![vec![
         name.to_owned(),
-        format!("{:.1} MiB", footprint.gated_total_mib),
+        footprint
+            .gated_total_mib
+            .filter(|total| total.is_finite())
+            .map_or_else(|| "—".into(), |total| format!("{total:.1} MiB")),
         cell(&memory(&footprint.daemon)),
         cell(&memory(&footprint.tui)),
         cell(&excluded.join(", ")),
@@ -643,8 +653,8 @@ fn resources(out: &mut String, report: &Report) {
     if let Some(cpu) = &resources.idle_cpu_pct {
         extra.push(format!(
             "Idle CPU: daemon {}%, terminal {}%.",
-            decimal(cpu.daemon),
-            decimal(cpu.tui)
+            maybe_decimal(cpu.daemon),
+            maybe_decimal(cpu.tui)
         ));
     }
     if rows.is_empty() && extra.is_empty() {
@@ -668,10 +678,10 @@ fn resources(out: &mut String, report: &Report) {
     }
 }
 
-fn spans(spans: &std::collections::BTreeMap<String, f64>) -> String {
+fn spans(spans: &std::collections::BTreeMap<String, Option<f64>>) -> String {
     spans
         .iter()
-        .map(|(name, ms)| format!("{} {}", cell(name), decimal(*ms)))
+        .map(|(name, ms)| format!("{} {}", cell(name), maybe_decimal(*ms)))
         .collect::<Vec<_>>()
         .join(", ")
 }
