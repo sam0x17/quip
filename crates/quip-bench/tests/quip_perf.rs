@@ -1,0 +1,420 @@
+//! The `quip-perf` binary: help, the report flow from a raw run to a
+//! checked publication, baselines and fixture builds, each in a temporary
+//! home with no inherited Quip variables.
+
+use quip_bench::report::{INDEX_END, INDEX_START, Report, Status, baseline::Baseline};
+use serde_json::json;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+struct Sandbox {
+    _root: tempfile::TempDir,
+    base: PathBuf,
+    home: PathBuf,
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().canonicalize().unwrap();
+        let home = base.join("home");
+        fs::create_dir(&home).unwrap();
+        Self {
+            _root: root,
+            base,
+            home,
+        }
+    }
+
+    fn quip_perf(&self, args: &[&str]) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_quip-perf"));
+        command
+            .args(args)
+            .env_clear()
+            .env("HOME", &self.home)
+            .env("TMPDIR", &self.base)
+            .current_dir(&self.base);
+        if let Some(path) = std::env::var_os("PATH") {
+            command.env("PATH", path);
+        }
+        command.output().unwrap()
+    }
+
+    /// A raw run directory holding the sample report.
+    fn run(&self, name: &str, edit: impl FnOnce(&mut Report)) -> PathBuf {
+        let run = self.base.join(".local/perf").join(name);
+        fs::create_dir_all(&run).unwrap();
+        let mut report = Report::load(&data("report.json")).unwrap();
+        edit(&mut report);
+        report.write_run(&run).unwrap();
+        run
+    }
+
+    /// `docs/performance` with a README that has the index markers.
+    fn docs(&self) -> PathBuf {
+        let docs = self.base.join("docs/performance");
+        fs::create_dir_all(docs.join("baselines")).unwrap();
+        fs::write(
+            docs.join("README.md"),
+            format!("# Performance\n\n{INDEX_START}\nNo reports yet.\n{INDEX_END}\n"),
+        )
+        .unwrap();
+        docs
+    }
+}
+
+fn data(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/data")
+        .join(name)
+}
+
+fn text(output: &Output) -> String {
+    format!(
+        "status {:?}\nstdout:\n{}\nstderr:\n{}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// One criterion benchmark's `new/` directory.
+fn criterion_run(root: &Path, id: &str, median: f64) {
+    let run = root.join(id).join("new");
+    fs::create_dir_all(&run).unwrap();
+    let estimate = |point: f64| {
+        json!({
+            "confidence_interval": {"confidence_level": 0.95, "lower_bound": point * 0.9,
+                                    "upper_bound": point * 1.1},
+            "point_estimate": point,
+            "standard_error": 1.0,
+        })
+    };
+    fs::write(
+        run.join("benchmark.json"),
+        json!({"group_id": "stream", "function_id": null, "value_str": null,
+               "throughput": {"Bytes": 65_536}, "full_id": id, "directory_name": id,
+               "title": id})
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        run.join("estimates.json"),
+        json!({"mean": estimate(median), "median": estimate(median),
+               "median_abs_dev": estimate(median / 100.0), "slope": null,
+               "std_dev": estimate(median / 50.0)})
+        .to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn help_version_and_usage_errors() {
+    let sandbox = Sandbox::new();
+    let help = sandbox.quip_perf(&["--help"]);
+    assert!(help.status.success(), "{}", text(&help));
+    for command in ["report", "baseline", "fixtures"] {
+        assert!(stdout(&help).contains(command), "{}", text(&help));
+        let help = sandbox.quip_perf(&["help", command]);
+        assert!(help.status.success(), "{}", text(&help));
+        assert!(
+            stdout(&help).starts_with(&format!("Usage: quip-perf {command}")),
+            "{}",
+            text(&help)
+        );
+        let help = sandbox.quip_perf(&[command, "--help"]);
+        assert!(stdout(&help).starts_with(&format!("Usage: quip-perf {command}")));
+    }
+    let version = sandbox.quip_perf(&["--version"]);
+    assert_eq!(
+        stdout(&version),
+        format!("quip-perf {}\n", env!("CARGO_PKG_VERSION"))
+    );
+    for args in [
+        &["smoke"][..],
+        &["report", "--bogus"],
+        &["report"],
+        &["report", "--publish", "only-one"],
+        &["report", "--replace", "run"],
+        &["report", "--check", "--baselines", "x", "y"],
+        &["baseline", "run"],
+        &["baseline", "--accept"],
+        &["fixtures", "--seed", "x"],
+        &["fixtures", "no-such-profile"],
+    ] {
+        let output = sandbox.quip_perf(args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}\n{}", text(&output));
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("Usage: quip-perf"),
+            "{args:?}\n{}",
+            text(&output)
+        );
+    }
+}
+
+#[test]
+fn a_run_is_ingested_compared_published_and_checked() {
+    let sandbox = Sandbox::new();
+    let docs = sandbox.docs();
+    let baselines = docs.join("baselines");
+    let run = sandbox.run("2026-12-15T18-02-11Z-mac-m5max-128g-b34ec43", |report| {
+        report.notes = format!("Measured under {}.", sandbox.home.join("x").display());
+    });
+    let criterion = sandbox.base.join("target/perf/criterion");
+    criterion_run(&criterion, "stream/sse_decode", 2_000.0);
+    criterion_run(&criterion, "store/append_node", 50_000.0);
+
+    // No baseline yet: rendered, redacted and published, not compared.
+    let output = sandbox.quip_perf(&[
+        "report",
+        "--ingest-criterion",
+        criterion.to_str().unwrap(),
+        "--baselines",
+        baselines.to_str().unwrap(),
+        "--publish",
+        run.to_str().unwrap(),
+        docs.join("reports").to_str().unwrap(),
+    ]);
+    assert!(output.status.success(), "{}", text(&output));
+    let printed = stdout(&output);
+    assert!(printed.contains("ingested 2 benchmarks"), "{printed}");
+    assert!(printed.contains("not compared: no baseline"), "{printed}");
+    assert!(
+        printed.contains("9 results (5 pass, 0 fail, 0 unqualified, 4 info)"),
+        "{printed}"
+    );
+    let report = Report::load(&run.join("report.json")).unwrap();
+    assert_eq!(report.notes, "Measured under ~/x.");
+    let micro: Vec<&str> = report
+        .results
+        .iter()
+        .filter(|result| result.id.starts_with("micro."))
+        .map(|result| result.id.as_str())
+        .collect();
+    assert_eq!(
+        micro,
+        ["micro.store/append_node", "micro.stream/sse_decode"]
+    );
+    assert!(
+        fs::read_to_string(run.join("report.md"))
+            .unwrap()
+            .contains("## Microbenchmarks")
+    );
+    let stem = "2026-12-15-mac-m5max-128g-b34ec43";
+    let sidecar = docs.join("reports").join(format!("{stem}.json"));
+    assert_eq!(Report::load(&sidecar).unwrap(), report);
+    let readme = fs::read_to_string(docs.join("README.md")).unwrap();
+    assert!(
+        readme.contains(&format!(
+            "- [{stem}](reports/{stem}.md): full, qualified, 5 pass, 0 fail"
+        )),
+        "{readme}"
+    );
+
+    let check = sandbox.quip_perf(&["report", "--check", docs.to_str().unwrap()]);
+    assert!(check.status.success(), "{}", text(&check));
+    assert!(
+        stdout(&check).contains("checked 1 files, 0 problems"),
+        "{}",
+        text(&check)
+    );
+
+    // Accept it, then a slower run regresses against it.
+    let accept = sandbox.quip_perf(&[
+        "baseline",
+        "--accept",
+        run.to_str().unwrap(),
+        "--baselines",
+        baselines.to_str().unwrap(),
+    ]);
+    assert!(accept.status.success(), "{}", text(&accept));
+    assert!(
+        stdout(&accept).contains("accepted 8 metrics"),
+        "{}",
+        text(&accept)
+    );
+    let baseline = Baseline::load(&baselines.join("mac-m5max-128g.json")).unwrap();
+    assert_eq!(baseline.metrics["micro.stream/sse_decode"].value, 2_000.0);
+
+    let slower = sandbox.base.join("target/perf/slower");
+    criterion_run(&slower, "stream/sse_decode", 2_500.0);
+    criterion_run(&slower, "store/append_node", 50_000.0);
+    let output = sandbox.quip_perf(&[
+        "report",
+        "--ingest-criterion",
+        slower.to_str().unwrap(),
+        "--baselines",
+        baselines.to_str().unwrap(),
+        run.join("report.json").to_str().unwrap(),
+    ]);
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(
+        stdout(&output).contains("8 compared (0 warn, 1 fail)"),
+        "{}",
+        text(&output)
+    );
+    assert!(
+        stdout(&output).contains("micro.stream/sse_decode: regressed from its baseline"),
+        "{}",
+        text(&output)
+    );
+
+    // Publishing the changed run over the first needs --replace.
+    let republish = |replace: bool| {
+        let mut args = vec!["report", "--baselines", baselines.to_str().unwrap()];
+        if replace {
+            args.push("--replace");
+        }
+        args.extend(["--publish", run.to_str().unwrap()]);
+        let destination = docs.join("reports");
+        let destination = destination.to_str().unwrap().to_owned();
+        let mut args: Vec<String> = args.into_iter().map(str::to_owned).collect();
+        args.push(destination);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        sandbox.quip_perf(&args)
+    };
+    let refused = republish(false);
+    assert_eq!(refused.status.code(), Some(1), "{}", text(&refused));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("--replace"));
+    assert!(republish(true).status.success());
+
+    let check = sandbox.quip_perf(&["report", "--check", docs.to_str().unwrap()]);
+    assert!(check.status.success(), "{}", text(&check));
+    assert!(
+        stdout(&check).contains("checked 2 files, 0 problems"),
+        "{}",
+        text(&check)
+    );
+
+    // An edited page and a stale index are found, then a stray sidecar.
+    let markdown = docs.join("reports").join(format!("{stem}.md"));
+    fs::write(&markdown, "edited\n").unwrap();
+    fs::write(
+        docs.join("README.md"),
+        format!("# Performance\n\n{INDEX_START}\nNo reports yet.\n{INDEX_END}\n"),
+    )
+    .unwrap();
+    let check = sandbox.quip_perf(&["report", "--check", docs.to_str().unwrap()]);
+    assert_eq!(check.status.code(), Some(1), "{}", text(&check));
+    let problems = String::from_utf8_lossy(&check.stderr);
+    assert!(
+        problems.contains("does not match its sidecar"),
+        "{problems}"
+    );
+    assert!(problems.contains("index does not list"), "{problems}");
+    assert!(stdout(&check).contains("checked 2 files, 2 problems"));
+
+    fs::write(docs.join("reports/stray.json"), "{\"schema\": \"x\"}").unwrap();
+    let check = sandbox.quip_perf(&["report", "--check", docs.to_str().unwrap()]);
+    assert_eq!(check.status.code(), Some(1), "{}", text(&check));
+    let problems = String::from_utf8_lossy(&check.stderr);
+    assert!(
+        problems.contains("stray.json: neither a report nor a baseline"),
+        "{problems}"
+    );
+}
+
+#[test]
+fn baselines_need_a_qualified_full_run() {
+    let sandbox = Sandbox::new();
+    let baselines = sandbox.base.join("baselines");
+    let unqualified = sandbox.run("unqualified", |report| {
+        report.disqualify("power: battery (AC power required)");
+        report.settle();
+    });
+    let accept = |run: &Path, force: bool| {
+        let mut args = vec![
+            "baseline",
+            "--accept",
+            run.to_str().unwrap(),
+            "--baselines",
+            baselines.to_str().unwrap(),
+        ];
+        if force {
+            args.push("--force");
+        }
+        sandbox.quip_perf(&args)
+    };
+    let refused = accept(&unqualified, false);
+    assert_eq!(refused.status.code(), Some(1), "{}", text(&refused));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("power: battery"),
+        "{}",
+        text(&refused)
+    );
+    assert!(!baselines.exists());
+    assert!(accept(&unqualified, true).status.success());
+
+    let smoke = sandbox.run("smoke", |report| {
+        report.mode = quip_bench::report::Mode::Smoke;
+    });
+    let refused = accept(&smoke, true);
+    assert_eq!(refused.status.code(), Some(1), "{}", text(&refused));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("only a full run"));
+
+    // An unqualified run is reported, not gated.
+    let output = sandbox.quip_perf(&[
+        "report",
+        "--baselines",
+        baselines.to_str().unwrap(),
+        unqualified.to_str().unwrap(),
+    ]);
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(
+        stdout(&output).contains("not compared: an unqualified run"),
+        "{}",
+        text(&output)
+    );
+    let report = Report::load(&unqualified.join("report.json")).unwrap();
+    assert!(
+        report
+            .results
+            .iter()
+            .filter(|result| result.id.starts_with("attach."))
+            .all(|result| result.status == Status::Unqualified)
+    );
+}
+
+#[test]
+fn fixtures_build_once_then_come_from_the_cache() {
+    let sandbox = Sandbox::new();
+    let cache = sandbox.base.join("fixture cache");
+    let build = |extra: &[&str]| {
+        let mut args = vec!["fixtures", "--fixture-cache", cache.to_str().unwrap()];
+        args.extend_from_slice(extra);
+        args.push("tail");
+        sandbox.quip_perf(&args)
+    };
+    let first = build(&[]);
+    assert!(first.status.success(), "{}", text(&first));
+    let printed = stdout(&first);
+    assert!(printed.starts_with("tail: tail-s1-d"), "{printed}");
+    assert!(printed.contains(" built in "), "{printed}");
+    let second = build(&[]);
+    assert!(stdout(&second).contains(" cached in "), "{}", text(&second));
+    let rebuilt = build(&["--rebuild", "--seed", "1"]);
+    assert!(
+        stdout(&rebuilt).contains(" built in "),
+        "{}",
+        text(&rebuilt)
+    );
+
+    // The guard keeps the cache out of the sandbox's live directories.
+    let live = sandbox.home.join(".local/share/quip/fixtures");
+    let refused = sandbox.quip_perf(&[
+        "fixtures",
+        "--fixture-cache",
+        live.to_str().unwrap(),
+        "tail",
+    ]);
+    assert_eq!(refused.status.code(), Some(1), "{}", text(&refused));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("refused"));
+    assert!(!live.exists());
+}

@@ -27,6 +27,9 @@ use std::{
 };
 
 pub const SCHEMA: &str = "quip-perf-report/1";
+/// Where a checkout keeps accepted baselines and published reports.
+pub const BASELINE_DIRECTORY: &str = "docs/performance/baselines";
+pub const REPORT_DIRECTORY: &str = "docs/performance/reports";
 /// The largest sidecar `--check` accepts: a published report holds summary
 /// statistics only, a few KB.
 pub const MAX_SIDECAR_BYTES: u64 = 64 * 1024;

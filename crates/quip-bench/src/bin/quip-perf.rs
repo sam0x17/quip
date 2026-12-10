@@ -1,0 +1,554 @@
+//! `quip-perf`, Quip's performance harness (performance design 4.2, 4.13).
+//!
+//! This build has the `report`, `baseline` and `fixtures` commands; the
+//! measuring commands (`smoke`, `run`, `live`) come with the scenarios.
+
+use quip_bench::{
+    Error,
+    fixtures::FixtureCache,
+    guard::Guard,
+    report::{
+        self, BASELINE_DIRECTORY, Report, Status,
+        baseline::{self, BASELINE_SCHEMA, Baseline},
+        criterion,
+        redact::Redactor,
+    },
+    stats::RegressionStatus,
+    synth::{DEFAULT_SEED, Profile},
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env,
+    ffi::OsString,
+    fs,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    time::Instant,
+};
+
+const USAGE: &str = "\
+Usage: quip-perf <COMMAND> [OPTIONS]
+
+Commands:
+  report    Render a run's report, ingest criterion output, compare it with
+            its baseline and publish it; or check published reports
+  baseline  Accept a qualified full run as its hardware profile's baseline
+  fixtures  Build or verify cached fixture stores
+  help      Show this help, or a command's (`quip-perf help report`)
+
+Options:
+  -h, --help     Show help
+  -V, --version  Show the version
+
+See docs/performance/README.md for the budgets, methods and threshold policy.";
+
+const REPORT_USAGE: &str = "\
+Usage: quip-perf report [OPTIONS] <RUN>
+       quip-perf report [OPTIONS] --publish <RUN> <DESTINATION>
+       quip-perf report --check <PATH>...
+
+Reads <RUN>/report.json (or <RUN> itself when it is a file), settles each
+result's status, compares it with the baseline for its hardware profile,
+redacts it, and writes report.json and report.md back. With --publish it
+also writes <DESTINATION>/<date>-<profile-id>-<git short>.md and its .json
+sidecar, and refreshes the report index in the README beside <DESTINATION>.
+
+Options:
+      --ingest-criterion <DIR>  Replace the microbenchmark results with
+                                criterion's output in <DIR>
+      --baselines <DIR>         Baselines to compare with [default:
+                                docs/performance/baselines in the checkout]
+      --publish                 Publish the run into <DESTINATION>
+      --replace                 Overwrite a different publication with the
+                                same date, profile and commit
+      --check                   Check published reports and baselines (files,
+                                or directories searched for .json files) and
+                                the README index; exit 1 on any problem
+  -h, --help                    Show this help";
+
+const BASELINE_USAGE: &str = "\
+Usage: quip-perf baseline --accept <REPORT> [OPTIONS]
+
+Writes <BASELINES>/<profile-id>.json from a report (a run directory, its
+report.json or a published sidecar). Only a full run is accepted, and only a
+qualified one unless --force. Commit the file in a reviewed change.
+
+Options:
+      --accept <REPORT>   The report to accept
+      --baselines <DIR>   Where baselines live [default:
+                          docs/performance/baselines in the checkout]
+      --force             Accept an unqualified run, leave out results with no
+                          finite value, or replace another host's baseline
+  -h, --help              Show this help";
+
+const FIXTURES_USAGE: &str = "\
+Usage: quip-perf fixtures [OPTIONS] [PROFILE]...
+
+Builds each profile's fixture store in the cache, or verifies the cached
+one, and prints its key, size and location. Profiles: tail, tiny, small,
+medium, long, long-active, xl, host-heavy and active@N [default: tiny tail
+small].
+
+Options:
+      --fixture-cache <DIR>  The cache root [default: .local/perf/fixtures in
+                             the checkout, otherwise ~/.cache/quip-perf]
+      --seed <N>             The generator seed [default: 1]
+      --rebuild              Build again even when a valid fixture exists
+  -h, --help                 Show this help";
+
+enum Failure {
+    /// Bad arguments: the message and the usage to show.
+    Usage(String, &'static str),
+    Error(Error),
+}
+
+impl From<Error> for Failure {
+    fn from(error: Error) -> Self {
+        Failure::Error(error)
+    }
+}
+
+impl From<std::io::Error> for Failure {
+    fn from(error: std::io::Error) -> Self {
+        Failure::Error(error.into())
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<OsString> = env::args_os().skip(1).collect();
+    match run(args) {
+        Ok(code) => code,
+        Err(Failure::Usage(message, usage)) => {
+            eprintln!("quip-perf: {message}\n\n{usage}");
+            ExitCode::from(2)
+        }
+        Err(Failure::Error(error)) => {
+            eprintln!("quip-perf: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(args: Vec<OsString>) -> Result<ExitCode, Failure> {
+    let Some((command, rest)) = args.split_first() else {
+        println!("{USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    };
+    match command.to_str() {
+        Some("report") => report_command(rest),
+        Some("baseline") => baseline_command(rest),
+        Some("fixtures") => fixtures_command(rest),
+        Some("help" | "-h" | "--help") => {
+            let usage = match rest.first().and_then(|topic| topic.to_str()) {
+                Some("report") => REPORT_USAGE,
+                Some("baseline") => BASELINE_USAGE,
+                Some("fixtures") => FIXTURES_USAGE,
+                None => USAGE,
+                Some(other) => {
+                    return Err(Failure::Usage(format!("no command {other:?}"), USAGE));
+                }
+            };
+            println!("{usage}");
+            Ok(ExitCode::SUCCESS)
+        }
+        Some("-V" | "--version") => {
+            println!("quip-perf {}", env!("CARGO_PKG_VERSION"));
+            Ok(ExitCode::SUCCESS)
+        }
+        _ => Err(Failure::Usage(
+            format!("unknown command {:?}", command.to_string_lossy()),
+            USAGE,
+        )),
+    }
+}
+
+/// Parsed command-line options of one command.
+struct Options {
+    flags: BTreeSet<&'static str>,
+    values: BTreeMap<&'static str, OsString>,
+    positionals: Vec<OsString>,
+    help: bool,
+}
+
+impl Options {
+    /// Parses `args`: `flags` take no value, `valued` take one (`--x v` or
+    /// `--x=v`); `--` ends the options.
+    fn parse(
+        args: &[OsString],
+        flags: &[&'static str],
+        valued: &[&'static str],
+        usage: &'static str,
+    ) -> Result<Self, Failure> {
+        let mut options = Options {
+            flags: BTreeSet::new(),
+            values: BTreeMap::new(),
+            positionals: Vec::new(),
+            help: false,
+        };
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            let Some(text) = arg
+                .to_str()
+                .filter(|text| text.starts_with('-') && *text != "-")
+            else {
+                options.positionals.push(arg.clone());
+                continue;
+            };
+            if text == "--" {
+                options.positionals.extend(args.cloned());
+                break;
+            }
+            if text == "-h" || text == "--help" {
+                options.help = true;
+                continue;
+            }
+            let (name, inline) = match text.split_once('=') {
+                Some((name, value)) => (name, Some(OsString::from(value))),
+                None => (text, None),
+            };
+            if let Some(flag) = flags.iter().find(|flag| **flag == name) {
+                if inline.is_some() {
+                    return Err(Failure::Usage(format!("{name} takes no value"), usage));
+                }
+                options.flags.insert(flag);
+            } else if let Some(option) = valued.iter().find(|option| **option == name) {
+                let value = match inline {
+                    Some(value) => value,
+                    None => args
+                        .next()
+                        .cloned()
+                        .ok_or_else(|| Failure::Usage(format!("{name} needs a value"), usage))?,
+                };
+                if options.values.insert(option, value).is_some() {
+                    return Err(Failure::Usage(format!("{name} given twice"), usage));
+                }
+            } else {
+                return Err(Failure::Usage(format!("unknown option {name}"), usage));
+            }
+        }
+        Ok(options)
+    }
+
+    fn flag(&self, name: &str) -> bool {
+        self.flags.contains(name)
+    }
+
+    fn path(&self, name: &str) -> Option<PathBuf> {
+        self.values.get(name).map(PathBuf::from)
+    }
+}
+
+/// The checkout this harness was built from, if it still is one.
+fn checkout() -> Option<PathBuf> {
+    let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    checkout
+        .join(".git")
+        .exists()
+        .then(|| checkout.canonicalize().ok())
+        .flatten()
+}
+
+fn baselines(options: &Options) -> Option<PathBuf> {
+    options
+        .path("--baselines")
+        .or_else(|| checkout().map(|checkout| checkout.join(BASELINE_DIRECTORY)))
+}
+
+fn report_command(args: &[OsString]) -> Result<ExitCode, Failure> {
+    let options = Options::parse(
+        args,
+        &["--publish", "--replace", "--check"],
+        &["--ingest-criterion", "--baselines"],
+        REPORT_USAGE,
+    )?;
+    if options.help {
+        println!("{REPORT_USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let redactor = Redactor::from_environment();
+    if options.flag("--check") {
+        if options.flags.len() > 1 || !options.values.is_empty() {
+            return Err(Failure::Usage(
+                "--check takes only paths".into(),
+                REPORT_USAGE,
+            ));
+        }
+        return check(&options.positionals, &redactor);
+    }
+    let publish = options.flag("--publish");
+    let (run, destination) = match (publish, options.positionals.as_slice()) {
+        (false, [run]) => (PathBuf::from(run), None),
+        (true, [run, destination]) => (PathBuf::from(run), Some(PathBuf::from(destination))),
+        (false, _) => {
+            return Err(Failure::Usage("give one run".into(), REPORT_USAGE));
+        }
+        (true, _) => {
+            return Err(Failure::Usage(
+                "--publish needs a run and a destination".into(),
+                REPORT_USAGE,
+            ));
+        }
+    };
+    if options.flag("--replace") && !publish {
+        return Err(Failure::Usage(
+            "--replace applies only to --publish".into(),
+            REPORT_USAGE,
+        ));
+    }
+    let path = report::run_report_path(&run);
+    let mut report = Report::load(&path)?;
+    if let Some(directory) = options.path("--ingest-criterion") {
+        let results = criterion::ingest(&directory)?;
+        println!(
+            "ingested {} benchmarks from {}",
+            results.len(),
+            directory.display()
+        );
+        report.replace_micro(results);
+    }
+    report.settle();
+    match baselines(&options) {
+        Some(directory) => {
+            if let Some(reason) = baseline::apply(&mut report, &directory)? {
+                println!("not compared: {reason}");
+            }
+        }
+        None => {
+            report.regressions.clear();
+            println!("not compared: no baselines directory; pass --baselines");
+        }
+    }
+    let report = redactor.report(&report)?;
+    if path.file_name().is_some_and(|name| name == "report.json") {
+        let directory = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        report.write_run(directory)?;
+    } else {
+        report::write_file(&path, &report.to_json()?)?;
+        report::write_file(
+            &path.with_extension("md"),
+            &report::render_markdown(&report),
+        )?;
+    }
+    println!("{}", summary(&report));
+    for failure in report.failures() {
+        println!("  {failure}");
+    }
+    if let Some(destination) = destination {
+        let published =
+            report::publish(&report, &redactor, &destination, options.flag("--replace"))?;
+        println!("published {}", published.markdown.display());
+        println!("published {}", published.sidecar.display());
+        if let Some(index) = published.index {
+            println!("indexed in {}", index.display());
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn summary(report: &Report) -> String {
+    let count = |status| {
+        report
+            .results
+            .iter()
+            .filter(|result| result.status == status)
+            .count()
+    };
+    let regressions = |status| {
+        report
+            .regressions
+            .iter()
+            .filter(|regression| regression.status == status)
+            .count()
+    };
+    format!(
+        "{}: {} results ({} pass, {} fail, {} unqualified, {} info); {} compared ({} warn, {} fail)",
+        report.id,
+        report.results.len(),
+        count(Status::Pass),
+        count(Status::Fail),
+        count(Status::Unqualified),
+        count(Status::Info),
+        report.regressions.len(),
+        regressions(RegressionStatus::Warn),
+        regressions(RegressionStatus::Fail)
+    )
+}
+
+/// `.json` files under `path`, or `path` itself.
+fn json_files(path: &Path, files: &mut Vec<PathBuf>) -> Result<(), Error> {
+    if !path.is_dir() {
+        files.push(path.to_path_buf());
+        return Ok(());
+    }
+    let mut entries: Vec<PathBuf> = fs::read_dir(path)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<Result<_, _>>()?;
+    entries.sort();
+    for entry in entries {
+        if entry.is_dir() {
+            json_files(&entry, files)?;
+        } else if entry
+            .extension()
+            .is_some_and(|extension| extension == "json")
+        {
+            files.push(entry);
+        }
+    }
+    Ok(())
+}
+
+fn check(paths: &[OsString], redactor: &Redactor) -> Result<ExitCode, Failure> {
+    if paths.is_empty() {
+        return Err(Failure::Usage("--check needs a path".into(), REPORT_USAGE));
+    }
+    let mut problems = Vec::new();
+    let mut files = Vec::new();
+    for path in paths.iter().map(PathBuf::from) {
+        if !path.exists() {
+            problems.push(format!("{}: does not exist", path.display()));
+            continue;
+        }
+        json_files(&path, &mut files)?;
+        let readme = path.join("README.md");
+        let reports = path.join("reports");
+        if path.is_dir() && readme.is_file() && reports.is_dir() {
+            match report::refresh_index(&readme, &reports) {
+                Ok(text) if fs::read_to_string(&readme)? == text => {}
+                Ok(_) => problems.push(format!(
+                    "{}: the report index does not list the published reports",
+                    readme.display()
+                )),
+                Err(error) => problems.push(error.to_string()),
+            }
+        }
+    }
+    for file in &files {
+        let schema = fs::read(file)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .and_then(|value| value.get("schema")?.as_str().map(str::to_owned));
+        match schema.as_deref() {
+            Some(BASELINE_SCHEMA) => problems.extend(Baseline::check(file)),
+            Some(report::SCHEMA) => problems.extend(report::check_published(file, redactor)),
+            _ => problems.push(format!(
+                "{}: neither a report nor a baseline",
+                file.display()
+            )),
+        }
+    }
+    for problem in &problems {
+        eprintln!("{problem}");
+    }
+    println!("checked {} files, {} problems", files.len(), problems.len());
+    Ok(if problems.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+fn baseline_command(args: &[OsString]) -> Result<ExitCode, Failure> {
+    let options = Options::parse(
+        args,
+        &["--force"],
+        &["--accept", "--baselines"],
+        BASELINE_USAGE,
+    )?;
+    if options.help {
+        println!("{BASELINE_USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    if !options.positionals.is_empty() {
+        return Err(Failure::Usage(
+            "unexpected argument; give the report with --accept".into(),
+            BASELINE_USAGE,
+        ));
+    }
+    let Some(source) = options.path("--accept") else {
+        return Err(Failure::Usage(
+            "--accept is required".into(),
+            BASELINE_USAGE,
+        ));
+    };
+    let Some(directory) = baselines(&options) else {
+        return Err(Failure::Usage(
+            "not in a checkout; pass --baselines".into(),
+            BASELINE_USAGE,
+        ));
+    };
+    let report = Report::load(&report::run_report_path(&source))?;
+    let force = options.flag("--force");
+    let accepted = Baseline::accept(&report, force)?;
+    let path = accepted.save(&directory, force)?;
+    println!(
+        "accepted {} metrics from {} as {}",
+        accepted.metrics.len(),
+        accepted.accepted_from,
+        path.display()
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn fixtures_command(args: &[OsString]) -> Result<ExitCode, Failure> {
+    let options = Options::parse(
+        args,
+        &["--rebuild"],
+        &["--fixture-cache", "--seed"],
+        FIXTURES_USAGE,
+    )?;
+    if options.help {
+        println!("{FIXTURES_USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let seed = match options.values.get("--seed") {
+        Some(seed) => seed
+            .to_str()
+            .and_then(|seed| seed.parse::<u64>().ok())
+            .ok_or_else(|| Failure::Usage("--seed takes a number".into(), FIXTURES_USAGE))?,
+        None => DEFAULT_SEED,
+    };
+    let names: Vec<String> = if options.positionals.is_empty() {
+        vec!["tiny".into(), "tail".into(), "small".into()]
+    } else {
+        options
+            .positionals
+            .iter()
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect()
+    };
+    let profiles = names
+        .iter()
+        .map(|name| {
+            name.parse::<Profile>()
+                .map_err(|error| Failure::Usage(error.to_string(), FIXTURES_USAGE))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let root = match options.path("--fixture-cache") {
+        Some(root) => root,
+        None => FixtureCache::default_root()?,
+    };
+    let cache = FixtureCache::open(&root, Guard::from_environment()?)?;
+    for profile in profiles {
+        let started = Instant::now();
+        let fixture = if options.flag("--rebuild") {
+            cache.rebuild(profile, seed)?
+        } else {
+            cache.fixture(profile, seed)?
+        };
+        let manifest = &fixture.manifest;
+        println!(
+            "{profile}: {} {} in {:.1} s, {} nodes, {} nominal tokens, {:.1} MB journal\n  {}",
+            manifest.key,
+            if fixture.built { "built" } else { "cached" },
+            started.elapsed().as_secs_f64(),
+            manifest.stats.nodes,
+            manifest.target.nominal_tokens,
+            manifest.journal_bytes as f64 / 1e6,
+            fixture.directory.display()
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}

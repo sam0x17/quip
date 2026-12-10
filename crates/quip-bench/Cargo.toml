@@ -18,6 +18,11 @@ workspace = true
 [lib]
 bench = false
 
+[[bin]]
+name = "quip-perf"
+path = "src/bin/quip-perf.rs"
+bench = false
+
 [dependencies]
 quip-types.workspace = true
 quip-store.workspace = true
