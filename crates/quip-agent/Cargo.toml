@@ -11,7 +11,18 @@ documentation = "https://docs.rs/quip-agent"
 keywords = ["agent", "llm", "coding-agent", "compaction", "quip"]
 categories = ["development-tools", "artificial-intelligence"]
 readme = "README.md"
-include = ["src/**", "tests/**", "Cargo.toml", "README.md", "LICENSE"]
+include = [
+    "src/**",
+    "tests/**",
+    # Tests that read the repository's shared fixtures/ need the workspace;
+    # they run in CI, not from the package.
+    "!tests/context_projection.rs",
+    "!tests/interchange.rs",
+    "!tests/pi_conversion.rs",
+    "Cargo.toml",
+    "README.md",
+    "LICENSE",
+]
 
 [lints]
 workspace = true

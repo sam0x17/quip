@@ -11,7 +11,16 @@ documentation = "https://docs.rs/quip-external-config"
 keywords = ["claude-code", "codex", "config", "llm", "quip"]
 categories = ["config", "development-tools", "artificial-intelligence"]
 readme = "README.md"
-include = ["src/**", "tests/**", "Cargo.toml", "README.md", "LICENSE"]
+include = [
+    "src/**",
+    "tests/**",
+    # Tests that read the repository's shared fixtures/ need the workspace;
+    # they run in CI, not from the package.
+    "!tests/spawn.rs",
+    "Cargo.toml",
+    "README.md",
+    "LICENSE",
+]
 
 [lints]
 workspace = true

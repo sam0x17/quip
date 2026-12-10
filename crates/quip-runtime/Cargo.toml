@@ -11,7 +11,20 @@ documentation = "https://docs.rs/quip-runtime"
 keywords = ["agent", "llm", "daemon", "coding-agent", "quip"]
 categories = ["development-tools", "artificial-intelligence", "asynchronous"]
 readme = "README.md"
-include = ["src/**", "tests/**", "Cargo.toml", "README.md", "LICENSE"]
+include = [
+    "src/**",
+    "tests/**",
+    # Tests that read the repository's shared fixtures/ or build the example
+    # extension need the workspace; they run in CI, not from the package.
+    "!tests/external_export.rs",
+    "!tests/foreign_import.rs",
+    "!tests/session_transfer.rs",
+    "!tests/turn_execution.rs",
+    "!tests/turn_execution/**",
+    "Cargo.toml",
+    "README.md",
+    "LICENSE",
+]
 
 [lints]
 workspace = true

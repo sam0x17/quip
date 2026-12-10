@@ -188,6 +188,8 @@ jobs:
           python3 - <<'PY'
           import json
           from pathlib import Path, PurePosixPath
+          import posixpath
+          import re
           import subprocess
 
           metadata = json.loads(subprocess.check_output([
@@ -199,6 +201,7 @@ jobs:
           root = Path(metadata["workspace_root"])
           assert (root / "Cargo.lock").is_file(), "workspace lockfile is missing"
           generated = {".cargo_vcs_info.json", "Cargo.lock", "Cargo.toml", "Cargo.toml.orig"}
+          include = re.compile(r'include_(?:str|bytes)!\(\s*"([^"]*)"\s*\)')
 
           # Every crate is published to crates.io except the example extension.
           unpublished = {"quip-hello-extension"}
@@ -231,14 +234,23 @@ jobs:
               files = set(subprocess.check_output([
                   "cargo", "package", "-p", name, "--list", "--locked", "--allow-dirty",
               ], text=True).splitlines())
+              # Tests that need the workspace are left out of the package and
+              # Cargo drops their targets, so only the shipped code is required.
               required = {"Cargo.toml", "README.md", "LICENSE"}
               required.update(Path(t["src_path"]).relative_to(directory).as_posix()
-                              for t in package["targets"])
+                              for t in package["targets"]
+                              if not {"test", "bench", "example"} & set(t["kind"]))
               assert required <= files, f"{name}: missing package files: {sorted(required - files)}"
               for filename in files:
                   path = PurePosixPath(filename)
                   assert not path.is_absolute() and ".." not in path.parts, (name, filename)
                   allowed = filename in generated | {"README.md", "LICENSE"}
                   assert allowed or path.parts[0] in {"src", "tests"}, (name, filename)
+                  if path.suffix != ".rs":
+                      continue
+                  # A packaged file may embed only files in the same package.
+                  for literal in include.findall((directory / filename).read_text()):
+                      embedded = posixpath.normpath(path.parent / literal)
+                      assert embedded in files, f"{name}: {filename} embeds unpackaged {literal}"
               print(f"{name}: metadata and {len(files)} package paths checked")
           PY

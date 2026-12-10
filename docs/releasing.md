@@ -41,6 +41,16 @@ the terminal client and the exec helper are the same binary, and setup
 downloads its pinned backends at run time. Its crates.io page is the
 repository README.
 
+Each package ships its unit tests and the integration tests that run from the
+package alone. Integration tests that read the repository's shared `fixtures/`
+or build the example extension need the workspace, so the crate's `include`
+list leaves them out with a `!tests/...` pattern, and Cargo drops their targets
+from the packaged manifest; CI runs them from the workspace. A unit test that
+reads a shared fixture returns early when the fixture is missing outside a Git
+checkout. CI checks that every `include_str!` and `include_bytes!` in a package
+names a file in that package, and the package rehearsal in step 3 runs each
+package's tests from its archive.
+
 `examples/hello-extension` (`quip-hello-extension`) is not published. It is an
 example for extension authors to copy, no published crate depends on it, and
 it builds against the published `quip-tools` SDK like any other extension.
@@ -85,9 +95,11 @@ it builds against the published `quip-tools` SDK like any other extension.
    cargo publish --workspace --dry-run --locked
    ```
 
-   The dry run packages each crate, builds it against the packages before it,
-   and stops short of uploading. Fix any warning, such as a yanked dependency
-   in `Cargo.lock`, before going on.
+   The rehearsal packages every crate, runs each package's tests from its
+   archive and installs `quip-cli` from a temporary local registry. The dry run
+   packages each crate, builds its library and binaries (not its tests) against
+   the packages before it, and stops short of uploading. Fix any warning, such
+   as a yanked dependency in `Cargo.lock`, before going on.
 
 4. **Publish.**
 

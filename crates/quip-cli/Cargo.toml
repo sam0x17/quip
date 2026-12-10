@@ -11,7 +11,19 @@ documentation = "https://github.com/sam0x17/quip/blob/main/docs/development.md"
 keywords = ["coding-agent", "agent", "llm", "ai", "cli"]
 categories = ["command-line-utilities", "development-tools", "artificial-intelligence"]
 readme = "../../README.md"
-include = ["src/**", "tests/**", "Cargo.toml", "LICENSE"]
+include = [
+    "src/**",
+    "tests/**",
+    # Tests that read the repository's shared fixtures/ need the workspace;
+    # they run in CI, not from the package.
+    "!tests/external_export.rs",
+    "!tests/foreign_import.rs",
+    "!tests/resume_gates.rs",
+    "!tests/session_transfer.rs",
+    "!tests/skill_transfer.rs",
+    "Cargo.toml",
+    "LICENSE",
+]
 
 [[bin]]
 name = "quip"
