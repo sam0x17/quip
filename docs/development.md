@@ -213,6 +213,9 @@ running. The stop inhibits automatic loading across daemon restarts.
 `quip engine start` clears the inhibitor and starts the backend. Engine stop
 and restart refuse while inference requests are active or queued, or while a
 model is loading. Pass `--force` to interrupt Quip's inference for the operation.
+A turn waiting for the GPU counts as active and does not end on its own, so the
+refusals from engine and daemon stop or restart, and a deferred settings
+application, name the wait; cancel that turn or pass `--force`.
 
 With managed llama.cpp, Quip loads the model before it sends a request, with
 every layer on the GPU. Before the load, it checks that no other compute
@@ -223,22 +226,30 @@ weights, the projector, 512 MiB of overhead and the reserve. Until both hold,
 the turn waits for the model and Quip reads the GPU every 5 seconds. The wait
 names each compute process by PID, name and memory, or reports non-compute GPU
 memory use, such as a display. A loaded model also waits while another compute
-process runs. Cancel the turn to stop waiting; the run pauses as for any
-cancel.
+process runs. A waiting turn does not hold the model: the idle unload still
+runs, so after the idle timeout the model is unloaded and loaded again once the
+GPU is free. Cancel the turn to stop waiting; the run pauses as for any cancel.
 
-If a load puts part of the model on the CPU, or Quip cannot confirm where it
-went, Quip unloads it and waits the same way. Quip checks placement from the
-router's memory report, the worker's file-backed memory, and the worker's GPU
-memory against the last full load; a worker below that load by more than
-0.5% or 128 MiB, whichever is larger, counts as part of the model on the CPU. A
-waiting turn loads again at most once every 5 minutes, because each load may
-read the weights from disk. A failed load waits too when the same load fit
-before or another compute process was running, and retries after free GPU
-memory rose or the compute processes changed. A load that fails without either
-blocks the run with the worker's exit code and the GPU's free memory: free GPU
-memory or lower `context_tokens`, then retry the turn with `/run-resume`. Less
-than 16 GiB of available system memory, or a GPU Quip cannot read, also blocks
-the run. llama.cpp never loads the model on its own: if its process stops
+If a load puts part of the model on the CPU, or its worker exits, Quip unloads
+it. The turn waits when the same load fit before or another compute process was
+running. It loads again only after free GPU memory rose above its level after
+the failure or the GPU's compute processes changed, and at most once every 5
+minutes, because each load may read the weights from disk. Later turns wait for
+the same change until a load succeeds. Otherwise the configured context does
+not fit, and the run is blocked with the reason, such as the worker's exit code
+and the GPU's free memory: free GPU memory or lower `context_tokens`, then
+retry the turn with `/run-resume`.
+If Quip cannot confirm where the model went, it unloads the model and blocks
+the run. Quip checks placement from the router's memory report, the worker's
+file-backed memory, and the worker's GPU memory against the last full load of
+the same weights, projector, launch settings and context. A worker below that
+load by more than 0.5% or 128 MiB, whichever is larger, counts as part of the
+model on the CPU. When the memory report and the file-backed memory both show
+a full load, they outrank an older record, which the new load replaces. Less
+than 16 GiB of available system memory, or a GPU Quip cannot read, blocks the
+run when the dispatch first checks. A turn already waiting waits out a dip in
+system memory, and an unreadable GPU for up to 12 readings in a row, one
+minute. llama.cpp never loads the model on its own: if its process stops
 during a turn, the next request is refused and the run is blocked until you
 resume it, when Quip loads and checks the model again. Each engine start
 removes the previous generation directories under `managed-llama/` once the
