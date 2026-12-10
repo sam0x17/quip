@@ -493,7 +493,75 @@ run until it ends and prints the context and instances before and after:
   client's running probe would not honor, 4 for a cancelled run, 130 when a
   second Ctrl-C stops the wait, and 1 for a failure, an interrupted run, an
   unknown phase, a missing daemon or a refused request.
-  `--allow-partial-offload` does not exist yet.
+- `--allow-partial-offload`, on managed llama.cpp only, measures one more
+  context after the ceiling: a third more than the ceiling, rounded up to a
+  multiple of 65,536 tokens and at most the model limit, so 262,144 above
+  184,320. That load runs with llama.cpp's fit, which may put part of the
+  model on the CPU, and is validated as the ceiling was. The receipt keeps
+  the ceiling measured entirely on the GPU; the larger context is reported
+  as an alternative that writes no candidate, such as `Partial offload:
+  with CPU spill: 262,144 passed, recall exact, decode 76 tokens/s at depth
+  (−38%).`, with the commands that use it: `quip settings set
+  capacity.allow_partial_offload true` and a `context_tokens` pin. Another
+  GPU job or a failure during that step is said in the alternative and
+  leaves the ceiling's result in place. On a Mac the flag is refused before
+  the daemon is asked, and a daemon from before it measures without it.
+
+Capacity settings live in a `[capacity]` table, written only when a value
+differs from its default; builds before it refuse a file that has the table,
+so remove it before rolling back. `quip settings set` changes both keys:
+
+- `auto_probe = "prompt" | "idle" | "off"`, default `"prompt"`. Under
+  `prompt` a missing or stale receipt is said in doctor, `quip status`, the
+  update notice and a TUI banner once per daemon generation, and nothing
+  runs without you. Under `idle` the daemon also starts a full probe with
+  the `--when-idle` policy by itself once no turn, summary or model request
+  has run for 10 minutes, while the receipt is missing, stale or unreadable,
+  the engine is not stopped by `quip engine stop`, no probe was deferred in
+  the last 24 hours and no automatic probe started in the last 24 hours,
+  however it ended. The probe's start gate then runs as for any probe, and
+  an automatic probe also needs the weights in the page cache, so it never
+  causes a cold load; a gate that fails defers the run, which holds the next
+  automatic one for a day. `capacity/auto-probe.json` names the last
+  automatic run, so the hold survives a daemon restart and status marks the
+  run `automatic`; the TUI banner reports its outcome once. On a shared GPU
+  host this mode still yields to other GPU jobs. Under `off` only doctor
+  mentions an unmeasured host.
+- `allow_partial_offload = true`, managed llama.cpp only: production loads
+  with llama.cpp's fit instead of full offload, so a load that does not fit
+  the free GPU memory spills part of the model to the CPU and is kept, with
+  a notice in status and the TUI that replies at that context may be
+  slower, instead of being unloaded while the request waits for GPU memory.
+  The next load after an idle unload tries the GPU again. A
+  `context_tokens` pin may then exceed the measurement. The preset digest
+  differs, so a receipt measured without it reads as stale.
+
+The daemon keeps the engine's capacity health in
+`capacity/health-<backend>-<model>.json`, for the receipt the engine runs
+with; a new receipt starts it again. It holds sizes, kinds and times only,
+never prompts or replies:
+
+- Capacity errors model requests meet (the memory guard's refusal, a context
+  overflow, a llama.cpp allocation failure). Two within 24 hours at prompt
+  sizes at or below 90% of the generation's ceiling hold the ceiling at 90%
+  of the smallest failing prompt, never below 16,384 tokens, with the notice
+  `Capacity errors at 430,000 tokens (2 in 24 h); the measured ceiling may
+  be too high for current memory use. Run /probe or choose a lower ceiling
+  in /model.` The cap lives in memory and only lowers the ceiling; the next
+  engine launch, a daemon restart or a new receipt clears it, because what
+  the Mac's guard admits depends on what else runs. Within the 24 hours one
+  more error sets it again.
+- llama.cpp loads that were Spilled or Unknown. Three within 24 hours with
+  no other compute process on the GPU mark the receipt suspect until a new
+  receipt, and status and the TUI suggest `/probe` unless `auto_probe =
+  "off"`.
+
+`quip status` adds `held to 387,000 tokens after capacity errors`, `partly on
+the CPU` and `re-probe suggested` to its capacity line, and doctor's
+`capacity` check names the cap and the suspect receipt whatever `auto_probe`
+says; its JSON adds `capacity_errors_24h`, `cap_tokens`, `degraded_loads_24h`
+and `suspect` under `health`, and `auto_probe`. Older builds ignore the
+health and automatic-probe files.
 
 The prediction comes from planning estimates, not measurements, and changes no
 limit:
