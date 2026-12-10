@@ -101,3 +101,7 @@ fn encoded_len(message: &Message) -> usize {
     let _ = serde_json::to_writer(&mut counter, message);
     counter.0
 }
+
+#[cfg(test)]
+#[path = "context_page_tests.rs"]
+mod tests;

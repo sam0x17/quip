@@ -1,0 +1,102 @@
+use super::*;
+use crate::journal::Job;
+use quip_store::Store;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+use tokio::sync::mpsc;
+
+fn appending(store: &Store, session_id: SessionId, text: &str) -> CommandRequest {
+    let session = store.get_session(session_id).unwrap();
+    let branch = store.get_branch(session.active_branch).unwrap();
+    CommandRequest::new(Command::AppendNode {
+        session_id,
+        branch_id: branch.id,
+        expected_revision: branch.context_revision,
+        id: NodeId::new(),
+        payload: NodePayload::Message(Message::text(Role::User, text)),
+        lease: None,
+        consume_mail: None,
+    })
+}
+
+/// A chat with one message, whose journal worker lets another client's
+/// message land before each job that `lands_before` picks, by job number
+/// from 1. Returns the journal, the chat and the count of jobs run.
+fn chat_journal(
+    lands_before: impl Fn(usize) -> bool + Send + 'static,
+) -> (JournalHandle, SessionId, Arc<AtomicUsize>) {
+    let mut store = Store::in_memory().unwrap();
+    let session_id = SessionId::new();
+    store
+        .execute(
+            &CommandRequest::new(Command::CreateSession {
+                id: session_id,
+                branch_id: BranchId::new(),
+                parent_id: None,
+                cwd: "/synthetic/project".into(),
+                name: "projected".into(),
+                environment: None,
+            }),
+            1000,
+        )
+        .unwrap();
+    store
+        .execute(&appending(&store, session_id, "first"), 1000)
+        .unwrap();
+    let (sender, mut receiver) = mpsc::channel::<Job>(8);
+    let jobs = Arc::new(AtomicUsize::new(0));
+    let counted = jobs.clone();
+    std::thread::spawn(move || {
+        while let Some(job) = receiver.blocking_recv() {
+            let number = counted.fetch_add(1, Ordering::SeqCst) + 1;
+            if lands_before(number) {
+                let request = appending(&store, session_id, &format!("landed {number}"));
+                store.execute(&request, 1000).unwrap();
+            }
+            job(&mut store);
+        }
+    });
+    (JournalHandle::new(sender), session_id, jobs)
+}
+
+fn texts(page: &ContextPage) -> Vec<&str> {
+    page.messages
+        .iter()
+        .map(|message| match message.message.content.as_slice() {
+            [ContentBlock::Text { text }] => text.as_str(),
+            other => panic!("expected one text block, got {other:?}"),
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_commit_between_a_projections_reads_projects_again() {
+    // The read takes the chat; the projection takes the branch, reads its
+    // path in two pages and takes the branch again. A message landing before
+    // the second page changes the branch between its two reads.
+    let (journal, session_id, jobs) = chat_journal(|number| number == 4);
+    let page = read_context(&journal, session_id, 0, 10).await.unwrap();
+    assert_eq!(texts(&page), ["first", "landed 4"]);
+    assert_eq!(page.total, 2);
+    let first_attempt = 5;
+    assert!(jobs.load(Ordering::SeqCst) > first_attempt);
+}
+
+#[tokio::test]
+async fn a_branch_that_keeps_moving_fails_the_read_as_a_conflict() {
+    let (journal, session_id, jobs) = chat_journal(|number| number > 1);
+    let error = read_context(&journal, session_id, 0, 10).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(
+        error.message.contains("branch changed"),
+        "{}",
+        error.message
+    );
+    // Each attempt reads the chat again before projecting.
+    let reads = jobs.load(Ordering::SeqCst);
+    let (journal, session_id, single) = chat_journal(|_| false);
+    read_context(&journal, session_id, 0, 10).await.unwrap();
+    assert!(reads >= ATTEMPTS * single.load(Ordering::SeqCst), "{reads}");
+}
