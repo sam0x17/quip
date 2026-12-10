@@ -800,6 +800,54 @@ fn narrow_rows_drop_parts_in_order_and_never_wrap() {
     }
 }
 
+/// U5: a failed command that printed nothing still gets its `⎿` line, so a
+/// cell in the error role marks the failure after the row's mark is gone.
+#[test]
+fn a_silent_failure_keeps_its_failure_line_at_every_width() {
+    let mut chat = Chat::default();
+    chat.user("Built?")
+        .assistant(vec![bash("s1", "test -f build/out.bin")])
+        .result("s1", "", true);
+    chat.fact(ToolSummary {
+        lines: Some(0),
+        exit_code: Some(1),
+        is_error: Some(true),
+        ..summary("s1", "bash")
+    });
+    let mut transcript = chat.transcript(Appearance::default());
+    assert_eq!(
+        shown(&mut transcript, 80, "Built?"),
+        [
+            " Built?",
+            " Ran test -f build/out.bin · exit 1",
+            "   ⎿  exit 1"
+        ]
+    );
+    let error = Style::new().fg(Color::LightRed);
+    transcript.set_theme(TranscriptTheme {
+        error,
+        ..TranscriptTheme::default()
+    });
+    for (width, ran, elbow) in [
+        (20, " Ran test… · exit 1", "   ⎿  exit 1"),
+        (12, " Ran test…", "   ⎿  exit…"),
+        (8, " Ran te", "   ⎿  …"),
+        (4, " Ra", "   ⎿"),
+    ] {
+        let rows = transcript.rows(width).to_vec();
+        let at = rows
+            .iter()
+            .position(|row| row.to_string().trim_end() == ran)
+            .unwrap_or_else(|| panic!("no {ran:?} at {width}: {rows:#?}"));
+        let line = &rows[at + 1];
+        assert_eq!(line.to_string().trim_end(), elbow, "at {width}");
+        assert!(
+            line.spans.iter().any(|span| span.style == error),
+            "{line:?} at {width}"
+        );
+    }
+}
+
 /// R-P2 and 3.14: rows drawn piece by piece as nodes, facts, switches and
 /// clicks arrive equal rows drawn at once from the final state, at every
 /// width, with the same prompt marks and click regions.

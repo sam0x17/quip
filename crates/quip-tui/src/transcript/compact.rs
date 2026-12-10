@@ -20,7 +20,8 @@ use unicode_width::UnicodeWidthStr;
 const MIN_CUT: usize = 8;
 
 /// A run of folded calls on one row: one call names its target, more are
-/// counted by verb. Failed commands each add a `⎿` line.
+/// counted by verb. Failed commands each add a `⎿` line, which outlasts the
+/// row's failure mark at narrow widths.
 pub(super) fn activity(rows: &mut Rows, width: u16, calls: &[CallView<'_>]) {
     let failures: Vec<_> = calls
         .iter()
@@ -40,9 +41,10 @@ pub(super) fn activity(rows: &mut Rows, width: u16, calls: &[CallView<'_>]) {
     for (call, code) in failures {
         let last = last_line(call);
         if calls.len() == 1 {
-            if let Some(last) = last {
-                failure_line(rows, width, None, &last);
-            }
+            // The row names the command and its exit; a command that printed
+            // nothing names its exit here again.
+            let last = last.unwrap_or_else(|| format!("exit {code}"));
+            failure_line(rows, width, None, &last);
         } else {
             let command = call.target().unwrap_or_else(|| "command".into());
             let mut facts = format!(" · exit {code}");
