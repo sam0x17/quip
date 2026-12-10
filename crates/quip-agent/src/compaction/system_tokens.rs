@@ -70,16 +70,18 @@ impl ConfiguredPrompt {
         Self(digest.finalize().into())
     }
 
-    /// The prompts `system` starts from: the base text a chat's first patch
-    /// wrote, and its custom prompt section. A child's base text carries its
-    /// instructions, so it never matches its daemon's own.
+    /// The prompts `system` starts from: the base text it renders first,
+    /// which is a project's `SYSTEM.md` override when it has one and else
+    /// the text its first patch wrote, and its custom prompt section. A
+    /// child's base text carries its instructions, and an override replaces
+    /// the daemon's, so neither matches the daemon's own.
     pub fn of(system: &SystemState) -> Self {
         let custom = system
             .sections
             .iter()
             .find(|(name, _)| name == CUSTOM_PROMPT_SECTION)
             .map_or("", |(_, text)| text.as_str());
-        Self::new(&system.content, custom)
+        Self::new(system.base_text(), custom)
     }
 }
 
@@ -187,6 +189,7 @@ impl SystemTokenCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::SYSTEM_OVERRIDE_SECTION;
     use quip_types::ToolDefinition;
     use serde_json::json;
 
@@ -337,5 +340,26 @@ mod tests {
             ConfiguredPrompt::of(&state),
             ConfiguredPrompt::new("Base instructions.", "")
         );
+        // A project's SYSTEM.md replaces the base text the model reads, so
+        // that chat's count is not one of the daemon's prompt.
+        let mut overridden = system("Keep the tests green.");
+        overridden
+            .sections
+            .insert(0, (SYSTEM_OVERRIDE_SECTION.into(), "tiny".into()));
+        assert_eq!(overridden.render_prompt(), "tiny\n\nKeep the tests green.");
+        assert_ne!(
+            ConfiguredPrompt::of(&overridden),
+            ConfiguredPrompt::new("Base instructions.", "Keep the tests green.")
+        );
+        assert_eq!(
+            ConfiguredPrompt::of(&overridden),
+            ConfiguredPrompt::new("tiny", "Keep the tests green.")
+        );
+        cache.insert(
+            SystemKey::new("qwen", &overridden),
+            ConfiguredPrompt::of(&overridden),
+            5,
+        );
+        assert_eq!(cache.configured("qwen", configured), Some(40_000));
     }
 }
