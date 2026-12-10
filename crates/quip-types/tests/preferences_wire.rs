@@ -1,0 +1,208 @@
+use quip_types::*;
+use serde_json::{Value, json};
+
+fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, String> {
+    serde_json::from_value(value).map_err(|error| error.to_string())
+}
+
+#[test]
+fn default_tables_serialize_empty_and_missing_keys_take_defaults() {
+    assert_eq!(
+        serde_json::to_value(ContextPreferences::default()).unwrap(),
+        json!({})
+    );
+    assert_eq!(
+        serde_json::to_value(ThinkingPreferences::default()).unwrap(),
+        json!({})
+    );
+    assert_eq!(
+        serde_json::to_value(GoalPreferences::default()).unwrap(),
+        json!({})
+    );
+    assert_eq!(
+        serde_json::to_value(UiPreferences::default()).unwrap(),
+        json!({})
+    );
+    assert_eq!(
+        serde_json::to_value(ImagePreferences::default()).unwrap(),
+        json!({})
+    );
+    let context: ContextPreferences = decode(json!({})).unwrap();
+    assert!(context.auto_compaction && context.is_default());
+    let goals: GoalPreferences = decode(json!({})).unwrap();
+    assert!(goals.resume_after_restart);
+    let ui: UiPreferences = decode(json!({"editor_padding_x": 2})).unwrap();
+    assert_eq!(ui.autocomplete_max_visible, 5);
+    assert_eq!(ui.tui_mode, TuiMode::Fullscreen);
+    let images: ImagePreferences = decode(json!({"block_images": true})).unwrap();
+    assert!(images.auto_resize && images.block_images);
+}
+
+#[test]
+fn non_default_values_round_trip_with_pi_spellings() {
+    let ui = UiPreferences {
+        tui_mode: TuiMode::Regular,
+        double_escape_action: DoubleEscapeAction::None,
+        tree_filter_mode: TreeFilterMode::LabeledOnly,
+        quiet_startup: QuietStartup::Header,
+        editor_padding_x: 3,
+        autocomplete_max_visible: 20,
+    };
+    let value = serde_json::to_value(ui).unwrap();
+    assert_eq!(
+        value,
+        json!({
+            "tui_mode": "regular",
+            "double_escape_action": "none",
+            "tree_filter_mode": "labeled-only",
+            "quiet_startup": "header",
+            "editor_padding_x": 3,
+            "autocomplete_max_visible": 20,
+        })
+    );
+    assert_eq!(decode::<UiPreferences>(value).unwrap(), ui);
+    for (mode, text) in [
+        (TreeFilterMode::Default, "default"),
+        (TreeFilterMode::NoTools, "no-tools"),
+        (TreeFilterMode::UserOnly, "user-only"),
+        (TreeFilterMode::LabeledOnly, "labeled-only"),
+        (TreeFilterMode::All, "all"),
+    ] {
+        assert_eq!(serde_json::to_value(mode).unwrap(), json!(text));
+    }
+    for (action, text) in [
+        (DoubleEscapeAction::Tree, "tree"),
+        (DoubleEscapeAction::Fork, "fork"),
+        (DoubleEscapeAction::None, "none"),
+    ] {
+        assert_eq!(serde_json::to_value(action).unwrap(), json!(text));
+    }
+
+    let context = ContextPreferences {
+        auto_compaction: false,
+        reserve_tokens: Some(32_768),
+        keep_recent_tokens: Some(8_192),
+    };
+    let value = serde_json::to_value(context).unwrap();
+    assert_eq!(
+        value,
+        json!({"auto_compaction": false, "reserve_tokens": 32768, "keep_recent_tokens": 8192})
+    );
+    assert_eq!(decode::<ContextPreferences>(value).unwrap(), context);
+
+    let thinking = ThinkingPreferences {
+        default: Some(ReasoningLevel::Xhigh),
+        models: [("local-qwen4".to_owned(), "low".to_owned())].into(),
+    };
+    let value = serde_json::to_value(&thinking).unwrap();
+    assert_eq!(
+        value,
+        json!({"default": "xhigh", "models": {"local-qwen4": "low"}})
+    );
+    assert_eq!(decode::<ThinkingPreferences>(value).unwrap(), thinking);
+}
+
+#[test]
+fn quiet_startup_accepts_only_booleans_and_header() {
+    for (value, expected) in [
+        (json!(false), QuietStartup::Off),
+        (json!("header"), QuietStartup::Header),
+        (json!(true), QuietStartup::On),
+    ] {
+        assert_eq!(decode::<QuietStartup>(value.clone()).unwrap(), expected);
+        assert_eq!(serde_json::to_value(expected).unwrap(), value);
+    }
+    for invalid in [json!("on"), json!("true"), json!(1), json!(null)] {
+        assert!(decode::<QuietStartup>(invalid).is_err());
+    }
+}
+
+#[test]
+fn each_table_rejects_unknown_keys() {
+    let unknown = json!({"theme": "dark"});
+    assert!(decode::<ContextPreferences>(unknown.clone()).is_err());
+    assert!(decode::<ThinkingPreferences>(unknown.clone()).is_err());
+    assert!(decode::<GoalPreferences>(unknown.clone()).is_err());
+    // The theme belongs to [appearance], not [ui].
+    assert!(decode::<UiPreferences>(unknown.clone()).is_err());
+    assert!(decode::<ImagePreferences>(unknown).is_err());
+    assert!(decode::<UiPreferences>(json!({"tui_mode": "Regular"})).is_err());
+    assert!(decode::<ThinkingPreferences>(json!({"default": "medium"})).is_err());
+}
+
+#[test]
+fn validation_bounds_each_value_without_quoting_it() {
+    let mut ui = UiPreferences::default();
+    assert!(ui.validate().is_ok());
+    ui.editor_padding_x = 4;
+    assert!(ui.validate().is_err());
+    ui.editor_padding_x = 3;
+    for (rows, valid) in [(2, false), (3, true), (20, true), (21, false)] {
+        ui.autocomplete_max_visible = rows;
+        assert_eq!(ui.validate().is_ok(), valid, "{rows}");
+    }
+
+    for (tokens, valid) in [
+        (0, false),
+        (1, true),
+        (MAX_CONTEXT_OVERRIDE_TOKENS, true),
+        (MAX_CONTEXT_OVERRIDE_TOKENS + 1, false),
+    ] {
+        let reserve = ContextPreferences {
+            reserve_tokens: Some(tokens),
+            ..ContextPreferences::default()
+        };
+        let recent = ContextPreferences {
+            keep_recent_tokens: Some(tokens),
+            ..ContextPreferences::default()
+        };
+        assert_eq!(reserve.validate().is_ok(), valid, "{tokens}");
+        assert_eq!(recent.validate().is_ok(), valid, "{tokens}");
+    }
+
+    let thinking = |model: &str, level: &str| ThinkingPreferences {
+        default: None,
+        models: [(model.to_owned(), level.to_owned())].into(),
+    };
+    assert!(thinking("qwen3.5 [1m]", "medium").validate().is_ok());
+    assert!(thinking("claude-opus-5-5", "max").validate().is_ok());
+    for (model, level) in [
+        ("", "low"),
+        (" padded", "low"),
+        ("bell\u{7}", "low"),
+        ("model", ""),
+        ("model", "High"),
+        ("private-model-name", "a private value"),
+    ] {
+        let error = thinking(model, level).validate().unwrap_err();
+        assert!(!error.contains("private"), "{error}");
+    }
+    assert!(
+        thinking(&"m".repeat(MAX_THINKING_MODEL_ID_BYTES), "low")
+            .validate()
+            .is_ok()
+    );
+    assert!(
+        thinking(&"m".repeat(MAX_THINKING_MODEL_ID_BYTES + 1), "low")
+            .validate()
+            .is_err()
+    );
+    let crowded = ThinkingPreferences {
+        default: None,
+        models: (0..=MAX_THINKING_MODEL_OVERRIDES)
+            .map(|index| (format!("model-{index}"), "low".to_owned()))
+            .collect(),
+    };
+    assert!(crowded.validate().is_err());
+}
+
+#[test]
+fn settings_revisions_round_trip() {
+    let revision = SettingsRevision {
+        revision: 7,
+        digest: "a".repeat(64),
+    };
+    let value = serde_json::to_value(&revision).unwrap();
+    assert_eq!(value, json!({"revision": 7, "digest": "a".repeat(64)}));
+    assert_eq!(decode::<SettingsRevision>(value).unwrap(), revision);
+}

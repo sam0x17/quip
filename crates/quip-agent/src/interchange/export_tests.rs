@@ -1069,6 +1069,7 @@ fn an_earlier_unanswered_call_is_kept_when_anything_else_follows_it() {
         usage: None,
         reason: "tool effect requires reconciliation".into(),
         partial_response: Value::Null,
+        failure: None,
     };
     // Run 1 ended on an uncertain tool; run 2 is still waiting for the
     // model, so the newest prompt is the head.

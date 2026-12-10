@@ -1873,6 +1873,7 @@ mod tests {
                 usage: None,
                 reason: "stream ended".into(),
                 partial_response: serde_json::json!({"raw_tool_argument":"secret fragment"}),
+                failure: None,
             }),
             node(NodePayload::CustomMessage {
                 kind: "hidden".into(),

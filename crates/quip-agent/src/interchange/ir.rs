@@ -552,6 +552,7 @@ mod tests {
                 usage: None,
                 reason: "cancelled".into(),
                 partial_response: Value::Null,
+                failure: None,
             }),
         ]);
         let notes: Vec<&str> = conversation.turns[0]

@@ -186,6 +186,9 @@ pub enum NodePayload {
         /// Opaque incomplete tool arguments and provider diagnostics.
         #[serde(default, skip_serializing_if = "Value::is_null")]
         partial_response: Value,
+        /// The model failure that ended this attempt. Older history omits it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure: Option<crate::AttemptFailure>,
     },
     SystemPatch(SystemPatch),
     ContextEdit {

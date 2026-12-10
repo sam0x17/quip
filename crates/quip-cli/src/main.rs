@@ -1,11 +1,15 @@
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use quip_runtime::chat_setup::{self, ChatSetup, PreparedSetup};
 use quip_runtime::{Client, EnvironmentStore, RuntimePaths};
 use quip_types::*;
 use std::{io::IsTerminal, path::PathBuf, sync::Arc};
 
 mod agent_cli;
+mod argv;
 mod asset_download;
+mod chat_flags;
 mod daemon_cli;
+mod diagnostics;
 mod doctor_cli;
 mod engine_cli;
 mod exit;
@@ -14,6 +18,7 @@ mod extension_cli;
 mod external_cli;
 mod goal_cli;
 mod import_cli;
+mod list_models;
 mod mcp_cli;
 mod migration_cli;
 mod model_cli;
@@ -24,6 +29,7 @@ mod setup_cli;
 mod source_update;
 mod update_cli;
 
+use chat_flags::ChatFlags;
 use daemon_cli::DaemonAction;
 use settings_cli::SettingsAction;
 
@@ -74,8 +80,23 @@ struct Arguments {
         conflicts_with_all = ["ephemeral", "resume", "continue_last", "session", "print", "json"]
     )]
     export: Option<Vec<PathBuf>>,
+    #[command(flatten)]
+    chat: ChatFlags,
     #[command(subcommand)]
     command: Option<Action>,
+}
+
+impl Arguments {
+    /// The chat flags given before any subcommand, then those after `resume`
+    /// or `continue`, which come later on the command line and so win.
+    fn chat_flags(&self) -> ChatFlags {
+        match &self.command {
+            Some(Action::Resume { chat, .. } | Action::Continue { chat }) => {
+                self.chat.clone().then(chat.clone())
+            }
+            _ => self.chat.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -142,9 +163,16 @@ impl From<TuiMode> for quip_tui::TerminalMode {
 #[derive(Subcommand)]
 enum Action {
     /// Open the cross-project picker, or attach directly to a session.
-    Resume { session: Option<SessionId> },
+    Resume {
+        session: Option<SessionId>,
+        #[command(flatten)]
+        chat: ChatFlags,
+    },
     /// Attach to the most recent chat in the current directory.
-    Continue,
+    Continue {
+        #[command(flatten)]
+        chat: ChatFlags,
+    },
     /// Internal process handoff used after a durable tool start and PID binding.
     #[command(name = "__exec-gate", hide = true)]
     ExecGate,
@@ -415,13 +443,19 @@ fn main() {
         if error.is::<doctor_cli::ChecksFailed>() {
             std::process::exit(1);
         }
+        // Pi's diagnostics are printed as they are, without the `quip:` prefix.
+        if let Some(diagnostics) = error.downcast_ref::<diagnostics::CliDiagnostics>() {
+            diagnostics.print();
+            std::process::exit(exit::code_for(error.as_ref()).code());
+        }
         eprintln!("quip: {}", terminal_safe(&error.to_string()));
         std::process::exit(exit::code_for(error.as_ref()).code());
     }
 }
 
 fn launch() -> Result<(), Box<dyn std::error::Error>> {
-    let arguments = Arguments::parse();
+    let arguments =
+        Arguments::parse_from(argv::normalize(std::env::args_os(), Arguments::command()));
     #[cfg(target_os = "macos")]
     if let Some(Action::ClipboardRead { name }) = &arguments.command {
         quip_tui::write_macos_clipboard(name.as_deref())?;
@@ -452,6 +486,11 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
+    // Argument diagnostics come first, as in Pi: an invalid --thinking level
+    // is a warning and is ignored.
+    let chat_flags = arguments.chat_flags();
+    let (setup, flag_diagnostics) = chat_flags.setup();
+    diagnostics::report(flag_diagnostics)?;
     if let Some(export) = &arguments.export {
         if arguments.command.is_some() || !arguments.prompt.is_empty() {
             return Err("--export takes a session file and an optional output path only".into());
@@ -511,10 +550,18 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             )?
         }
     };
+    // Pi lists the models before it reads piped input or opens a chat, and
+    // exits 0 even when a model flag is wrong.
+    if let (Some(_), Some(search)) = (&chat, &chat_flags.list_models) {
+        let print_mode = arguments.print || arguments.json;
+        list_models::run(&paths, &setup, search.as_deref(), print_mode).await;
+        return Ok(());
+    }
     if let Some(chat) = chat {
         return run_chat(
             paths,
             chat,
+            &setup,
             arguments.prompt,
             arguments.print,
             arguments.json,
@@ -524,7 +571,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
     }
     let action = arguments.command.expect("administrative subcommand");
     match action {
-        Action::Resume { .. } | Action::Continue => unreachable!("chat handled above"),
+        Action::Resume { .. } | Action::Continue { .. } => unreachable!("chat handled above"),
         #[cfg(target_os = "macos")]
         Action::ClipboardRead { .. } => {
             unreachable!("clipboard read is handled before runtime startup")
@@ -603,7 +650,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 | Action::ExecGate
                 | Action::ShellGuard
                 | Action::Resume { .. }
-                | Action::Continue => unreachable!(),
+                | Action::Continue { .. } => unreachable!(),
             };
             println!(
                 "{}",
@@ -636,13 +683,16 @@ fn chat_target(arguments: &Arguments) -> Result<Option<ChatTarget>, Box<dyn std:
     };
     match &arguments.command {
         None => Ok(Some(alias.unwrap_or(ChatTarget::New))),
-        Some(Action::Resume { session }) if alias.is_none() => {
+        Some(Action::Resume { session, .. }) if alias.is_none() => {
             Ok(Some(ChatTarget::Resume(*session)))
         }
-        Some(Action::Continue) if alias.is_none() => Ok(Some(ChatTarget::Continue)),
+        Some(Action::Continue { .. }) if alias.is_none() => Ok(Some(ChatTarget::Continue)),
         Some(_) if alias.is_some() => Err("choose a chat alias or a subcommand, not both".into()),
         Some(_) if arguments.print || arguments.json || !arguments.prompt.is_empty() => {
             Err("prompt, --print, and --json apply to chat commands only".into())
+        }
+        Some(_) if !arguments.chat.is_empty() => {
+            Err("chat flags apply to chat commands only".into())
         }
         Some(_) => Ok(None),
     }
@@ -651,11 +701,15 @@ fn chat_target(arguments: &Arguments) -> Result<Option<ChatTarget>, Box<dyn std:
 async fn run_chat(
     paths: RuntimePaths,
     target: ChatTarget,
+    setup: &ChatSetup,
     arguments: Vec<String>,
     print_requested: bool,
     json: bool,
     terminal_mode: quip_tui::TerminalMode,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // The model flags resolve before any file, piped input or chat is read,
+    // so a bad --model stops with Pi's error before the terminal changes.
+    let chat_setup = prepare_chat_setup(&paths, setup).await?;
     let mut paths_to_read = Vec::new();
     let mut explicit = None;
     for argument in arguments {
@@ -716,6 +770,7 @@ async fn run_chat(
                 selection,
                 prompt,
                 json,
+                setup: chat_setup,
             },
         )
         .await;
@@ -744,12 +799,37 @@ async fn run_chat(
     update_cli::on_launch(&paths);
     quip_tui::run_with_settings(
         paths,
-        launch,
+        quip_tui::Launch {
+            mode: launch,
+            setup: chat_setup,
+        },
         terminal_mode,
         Arc::new(settings_tui::SettingsSource),
     )
     .await?;
     Ok(())
+}
+
+/// How long a client waits for the daemon's model catalog.
+const CATALOG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Resolves `--provider`, `--model` and `--thinking` once for the process,
+/// as Pi does before it opens a session. Only a named model needs the
+/// daemon's catalog. Errors print as Pi prints them and exit 1.
+async fn prepare_chat_setup(
+    paths: &RuntimePaths,
+    setup: &ChatSetup,
+) -> Result<PreparedSetup, Box<dyn std::error::Error>> {
+    let (prepared, diagnostics) = if setup.needs_catalog() {
+        let mut client = print::connect(paths).await?;
+        tokio::time::timeout(CATALOG_TIMEOUT, chat_setup::prepare(&mut client, setup))
+            .await
+            .map_err(|_| "the daemon did not list its models in time")??
+    } else {
+        chat_setup::resolve(setup, &[])
+    };
+    diagnostics::report(diagnostics)?;
+    Ok(prepared)
 }
 
 const MAX_INPUT_BYTES: usize = MAX_STORED_TEXT_BYTES;

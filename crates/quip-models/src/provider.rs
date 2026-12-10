@@ -1,7 +1,9 @@
 use crate::{
     AssistantResponse, CompletionRequest, ErrorKind, ModelError, ModelEvent, PartialResponse,
     ProviderProfile, ProviderProtocol, Result, StreamLimits, TokenCount, TokenCountExactness,
+    TransientCause,
     assembler::Assembler,
+    classify::{self, ErrorBody},
     request::{encode_request, encode_tokenize_request},
     sse::{SseDecoder, SseError, SseEvent},
     token_count::{decode_count, decode_llama_count},
@@ -266,18 +268,29 @@ impl OpenAiProvider {
         let mut response = tokio::time::timeout(self.config.read_timeout, request.send())
             .await
             .map_err(|_| {
-                ModelError::new(ErrorKind::Transport, "tokenizer response headers timed out")
+                ModelError::transient(
+                    ErrorKind::Transport,
+                    "tokenizer response headers timed out",
+                    TransientCause::Timeout,
+                )
             })?
             .map_err(|_| {
-                ModelError::new(ErrorKind::Transport, "tokenizer endpoint transport failed")
+                ModelError::transient(
+                    ErrorKind::Transport,
+                    "tokenizer endpoint transport failed",
+                    TransientCause::Connect,
+                )
             })?;
         if !response.status().is_success() {
             let status = response.status().as_u16();
+            let retry_after = retry_after(&response);
             let bytes = read_diagnostic(&mut response, self.config.read_timeout).await;
             return Err(backend_error(
                 Some(status),
                 &bytes,
                 &Redactor::new(&self.config),
+                self.profile.protocol,
+                retry_after,
             ));
         }
         let mut bytes = Vec::new();
@@ -293,9 +306,23 @@ impl OpenAiProvider {
         loop {
             let chunk = tokio::time::timeout(self.config.read_timeout, response.chunk())
                 .await
-                .map_err(|_| ModelError::new(ErrorKind::Transport, "tokenizer response timed out"))?
                 .map_err(|_| {
-                    ModelError::new(ErrorKind::Transport, "tokenizer response transport failed")
+                    ModelError::transient(
+                        ErrorKind::Transport,
+                        "tokenizer response timed out",
+                        TransientCause::Timeout,
+                    )
+                })?
+                .map_err(|_| {
+                    ModelError::transient(
+                        ErrorKind::Transport,
+                        "tokenizer response transport failed",
+                        if bytes.is_empty() {
+                            TransientCause::Connect
+                        } else {
+                            TransientCause::StreamReset
+                        },
+                    )
                 })?;
             let Some(chunk) = chunk else {
                 break;
@@ -338,15 +365,33 @@ impl OpenAiProvider {
         }
         let mut response = tokio::time::timeout(self.config.read_timeout, request.send())
             .await
-            .map_err(|_| ModelError::new(ErrorKind::Transport, "model response headers timed out"))?
             .map_err(|_| {
-                ModelError::new(ErrorKind::Transport, "model endpoint transport failed")
+                ModelError::transient(
+                    ErrorKind::Transport,
+                    "model response headers timed out",
+                    TransientCause::Timeout,
+                )
+            })?
+            .map_err(|_| {
+                ModelError::transient(
+                    ErrorKind::Transport,
+                    "model endpoint transport failed",
+                    TransientCause::Connect,
+                )
             })?;
         let redactor = Redactor::new(&self.config);
+        let protocol = self.profile.protocol;
         if !response.status().is_success() {
             let status = response.status().as_u16();
+            let retry_after = retry_after(&response);
             let bytes = read_diagnostic(&mut response, self.config.read_timeout).await;
-            return Err(backend_error(Some(status), &bytes, &redactor));
+            return Err(backend_error(
+                Some(status),
+                &bytes,
+                &redactor,
+                protocol,
+                retry_after,
+            ));
         }
         let sse = response
             .headers()
@@ -361,12 +406,19 @@ impl OpenAiProvider {
                     .eq_ignore_ascii_case("text/event-stream")
             });
         if !sse {
+            let retry_after = retry_after(&response);
             let bytes = read_diagnostic(&mut response, self.config.read_timeout).await;
             if serde_json::from_slice::<serde_json::Value>(&bytes)
                 .ok()
                 .is_some_and(|value| value.get("error").is_some_and(|error| !error.is_null()))
             {
-                return Err(backend_error(None, &bytes, &redactor));
+                return Err(backend_error(
+                    None,
+                    &bytes,
+                    &redactor,
+                    protocol,
+                    retry_after,
+                ));
             }
             return Err(ModelError::new(
                 ErrorKind::Protocol,
@@ -391,6 +443,7 @@ impl OpenAiProvider {
             deferred_failure: None,
             error_reported: false,
             redactor,
+            protocol,
         })
     }
 
@@ -420,6 +473,7 @@ pub struct CompletionStream {
     deferred_failure: Option<ModelError>,
     error_reported: bool,
     redactor: Redactor,
+    protocol: ProviderProtocol,
 }
 
 impl fmt::Debug for CompletionStream {
@@ -519,7 +573,13 @@ impl CompletionStream {
                         value.get("error").is_some_and(|error| !error.is_null())
                     })
                 {
-                    self.fail(backend_error(None, event.data.as_bytes(), &self.redactor));
+                    self.fail(backend_error(
+                        None,
+                        event.data.as_bytes(),
+                        &self.redactor,
+                        self.protocol,
+                        None,
+                    ));
                     continue;
                 }
                 match value {
@@ -559,9 +619,10 @@ impl CompletionStream {
             self.chunk = Bytes::new();
             self.offset = 0;
             let Some(response) = self.response.as_mut() else {
-                self.fail(ModelError::new(
+                self.fail(ModelError::transient(
                     ErrorKind::UncertainResponse,
                     "model response ended without completion",
+                    TransientCause::StreamTruncated,
                 ));
                 continue;
             };
@@ -583,21 +644,29 @@ impl CompletionStream {
                 }
                 Ok(Ok(None)) => match self.decoder.finish() {
                     Err(error) => self.fail(sse_error(error)),
-                    Ok(()) if self.require_done => self.fail(ModelError::new(
+                    Ok(()) if self.require_done => self.fail(ModelError::transient(
                         ErrorKind::UncertainResponse,
                         "model stream ended without its completion marker",
+                        TransientCause::StreamTruncated,
                     )),
                     Ok(()) => self.finish(),
                 },
-                _ => {
-                    let kind = if self.wire_bytes == 0 {
-                        ErrorKind::Transport
-                    } else {
+                failed => {
+                    let started = self.wire_bytes != 0;
+                    let kind = if started {
                         ErrorKind::UncertainResponse
+                    } else {
+                        ErrorKind::Transport
                     };
-                    self.fail(ModelError::new(
+                    let cause = match failed {
+                        Err(_inactive) => TransientCause::Timeout,
+                        _ if started => TransientCause::StreamReset,
+                        _ => TransientCause::Connect,
+                    };
+                    self.fail(ModelError::transient(
                         kind,
                         "model response transport failed or timed out",
+                        cause,
                     ));
                 }
             }
@@ -606,12 +675,26 @@ impl CompletionStream {
 }
 
 fn sse_error(error: SseError) -> ModelError {
-    let kind = match error {
-        SseError::LineTooLarge | SseError::EventTooLarge => ErrorKind::LimitExceeded,
-        SseError::Incomplete => ErrorKind::UncertainResponse,
-        SseError::InvalidUtf8 => ErrorKind::Protocol,
-    };
-    ModelError::new(kind, error.to_string())
+    match error {
+        SseError::LineTooLarge | SseError::EventTooLarge => {
+            ModelError::new(ErrorKind::LimitExceeded, error.to_string())
+        }
+        SseError::Incomplete => ModelError::transient(
+            ErrorKind::UncertainResponse,
+            error.to_string(),
+            TransientCause::StreamTruncated,
+        ),
+        SseError::InvalidUtf8 => ModelError::new(ErrorKind::Protocol, error.to_string()),
+    }
+}
+
+/// Read before the body, which `read_diagnostic` consumes.
+fn retry_after(response: &Response) -> Option<u64> {
+    response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(classify::retry_after_ms)
 }
 
 async fn read_diagnostic(response: &mut Response, timeout: Duration) -> Vec<u8> {
@@ -722,75 +805,29 @@ fn add_raw_query_secrets(secrets: &mut Vec<String>, url: &Url) {
     }
 }
 
-fn backend_error(status: Option<u16>, bytes: &[u8], redactor: &Redactor) -> ModelError {
-    let value = serde_json::from_slice::<serde_json::Value>(bytes).ok();
-    let object = value
-        .as_ref()
-        .and_then(|value| value.get("error"))
-        .or(value.as_ref());
-    let text = object
-        .and_then(|error| {
-            error
-                .get("message")
-                .and_then(|value| value.as_str())
-                .or_else(|| error.as_str())
-        })
-        .map(str::to_owned)
-        .unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned());
-    let code = object
-        .and_then(|error| {
-            ["code", "type"]
-                .into_iter()
-                .find_map(|field| error.get(field).and_then(|value| value.as_str()))
-        })
-        .unwrap_or("");
-    let classification = format!("{code} {text}").to_ascii_lowercase();
-    let kind = if matches!(status, Some(401 | 403)) {
-        ErrorKind::Authentication
-    } else if [
-        "prefill_memory_exceeded",
-        "prefill_memory_aborted",
-        "memory guard",
-        "out of memory",
-        "out_of_memory",
-        "cuda oom",
-        "insufficient memory",
-        "memory pressure",
-        "memory ceiling",
-        "not enough memory",
-    ]
-    .iter()
-    .any(|s| classification.contains(s))
-    {
-        ErrorKind::MemoryAdmission
-    } else if [
-        "context_length_exceeded",
-        "maximum context",
-        "context window",
-        "context length",
-        "context overflow",
-        "prompt too long",
-    ]
-    .iter()
-    .any(|s| classification.contains(s))
-    {
-        ErrorKind::ContextOverflow
-    } else if status == Some(429) {
-        ErrorKind::RateLimited
-    } else if status.is_some_and(|status| (400..500).contains(&status)) {
-        ErrorKind::InvalidRequest
-    } else {
-        ErrorKind::Backend
-    };
-    let text = if text.trim().is_empty() {
+fn backend_error(
+    status: Option<u16>,
+    bytes: &[u8],
+    redactor: &Redactor,
+    protocol: ProviderProtocol,
+    retry_after_ms: Option<u64>,
+) -> ModelError {
+    let body = ErrorBody::parse(bytes);
+    let message = if body.message.trim().is_empty() {
         "model backend rejected the request".to_owned()
     } else {
-        redactor.clean(&text)
+        redactor.clean(&body.message)
     };
+    // Classification reads the unredacted body, at most 64 KiB, which is
+    // matched but never shown. The redacted message stops at 4 KiB and hides
+    // URLs, which would move capacity wording late in a body to a retry.
+    let (kind, transient) = classify::backend(status, &body, protocol);
     ModelError {
         kind,
-        message: text,
+        message,
         status,
+        transient,
+        retry_after_ms,
     }
 }
 
@@ -807,12 +844,54 @@ mod tests {
                 "http://user:proxy-secret@localhost:8888".into(),
             ));
         let redactor = Redactor::new(&config);
-        let error = backend_error(Some(400), br#"{"error":{"code":"context_length_exceeded","message":"api-secret query-secret proxy-secret https://remote/path?signature=other-secret"}}"#, &redactor);
+        let error = backend_error(
+            Some(400),
+            br#"{"error":{"code":"context_length_exceeded","message":"api-secret query-secret proxy-secret https://remote/path?signature=other-secret"}}"#,
+            &redactor,
+            ProviderProtocol::OpenAi,
+            None,
+        );
         assert_eq!(error.kind, ErrorKind::ContextOverflow);
         for secret in ["api-secret", "query-secret", "proxy-secret", "other-secret"] {
             assert!(!format!("{config:?} {error:?} {error}").contains(secret));
         }
         assert!(error.message.contains("redacted"));
+    }
+
+    #[test]
+    fn classification_reads_the_whole_diagnostic_but_shows_only_the_redacted_prefix() {
+        let config = EndpointConfig::new("http://localhost/v1/chat/completions")
+            .unwrap()
+            .with_api_key("api-secret");
+        let redactor = Redactor::new(&config);
+        let echoed = "echoed prompt text ".repeat(400);
+        for (body, kind) in [
+            (
+                format!("{echoed} api-secret: CUDA out of memory"),
+                ErrorKind::MemoryAdmission,
+            ),
+            (
+                format!("{echoed} prompt too long for this model"),
+                ErrorKind::ContextOverflow,
+            ),
+            (
+                "see https://help.example/errors?code=context_length_exceeded".to_owned(),
+                ErrorKind::ContextOverflow,
+            ),
+        ] {
+            let bytes = serde_json::json!({"error": {"message": body}}).to_string();
+            let error = backend_error(
+                Some(500),
+                bytes.as_bytes(),
+                &redactor,
+                ProviderProtocol::OpenAi,
+                None,
+            );
+            assert_eq!((error.kind, error.transient), (kind, None), "{body:.40}");
+            assert!(error.message.len() <= 4096);
+            assert!(!error.message.contains("api-secret"));
+            assert!(!error.message.contains("help.example"));
+        }
     }
 
     #[test]

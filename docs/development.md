@@ -143,17 +143,68 @@ For an authenticated service, add `[execution.auth]` with `kind = "file"`
 and an absolute `path` to a private credential file with mode 0600. Foreground
 configuration can also use `kind = "environment"` and a variable `name`.
 
-`settings show --json` displays the saved revision and the last applied record.
 `settings edit` opens a private copy in the configured editor. Use
-`settings update --stdin` for a complete TOML document or
-`settings update --system-prompt-stdin` for just the custom prompt. CLI edits
-reject concurrent changes to the underlying file. Saved settings apply when the
-daemon next starts. The custom prompt is limited to 64 KiB and is applied to
-existing chats when their next execution begins.
+`settings update --stdin` for a complete TOML document,
+`settings update --system-prompt-stdin` for just the custom prompt, or
+`settings set PATH VALUE` for one setting, such as
+`settings set ui.tui_mode regular` or
+`settings set 'thinking.models."qwen3.5"' low`. `PATH` is a dotted TOML key;
+quote a key that contains a dot. `VALUE` is read as a TOML literal (`false`,
+`5`, `"text"`) when the setting accepts it, and otherwise as text.
+`settings set PATH --unset` removes the key, which returns it to its default.
+It refuses a path that names a table, such as `mcp` or `agents`, so that a
+whole table and its comments are never removed by accident, and a path that
+names no setting, so that a misspelled key does not report success.
+`schema_version` and `revision` cannot be set. Every edit keeps comments and
+rejects concurrent changes to the underlying file. The custom prompt is limited
+to 64 KiB.
+
+A running daemon reads some settings again after it starts. Each one belongs
+to an apply class:
+
+| Class | Settings | Takes effect |
+|---|---|---|
+| `client` | `auto_update`, `external_editor`, `[appearance]` | In the terminal that saved it; other terminals when they start |
+| `next_use` | `lightpanda`, `[agents]`, `[mcp]`, `[extensions]`, `prompt_paths` | The next time the daemon uses it, such as before a tool call |
+| `next_turn` | `system_prompt`, `[skills]` | When the next turn starts; a running turn keeps its prompt and skills |
+| `next_daemon_start` | `[execution]`, `[model_storage]`, `lightpanda_executable`, `lightpanda_idle_timeout_seconds` | When the daemon next starts |
+| `unused` | `[context]`, `[thinking]`, `[goals]`, `[ui]`, `[images]` | Saved; nothing reads them yet |
+
+Each edit prints a receipt with the new `desired_stamp`, an `activation` naming
+the slowest class among the changes (or `none`), and a `changes` list of
+`{path, class}` for every changed key. The classes are this build's. A running
+daemon from before live settings reads `next_turn` settings only when it
+starts, so with such a daemon `activation` is `next_daemon_start` instead of
+`next_turn`. `settings show --json` prints the saved
+settings, `applied_record` (the daemon's startup record), `apply_classes` (the
+table above) and `live`. `live` is `null` when no daemon answers within two
+seconds. Otherwise it holds `settings`, the daemon's two applied revisions, and
+`applied`, whose `state` is one of `started`, `applied_live`,
+`restart_required` (with `paths`), `overrides`, `invalid`, `pending` or
+`unrecorded`. `structural` is the revision the daemon started from. `hot` is
+the newest valid saved revision whose other settings are in effect.
+`restart_pending` lists saved paths that differ from `structural` and need a
+restart. If the saved file becomes invalid or is removed, the daemon keeps its
+last valid settings and reports the error, which names keys but never values.
+
+`settings apply` asks the running daemon to read the saved file and reports the
+same `applied` state. It exits 0 when the saved settings are in effect, 3 when
+a restart or a fix is needed (run `quip daemon restart`, or restart a
+foreground daemon), and 8 when no daemon answers. A saved file this build
+cannot read always needs a fix: the command exits 3 with the error, with or
+without a daemon, and `desired_stamp` is `null`. A daemon started without a
+settings file and without command-line overrides applies a file saved later
+as it does any other save. The command never restarts the daemon itself.
 
 In chat, `/settings` edits the system prompt and global skill discovery.
 Use the arrow keys to move and Space or Enter to toggle a checkbox. Fullscreen
 mode also accepts clicks. Choose **Save and apply changes** to save the draft.
+A draft that changes only the prompt, skills, agents, Lightpanda, appearance or
+update checks is saved without restarting the daemon; new turns use a saved
+prompt and skills. A daemon from before live settings still restarts to apply a
+prompt or skill change. When a daemon is listening but cannot be inspected,
+for example because it does not answer within two seconds, a prompt or skill
+change is saved and the panel reports that its application is pending.
 **Appearance** (also available as `/appearance`) sets the defaults for showing
 thinking blocks and expanding tool output. Ctrl-T and Ctrl-O toggle those views
 in the current client.
@@ -169,12 +220,13 @@ again resumes a partial download when the source still matches.
 Managed edits use the setup transaction. If active work prevents the service
 from stopping, the draft stays open so you can retry. If the new service
 fails to start, Quip restores the prior settings and service. Foreground
-daemons apply saved changes on restart. External inference uses its own model
+daemons apply saved `next_daemon_start` changes on restart. External inference uses its own model
 alias, instance count, and unload policy. Select a catalog entry for the
 command to switch to managed oMLX.
 
 `quip doctor` checks local setup and prints the saved settings revision,
-the revision loaded by the daemon, service and socket status, and the
+the revision loaded by the daemon, whether later saves are in effect or which
+paths wait for a restart, service and socket status, and the
 readiness of the configured model and tools. Its read-only checks include
 the cached verification receipt for managed model files and the startup
 configuration for an external endpoint. `quip doctor --json` emits the same
@@ -206,7 +258,23 @@ The settings file keeps schema 1 while new tables are added to it, and a build
 refuses a file with a table it does not know. Before rolling back to a build
 without native extensions, remove every `[extensions.NAME]` table, even a
 disabled one, or that build's daemon will not start. Builds from this one on
-name the unknown table in the error.
+name the unknown table in the error. A settings document may be up to 8 MiB.
+Builds before the preference tables refuse a document over 256 KiB, and their
+daemon will not start, so shrink the file below that before rolling back to
+one.
+
+Settings also accept the preference tables `[context]` (`auto_compaction`,
+`reserve_tokens`, `keep_recent_tokens`), `[thinking]` (`default` and a
+`[thinking.models]` map of model IDs to levels), `[goals]`
+(`resume_after_restart`), `[ui]` (`tui_mode`, `double_escape_action`,
+`tree_filter_mode`, `quiet_startup`, `editor_padding_x`,
+`autocomplete_max_visible`, with Pi's values) and `[images]` (`auto_resize`,
+`block_images`). They are validated and saved, but no behavior reads them yet;
+the features that use them will, and their apply class is `unused` until then. Defaults are never written. The same rollback
+limit applies: a build from before these tables refuses a file that contains
+one, even an empty one, and names it, so remove them before rolling back.
+`applied-settings.json` keeps its own record format, version 1, so a rolled-back
+daemon still reads it.
 
 `quip engine stop` stops the managed inference backend while the daemon stays
 running. The stop inhibits automatic loading across daemon restarts.
@@ -683,10 +751,11 @@ Current limits:
 - Attachments from a rejected import can remain in the content-addressed blob
   store without a reference.
 - Clients and daemons from before chat deletion, transfers and extensions use
-  local protocol 2; this build uses protocol 3. An older daemon answers most
-  requests from this client with a protocol mismatch and closes the connection
-  on the new ones, which the client reports with a hint. Run `quip restart`
-  after updating.
+  local protocol 2, and those from before the chat model catalog use protocol
+  3; this build uses protocol 4. An older daemon answers most requests from
+  this client with a protocol mismatch and closes the connection on the new
+  ones, which the client reports with a hint. Run `quip restart` after
+  updating.
 - A Pi file is committed before its environment is bound. If binding fails,
   the chat stays unbound; run `quip migration bind-session` while the daemon is
   stopped.
@@ -1515,6 +1584,33 @@ one model. `/effort` opens the same panel on the effort row, and
 `/effort LEVEL` sets the level directly. `/thinking` keeps Pi's thinking
 selector. Ctrl+P and Shift+Tab still cycle models and levels.
 
+The launch flags choose a model and level before the chat's first turn, as
+Pi's do. `--model PATTERN` takes an exact model ID, `provider/ID` or a pattern
+that matches one of the daemon's models, with an optional `:LEVEL` suffix.
+`--provider NAME` narrows the search and needs `--model`. `--thinking LEVEL`
+takes Pi's levels `off`, `minimal`, `low`, `medium`, `high`, `xhigh` and
+`max`, and overrides the suffix. Without `--model` it applies to the chat's
+current model. A level is clamped to the levels the model offers. The last of
+each flag wins, including after `resume` or `continue`. The flags apply to the
+chat that `quip`, `resume`, `continue`, `--session` or `--print` opens, or to
+the first chat chosen in the picker, as one saved change. An unknown model,
+or `--provider` without `--model`, prints Pi's error and exits 1 before the
+terminal changes or piped input is read. An invalid level prints Pi's warning
+and is ignored. Other subcommands refuse the flags. `quip daemon run --model`
+is a different option, which names the endpoint's model.
+
+`--list-models [SEARCH]` prints Pi's table of the daemon's models, sorted by
+provider and ID: the context ceiling, the request output limit, and whether
+each model offers thinking levels and images. The next argument is the search
+unless it starts with `-` or `@`, and Pi's fuzzy filter matches it against the
+provider and ID. The model flags' diagnostics print first. The command exits 0,
+even after a model error, before piped input is read. With `--print` or
+`--json` the table goes to stderr, as Pi's does in print mode, where stdout
+belongs to the answer. When no daemon is running, it lists the models the saved settings
+give a daemon, after any capacity receipt, without resolving a credential. If
+the daemon refuses the request, a warning says so and the settings' models are
+listed instead.
+
 Each chat uses the daemon's effective context ceiling unless you choose a
 smaller one. The slider offers powers of two up to the ceiling, labeled in the
 footer's token format (66k for 65,536). It starts at 16,384 tokens or at the
@@ -1552,6 +1648,7 @@ turn can return its partial assistant text with a nonzero exit status.
 ```sh
 "$QUIP_DEV_BIN" --print 'Explain this project'
 "$QUIP_DEV_BIN" --print --session SESSION_ID 'Check the latest change'
+"$QUIP_DEV_BIN" --print --model ID --thinking low 'Explain this project'
 "$QUIP_DEV_BIN" --json 'Explain this project'
 printf 'A failing test log\n' | "$QUIP_DEV_BIN" 'Find the cause'
 ```
@@ -1651,7 +1748,8 @@ when the model calls `load_skill` for a relevant skill. Loaded instructions are
 stored with source provenance and enter the active context without duplicating
 an already loaded body. Configure discovery in the `[skills]` table using
 `enabled`, `codex`, `claude`, `claude_plugins`, `builtin`, `additional_dirs`,
-and `disabled_skills`. Changes apply at the next daemon start.
+and `disabled_skills`. Changes apply when the next turn starts, without a
+daemon restart.
 
 Quip ships one skill, `conversation-transfer`, which drives `quip session
 external list`, `quip session import --from` and `quip session export --to`

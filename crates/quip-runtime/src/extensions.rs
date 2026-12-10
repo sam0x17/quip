@@ -88,7 +88,7 @@ pub(crate) fn may_launch(extension: &DiscoveredExtension) -> bool {
 }
 
 fn load(settings: &SettingsStore) -> std::result::Result<Vec<DiscoveredExtension>, SettingsError> {
-    match settings.load() {
+    match settings.load_cached() {
         Ok(snapshot) => Ok(discover(&snapshot.settings)),
         Err(SettingsError::Missing) => Ok(Vec::new()),
         Err(error) => Err(error),
@@ -506,7 +506,7 @@ type Guard<'a> = MutexGuard<'a, Option<Open>>;
 
 impl ChatScope {
     fn access(&self, name: &str) -> Access {
-        let Ok(snapshot) = self.settings.load() else {
+        let Ok(snapshot) = self.settings.load_cached() else {
             return Access::Unavailable;
         };
         let Some(extension) = discover(&snapshot.settings)

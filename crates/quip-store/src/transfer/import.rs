@@ -263,6 +263,13 @@ pub(crate) fn validate_payload(payload: &NodePayload) -> Result<()> {
             _ => {}
         }
     }
+    if let NodePayload::InterruptedAssistant {
+        failure: Some(failure),
+        ..
+    } = payload
+    {
+        crate::model_retry::validate_failure(failure)?;
+    }
     if let NodePayload::InterruptedAssistant { content, .. } = payload
         && content.iter().any(|block| {
             !matches!(

@@ -39,3 +39,5 @@ time = { workspace = true, features = ["local-offset"] }
 [dev-dependencies]
 quip-external-session.workspace = true
 ruzstd = "0.9.1"
+# Pseudo-terminals for tests that start the CLI as a terminal client.
+rustix = { workspace = true, features = ["fs", "pty"] }

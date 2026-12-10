@@ -453,6 +453,7 @@ fn interrupted_blob_diagnostics_stay_out_of_context_and_user_thinking_is_rejecte
             usage: None,
             reason: "cancelled".into(),
             partial_response: serde_json::Value::Null,
+            failure: None,
         },
     );
     let projection = project_native(&fixture.nodes()).unwrap();
