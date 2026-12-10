@@ -950,19 +950,24 @@ before entering the default fullscreen chat. `quip resume` opens the All view
 when another project has a running or waiting chat. Use Tab to switch scopes.
 
 Use `/mcp` to manage the chat's MCP servers, also during a turn. The manager
-takes the editor's place and keeps the draft. It lists failed servers first,
-then disconnected, starting or connecting, connected and disabled ones, each
-with its state and scope. Enter opens a server's menu. Tools lists a connected
-server's tools, Reconnect starts a new connection, and Enable or Disable saves
-the server's `enabled` key in the global settings file and applies it to the
-chat; a server that a project's settings define or override has neither. Exposure shows
-Pi's choices, but Quip declares MCP tools directly, so the others cannot be
-saved. Escape or Ctrl+C goes back, and closes the manager from the list. While
-the manager is open it connects the chat's enabled servers and refreshes the
-list every 2 seconds, or every 250 milliseconds while a server connects, over
-its own connection to the daemon. A failed save shows on the server's menu
-until its next action. `/mcp` with arguments shows its usage;
-`login`, `logout` and `reconnect` are not available yet.
+takes the editor's place, below the working row. Like any command, it is
+refused, with the draft kept, while a prompt or command you just sent awaits
+its receipt. It lists failed servers first, then disconnected, starting or connecting, connected and
+disabled ones, each with its state and scope. Enter opens a server's menu.
+Tools lists a connected server's tools, Reconnect starts a new connection, and
+Enable or Disable saves the server's `enabled` key in the global settings file
+and applies it to the chat; a server that a project's settings define or
+override has neither. Switches are saved one after another in the order you
+chose them, also after the manager closes. Exposure shows Pi's choices, but
+Quip declares MCP tools directly, so the others cannot be saved. Escape or
+Ctrl+C goes back, and closes the manager from the list. The mouse wheel
+scrolls the transcript, as in Pi. While the manager is open it connects the
+chat's enabled servers and refreshes the list every 2 seconds, or every 250
+milliseconds while a server connects, over its own connection to the daemon.
+A failed save shows on the server's menu until its next action, and the
+manager shows a server's message again when it reopens in the same chat.
+`/mcp` with arguments shows its usage; `login`, `logout` and `reconnect` are
+not available yet.
 
 ### Print, piped input, and JSONL
 
