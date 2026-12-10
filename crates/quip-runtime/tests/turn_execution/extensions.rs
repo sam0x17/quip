@@ -23,8 +23,11 @@ fn hello_extension() -> PathBuf {
                 return path.into();
             }
             let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            // The test runs in this crate's directory and the build in the
+            // workspace, so a relative target directory is made absolute
+            // once, against the workspace, for both of them.
             let target = std::env::var_os("CARGO_TARGET_DIR")
-                .map(PathBuf::from)
+                .map(|dir| workspace.join(dir))
                 .unwrap_or_else(|| workspace.join("target"))
                 .join("hello-extension-fixture");
             let status = std::process::Command::new(option_env!("CARGO").unwrap_or("cargo"))

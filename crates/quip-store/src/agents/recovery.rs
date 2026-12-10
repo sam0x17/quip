@@ -1,4 +1,6 @@
-//! Repair coordinated calls whose journaled effects committed before their tool results.
+//! Settle coordinated calls that were in flight when their run was fenced, by
+//! a restart or a state change. A call's effect and its receipt commit in one
+//! transaction, so the receipt says whether it applied.
 
 use super::*;
 use serde::Deserialize;
@@ -6,9 +8,14 @@ use serde_json::{Value, json};
 
 const RECOVERED_DETAILS_BYTES: usize = 32 * 1024;
 
-pub(crate) fn recover_known_tools(c: &Connection, run: &Run, now: TimestampMs) -> Result<()> {
+const NOT_APPLIED: &str =
+    "Not applied: Quip stopped before this call committed. Repeat it if it is still needed.";
+
+/// Settle the run's started coordination calls whose outcome the journal
+/// knows. Returns whether it settled any.
+pub(crate) fn recover_known_tools(c: &Connection, run: &Run, now: TimestampMs) -> Result<bool> {
     if !schema_available(c)? {
-        return Ok(());
+        return Ok(false);
     }
     let started: Vec<ToolInvocationId> = records(
         c,
@@ -18,6 +25,7 @@ pub(crate) fn recover_known_tools(c: &Connection, run: &Run, now: TimestampMs) -
          ORDER BY id",
         [run.id.to_string()],
     )?;
+    let mut settled = false;
     for id in started {
         let mut invocation = tool(c, id)?;
         let Some(outcome) = known_outcome(c, run, &invocation)? else {
@@ -27,8 +35,9 @@ pub(crate) fn recover_known_tools(c: &Connection, run: &Run, now: TimestampMs) -
         invocation.outcome = Some(outcome);
         put_tool(c, &invocation)?;
         emit(c, run.session_id, Event::ToolChanged(invocation), now)?;
+        settled = true;
     }
-    Ok(())
+    Ok(settled)
 }
 
 fn known_outcome(
@@ -47,18 +56,29 @@ fn known_outcome(
         ));
     }
     if invocation.name == "agent_wait" {
-        return Ok(
-            turns::recover_registered_wait(c, run, invocation)?.map(|wait| {
-                let mut details = json!({"waiting": true, "dependency": wait});
-                let content = vec![ContentBlock::text(details.to_string())];
-                details["agent_wait_registered"] = Value::Bool(true);
-                ToolOutcome {
-                    content,
+        let Some(wait) = turns::recover_registered_wait(c, run, invocation)? else {
+            // A wait whose dependency was already settled registers nothing
+            // and returns at once; that is still its result now.
+            if let Some(wait) = arguments::<AgentWait>(invocation)
+                && turns::already_resolved(c, run.session_id, &wait)?
+            {
+                let details = json!({"waiting": false, "dependency": wait});
+                return Ok(Some(ToolOutcome {
+                    content: vec![ContentBlock::text(details.to_string())],
                     is_error: false,
                     structured_content: details,
-                }
-            }),
-        );
+                }));
+            }
+            return Ok(Some(not_applied()));
+        };
+        let mut details = json!({"waiting": true, "dependency": wait});
+        let content = vec![ContentBlock::text(details.to_string())];
+        details["agent_wait_registered"] = Value::Bool(true);
+        return Ok(Some(ToolOutcome {
+            content,
+            is_error: false,
+            structured_content: details,
+        }));
     }
 
     let id = CommandId(invocation.id.0);
@@ -70,7 +90,7 @@ fn known_outcome(
         )
         .optional()?;
     let Some((saved_hash, encoded)) = row else {
-        return Ok(None);
+        return Ok(changed_nothing(invocation).then(not_applied));
     };
     check_record(&encoded)?;
     let receipt: AgentOutcome = serde_json::from_str(&encoded)?;
@@ -79,19 +99,29 @@ fn known_outcome(
             "coordinated receipt ID does not match its row".into(),
         ));
     }
-    let Some(command) = original_command(run, invocation, &receipt.result) else {
-        return Ok(None);
-    };
     let actor = AgentActor::Session {
         id: run.session_id,
         lease: run.lease(),
     };
-    if saved_hash != intent_hash(&(actor, command))? {
+    let mut matched = false;
+    for command in original_commands(run, invocation, &receipt.result) {
+        if saved_hash == intent_hash(&(actor, command))? {
+            matched = true;
+            break;
+        }
+    }
+    if !matched {
         return Ok(None);
     }
 
     let details = match &receipt.result {
-        AgentCommandResult::Mail(mail) => json!([mail.context, mail.item.sequence]),
+        AgentCommandResult::Mail(mail) => {
+            return Ok(Some(ToolOutcome {
+                content: vec![ContentBlock::text(mail.receipt_text())],
+                is_error: false,
+                structured_content: mail.receipt_details(),
+            }));
+        }
         AgentCommandResult::Agent(child) if encoded.len() > RECOVERED_DETAILS_BYTES => {
             // The complete receipt remains in agent_commands. Keep recovery
             // below message/record limits even for a long delegated objective.
@@ -105,6 +135,66 @@ fn known_outcome(
         is_error: false,
         structured_content: details,
     }))
+}
+
+/// Without a receipt the command never committed. A worktree spawn may still
+/// have created its checkout before registering, so it stays unknown; so does
+/// a spawn that left its workspace to the settings at the time.
+fn changed_nothing(invocation: &ToolInvocation) -> bool {
+    invocation.name != "agent_spawn"
+        || arguments::<AgentSpawnArgs>(invocation).is_none_or(|args| {
+            matches!(
+                args.workspace,
+                Some(AgentWorkspaceChoice::Research | AgentWorkspaceChoice::Shared)
+            )
+        })
+}
+
+fn not_applied() -> ToolOutcome {
+    ToolOutcome {
+        content: vec![ContentBlock::text(NOT_APPLIED)],
+        is_error: true,
+        structured_content: Value::Null,
+    }
+}
+
+/// The commands the invocation could have journaled. A follow-up journaled
+/// before follow-ups had their own command was redirect mail.
+fn original_commands(
+    run: &Run,
+    invocation: &ToolInvocation,
+    result: &AgentCommandResult,
+) -> Vec<AgentCommand> {
+    let mut commands = Vec::new();
+    if invocation.name == "agent_follow_up"
+        && let Some(args) = arguments::<AgentFollowUp>(invocation)
+    {
+        let mail = args.objective.clone().map(|objective| {
+            Box::new(AgentMail {
+                id: MailId(invocation.id.0),
+                from: run.session_id,
+                to: args.agent_id,
+                reply_to: None,
+                kind: MailKind::Redirect,
+                body: objective,
+                attachments: Vec::new(),
+            })
+        });
+        let matches = match result {
+            AgentCommandResult::Mail(envelope) => mail
+                .as_deref()
+                .is_some_and(|mail| envelope.item.mail == *mail),
+            AgentCommandResult::Agent(child) => mail.is_none() && child.id == args.agent_id,
+        };
+        if matches {
+            commands.push(AgentCommand::FollowUp {
+                id: args.agent_id,
+                mail,
+            });
+        }
+    }
+    commands.extend(original_command(run, invocation, result));
+    commands
 }
 
 fn original_command(
@@ -155,7 +245,7 @@ fn original_command(
             })))
         }
         ("agent_interrupt", AgentCommandResult::Agent(child)) => {
-            let args: AgentTarget = arguments(invocation)?;
+            let args: AgentInterrupt = arguments(invocation)?;
             if child.id != args.agent_id
                 || child.parent_id != run.session_id
                 || child.state != AgentState::Paused
@@ -166,7 +256,7 @@ fn original_command(
                 id: child.id,
                 expected_revision: child.revision.checked_sub(1)?,
                 state: AgentState::Paused,
-                reason: Some("requested pause".into()),
+                reason: Some(args.reason.unwrap_or_else(|| REQUESTED_PAUSE_REASON.into())),
                 result: None,
             })
         }
@@ -180,9 +270,9 @@ fn original_command(
                 invocation,
                 mail,
                 AgentSendArgs {
-                    recipient: args.agent_id,
+                    recipient: Some(args.agent_id),
                     kind: MailKind::Redirect,
-                    body: args.objective,
+                    body: args.objective?,
                     reply_to: None,
                     attachments: Vec::new(),
                 },
@@ -199,10 +289,17 @@ fn recover_send(
     args: AgentSendArgs,
 ) -> Option<AgentCommand> {
     let id = MailId(invocation.id.0);
+    // A reply that named no recipient went to the other participant of the
+    // message it replied to, as its receipt records.
+    let to = match (args.recipient, args.reply_to) {
+        (Some(recipient), _) => recipient,
+        (None, Some(_)) => envelope.item.mail.to,
+        (None, None) => return None,
+    };
     let mail = AgentMail {
         id,
         from: run.session_id,
-        to: args.recipient,
+        to,
         reply_to: args.reply_to,
         kind: args.kind,
         body: args.body,
@@ -220,13 +317,16 @@ fn arguments<T: DeserializeOwned>(invocation: &ToolInvocation) -> Option<T> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct AgentTarget {
+struct AgentInterrupt {
     agent_id: AgentId,
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AgentFollowUp {
     agent_id: AgentId,
-    objective: String,
+    #[serde(default)]
+    objective: Option<String>,
 }

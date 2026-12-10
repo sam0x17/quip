@@ -500,6 +500,7 @@ impl EntryConverter<'_> {
                     first_kept: (kept != index).then_some(self.ids[kept]),
                     source_revision: self.graph.depth(index) as Revision,
                     system_checkpoint,
+                    controller_notes: None,
                 })
             }
             PiEntryKind::ContextEdit => {

@@ -327,6 +327,7 @@ fn immutable_branch_paths_survive_selection_edits_and_compaction() {
             first_kept: Some(third.id),
             source_revision,
             system_checkpoint: SystemPatch::default(),
+            controller_notes: None,
         },
         lease: None,
         consume_mail: None,
@@ -831,7 +832,8 @@ fn new_mail_arriving_mid_turn_is_not_consumed() {
         MailboxCursor {
             accepted: 2,
             delivered: 1,
-            consumed: 1
+            consumed: 1,
+            read: 1
         }
     );
     assert_eq!(

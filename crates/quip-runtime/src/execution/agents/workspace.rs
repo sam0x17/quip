@@ -585,6 +585,7 @@ mod tests {
                 BlobStore::open(state.path().join("blobs")).unwrap(),
             ))),
             process_observer: Arc::new(crate::execution::UnboundProcess),
+            jobs: None,
         };
         let operation = WorkspaceOperation {
             session_id: SessionId::new(),

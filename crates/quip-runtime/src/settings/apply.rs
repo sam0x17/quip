@@ -57,6 +57,9 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     // The longest entry wins, so the rest of `[agents]` keeps its own class.
     ("agents.permissions", ApplyClass::Immediate),
     ("agents", ApplyClass::NextUse),
+    // The agent scheduler and every mail view read it at each decision, so
+    // mail that arrives after a save follows the saved value.
+    ("agents.mail", ApplyClass::NextUse),
     ("mcp", ApplyClass::NextUse),
     ("extensions", ApplyClass::NextUse),
     ("prompt_paths", ApplyClass::NextUse),
@@ -403,6 +406,9 @@ spawn = true
 [agents]
 max_depth = 5
 
+[agents.mail]
+paused_root = "one_turn"
+
 [model_storage.locations]
 qwen4-standard = "/models/qwen"
 
@@ -474,8 +480,10 @@ command = "/bin/true"
 
     /// Keys inside a field that have a row of their own, with the class
     /// docs/development.md gives them.
-    const DOCUMENTED_NESTED: &[(&str, ApplyClass)] =
-        &[("agents.permissions", ApplyClass::Immediate)];
+    const DOCUMENTED_NESTED: &[(&str, ApplyClass)] = &[
+        ("agents.mail", ApplyClass::NextUse),
+        ("agents.permissions", ApplyClass::Immediate),
+    ];
 
     #[test]
     fn every_settings_field_has_a_row_with_its_documented_class() {

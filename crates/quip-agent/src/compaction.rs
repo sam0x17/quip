@@ -11,8 +11,8 @@ use crate::context::{
 };
 use quip_store::BlobStore;
 use quip_types::{
-    BlobRef, ContentBlock, ConversationNode, MAX_SKILL_BODY_BYTES, Message, NodeId, NodePayload,
-    Revision, Role, SystemPatch, TextBlobKind, ToolDefinition,
+    BlobRef, CheckpointNotes, ContentBlock, ConversationNode, MAX_SKILL_BODY_BYTES, Message,
+    NodeId, NodePayload, Revision, Role, SystemPatch, TextBlobKind, ToolDefinition,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -54,6 +54,20 @@ impl TokenEstimate {
 
 fn byte_tokens(bytes: u64) -> u64 {
     bytes.saturating_add(bytes.div_ceil(8))
+}
+
+/// The most UTF-8 bytes whose conservative estimate fits in `tokens`.
+pub(crate) fn bytes_within(tokens: u64) -> u64 {
+    tokens.saturating_mul(8) / 9
+}
+
+/// What controller notes add to the checkpoint message that restates them.
+pub fn notes_tokens(notes: &str) -> u64 {
+    if notes.trim().is_empty() {
+        0
+    } else {
+        estimate_text(notes.trim()).tokens.saturating_add(1)
+    }
 }
 
 pub fn estimate_text(text: &str) -> TokenEstimate {
@@ -476,6 +490,9 @@ impl Cancellation {
 pub struct CompactionPlan<'a> {
     pub source_revision: Revision,
     pub first_kept: Option<NodeId>,
+    /// The kept agent mail node shown as excerpts, because the whole of it
+    /// does not fit.
+    pub excerpted_mail: Option<NodeId>,
     pub estimated_tokens_before: TokenEstimate,
     pub estimated_retained_tokens: TokenEstimate,
     pub fixed_costs: FixedContextCosts,
@@ -525,6 +542,10 @@ pub struct PreparedCheckpoint {
     pub source_revision: Revision,
     pub first_kept: Option<NodeId>,
     pub summary: String,
+    /// What the controller restates after the summary; empty for nothing.
+    /// The plan that produced the checkpoint must have budgeted for it.
+    pub controller_notes: String,
+    pub excerpted_mail: Option<NodeId>,
     pub system_checkpoint: SystemPatch,
     pub estimated_tokens_before: TokenEstimate,
     pub summarized_bytes: u64,
@@ -536,12 +557,25 @@ impl PreparedCheckpoint {
     pub fn matches_revision(&self, current: Revision) -> bool {
         self.source_revision == current
     }
+    /// Restate `notes` after the summary. The plan must have counted
+    /// `notes_tokens(notes)` among its fixed costs.
+    #[must_use]
+    pub fn with_controller_notes(mut self, notes: String) -> Self {
+        self.controller_notes = notes;
+        self
+    }
+
     pub fn into_payload(self) -> NodePayload {
+        let notes = CheckpointNotes {
+            text: self.controller_notes,
+            excerpted_mail: self.excerpted_mail,
+        };
         NodePayload::Compaction {
             summary: self.summary,
             first_kept: self.first_kept,
             source_revision: self.source_revision,
             system_checkpoint: self.system_checkpoint,
+            controller_notes: (notes != CheckpointNotes::default()).then_some(notes),
         }
     }
 }
@@ -739,6 +773,57 @@ pub fn plan_compaction<'a>(
             retained = candidate;
         }
     }
+    // Compaction that must make room still keeps the newest mail the model
+    // has not read: whole when it fits, otherwise as excerpts. Mail right
+    // after a carried summary keeps its place too, as when an earlier
+    // recovery kept it: the summary is summarized again instead. Mail that
+    // starts the projection is summarized as before, since a checkpoint needs
+    // something to summarize.
+    let mut excerpted_mail = None;
+    if matches!(
+        reason,
+        CompactionReason::CapacityRecovery | CompactionReason::RequestLimit
+    ) && let Some(unread) = &projection.unread_mail
+        && (unread.start > start || (carry_prior && unread.start == start))
+        && unread.start < keep
+        && unread.start + 2 <= count
+        && boundaries.contains(&unread.start)
+    {
+        let room = available.saturating_sub(summary_limit);
+        let whole = estimate(unread.start..count);
+        let shortened = unread.excerpt.as_ref().map(|excerpt| {
+            whole
+                .saturating_sub(estimate(unread.start + 1..unread.start + 2))
+                .saturating_add(
+                    estimate_messages_for_context(
+                        std::slice::from_ref(excerpt),
+                        policy.replay_thinking,
+                    )
+                    .tokens,
+                )
+        });
+        if whole <= room {
+            keep = unread.start;
+            retained = whole;
+        } else if let Some(tokens) = shortened.filter(|tokens| *tokens <= room) {
+            keep = unread.start;
+            retained = tokens;
+            excerpted_mail = Some(unread.node_id);
+        }
+        if keep == start {
+            start = 0;
+            previous_summary = "";
+        }
+    }
+    // Mail an earlier checkpoint showed as excerpts stays so while kept: the
+    // estimates above counted its excerpts.
+    let excerpted_mail = excerpted_mail.or_else(|| {
+        projection.excerpted_mail.filter(|node| {
+            ids.iter()
+                .position(|id| id == node)
+                .is_some_and(|index| index >= keep)
+        })
+    });
     if keep == start {
         if carry_prior && reason == CompactionReason::Threshold {
             // The newer tail can all remain while an older summary itself
@@ -766,6 +851,7 @@ pub fn plan_compaction<'a>(
     Ok(Some(CompactionPlan {
         source_revision,
         first_kept: ids.get(keep).copied(),
+        excerpted_mail,
         estimated_tokens_before: estimated,
         estimated_retained_tokens: TokenEstimate::new(retained),
         fixed_costs: fixed,
@@ -930,6 +1016,8 @@ pub async fn prepare_checkpoint_with_progress<P: SummaryProvider>(
         source_revision: plan.source_revision,
         first_kept: plan.first_kept,
         summary,
+        controller_notes: String::new(),
+        excerpted_mail: plan.excerpted_mail,
         system_checkpoint: plan.system_checkpoint,
         estimated_tokens_before: plan.estimated_tokens_before,
         summarized_bytes: result.progress.summarized_bytes,

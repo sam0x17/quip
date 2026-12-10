@@ -1,0 +1,649 @@
+//! The launch prompt of a crates.io install, end to end in a pseudo-terminal.
+//! Each case links the test binary into a temporary Cargo root whose tracker
+//! records a crates.io install of the running version, and writes a fresh
+//! cache that offers the next patch release, so the background check never
+//! runs. Every proxy variable names a local listener that records and drops
+//! each request, so **Update now**'s confirmation request fails locally and
+//! nothing reaches the network. A listening socket stands in for the daemon:
+//! the chat enters the alternate screen without an answer.
+
+// The print tests also use `drain`.
+#[allow(dead_code)]
+#[path = "support/pty.rs"]
+mod pty;
+
+use pty::terminal;
+use std::{
+    fs,
+    io::{BufRead, BufReader},
+    net::TcpListener,
+    os::{
+        fd::OwnedFd,
+        unix::{fs::PermissionsExt, net::UnixListener},
+    },
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+const ALTERNATE_SCREEN: &str = "\u{1b}[?1049h";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Longer than the prompt's 300 ms guard against keys typed ahead.
+const SETTLE: Duration = Duration::from_millis(500);
+
+/// The patch release after the running one.
+fn next() -> String {
+    let core = VERSION.split(['-', '+']).next().unwrap();
+    let mut parts: Vec<u64> = core.split('.').map(|part| part.parse().unwrap()).collect();
+    parts[2] += 1;
+    format!("{}.{}.{}", parts[0], parts[1], parts[2])
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+struct Fixture {
+    /// Holds the Cargo root, beside the test binary so a hard link works.
+    root: tempfile::TempDir,
+    /// The state directory, short enough for a socket path.
+    state: tempfile::TempDir,
+    _listener: UnixListener,
+    checked_at: u64,
+    proxy: String,
+    /// The first line of each request the proxy dropped.
+    proxied: Arc<Mutex<Vec<String>>>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = tempfile::Builder::new()
+            .prefix("quip-update-prompt-")
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+            .unwrap();
+        let state = tempfile::Builder::new()
+            .prefix("quip-up-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        fs::set_permissions(state.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let listener = UnixListener::bind(state.path().join("daemon.sock")).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        fs::write(state.path().join("binding.json"), "{}").unwrap();
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = proxy.local_addr().unwrap();
+        let proxied = Arc::new(Mutex::new(Vec::new()));
+        let requests = proxied.clone();
+        std::thread::spawn(move || {
+            for stream in proxy.incoming() {
+                let mut line = String::new();
+                if let Ok(stream) = stream {
+                    let _ = BufReader::new(stream).read_line(&mut line);
+                    requests.lock().unwrap().push(line.trim_end().to_owned());
+                }
+            }
+        });
+        let fixture = Self {
+            root,
+            state,
+            _listener: listener,
+            checked_at: now_ms(),
+            proxy: format!("http://{address}"),
+            proxied,
+        };
+        let bin = fixture.cargo_root().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(fixture.fake_bin()).unwrap();
+        if fs::hard_link(env!("CARGO_BIN_EXE_quip"), bin.join("quip")).is_err() {
+            fs::copy(env!("CARGO_BIN_EXE_quip"), bin.join("quip")).unwrap();
+        }
+        fs::write(
+            fixture.cargo_root().join(".crates2.json"),
+            tracker(VERSION, "sparse+https://index.crates.io/"),
+        )
+        .unwrap();
+        let cache = fixture.state.path().join("release-update");
+        fs::create_dir(&cache).unwrap();
+        fs::write(
+            cache.join("check.json"),
+            serde_json::json!({
+                "version": 1,
+                "checked_at_ms": fixture.checked_at,
+                "attempted_at_ms": fixture.checked_at,
+                "releases": [{ "version": VERSION }, { "version": next() }],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fixture
+    }
+
+    /// Make the cache a day old, so a launch that checks would ask the
+    /// index at once. It still offers the next release.
+    fn make_due(&self) {
+        let path = self.state.path().join("release-update/check.json");
+        let mut cache = self.cache();
+        let old = self.checked_at - 2 * 24 * 60 * 60 * 1000;
+        cache["checked_at_ms"] = old.into();
+        cache["attempted_at_ms"] = old.into();
+        fs::write(path, cache.to_string()).unwrap();
+    }
+
+    fn cargo_root(&self) -> PathBuf {
+        self.root.path().join("cargo")
+    }
+
+    fn fake_bin(&self) -> PathBuf {
+        self.root.path().join("fake-bin")
+    }
+
+    fn cache(&self) -> serde_json::Value {
+        let path = self.state.path().join("release-update/check.json");
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(self.cargo_root().join("bin/quip"));
+        command
+            .current_dir(self.root.path())
+            .env_remove("HOME")
+            .env_remove("CARGO_HOME")
+            .env_remove("QUIP_NO_UPDATE_CHECK")
+            .env_remove("CI")
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", self.fake_bin().display()),
+            )
+            .arg("--state-dir")
+            .arg(self.state.path())
+            .arg("--config-dir")
+            .arg(self.root.path().join("config"));
+        for proxy in [
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ] {
+            command.env(proxy, &self.proxy);
+        }
+        command
+    }
+
+    /// A `cargo` that logs its arguments, then acts.
+    fn fake_cargo(&self, cargo: Cargo) {
+        let log = self.root.path().join("cargo.log");
+        let action = match cargo {
+            Cargo::Fails(status) => format!("exit {status}"),
+            Cargo::Stalls(stall) => format!("exec '{}'", stall.display()),
+            Cargo::Installs(installed) => format!(
+                r#"root=""; previous=""
+for argument in "$@"; do
+  if [ "$previous" = "--root" ]; then root="$argument"; fi
+  previous="$argument"
+done
+mkdir -p "$root/bin"
+cp '{installed}' "$root/bin/.quip-new"
+mv "$root/bin/.quip-new" "$root/bin/quip"
+printf '%s' '{tracker}' > "$root/.crates2.json""#,
+                installed = installed.display(),
+                tracker = tracker(&next(), "sparse+https://index.crates.io/"),
+            ),
+        };
+        let script = format!(
+            "#!/bin/sh\nfor argument in \"$@\"; do printf '%s\\n' \"$argument\"; done >> '{log}'\necho --- >> '{log}'\n{action}\n",
+            log = log.display()
+        );
+        let path = self.fake_bin().join("cargo");
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn proxied(&self) -> Vec<String> {
+        self.proxied.lock().unwrap().clone()
+    }
+
+    /// Each Cargo invocation's arguments.
+    fn cargo_calls(&self) -> Vec<Vec<String>> {
+        let log = fs::read_to_string(self.root.path().join("cargo.log")).unwrap_or_default();
+        log.split_terminator("---\n")
+            .map(|call| call.lines().map(str::to_owned).collect())
+            .collect()
+    }
+}
+
+enum Cargo<'a> {
+    Fails(u8),
+    /// Runs this script, which does not return.
+    Stalls(&'a Path),
+    /// Installs this file and records `next()` in the root's tracker.
+    Installs(&'a Path),
+}
+
+fn tracker(version: &str, source: &str) -> String {
+    serde_json::json!({
+        "installs": {
+            format!("quip-cli {version} ({source})"): {
+                "bins": ["quip"], "profile": "release", "features": [],
+                "all_features": false, "no_default_features": false,
+            }
+        }
+    })
+    .to_string()
+}
+
+/// A terminal client and the controlling side of its pseudo-terminal.
+struct Session {
+    child: Option<Child>,
+    controller: OwnedFd,
+    _terminal: OwnedFd,
+    output: Vec<u8>,
+}
+
+impl Session {
+    fn start(command: Command) -> Self {
+        Self::spawn(command, false)
+    }
+
+    /// With `piped_input`, stdin is empty and not a terminal; stdout and
+    /// stderr still are.
+    fn spawn(mut command: Command, piped_input: bool) -> Self {
+        use rustix::fs::{OFlags, fcntl_setfl};
+        let (controller, terminal) = terminal();
+        let size = rustix::termios::Winsize {
+            ws_row: 30,
+            ws_col: 100,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        rustix::termios::tcsetwinsize(&terminal, size).unwrap();
+        let input = if piped_input {
+            Stdio::null()
+        } else {
+            Stdio::from(terminal.try_clone().unwrap())
+        };
+        command
+            .stdin(input)
+            .stdout(Stdio::from(terminal.try_clone().unwrap()))
+            .stderr(Stdio::from(terminal.try_clone().unwrap()));
+        fcntl_setfl(&controller, OFlags::RDWR | OFlags::NONBLOCK).unwrap();
+        let child = command.spawn().unwrap();
+        Self {
+            child: Some(child),
+            controller,
+            _terminal: terminal,
+            output: Vec::new(),
+        }
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.output).into_owned()
+    }
+
+    fn read(&mut self) -> bool {
+        let mut buffer = [0; 4096];
+        match rustix::io::read(&self.controller, &mut buffer) {
+            Ok(count) if count > 0 => {
+                self.output.extend_from_slice(&buffer[..count]);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn wait_for(&mut self, needle: &str) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !self.text().contains(needle) {
+            assert!(
+                Instant::now() < deadline,
+                "no {needle:?} in the terminal: {:?}",
+                self.text()
+            );
+            if !self.read() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    fn type_keys(&self, keys: &str) {
+        rustix::io::write(&self.controller, keys.as_bytes()).unwrap();
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn prompt_title() -> String {
+    format!("Update available: Quip {VERSION} -> {}", next())
+}
+
+#[test]
+fn not_now_opens_the_chat_and_ignores_keys_typed_before_the_prompt() {
+    let fixture = Fixture::new();
+    let before = fixture.cache();
+    let mut session = Session::start(fixture.command());
+    // A quick second Enter after `quip` must not choose Update now.
+    session.type_keys("\r");
+    session.wait_for(&prompt_title());
+    session.wait_for("Skip this version");
+    std::thread::sleep(SETTLE);
+    session.type_keys("2");
+    session.wait_for(ALTERNATE_SCREEN);
+    assert!(!session.text().contains("Updating Quip"));
+    assert_eq!(fixture.cache(), before);
+    assert!(fixture.cargo_calls().is_empty());
+    assert!(fixture.proxied().is_empty());
+}
+
+#[test]
+fn skip_this_version_is_remembered() {
+    let fixture = Fixture::new();
+    let mut session = Session::start(fixture.command());
+    session.wait_for("Skip this version");
+    std::thread::sleep(SETTLE);
+    session.type_keys("3");
+    session.wait_for(ALTERNATE_SCREEN);
+    drop(session);
+    let cache = fixture.cache();
+    assert_eq!(cache["skipped"], next());
+    assert_eq!(cache["attempted_at_ms"], fixture.checked_at);
+
+    let mut session = Session::start(fixture.command());
+    session.wait_for(ALTERNATE_SCREEN);
+    assert!(!session.text().contains("Update available"));
+    assert!(fixture.proxied().is_empty());
+}
+
+#[test]
+fn opted_out_unbound_and_updated_launches_do_not_ask() {
+    let fixture = Fixture::new();
+    for (name, value) in [("QUIP_NO_UPDATE_CHECK", "1"), ("CI", "true")] {
+        let mut command = fixture.command();
+        command.env(name, value);
+        let mut session = Session::start(command);
+        session.wait_for(ALTERNATE_SCREEN);
+        assert!(!session.text().contains("Update available"), "{name}");
+    }
+    // The process Update now started.
+    let mut command = fixture.command();
+    command.args(["--updated-from", "0.0.1"]);
+    let mut session = Session::start(command);
+    session.wait_for(ALTERNATE_SCREEN);
+    assert!(!session.text().contains("Update available"));
+    drop(session);
+    // A state directory no daemon has bound gets no update files.
+    fs::remove_file(fixture.state.path().join("binding.json")).unwrap();
+    fs::remove_dir_all(fixture.state.path().join("release-update")).unwrap();
+    let mut session = Session::start(fixture.command());
+    session.wait_for(ALTERNATE_SCREEN);
+    drop(session);
+    assert!(!fixture.state.path().join("release-update").exists());
+    assert!(fixture.proxied().is_empty());
+}
+
+/// Print mode never asks or checks, whether `-p` is given in a terminal or
+/// the input is piped. The cache is due, so a launch that checked would ask
+/// the index at once; each client waits for the daemon meanwhile.
+#[test]
+fn print_mode_never_asks_or_checks() {
+    let fixture = Fixture::new();
+    fixture.make_due();
+    let before = fixture.cache();
+    for piped_input in [false, true] {
+        let mut command = fixture.command();
+        command.args(["-p", "hello"]);
+        let mut session = Session::spawn(command, piped_input);
+        std::thread::sleep(Duration::from_secs(1));
+        while session.read() {}
+        let child = session.child.as_mut().unwrap();
+        assert!(child.try_wait().unwrap().is_none(), "{:?}", session.text());
+        assert!(!session.text().contains("Update available"));
+    }
+    assert_eq!(fixture.cache(), before);
+    assert!(fixture.proxied().is_empty());
+}
+
+/// `quip update` on a crates.io install asks the index at once; the hourly
+/// `--automatic` run and a staged binary never do. Without HOME the latter
+/// stop before the Git updater does anything.
+#[test]
+fn quip_update_checks_crates_io_only_when_asked() {
+    let fixture = Fixture::new();
+    let before = fixture.cache();
+    let digest = "0".repeat(64);
+    for arguments in [
+        &["update", "--automatic", "--wait"][..],
+        &[
+            "update",
+            "--from-binary",
+            "/nonexistent/quip",
+            "--sha256",
+            &digest,
+        ],
+    ] {
+        let output = fixture.command().args(arguments).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("HOME is unset"), "{arguments:?}: {stderr}");
+    }
+    assert_eq!(fixture.cache(), before);
+    assert!(fixture.proxied().is_empty());
+    let output = fixture.command().arg("update").output().unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("could not check crates.io for a newer Quip"),
+        "{stderr}"
+    );
+    assert!(fixture.cache()["last_error"].is_string());
+    assert_eq!(fixture.proxied(), ["CONNECT index.crates.io:443 HTTP/1.1"]);
+    assert!(fixture.cargo_calls().is_empty());
+}
+
+#[test]
+fn a_failed_build_changes_nothing_and_enter_opens_the_chat() {
+    let fixture = Fixture::new();
+    fixture.fake_cargo(Cargo::Fails(101));
+    // A build an install killed by SIGHUP left behind.
+    let left = fixture.state.path().join("release-update/build-left");
+    fs::create_dir_all(left.join("target/release")).unwrap();
+    let tracker = fs::read(fixture.cargo_root().join(".crates2.json")).unwrap();
+    let launcher = fs::read(fixture.cargo_root().join("bin/quip")).unwrap();
+    let mut session = Session::start(fixture.command());
+    session.wait_for("Skip this version");
+    std::thread::sleep(SETTLE);
+    session.type_keys("1");
+    session.wait_for(&format!(
+        "Update failed: cargo install exited with status 101. Quip {VERSION} is unchanged."
+    ));
+    session.wait_for("Press Enter to open the chat");
+    std::thread::sleep(SETTLE);
+    session.type_keys("\r");
+    session.wait_for(ALTERNATE_SCREEN);
+    drop(session);
+
+    let calls = fixture.cargo_calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    let build = PathBuf::from(&calls[0][3]);
+    assert_eq!(
+        calls[0],
+        [
+            "install".to_owned(),
+            "--locked".into(),
+            "--root".into(),
+            build.display().to_string(),
+            "--target-dir".into(),
+            build.with_file_name("target").display().to_string(),
+            "--profile".into(),
+            "release".into(),
+            format!("quip-cli@{}", next()),
+        ]
+    );
+    assert!(build.starts_with(fixture.state.path().canonicalize().unwrap()));
+    assert!(!build.parent().unwrap().exists(), "the build is removed");
+    assert!(!left.exists(), "the build left behind is removed");
+    assert_eq!(
+        fs::read(fixture.cargo_root().join(".crates2.json")).unwrap(),
+        tracker
+    );
+    assert_eq!(
+        fs::read(fixture.cargo_root().join("bin/quip")).unwrap(),
+        launcher
+    );
+    let cache = fixture.cache();
+    assert_eq!(cache["attempted_at_ms"], fixture.checked_at);
+    assert!(cache.get("skipped").is_none());
+    // Update now asked the index once whether the release was still out.
+    assert_eq!(fixture.proxied(), ["CONNECT index.crates.io:443 HTTP/1.1"]);
+}
+
+/// Ctrl-C, sent to Quip and Cargo together as a terminal sends it, cancels
+/// the update while Cargo builds and while the new binary is checked, and
+/// changes nothing.
+#[test]
+fn ctrl_c_during_the_build_or_the_check_cancels_the_update() {
+    use rustix::process::{Pid, Signal, kill_process_group};
+    use std::os::unix::process::CommandExt;
+    let fixture = Fixture::new();
+    let stalled = fixture.root.path().join("stalled");
+    let stall = fixture.root.path().join("stall");
+    fs::write(
+        &stall,
+        format!("#!/bin/sh\ntouch '{}'\nexec sleep 30\n", stalled.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&stall, fs::Permissions::from_mode(0o755)).unwrap();
+    let tracker = fs::read(fixture.cargo_root().join(".crates2.json")).unwrap();
+    let launcher = fs::read(fixture.cargo_root().join("bin/quip")).unwrap();
+    // The build stalls; then the build installs a binary whose --version
+    // stalls.
+    for cargo in [Cargo::Stalls(&stall), Cargo::Installs(&stall)] {
+        fixture.fake_cargo(cargo);
+        let mut command = fixture.command();
+        command.process_group(0);
+        let mut session = Session::start(command);
+        session.wait_for("Skip this version");
+        std::thread::sleep(SETTLE);
+        session.type_keys("1");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !stalled.exists() {
+            assert!(Instant::now() < deadline, "{:?}", session.text());
+            session.read();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        fs::remove_file(&stalled).unwrap();
+        let mut child = session.child.take().unwrap();
+        let group = Pid::from_raw(child.id() as i32).unwrap();
+        kill_process_group(group, Signal::INT).unwrap();
+        session.wait_for(&format!("Update cancelled. Quip {VERSION} is unchanged."));
+        assert_eq!(child.wait().unwrap().code(), Some(130));
+        assert!(!session.text().contains("Update failed"));
+    }
+    assert_eq!(fixture.cargo_calls().len(), 2);
+    assert_eq!(
+        fs::read(fixture.cargo_root().join(".crates2.json")).unwrap(),
+        tracker
+    );
+    assert_eq!(
+        fs::read(fixture.cargo_root().join("bin/quip")).unwrap(),
+        launcher
+    );
+    let builds = fs::read_dir(fixture.state.path().join("release-update"))
+        .unwrap()
+        .filter(|entry| {
+            let name = entry.as_ref().unwrap().file_name();
+            name.to_string_lossy().starts_with("build-")
+        })
+        .count();
+    assert_eq!(builds, 0, "the builds are removed");
+}
+
+#[test]
+fn update_now_builds_installs_and_continues_on_the_new_binary() {
+    let fixture = Fixture::new();
+    // The "new release": it answers --version as the next release and
+    // otherwise records its arguments and runs the real client with them.
+    let installed = fixture.root.path().join("next-quip");
+    let started = fixture.root.path().join("started-with");
+    fs::write(
+        &installed,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'quip {next}'; exit 0; fi\nprintf '%s\\n' \"$@\" > '{started}'\nexec '{real}' \"$@\"\n",
+            next = next(),
+            started = started.display(),
+            real = env!("CARGO_BIN_EXE_quip"),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&installed, fs::Permissions::from_mode(0o755)).unwrap();
+    fixture.fake_cargo(Cargo::Installs(&installed));
+    let mut session = Session::start(fixture.command());
+    session.wait_for("Skip this version");
+    std::thread::sleep(SETTLE);
+    session.type_keys("1");
+    session.wait_for(&format!("Updating Quip {VERSION} -> {}", next()));
+    session.wait_for(&format!(
+        "Quip {} is installed. Restart your Quip daemon to use it.",
+        next()
+    ));
+    session.wait_for(ALTERNATE_SCREEN);
+    drop(session);
+
+    let calls = fixture.cargo_calls();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    let target = &calls[0][5];
+    let root = fixture.cargo_root().canonicalize().unwrap();
+    // The second pass installs the same build over the launcher, offline.
+    let mut install = calls[0].clone();
+    install[3] = root.display().to_string();
+    install.insert(2, "--offline".into());
+    assert_eq!(calls[1], install);
+    assert_eq!(calls[1].last().unwrap(), &format!("quip-cli@{}", next()));
+    // The new release runs with the original arguments after the marker
+    // that keeps it from asking.
+    let state = fixture.state.path().display().to_string();
+    let config = fixture.root.path().join("config").display().to_string();
+    assert_eq!(
+        fs::read_to_string(&started)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        [
+            "--updated-from",
+            VERSION,
+            "--state-dir",
+            &state,
+            "--config-dir",
+            &config
+        ]
+    );
+    let tracker: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join(".crates2.json")).unwrap()).unwrap();
+    assert!(
+        tracker["installs"]
+            .as_object()
+            .unwrap()
+            .contains_key(&format!(
+                "quip-cli {} (sparse+https://index.crates.io/)",
+                next()
+            ))
+    );
+    assert_eq!(
+        fs::read(root.join("bin/quip")).unwrap(),
+        fs::read(&installed).unwrap()
+    );
+    assert!(!Path::new(target).exists(), "the build is removed");
+    assert_eq!(fixture.proxied(), ["CONNECT index.crates.io:443 HTTP/1.1"]);
+}

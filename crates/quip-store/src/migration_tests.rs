@@ -47,6 +47,7 @@ fn migration_backs_up_committed_wal_records_before_applying_each_step() {
     let mut migrated = Store {
         connection: migrated,
         path: Some(path.clone()),
+        limits: Default::default(),
     };
     assert_eq!(migrated.execute(&request, 99).unwrap(), receipt);
 
@@ -62,6 +63,7 @@ fn migration_backs_up_committed_wal_records_before_applying_each_step() {
     let backup = Store {
         connection: backup,
         path: Some(saved[0].clone()),
+        limits: Default::default(),
     };
     assert_eq!(backup.get_session(id).unwrap().name, "WAL receipt");
     assert_eq!(backup.replay_command(&request).unwrap(), Some(receipt));
@@ -102,6 +104,7 @@ fn failed_upgrade_rolls_back_every_schema_step_and_keeps_the_backup() {
     let backup = Store {
         connection: schema::read_only(&saved[0]).unwrap(),
         path: Some(saved[0].clone()),
+        limits: Default::default(),
     };
     assert_eq!(backup.get_session(id).unwrap().name, "WAL receipt");
     drop(backup);
@@ -160,6 +163,7 @@ fn goal_schema_upgrade_retains_existing_pi_records_and_receipts() {
     let mut original = Store {
         connection,
         path: Some(path.clone()),
+        limits: Default::default(),
     };
     let (session, request) = create_session();
     let receipt = original.execute(&request, 1).unwrap();
@@ -229,6 +233,7 @@ fn goal_schema_upgrade_retains_existing_pi_records_and_receipts() {
     let backup = Store {
         connection: backup,
         path: None,
+        limits: Default::default(),
     };
     assert_eq!(backup.last_event_sequence().unwrap(), cursor);
     assert_eq!(
@@ -285,6 +290,7 @@ fn open_v1(path: &Path) -> Store {
     Store {
         connection,
         path: Some(path.to_owned()),
+        limits: Default::default(),
     }
 }
 

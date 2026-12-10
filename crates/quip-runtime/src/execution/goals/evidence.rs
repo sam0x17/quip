@@ -130,10 +130,19 @@ pub(super) fn settle(
     }
     if let Some(wait) = tx.agent_wait(run.session_id)? {
         let reason = match wait {
-            AgentWait::Child { agent_id } => WaitReason::Child { session: agent_id },
-            AgentWait::Answer { correlation_id } => WaitReason::AgentAnswer { correlation_id },
+            AgentWait::Child { agent_id, .. } => WaitReason::Child { session: agent_id },
+            AgentWait::Answer { correlation_id, .. } => WaitReason::AgentAnswer { correlation_id },
         };
         return Ok((progress, AttemptDirective::Wait(reason), None));
+    }
+    // A command the attempt left running in the background decides what the
+    // attempt did, so the goal waits for its exit, which arrives as mail.
+    if let Some(job) = tx.running_job(run.session_id)? {
+        return Ok((
+            progress,
+            AttemptDirective::Wait(WaitReason::Job { job }),
+            None,
+        ));
     }
     if run.state == RunState::Interrupted && !engine_available {
         return Ok((

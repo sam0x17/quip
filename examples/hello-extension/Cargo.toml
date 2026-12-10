@@ -6,7 +6,8 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-publish.workspace = true
+# An example for extension authors, not a dependency of any published crate.
+publish = false
 description = "Example native Quip extension built with the SDK-only quip-tools feature"
 readme = "README.md"
 include = ["src/**", "tests/**", "Cargo.toml", "README.md", "LICENSE"]

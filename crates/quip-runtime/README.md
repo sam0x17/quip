@@ -1,5 +1,9 @@
 # quip-runtime
 
+> Part of [Quip](https://github.com/sam0x17/quip), a local coding agent. To install Quip, run
+> `cargo install --locked quip-cli`. This crate serves Quip's own crates, and
+> its API may change in any 0.x release.
+
 Daemon and local client transport for Quip.
 
 `serve` exposes the persistent journal without enabling inference.
@@ -99,4 +103,3 @@ read the file on a blocking thread.
 Part of the [Quip workspace](https://github.com/sam0x17/quip). See the
 [development guide](https://github.com/sam0x17/quip/blob/main/docs/development.md)
 and [progress record](https://github.com/sam0x17/quip/blob/main/docs/progress.md).
-Publication is disabled.

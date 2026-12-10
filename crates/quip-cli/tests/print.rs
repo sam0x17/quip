@@ -167,6 +167,7 @@ impl Fixture {
             reason: None,
             pause_requested: false,
             pause_reason: None,
+            final_response: None,
             model_retry: None,
         };
         (stream, run, request)
@@ -1176,6 +1177,9 @@ mod ephemeral;
 
 #[path = "print/model_flags.rs"]
 mod model_flags;
+
+#[path = "support/pty.rs"]
+mod pty;
 
 #[path = "print/list_models.rs"]
 mod list_models;

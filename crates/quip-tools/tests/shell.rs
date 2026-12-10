@@ -190,7 +190,8 @@ async fn capture_limit_stops_a_flooding_command_and_retains_its_prefix() {
     assert!(result.is_error);
     assert_eq!(result.structured_content["output_limit"], true);
     assert_eq!(result.structured_content["output_complete"], false);
-    assert_eq!(result.structured_content["outcome_unknown"], true);
+    // Quip stopped the whole group itself, so the outcome is known.
+    assert_eq!(result.structured_content["outcome_unknown"], false);
     assert_eq!(
         fixture
             .artifacts
@@ -214,9 +215,84 @@ async fn timeout_kills_descendants_even_after_leader_exit() {
     assert!(result.is_error);
     assert_eq!(result.structured_content["timed_out"], true);
     assert_eq!(result.structured_content["shell_exited_before_stop"], true);
-    assert_eq!(result.structured_content["outcome_unknown"], true);
-    assert!(text(&result).contains("timed out after 1 seconds"));
+    assert_eq!(result.structured_content["outcome_unknown"], false);
+    assert!(text(&result).contains(
+        "Command timed out after 1 seconds and its process group was stopped. Changes made before the stop remain, and a process that left the group may still be running; check both before re-running."
+    ));
     release_after_cleanup(&fixture).await;
+}
+
+#[tokio::test]
+async fn output_limit_with_verified_cleanup_is_known() {
+    let mut fixture = Fixture::new();
+    fixture.context.limits.max_inline_bytes = 128;
+    fixture.context.limits.max_artifact_bytes = 1024;
+    // A background descendant floods the pipe and outlives the leader's wait
+    // only if the group stop misses it.
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        fixture.call(
+            "bash",
+            json!({"command":"/bin/sh -c 'printf \"%s\\n\" \"$$\" > child.pid; while :; do printf abcdefgh01234567; done' & wait"}),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(result.is_error);
+    assert_eq!(result.structured_content["output_limit"], true);
+    assert_eq!(result.structured_content["cleanup_failed"], false);
+    assert_eq!(result.structured_content["outcome_unknown"], false);
+    assert!(
+        text(&result)
+            .contains("Command reached its output capture limit and its process group was stopped")
+    );
+    let process = fixture.observer.processes.lock().unwrap()[0].clone();
+    assert_reaped(process.pid);
+    let child = fs::read_to_string(fixture.root.path().join("child.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while descendant_can_run(child, process.process_group.unwrap()) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the flooding descendant must be stopped");
+}
+
+/// A timed-out command is a known failure only once its pipes close. A
+/// process that left the group but still holds them may keep acting, so the
+/// outcome stays unknown.
+#[tokio::test]
+async fn timeout_with_an_escaped_pipe_holder_stays_unknown() {
+    let fixture = Fixture::new();
+    let result = fixture
+        .call(
+            "bash",
+            json!({"command":"perl -e 'open(my $f, \">\", \"escaped.pid\") or die; print $f $$; close($f); setpgrp(0, 0); sleep 3' & while [ ! -s escaped.pid ]; do sleep 0.01; done; sleep 30", "timeout":1.0}),
+        )
+        .await
+        .unwrap();
+    let escaped: i32 = fs::read_to_string(fixture.root.path().join("escaped.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // The escaped process is outside the stopped group; end it here.
+    let _ = std::process::Command::new("kill")
+        .args(["-KILL", &escaped.to_string()])
+        .status();
+    assert!(result.is_error);
+    assert_eq!(result.structured_content["timed_out"], true);
+    assert_eq!(result.structured_content["cleanup_failed"], false);
+    assert_eq!(result.structured_content["output_complete"], false);
+    assert_eq!(result.structured_content["outcome_unknown"], true);
+    assert!(text(&result).contains(
+        "Command timed out after 1 seconds; partial external effects may require reconciliation."
+    ));
 }
 
 async fn release_after_cleanup(fixture: &Fixture) {
@@ -870,4 +946,329 @@ async fn guarded_background_cleanup_and_bind_failure_preserve_ownership() {
         .unwrap();
     assert_eq!(result.structured_content["binding_failed"], true);
     assert!(!fixture.root.path().join("ungated").exists());
+}
+
+/// Wants every call back once it may detach, and keeps or gives back what
+/// it is offered.
+struct TestJobs {
+    after: Duration,
+    refuse: bool,
+    offered: std::sync::atomic::AtomicUsize,
+    adopted: std::sync::Mutex<Vec<quip_tools::BackgroundJob>>,
+}
+
+impl TestJobs {
+    fn new(after: Duration, refuse: bool) -> Arc<Self> {
+        Arc::new(Self {
+            after,
+            refuse,
+            offered: Default::default(),
+            adopted: Default::default(),
+        })
+    }
+
+    fn take(&self) -> quip_tools::BackgroundJob {
+        self.adopted.lock().unwrap().pop().expect("an adopted job")
+    }
+}
+
+impl quip_tools::JobHost for TestJobs {
+    fn detach_after(&self) -> Duration {
+        self.after
+    }
+
+    fn wanted(&self) -> quip_tools::JobFuture<'_, ()> {
+        Box::pin(async {})
+    }
+
+    fn adopt(
+        &self,
+        job: quip_tools::BackgroundJob,
+    ) -> quip_tools::JobFuture<'_, Result<String, quip_tools::BackgroundJob>> {
+        Box::pin(async move {
+            self.offered.fetch_add(1, Ordering::SeqCst);
+            if self.refuse {
+                return Err(job);
+            }
+            self.adopted.lock().unwrap().push(job);
+            Ok("job-1".into())
+        })
+    }
+}
+
+/// A spooled job's output goes to a file through a spooler. A job watched
+/// to its end reports its exit code and the end of all it wrote, standard
+/// error included; a released one keeps writing with no owner.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spooled_job_reports_its_end_and_keeps_writing_when_released() {
+    use quip_tools::process::{Liveness, kill_group, liveness};
+    let mut fixture = Fixture::new();
+    // Late enough that the first output comes before the spool.
+    let jobs = TestJobs::new(Duration::from_millis(400), false);
+    fixture.context.jobs = Some(jobs.clone());
+    let gate = fifo(&fixture);
+    let command = format!(
+        "printf 'started\\n'; read line < '{}'; printf 'oops\\n' >&2; printf 'done\\n'; exit 3",
+        gate.display()
+    );
+    let result = fixture
+        .call("bash", json!({"command": command}))
+        .await
+        .unwrap();
+    assert_eq!(result.structured_content["output_so_far"], "started\n");
+    let path = fixture.root.path().join("watched.out");
+    let job = jobs
+        .take()
+        .spool(&path)
+        .map_err(|(_, error)| error)
+        .unwrap();
+    assert_eq!(job.spool_path(), path);
+    let pid = job.identity().pid;
+    let end = tokio::spawn(job.finish(Cancellation::new(), Cancellation::new()));
+    tokio::task::spawn_blocking(move || fs::write(gate, "go\n"))
+        .await
+        .unwrap()
+        .unwrap();
+    let end = tokio::time::timeout(Duration::from_secs(10), end)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(end.exit_code, Some(3));
+    assert!(!end.timed_out && !end.killed);
+    assert_eq!(end.tail, "started\noops\ndone\n");
+    assert_eq!(end.output, None);
+    assert!(end.notes.is_empty(), "{:?}", end.notes);
+    assert_reaped(pid);
+    // A spool exists once; the watcher of the job removes it.
+    let again = fixture
+        .call("bash", json!({"command": "sleep 1"}))
+        .await
+        .unwrap();
+    assert_eq!(again.structured_content["status"], "detached");
+    let (job, error) = jobs.take().spool(&path).err().unwrap();
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(&path).unwrap(), b"started\noops\ndone\n");
+    let end = job
+        .finish(Cancellation::new(), Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(end.exit_code, Some(0));
+
+    let command = "while :; do echo tick; sleep 0.02; done";
+    fixture
+        .call("bash", json!({"command": command}))
+        .await
+        .unwrap();
+    let path = fixture.root.path().join("released.out");
+    let job = jobs
+        .take()
+        .spool(&path)
+        .map_err(|(_, error)| error)
+        .unwrap();
+    let identity = job.identity().clone();
+    let release = Cancellation::new();
+    let watched = tokio::spawn(job.finish(Cancellation::new(), release.clone()));
+    release.cancel();
+    assert_eq!(watched.await.unwrap(), None);
+    let spool = quip_tools::Spool::open(&path).unwrap();
+    let before = spool.len().unwrap();
+    // Each pass of the loop sleeps 20 ms, which a busy host, or one that
+    // runs the test at background priority, stretches to 100 ms or more.
+    // Wait for the output rather than for a set time.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while spool.len().unwrap() <= before + 20 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the released job keeps writing to its spool");
+    assert_eq!(liveness(&identity), Liveness::Running);
+    assert!(!spool.complete().unwrap());
+    assert!(kill_group(&identity).unwrap());
+    let pid = rustix::process::Pid::from_raw(identity.pid as i32).unwrap();
+    rustix::process::waitid(
+        rustix::process::WaitId::Pid(pid),
+        rustix::process::WaitIdOptions::EXITED,
+    )
+    .unwrap();
+    // The spooler, which the group's stop spares, ends with the output.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !spool.complete().unwrap() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// The spooler keeps at most its limit and reads its input to the end, so
+/// the command that writes never meets a closed pipe.
+#[test]
+fn the_spooler_keeps_its_limit_and_reads_to_the_end() {
+    use std::io::Write;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("job.out");
+    let spool = fs::File::create(&path).unwrap();
+    let mut spooler = std::process::Command::new(env!("CARGO_BIN_EXE_quip-tools-exec-helper"))
+        .args([quip_tools::JOB_SPOOL_COMMAND, "10"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(spool)
+        .spawn()
+        .unwrap();
+    let mut input = spooler.stdin.take().unwrap();
+    for _ in 0..64 {
+        input.write_all(&[b'x'; 1024]).unwrap();
+    }
+    drop(input);
+    assert!(spooler.wait().unwrap().success());
+    assert_eq!(fs::read(&path).unwrap(), b"xxxxxxxxxx");
+}
+
+fn fifo(fixture: &Fixture) -> std::path::PathBuf {
+    let path = fixture.root.path().join("gate");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    path
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_call_detaches_and_its_job_reports_the_exit() {
+    let mut fixture = Fixture::new();
+    let jobs = TestJobs::new(Duration::from_millis(100), false);
+    fixture.context.jobs = Some(jobs.clone());
+    let gate = fifo(&fixture);
+    let command = format!(
+        "printf 'started\\n'; read line < '{}'; printf 'done\\n'; exit 3",
+        gate.display()
+    );
+    let result = fixture
+        .call("bash", json!({"command": command}))
+        .await
+        .unwrap();
+    assert!(!result.is_error, "{}", text(&result));
+    let details = &result.structured_content;
+    assert_eq!(details["status"], "detached");
+    assert_eq!(details["job"], "job-1");
+    assert_eq!(details["outcome_unknown"], false);
+    assert_eq!(details["output_so_far"], "started\n");
+    assert_eq!(details["note"], quip_types::JOB_DETACHED_NOTE);
+    let pid = details["pid"].as_u64().unwrap() as u32;
+    assert!(text(&result).contains("\"status\": \"detached\""));
+
+    let job = jobs.take();
+    assert_eq!(job.identity().pid, pid);
+    assert_eq!(job.command(), command);
+    assert!(job.remaining() <= job.timeout());
+    let end = tokio::spawn(job.finish(Cancellation::new(), Cancellation::new()));
+    tokio::task::spawn_blocking(move || fs::write(gate, "go\n"))
+        .await
+        .unwrap()
+        .unwrap();
+    let end = tokio::time::timeout(Duration::from_secs(10), end)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(end.exit_code, Some(3));
+    assert!(!end.timed_out && !end.killed);
+    assert_eq!(end.tail, "started\ndone\n");
+    assert_eq!(end.output, None);
+    assert!(end.notes.is_empty(), "{:?}", end.notes);
+    assert_reaped(pid);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_detach_finishes_in_the_foreground() {
+    let mut fixture = Fixture::new();
+    let jobs = TestJobs::new(Duration::from_millis(50), true);
+    fixture.context.jobs = Some(jobs.clone());
+    let result = fixture
+        .call("bash", json!({"command": "sleep 0.4; printf 'hi\\n'"}))
+        .await
+        .unwrap();
+    assert_eq!(jobs.offered.load(Ordering::SeqCst), 1, "offered only once");
+    assert_eq!(result.structured_content["exit_code"], 0);
+    assert_eq!(result.structured_content["outcome_unknown"], false);
+    assert_eq!(text(&result), "hi\n");
+
+    // The user's own shell never detaches.
+    let user = fixture
+        .tools
+        .user_shell("sleep 0.3".into(), &fixture.context, Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(user.structured_content["exit_code"], 0);
+    assert_eq!(jobs.offered.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_keeps_its_timeout_and_can_be_killed_or_released() {
+    let mut fixture = Fixture::new();
+    let jobs = TestJobs::new(Duration::from_millis(50), false);
+    fixture.context.jobs = Some(jobs.clone());
+
+    // The call's timeout still stops the job: a known end.
+    let result = fixture
+        .call(
+            "bash",
+            json!({"command": "printf 'x%.0s' $(seq 1 3000); sleep 30", "timeout": 1}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.structured_content["status"], "detached");
+    let end = jobs
+        .take()
+        .finish(Cancellation::new(), Cancellation::new())
+        .await
+        .unwrap();
+    assert!(end.timed_out && !end.killed);
+    assert_eq!(end.exit_code, Some(128 + 9));
+    assert_eq!(end.tail.len(), 2048);
+    let full = fixture.artifacts.bytes(end.output.as_ref().unwrap());
+    assert_eq!(full.len(), 3000);
+
+    // Killing it stops its whole process group.
+    fixture
+        .call("bash", json!({"command": "sleep 30 & sleep 30"}))
+        .await
+        .unwrap();
+    let job = jobs.take();
+    let identity = job.identity().clone();
+    let kill = Cancellation::new();
+    let end = tokio::spawn(job.finish(kill.clone(), Cancellation::new()));
+    kill.cancel();
+    let end = end.await.unwrap().unwrap();
+    assert!(end.killed && !end.timed_out);
+    assert_eq!(
+        quip_tools::process::liveness(&identity),
+        quip_tools::process::Liveness::Exited
+    );
+    assert_reaped(identity.pid);
+
+    // A released job keeps running without an owner.
+    fixture
+        .call("bash", json!({"command": "exec sleep 30"}))
+        .await
+        .unwrap();
+    let job = jobs.take();
+    let identity = job.identity().clone();
+    let release = Cancellation::new();
+    let watched = tokio::spawn(job.finish(Cancellation::new(), release.clone()));
+    release.cancel();
+    assert_eq!(watched.await.unwrap(), None);
+    assert_eq!(
+        quip_tools::process::liveness(&identity),
+        quip_tools::process::Liveness::Running
+    );
+    assert!(quip_tools::process::kill_group(&identity).unwrap());
+    let pid = rustix::process::Pid::from_raw(identity.pid as i32).unwrap();
+    rustix::process::waitid(
+        rustix::process::WaitId::Pid(pid),
+        rustix::process::WaitIdOptions::EXITED,
+    )
+    .unwrap();
 }

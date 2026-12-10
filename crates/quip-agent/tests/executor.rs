@@ -9,7 +9,7 @@ use quip_agent::{
     },
 };
 use quip_models::{EndpointConfig, OpenAiProvider, ProviderProfile, StreamLimits};
-use quip_store::{BlobStore, CommandExecution, Store};
+use quip_store::{BlobStore, CommandExecution, InputBoundary, Store};
 use quip_tools::{
     Cancellation, NativeTools, ObserverFuture, ProcessObserver, ToolContext, ToolLimits,
 };
@@ -59,6 +59,8 @@ struct MemoryJournal {
     pause_before_start: AtomicBool,
     pause_before_completion: AtomicBool,
     expected_custom_prompt_before_tool: Mutex<Option<String>>,
+    /// Cancelled once the next tool start commits, before the tool is dispatched.
+    cancel_after_start: Mutex<Option<Cancellation>>,
     /// Runs once on the store just before the next retry schedule commits.
     before_retry_schedule: Mutex<Option<StoreHook>>,
 }
@@ -69,17 +71,19 @@ impl Journal for MemoryJournal {
     fn advance_input(
         &self,
         lease: RunLease,
-        final_response: bool,
+        boundary: InputBoundary,
     ) -> JournalFuture<'_, quip_store::InputAdvance> {
         Box::pin(async move {
             let mut store = self.store.lock().unwrap();
-            if final_response && self.pause_before_completion.swap(false, Ordering::SeqCst) {
+            if matches!(boundary, InputBoundary::Final)
+                && self.pause_before_completion.swap(false, Ordering::SeqCst)
+            {
                 store.execute(
                     &CommandRequest::new(Command::RequestRunPause { lease }),
                     1_000,
                 )?;
             }
-            store.advance_input(lease, final_response, 1_000)
+            store.advance_input_at(lease, boundary, 1_000)
         })
     }
 
@@ -172,6 +176,11 @@ impl Journal for MemoryJournal {
                 )?;
             }
             let applied = store.execute_with_disposition(&request, 1_000)?;
+            if matches!(request.command, Command::StartTool { .. })
+                && let Some(cancellation) = self.cancel_after_start.lock().unwrap().take()
+            {
+                cancellation.cancel();
+            }
             if replay {
                 // Simulate an already committed start whose original receipt
                 // did not reach this executor. It grants no new launch authority.
@@ -222,6 +231,18 @@ impl Journal for MemoryJournal {
         limit: u32,
     ) -> JournalFuture<'_, (MailboxCursor, Vec<AgentInboxItem>)> {
         Box::pin(async move { self.store.lock().unwrap().pending_agent_context(id, limit) })
+    }
+
+    fn mail_envelope(
+        &self,
+        id: SessionId,
+        items: Vec<AgentInboxItem>,
+    ) -> JournalFuture<'_, Option<MailEnvelope>> {
+        Box::pin(async move { self.store.lock().unwrap().mail_envelope(id, &items, 1_000) })
+    }
+
+    fn controller_notes(&self, id: SessionId) -> JournalFuture<'_, Option<String>> {
+        Box::pin(async move { self.store.lock().unwrap().checkpoint_notes(id) })
     }
 }
 
@@ -427,6 +448,7 @@ impl Fixture {
             pause_before_start: AtomicBool::new(false),
             pause_before_completion: AtomicBool::new(false),
             expected_custom_prompt_before_tool: Mutex::new(None),
+            cancel_after_start: Mutex::new(None),
             before_retry_schedule: Mutex::new(None),
         });
         let executor = Executor {
@@ -452,6 +474,7 @@ impl Fixture {
                 limits: ToolLimits::default(),
                 artifacts: Arc::new(StoredArtifacts(blobs)),
                 process_observer: Arc::new(NoProcesses),
+                jobs: None,
             },
             policy: CompactionPolicy::mac_qwen(),
             request_options: RequestOptions::default(),

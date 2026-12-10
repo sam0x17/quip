@@ -9,7 +9,7 @@ use std::{collections::VecDeque, future::Future, pin::Pin};
 /// Records each backoff. Without `release` a sleep returns at once; with it a
 /// sleep waits until the test releases it.
 #[derive(Default)]
-struct TestClock {
+pub(super) struct TestClock {
     delays: Mutex<Vec<u64>>,
     entered: Notify,
     release: Option<Notify>,
@@ -43,12 +43,12 @@ impl RetryClock for TestClock {
     }
 }
 
-fn enable_retry(fixture: &mut Fixture, clock: Arc<TestClock>) {
+pub(super) fn enable_retry(fixture: &mut Fixture, clock: Arc<TestClock>) {
     fixture.executor.retry_policy = Some(Arc::new(|| RetryPolicy::QWEN_PI));
     fixture.executor.retry_clock = Some(clock);
 }
 
-fn unavailable() -> Reply {
+pub(super) fn unavailable() -> Reply {
     Reply {
         bytes: br#"{"error":{"message":"Try again shortly.","type":"server_error"}}"#.to_vec(),
         hold_open: false,
@@ -1067,4 +1067,216 @@ async fn only_model_failures_carry_a_failure_record() {
     assert_eq!(failures(&fixture), [None]);
     assert_eq!(fixture.saved_run().model_retry, None);
     assert_eq!(server.finish().await.len(), 1);
+}
+
+/// How many times `text` occurs in the messages of `request`.
+fn occurrences(request: &Value, text: &str) -> usize {
+    request["messages"].to_string().matches(text).count()
+}
+
+fn mail_nodes(fixture: &Fixture) -> usize {
+    fixture
+        .history()
+        .iter()
+        .filter(|node| matches!(node.payload, NodePayload::AgentMail { .. }))
+        .count()
+}
+
+/// Mail staged after admission is a journal node before the request is
+/// sent, so a request that fails transiently keeps it: the retried request
+/// carries it once more from the journal, and the mailbox is not read twice.
+#[tokio::test]
+async fn mail_staged_into_a_failed_request_reaches_its_retry_once() {
+    const QUESTION: &str = "Which fixture file holds the value?";
+    let server = FakeServer::start(vec![unavailable(), answer("The value is in a.txt.")]).await;
+    let mut fixture = Fixture::with_storage(server.endpoint.clone(), true, true);
+    let clock = Arc::new(TestClock::default());
+    enable_retry(&mut fixture, clock.clone());
+    let (root, child) = (
+        fixture.run.session_id,
+        super::mail_execution::child_of(&fixture),
+    );
+    super::mail_execution::send_mail(
+        &mut fixture.journal.store.lock().unwrap(),
+        &fixture.executor.blobs,
+        (child, root),
+        MailKind::Question,
+        QUESTION,
+    );
+    assert_eq!(
+        run(&fixture, Cancellation::new()).await,
+        TurnOutcome::Completed
+    );
+    assert_eq!(clock.delays(), [2_000]);
+    assert_eq!(mail_nodes(&fixture), 1);
+    assert_eq!(answers(&fixture, "The value is in a.txt."), 1);
+    let cursor = fixture
+        .journal
+        .store
+        .lock()
+        .unwrap()
+        .mailbox_cursor(root)
+        .unwrap();
+    assert_eq!(
+        (cursor.accepted, cursor.consumed, cursor.read),
+        (1, 1, 1),
+        "the answered retry reads what the failed request staged"
+    );
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert_eq!(occurrences(request, QUESTION), 1);
+    }
+    assert_eq!(requests[0], requests[1], "the retry repeats the request");
+}
+
+/// A run that its unread mail continues at its final response stages that
+/// mail once. A transient failure of the continued request is retried with
+/// the staged mail instead of blocking for want of new mail.
+#[tokio::test]
+async fn mail_that_continues_a_run_survives_a_retry_of_its_request() {
+    const REPORT: &str = "The report is ready.";
+    const NOTE: &str = "Note: the fixture moved to the archive.";
+    const NOTED: &str = "Noted the move; the report stands.";
+    let server = FakeServer::start(vec![answer(REPORT), unavailable(), answer(NOTED)]).await;
+    let mut fixture = Fixture::with_storage(server.endpoint.clone(), true, true);
+    let clock = Arc::new(TestClock::default());
+    enable_retry(&mut fixture, clock.clone());
+    let (root, child) = (
+        fixture.run.session_id,
+        super::mail_execution::child_of(&fixture),
+    );
+    // A pause that commits with the final response leaves the run there.
+    fixture
+        .journal
+        .pause_before_completion
+        .store(true, Ordering::SeqCst);
+    assert!(matches!(
+        run(&fixture, Cancellation::new()).await,
+        TurnOutcome::Paused { .. }
+    ));
+    let resume = {
+        let mut store = fixture.journal.store.lock().unwrap();
+        super::mail_execution::send_mail(
+            &mut store,
+            &fixture.executor.blobs,
+            (child, root),
+            MailKind::Update,
+            NOTE,
+        );
+        let current = store.get_run(fixture.run.id).unwrap();
+        let CommandResult::Run(run) = store
+            .execute(
+                &CommandRequest::new(Command::ResumeRun {
+                    run_id: current.id,
+                    expected_epoch: current.epoch,
+                }),
+                1_004,
+            )
+            .unwrap()
+            .result
+        else {
+            panic!("resume omitted the run")
+        };
+        run.lease()
+    };
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        fixture.executor.execute(resume, Cancellation::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(outcome, TurnOutcome::Completed);
+    assert_eq!(clock.delays(), [2_000]);
+    assert_eq!(mail_nodes(&fixture), 1);
+    assert_eq!(answers(&fixture, REPORT), 1);
+    assert_eq!(answers(&fixture, NOTED), 1);
+    let run = fixture.saved_run();
+    assert_eq!(run.state, RunState::Completed);
+    assert_eq!(run.model_retry, None);
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 3);
+    for request in &requests[1..] {
+        assert_eq!(occurrences(request, NOTE), 1);
+    }
+    assert_eq!(requests[1], requests[2]);
+}
+
+/// A boundary pause during a backoff ends the wait: the run pauses at its
+/// boundary with no retried request. A boundary pause the journal recorded
+/// before the stop token fired refuses the retried request the same way.
+#[tokio::test]
+async fn a_boundary_pause_during_the_backoff_sends_no_retry() {
+    use quip_agent::executor::RunOptions;
+    for journaled in [false, true] {
+        let server = FakeServer::start(vec![unavailable()]).await;
+        let mut fixture = Fixture::new(server.endpoint.clone());
+        let clock = TestClock::held();
+        enable_retry(&mut fixture, clock.clone());
+        let cancellation = Cancellation::new();
+        let generation_stop = cancellation.child_token();
+        let stopper = generation_stop.clone();
+        let interrupt = async {
+            clock.entered.notified().await;
+            if journaled {
+                fixture
+                    .journal
+                    .store
+                    .lock()
+                    .unwrap()
+                    .execute(
+                        &CommandRequest::new(Command::RequestRunBoundaryPause {
+                            lease: fixture.run.lease(),
+                            cause: PauseCause::Parent,
+                        }),
+                        1_000,
+                    )
+                    .unwrap();
+                clock.release.as_ref().unwrap().notify_one();
+            } else {
+                stopper.cancel();
+            }
+        };
+        let execution = async {
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                fixture.executor.execute_with(
+                    fixture.run.lease(),
+                    cancellation.clone(),
+                    RunOptions {
+                        generation_stop: Some(generation_stop.clone()),
+                        ..RunOptions::default()
+                    },
+                ),
+            )
+            .await
+            .expect("the boundary pause ends the backoff")
+            .unwrap()
+        };
+        let (outcome, ()) = tokio::join!(execution, interrupt);
+        let reason = if journaled {
+            "user requested pause"
+        } else {
+            "paused at its boundary"
+        };
+        assert_eq!(
+            outcome,
+            TurnOutcome::Paused {
+                reason: reason.into()
+            }
+        );
+        assert!(!cancellation.is_cancelled());
+        let run = fixture.saved_run();
+        assert_eq!(run.state, RunState::Paused);
+        let retry = run.model_retry.unwrap();
+        assert_eq!(
+            (retry.attempt, retry.status),
+            (1, ModelRetryStatus::Cancelled)
+        );
+        if journaled {
+            assert_eq!(run.pause_reason.as_deref(), Some("parent"));
+        }
+        assert_eq!(server.finish().await.len(), 1, "journaled: {journaled}");
+    }
 }

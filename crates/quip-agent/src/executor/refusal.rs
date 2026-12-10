@@ -16,8 +16,8 @@ use serde_json::{Value, json};
 /// What a refusal names as its cause. When several restrictions exclude a
 /// capability, the first in this order is named, so a refusal by `Settings`
 /// is always one that a settings change lifts. An agent-comms answer run
-/// comes before all of these, and a chat's own tool selection between
-/// `Assignment` and `Settings`.
+/// comes before all of these (see [`answer_run_refusal`]), and a chat's own
+/// tool selection between `Assignment` and `Settings`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Cause {
     /// The session works in a read-only research workspace.
@@ -60,6 +60,13 @@ pub fn permission_refusal_with(
         text.into(),
         json!({"capability": capability, "source": cause.key()}),
     )
+}
+
+/// The refusal of a call that an agent-comms answer run does not allow,
+/// with the run's own `text`. It names no capability: no permission change
+/// lifts it, the end of the answer run does.
+pub(super) fn answer_run_refusal(text: String) -> ToolResult {
+    not_started(text, json!({"source": "answer_run"}))
 }
 
 /// The error result of a call refused before it did anything, with

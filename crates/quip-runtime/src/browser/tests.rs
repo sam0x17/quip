@@ -77,6 +77,7 @@ done
                 BlobStore::open(root.path().join("blobs")).unwrap(),
             ))),
             process_observer: Arc::new(NoProcesses),
+            jobs: None,
         };
         let pool =
             Browsers::new(config, SettingsStore::open(&paths.config).unwrap(), true).unwrap();

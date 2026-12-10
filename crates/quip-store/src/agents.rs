@@ -1,14 +1,227 @@
 //! Durable delegated session identities, policy snapshots, and lifecycle.
 
+// SQL conditions on a question `q` (a `mail` row) and its context row `qa`
+// (`agent_mail`). They are macros so that queries stay compile-time literals.
+
+/// `q` is a question that its sender's own turn asked.
+macro_rules! agent_question {
+    () => {
+        "json_extract(q.record, '$.mail.kind') = 'question'
+         AND json_extract(qa.record, '$.origin') = 'agent'"
+    };
+}
+
+/// No answer names `q`.
+macro_rules! unanswered {
+    () => {
+        "NOT EXISTS(SELECT 1 FROM mail qanswer WHERE qanswer.reply_to = q.id
+                    AND json_extract(qanswer.record, '$.mail.kind') = 'answer')"
+    };
+}
+
+/// The asker has read no later message from the question's recipient other
+/// than another question. A reply in any other form, such as guidance typed
+/// into the asker's chat or an update, has been seen by the asker. Quip's
+/// status mail about the recipient is not a reply.
+macro_rules! unreplied {
+    () => {
+        "NOT EXISTS(SELECT 1 FROM mail qreply
+                        JOIN agent_mail qreplya ON qreplya.id = qreply.id
+                        JOIN mailbox_cursors qread ON qread.session_id = qreply.recipient
+                    WHERE qreply.sender = q.recipient AND qreply.recipient = q.sender
+                      AND qreply.sequence <= qread.consumed
+                      AND qreplya.first_event > qa.first_event
+                      AND json_extract(qreply.record, '$.mail.kind') NOT IN ('question','status'))"
+    };
+}
+
+/// The asker of `q` stopped waiting for its answer: an answer wait it
+/// registered on `q` timed out, as the notice that ended it records, at or
+/// after the SQL time `$since`. The question stays open and its answer still
+/// reaches the asker, but the asker no longer waits for it unless it
+/// registers another wait.
+macro_rules! wait_timed_out {
+    ($since:literal) => {
+        concat!(
+            "EXISTS(SELECT 1 FROM mail qt JOIN agent_mail qta ON qta.id = qt.id
+                WHERE qt.sender = q.sender AND qt.recipient = q.sender
+                  AND json_extract(qta.record, '$.event.kind') = 'wait_timed_out'
+                  AND json_extract(qta.record, '$.event.wait.correlation_id') = q.id
+                  AND qta.accepted_at >= ",
+            $since,
+            ")"
+        )
+    };
+}
+
+/// The question's recipient can still answer: its chat is not deleted and it
+/// is not a cancelled agent. A finished agent answers in a one-turn answer
+/// run.
+macro_rules! answerable {
+    () => {
+        "NOT EXISTS(SELECT 1 FROM sessions qs WHERE qs.id = q.recipient AND qs.archived = 1)
+         AND NOT EXISTS(SELECT 1 FROM agents qr WHERE qr.id = q.recipient
+                        AND qr.state = 'cancelled')"
+    };
+}
+
+/// The asking agent still waits for an answer to `q`. The wait ends with an
+/// answer, with a reply in another form that the asker has read, when the
+/// recipient can no longer answer, or when an answer wait on `q` timed out.
+/// `agent_wait {kind: answer}` stays strict.
+macro_rules! awaited {
+    () => {
+        concat!(
+            agent_question!(),
+            " AND ",
+            answerable!(),
+            " AND ",
+            unanswered!(),
+            " AND ",
+            unreplied!(),
+            " AND NOT ",
+            wait_timed_out!("0")
+        )
+    };
+}
+
+/// The asker of `q` waits for its answer: through a registered answer wait,
+/// which a goal's wait also registers, until it times out, or as an agent
+/// waiting for an answer to `q` that has read no reply in another form and
+/// gave up no wait on `q`.
+macro_rules! asker_waiting {
+    () => {
+        concat!(
+            "(EXISTS(SELECT 1 FROM agent_waits qw WHERE qw.session_id = q.sender
+                     AND qw.retired = 0 AND json_extract(qw.wait, '$.kind') = 'answer'
+                     AND json_extract(qw.wait, '$.correlation_id') = q.id
+                     AND NOT (qw.timeout_at IS NOT NULL AND ",
+            wait_timed_out!("qw.timeout_at"),
+            "))
+              OR (EXISTS(SELECT 1 FROM agents qx WHERE qx.id = q.sender
+                         AND qx.state = 'waiting'
+                         AND json_extract(qx.record, '$.reason') = 'awaiting answer')
+                  AND ",
+            agent_question!(),
+            " AND ",
+            unreplied!(),
+            " AND NOT ",
+            wait_timed_out!("0"),
+            "))"
+        )
+    };
+}
+
+/// Mail `m` (with context `a`) replies to a question its recipient sent the
+/// sender earlier and still waits on.
+macro_rules! replies_to_awaited {
+    () => {
+        concat!(
+            "EXISTS(SELECT 1 FROM mail q JOIN agent_mail qa ON qa.id = q.id
+                    WHERE q.sender = m.recipient AND q.recipient = m.sender
+                      AND qa.first_event < a.first_event AND ",
+            awaited!(),
+            ")"
+        )
+    };
+}
+
+/// Mail `m` (with context `a`) counts toward update-only exchanges on its
+/// edge: an update, or a status that reports neither an outcome nor a stop,
+/// that the user did not write. A child's completion, failure or
+/// cancellation, a pause by Quip, mail that will not be read, a wait that
+/// timed out, a question nobody would answer, a reminder of one and the end
+/// of a background job need their recipient's attention. See `delivery::chatter_kind`, which must agree.
+macro_rules! chatter_mail {
+    () => {
+        "json_extract(a.record, '$.origin') != 'user'
+         AND (json_extract(m.record, '$.mail.kind') = 'update'
+              OR (json_extract(m.record, '$.mail.kind') = 'status'
+                  AND coalesce(json_extract(a.record, '$.event.kind'), '')
+                      NOT IN ('completed','failed','cancelled','undelivered','held',
+                              'wait_timed_out','cycle','reminder','job_exited','job_lost')
+                  AND NOT (coalesce(json_extract(a.record, '$.event.kind'), '') = 'paused'
+                           AND coalesce(json_extract(a.record, '$.event.cause'), '') = 'system')))"
+    };
+}
+
+/// Mail `m` (with context `a`) starts or continues its recipient's turn by
+/// itself: any kind that is not quiet, except mail that counts toward
+/// update-only exchanges on an edge whose exchanges reached the limit given
+/// by the SQL parameter `$limit`. Such mail waits for the next turn that
+/// starts for another reason.
+///
+/// Mail accepted before waking mail existed has no acceptance time and keeps
+/// the rule it was accepted under: only a question, answer, redirect or
+/// result, or a reply to a question its recipient still waits on, wakes it.
+/// An upgrade then starts no turn for old updates in chats left idle.
+macro_rules! wakes {
+    ($limit:literal) => {
+        concat!(
+            "coalesce(json_extract(a.record, '$.quiet'), 0) = 0
+             AND (a.accepted_at IS NOT NULL
+                  OR json_extract(m.record, '$.mail.kind') IN ('question','answer','redirect','result')
+                  OR ",
+            replies_to_awaited!(),
+            ")
+             AND NOT (",
+            chatter_mail!(),
+            "
+                      AND EXISTS(SELECT 1 FROM agent_edges e
+                                 WHERE ((e.parent_id = m.sender AND e.child_id = m.recipient)
+                                        OR (e.parent_id = m.recipient AND e.child_id = m.sender))
+                                   AND e.chatter >= ",
+            $limit,
+            "))"
+        )
+    };
+}
+
+/// Mail `m`, in its recipient's mailbox `b`, is still to be answered: it is
+/// not consumed yet, or a turn staged it and stopped before its model
+/// replied. Staged mail that an answer run the user stopped already showed
+/// waits for new mail or the user's resume, so Escape ends that answer run.
+macro_rules! answer_wanted {
+    () => {
+        "m.sequence > b.read
+         AND (m.sequence > b.consumed
+              OR NOT EXISTS(SELECT 1 FROM agent_turns st
+                            WHERE st.session_id = m.recipient AND st.mail_started = 1
+                              AND st.kind = 'answer' AND st.settled = 1 AND st.responded = 1
+                              AND st.started_at = (SELECT max(sn.started_at) FROM agent_turns sn
+                                                   WHERE sn.session_id = m.recipient
+                                                     AND sn.mail_started = 1)))"
+    };
+}
+
+mod answers;
+pub(super) mod delivery;
+pub(crate) mod jobs;
 mod mail;
+mod notices;
+mod obligations;
 pub(super) mod recovery;
+mod surfaces;
+pub use jobs::{JobEnding, JobLimits, NewJob};
+pub use obligations::FinalReply;
+pub use surfaces::{InboxQuery, MailView};
 pub(super) mod turns;
-pub(super) use mail::validate_context as validate_mail_context;
+pub(super) use mail::{consumed as mail_consumed, validate_context as validate_mail_context};
+
+pub use answers::RunFence;
+pub(crate) use answers::{
+    answer_record, count_answer_request, end_answer, request_boundary_pause, run_resumed,
+    settle_unrun,
+};
 
 use crate::*;
+use delivery::MailLimits;
 use std::num::NonZeroU16;
 
 const MAX_ATTACHMENT_BYTES: u64 = 64 * 1024 * 1024;
+/// The default limit on a session's unread messages, which status mail sent
+/// outside an agent command measures its headroom against.
+const DEFAULT_PENDING_MAIL: u16 = 256;
 
 /// The runtime derives this from the authenticated entry point. It is not a
 /// field the model or client may select in an AgentRequest.
@@ -30,6 +243,11 @@ pub struct AgentPolicy {
     /// under a root chat, so a later widening reaches it.
     pub root_permissions: AgentPermissions,
     pub model: String,
+    /// Whether the engine admits new turns. Mail to an idle recipient is
+    /// held while it does not.
+    pub engine_available: bool,
+    /// What child mail does to a root chat the user paused.
+    pub paused_root: PausedRootMail,
 }
 
 impl AgentPolicy {
@@ -37,9 +255,11 @@ impl AgentPolicy {
         Self {
             max_fan_out: NonZeroU16::new(4).unwrap(),
             max_depth: NonZeroU16::new(2).unwrap(),
-            max_pending_mail: NonZeroU16::new(256).unwrap(),
+            max_pending_mail: NonZeroU16::new(DEFAULT_PENDING_MAIL).unwrap(),
             root_permissions: AgentPermissions::FULL,
             model,
+            engine_available: true,
+            paused_root: PausedRootMail::Hold,
         }
     }
 }
@@ -63,6 +283,7 @@ impl Store {
         now: TimestampMs,
     ) -> Result<AgentExecution> {
         let hash = intent_hash(&(actor, &request.command))?;
+        let limits = self.limits;
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -91,6 +312,8 @@ impl Store {
                 result,
             } => AgentCommandResult::Agent(Box::new(update(
                 &tx,
+                &limits,
+                policy.max_pending_mail.get(),
                 actor,
                 *id,
                 *expected_revision,
@@ -102,8 +325,40 @@ impl Store {
                 blobs,
                 now,
             )?)),
+            AgentCommand::Wake { id } => {
+                AgentCommandResult::Agent(Box::new(wake(&tx, actor, *id, now)?))
+            }
+            AgentCommand::FollowUp { id, mail } => {
+                let (result, accepted) = answers::follow_up(
+                    &tx,
+                    &limits,
+                    actor,
+                    policy,
+                    blobs,
+                    *id,
+                    mail.as_deref(),
+                    now,
+                )?;
+                if let Some(accepted) = accepted
+                    && accepted.disposition == CommandDisposition::Replayed
+                {
+                    let outcome = AgentOutcome {
+                        command_id: request.id,
+                        first_event: accepted.first_event,
+                        last_event: accepted.last_event,
+                        result,
+                    };
+                    write_receipt(&tx, &hash, &outcome)?;
+                    tx.commit()?;
+                    return Ok(AgentExecution {
+                        outcome,
+                        disposition: CommandDisposition::Replayed,
+                    });
+                }
+                result
+            }
             AgentCommand::SendMail(item) => {
-                let accepted = mail::send(&tx, actor, policy, blobs, item, now)?;
+                let accepted = mail::send(&tx, &limits, actor, policy, blobs, item, now)?;
                 let outcome = AgentOutcome {
                     command_id: request.id,
                     first_event: accepted.first_event,
@@ -151,6 +406,129 @@ impl Store {
         receipt(&self.connection, id, &intent_hash(&(actor, command))?)
     }
 
+    /// Set the rate limits on turns that agent mail starts. The runtime sets
+    /// them once when it opens the journal.
+    pub fn set_mail_limits(&mut self, limits: MailLimits) {
+        self.limits = limits;
+    }
+
+    pub fn mail_limits(&self) -> MailLimits {
+        self.limits
+    }
+
+    /// Record Quip's own status mail from `from` to `to`, unless the same
+    /// report under `key` was already sent. Returns its ID, or `None` when
+    /// the recipient cannot receive it.
+    pub fn send_status(
+        &mut self,
+        from: SessionId,
+        to: SessionId,
+        event: MailEvent,
+        key: &str,
+        now: TimestampMs,
+    ) -> Result<Option<MailId>> {
+        sql_integer(now)?;
+        let limits = self.limits;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !schema_available(&tx)? {
+            return Ok(None);
+        }
+        let id = notices::send_status(
+            &tx,
+            &limits,
+            DEFAULT_PENDING_MAIL,
+            (from, to),
+            event,
+            key,
+            now,
+        )?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Where a message that replies to `reply_to` and names no recipient
+    /// goes: the other participant of the message it replies to.
+    pub fn reply_recipient(&self, sender: SessionId, reply_to: MailId) -> Result<SessionId> {
+        mail::reply_recipient(&self.connection, sender, reply_to)
+    }
+
+    /// The format 2 envelope of the mail batch `id` is about to read at
+    /// `now`, or `None` where agent mail does not exist.
+    pub fn mail_envelope(
+        &self,
+        id: SessionId,
+        items: &[AgentInboxItem],
+        now: TimestampMs,
+    ) -> Result<Option<MailEnvelope>> {
+        obligations::envelope(&self.connection, id, items, now)
+    }
+
+    /// What a compaction checkpoint of `id` restates after the model's
+    /// summary: the questions it owes and awaits, its child agents, and how
+    /// much of the mail it sent is held. `None` when there is nothing to say.
+    pub fn checkpoint_notes(&self, id: SessionId) -> Result<Option<String>> {
+        let snapshot = self.connection.unchecked_transaction()?;
+        obligations::checkpoint_notes(&snapshot, id)
+    }
+
+    /// The whole messages `mail`, for `agent_mail_read`: each one `id` sent,
+    /// or received and has already been shown. Anything else is refused,
+    /// naming it, and nothing is read.
+    pub fn read_agent_mail(&self, id: SessionId, mail: &[MailId]) -> Result<Vec<AgentInboxItem>> {
+        mail::read_whole(&self.connection, id, mail)
+    }
+
+    /// Send the notices due at `now`: each live wait whose timeout passed
+    /// ends with a notice that wakes its waiter; the idle recipient of a
+    /// question whose asker waits gets cycle notices when each waits for the
+    /// other, and reminders otherwise. Returns when the next notice is due,
+    /// for the scheduler's timer. A retry sends nothing twice.
+    pub fn send_due_agent_notices(&mut self, now: TimestampMs) -> Result<Option<TimestampMs>> {
+        sql_integer(now)?;
+        if !schema_available(&self.connection)? {
+            return Ok(None);
+        }
+        let limits = self.limits;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let next = obligations::send_due(&tx, &limits, now)?;
+        tx.commit()?;
+        Ok(next)
+    }
+
+    /// Send the final response that ended `run_id` as the answer to the one
+    /// question its session owes a waiting asker, when the segment it ends
+    /// read that question or a notice about it and sent the asker nothing.
+    /// Returns the answer's ID. A retry sends nothing twice.
+    pub fn capture_reply(
+        &mut self,
+        run_id: RunId,
+        reply: &FinalReply,
+        policy: &AgentPolicy,
+        now: TimestampMs,
+    ) -> Result<Option<MailId>> {
+        sql_integer(now)?;
+        let limits = self.limits;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let session = run(&tx, run_id)?.session_id;
+        let id = obligations::capture(&tx, &limits, policy, (session, run_id), reply, now)?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Where an answer from `sender` that names neither a recipient nor a
+    /// question goes, and the question it answers: the only open question
+    /// anyone asked `sender`. A retry of the answer already accepted as
+    /// `mail` gets what it was bound to.
+    pub fn implicit_answer(&self, sender: SessionId, mail: MailId) -> Result<(SessionId, MailId)> {
+        mail::implicit_answer(&self.connection, sender, mail)
+    }
+
     pub fn get_agent(&self, id: AgentId) -> Result<AgentRecord> {
         find_agent(&self.connection, id)?.ok_or_else(|| missing_agent(id))
     }
@@ -187,6 +565,92 @@ impl Store {
             return Ok(true);
         };
         Ok(agent.branch_id == branch && agent.state == AgentState::Running)
+    }
+
+    /// What the scheduler does to an executing run: let it run, pause it at
+    /// its next boundary, or stop it.
+    pub fn run_fence(&self, run_id: RunId) -> Result<RunFence> {
+        let run = run(&self.connection, run_id)?;
+        if !matches!(run.state, RunState::Running | RunState::Waiting) {
+            return Ok(RunFence::None);
+        }
+        answers::fence(&self.connection, &run)
+    }
+
+    /// The answer run executing in `run_id`, while its turn is unsettled.
+    pub fn answer_run(&self, run_id: RunId) -> Result<Option<AnswerRun>> {
+        answer_record(&self.connection, run_id)
+    }
+
+    /// The text that opens the mail of the answer run in `run_id`.
+    pub fn answer_framing(&self, run_id: RunId) -> Result<Option<String>> {
+        let Some(record) = answer_record(&self.connection, run_id)? else {
+            return Ok(None);
+        };
+        let session_id = run(&self.connection, run_id)?.session_id;
+        let agent = find_agent(&self.connection, session_id)?;
+        answers::framing(&self.connection, session_id, agent.as_ref(), &record).map(Some)
+    }
+
+    /// Let the answer run in `run_id` use only the agent read and mail
+    /// tools, because the agent's worktree is gone.
+    pub fn answer_with_mail_only(&mut self, run_id: RunId) -> Result<()> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(mut record) = answer_record(&tx, run_id)? {
+            record.tools = AnswerTools::MailOnly;
+            tx.execute(
+                "UPDATE agent_turns SET wake = ?2 WHERE run_id = ?1",
+                params![run_id.to_string(), json(&record)?],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Whether the answer run in `run_id` already ended, as its executor's
+    /// end records: the run it resumed is restored, or the run it began is
+    /// complete, and only its turn is left to settle.
+    pub fn answer_run_ended(&self, run_id: RunId) -> Result<bool> {
+        answers::ended(&self.connection, run_id)
+    }
+
+    /// End the answer run in the stopped run `run_id`, as its executor
+    /// would have: restore the run it resumed, or complete the run it began.
+    pub fn end_stopped_answer_run(&mut self, run_id: RunId, now: TimestampMs) -> Result<Run> {
+        sql_integer(now)?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let run = run(&tx, run_id)?;
+        let run = if matches!(run.state, RunState::Running | RunState::Waiting) {
+            run
+        } else {
+            end_answer(&tx, run, now)?
+        };
+        tx.commit()?;
+        Ok(run)
+    }
+
+    /// Tell the agents whose mail to the session of `run_id` is unread that
+    /// it is held, if the run left the session in a state that holds mail.
+    /// `paused_root` says whether a root the user paused holds its mail.
+    pub fn notify_held_senders(
+        &mut self,
+        run_id: RunId,
+        engine_available: bool,
+        paused_root: PausedRootMail,
+        now: TimestampMs,
+    ) -> Result<()> {
+        sql_integer(now)?;
+        let limits = self.limits;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        answers::notify_held(&tx, &limits, run_id, engine_available, paused_root, now)?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn agent_parent_ready(&self, agent: &AgentRecord) -> Result<bool> {
@@ -284,6 +748,8 @@ fn spawn(
         revision: 1,
         created_at: now,
         updated_at: now,
+        assignment_event: last_sequence(tx)?,
+        pause_cause: None,
     };
     tx.execute(
         "INSERT INTO agents(id, parent_id, root_id, branch_id, parent_goal, depth, state, revision, record)
@@ -317,7 +783,7 @@ fn check_spawn(
     policy: &AgentPolicy,
     spec: &SpawnAgent,
 ) -> Result<SpawnAdmission> {
-    require_sender(tx, actor, spec.parent_id)?;
+    require_sender(tx, actor, spec.parent_id, Purpose::Work)?;
     validate_text(&spec.objective, 65_536, "agent objective")?;
     let parent = session(tx, spec.parent_id)?;
     let parent_goal = match actor {
@@ -353,9 +819,11 @@ fn check_spawn(
         }
     };
     if depth > policy.max_depth.get() {
-        return Err(StoreError::Busy(
-            "the configured agent depth limit was reached".into(),
-        ));
+        return Err(StoreError::Busy(format!(
+            "Not started: agents at depth {} cannot start children (depth limit {}).",
+            depth - 1,
+            policy.max_depth.get()
+        )));
     }
     // The child's cap is bounded by its parent's, never by the settings,
     // which limit every agent live; they only decide whether one may start.
@@ -391,9 +859,10 @@ fn check_spawn(
             |row| row.get(0),
         )?;
         if siblings >= policy.max_fan_out.get() {
-            return Err(StoreError::Busy(
-                "the parent's active agent limit was reached".into(),
-            ));
+            return Err(StoreError::Busy(format!(
+                "Not started: {}.",
+                active_agents(siblings, policy.max_fan_out.get())
+            )));
         }
     }
     if session_exists(tx, spec.id)? {
@@ -424,8 +893,11 @@ struct Changes {
     result: Option<AgentResult>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn update(
     connection: &Connection,
+    limits: &MailLimits,
+    cap: u16,
     actor: AgentActor,
     id: AgentId,
     expected_revision: Revision,
@@ -438,16 +910,24 @@ fn update(
         return Err(StoreError::Conflict("the agent revision changed".into()));
     }
     let Changes {
-        state,
+        mut state,
         reason,
         result,
     } = changes;
-    if child.state == state || child.state.is_terminal() {
+    let paused_again = child.state == AgentState::Paused && state == AgentState::Paused;
+    if (child.state == state && !paused_again) || child.state.is_terminal() {
         return Err(StoreError::Conflict(
             "agent state is unchanged or terminal".into(),
         ));
     }
+    // The cause a pause claims, and whether it replaces a stronger one: only
+    // the user's resume under a paused ancestor lowers a cause.
+    let mut cause = None;
+    let mut lowers = false;
     match actor {
+        AgentActor::Controller if state == AgentState::Paused => {
+            cause = Some(answers::stopped_cause(connection, child.id)?);
+        }
         AgentActor::Controller if child.state == AgentState::Paused && !state.is_terminal() => {
             return Err(StoreError::Conflict(
                 "a paused agent needs explicit user resume".into(),
@@ -455,7 +935,7 @@ fn update(
         }
         AgentActor::Controller if state == AgentState::Running => {
             require_agent_parent(connection, &child)?;
-            require_executor_stopped(connection, child.id)?;
+            require_executor_stopped(connection, child.id, false)?;
         }
         AgentActor::Controller if state == AgentState::Pending => {
             return Err(StoreError::Invalid(
@@ -463,24 +943,37 @@ fn update(
             ));
         }
         AgentActor::Controller => {}
-        AgentActor::User
-            if matches!(state, AgentState::Paused | AgentState::Cancelled)
-                || (state == AgentState::Pending && child.state == AgentState::Paused) =>
-        {
-            if state == AgentState::Pending {
-                require_agent_parent(connection, &child)?;
-                require_executor_stopped(connection, child.id)?;
-                if commands::session_has_unknown(connection, child.id)? {
-                    return Err(StoreError::Conflict(
-                        "reconcile unknown tool outcomes before resuming the agent".into(),
-                    ));
+        AgentActor::User if state == AgentState::Paused => cause = Some(PauseCause::User),
+        AgentActor::User if state == AgentState::Cancelled => {}
+        AgentActor::User if state == AgentState::Pending && child.state == AgentState::Paused => {
+            require_executor_stopped(connection, child.id, true)?;
+            if commands::session_has_unknown(connection, child.id)? {
+                return Err(StoreError::Conflict(
+                    "reconcile unknown tool outcomes before resuming the agent".into(),
+                ));
+            }
+            if let Some(ancestor) = answers::paused_ancestor(connection, child.id)? {
+                if child.paused_by() == Some(PauseCause::Ancestor) {
+                    return Err(StoreError::Conflict(format!(
+                        "{} stays paused while {} is paused; it resumes with it.",
+                        session_label(connection, child.id)?,
+                        session_label(connection, ancestor)?
+                    )));
                 }
+                // The user's resume leaves only the ancestor's pause.
+                state = AgentState::Paused;
+                cause = Some(PauseCause::Ancestor);
+                lowers = true;
+            } else {
+                require_agent_parent(connection, &child)?;
             }
         }
-        AgentActor::Session { .. }
-            if matches!(state, AgentState::Paused | AgentState::Cancelled) =>
-        {
-            require_sender(connection, actor, child.parent_id)?;
+        AgentActor::Session { .. } if state == AgentState::Paused => {
+            require_sender(connection, actor, child.parent_id, Purpose::Work)?;
+            cause = Some(PauseCause::Parent);
+        }
+        AgentActor::Session { .. } if state == AgentState::Cancelled => {
+            require_sender(connection, actor, child.parent_id, Purpose::Work)?;
         }
         _ => {
             return Err(StoreError::Invalid(
@@ -488,8 +981,29 @@ fn update(
             ));
         }
     }
+    let cause = cause.map(|cause| match child.paused_by() {
+        Some(existing) if !lowers => existing.max(cause),
+        _ => cause,
+    });
+    if paused_again && cause == child.paused_by() {
+        // The user's pause of an agent the user paused changes nothing and
+        // succeeds, so that a stop can still end the turn the first pause
+        // let run to its boundary.
+        if actor == AgentActor::User {
+            emit(
+                connection,
+                child.parent_id,
+                Event::AgentChanged(Box::new(child.clone())),
+                now,
+            )?;
+            return Ok(child);
+        }
+        return Err(StoreError::Conflict(
+            "agent state is unchanged or terminal".into(),
+        ));
+    }
     if let Some(text) = &reason {
-        validate_text(text, 4_096, "agent status reason")?;
+        validate_text(text, AGENT_REASON_BYTES, "agent status reason")?;
     }
     if let Some(result) = &result {
         if actor != AgentActor::Controller || !state.is_terminal() {
@@ -499,14 +1013,67 @@ fn update(
         }
         validate_result(result, blobs)?;
     }
+    let was_paused = child.state == AgentState::Paused;
     child.state = state;
-    child.reason = reason;
+    if !(paused_again && reason.is_none()) {
+        child.reason = reason;
+    }
     child.result = result;
+    child.pause_cause = if state == AgentState::Paused {
+        cause
+    } else {
+        None
+    };
     put_agent(connection, &mut child, now)?;
+    // A pause asked of an agent whose turn is executing stops that turn at
+    // its next boundary. An answer run finishes its one turn.
+    if state == AgentState::Paused
+        && let Some(run) = commands::live_run(connection, child.id)?
+        && matches!(run.state, RunState::Running | RunState::Waiting)
+        && answer_record(connection, run.id)?.is_none()
+        && let Some(cause) = cause
+    {
+        request_boundary_pause(connection, run.lease(), cause, now)?;
+    }
     if child.state == AgentState::Cancelled {
         cancel_children(connection, Some(child.id), None, now)?;
+        // A parent that cancelled its own child knows, and its descendants'
+        // correspondents are cancelled with them.
+        if !matches!(actor, AgentActor::Session { .. }) {
+            notices::cancelled(connection, limits, cap, &child, now)?;
+        }
+    } else if !(was_paused && child.state == AgentState::Paused && lowers) {
+        notices::transition(connection, limits, cap, actor, &child, now)?;
     }
     Ok(child)
+}
+
+/// Let updates and status mail about pauses and resumes on the edge between
+/// `id` and its parent start turns again after an exchange of update-only
+/// turns stopped them.
+fn wake(c: &Connection, actor: AgentActor, id: AgentId, now: TimestampMs) -> Result<AgentRecord> {
+    if actor != AgentActor::User {
+        return Err(StoreError::Invalid(
+            "only the user can wake an agent exchange".into(),
+        ));
+    }
+    let agent = find_agent(c, id)?.ok_or_else(|| missing_agent(id))?;
+    delivery::reset_chatter(c, agent.parent_id, agent.id)?;
+    // The user asks mail to try the agent again after a turn it could not
+    // take, or an answer run the user stopped.
+    c.execute(
+        "UPDATE agent_turns SET responded = NULL
+         WHERE session_id = ?1 AND settled = 1
+           AND (responded = 0 OR (kind = 'answer' AND responded = 1))",
+        [agent.id.to_string()],
+    )?;
+    emit(
+        c,
+        agent.parent_id,
+        Event::AgentChanged(Box::new(agent.clone())),
+        now,
+    )?;
+    Ok(agent)
 }
 
 pub(super) fn unresolved_goal_children(
@@ -603,6 +1170,11 @@ fn put_agent(connection: &Connection, child: &mut AgentRecord, now: TimestampMs)
             child.id.to_string()
         ],
     )?;
+    // A work turn owed after a busy answer run is owed only while the agent
+    // waits for it: its next turn takes it, and a pause or end drops it.
+    if !matches!(child.state, AgentState::Pending | AgentState::Waiting) {
+        turns::clear_owed_turn(connection, child.id)?;
+    }
     emit(
         connection,
         child.parent_id,
@@ -719,9 +1291,12 @@ fn require_agent_parent(c: &Connection, child: &AgentRecord) -> Result<()> {
     require_admission(c, child.parent_id)
 }
 
-fn require_executor_stopped(c: &Connection, id: SessionId) -> Result<()> {
-    if commands::live_run(c, id)?
-        .is_some_and(|run| matches!(run.state, RunState::Running | RunState::Waiting))
+/// The agent's run must not be executing, except, when `answering` allows
+/// it, an answer run: work follows when it ends.
+fn require_executor_stopped(c: &Connection, id: SessionId, answering: bool) -> Result<()> {
+    if let Some(run) = commands::live_run(c, id)?
+        && matches!(run.state, RunState::Running | RunState::Waiting)
+        && !(answering && answer_record(c, run.id)?.is_some())
     {
         return Err(StoreError::Busy(
             "the agent's executor must settle first".into(),
@@ -755,17 +1330,93 @@ pub(super) fn require_execution(c: &Connection, id: SessionId, branch: BranchId)
     Ok(())
 }
 
-fn require_sender(c: &Connection, actor: AgentActor, sender: SessionId) -> Result<()> {
+/// The run `run` may execute: an agent's work on its running assignment
+/// with nothing above it paused, a chat's own turn, or an answer run in a
+/// chat that is neither deleted nor cancelled.
+pub(super) fn may_execute(c: &Connection, run: &Run) -> Result<()> {
+    if answer_record(c, run.id)?.is_some() {
+        if session(c, run.session_id)?.archived
+            || find_agent(c, run.session_id)?
+                .is_some_and(|agent| agent.state == AgentState::Cancelled)
+        {
+            return Err(StoreError::Conflict(
+                "the answering agent was cancelled or its chat deleted".into(),
+            ));
+        }
+        return Ok(());
+    }
+    require_execution(c, run.session_id, run.branch_id)
+}
+
+/// Tell the session whose tool call the user reconciled, quietly: it reads
+/// the outcome at its next model request. Reconciling resumes nothing.
+pub(super) fn reconciled(c: &Connection, tool: &ToolInvocation, now: TimestampMs) -> Result<()> {
+    if !schema_available(c)? {
+        return Ok(());
+    }
+    notices::send_status(
+        c,
+        &MailLimits::default(),
+        DEFAULT_PENDING_MAIL,
+        (tool.session_id, tool.session_id),
+        MailEvent::Reconciled {
+            tool: tool.id,
+            name: tool.name.clone(),
+            succeeded: tool
+                .outcome
+                .as_ref()
+                .is_some_and(|outcome| !outcome.is_error),
+        },
+        &format!("reconciled:{}", tool.id),
+        now,
+    )?;
+    Ok(())
+}
+
+/// What a session actor does with its authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Purpose {
+    /// Send mail. A turn may send while a chat above it is paused, and a
+    /// started send finishes after a pause is requested.
+    Send,
+    /// Change agents: spawn, pause, cancel, resume or wait.
+    Work,
+}
+
+fn require_sender(
+    c: &Connection,
+    actor: AgentActor,
+    sender: SessionId,
+    purpose: Purpose,
+) -> Result<()> {
     match actor {
         AgentActor::User => Ok(()),
         AgentActor::Session { id, lease } if id == sender => {
             let run = commands::executing_run(c, lease, true)?;
-            if run.session_id != sender || run.pause_requested {
+            if run.session_id != sender || (purpose == Purpose::Work && run.pause_requested) {
                 return Err(StoreError::Conflict(
                     "agent sender does not own its live executor".into(),
                 ));
             }
-            require_execution(c, sender, run.branch_id)
+            match purpose {
+                Purpose::Work => require_execution(c, sender, run.branch_id),
+                Purpose::Send if answer_record(c, run.id)?.is_some() => may_execute(c, &run),
+                // A paused agent's turn runs to its boundary, and may send
+                // until it stops there.
+                Purpose::Send => match find_agent(c, sender)? {
+                    Some(agent)
+                        if !(agent.state == AgentState::Running
+                            || (agent.state == AgentState::Paused && run.pause_requested))
+                            || agent.branch_id != run.branch_id =>
+                    {
+                        Err(StoreError::Conflict(
+                            "a coordinated agent needs a running assignment on its pinned branch"
+                                .into(),
+                        ))
+                    }
+                    _ => Ok(()),
+                },
+            }
         }
         _ => Err(StoreError::Invalid("agent sender is not authorized".into())),
     }
@@ -778,6 +1429,57 @@ fn validate_text(value: &str, max: usize, field: &str) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// The name a refusal gives a session: its chat name, or its ID when unnamed.
+fn session_label(c: &Connection, id: SessionId) -> Result<String> {
+    let name: Option<String> = c
+        .query_row(
+            "SELECT json_extract(record, '$.name') FROM sessions WHERE id = ?1",
+            [id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(name
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| id.to_string()))
+}
+
+/// How `viewer` sees `peer` in a refusal: its own parent is "your parent".
+fn peer_label(c: &Connection, viewer: SessionId, peer: SessionId) -> Result<String> {
+    if find_agent(c, viewer)?.is_some_and(|agent| agent.parent_id == peer) {
+        return Ok("your parent".into());
+    }
+    session_label(c, peer)
+}
+
+/// The leading characters of an ID, for prose that also names it in full or
+/// that echoes an ID the reader supplied.
+fn short_id(id: impl std::fmt::Display) -> String {
+    id.to_string().chars().take(8).collect()
+}
+
+/// The first `chars` characters of `text` on one line, marked when cut.
+fn preview(text: &str, chars: usize) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= chars {
+        return line;
+    }
+    let mut cut = line.chars().take(chars).collect::<String>();
+    cut.push_str("...");
+    cut
+}
+
+/// The UTC time of day of `at`, to the minute.
+fn clock_minutes(at: TimestampMs) -> String {
+    let minutes = at / 60_000;
+    format!("{:02}:{:02}", minutes / 60 % 24, minutes % 60)
+}
+
+fn active_agents(active: u16, limit: u16) -> String {
+    let plural = if active == 1 { "" } else { "s" };
+    format!("you already have {active} active agent{plural} (limit {limit})")
 }
 
 fn missing_agent(id: AgentId) -> StoreError {
@@ -805,8 +1507,12 @@ pub(super) fn find_agent(c: &Connection, id: AgentId) -> Result<Option<AgentReco
     .transpose()
 }
 
+/// Agents exist only in journals that have taken the waking-mail, wait
+/// timeout, jobs and owed-turn steps. A journal at an earlier version that had
+/// agents takes them when it is opened; one that has agent tables but no
+/// agents yet takes them with its first spawn or detached job.
 fn schema_available(c: &Connection) -> Result<bool> {
-    Ok(schema::version(c)? >= schema::AGENT_SCHEMA_VERSION)
+    Ok(schema::version(c)? >= schema::AGENT_OWED_TURN_SCHEMA_VERSION)
 }
 
 fn receipt(c: &Connection, id: CommandId, hash: &str) -> Result<Option<AgentOutcome>> {

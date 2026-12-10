@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod agent_mail_tests;
 mod attachments;
 mod compaction;
 pub(crate) mod completion;
@@ -403,6 +405,8 @@ struct App {
     run: Option<Run>,
     goal: Option<GoalCard>,
     agent: Option<AgentCard>,
+    /// The attached chat's agent mail, for the pending area.
+    mailbox: Option<Box<MailboxSummary>>,
     preview: Option<TurnPreview>,
     rows: Vec<PickerRow>,
     selected: usize,
@@ -478,6 +482,7 @@ impl Default for App {
             run: None,
             goal: None,
             agent: None,
+            mailbox: None,
             preview: None,
             rows: Vec::new(),
             selected: 0,
@@ -881,6 +886,7 @@ impl App {
                 self.input_queue = None;
                 self.goal = None;
                 self.agent = None;
+                self.mailbox = None;
                 self.transcript.replace(&nodes);
                 self.preview = None;
                 self.screen = Screen::Chat;
@@ -1228,6 +1234,18 @@ impl App {
                     self.agent = agent;
                 }
             }
+            Update::MailboxSummary {
+                session_id,
+                summary,
+            } => {
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.id == session_id)
+                {
+                    self.mailbox = summary;
+                }
+            }
             Update::Error { message, draft } => {
                 self.compaction = None;
                 self.delete_dialog = None;
@@ -1335,6 +1353,7 @@ impl App {
             self.run = None;
             self.goal = None;
             self.agent = None;
+            self.mailbox = None;
             self.preview = None;
             self.input_queue = None;
             self.restoring_inputs = false;
@@ -1674,8 +1693,13 @@ impl App {
                 self.pending = true;
                 self.status = "Reloading resources...".into();
             }
-            "/agents" => {
-                let action = match agents::Action::parse(argument) {
+            "/agents" | "/reconcile" | "/jobs" => {
+                let parsed = match command {
+                    "/reconcile" => agents::parse_reconcile(argument),
+                    "/jobs" => agents::parse_jobs(argument),
+                    _ => agents::Action::parse(argument),
+                };
+                let action = match parsed {
                     Ok(action) => action,
                     Err(message) => {
                         self.status = message.into();
@@ -1683,7 +1707,7 @@ impl App {
                     }
                 };
                 let Some(session) = self.session.clone() else {
-                    self.status = "Open a chat before using /agents.".into();
+                    self.status = format!("Open a chat before using {command}.");
                     return false;
                 };
                 let ceiling = match action {
@@ -2055,6 +2079,7 @@ mod tests {
             reason: None,
             pause_requested: false,
             pause_reason: None,
+            final_response: None,
             model_retry: None,
         }
     }
