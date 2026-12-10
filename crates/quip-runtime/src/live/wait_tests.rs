@@ -517,7 +517,20 @@ async fn a_preview_is_withheld_until_the_page_reaches_the_chats_head() {
         .await
         .unwrap();
     assert_eq!(sequences(&rest), vec![renamed.last_event]);
-    assert_eq!(rest.preview, Some(snapshot));
+    assert_eq!(rest.preview, Some(snapshot.clone()));
+
+    // Heads alone reach the chat's head only once the cursor has.
+    let heads = fixture.wait(watching(0, 0)).await.unwrap();
+    assert!(heads.events.is_empty() && heads.preview.is_none());
+    assert_eq!(heads.session_head, renamed.last_event);
+    let heads = fixture
+        .wait(watching(renamed.last_event - 1, 0))
+        .await
+        .unwrap();
+    assert!(heads.preview.is_none());
+    let heads = fixture.wait(watching(renamed.last_event, 0)).await.unwrap();
+    assert!(heads.events.is_empty() && !heads.timed_out);
+    assert_eq!(heads.preview, Some(snapshot));
 }
 
 #[tokio::test]

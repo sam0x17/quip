@@ -76,10 +76,10 @@ pub(crate) async fn wait_events(
                 head,
                 session_head,
             } = page.take().expect("the journal was read above");
-            // A preview may run ahead of events this page did not reach.
-            let drained = events
-                .last()
-                .is_none_or(|event| event.sequence >= session_head);
+            // A preview may run ahead of events this page did not reach,
+            // including all of them when it reads only the heads.
+            let reached = events.last().map_or(after, |event| event.sequence);
+            let drained = reached >= session_head;
             return Ok(EventWait {
                 timed_out: !fresh && limit != 0 && commits.is_some(),
                 events,

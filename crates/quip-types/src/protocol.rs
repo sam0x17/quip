@@ -710,8 +710,9 @@ pub struct EventWait {
     /// The watched run's newest snapshot past the watch's cursor. Unless it
     /// only grew the generating stream the cursor names, it was taken before
     /// the read, so everything the executor committed before storing it is
-    /// in `events` or at or before the request's cursor. Withheld while
-    /// `events` stops short of `session_head`.
+    /// in `events` or at or before the request's cursor. Withheld until the
+    /// request's cursor or the last of `events` reaches `session_head`, so
+    /// with `limit` 0 until the cursor has.
     pub preview: Option<TurnPreview>,
     /// The wait ran out with nothing new.
     pub timed_out: bool,
