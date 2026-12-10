@@ -207,7 +207,24 @@ update checks is saved without restarting the daemon; new turns use a saved
 prompt and skills. A daemon from before live settings still restarts to apply a
 prompt or skill change. When a daemon is listening but cannot be inspected,
 for example because it does not answer within two seconds, a prompt or skill
-change is saved and the panel reports that its application is pending.
+change is saved and the panel reports that its application is pending. A save of
+agent permissions says that they apply at the next tool call, including in
+running chats, or after a narrowing, that commands already running are not
+stopped. It keeps changes saved elsewhere since the panel opened, such as by a
+service activation that held the settings file meanwhile, unless they touch a
+setting the save changes; all of `[agents]` counts as one setting.
+
+A draft that also changes a `next_daemon_start` setting, such as the model,
+saves in two steps. The settings the daemon reads after it starts come first,
+in their own save: the agent permissions and the rest of `[agents]`, the
+Lightpanda switch, appearance, update checks, and the prompt and skills when
+the daemon reads them at each turn. They apply at once. The restart or service
+activation for the rest runs after them. When a busy managed service, a running
+setup or a model download keeps the rest from applying, the panel stays open
+with the rest of the draft and says what applied, for example `Agent
+permissions applied. The model change was not applied because the daemon is
+busy. Retry Save and apply after the current work finishes.` **Discard changes
+and close** then discards only the rest.
 **Appearance** (also available as `/appearance`) sets the defaults for showing
 thinking blocks and expanding tool output. Ctrl-T and Ctrl-O toggle those views
 in the current client.
@@ -332,10 +349,9 @@ last enabled MCP server or extension, keeps its place; the request drops the
 tools the change took away. Disabling one MCP server or extension while
 another stays enabled counts as an edit. Their tools reach the next request
 when the change comes during a compaction or a token count. A tool that has
-already started is not stopped. With a managed model service, a `/settings`
-save that also changes a setting the service restarts for, such as the model,
-is refused as a whole while chats or goals run, permissions included. Save a
-permission change on its own to apply it at once.
+already started is not stopped. A `/settings` save that also changes the
+model or another setting read only at startup writes the permissions first, so
+they apply at once while the rest waits for a restart or a busy service.
 
 A sub-agent's stored permissions are its cap: the most its parent let it
 have. What it can use is that cap within the current settings, worked out at
