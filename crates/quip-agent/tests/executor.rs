@@ -465,6 +465,7 @@ impl Fixture {
             extensions: None,
             permissions: None,
             permission_ceiling: None,
+            image_policy: None,
             coordinated: None,
             retry_policy: None,
             retry_clock: None,

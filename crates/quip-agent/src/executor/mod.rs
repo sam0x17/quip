@@ -22,7 +22,7 @@ pub use coordinated::{
 };
 pub use journal::load_context;
 use model::{Compacted, has_partial, is_capacity};
-pub use model::{ImageSizes, context_costs};
+pub use model::{ImageSizes, blocked_image_costs, context_costs};
 use preview::Progress;
 pub use preview::{
     MAX_PREVIEW_TOOLS, PREVIEW_ARGUMENT_BYTES, PREVIEW_TEXT_BYTES, PREVIEW_THINKING_BYTES,
@@ -187,6 +187,11 @@ pub struct Executor {
     pub permissions: Option<AgentPermissions>,
     /// Current global ceiling, sampled again immediately before tool dispatch.
     pub permission_ceiling: Option<Arc<dyn Fn() -> AgentPermissions + Send + Sync>>,
+    /// Whether to block images, sampled before each model request, so a
+    /// changed setting applies to the next one, even within a turn. `true`
+    /// sends each image as [`bridge::BLOCKED_IMAGE_TEXT`]. `None` uses
+    /// `request_options.block_images`.
+    pub image_policy: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     pub coordinated: Option<Arc<dyn CoordinatedTools>>,
     /// Sampled at each model failure, so a changed setting applies to the next
     /// one. `None` uses [`RetryPolicy::DISABLED`].
@@ -523,12 +528,18 @@ impl Executor {
                         return self.block(lease, error.to_string()).await;
                     }
                 };
-                let costs = context_costs(
-                    &loaded.projection,
-                    &self.blobs,
-                    provider.profile().image_tokens,
-                    &mut image_sizes,
-                );
+                // The request and its costs read the setting once per pass.
+                let block_images = self.images_blocked();
+                let costs = if block_images {
+                    blocked_image_costs(&loaded.projection)
+                } else {
+                    context_costs(
+                        &loaded.projection,
+                        &self.blobs,
+                        provider.profile().image_tokens,
+                        &mut image_sizes,
+                    )
+                };
                 policy = policy.with_fixed_costs(costs.fixed);
                 if let Some(reason) = policy.ceiling_shortfall(self.policy, costs.fixed) {
                     drop(permit);
@@ -572,6 +583,7 @@ impl Executor {
                     }
                 }
                 let mut options = self.request_options.clone();
+                options.block_images = block_images;
                 if let Some(route) = &route {
                     options.reasoning = route.reasoning;
                 }

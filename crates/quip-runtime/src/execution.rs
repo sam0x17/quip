@@ -1022,6 +1022,7 @@ impl Supervisor {
             skill_catalog: None,
             permissions: Some(permissions),
             permission_ceiling: Some(Arc::new(move || coordination.settings().permissions)),
+            image_policy: None,
             coordinated,
             browser: self
                 .browsers

@@ -147,6 +147,14 @@ impl Executor {
         bridge::prepare_request_from(projection, kept, &self.blobs, options).is_ok()
     }
 
+    /// Whether the next model request blocks images.
+    pub(super) fn images_blocked(&self) -> bool {
+        match &self.image_policy {
+            Some(blocked) => blocked(),
+            None => self.request_options.block_images,
+        }
+    }
+
     pub(super) async fn compaction_failure(
         &self,
         lease: RunLease,
@@ -214,6 +222,25 @@ pub fn context_costs(
         message_images,
     }
 }
+
+/// [`context_costs`] for a request that blocks images. Each message is
+/// charged the [`bridge::BLOCKED_IMAGE_TEXT`] placeholders the request sends
+/// in place of its images, instead of their vision tokens, and no image is
+/// read.
+pub fn blocked_image_costs(projection: &NativeProjection) -> ContextCosts {
+    let placeholder = compaction::estimate_text(bridge::BLOCKED_IMAGE_TEXT).tokens;
+    ContextCosts {
+        fixed: FixedContextCosts::from_system(&projection.system, 0, 0),
+        message_images: projection
+            .messages
+            .iter()
+            .map(|message| {
+                placeholder.saturating_mul(bridge::blocked_image_placeholders(message) as u64)
+            })
+            .collect(),
+    }
+}
+
 /// The result of an in-turn compaction.
 pub(super) enum Compacted {
     /// A checkpoint was appended; reload the context.
