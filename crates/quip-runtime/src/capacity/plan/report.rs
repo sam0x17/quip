@@ -134,9 +134,10 @@ pub struct PlanReceipt {
     /// 595.91.07 → 600.12.01`.
     pub changes: Vec<String>,
     pub explanation: String,
-    /// The ceiling the next engine start uses with the saved settings and
-    /// receipts, and why. An external endpoint's applies at the next daemon
-    /// start.
+    /// The ceiling the saved settings and receipts give, and why. A managed
+    /// engine uses it at its next start once the daemon runs these settings;
+    /// the daemon reads settings when it starts. An external endpoint's
+    /// applies at the next daemon start.
     pub effective_context_tokens: Option<u64>,
     pub effective_cause: Option<String>,
 }
@@ -336,15 +337,19 @@ impl ProbePlan {
             self.receipt.effective_context_tokens,
             &self.receipt.effective_cause,
         ) {
-            let start = if self.backend.as_deref() == Some("external") {
-                "daemon"
+            // The plan does not ask the daemon which settings it runs.
+            line(if self.backend.as_deref() == Some("external") {
+                format!(
+                    "  The next daemon start uses {} tokens ({cause}).",
+                    grouped(tokens)
+                )
             } else {
-                "engine"
-            };
-            line(format!(
-                "  The next {start} start uses {} tokens ({cause}).",
-                grouped(tokens)
-            ));
+                format!(
+                    "  An engine start with the saved settings uses {} tokens ({cause}); the \
+                     daemon applies changed settings when it starts.",
+                    grouped(tokens)
+                )
+            });
         }
         line(String::new());
         line("Pins".into());

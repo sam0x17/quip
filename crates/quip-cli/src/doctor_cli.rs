@@ -508,17 +508,17 @@ fn check_settings(
             return;
         }
     };
+    let desired = snapshot.as_ref().map(|snapshot| &snapshot.stamp);
+    let mut runs_saved = false;
     match store.load_applied(&paths.state) {
-        Ok(record) => check_applied(
-            report,
-            snapshot.as_ref().map(|snapshot| &snapshot.stamp),
-            record.as_ref(),
-            identity,
-        ),
+        Ok(record) => {
+            check_applied(report, desired, record.as_ref(), identity);
+            runs_saved = runs_saved_settings(desired, record.as_ref(), identity);
+        }
         Err(error) => report.record("applied_settings", Status::Failed, error.to_string()),
     }
 
-    if let Some(snapshot) = snapshot {
+    if let Some(snapshot) = &snapshot {
         check_backend(
             report,
             &snapshot.settings,
@@ -526,33 +526,68 @@ fn check_settings(
             executable,
             credential_mode,
         );
-        check_context(report, &snapshot.settings, paths, live_context);
+        check_context(report, &snapshot.settings, paths, live_context, runs_saved);
         check_lightpanda(report, &snapshot.settings);
     }
 }
 
+/// Whether the running daemon applied exactly the saved settings, without
+/// startup overrides. Only then does its next engine start use what the
+/// saved settings resolve to.
+fn runs_saved_settings(
+    desired: Option<&SettingsStamp>,
+    applied: Option<&AppliedSettings>,
+    identity: Option<&DaemonIdentity>,
+) -> bool {
+    applied.is_some_and(|applied| {
+        identity == Some(&applied.daemon)
+            && desired.is_some()
+            && applied.captured.as_ref() == desired
+            && !applied.has_overrides
+    })
+}
+
 /// Report the requested and effective context ceilings and why they differ.
+/// `runs_saved` says whether the running daemon applied the saved settings.
 fn check_context(
     report: &mut Report,
     settings: &Settings,
     paths: &RuntimePaths,
     live_context: Option<u64>,
+    runs_saved: bool,
 ) {
     let Some(target) = CapacityTarget::for_installation(settings, &paths.config) else {
         return;
     };
-    let managed = !matches!(settings.execution, ExecutionSettings::ExternalQwen(_));
-    let (status, detail) = context_detail(&target.resolve(&paths.state), managed, live_context);
+    let applies = match settings.execution {
+        ExecutionSettings::ExternalQwen(_) => Applies::DaemonStart,
+        _ if runs_saved => Applies::EngineStart,
+        _ => Applies::SavedSettings,
+    };
+    let (status, detail) = context_detail(&target.resolve(&paths.state), applies, live_context);
     report.record("context", status, detail);
 }
 
+/// When the ceiling that the saved settings and receipts resolve to now
+/// takes effect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Applies {
+    /// An external endpoint's: the daemon resolves it when it starts.
+    DaemonStart,
+    /// A managed engine's, whose running daemon applied the saved settings:
+    /// the daemon resolves the receipt each time it starts the engine.
+    EngineStart,
+    /// A managed engine's, whose saved settings no running daemon applied
+    /// yet: the daemon reads settings when it starts.
+    SavedSettings,
+}
+
 /// The context check for `capacity`, which the saved settings and receipts
-/// resolve to now, against `live`, the running daemon's ceiling. A managed
-/// engine resolves its ceiling each time it starts, and an external
-/// endpoint's when the daemon starts, so the running one can be older.
+/// resolve to now, against `live`, the running daemon's ceiling, which can
+/// be older.
 fn context_detail(
     capacity: &ContextCapacity,
-    managed: bool,
+    applies: Applies,
     live: Option<u64>,
 ) -> (Status, String) {
     let mut status = if capacity.ignored.is_some() {
@@ -560,34 +595,37 @@ fn context_detail(
     } else {
         Status::Ok
     };
-    let applies = if live == Some(capacity.limit) {
+    let when = if live == Some(capacity.limit) {
         "the running daemon uses"
-    } else if managed {
+    } else if applies == Applies::EngineStart {
         "the next engine start uses"
     } else {
         "the next daemon start uses"
     };
     let mut detail = format!(
-        "Requested {} tokens; {applies} an effective ceiling of {} tokens ({}).",
+        "Requested {} tokens; {when} an effective ceiling of {} tokens ({}).",
         grouped(capacity.configured),
         grouped(capacity.limit),
         capacity.cause()
     );
     if let Some(live) = live.filter(|live| *live != capacity.limit) {
         status = Status::Notice;
-        detail.push_str(&if managed {
-            format!(
-                " The running engine uses {} tokens. The daemon reads capacity receipts each \
+        let live = grouped(live);
+        detail.push_str(&match applies {
+            Applies::EngineStart => format!(
+                " The running engine uses {live} tokens. The daemon reads capacity receipts each \
                  time it starts the engine, so `quip engine restart` applies a new one; \
-                 settings apply when the daemon starts.",
-                grouped(live)
-            )
-        } else {
-            format!(
-                " The running daemon uses {} tokens; it reads settings and capacity receipts \
-                 when it starts.",
-                grouped(live)
-            )
+                 settings apply when the daemon starts."
+            ),
+            Applies::SavedSettings => format!(
+                " The running engine uses {live} tokens. The running daemon has not applied the \
+                 saved settings, so `quip engine restart` still uses the settings it started \
+                 with; restart the daemon to apply them."
+            ),
+            Applies::DaemonStart => format!(
+                " The running daemon uses {live} tokens; it reads settings and capacity receipts \
+                 when it starts."
+            ),
         });
     }
     detail.push_str(" Chats can choose a lower ceiling in /model.");
@@ -853,21 +891,21 @@ mod tests {
                         (configured backend limit; not measured on this host).";
         let choose = " Chats can choose a lower ceiling in /model.";
         assert_eq!(
-            context_detail(&capacity, true, None),
+            context_detail(&capacity, Applies::EngineStart, None),
             (
                 Status::Ok,
                 resolved.replace("{}", "the next engine start uses") + choose
             )
         );
         assert_eq!(
-            context_detail(&capacity, true, Some(65_536)),
+            context_detail(&capacity, Applies::EngineStart, Some(65_536)),
             (
                 Status::Ok,
                 resolved.replace("{}", "the running daemon uses") + choose
             )
         );
         assert_eq!(
-            context_detail(&capacity, true, Some(32_768)),
+            context_detail(&capacity, Applies::EngineStart, Some(32_768)),
             (
                 Status::Notice,
                 resolved.replace("{}", "the next engine start uses")
@@ -877,6 +915,95 @@ mod tests {
                     + choose
             )
         );
+    }
+
+    /// Saved settings that the running daemon has not applied, such as a
+    /// context pin saved while work was active, take effect at the next
+    /// daemon start, not at `quip engine restart`.
+    #[test]
+    fn saved_settings_the_running_daemon_has_not_applied_wait_for_a_daemon_start() {
+        let capacity = ContextCapacity::configured(65_536);
+        assert_eq!(
+            context_detail(&capacity, Applies::SavedSettings, Some(1_048_576)),
+            (
+                Status::Notice,
+                "Requested 65,536 tokens; the next daemon start uses an effective ceiling of \
+                 65,536 tokens (configured backend limit; not measured on this host). The \
+                 running engine uses 1,048,576 tokens. The running daemon has not applied the \
+                 saved settings, so `quip engine restart` still uses the settings it started \
+                 with; restart the daemon to apply them. Chats can choose a lower ceiling in \
+                 /model."
+                    .into()
+            )
+        );
+        assert!(
+            context_detail(&capacity, Applies::SavedSettings, None)
+                .1
+                .contains("the next daemon start uses")
+        );
+
+        let stamp = |revision| SettingsStamp {
+            revision,
+            digest: format!("sha256:{revision}"),
+        };
+        let daemon = DaemonIdentity {
+            instance_id: quip_types::CommandId::new(),
+            pid: 4_242,
+            state_dir: "/state".into(),
+            config_dir: "/config".into(),
+            executable: "/bin/quip".into(),
+            service_id: None,
+        };
+        let applied = AppliedSettings {
+            application: "quip".into(),
+            schema_version: 1,
+            state_dir: "/state".into(),
+            config_dir: "/config".into(),
+            daemon: daemon.clone(),
+            captured: Some(stamp(3)),
+            effective_digest: "sha256:effective".into(),
+            has_overrides: false,
+            applied_at_ms: 1,
+        };
+        let saved = stamp(3);
+        assert!(runs_saved_settings(
+            Some(&saved),
+            Some(&applied),
+            Some(&daemon)
+        ));
+        // Saved again since the daemon started.
+        assert!(!runs_saved_settings(
+            Some(&stamp(4)),
+            Some(&applied),
+            Some(&daemon)
+        ));
+        // Started with overrides, recorded by another daemon, with no
+        // daemon running, or with no saved settings.
+        let overridden = AppliedSettings {
+            has_overrides: true,
+            ..applied.clone()
+        };
+        let other = DaemonIdentity {
+            pid: 4_343,
+            ..daemon.clone()
+        };
+        assert!(!runs_saved_settings(
+            Some(&saved),
+            Some(&overridden),
+            Some(&daemon)
+        ));
+        assert!(!runs_saved_settings(
+            Some(&saved),
+            Some(&applied),
+            Some(&other)
+        ));
+        assert!(!runs_saved_settings(Some(&saved), Some(&applied), None));
+        assert!(!runs_saved_settings(Some(&saved), None, Some(&daemon)));
+        let startup = AppliedSettings {
+            captured: None,
+            ..applied
+        };
+        assert!(!runs_saved_settings(None, Some(&startup), Some(&daemon)));
     }
 
     #[test]

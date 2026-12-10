@@ -697,6 +697,8 @@ fn the_linux_plan_predicts_the_qualified_decision_without_an_engine() {
          weights are read from disk, at most 20 minutes; --plan stops nothing",
         "Fallback without a matching receipt: 32,768 tokens, which set this profile's ceiling \
          until a probe measures it; the same as the planned conservative fallback.",
+        "  An engine start with the saved settings uses 32,768 tokens (conservative automatic \
+         limit; not measured on this host); the daemon applies changed settings when it starts.",
     ] {
         assert!(
             text.contains(expected),
@@ -1108,6 +1110,10 @@ fn mac_external_and_unsupported_plans() {
     assert_eq!(plan.backend.as_deref(), Some("external"));
     assert_eq!(plan.prediction.context_tokens, Some(65_536));
     assert_eq!(plan.fallback.planned, 65_536);
+    assert!(plan.render().contains(
+        "\n  The next daemon start uses 65,536 tokens (configured backend limit; not measured \
+         on this host).\n"
+    ));
 
     // A Mac below the 96 GiB floor, or one whose memory is unknown, runs no
     // instance: the plan says so instead of predicting a context.
