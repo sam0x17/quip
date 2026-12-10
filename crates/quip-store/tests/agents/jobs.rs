@@ -324,3 +324,48 @@ fn a_journal_with_agents_takes_the_jobs_step_cleanly() {
     );
     assert!(fixture.store.running_job(fixture.root).unwrap().is_none());
 }
+
+/// Only a question, a redirect, or anything the user sent, while unread,
+/// needs a reply soon enough to detach a long call.
+#[test]
+fn mail_needs_a_reply_when_it_asks_redirects_or_comes_from_the_user() {
+    let mut fixture = Fixture::new();
+    let (root, branch) = (fixture.root, fixture.branch);
+    let child = fixture.spawn(root);
+    let child_lease = fixture.run_agent(&child);
+    let root_lease = fixture.run(root, branch);
+    let (parent, writer) = (
+        AgentActor::Session {
+            id: root,
+            lease: root_lease,
+        },
+        AgentActor::Session {
+            id: child.id,
+            lease: child_lease,
+        },
+    );
+    assert!(!fixture.store.reply_needed_mail(root).unwrap());
+    let update = send(child.id, root, MailKind::Update, None, "Halfway there.");
+    accepted(fixture.operation(writer, &update).unwrap());
+    assert!(!fixture.store.reply_needed_mail(root).unwrap());
+    let question = send(child.id, root, MailKind::Question, None, "Which fixture?");
+    let question = accepted(fixture.operation(writer, &question).unwrap());
+    assert!(fixture.store.reply_needed_mail(root).unwrap());
+    consume(
+        &mut fixture,
+        root,
+        branch,
+        root_lease,
+        question.item.sequence,
+    );
+    assert!(!fixture.store.reply_needed_mail(root).unwrap());
+    // The user, acting as the child, sends an update.
+    let user = send(child.id, root, MailKind::Update, None, "Use the second.");
+    accepted(fixture.operation(AgentActor::User, &user).unwrap());
+    assert!(fixture.store.reply_needed_mail(root).unwrap());
+
+    assert!(!fixture.store.reply_needed_mail(child.id).unwrap());
+    let redirect = send(root, child.id, MailKind::Redirect, None, "Stop and test.");
+    accepted(fixture.operation(parent, &redirect).unwrap());
+    assert!(fixture.store.reply_needed_mail(child.id).unwrap());
+}

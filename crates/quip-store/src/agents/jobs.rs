@@ -139,8 +139,8 @@ impl Store {
     }
 
     /// Whether mail that needs a reply waits unread for the session: a
-    /// question, a redirect, or anything the user sent. It makes a long
-    /// `bash` call of the session detach.
+    /// question, a redirect, or anything the user sent, other than a quiet
+    /// note. It makes a long `bash` call of the session detach.
     pub fn reply_needed_mail(&self, session_id: SessionId) -> Result<bool> {
         if !schema_available(&self.connection)? {
             return Ok(false);
@@ -149,6 +149,7 @@ impl Store {
             "SELECT EXISTS(SELECT 1 FROM mail m JOIN agent_mail a ON a.id = m.id
                  JOIN mailbox_cursors b ON b.session_id = m.recipient
              WHERE m.recipient = ?1 AND m.sequence > b.consumed AND m.sender != m.recipient
+               AND coalesce(json_extract(a.record, '$.quiet'), 0) = 0
                AND (json_extract(m.record, '$.mail.kind') IN ('question','redirect')
                     OR json_extract(a.record, '$.origin') = 'user'))",
             [session_id.to_string()],
