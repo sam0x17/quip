@@ -2,7 +2,8 @@
 //!
 //! A native export is one JSONL envelope: a header, every branch, every node
 //! in its original order, any reviewed Pi import provenance (including the
-//! original Pi bytes), the attachments those records reference, and a trailing
+//! original Pi bytes), metadata about any Claude Code or Codex import (never
+//! its source), the attachments those records reference, and a trailing
 //! SHA-256 of all preceding bytes. Runs, tool invocations, goals, agents, mail
 //! cursors, queued input, model preferences, and environment snapshots stay on
 //! the machine that recorded them. Readers and writers stream records. Apart
@@ -14,10 +15,12 @@ mod html;
 mod import;
 
 pub use html::HtmlHeader;
-pub(crate) use import::is_transferred_session;
 pub use import::{IMPORTED_SYSTEM_PROMPT, SessionImportRequest, without_system_prompt};
+pub(crate) use import::{
+    is_transferred_session, validate_payload as validate_imported_payload, with_reserved_kinds,
+};
 
-use crate::{pi_import::PiImportRevision, *};
+use crate::{foreign_import::ForeignImportMetadata, pi_import::PiImportRevision, *};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use std::{
@@ -34,6 +37,7 @@ pub const MAX_EXPORT_BRANCHES: u64 = 1_000_000;
 pub const MAX_EXPORT_BLOBS: u64 = 100_000;
 const MAX_EXPORT_PI_REVISIONS: u64 = 10_000;
 const MAX_EXPORT_PI_ENTRIES: u64 = 4_000_000;
+const MAX_EXPORT_FOREIGN_IMPORTS: u64 = 10_000;
 /// A node record is at most 1 MiB; the rest leaves room for the envelope.
 const MAX_LINE_BYTES: usize = MAX_RECORD_BYTES + 64 * 1024;
 /// Raw attachment bytes per chunk record.
@@ -78,6 +82,9 @@ enum Record {
     PiRevision(Box<PiImportRevision>),
     PiEntry(PiEntryRecord),
     PiBranch(PiBranchRecord),
+    /// A Claude Code or Codex import: metadata only. The source stays in the
+    /// journal that imported it.
+    ForeignImport(Box<ForeignImportMetadata>),
     /// Introduces the chunk records that carry this attachment's bytes.
     Blob(BlobRef),
     BlobChunk(ChunkRecord),
@@ -114,8 +121,16 @@ struct Counts {
     pi_revisions: u64,
     pi_entries: u64,
     pi_branches: u64,
+    /// Absent unless the chat holds a Claude Code or Codex import, so other
+    /// exports keep the format older releases read.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    foreign_imports: u64,
     blobs: u64,
     blob_bytes: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -450,6 +465,7 @@ trait Visitor {
     fn pi_revision(&mut self, revision: PiImportRevision) -> Result<()>;
     fn pi_entry(&mut self, entry: PiEntryRecord) -> Result<()>;
     fn pi_branch(&mut self, branch: PiBranchRecord) -> Result<()>;
+    fn foreign_import(&mut self, record: ForeignImportMetadata) -> Result<()>;
     /// Consume an attachment's bytes. The walker verifies their length and digest.
     fn blob(&mut self, reference: &BlobRef, bytes: &mut dyn Read) -> Result<()>;
 }
@@ -461,6 +477,7 @@ enum Section {
     PiRevisions,
     PiEntries,
     PiBranches,
+    ForeignImports,
     Blobs,
 }
 
@@ -531,6 +548,17 @@ fn walk(reader: impl BufRead, visitor: &mut impl Visitor) -> Result<(Header, Str
                     return Err(invalid("the export has more Pi branches than it declares"));
                 }
                 visitor.pi_branch(branch)?;
+            }
+            Record::ForeignImport(record) => {
+                advance(Section::ForeignImports, &mut section)?;
+                seen.foreign_imports += 1;
+                if seen.foreign_imports > header.counts.foreign_imports {
+                    return Err(invalid(
+                        "the export has more foreign import records than it declares",
+                    ));
+                }
+                record.validate()?;
+                visitor.foreign_import(*record)?;
             }
             Record::Blob(blob) => {
                 advance(Section::Blobs, &mut section)?;
@@ -640,6 +668,7 @@ fn validate_header(header: &Header) -> Result<()> {
         || counts.blob_bytes > MAX_SESSION_EXPORT_BYTES
         || counts.pi_revisions > MAX_EXPORT_PI_REVISIONS
         || counts.pi_entries > MAX_EXPORT_PI_ENTRIES
+        || counts.foreign_imports > MAX_EXPORT_FOREIGN_IMPORTS
         || counts.pi_branches > counts.branches
         || (counts.pi_revisions == 0 && (counts.pi_entries != 0 || counts.pi_branches != 0))
     {
@@ -865,6 +894,9 @@ impl Visitor for Inspector {
     }
     fn pi_branch(&mut self, branch: PiBranchRecord) -> Result<()> {
         self.0.pi_branch(&branch)
+    }
+    fn foreign_import(&mut self, _: ForeignImportMetadata) -> Result<()> {
+        Ok(())
     }
     fn blob(&mut self, _: &BlobRef, bytes: &mut dyn Read) -> Result<()> {
         std::io::copy(bytes, &mut std::io::sink())?;

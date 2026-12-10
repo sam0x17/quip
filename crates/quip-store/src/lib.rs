@@ -13,6 +13,7 @@ mod commands;
 mod compact;
 mod ephemeral;
 mod error;
+mod foreign_import;
 mod goals;
 mod input_queue;
 mod migration;
@@ -27,7 +28,13 @@ pub use agents::turns::{AgentTurnClaim, AgentTurnTrigger};
 pub use agents::{AgentActor, AgentExecution, AgentPolicy};
 pub use blobs::{BlobReader, BlobStore, MAX_BLOB_RANGE_BYTES};
 pub use branch_summary::BranchSummaryPlan;
+pub use compact::checkpoint_payload;
 pub use error::{Result, StoreError};
+pub use foreign_import::{
+    ForeignCheckpoint, ForeignEntryRole, ForeignImportDetails, ForeignImportMetadata,
+    ForeignImportOutcome, ForeignImportRequest, ForeignImportRevision, ForeignSourceIdentity,
+    MAX_FOREIGN_NODES, MAX_FOREIGN_SOURCE_BYTES, PreparedForeignImport, PreparedForeignNode,
+};
 pub use goals::{
     GOAL_EVENT_MEDIA_TYPE, GOAL_STATE_MEDIA_TYPE, GoalOperationExecution, GoalTransaction,
 };

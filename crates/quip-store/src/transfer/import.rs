@@ -22,6 +22,10 @@ struct ImportRecord {
     imported_at: TimestampMs,
     first_event: EventSequence,
     last_event: EventSequence,
+    /// Claude Code or Codex imports the exporting journal recorded, kept as
+    /// provenance. Their sources never travel.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    foreign_imports: Vec<ForeignImportMetadata>,
 }
 
 impl Store {
@@ -86,6 +90,7 @@ impl Store {
             identity: format!("transfer:{session_id}"),
             graph: Graph::default(),
             branch_revision: None,
+            foreign: Vec::new(),
         };
         let (header, digest) = walk(reader, &mut importer)?;
         if digest != sha256 {
@@ -187,7 +192,7 @@ pub fn with_reserved_kinds(payload: NodePayload) -> NodePayload {
 }
 
 /// Content rules that native appends enforce, applied to imported records.
-pub(super) fn validate_payload(payload: &NodePayload) -> Result<()> {
+pub(crate) fn validate_payload(payload: &NodePayload) -> Result<()> {
     validate_record_size(payload)?;
     let content = match payload {
         NodePayload::Message(message) => Some(message.content.as_slice()),
@@ -249,6 +254,7 @@ struct Importer<'a> {
     /// Checks each record against the ones before it, as inspection did.
     graph: Graph,
     branch_revision: Option<(BranchId, Revision)>,
+    foreign: Vec<ForeignImportMetadata>,
 }
 
 impl Importer<'_> {
@@ -317,6 +323,7 @@ impl Importer<'_> {
             imported_at: self.now,
             first_event: self.first_event,
             last_event,
+            foreign_imports: self.foreign,
         };
         c.execute(
             "INSERT INTO session_imports(sha256, session_id, format_version, record)
@@ -532,6 +539,11 @@ impl Visitor for Importer<'_> {
                 ],
             )
             .map_err(inconsistent)?;
+        Ok(())
+    }
+
+    fn foreign_import(&mut self, record: ForeignImportMetadata) -> Result<()> {
+        self.foreign.push(record);
         Ok(())
     }
 

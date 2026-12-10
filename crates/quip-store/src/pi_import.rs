@@ -422,16 +422,24 @@ pub(super) fn require_editable(connection: &Connection, branch: &Branch) -> Resu
             "branch contains unresolved read-only Pi history".into(),
         ));
     }
+    if foreign_import::is_read_only_branch(connection, branch)? {
+        return Err(StoreError::Conflict(
+            "branch contains read-only imported history".into(),
+        ));
+    }
     Ok(())
 }
 
-/// Whether a chat holds history recorded elsewhere: a reviewed Pi import or a
-/// native export from another journal. Such history never runs as pending work.
+/// Whether a chat holds history recorded elsewhere: a reviewed Pi import, a
+/// Claude Code or Codex import, or a native export from another journal. Such
+/// history never runs as pending work.
 pub(super) fn is_imported_session(connection: &Connection, id: SessionId) -> Result<bool> {
     if !schema_available(connection)? {
         return Ok(false);
     }
-    if transfer::is_transferred_session(connection, id)? {
+    if transfer::is_transferred_session(connection, id)?
+        || foreign_import::is_foreign_session(connection, id)?
+    {
         return Ok(true);
     }
     Ok(connection.query_row(
