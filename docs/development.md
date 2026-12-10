@@ -2533,7 +2533,13 @@ change to the commands `StoreSink` issues bumps `SINK_VERSION`. Builders take a 
 and rename a finished build into place. A run copies the state into its own
 directory with `Fixture::copy_state` and resets the project with
 `Fixture::reset_cwd`; the fixture itself is never opened by a daemon and never
-holds `binding.json`. The default cache is `.local/perf/fixtures` in the
+holds `binding.json`. A fixture that turn scenarios run on (`tail`, `small`,
+`long`, `long-active`, `active@N`) is admitted before its manifest is written:
+the daemon's own journal worker (`quip_runtime::bench::journal`, behind
+`quip-runtime`'s `bench` feature) loads the target branch, the request is
+prepared, and the context plus fixed costs must stay 2% below the compaction
+trigger, or the build fails naming the profile, seed, check and shortfall. The
+default cache is `.local/perf/fixtures` in the
 checkout, which Git ignores; tests build fixtures in temporary directories
 instead. `guard::Guard` refuses every live and legacy state and config
 directory (`~/.local/share/quip`, `~/.quip`, the `strapon` and qwen-pi
@@ -2588,6 +2594,25 @@ processes and the memory pressure during each gated scenario, and
 `hostinfo::neighbor_processes` records engines and other Quip processes
 without stopping them. Their tests use loopback fakes, captured `/proc` text
 and the test process itself, never a live installation or a real model.
+
+### Microbenchmarks
+
+`quip-bench`'s criterion target `micro` (`src/benches/micro.rs`) measures the
+`projection`, `stream`, `mail`, `ipc` and `store` groups of
+[Performance](performance/README.md#microbenchmarks). It reaches private
+stages through hidden, unstable modules behind features that only the harness
+turns on: `quip-runtime`'s `bench` (`bench::journal`, the daemon's journal
+worker on its own thread) and `quip-models`' `bench` (`decode_sse`,
+`assemble` and `request_body`, the provider's stream and request stages; a
+test checks them against `OpenAiProvider::stream` on a recorded stream).
+`cargo test` runs every case once on the `tail` fixture in a temporary cache,
+so the workspace tests cover the target; `cargo bench` measures on the cached
+full fixtures:
+
+```sh
+cargo test -p quip-bench --bench micro --locked
+cargo bench -p quip-bench --bench micro --locked --target-dir target/perf
+```
 
 ### Fault injection
 

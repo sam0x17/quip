@@ -2,9 +2,9 @@
 
 Quip's performance harness: deterministic synthetic histories, cached
 fixture stores, sample statistics, reports and baselines, a fake model
-backend, a recording proxy, process metrics and qualification sampling now,
-and the terminal harness and scenarios of the performance design as they
-land. Budgets, methods and the threshold policy are in
+backend, a recording proxy, process metrics, qualification sampling and the
+criterion microbenchmarks now, and the terminal harness and scenarios of the
+performance design as they land. Budgets, methods and the threshold policy are in
 [docs/performance](../../docs/performance/README.md).
 
 This package is a workspace harness like `quip-test-support`. It is never
@@ -372,6 +372,47 @@ overlapping subtrees once, on Linux through the visited processes' threads'
 without them), and `cpu_time(pid)` reads only `/proc/<pid>/stat`, never the
 memory maps. The `/proc` readers take the directory as an argument and are
 tested on captured files on every platform.
+
+## Microbenchmarks (`micro`)
+
+The criterion target `micro` (`src/benches/micro.rs`, `harness = false`)
+runs the groups in `micro::GROUPS`: `projection`, `stream`, `mail`, `ipc` and
+`store`, listed case by case in
+[Performance](../../docs/performance/README.md#microbenchmarks).
+`micro::cases(group, &context)` builds a group's `Case`s, each an ID, an
+optional throughput and a `Routine` that times `iterations` operations and
+returns the elapsed time, which the target hands to criterion's
+`iter_custom`. Everything a case needs (fixtures, state copies, a daemon,
+runtimes) is set up while its group is built, and connections before each
+run, so no setup falls inside a timing.
+
+`Scale::from_args` follows criterion: `--bench` without `--test` is
+`Scale::Full`, the cached fixtures of the default root and the catalog's
+sizes; anything else, as under `cargo test`, is `Scale::Test`, one iteration
+of each case on the `tail` fixture and small inputs in a temporary cache. The
+`Context` opens its fixture cache and scratch directory through
+`Guard::from_environment()`, and every case works on its own copy of a
+fixture's state in that scratch directory.
+
+Private stages are reached through hidden, unstable modules behind features
+only this crate turns on: `quip-runtime`'s `bench` gives
+`bench::journal(path)`, the daemon's journal worker on its own thread, and
+`quip-models`' `bench` gives `decode_sse`, `assemble` and `request_body`, the
+provider's stream and request stages, which `quip-models`'
+`tests/bench_facade.rs` checks against `OpenAiProvider` on a recorded
+stream.
+
+The `ipc` and `mail` groups serve a copy of the `long` fixture with
+`quip_runtime::serve` on a thread and runtime of their own, under a short
+`/tmp` root that keeps the socket path within macOS's limit. A daemon binds
+only an empty state directory, so a first daemon binds it and stops, its
+files other than `binding.json` and `daemon.lock` are removed, and the
+fixture's files move in before the measured daemon starts.
+
+```sh
+cargo test -p quip-bench --bench micro --locked
+cargo bench -p quip-bench --bench micro --locked --target-dir target/perf
+```
 
 ## `quip-perf`
 
