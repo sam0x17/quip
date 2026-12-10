@@ -55,8 +55,9 @@ use tokio::sync::{OwnedMutexGuard, watch};
 /// How long a lifecycle stop or `quip engine stop` waits for a cancelled
 /// probe to end.
 pub(crate) const PROBE_CANCEL_BOUND: Duration = Duration::from_secs(30);
-/// The longest wait for running work a request may ask for.
-const MAX_PROBE_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
+/// The longest wait for running work a request may ask for. New turns
+/// wait as long.
+const MAX_PROBE_WAIT: Duration = Duration::from_secs(60 * 60);
 /// How long an orphan probe engine gets to exit after SIGTERM.
 const ORPHAN_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -167,6 +168,38 @@ impl ProbeHandle {
             ),
         )
     }
+}
+
+/// Why a new turn or summary is refused while a probe whose progress is
+/// `progress` holds dispatch. It starts with [`PROBE_HOLD_PREFIX`] and asks
+/// for the same command again, as clients do until the probe ends.
+pub(crate) fn hold_message(progress: Option<&ProbeProgress>) -> String {
+    let doing = match progress.and_then(|progress| progress.phase) {
+        None | Some(ProbePhase::Requested | ProbePhase::Pending) => {
+            "is waiting for running work to finish".to_owned()
+        }
+        Some(ProbePhase::Stopping) => "is stopping the engine".to_owned(),
+        Some(ProbePhase::Measuring | ProbePhase::Deciding) => {
+            let mut text = "is measuring the engine".to_owned();
+            if let Some(step) = progress.map(|progress| &progress.step)
+                && step.steps > 0
+            {
+                text.push_str(&format!(" (step {} of {}", step.step, step.steps));
+                match step.eta.map(|eta| eta.as_secs().div_ceil(60)) {
+                    Some(0) | None => {}
+                    Some(1) => text.push_str(", about a minute left"),
+                    Some(minutes) => text.push_str(&format!(", about {minutes} minutes left")),
+                }
+                text.push(')');
+            }
+            text
+        }
+        Some(ProbePhase::Applying | ProbePhase::Restoring) => {
+            "is starting the engine again".to_owned()
+        }
+        Some(_) => "is ending".to_owned(),
+    };
+    format!("{PROBE_HOLD_PREFIX}{doing}; retry the same command ID")
 }
 
 /// How a probe transition ended.
@@ -347,6 +380,7 @@ impl EngineController {
             },
         };
         let before = Some(summary(&managed.routes.capacity().capacity));
+        let routes = managed.routes.clone();
         let run_id = CommandId::new().to_string();
         let plan = managed.plan.clone();
         #[cfg(test)]
@@ -399,6 +433,7 @@ impl EngineController {
             left_stopped: false,
         };
         let mut controller = ProbeController::new(&paths.state, host);
+        routes.follow_probe(Some(controller.progress()));
         let handle = ProbeHandle {
             run_id,
             started_at: crate::now_ms(),
@@ -644,6 +679,7 @@ impl ProbeHost for DaemonHost {
         routes.set_probing(false);
         self.guard = None;
         routes.open_dispatch();
+        routes.follow_probe(None);
     }
 }
 

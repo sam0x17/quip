@@ -32,11 +32,6 @@ use tokio::{
     task::{Id, JoinError, JoinSet},
 };
 
-/// Why a turn or summary waits while a capacity probe holds dispatch. The
-/// phrase "retry the same command ID" makes clients retry it.
-pub(crate) const PROBE_HOLD: &str =
-    "a hardware probe is waiting for running work to finish; retry the same command ID";
-
 /// Explicit endpoint configuration for development and externally managed engines.
 /// Managed settings and service ownership are added above this layer.
 #[derive(Clone)]
@@ -363,6 +358,16 @@ impl Supervisor {
             .is_some_and(|routes| routes.dispatch_closed())
     }
 
+    /// Why a new turn or summary is refused while a capacity probe holds
+    /// dispatch. The phrase "retry the same command ID" makes clients
+    /// retry it.
+    pub(crate) fn probe_hold(&self) -> Option<String> {
+        self.config
+            .engine_routes
+            .as_ref()
+            .and_then(|routes| routes.probe_hold())
+    }
+
     fn at_active_work_limit(&self) -> bool {
         self.active.len() + self.branch_summaries.len() + self.user_shells.tasks.len()
             >= self.config.max_active_runs
@@ -665,8 +670,8 @@ impl Supervisor {
                 "active-run limit reached; retry the same command ID",
             ));
         }
-        if self.dispatch_closed() {
-            return Err(protocol(ErrorCode::Busy, PROBE_HOLD));
+        if let Some(hold) = self.probe_hold() {
+            return Err(protocol(ErrorCode::Busy, hold));
         }
         if let Command::ResumeRun { run_id, .. } = &request.command
             && self.active.contains_key(run_id)

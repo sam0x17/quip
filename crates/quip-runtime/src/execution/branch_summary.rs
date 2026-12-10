@@ -316,8 +316,8 @@ impl Supervisor {
         if !start {
             return Ok(request.terminal(SummaryState::Interrupted));
         }
-        if self.dispatch_closed() {
-            return Err(protocol(ErrorCode::Busy, super::PROBE_HOLD));
+        if let Some(hold) = self.probe_hold() {
+            return Err(protocol(ErrorCode::Busy, hold));
         }
         if self.branch_summaries.owns_session(session)
             || self.active.values().any(|run| run.session_id == session)

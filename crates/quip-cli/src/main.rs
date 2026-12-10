@@ -635,10 +635,9 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 | Action::Resume { .. }
                 | Action::Continue => unreachable!(),
             };
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&client.request(request).await?)?
-            );
+            // A prompt or resume waits while a capacity probe holds new turns.
+            let result = print::request_past_probe(&mut client, request).await?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
         }
     }
     Ok(())

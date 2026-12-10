@@ -398,6 +398,80 @@ async fn disconnected_mutation_reuses_the_exact_durable_command() {
     .expect("receipt retry must finish");
 }
 
+/// While a capacity probe holds new turns, a submitted prompt stays
+/// pending with the probe's progress in the status line, and the same
+/// command is accepted once the probe has ended.
+#[tokio::test]
+async fn a_prompt_held_by_a_capacity_probe_says_so_and_retries_the_same_command() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let pending =
+            prompt_pending(session.clone(), branch.clone(), &"after the probe".into(), None)
+                .unwrap();
+        let ClientAction::StartTurn(request) = &pending.action else {
+            panic!()
+        };
+        let expected = request.clone();
+        let Command::BeginTurn { id: run_id, .. } = request.command else {
+            panic!()
+        };
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let first = read_request(&mut stream).await;
+            assert!(matches!(&first.action, ClientAction::StartTurn(command) if **command == *expected));
+            reply_result(
+                &mut stream,
+                &first,
+                Err(ProtocolError {
+                    code: ErrorCode::Busy,
+                    message: "a hardware probe is measuring the engine (step 2 of 5); retry \
+                              the same command ID"
+                        .into(),
+                }),
+            )
+            .await;
+            let retry = read_request(&mut stream).await;
+            let ClientAction::StartTurn(command) = &retry.action else {
+                panic!("expected the same turn again");
+            };
+            assert_eq!(**command, *expected);
+            let run = Run {
+                id: run_id,
+                session_id: session.id,
+                branch_id: branch.id,
+                epoch: 1,
+                state: RunState::Running,
+                reason: None,
+                pause_requested: false,
+                pause_reason: None,
+            };
+            let receipt = ServerResult::Command(Box::new(CommandOutcome {
+                command_id: command.id,
+                first_event: 1,
+                last_event: 2,
+                result: CommandResult::Run(run),
+            }));
+            reply(&mut stream, &retry, receipt).await;
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.pending = Some(pending);
+        worker.finish_pending().await.unwrap();
+        assert!(worker.pending.is_some(), "the held prompt was dropped");
+        assert!(matches!(rx.recv().await, Some(Update::Status(status))
+            if status == "Waiting: a hardware probe is measuring the engine (step 2 of 5); retrying…"));
+        worker.finish_pending().await.unwrap();
+        assert!(worker.pending.is_none());
+        assert_eq!(worker.run.as_ref().unwrap().id, run_id);
+        server.await.unwrap();
+    })
+    .await
+    .expect("the held prompt must be accepted");
+}
+
 async fn reply_to_template(
     stream: &mut BufReader<tokio::net::UnixStream>,
     session: SessionId,

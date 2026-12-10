@@ -644,10 +644,10 @@ async fn a_turn_boundary_probe_lets_running_turns_finish_and_holds_new_ones() {
     let Err(error) = refused else {
         panic!("a new turn waits during the drain: {refused:?}");
     };
-    assert_eq!(error.code, ErrorCode::Busy);
-    assert!(
-        error.message.contains("retry the same command ID"),
-        "{error:?}"
+    assert!(is_probe_hold(&error), "{error:?}");
+    assert_eq!(
+        error.message,
+        "a hardware probe is waiting for running work to finish; retry the same command ID"
     );
 
     // The running turn's tool call and next request go on.
@@ -673,6 +673,15 @@ async fn a_turn_boundary_probe_lets_running_turns_finish_and_holds_new_ones() {
     // The probe starts once the turn has finished, then dispatch reopens.
     let engine_pid = harness.script.measuring().await;
     assert!(alive(engine_pid));
+    let refused = ask(&mut client, ClientAction::StartTurn(Box::new(held.clone()))).await;
+    let Err(error) = refused else {
+        panic!("a new turn waits while the probe measures: {refused:?}");
+    };
+    assert!(is_probe_hold(&error), "{error:?}");
+    assert_eq!(
+        error.message,
+        "a hardware probe is measuring the engine (step 1 of 2); retry the same command ID"
+    );
     harness.script.release();
     assert_eq!(finished(&mut client).await.phase, CapacityPhase::Applied);
     let accepted = turn_run(ask(&mut client, ClientAction::StartTurn(Box::new(held))).await);

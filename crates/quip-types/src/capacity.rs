@@ -7,8 +7,19 @@
 //! Every field a later daemon may add has a default, so older replies still
 //! decode.
 
-use crate::TimestampMs;
+use crate::{ErrorCode, ProtocolError, TimestampMs};
 use serde::{Deserialize, Serialize};
+
+/// How the daemon's refusal of a new turn or summary begins while a
+/// capacity probe holds new work. The refusal is `Busy`, names what the
+/// probe is doing and ends with "retry the same command ID": nothing was
+/// accepted, and the same command is accepted once the probe has ended.
+pub const PROBE_HOLD_PREFIX: &str = "a hardware probe ";
+
+/// Whether `error` refuses new work only until a capacity probe ends.
+pub fn is_probe_hold(error: &ProtocolError) -> bool {
+    error.code == ErrorCode::Busy && error.message.starts_with(PROBE_HOLD_PREFIX)
+}
 
 /// A capacity request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,7 +46,8 @@ pub struct CapacityProbeRequest {
     #[serde(default)]
     pub dry_run: bool,
     /// How long to wait for turns to finish before deferring, or the
-    /// daemon's default of ten minutes.
+    /// daemon's default of ten minutes. The daemon waits at most an hour,
+    /// since new turns wait as long.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_seconds: Option<u64>,
     /// Also validate PLE SSD offload on a Mac when the settings do not pin

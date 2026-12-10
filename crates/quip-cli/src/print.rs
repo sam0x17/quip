@@ -104,22 +104,38 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
     } else {
         format!("quip run show {run_id}")
     };
-    let response = tokio::select! {
-        result = request(&mut client, ClientAction::StartTurn(Box::new(command))) => result?,
-        _ = interrupts.recv() => {
-            let lease = RunLease { run_id, epoch: 1 };
-            let result = tokio::select! {
-                result = request_pause(&paths, lease, private_scope) => result,
-                _ = interrupts.recv() => {
-                    eprintln!("Turn acceptance and cancellation are unconfirmed for run {run_id} (command {command_id}); inspect `{inspect}`.");
-                    return Err(before_turn_interrupt());
+    // While a capacity probe holds new turns, nothing is accepted, and the
+    // same command goes again until the probe ends.
+    let mut held = ProbeWait::default();
+    let response = loop {
+        let result = tokio::select! {
+            result = request(&mut client, ClientAction::StartTurn(Box::new(command.clone()))) => result,
+            _ = interrupts.recv() => {
+                let lease = RunLease { run_id, epoch: 1 };
+                let result = tokio::select! {
+                    result = request_pause(&paths, lease, private_scope) => result,
+                    _ = interrupts.recv() => {
+                        eprintln!("Turn acceptance and cancellation are unconfirmed for run {run_id} (command {command_id}); inspect `{inspect}`.");
+                        return Err(before_turn_interrupt());
+                    }
+                };
+                match result {
+                    Ok(_) => eprintln!("Pause requested for possibly accepted run {run_id}; inspect `{inspect}` for cleanup status."),
+                    Err(error) => eprintln!("Cancellation is unconfirmed for possibly accepted run {run_id} (command {command_id}): {error}. Inspect `{inspect}`."),
                 }
-            };
-            match result {
-                Ok(_) => eprintln!("Pause requested for possibly accepted run {run_id}; inspect `{inspect}` for cleanup status."),
-                Err(error) => eprintln!("Cancellation is unconfirmed for possibly accepted run {run_id} (command {command_id}): {error}. Inspect `{inspect}`."),
+                return Err(before_turn_interrupt());
             }
-            return Err(before_turn_interrupt());
+        };
+        let Some(hold) = result
+            .as_ref()
+            .err()
+            .and_then(|error| probe_hold(error.as_ref()))
+        else {
+            break result?;
+        };
+        tokio::select! {
+            () = held.wait(hold) => {}
+            _ = interrupts.recv() => return Err(before_turn_interrupt()),
         }
     };
     let ServerResult::Command(receipt) = response else {
@@ -191,6 +207,61 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
             user_interrupt,
             false,
         )))
+    }
+}
+
+/// The daemon's refusal of a new turn while a capacity probe holds new
+/// work, if `error` is one.
+fn probe_hold<'a>(error: &'a (dyn Error + 'static)) -> Option<&'a ProtocolError> {
+    match error.downcast_ref::<RuntimeError>() {
+        Some(RuntimeError::Remote(error)) if is_probe_hold(error) => Some(error),
+        _ => None,
+    }
+}
+
+/// Waits between sends of a turn that a capacity probe holds, saying what
+/// the probe is doing whenever that changes.
+#[derive(Default)]
+struct ProbeWait {
+    sends: u32,
+    shown: Option<String>,
+}
+
+impl ProbeWait {
+    /// Show `hold` unless it was shown last, then wait 1, 2 and 4 seconds,
+    /// and 5 seconds from then on.
+    async fn wait(&mut self, hold: &ProtocolError) {
+        let doing = hold
+            .message
+            .trim_end_matches("; retry the same command ID")
+            .to_owned();
+        if self.shown.as_ref() != Some(&doing) {
+            eprintln!("quip: {doing}; the prompt is sent when it ends.");
+            self.shown = Some(doing);
+        }
+        let seconds = match self.sends {
+            0 => 1,
+            1 => 2,
+            2 => 4,
+            _ => 5,
+        };
+        self.sends = self.sends.saturating_add(1);
+        tokio::time::sleep(Duration::from_secs(seconds)).await;
+    }
+}
+
+/// Send `action`, and again while a capacity probe holds new turns, as
+/// `quip session prompt` and `quip run resume` do.
+pub(super) async fn request_past_probe(
+    client: &mut Client,
+    action: ClientAction,
+) -> std::result::Result<ServerResult, RuntimeError> {
+    let mut held = ProbeWait::default();
+    loop {
+        match client.request(action.clone()).await {
+            Err(RuntimeError::Remote(error)) if is_probe_hold(&error) => held.wait(&error).await,
+            result => return result,
+        }
     }
 }
 

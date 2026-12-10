@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     ExecutionConfig, Result, RuntimeError, RuntimePaths,
-    capacity::{AppliedCapacity, ContextCapacity, write_applied},
+    capacity::{AppliedCapacity, ContextCapacity, probe::ProbeProgress, write_applied},
     execution::{GenerationCapacity, protocol},
     settings::filesystem::Directory,
 };
@@ -125,6 +125,9 @@ struct Dispatch {
     /// Turns and summaries the supervisor runs, which the server loop
     /// publishes before each wait.
     owners: watch::Sender<usize>,
+    /// The progress of the probe that holds dispatch, which a refused turn
+    /// is told.
+    progress: Mutex<Option<watch::Receiver<ProbeProgress>>>,
 }
 
 struct Generation {
@@ -146,6 +149,7 @@ impl EngineRoutes {
                 closed: AtomicBool::new(false),
                 probing: AtomicBool::new(false),
                 owners: watch::channel(0).0,
+                progress: Mutex::default(),
             },
         }
     }
@@ -161,6 +165,27 @@ impl EngineRoutes {
     /// and summaries until it ends.
     pub(crate) fn dispatch_closed(&self) -> bool {
         self.dispatch.closed.load(Ordering::Acquire)
+    }
+
+    /// Why a new turn or summary is refused while a capacity probe holds
+    /// dispatch: what the probe is doing, and to retry.
+    pub(crate) fn probe_hold(&self) -> Option<String> {
+        if !self.dispatch_closed() {
+            return None;
+        }
+        let progress = self
+            .dispatch
+            .progress
+            .lock()
+            .expect("probe progress mutex")
+            .as_ref()
+            .map(|progress| progress.borrow().clone());
+        Some(probe::hold_message(progress.as_ref()))
+    }
+
+    /// Tell turns refused from now on how `progress` goes, or nothing.
+    fn follow_probe(&self, progress: Option<watch::Receiver<ProbeProgress>>) {
+        *self.dispatch.progress.lock().expect("probe progress mutex") = progress;
     }
 
     /// Publish how many turns and summaries the supervisor runs.
@@ -676,6 +701,81 @@ mod tests {
             busy(None),
             "the engine has active or queued inference; use --force to interrupt it"
         );
+    }
+
+    /// A turn refused while a probe holds dispatch is told what the probe
+    /// does, and that it may send the same command again.
+    #[test]
+    fn a_held_turn_is_told_what_the_probe_is_doing() {
+        use crate::capacity::{
+            ProbePhase,
+            probe::{ProbeProgress, StepProgress},
+        };
+        use std::time::Duration;
+        let at = |phase, step: StepProgress| {
+            super::probe::hold_message(Some(&ProbeProgress {
+                run_id: "run".into(),
+                phase: Some(phase),
+                step,
+            }))
+        };
+        assert_eq!(
+            super::probe::hold_message(None),
+            "a hardware probe is waiting for running work to finish; retry the same command ID"
+        );
+        assert_eq!(
+            at(ProbePhase::Pending, StepProgress::default()),
+            super::probe::hold_message(None)
+        );
+        assert_eq!(
+            at(ProbePhase::Stopping, StepProgress::default()),
+            "a hardware probe is stopping the engine; retry the same command ID"
+        );
+        let measuring = |eta| StepProgress {
+            step: 2,
+            steps: 5,
+            detail: "validate 262,144".into(),
+            eta,
+            notice: None,
+        };
+        assert_eq!(
+            at(
+                ProbePhase::Measuring,
+                measuring(Some(Duration::from_secs(250)))
+            ),
+            "a hardware probe is measuring the engine (step 2 of 5, about 5 minutes left); \
+             retry the same command ID"
+        );
+        assert_eq!(
+            at(
+                ProbePhase::Deciding,
+                measuring(Some(Duration::from_secs(5)))
+            ),
+            "a hardware probe is measuring the engine (step 2 of 5, about a minute left); \
+             retry the same command ID"
+        );
+        assert_eq!(
+            at(ProbePhase::Measuring, StepProgress::default()),
+            "a hardware probe is measuring the engine; retry the same command ID"
+        );
+        assert_eq!(
+            at(ProbePhase::Applying, measuring(None)),
+            "a hardware probe is starting the engine again; retry the same command ID"
+        );
+        assert_eq!(
+            at(ProbePhase::Restoring, measuring(None)),
+            "a hardware probe is starting the engine again; retry the same command ID"
+        );
+        for phase in [
+            ProbePhase::Pending,
+            ProbePhase::Measuring,
+            ProbePhase::Failed,
+        ] {
+            assert!(quip_types::is_probe_hold(&quip_types::ProtocolError {
+                code: quip_types::ErrorCode::Busy,
+                message: at(phase, measuring(None)),
+            }));
+        }
     }
 
     /// Each managed oMLX launch stages the capacity saved since the previous

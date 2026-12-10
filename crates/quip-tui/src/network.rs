@@ -1395,6 +1395,14 @@ impl Worker {
                     {
                         "The daemon is busy; retrying the delete…".to_owned()
                     }
+                    // Nothing was accepted; the same command goes again
+                    // until the probe has ended.
+                    (_, TuiError::Runtime(RuntimeError::Remote(error))) if is_probe_hold(error) => {
+                        let doing = error
+                            .message
+                            .trim_end_matches("; retry the same command ID");
+                        format!("Waiting: {doing}; retrying…")
+                    }
                     _ => format!("{error}. Command receipt pending; reconnecting."),
                 };
                 self.pending = Some(pending);
