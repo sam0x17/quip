@@ -1270,6 +1270,20 @@ that is renamed, edited, unredacted or missing from the index. `fixtures`
 builds or verifies cached fixture stores. The measuring commands (`smoke`,
 `run` and `live`) come with the terminal scenarios.
 
+Their parts are in `quip-bench`. `fake_backend::FakeBackend` streams scripted
+chat completions at a set time to first token and token rate, answers
+`/v1/tokenize` with nominal counts, and records when each request arrived and
+when each delta and its last byte were written. `proxy::RecordingProxy`
+forwards a live run's requests to a loopback engine byte for byte and keeps
+only sizes, timestamps and llama.cpp's `timings`, never a body or a header.
+`metrics` reads a process's footprint, PSS, peak and CPU time through
+`proc_pid_rusage` on macOS and `/proc` on Linux, and finds its descendants.
+`hostinfo::ScenarioSampler` measures the CPU used outside the measured
+processes and the memory pressure during each gated scenario, and
+`hostinfo::neighbor_processes` records engines and other Quip processes
+without stopping them. Their tests use loopback fakes, captured `/proc` text
+and the test process itself, never a live installation or a real model.
+
 ### Fault injection
 
 `quip_types::fault` marks places in production code where a test may pause,

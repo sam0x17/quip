@@ -7,9 +7,11 @@ compares, checks and publishes reports. Raw runs stay in `.local/perf/`, which
 Git ignores.
 
 Status: nothing has been measured yet. `quip-perf` has the `report`,
-`baseline` and `fixtures` commands; the measuring commands (`smoke`, `run` and
-`live`) come with the terminal scenarios, and the first qualified baselines
-fill the calibration table and the hardware requirements below.
+`baseline` and `fixtures` commands, and the harness has the fake backend, the
+recording proxy, process metrics and the qualification sampling. The
+measuring commands (`smoke`, `run` and `live`) come with the terminal
+scenarios, and the first qualified baselines fill the calibration table and
+the hardware requirements below.
 
 ## Budgets
 
@@ -78,6 +80,26 @@ bindings it did not create and sockets a live daemon answers on. Model
 engines and other Quip processes are recorded (command and footprint) and
 never stopped.
 
+**Backend.** Smoke and full runs answer the daemon from an in-process fake
+backend: chat completions streamed one token per event after a scripted time
+to first token (200 ms by default) at a scripted rate (100 tokens per second
+by default, or as fast as the socket takes them), and tokenizer counts of a
+quarter of the content bytes. Live runs put a loopback recording proxy
+between the isolated daemon and the engine. It forwards bytes unchanged,
+apart from the upstream's `Host` and closing each connection after one
+exchange, and records only sizes, timestamps and llama.cpp's `timings`, never
+a body or a header. Either way a request's backend time runs from its
+arrival to the last byte of its reply, on the harness's monotonic clock; the
+rest of a turn belongs to the harness.
+
+**Resources.** Memory budgets count the physical footprint on macOS
+(`proc_pid_rusage`, `RUSAGE_INFO_V4`) and the proportional set size on Linux
+(`/proc/<pid>/smaps_rollup`), with the resident size and the anonymous and
+file parts beside it. Peaks are `ri_lifetime_max_phys_footprint` and
+`VmHWM`. CPU is user plus system time over wall time, per process. The
+daemon's descendants (engines, the browser, MCP servers, shells) are listed
+as excluded, by command name, and not counted.
+
 **Samples.** Each scenario's samples are summarized as follows. Samples that
 never completed (timeouts) count as +inf.
 
@@ -114,8 +136,10 @@ it is never compared with a baseline, and it cannot become one without
 - On Linux, PSI `cpu some avg10` below 10.
 - During each gated scenario, CPU used outside the measured processes averages
   at most 0.5 cores and memory pressure stays normal. An idle loaded engine
-  does not disqualify a run; a busy one does, through this rule. The sampling
-  that checks this comes with the measuring commands.
+  does not disqualify a run; a busy one does, through this rule. A sampler
+  checks it once a second: host CPU from `/proc/stat` on Linux and from
+  `iostat` on macOS, less the CPU time of the measured processes, the harness
+  and their descendants.
 - Linux runs on a shared host pin the harness, daemon and TUI to two cores that
   are idle at the start (`taskset`), run at `nice 10` and record the cpuset.
   Live runs there need a coordinated window.

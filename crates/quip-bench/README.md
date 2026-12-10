@@ -1,8 +1,9 @@
 # quip-bench
 
 Quip's performance harness: deterministic synthetic histories, cached
-fixture stores, sample statistics, reports and baselines now, and the fake
-backend, terminal harness and scenarios of the performance design as they
+fixture stores, sample statistics, reports and baselines, a fake model
+backend, a recording proxy, process metrics and qualification sampling now,
+and the terminal harness and scenarios of the performance design as they
 land. Budgets, methods and the threshold policy are in
 [docs/performance](../../docs/performance/README.md).
 
@@ -246,10 +247,88 @@ kernel, CPU, physical and performance cores, memory, the storage holding
 and driver, the Linux CPU governor and cpuset, and `host_fingerprint()` from
 Quip's capacity code. macOS facts come from `sysctl`, `pmset`, `df` and
 `diskutil`; Linux facts from `/proc`, `/sys` and `df`. `pressure()` reads
-macOS memory pressure or Linux PSI, and `unqualified_reasons` lists the
-qualification preconditions a host misses. `suggested_profile_id` gives
-`mac-<chip>-<GiB>g` or `linux-<arch>-<cpu class>-<GiB>g`. Every parser
-compiles on every platform and is tested on captured output.
+macOS memory pressure (`kern.memorystatus_vm_pressure_level`, through a
+system call rather than a `sysctl` process) or Linux PSI, and
+`unqualified_reasons` lists the qualification preconditions a host misses.
+`suggested_profile_id` gives `mac-<chip>-<GiB>g` or
+`linux-<arch>-<cpu class>-<GiB>g`. Every parser compiles on every platform
+and is tested on captured output.
+
+`ScenarioSampler::start(measured)` runs beside one gated scenario. Once a
+second it samples memory and CPU pressure and the CPU time of the measured
+processes, the harness and their descendants; `stop()` returns
+`ScenarioConditions`: the window's length, the host's average busy cores,
+the measured share, the rest (`other_cpu_cores`), the worst memory pressure
+and the highest PSI values. Its `unqualified_reasons()` applies the
+in-scenario rules: other CPU at most `MAX_OTHER_CPU_CORES` (0.5), memory
+pressure normal, PSI `cpu some avg10` below 10. Host CPU comes from
+`/proc/stat` on Linux and from `iostat -n 0 -w 1` on macOS, which offers no
+unprivileged system call for it; that child is measured as part of the
+harness, and a window shorter than a second waits for its first row. A
+process that exits during the window loses at most one interval of its CPU
+time to "other". `neighbor_processes(measured)` lists the engines, the
+browser and other Quip processes running beside a run (`omlx`, `llama`,
+`mlx`, `vllm`, `ollama`, `lightpanda` and `quip` command prefixes) with their
+footprints, and never stops them; another user's process reads as 0 bytes.
+`neighbors(engines, windows)` fills the report's `environment.neighbors`
+from them and the worst window.
+
+## Fake backend (`fake_backend`)
+
+`FakeBackend::start(config)` serves an OpenAI-compatible endpoint on
+`quip-test-support`'s loopback HTTP server, with timestamps the harness owns:
+
+- `POST /v1/chat/completions` streams the next queued `Response` (`push`,
+  `extend`; `Response::from_script` takes an `SseScriptSink` message):
+  reasoning, text and tool-call deltas one token per event, usage and
+  `[DONE]`. The first delta waits `ttft` after the headers (200 ms by
+  default) and the rest follow at `Rate::TokensPerSecond` (100) against
+  deadlines from the first, or at `Rate::Max`. `Chunking::Bytes(n)` cuts
+  each event into chunks of `n` bytes, through tool-call arguments and
+  multi-byte characters.
+- `POST /v1/tokenize` answers `{count, max_model_len, tokens}` with the
+  request's nominal tokens (`nominal_request_tokens`: content, reasoning,
+  tool-call arguments and tool definitions at a quarter of their bytes,
+  images at the synthetic profile's constant) and the configured context.
+
+`finish()` returns one `RequestRecord` per request: route, status, when it
+started and finished arriving, its size, when the headers, each delta and
+the last byte were written, and the nominal tokens. `backend_time()` is
+arrival to last byte, the backend share of a turn (design 4.10), and is
+`None` for a reply the client left. An unknown route or a request that finds
+the queue empty makes `finish` fail.
+`describe()` gives the report's `environment.backend`. The timestamps come
+from `quip_test_support::http`, whose `Reply::with_schedule` paces a body's
+pieces and whose `FakeHttp::timings` records each reply.
+
+## Recording proxy (`proxy`)
+
+`RecordingProxy::start(routes)` listens on a loopback port and forwards each
+`ProxyRoute` (`ProxyRoute::to("http://127.0.0.1:8000/v1/chat/completions")`)
+to a plain-HTTP engine, so a live run's isolated daemon can point
+`--endpoint` and `--tokenizer-endpoint` at `proxy.url(index)`. Requests and
+replies pass byte for byte, except that the upstream gets its own `Host` and
+each connection closes after one exchange. A `ProxyRecord` holds only sizes,
+monotonic timestamps (received, forwarded, upstream headers, first event
+carrying a delta, `[DONE]`, end), the status, the event count, an `Outcome`
+and llama.cpp's final-chunk `timings` in integer microseconds
+(`LlamaTimings`). It keeps no body, header, path or query, so it cannot log
+content or `Authorization`. A client that leaves closes the upstream
+connection; an unreachable upstream gets a 502, an unknown path a 404.
+
+## Process metrics (`metrics`)
+
+`sample(pid)` reads one process: on macOS `proc_pid_rusage`
+(`RUSAGE_INFO_V4`) for the physical footprint, resident size, lifetime peak
+footprint and CPU time (Mach ticks through `hw.tbfrequency`); on Linux
+`/proc/<pid>/smaps_rollup`, `status` and `stat` for RSS, PSS and its
+anonymous, file and shared parts, private dirty bytes, `VmHWM` and CPU time.
+`gated()` is the budgeted measure (footprint on macOS, PSS on Linux),
+`cpu_percent` the CPU share between two samples. `children`, `descendants`
+and `processes` walk the process table, and `excluded(daemon)` gives the
+footprints of the daemon's descendants by command name. The `/proc` readers
+take the directory as an argument and are tested on captured files on every
+platform.
 
 ## `quip-perf`
 
