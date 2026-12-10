@@ -267,6 +267,12 @@ save that also changes a setting the service restarts for, such as the model,
 is refused as a whole while chats or goals run, permissions included. Save a
 permission change on its own to apply it at once.
 
+Each turn reloads the skills its chat loaded whose files changed. A turn whose
+permissions allow no file reads offers no `load_skill` and reads no skill file:
+it keeps the loaded skills as they are, except one that skill discovery no
+longer finds, such as one deleted or listed in `disabled_skills`, which it
+drops as any turn does. The next turn that may read files reloads them.
+
 Quip reads the agent permissions, the `lightpanda` switch, `[mcp]` and
 `[extensions]` each from their own part of `settings.toml`. A key or table this
 build does not know, such as one a newer Quip saved or a misspelled
@@ -1030,10 +1036,7 @@ when the model calls `load_skill` for a relevant skill. Loaded instructions are
 stored with source provenance and enter the active context without duplicating
 an already loaded body. Configure discovery in the `[skills]` table using
 `enabled`, `codex`, `claude`, `claude_plugins`, `additional_dirs`, and
-`disabled_skills`. Changes apply at the next daemon start. Each turn reloads
-loaded skills whose files changed. A turn whose agent permissions allow no file
-reads offers no `load_skill` and keeps loaded skills as they are; the next turn
-that may read files reloads them.
+`disabled_skills`. Changes apply at the next daemon start.
 
 ### Project instructions and prompt templates
 
