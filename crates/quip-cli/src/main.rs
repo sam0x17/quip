@@ -14,6 +14,7 @@ mod mcp_cli;
 mod migration_cli;
 mod model_cli;
 mod print;
+mod probe_cli;
 mod settings_cli;
 mod settings_tui;
 mod setup_cli;
@@ -177,6 +178,8 @@ enum Action {
     },
     /// Install and start managed inference on Apple Silicon or an NVIDIA RTX 4090.
     Setup(setup_cli::SetupArgs),
+    /// Plan this host's model capacity: quantization, instances and context.
+    Probe(probe_cli::ProbeArgs),
     /// Inspect and update global settings.
     Settings {
         #[command(subcommand)]
@@ -535,6 +538,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         Action::Engine { command } => engine_cli::run(paths, command).await?,
         Action::Doctor { json } => doctor_cli::run(&paths, json).await?,
         Action::Setup(args) => setup_cli::run(paths, args).await?,
+        Action::Probe(args) => probe_cli::run(&paths, &args)?,
         Action::Settings { command } => settings_cli::run(paths, command).await?,
         Action::Mcp { command } => mcp_cli::run(paths, command).await?,
         Action::Extension { command } => extension_cli::run(paths, command).await?,
@@ -616,6 +620,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 | Action::Engine { .. }
                 | Action::Doctor { .. }
                 | Action::Setup(_)
+                | Action::Probe(_)
                 | Action::Settings { .. }
                 | Action::Mcp { .. }
                 | Action::Extension { .. }

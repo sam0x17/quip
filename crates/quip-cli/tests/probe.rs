@@ -1,0 +1,140 @@
+use quip_runtime::{ExecutionSettings, ExternalQwenSettings, Settings, SettingsStore};
+use serde_json::Value;
+use std::{
+    path::Path,
+    process::{Command, Output},
+};
+
+/// Run quip with its state and configuration in `root` only.
+fn quip(root: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_quip"))
+        .args(args)
+        .env("QUIP_HOME", root.join("state"))
+        .env("QUIP_CONFIG_HOME", root.join("config"))
+        .env("HOME", root)
+        .env_remove("STRAPON_HOME")
+        .env_remove("STRAPON_CONFIG_HOME")
+        .env_remove("SHELL")
+        .output()
+        .unwrap()
+}
+
+fn keys(value: &Value) -> Vec<&str> {
+    let mut keys: Vec<&str> = value
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    keys
+}
+
+#[test]
+fn probe_plan_reports_this_host_without_a_daemon_or_engine() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let output = quip(root.path(), &["probe", "--plan"]);
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    for section in [
+        "Capacity plan (no daemon or engine was started)\n",
+        "\nHost\n  operating system: ",
+        "\nEligibility\n",
+        "\nCapacity receipt\n  No capacity measurement for this host and profile.\n",
+        "\nPins\n  Context: automatic\n",
+        "\nPredicted decision\n",
+        "\nFallback without a matching receipt: ",
+        "\nDuration: ",
+    ] {
+        assert!(text.contains(section), "{section:?} missing from:\n{text}");
+    }
+
+    let output = quip(root.path(), &["probe", "--plan", "--json"]);
+    assert!(output.status.success(), "{output:?}");
+    let plan: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        keys(&plan),
+        [
+            "backend",
+            "duration",
+            "eligibility",
+            "fallback",
+            "host",
+            "model",
+            "notes",
+            "pins",
+            "prediction",
+            "profile",
+            "receipt",
+            "schema"
+        ]
+    );
+    assert_eq!(plan["schema"], "quip-probe-plan-v1");
+    assert_eq!(plan["host"]["os"], std::env::consts::OS);
+    assert_eq!(plan["host"]["arch"], std::env::consts::ARCH);
+    assert!(
+        plan["host"]["fingerprint"]
+            .as_str()
+            .unwrap()
+            .starts_with("sha256:")
+    );
+    assert!(plan["host"]["facts"].as_array().unwrap().len() >= 2);
+    assert_eq!(
+        keys(&plan["eligibility"]),
+        ["eligible", "gpu", "notices", "unmet"]
+    );
+    assert_eq!(plan["receipt"]["state"], "missing");
+    assert!(plan["prediction"]["instances"].as_u64().is_some());
+    assert!(plan["prediction"]["quantizations"].is_array());
+    assert!(plan["duration"]["disruption"].as_str().is_some());
+    let backend = if cfg!(target_os = "macos") {
+        "omlx"
+    } else {
+        "llama.cpp"
+    };
+    assert_eq!(plan["backend"], backend);
+    assert_eq!(plan["profile"], "setup");
+    if cfg!(target_os = "linux") {
+        // Without an eligible GPU the plan says so instead of predicting.
+        let eligible = plan["eligibility"]["eligible"].as_bool().unwrap();
+        assert_eq!(plan["prediction"]["error"].is_null(), eligible, "{plan}");
+    }
+
+    // Planning creates no state, settings or daemon files.
+    assert_eq!(root.path().read_dir().unwrap().count(), 0);
+
+    // This release does not measure, and says how to plan instead.
+    let output = quip(root.path(), &["probe"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("run `quip probe --plan`"));
+    let output = quip(root.path(), &["probe", "--json"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert_eq!(root.path().read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn probe_plan_reports_a_saved_external_endpoint_as_configured() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    SettingsStore::open(root.path().join("config"))
+        .unwrap()
+        .initialize(Settings {
+            execution: ExecutionSettings::ExternalQwen(ExternalQwenSettings {
+                context_tokens: 65_536,
+                ..ExternalQwenSettings::default()
+            }),
+            ..Settings::default()
+        })
+        .unwrap();
+    let output = quip(root.path(), &["probe", "--plan", "--json"]);
+    assert!(output.status.success(), "{output:?}");
+    let plan: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(plan["profile"], "saved");
+    assert_eq!(plan["backend"], "external");
+    assert_eq!(plan["prediction"]["context_tokens"], 65_536);
+    assert_eq!(
+        plan["prediction"]["limited_by"],
+        "the configured endpoint limit"
+    );
+    assert_eq!(plan["fallback"]["planned"], 65_536);
+    assert!(!root.path().join("state").exists());
+}
