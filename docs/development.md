@@ -1604,8 +1604,12 @@ New sessions save their launching client's environment in private storage.
 Tools and skill discovery use that snapshot when the session resumes. Every
 process Quip starts for a chat (the `bash` tool, `!` commands, MCP servers and
 extensions) also gets `QUIP_SESSION_ID`, the chat's id, as Codex sets
-`CODEX_THREAD_ID`. It replaces a value the snapshot captured, such as the id of
-an outer chat whose shell started the client. The id is not a secret. Skill
+`CODEX_THREAD_ID`, and `QUIP_HOME` and `QUIP_CONFIG_HOME`, the canonical state
+and configuration directories of the daemon that runs the chat. They replace
+values the snapshot captured, such as those of an outer chat whose shell
+started the client, so a `quip` run there reaches the daemon that knows the
+chat even when that daemon was started with `--state-dir` and
+`--config-dir`. None of them is a secret. Skill
 discovery reads `HOME`, with optional absolute `CODEX_HOME` and
 `CLAUDE_CONFIG_DIR` overrides, to find global Codex skills, global Claude skills,
 and enabled user-installed Claude plugin skills. Without a captured `HOME`,

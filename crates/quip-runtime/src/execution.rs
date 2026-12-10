@@ -239,6 +239,9 @@ struct PreparedExecution {
 
 pub(crate) struct Supervisor {
     resource_config_dir: PathBuf,
+    /// The daemon's directories, canonical, which a `quip` run by a chat's
+    /// processes connects to.
+    quip_paths: RuntimePaths,
     /// The skills shipped with Quip, written at start; `None` when turned
     /// off or when they could not be written.
     builtin_skills: Option<PathBuf>,
@@ -294,6 +297,8 @@ impl Supervisor {
             .flatten();
         Ok(Self {
             resource_config_dir: paths.config.clone(),
+            // `new` resolves the existing directories to canonical paths.
+            quip_paths: RuntimePaths::new(&paths.state, &paths.config)?,
             builtin_skills,
             environments: EnvironmentStore::open(&paths.state)?,
             tools: tools.clone(),
@@ -778,8 +783,9 @@ impl Supervisor {
             process_observer: Arc::new(UnboundProcess),
         };
         // The bash tool, `!` commands, MCP servers and extensions of this
-        // chat all see its id.
+        // chat all see its id, and a `quip` they run reaches this daemon.
         tool_context.set_session_id(&session_id);
+        tool_context.set_quip_dirs(&self.quip_paths.state, &self.quip_paths.config);
         tool_context
             .validate()
             .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()))?;
