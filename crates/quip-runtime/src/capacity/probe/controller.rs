@@ -41,15 +41,26 @@ pub enum ProductionError {
 
 /// The daemon side of a run.
 pub trait ProbeHost: Send {
-    /// Resolves once no turn or shell uses the engine; new work waits.
+    /// Close dispatch to new turns and goal continuations, and resolve once
+    /// no turn or shell uses the engine. Dispatch stays closed until
+    /// [`reopen`](Self::reopen), also when the run stops waiting first.
     fn drained(&mut self) -> impl Future<Output = ()> + Send;
 
     /// Stop the production engine without forcing it.
+    /// [`ProductionError::Busy`] leaves production as it was. After
+    /// [`ProductionError::Failed`] production may be stopped, so the run
+    /// launches it again.
     fn stop_production(&mut self) -> impl Future<Output = Result<(), ProductionError>> + Send;
 
-    /// Launch production with the receipt now in the state directory, and
-    /// reopen the scheduler. An inhibited engine stays stopped.
+    /// Launch production with the receipt now in the state directory. An
+    /// inhibited engine stays stopped, and one still running after a failed
+    /// stop keeps running.
     fn launch_production(&mut self) -> impl Future<Output = Result<(), String>> + Send;
+
+    /// Reopen the dispatch [`drained`](Self::drained) closed. A run calls
+    /// it once, last, however it ended and whether or not production
+    /// launched, so held work goes on or meets the engine's own state.
+    fn reopen(&mut self) -> impl Future<Output = ()> + Send;
 }
 
 /// Whether a run applies what it measures.
@@ -201,7 +212,6 @@ impl<H: ProbeHost> ProbeController<H> {
         if let Some(existing) = existing.as_ref().filter(|run| run.is_active()) {
             return Err(ProbeStartError::AlreadyRunning(existing.run_id.clone()));
         }
-        let cancel = request.cancel.clone();
         let now = crate::now_ms();
         let reusable = existing
             .and_then(|run| run.measurements)
@@ -226,6 +236,22 @@ impl<H: ProbeHost> ProbeController<H> {
             phase: Some(ProbePhase::Pending),
             step: StepProgress::default(),
         });
+        let outcome = self.drive(&mut run, &request, reusable, measurement).await;
+        // The drain barrier closed dispatch, whatever happened since.
+        self.host.reopen().await;
+        Ok(outcome)
+    }
+
+    /// A recorded run from the drain barrier to its end.
+    async fn drive<M: Measurement>(
+        &mut self,
+        run: &mut ProbeRun,
+        request: &ProbeRequest,
+        reusable: Option<ProbeMeasurements>,
+        measurement: &mut M,
+    ) -> ProbeOutcome {
+        let profile = &request.target.profile;
+        let cancel = &request.cancel;
         let mut outcome = Ended::new(&run.run_id);
 
         // Pending: the drain barrier.
@@ -236,13 +262,13 @@ impl<H: ProbeHost> ProbeController<H> {
         };
         match drained {
             None => {
-                return Ok(self
+                return self
                     .finish(
-                        &mut run,
+                        run,
                         ProbePhase::Cancelled,
                         outcome.detail("cancelled while waiting for work to finish"),
                     )
-                    .await);
+                    .await;
             }
             Some(false) => {
                 outcome.deferred = Some(DeferReason::Busy);
@@ -250,49 +276,50 @@ impl<H: ProbeHost> ProbeController<H> {
                     "turns or shells were still running after {} seconds; nothing changed",
                     request.wait.as_secs()
                 );
-                return Ok(self
-                    .finish(&mut run, ProbePhase::Deferred, outcome.detail(detail))
-                    .await);
+                return self
+                    .finish(run, ProbePhase::Deferred, outcome.detail(detail))
+                    .await;
             }
             Some(true) => {}
         }
 
-        // Stopping production. Until it stops, ending the run leaves
-        // production as it is.
-        if let Err(error) = self.advance(&mut run, ProbePhase::Stopping) {
-            return Ok(self.record_end(&mut run, ProbePhase::Failed, outcome.record(error)));
+        // Stopping production. Until it is asked to stop, ending the run
+        // leaves production as it is.
+        if let Err(error) = self.advance(run, ProbePhase::Stopping) {
+            return self.record_end(run, ProbePhase::Failed, outcome.record(error));
         }
         match self.host.stop_production().await {
             Ok(()) => {}
             Err(ProductionError::Busy(detail)) => {
                 outcome.deferred = Some(DeferReason::Busy);
-                return Ok(self.record_end(&mut run, ProbePhase::Deferred, outcome.detail(detail)));
+                return self.record_end(run, ProbePhase::Deferred, outcome.detail(detail));
             }
+            // The stop may have got part of the way, so production is
+            // launched again.
             Err(ProductionError::Failed(detail)) => {
-                return Ok(self.record_end(
-                    &mut run,
-                    ProbePhase::Failed,
-                    outcome.detail(format!("production did not stop: {detail}")),
-                ));
+                let detail = format!("production did not stop: {detail}");
+                return self
+                    .finish(run, ProbePhase::Failed, outcome.detail(detail))
+                    .await;
             }
         }
         if cancel.is_cancelled() {
-            return Ok(self
-                .finish(&mut run, ProbePhase::Cancelled, outcome.detail("cancelled"))
-                .await);
+            return self
+                .finish(run, ProbePhase::Cancelled, outcome.detail("cancelled"))
+                .await;
         }
 
         // Measuring.
-        if let Err(error) = self.advance(&mut run, ProbePhase::Measuring) {
-            return Ok(self
-                .finish(&mut run, ProbePhase::Failed, outcome.record(error))
-                .await);
+        if let Err(error) = self.advance(run, ProbePhase::Measuring) {
+            return self
+                .finish(run, ProbePhase::Failed, outcome.record(error))
+                .await;
         }
         let started = Instant::now();
         let measured = {
             let mut recorder = Recorder {
                 state_dir: &self.state_dir,
-                run: &mut run,
+                run: &mut *run,
                 progress: &self.progress,
             };
             let mut context = MeasureContext {
@@ -309,33 +336,33 @@ impl<H: ProbeHost> ProbeController<H> {
         let result = match measured {
             Measured::Result(result) => result,
             Measured::Cancelled => {
-                return Ok(self
-                    .finish(&mut run, ProbePhase::Cancelled, outcome.detail("cancelled"))
-                    .await);
+                return self
+                    .finish(run, ProbePhase::Cancelled, outcome.detail("cancelled"))
+                    .await;
             }
             Measured::Deferred { reason, detail } => {
                 outcome.deferred = Some(reason);
-                return Ok(self
-                    .finish(&mut run, ProbePhase::Deferred, outcome.detail(detail))
-                    .await);
+                return self
+                    .finish(run, ProbePhase::Deferred, outcome.detail(detail))
+                    .await;
             }
             Measured::Failed(detail) => {
-                return Ok(self
-                    .finish(&mut run, ProbePhase::Failed, outcome.detail(detail))
-                    .await);
+                return self
+                    .finish(run, ProbePhase::Failed, outcome.detail(detail))
+                    .await;
             }
         };
         if cancel.is_cancelled() {
-            return Ok(self
-                .finish(&mut run, ProbePhase::Cancelled, outcome.detail("cancelled"))
-                .await);
+            return self
+                .finish(run, ProbePhase::Cancelled, outcome.detail("cancelled"))
+                .await;
         }
 
         // Deciding.
-        if let Err(error) = self.advance(&mut run, ProbePhase::Deciding) {
-            return Ok(self
-                .finish(&mut run, ProbePhase::Failed, outcome.record(error))
-                .await);
+        if let Err(error) = self.advance(run, ProbePhase::Deciding) {
+            return self
+                .finish(run, ProbePhase::Failed, outcome.record(error))
+                .await;
         }
         let decision = decide(
             &request.target,
@@ -352,19 +379,19 @@ impl<H: ProbeHost> ProbeController<H> {
         match written {
             Ok(path) => outcome.report = Some(path),
             Err(error) => {
-                return Ok(self
+                return self
                     .finish(
-                        &mut run,
+                        run,
                         ProbePhase::Failed,
                         outcome.detail(format!("could not write the probe report: {error}")),
                     )
-                    .await);
+                    .await;
             }
         }
         if cancel.is_cancelled() {
-            return Ok(self
-                .finish(&mut run, ProbePhase::Cancelled, outcome.detail("cancelled"))
-                .await);
+            return self
+                .finish(run, ProbePhase::Cancelled, outcome.detail("cancelled"))
+                .await;
         }
         let receipt = decision.receipt;
         run.candidate = Some(receipt.clone());
@@ -374,61 +401,60 @@ impl<H: ProbeHost> ProbeController<H> {
             match write_candidate(&self.state_dir, &candidate) {
                 Ok(path) => outcome.candidate = Some(path),
                 Err(error) => {
-                    return Ok(self
+                    return self
                         .finish(
-                            &mut run,
+                            run,
                             ProbePhase::Failed,
                             outcome
                                 .detail(format!("could not write the candidate receipt: {error}")),
                         )
-                        .await);
+                        .await;
                 }
             }
             outcome.receipt = Some(receipt);
-            let detail = format!("measured {}; not applied (dry run)", receipt_summary(&run));
-            return Ok(self
-                .finish(&mut run, ProbePhase::Proposed, outcome.detail(detail))
-                .await);
+            let detail = format!("measured {}; not applied (dry run)", receipt_summary(run));
+            return self
+                .finish(run, ProbePhase::Proposed, outcome.detail(detail))
+                .await;
         }
 
         // Applying: the previous receipt is in the run record before the
         // new one replaces it.
-        if let Err(error) = self.advance(&mut run, ProbePhase::Applying) {
-            return Ok(self
-                .finish(&mut run, ProbePhase::Failed, outcome.record(error))
-                .await);
+        if let Err(error) = self.advance(run, ProbePhase::Applying) {
+            return self
+                .finish(run, ProbePhase::Failed, outcome.record(error))
+                .await;
         }
         if let Err(error) = write_receipt(&self.state_dir, &receipt) {
-            return Ok(self
+            return self
                 .finish(
-                    &mut run,
+                    run,
                     ProbePhase::Failed,
                     outcome.detail(format!("could not write the receipt: {error}")),
                 )
-                .await);
+                .await;
         }
         tokio::task::yield_now().await;
         if cancel.is_cancelled() {
-            let detail = self.restore_previous(&run, &receipt, "cancelled");
-            return Ok(self
-                .finish(&mut run, ProbePhase::Cancelled, outcome.detail(detail))
-                .await);
+            let detail = self.restore_previous(run, &receipt, "cancelled");
+            return self
+                .finish(run, ProbePhase::Cancelled, outcome.detail(detail))
+                .await;
         }
         match self.host.launch_production().await {
             Ok(()) => {
                 outcome.receipt = Some(receipt);
-                let detail = format!("applied {}", receipt_summary(&run));
-                Ok(self.record_end(&mut run, ProbePhase::Applied, outcome.detail(detail)))
+                let detail = format!("applied {}", receipt_summary(run));
+                self.record_end(run, ProbePhase::Applied, outcome.detail(detail))
             }
             Err(error) => {
                 let detail = self.restore_previous(
-                    &run,
+                    run,
                     &receipt,
                     &format!("production did not launch with the new receipt: {error}"),
                 );
-                Ok(self
-                    .finish(&mut run, ProbePhase::Failed, outcome.detail(detail))
-                    .await)
+                self.finish(run, ProbePhase::Failed, outcome.detail(detail))
+                    .await
             }
         }
     }

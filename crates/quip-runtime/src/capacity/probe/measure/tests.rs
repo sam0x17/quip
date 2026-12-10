@@ -593,6 +593,8 @@ fn linux_probe(script: LinuxScript) -> LinuxProbe {
 #[derive(Default)]
 struct Production {
     events: Vec<&'static str>,
+    /// Dispatch is closed from the drain until it reopens.
+    closed: bool,
     hang_drain: bool,
     cancel_in_drain: Option<ProbeCancel>,
     cancel_in_stop: Option<ProbeCancel>,
@@ -603,6 +605,7 @@ struct Production {
 impl ProbeHost for Production {
     async fn drained(&mut self) {
         self.events.push("drained");
+        self.closed = true;
         if let Some(cancel) = &self.cancel_in_drain {
             cancel.cancel();
             std::future::pending::<()>().await;
@@ -627,6 +630,12 @@ impl ProbeHost for Production {
             return Err("the fake engine refused to launch".into());
         }
         Ok(())
+    }
+
+    async fn reopen(&mut self) {
+        assert!(self.closed, "dispatch reopened without a drain");
+        self.events.push("reopen");
+        self.closed = false;
     }
 }
 
@@ -726,6 +735,9 @@ async fn probe_run(
     };
     let outcome = controller.run(request, measurement).await.unwrap();
     let host = controller.into_host();
+    // Every ending reopens dispatch, last.
+    assert!(!host.closed, "{:?}", host.events);
+    assert_eq!(host.events.last(), Some(&"reopen"), "{:?}", host.events);
     tokio::task::yield_now().await;
     collector.abort();
     let progress = lock(&seen).clone();
@@ -810,7 +822,10 @@ async fn a_mac_probe_validates_the_predicted_ceiling_and_applies_it() {
     )
     .await;
     assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
-    assert_eq!(run.production.events, ["drained", "stop", "launch"]);
+    assert_eq!(
+        run.production.events,
+        ["drained", "stop", "launch", "reopen"]
+    );
     // (B - R) / s, with R the footprint after the load.
     let resident = 58 * GIB;
     let predicted = (budget - resident) / (64 * 1024) / 4_096 * 4_096;
@@ -1108,7 +1123,10 @@ async fn another_backend_loading_retries_a_mac_step_once_then_defers() {
             .unwrap()
             .contains("run `quip probe`")
     );
-    assert_eq!(run.production.events, ["drained", "stop", "launch"]);
+    assert_eq!(
+        run.production.events,
+        ["drained", "stop", "launch", "reopen"]
+    );
     assert_eq!(current_receipt(&state, &target.profile), Some(previous));
     assert_eq!(lock(&probe.world).running, None);
 }
@@ -1398,7 +1416,10 @@ async fn a_cold_page_cache_shows_in_the_plan_and_an_automatic_probe_refuses_it()
     assert_eq!(run.outcome.phase, ProbePhase::Deferred);
     assert_eq!(run.outcome.deferred, Some(DeferReason::ColdWeights));
     assert_eq!(lock(&probe.world).starts, 0);
-    assert_eq!(run.production.events, ["drained", "stop", "launch"]);
+    assert_eq!(
+        run.production.events,
+        ["drained", "stop", "launch", "reopen"]
+    );
     assert_eq!(current_receipt(&state, &target.profile), Some(previous));
 }
 
@@ -1429,7 +1450,10 @@ async fn deep_decode_must_keep_three_quarters_of_shallow_decode() {
     // The second validation reloaded 4,096 tokens lower.
     assert_eq!(loads(&probe.world), [(184_320, true), (180_224, true)]);
     assert_eq!(current_receipt(&state, &target.profile), None);
-    assert_eq!(run.production.events, ["drained", "stop", "launch"]);
+    assert_eq!(
+        run.production.events,
+        ["drained", "stop", "launch", "reopen"]
+    );
 
     let (_root, state) = self::state();
     let mut probe = linux_probe(LinuxScript {
@@ -1474,7 +1498,10 @@ async fn another_gpu_job_stops_the_probe_engine_and_defers() {
     );
     assert_eq!(lock(&probe.world).running, None);
     assert_eq!(current_receipt(&state, &target.profile), Some(previous));
-    assert_eq!(run.production.events, ["drained", "stop", "launch"]);
+    assert_eq!(
+        run.production.events,
+        ["drained", "stop", "launch", "reopen"]
+    );
 }
 
 // Decisions.
@@ -1528,7 +1555,7 @@ async fn a_cancel_in_any_phase_ends_cancelled_with_the_previous_limits() {
     )
     .await;
     assert_eq!(run.outcome.phase, ProbePhase::Cancelled);
-    assert_eq!(run.production.events, ["drained"]);
+    assert_eq!(run.production.events, ["drained", "reopen"]);
     assert_eq!(
         current_receipt(&state, &target.profile),
         Some(previous.clone())
@@ -1556,7 +1583,10 @@ async fn a_cancel_in_any_phase_ends_cancelled_with_the_previous_limits() {
     )
     .await;
     assert_eq!(run.outcome.phase, ProbePhase::Cancelled);
-    assert_eq!(run.production.events, ["drained", "stop", "launch"]);
+    assert_eq!(
+        run.production.events,
+        ["drained", "stop", "launch", "reopen"]
+    );
     assert!(lock(&probe.world).starts.is_empty());
     assert_eq!(
         current_receipt(&state, &target.profile),
@@ -1623,7 +1653,10 @@ async fn a_cancel_in_any_phase_ends_cancelled_with_the_previous_limits() {
             "{:?}",
             run.outcome
         );
-        assert_eq!(run.production.events, ["drained", "stop", "launch"]);
+        assert_eq!(
+            run.production.events,
+            ["drained", "stop", "launch", "reopen"]
+        );
         assert_eq!(lock(&probe.world).running, None);
         assert_eq!(
             current_receipt(&state, &target.profile),
@@ -1660,7 +1693,10 @@ async fn a_cancel_in_any_phase_ends_cancelled_with_the_previous_limits() {
             ProbePhase::Cancelled,
             "{phase:?} {outcome:?}"
         );
-        assert_eq!(controller.host().events, ["drained", "stop", "launch"]);
+        assert_eq!(
+            controller.host().events,
+            ["drained", "stop", "launch", "reopen"]
+        );
         assert_eq!(
             current_receipt(&state, &target.profile),
             Some(previous.clone())
@@ -1690,6 +1726,7 @@ async fn every_run_on_a_controller_is_cancelled_through_its_own_request() {
     );
     let outcome = controller.run(first, &mut probe.measurement).await.unwrap();
     assert_eq!(outcome.phase, ProbePhase::Cancelled);
+    assert_eq!(controller.host().events, ["drained", "reopen"]);
 
     // The drain hangs until the second run's own cancel arrives.
     controller.host_mut().cancel_in_drain = None;
@@ -1709,6 +1746,7 @@ async fn every_run_on_a_controller_is_cancelled_through_its_own_request() {
     canceller.await.unwrap();
     assert_eq!(outcome.phase, ProbePhase::Cancelled, "{outcome:?}");
     assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(!controller.host().closed);
 
     // A third run is not cancelled by the second run's cancel.
     controller.host_mut().hang_drain = false;
@@ -1754,7 +1792,10 @@ async fn a_spent_time_budget_applies_only_a_validated_result() {
         .await;
         assert_eq!(run.outcome.phase, ProbePhase::Failed, "{:?}", run.outcome);
         assert_eq!(run.outcome.detail.as_deref(), Some(OUT_OF_TIME));
-        assert_eq!(run.production.events, ["drained", "stop", "launch"]);
+        assert_eq!(
+            run.production.events,
+            ["drained", "stop", "launch", "reopen"]
+        );
         assert_eq!(current_receipt(&state, &target.profile), Some(previous));
         assert_eq!(lock(&probe.world).running, None);
     }
@@ -1834,7 +1875,7 @@ async fn busy_work_or_a_refused_stop_defers_and_a_failed_launch_restores() {
     .await;
     assert_eq!(run.outcome.phase, ProbePhase::Deferred);
     assert_eq!(run.outcome.deferred, Some(DeferReason::Busy));
-    assert_eq!(run.production.events, ["drained"]);
+    assert_eq!(run.production.events, ["drained", "reopen"]);
 
     let run = probe_run(
         &state,
@@ -1848,7 +1889,36 @@ async fn busy_work_or_a_refused_stop_defers_and_a_failed_launch_restores() {
     )
     .await;
     assert_eq!(run.outcome.phase, ProbePhase::Deferred);
-    assert_eq!(run.production.events, ["drained", "stop"]);
+    assert_eq!(run.production.events, ["drained", "stop", "reopen"]);
+
+    // A stop that failed may have got part of the way: production is
+    // launched again.
+    let run = probe_run(
+        &state,
+        Production {
+            stop_error: Some(ProductionError::Failed("the engine did not exit".into())),
+            ..Production::default()
+        },
+        request("stop-fails", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Failed);
+    assert_eq!(
+        run.outcome.detail.as_deref(),
+        Some("production did not stop: the engine did not exit")
+    );
+    assert_eq!(
+        run.production.events,
+        ["drained", "stop", "launch", "reopen"]
+    );
+    let record = read_probe_run(&state).unwrap().unwrap();
+    assert_eq!(record.phase, ProbePhase::Failed);
+    assert_eq!(
+        current_receipt(&state, &target.profile),
+        Some(previous.clone())
+    );
 
     // The new receipt does not launch: the previous one is restored and
     // production relaunched with it.
@@ -1877,7 +1947,7 @@ async fn busy_work_or_a_refused_stop_defers_and_a_failed_launch_restores() {
     );
     assert_eq!(
         run.production.events,
-        ["drained", "stop", "launch", "launch"]
+        ["drained", "stop", "launch", "launch", "reopen"]
     );
     assert_eq!(current_receipt(&state, &target.profile), Some(previous));
 }
@@ -1903,7 +1973,10 @@ async fn a_dry_run_writes_a_candidate_and_relaunches_production_unchanged() {
     )
     .await;
     assert_eq!(run.outcome.phase, ProbePhase::Proposed);
-    assert_eq!(run.production.events, ["drained", "stop", "launch"]);
+    assert_eq!(
+        run.production.events,
+        ["drained", "stop", "launch", "reopen"]
+    );
     assert_eq!(current_receipt(&state, &target.profile), Some(previous));
     let candidate = crate::capacity::read_candidate(&state, "dry-run")
         .unwrap()

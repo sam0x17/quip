@@ -124,10 +124,14 @@ impl ProbeSampler for Footprints {
 #[derive(Default)]
 struct Production {
     launches: u32,
+    /// Dispatch is closed from the drain until it reopens.
+    closed: bool,
 }
 
 impl ProbeHost for Production {
-    async fn drained(&mut self) {}
+    async fn drained(&mut self) {
+        self.closed = true;
+    }
 
     async fn stop_production(&mut self) -> Result<(), ProductionError> {
         Ok(())
@@ -136,6 +140,10 @@ impl ProbeHost for Production {
     async fn launch_production(&mut self) -> Result<(), String> {
         self.launches += 1;
         Ok(())
+    }
+
+    async fn reopen(&mut self) {
+        self.closed = false;
     }
 }
 
@@ -221,6 +229,7 @@ async fn probe(
         .await
         .unwrap();
     assert_eq!(controller.host().launches, 1);
+    assert!(!controller.host().closed);
     let receipt = match read_receipt(state, &target().profile) {
         ReceiptLookup::Matched(receipt) => Some(receipt),
         _ => None,
