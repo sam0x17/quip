@@ -201,7 +201,9 @@ jobs:
               for filename in files:
                   path = PurePosixPath(filename)
                   assert not path.is_absolute() and ".." not in path.parts, (name, filename)
-                  allowed = filename in generated | {"README.md", "LICENSE"}
+                  # Target sources outside src/ and tests/, such as a build
+                  # script, are allowed because `required` names them.
+                  allowed = filename in generated | required
                   assert allowed or path.parts[0] in {"src", "tests"}, (name, filename)
               print(f"{name}: metadata and {len(files)} package paths checked")
           PY

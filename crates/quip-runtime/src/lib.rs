@@ -11,6 +11,7 @@ mod paths;
 
 #[cfg(feature = "server")]
 mod browser;
+mod build_identity;
 #[cfg(feature = "server")]
 pub mod capacity;
 #[cfg(feature = "client")]
@@ -54,6 +55,7 @@ pub mod update_queue;
 
 #[cfg(feature = "server")]
 pub use browser::LightpandaConfig;
+pub use build_identity::{BuildIdentity, build_identity};
 #[cfg(feature = "client")]
 pub use client::{Client, proxy_rpc};
 pub use environment::EnvironmentStore;

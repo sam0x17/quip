@@ -9,7 +9,7 @@ repository.workspace = true
 publish.workspace = true
 description = "Daemon and local client transport for Quip"
 readme = "README.md"
-include = ["src/**", "tests/**", "Cargo.toml", "README.md", "LICENSE"]
+include = ["build.rs", "src/**", "tests/**", "Cargo.toml", "README.md", "LICENSE"]
 
 [lints]
 workspace = true
