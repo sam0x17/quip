@@ -70,7 +70,10 @@ async fn rename(journal: &JournalHandle, id: SessionId, name: &str) -> CommandOu
 }
 
 /// The worker publishes a job's commits before it starts the next job, so
-/// once this job has run, every earlier job's commits are published.
+/// once this job has run, every earlier job's commits are published. A job
+/// replies before its commits are published, so a watcher made right after
+/// a call returns may still be woken by that call; settle first to rule it
+/// out.
 async fn settle(journal: &JournalHandle) {
     journal.call(|_| Ok(())).await.unwrap();
 }
@@ -89,6 +92,7 @@ async fn a_commit_wakes_only_the_chat_it_touched() {
     let (journal, _, _worker) = worker();
     let first = create(&journal).await;
     let second = create(&journal).await;
+    settle(&journal).await;
     let mut first_commits = journal.watch_commits(first);
     let mut second_commits = journal.watch_commits(second);
     let renamed = rename(&journal, first, "renamed").await;
@@ -237,6 +241,7 @@ fn unwatched_chats_are_pruned_without_losing_the_journals_end() {
 async fn a_stopped_worker_ends_every_wait() {
     let (journal, bus, worker) = worker();
     let id = create(&journal).await;
+    settle(&journal).await;
     let mut commits = journal.watch_commits(id);
     drop(journal);
     worker.join().unwrap();
