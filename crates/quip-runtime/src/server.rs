@@ -1013,7 +1013,8 @@ fn dispatch(
         | ClientAction::GetChatModels { .. }
         | ClientAction::SetChatModels(_)
         | ClientAction::GoalCommand(_)
-        | ClientAction::AgentCommand(_) => {
+        | ClientAction::AgentCommand(_)
+        | ClientAction::Mcp(_) => {
             return Err(quip_store::StoreError::Invalid(
                 "execution control requires the supervisor".into(),
             ));

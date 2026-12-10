@@ -1,9 +1,11 @@
 use crate::*;
 use serde::{Deserialize, Serialize};
 
+mod mcp;
 mod prompt_text;
 mod resources;
 
+pub use mcp::*;
 pub use resources::*;
 
 /// Includes the terminating newline. Large tool output belongs in blob storage.
@@ -552,6 +554,9 @@ pub enum ClientAction {
     GetMailbox {
         session_id: SessionId,
     },
+    // mcp-reload
+    /// Read or change one chat's MCP connections.
+    Mcp(Box<McpSessionRequest>),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -628,6 +633,9 @@ pub enum ServerResult {
     Events(Vec<JournalEvent>),
     Mail(Vec<MailItem>),
     Mailbox(MailboxCursor),
+    // mcp-reload
+    /// The chat's MCP servers after the requested action.
+    McpSession(Box<McpSessionView>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]

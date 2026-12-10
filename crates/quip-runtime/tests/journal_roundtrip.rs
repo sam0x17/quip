@@ -692,6 +692,55 @@ async fn client_rejects_incompatible_or_uncorrelated_replies() {
     }
 }
 
+/// A client from before the MCP controls fails at its first request, before
+/// it can bind a chat, instead of later on a reply it cannot read.
+#[tokio::test]
+async fn the_previous_protocol_is_refused_before_binding() {
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start().await;
+    let chat = session(&execute(&mut client, &fixture.create(None)).await);
+    let stream = bounded(UnixStream::connect(fixture.paths.socket()))
+        .await
+        .unwrap();
+    let mut stream = BufReader::new(stream);
+    let previous = PROTOCOL_VERSION - 1;
+    for action in [
+        ClientAction::BindSession {
+            session_id: chat.id,
+        },
+        ClientAction::GetSessionResources {
+            session_id: chat.id,
+        },
+    ] {
+        let request_id = CommandId::new();
+        let mut bytes = serde_json::to_vec(&ClientRequest {
+            version: previous,
+            request_id,
+            action,
+        })
+        .unwrap();
+        bytes.push(b'\n');
+        stream.get_mut().write_all(&bytes).await.unwrap();
+        let mut line = Vec::new();
+        bounded(stream.read_until(b'\n', &mut line)).await.unwrap();
+        let response: ServerResponse = serde_json::from_slice(&line).unwrap();
+        assert_eq!(response.request_id, request_id);
+        assert_eq!(response.version, PROTOCOL_VERSION);
+        let error = response.result.unwrap_err();
+        assert_eq!(error.code, ErrorCode::VersionMismatch);
+        assert!(
+            error.message.contains(&format!(
+                "protocol {previous} is unsupported; daemon uses {PROTOCOL_VERSION}"
+            )),
+            "{}",
+            error.message
+        );
+    }
+    drop(stream);
+    drop(client);
+    daemon.stop().await;
+}
+
 #[tokio::test]
 async fn environment_values_survive_restart_without_entering_journal_or_ipc() {
     let fixture = Fixture::new();
