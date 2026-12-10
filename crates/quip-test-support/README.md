@@ -21,6 +21,12 @@ Base modules:
 - `bounded`: a ten-second bound for fixture waits and an `eventually` poll.
 - `dirs`: private `/tmp` state, config and working directories that refuse to
   resolve inside the developer's home or a live Quip installation.
+- `http`: a scripted HTTP/1.1 server on a loopback port. Requests match
+  exchanges by method and path; replies choose content-length or chunked
+  framing and can hold, delay, truncate (FIN) or reset (RST) the connection.
+  Unexpected, oversized or unrequested exchanges fail `finish`.
+  `refused_endpoint` reserves a port that refuses connections until a server
+  takes it.
 
 Part of the [Quip workspace](https://github.com/sam0x17/quip). See the
 [development guide](https://github.com/sam0x17/quip/blob/main/docs/development.md)

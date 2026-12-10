@@ -5,6 +5,8 @@
 mod bounded;
 #[path = "self_check/dirs.rs"]
 mod dirs;
+#[path = "self_check/http.rs"]
+mod http;
 #[path = "self_check/manifest.rs"]
 mod manifest;
 

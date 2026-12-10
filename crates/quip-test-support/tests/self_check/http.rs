@@ -1,0 +1,396 @@
+use quip_test_support::http::{
+    Body, Exchange, FakeHttp, Framing, Limits, Reply, WireFault, refused_endpoint, url_address,
+};
+use serde_json::json;
+use std::{
+    io::ErrorKind,
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    sync::Notify,
+};
+
+/// How the server ended the connection, as a raw client saw it.
+#[derive(Debug, PartialEq, Eq)]
+enum End {
+    /// A clean close (FIN).
+    Eof,
+    /// An abortive close (RST).
+    Reset,
+    /// Still open after the idle wait.
+    Open,
+}
+
+async fn read_response(stream: &mut TcpStream, idle: Duration) -> (Vec<u8>, End) {
+    let mut bytes = Vec::new();
+    let mut buffer = [0; 4096];
+    loop {
+        match tokio::time::timeout(idle, stream.read(&mut buffer)).await {
+            Err(_) => return (bytes, End::Open),
+            Ok(Ok(0)) => return (bytes, End::Eof),
+            Ok(Ok(read)) => bytes.extend_from_slice(&buffer[..read]),
+            Ok(Err(error)) if error.kind() == ErrorKind::ConnectionReset => {
+                return (bytes, End::Reset);
+            }
+            Ok(Err(error)) => panic!("unexpected read error: {error}"),
+        }
+    }
+}
+
+fn post(path: &str, body: &[u8]) -> Vec<u8> {
+    [
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: fixture\r\ncontent-type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .as_bytes(),
+        body,
+    ]
+    .concat()
+}
+
+async fn send(address: SocketAddr, request: &[u8]) -> TcpStream {
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    stream.write_all(request).await.unwrap();
+    stream
+}
+
+async fn roundtrip(address: SocketAddr, request: &[u8]) -> (Vec<u8>, End) {
+    let mut stream = send(address, request).await;
+    read_response(&mut stream, Duration::from_secs(5)).await
+}
+
+/// Splits a response into its head and body.
+fn split(response: &[u8]) -> (String, Vec<u8>) {
+    let end = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("complete response head")
+        + 4;
+    (
+        String::from_utf8(response[..end].to_vec()).unwrap(),
+        response[end..].to_vec(),
+    )
+}
+
+/// Decodes a chunked body, returning the payload and whether the final chunk
+/// arrived.
+fn dechunk(mut body: &[u8]) -> (Vec<u8>, bool) {
+    let mut payload = Vec::new();
+    while let Some(line) = body.windows(2).position(|window| window == b"\r\n") {
+        let size = usize::from_str_radix(std::str::from_utf8(&body[..line]).unwrap(), 16).unwrap();
+        if size == 0 {
+            assert_eq!(&body[line..], b"\r\n\r\n");
+            return (payload, true);
+        }
+        payload.extend_from_slice(&body[line + 2..line + 2 + size]);
+        assert_eq!(&body[line + 2 + size..line + 4 + size], b"\r\n");
+        body = &body[line + 4 + size..];
+    }
+    assert!(body.is_empty(), "partial chunk: {body:?}");
+    (payload, false)
+}
+
+fn events() -> Vec<String> {
+    vec!["data: one\n\n".into(), "data: two\n\n".into()]
+}
+
+#[tokio::test]
+async fn replies_use_their_framing_and_requests_match_by_path() {
+    let server = FakeHttp::start(vec![
+        Exchange::post("/json", Reply::json(201, json!({"a": 1}))),
+        Exchange::post("/sse", Reply::sse(events())),
+        Exchange::path(
+            "/chunked-json",
+            Reply::json(200, json!([1])).with_framing(Framing::Chunked),
+        ),
+        Exchange::any(
+            Reply::new(200, Body::Raw(b"raw".to_vec()))
+                .with_header("Content-Type", "text/plain")
+                .with_header("X-Fixture", "yes"),
+        ),
+    ])
+    .await;
+    let address = server.address();
+    assert_eq!(server.url("/v1"), format!("http://{address}/v1"));
+
+    // The event stream is scripted second but requested first.
+    let (response, end) = roundtrip(address, &post("/sse?key=value", b"{\"n\":2}")).await;
+    assert_eq!(end, End::Eof);
+    let (head, body) = split(&response);
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+    assert!(
+        head.contains("Content-Type: text/event-stream\r\n"),
+        "{head}"
+    );
+    assert!(head.contains("Transfer-Encoding: chunked\r\n"), "{head}");
+    assert_eq!(
+        dechunk(&body),
+        (b"data: one\n\ndata: two\n\n".to_vec(), true)
+    );
+    // Each event is its own chunk.
+    assert!(body.starts_with(b"b\r\ndata: one\n\n\r\nb\r\n"), "{body:?}");
+
+    let (response, end) = roundtrip(address, &post("/json", b"{\"n\":1}")).await;
+    assert_eq!(end, End::Eof);
+    let (head, body) = split(&response);
+    assert!(head.starts_with("HTTP/1.1 201 Created\r\n"), "{head}");
+    assert!(
+        head.contains("Content-Type: application/json\r\n"),
+        "{head}"
+    );
+    assert!(head.contains("Content-Length: 7\r\n"), "{head}");
+    assert_eq!(body, br#"{"a":1}"#);
+
+    let (response, _) = roundtrip(address, &post("/chunked-json", b"")).await;
+    let (head, body) = split(&response);
+    assert!(head.contains("Transfer-Encoding: chunked\r\n"), "{head}");
+    assert_eq!(dechunk(&body), (b"[1]".to_vec(), true));
+
+    let (response, _) = roundtrip(address, &post("/anything", b"")).await;
+    let (head, body) = split(&response);
+    assert!(head.contains("Content-Type: text/plain\r\n"), "{head}");
+    assert!(!head.contains("octet-stream"), "{head}");
+    assert!(head.contains("X-Fixture: yes\r\n"), "{head}");
+    assert_eq!(body, b"raw");
+
+    let requests = server.finish().await;
+    let targets: Vec<&str> = requests.iter().map(|r| r.target.as_str()).collect();
+    assert_eq!(
+        targets,
+        ["/sse?key=value", "/json", "/chunked-json", "/anything"]
+    );
+    assert_eq!(requests[0].path(), "/sse");
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].header("Content-Type"), Some("application/json"));
+    assert_eq!(requests[0].json(), json!({"n": 2}));
+    assert_eq!(requests[1].text(), r#"{"n":1}"#);
+}
+
+#[tokio::test]
+async fn chunked_request_bodies_are_decoded() {
+    let server =
+        FakeHttp::start(vec![Exchange::post("/upload", Reply::json(200, json!({})))]).await;
+    let request = b"POST /upload HTTP/1.1\r\nHost: fixture\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nquip\r\n6;ext=1\r\n-fixed\r\n0\r\n\r\n";
+    let (_, end) = roundtrip(server.address(), request).await;
+    assert_eq!(end, End::Eof);
+    assert_eq!(server.finish().await[0].body, b"quip-fixed");
+}
+
+#[tokio::test]
+async fn truncation_ends_with_fin_and_a_reset_ends_with_rst() {
+    let event = "data: hello\n\n".to_owned();
+    let server = FakeHttp::start(vec![
+        Exchange::post(
+            "/truncate",
+            Reply::sse(vec![event.clone()]).with_fault(WireFault::TruncateAfter(5)),
+        ),
+        Exchange::post(
+            "/truncate-length",
+            Reply::json(200, json!({"long": "value"})).with_fault(WireFault::TruncateAfter(3)),
+        ),
+        Exchange::post(
+            "/reset",
+            Reply::sse(vec![event.clone()]).with_fault(WireFault::ResetAfter(5)),
+        ),
+    ])
+    .await;
+    let address = server.address();
+
+    let (response, end) = roundtrip(address, &post("/truncate", b"")).await;
+    assert_eq!(end, End::Eof);
+    let (_, body) = split(&response);
+    assert_eq!(body, b"5\r\ndata:\r\n");
+    assert_eq!(dechunk(&body), (b"data:".to_vec(), false));
+
+    let (response, end) = roundtrip(address, &post("/truncate-length", b"")).await;
+    assert_eq!(end, End::Eof);
+    let (head, body) = split(&response);
+    assert!(head.contains("Content-Length: 16\r\n"), "{head}");
+    assert_eq!(body, br#"{"l"#);
+
+    let (response, end) = roundtrip(address, &post("/reset", b"")).await;
+    assert_eq!(end, End::Reset);
+    // The reset may overtake bytes the client had not read yet.
+    let mut expected = response.clone();
+    if let Some(head_end) = response.windows(4).position(|w| w == b"\r\n\r\n") {
+        expected.truncate(head_end + 4);
+        expected.extend_from_slice(b"5\r\ndata:\r\n");
+    }
+    assert!(expected.starts_with(&response), "{response:?}");
+
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn held_replies_wait_for_release_and_hold_open_never_completes() {
+    let release = Arc::new(Notify::new());
+    let server = FakeHttp::start(vec![
+        Exchange::post(
+            "/held",
+            Reply::json(200, json!({"released": true}))
+                .with_fault(WireFault::HoldBeforeReply(release.clone())),
+        ),
+        Exchange::post(
+            "/open",
+            Reply::sse(events()).with_fault(WireFault::HoldOpen),
+        ),
+        Exchange::post(
+            "/open-length",
+            Reply::json(200, json!(1)).with_fault(WireFault::HoldOpen),
+        ),
+    ])
+    .await;
+    let address = server.address();
+
+    let mut held = send(address, &post("/held", b"{}")).await;
+    assert_eq!(server.wait_for_request(1).await.path(), "/held");
+    let (bytes, end) = read_response(&mut held, Duration::from_millis(200)).await;
+    assert_eq!((bytes.len(), end), (0, End::Open));
+    release.notify_one();
+    let (response, end) = read_response(&mut held, Duration::from_secs(5)).await;
+    assert_eq!(end, End::Eof);
+    assert_eq!(split(&response).1, br#"{"released":true}"#);
+
+    let mut open = send(address, &post("/open", b"")).await;
+    let (response, end) = read_response(&mut open, Duration::from_millis(200)).await;
+    assert_eq!(end, End::Open);
+    assert_eq!(
+        dechunk(&split(&response).1),
+        (b"data: one\n\ndata: two\n\n".to_vec(), false)
+    );
+    drop(open);
+
+    let mut open = send(address, &post("/open-length", b"")).await;
+    let (response, end) = read_response(&mut open, Duration::from_millis(200)).await;
+    assert_eq!(end, End::Open);
+    let (head, body) = split(&response);
+    assert!(head.contains("Content-Length: 2\r\n"), "{head}");
+    assert_eq!(body, b"1");
+    drop(open);
+
+    // Held connections do not keep finish waiting.
+    assert_eq!(server.finish().await.len(), 3);
+}
+
+#[tokio::test]
+async fn close_before_headers_sends_nothing_and_a_delay_is_observed() {
+    let delay = Duration::from_millis(150);
+    let server = FakeHttp::start(vec![
+        Exchange::post(
+            "/close",
+            Reply::json(200, json!({})).with_fault(WireFault::CloseBeforeHeaders),
+        ),
+        Exchange::post(
+            "/slow",
+            Reply::json(200, json!({})).with_fault(WireFault::Delay(delay)),
+        ),
+    ])
+    .await;
+    let (response, end) = roundtrip(server.address(), &post("/close", b"")).await;
+    assert_eq!((response.len(), end), (0, End::Eof));
+    let started = Instant::now();
+    let (response, end) = roundtrip(server.address(), &post("/slow", b"")).await;
+    assert!(started.elapsed() >= delay);
+    assert_eq!(end, End::Eof);
+    assert_eq!(split(&response).1, b"{}");
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn unexpected_and_oversized_requests_are_refused_and_fail_finish() {
+    let server = FakeHttp::start_with_limits(
+        vec![Exchange::post("/expected", Reply::json(200, json!("ok")))],
+        Limits {
+            max_header_bytes: 256,
+            max_body_bytes: 8,
+        },
+    )
+    .await;
+    let address = server.address();
+
+    let (response, _) = roundtrip(address, &post("/other", b"")).await;
+    let (head, body) = split(&response);
+    assert!(head.starts_with("HTTP/1.1 500 "), "{head}");
+    assert!(
+        String::from_utf8_lossy(&body).contains("no scripted reply for POST /other"),
+        "{body:?}"
+    );
+
+    let (response, _) = roundtrip(address, &post("/expected", b"123456789")).await;
+    assert!(split(&response).0.starts_with("HTTP/1.1 413 "));
+
+    let long = format!(
+        "GET /expected HTTP/1.1\r\nX-Long: {}\r\n\r\n",
+        "x".repeat(300)
+    );
+    let (response, _) = roundtrip(address, long.as_bytes()).await;
+    assert!(split(&response).0.starts_with("HTTP/1.1 431 "));
+
+    // The refused request did not use the exchange.
+    let (response, _) = roundtrip(address, &post("/expected", b"12345678")).await;
+    assert_eq!(split(&response).1, br#""ok""#);
+
+    let error = server.try_finish().await.unwrap_err();
+    for expected in [
+        "no scripted reply for POST /other",
+        "POST /expected body exceeds 8 bytes",
+        "request headers exceed 256 bytes",
+        "requests received: [POST /other, POST /expected]",
+    ] {
+        assert!(
+            error.contains(expected),
+            "{expected:?} missing from {error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn finish_reports_exchanges_that_were_never_requested() {
+    let server = FakeHttp::start(vec![
+        Exchange::post("/used", Reply::json(200, json!(null))),
+        Exchange::post("/unused", Reply::json(200, json!(null))),
+    ])
+    .await;
+    roundtrip(server.address(), &post("/used", b"")).await;
+    let error = server
+        .try_finish_within(Duration::from_millis(50))
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains("1 scripted exchange(s) were never requested: POST /unused"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_endpoint_refuses_until_a_server_takes_its_port() {
+    for attempt in 0.. {
+        let endpoint = refused_endpoint();
+        assert!(endpoint.ends_with("/v1/chat/completions"), "{endpoint}");
+        let address = url_address(&endpoint);
+        assert_eq!(
+            TcpStream::connect(address).await.unwrap_err().kind(),
+            ErrorKind::ConnectionRefused
+        );
+        let server = match FakeHttp::start_on(
+            address,
+            vec![Exchange::any(Reply::json(200, json!("back")))],
+        )
+        .await
+        {
+            Ok(server) => server,
+            // Another process took the released port; try a new one.
+            Err(error) if error.kind() == ErrorKind::AddrInUse && attempt < 3 => continue,
+            Err(error) => panic!("{error}"),
+        };
+        let (response, _) = roundtrip(address, &post("/v1/chat/completions", b"")).await;
+        assert_eq!(split(&response).1, br#""back""#);
+        server.finish().await;
+        break;
+    }
+}
