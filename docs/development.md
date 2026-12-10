@@ -261,7 +261,8 @@ starts no browser for the chat. Reconnecting Lightpanda closes the chat's
 browser and checks the catalog again. A failed check stays until a reconnect,
 applying the saved flag or a successful check clears it. When the settings
 name an executable but the daemon started without one, the row asks you to
-restart the daemon.
+restart the daemon. A daemon that started with an executable keeps the row
+until it restarts, also after the settings stop naming one.
 
 ### Configured MCP servers
 
@@ -310,10 +311,15 @@ admitted can finish within its deadline. Both commands change only the server's
 `enabled` key, keep the file's comments and write nothing when the key already
 has the value. When another client saved the file between the read and the
 write, they read it again and write once more; a second conflict fails. The
-terminal's settings host saves the same flag, and the top-level `lightpanda`
-flag for Lightpanda, in the same way for the `/mcp` manager's Enable and
-Disable, which the terminal does not offer yet. Enabling Lightpanda there needs
-`lightpanda_executable`.
+terminal's settings host saves the same flag in the same way for the `/mcp`
+manager's Enable and Disable, which the terminal does not offer yet. For
+Lightpanda it saves the top-level `lightpanda` flag. On is the default, which
+the file omits, so enabling Lightpanda removes the `lightpanda = false` line
+and moves the line's comments to the end of the file, as a `/settings` save
+does. Enabling Lightpanda is refused while the file names no
+`lightpanda_executable`, as in `/settings`, also when the daemon still lists
+Lightpanda because it started with one: the executable applies only at the next
+daemon start.
 
 The global settings file controls which MCP servers an unrestricted root chat can use. Generic servers can run commands or modify files, so a restricted root chat or a child agent has no connection to them. Lightpanda has its own browser permission. Project manifest review is planned separately.
 
