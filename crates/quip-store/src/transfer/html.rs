@@ -1274,7 +1274,7 @@ impl<W: Write> Renderer<'_, W> {
                     self.page.raw("</div>")?;
                 }
                 ContentBlock::Text { .. } => {}
-                ContentBlock::Thinking { text } if !text.trim().is_empty() => {
+                ContentBlock::Thinking { text, .. } if !text.trim().is_empty() => {
                     self.page.element(
                         "<details class=\"thinking-block\"><summary class=\"thinking-collapsed\">Thinking ...</summary><div class=\"thinking-text\">",
                         text,
@@ -1286,6 +1286,7 @@ impl<W: Write> Renderer<'_, W> {
                     source,
                     preview,
                     kind,
+                    ..
                 } => {
                     let (open, close) = match kind {
                         TextBlobKind::Text => {

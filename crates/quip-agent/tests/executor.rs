@@ -2166,6 +2166,7 @@ async fn large_assistant_text_and_thinking_keep_distinct_exact_blob_bodies() {
             source,
             preview,
             kind,
+            ..
         } = block
         else {
             panic!("large output must preserve its explicit text kind");

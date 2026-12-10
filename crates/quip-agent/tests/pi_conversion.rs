@@ -378,7 +378,7 @@ fn normalize_native(message: &Message, blobs: &BlobStore) -> Value {
     };
     let blocks: Vec<_> = message.content.iter().map(|block| match block {
         ContentBlock::Text { text } => json!({"type":"text","text":text}),
-        ContentBlock::Thinking { text } => json!({"type":"thinking","text":text}),
+        ContentBlock::Thinking { text, .. } => json!({"type":"thinking","text":text}),
         ContentBlock::TextBlob { source, kind, .. } => json!({
             "type":match kind { TextBlobKind::Text => "text", TextBlobKind::Thinking => "thinking" },
             "text":String::from_utf8(read_blob(blobs, source)).unwrap(),

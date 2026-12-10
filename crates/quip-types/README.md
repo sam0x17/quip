@@ -10,6 +10,13 @@ allow callers to reject stale changes without conflating unrelated updates.
 Content blocks distinguish text, reasoning, tool calls, images, blob-backed text,
 resources, and loaded skills with source provenance. `TextBlobKind` keeps full
 assistant text separate from reasoning when clients retrieve saved output.
+A thinking block, or a reasoning blob, may carry a `ReasoningSeal`: the opaque
+signature or encrypted reasoning a hosted provider returned with it, with the
+provider family, endpoint key and model that produced it. Seals are never
+shown, are left out of HTML exports, and are omitted from stored JSON when
+absent, so older records and their digests are unchanged. An older Quip ignores
+the field, and a seal this build cannot decode loads as none instead of
+failing its message.
 Interrupted assistant output remains visible diagnostic history and cannot
 authorize tool execution. A failed model attempt carries an optional
 `AttemptFailure`, and a run's optional `ModelRetry` describes an automatic retry

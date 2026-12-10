@@ -993,6 +993,15 @@ fn validate_node(c: &Connection, branch: &Branch, payload: &NodePayload) -> Resu
                         "text blob requires text/plain and a bounded display preview".into(),
                     ));
                 }
+                ContentBlock::TextBlob {
+                    kind: TextBlobKind::Text,
+                    seal: Some(_),
+                    ..
+                } => {
+                    return Err(StoreError::Invalid(
+                        "a reasoning seal belongs to a thinking block".into(),
+                    ));
+                }
                 ContentBlock::Skill { source, .. }
                     if source.media_type != "text/markdown"
                         || source.byte_length > MAX_SKILL_BODY_BYTES as u64 =>

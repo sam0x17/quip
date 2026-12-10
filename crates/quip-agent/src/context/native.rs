@@ -266,6 +266,7 @@ fn mailbox_messages(id: NodeId, items: &[AgentInboxItem]) -> Result<[Message; 2]
                     source: source.clone(),
                     preview: String::new(),
                     kind: quip_types::TextBlobKind::Text,
+                    seal: None,
                 },
                 "image/png" | "image/jpeg" | "image/gif" | "image/webp" => {
                     quip_types::ContentBlock::Image {
@@ -299,6 +300,7 @@ fn validate_native_message(message: &Message, id: NodeId, issues: &mut Vec<Proje
                 source,
                 preview,
                 kind,
+                ..
             } => {
                 preview.len() <= MAX_TEXT_BLOB_PREVIEW_BYTES
                     && source.media_type == "text/plain"

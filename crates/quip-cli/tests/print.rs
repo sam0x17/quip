@@ -287,9 +287,7 @@ fn plain_print_emits_only_the_final_text_and_fetches_full_blob_bytes() {
         });
         let mut answer = Message::text(Role::Assistant, "");
         answer.content = vec![
-            ContentBlock::Thinking {
-                text: "private reasoning".into(),
-            },
+            ContentBlock::thinking("private reasoning"),
             ContentBlock::TextBlob {
                 source: BlobRef {
                     sha256: "b".repeat(64),
@@ -298,11 +296,13 @@ fn plain_print_emits_only_the_final_text_and_fetches_full_blob_bytes() {
                 },
                 preview: "thoughts".into(),
                 kind: TextBlobKind::Thinking,
+                seal: None,
             },
             ContentBlock::TextBlob {
                 source: source.clone(),
                 preview: "truncated preview".into(),
                 kind: TextBlobKind::Text,
+                seal: None,
             },
         ];
         reply(
@@ -448,9 +448,7 @@ fn stopped_runs_print_partial_text_and_return_distinct_statuses() {
                         NodePayload::InterruptedAssistant {
                             run_id: run.id,
                             content: vec![
-                                ContentBlock::Thinking {
-                                    text: "hidden".into(),
-                                },
+                                ContentBlock::thinking("hidden"),
                                 ContentBlock::text("partial text"),
                             ],
                             model: None,
@@ -848,6 +846,7 @@ fn large_piped_prompt_uploads_before_submission_and_keeps_exact_utf8() {
             source,
             preview: expected[..end].to_owned(),
             kind: TextBlobKind::Text,
+            seal: None,
         }];
         let (mut stream, run, request) = fixture.turn(stream, message);
         let ClientAction::StartTurn(command) = &request.action else {

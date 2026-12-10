@@ -1023,6 +1023,7 @@ async fn large_template_upload_preserves_expanded_bytes_and_keeps_the_editor_dra
                 source: actual,
                 preview,
                 kind,
+                ..
             },
         ] = message.content.as_slice()
         else {
@@ -1065,9 +1066,7 @@ async fn copy_last_reply_skips_interrupted_output_and_stops_at_an_empty_complete
         "  complete  ",
     )));
     let no_text = node(NodePayload::Message(Message {
-        content: vec![ContentBlock::Thinking {
-            text: "private reasoning".into(),
-        }],
+        content: vec![ContentBlock::thinking("private reasoning")],
         ..Message::text(Role::Assistant, "")
     }));
     let branch_id = branch.id;

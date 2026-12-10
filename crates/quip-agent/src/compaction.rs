@@ -1412,7 +1412,7 @@ impl<'a> Iterator for Fragments<'a> {
                             ContentBlock::Text { text: value } => {
                                 self.push([text("[Text]\n"), text(value), text("\n")])
                             }
-                            ContentBlock::Thinking { text: value } => {
+                            ContentBlock::Thinking { text: value, .. } => {
                                 self.push([text("[Thinking]\n"), text(value), text("\n")])
                             }
                             ContentBlock::TextBlob { source, kind, .. } => self.push([

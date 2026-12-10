@@ -277,12 +277,9 @@ fn empty_blocks_and_message_vectors_are_charged_before_cloning() {
 fn tool_text_and_reasoning_blocks_keep_pi_separators() {
     let fixture = Fixture::new();
     let mut assistant = assistant_message(response(), "local-qwen4".into()).unwrap();
-    assistant.content.insert(
-        1,
-        ContentBlock::Thinking {
-            text: "Second thought".into(),
-        },
-    );
+    assistant
+        .content
+        .insert(1, ContentBlock::thinking("Second thought"));
     let tool = Message {
         role: Role::Tool,
         content: vec![ContentBlock::text("file a"), ContentBlock::text("file b")],

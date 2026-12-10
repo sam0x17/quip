@@ -1018,6 +1018,7 @@ impl Builder {
                     source,
                     preview,
                     kind: blob_kind,
+                    ..
                 } => {
                     let reference = format!(
                         "[Full saved text: {} bytes; blob {}]",
@@ -1046,7 +1047,7 @@ impl Builder {
                         self.section("", &reference, Kind::Plain, color);
                     }
                 }
-                ContentBlock::Thinking { text } => {
+                ContentBlock::Thinking { text, .. } => {
                     self.reasoning("Reasoning", text, reserved, 0);
                 }
                 ContentBlock::ToolCall {
@@ -1630,9 +1631,7 @@ mod tests {
         let user = Message::text(Role::User, "Read note.txt then reply.");
         let mut assistant = Message::text(Role::Assistant, "");
         assistant.content = vec![
-            ContentBlock::Thinking {
-                text: "I should use the fixture.".into(),
-            },
+            ContentBlock::thinking("I should use the fixture."),
             ContentBlock::ToolCall {
                 call_id: "read-1".into(),
                 name: "read".into(),
@@ -1643,12 +1642,9 @@ mod tests {
         tool.tool_call_id = Some("read-1".into());
         let mut final_answer =
             Message::text(Role::Assistant, "Oracle **reply**.\n\n- alpha\n- beta");
-        final_answer.content.insert(
-            0,
-            ContentBlock::Thinking {
-                text: "I should use the fixture.".into(),
-            },
-        );
+        final_answer
+            .content
+            .insert(0, ContentBlock::thinking("I should use the fixture."));
         let mut transcript = Transcript::new();
         transcript.replace(&[
             node(NodePayload::Message(user)),
@@ -1760,12 +1756,9 @@ mod tests {
     #[test]
     fn reasoning_and_tool_bodies_collapse_without_hiding_their_presence() {
         let mut assistant = Message::text(Role::Assistant, "final text");
-        assistant.content.insert(
-            0,
-            ContentBlock::Thinking {
-                text: "private reasoning body".into(),
-            },
-        );
+        assistant
+            .content
+            .insert(0, ContentBlock::thinking("private reasoning body"));
         assistant.content.push(ContentBlock::ToolCall {
             call_id: "call-1".into(),
             name: "read".into(),
@@ -1799,15 +1792,12 @@ mod tests {
             format!("\x1b]{}", "x".repeat(MAX_SCAN_BYTES)),
         ] {
             let mut assistant = Message::text(Role::Assistant, "THE ANSWER");
-            assistant.content.insert(
-                0,
-                ContentBlock::Thinking {
-                    text: reasoning.clone(),
-                },
-            );
             assistant
                 .content
-                .insert(0, ContentBlock::Thinking { text: reasoning });
+                .insert(0, ContentBlock::thinking(reasoning.clone()));
+            assistant
+                .content
+                .insert(0, ContentBlock::thinking(reasoning));
             assistant.content.push(ContentBlock::ToolCall {
                 call_id: "call-1".into(),
                 name: "read".into(),
@@ -1967,6 +1957,7 @@ mod tests {
                 source: reference.clone(),
                 preview: "saved reasoning preview".into(),
                 kind: TextBlobKind::Thinking,
+                seal: None,
             },
             ContentBlock::Skill {
                 name: "fix-slop".into(),

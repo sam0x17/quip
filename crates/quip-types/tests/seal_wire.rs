@@ -1,0 +1,260 @@
+use quip_types::*;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+fn anthropic_seal() -> ReasoningSeal {
+    ReasoningSeal {
+        family: SealFamily::Anthropic,
+        model: "claude-opus-5-5".into(),
+        endpoint: "3f9c0a61d2b84e07".into(),
+        kind: SealKind::Signature,
+        payload: "SIG-SYNTHETIC-2".into(),
+        item_id: None,
+        summary: Vec::new(),
+    }
+}
+
+fn openai_seal() -> ReasoningSeal {
+    ReasoningSeal {
+        family: SealFamily::OpenAiResponses,
+        model: "gpt-5.5".into(),
+        endpoint: "0d1e2f3a4b5c6d7e".into(),
+        kind: SealKind::Encrypted,
+        payload: "gAAAA-SYNTHETIC".into(),
+        item_id: Some("rs_synthetic".into()),
+        summary: vec!["First part.".into(), "Second part.".into()],
+    }
+}
+
+fn blob() -> BlobRef {
+    BlobRef {
+        sha256: "a".repeat(64),
+        byte_length: 20_000,
+        media_type: "text/plain".into(),
+    }
+}
+
+/// Messages as an earlier build stored them, before seals existed.
+const STORED: &[&str] = &[
+    r#"{"role":"assistant","content":[{"type":"thinking","text":"plan"},{"type":"text","text":"answer"}],"model":"local-qwen4","usage":{"input":1,"output":2,"cache_read":0,"cache_write":0}}"#,
+    r#"{"role":"assistant","content":[{"type":"text_blob","source":{"sha256":"aa","byte_length":20000,"media_type":"text/plain"},"preview":"long","kind":"thinking"}]}"#,
+];
+
+#[test]
+fn an_absent_seal_leaves_stored_json_unchanged() {
+    for stored in STORED {
+        let message: Message = serde_json::from_str(stored).unwrap();
+        assert!(message.content.iter().all(|block| block.seal().is_none()));
+        assert_eq!(&serde_json::to_string(&message).unwrap(), stored);
+    }
+    assert_eq!(
+        serde_json::to_value(ContentBlock::thinking("plan")).unwrap(),
+        json!({"type": "thinking", "text": "plan"})
+    );
+}
+
+#[test]
+fn sealed_blocks_round_trip_in_the_documented_shape() {
+    let thinking = ContentBlock::Thinking {
+        text: "The parser module is re-exported.".into(),
+        seal: Some(Box::new(anthropic_seal())),
+    };
+    let encoded = serde_json::to_value(&thinking).unwrap();
+    assert_eq!(
+        encoded,
+        json!({
+            "type": "thinking",
+            "text": "The parser module is re-exported.",
+            "seal": {
+                "family": "anthropic",
+                "model": "claude-opus-5-5",
+                "endpoint": "3f9c0a61d2b84e07",
+                "kind": "signature",
+                "payload": "SIG-SYNTHETIC-2",
+            },
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<ContentBlock>(encoded).unwrap(),
+        thinking
+    );
+
+    let blob = ContentBlock::TextBlob {
+        source: blob(),
+        preview: "First part.".into(),
+        kind: TextBlobKind::Thinking,
+        seal: Some(Box::new(openai_seal())),
+    };
+    let encoded = serde_json::to_value(&blob).unwrap();
+    assert_eq!(
+        encoded["seal"],
+        json!({
+            "family": "openai_responses",
+            "model": "gpt-5.5",
+            "endpoint": "0d1e2f3a4b5c6d7e",
+            "kind": "encrypted",
+            "payload": "gAAAA-SYNTHETIC",
+            "item_id": "rs_synthetic",
+            "summary": ["First part.", "Second part."],
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<ContentBlock>(encoded).unwrap(),
+        blob
+    );
+
+    let redacted = ContentBlock::Thinking {
+        text: String::new(),
+        seal: Some(Box::new(ReasoningSeal {
+            kind: SealKind::Redacted,
+            ..anthropic_seal()
+        })),
+    };
+    let encoded = serde_json::to_value(&redacted).unwrap();
+    assert_eq!(encoded["seal"]["kind"], "redacted");
+    assert_eq!(
+        serde_json::from_value::<ContentBlock>(encoded).unwrap(),
+        redacted
+    );
+}
+
+/// `ContentBlock` and `Message` exactly as `b011c61` defined them, before
+/// seals. An older Quip reads a newer journal with these types.
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum OlderContentBlock {
+    Text {
+        text: String,
+    },
+    TextBlob {
+        source: BlobRef,
+        preview: String,
+        kind: TextBlobKind,
+    },
+    Thinking {
+        text: String,
+    },
+    Image {
+        source: BlobRef,
+    },
+    ToolCall {
+        call_id: String,
+        name: String,
+        arguments: Value,
+    },
+    Resource {
+        source: BlobRef,
+        description: String,
+    },
+    Skill {
+        name: String,
+        source_path: String,
+        source: BlobRef,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+struct OlderMessage {
+    content: Vec<OlderContentBlock>,
+    #[serde(default)]
+    model: Option<String>,
+}
+
+#[test]
+fn an_older_reader_loads_sealed_messages_without_their_seals() {
+    let message = Message {
+        role: Role::Assistant,
+        content: vec![
+            ContentBlock::Thinking {
+                text: "plan".into(),
+                seal: Some(Box::new(anthropic_seal())),
+            },
+            ContentBlock::TextBlob {
+                source: blob(),
+                preview: "First part.".into(),
+                kind: TextBlobKind::Thinking,
+                seal: Some(Box::new(openai_seal())),
+            },
+            ContentBlock::text("answer"),
+        ],
+        tool_call_id: None,
+        model: Some("claude/claude-opus-5-5".into()),
+        usage: None,
+    };
+    let stored = serde_json::to_string(&NodePayload::Message(message)).unwrap();
+    #[derive(Deserialize)]
+    #[serde(tag = "type", content = "data", rename_all = "snake_case")]
+    enum OlderPayload {
+        Message(OlderMessage),
+    }
+    let OlderPayload::Message(older) = serde_json::from_str(&stored).unwrap();
+    assert_eq!(older.model.as_deref(), Some("claude/claude-opus-5-5"));
+    assert_eq!(
+        older.content,
+        [
+            OlderContentBlock::Thinking {
+                text: "plan".into()
+            },
+            OlderContentBlock::TextBlob {
+                source: blob(),
+                preview: "First part.".into(),
+                kind: TextBlobKind::Thinking,
+            },
+            OlderContentBlock::Text {
+                text: "answer".into()
+            },
+        ]
+    );
+}
+
+#[test]
+fn a_seal_this_build_cannot_read_loads_as_none() {
+    let seal = serde_json::to_value(anthropic_seal()).unwrap();
+    let mut unknown_family = seal.clone();
+    unknown_family["family"] = json!("gemini");
+    let mut unknown_kind = seal.clone();
+    unknown_kind["kind"] = json!("hologram");
+    let mut missing_payload = seal.clone();
+    missing_payload.as_object_mut().unwrap().remove("payload");
+    let mut newer_field = seal;
+    newer_field["binding"] = json!({"prefix": "sha256"});
+    for (seal, readable) in [
+        (unknown_family, false),
+        (unknown_kind, false),
+        (missing_payload, false),
+        (json!(null), false),
+        (json!("SIG"), false),
+        (newer_field, true),
+    ] {
+        let block: ContentBlock = serde_json::from_value(
+            json!({"type": "thinking", "text": "kept", "seal": seal.clone()}),
+        )
+        .unwrap();
+        assert_eq!(block.seal().is_some(), readable, "{seal}");
+        let ContentBlock::Thinking { text, .. } = block else {
+            panic!("thinking block expected");
+        };
+        assert_eq!(text, "kept");
+    }
+}
+
+#[test]
+fn debug_output_shows_only_the_start_of_a_payload() {
+    let seal = ReasoningSeal {
+        payload: format!("PAYLOAD-START-{}", "secret-tail-".repeat(8)),
+        ..anthropic_seal()
+    };
+    let shown = format!("{seal:?}");
+    assert!(shown.contains("PAYLOAD-START-se…"), "{shown}");
+    assert!(!shown.contains("secret-tail-secret"));
+    let short = format!("{:?}", anthropic_seal());
+    assert!(short.contains("\"SIG-SYNTHETIC-2\""), "{short}");
+    let block = format!(
+        "{:?}",
+        ContentBlock::Thinking {
+            text: "plan".into(),
+            seal: Some(Box::new(seal)),
+        }
+    );
+    assert!(!block.contains("secret-tail-secret"));
+}

@@ -221,6 +221,7 @@ impl UserPrompt {
                 source,
                 preview: body[..end].into(),
                 kind: TextBlobKind::Text,
+                seal: None,
             }];
         }
         for image in &self.attachments {

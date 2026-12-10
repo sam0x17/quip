@@ -140,13 +140,12 @@ fn rich_chat(journal: &mut Journal, environment: EnvironmentId) -> Session {
         message(
             Role::Assistant,
             vec![
-                ContentBlock::Thinking {
-                    text: "private reasoning".into(),
-                },
+                ContentBlock::thinking("private reasoning"),
                 ContentBlock::TextBlob {
                     source: text,
                     preview: "attachment line".into(),
                     kind: TextBlobKind::Text,
+                    seal: None,
                 },
                 tool_call("call-1", "ls -la"),
             ],
@@ -1521,6 +1520,118 @@ fn html_pairs_each_result_with_the_latest_open_call_of_its_id() {
     assert_eq!(body.matches("class=\"tool-execution pending\"").count(), 1);
     assert_eq!(body.matches("class=\"tool-execution success\"").count(), 3);
     assert_eq!(page.matches("Tool result").count(), 0);
+}
+
+fn sentinel_seal(kind: SealKind) -> Option<Box<ReasoningSeal>> {
+    Some(Box::new(ReasoningSeal {
+        family: SealFamily::OpenAiResponses,
+        model: "seal-model-sentinel".into(),
+        endpoint: "5ea15ea15ea15ea1".into(),
+        kind,
+        payload: "SEAL-PAYLOAD-SENTINEL".into(),
+        item_id: Some("rs_seal_item_sentinel".into()),
+        summary: vec!["SEAL-SUMMARY-SENTINEL".into()],
+    }))
+}
+
+#[test]
+fn sealed_reasoning_round_trips_through_the_journal_and_stays_out_of_html() {
+    let mut source = journal();
+    let chat = create(&mut source.store, "Sealed", EnvironmentId::new());
+    append(
+        &mut source.store,
+        chat.id,
+        message(Role::User, vec![ContentBlock::text("question")]),
+    );
+    let long = "saved reasoning ".repeat(2_000);
+    let reasoning = source
+        .blobs
+        .put(long.as_bytes(), "text/plain", long.len() as u64)
+        .unwrap();
+    let content = vec![
+        ContentBlock::Thinking {
+            text: "visible reasoning".into(),
+            seal: sentinel_seal(SealKind::Encrypted),
+        },
+        ContentBlock::TextBlob {
+            source: reasoning,
+            preview: "saved reasoning preview".into(),
+            kind: TextBlobKind::Thinking,
+            seal: sentinel_seal(SealKind::Signature),
+        },
+        ContentBlock::Thinking {
+            text: String::new(),
+            seal: sentinel_seal(SealKind::Redacted),
+        },
+        ContentBlock::text("the answer"),
+    ];
+    let stored = append(
+        &mut source.store,
+        chat.id,
+        message(Role::Assistant, content.clone()),
+    );
+    let read = source
+        .store
+        .read_branch(chat.active_branch, None, 10)
+        .unwrap();
+    let node = read.iter().find(|node| node.id == stored.id).unwrap();
+    let NodePayload::Message(message) = &node.payload else {
+        panic!("message expected");
+    };
+    assert_eq!(message.content, content);
+
+    let page = html(&source, chat.id);
+    assert!(page.contains("visible reasoning"));
+    assert!(page.contains("saved reasoning"));
+    assert!(page.contains("the answer"));
+    for sentinel in [
+        "SEAL-PAYLOAD-SENTINEL",
+        "SEAL-SUMMARY-SENTINEL",
+        "rs_seal_item_sentinel",
+        "5ea15ea15ea15ea1",
+        "seal-model-sentinel",
+        "\"seal\"",
+    ] {
+        assert!(!page.contains(sentinel), "{sentinel} in the HTML export");
+    }
+}
+
+#[test]
+fn a_seal_on_a_text_blob_that_is_not_reasoning_is_refused() {
+    let mut source = journal();
+    let chat = create(&mut source.store, "Sealed text", EnvironmentId::new());
+    let text = source.blobs.put(&b"text"[..], "text/plain", 4).unwrap();
+    let session = source.store.get_session(chat.id).unwrap();
+    let branch = source.store.get_branch(session.active_branch).unwrap();
+    let error = source
+        .store
+        .execute(
+            &CommandRequest::new(Command::AppendNode {
+                session_id: chat.id,
+                branch_id: branch.id,
+                expected_revision: branch.context_revision,
+                id: NodeId::new(),
+                payload: message(
+                    Role::Assistant,
+                    vec![ContentBlock::TextBlob {
+                        source: text,
+                        preview: "text".into(),
+                        kind: TextBlobKind::Text,
+                        seal: sentinel_seal(SealKind::Signature),
+                    }],
+                ),
+                lease: None,
+                consume_mail: None,
+            }),
+            1_000,
+        )
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("a reasoning seal belongs to a thinking block"),
+        "{error}"
+    );
 }
 
 #[test]

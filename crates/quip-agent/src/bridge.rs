@@ -121,7 +121,7 @@ pub fn prepare_request(
                         text.push_str(value);
                     }
                 }
-                ContentBlock::Thinking { text: value } => {
+                ContentBlock::Thinking { text: value, .. } => {
                     if message.role != Role::Assistant {
                         return Err(BridgeError::Invalid("reasoning requires an assistant role"));
                     }
@@ -135,6 +135,7 @@ pub fn prepare_request(
                     source,
                     preview,
                     kind,
+                    ..
                 } => {
                     if preview.len() > MAX_TEXT_BLOB_PREVIEW_BYTES {
                         return Err(BridgeError::Limit("text blob preview byte"));
@@ -314,9 +315,7 @@ pub fn assistant_message(
     let mut call_ids = std::collections::BTreeSet::new();
     let mut content = Vec::new();
     if !response.thinking.is_empty() {
-        content.push(ContentBlock::Thinking {
-            text: response.thinking,
-        });
+        content.push(ContentBlock::thinking(response.thinking));
     }
     if !response.text.is_empty() {
         content.push(ContentBlock::text(response.text));

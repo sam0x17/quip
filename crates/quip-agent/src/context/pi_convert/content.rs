@@ -99,7 +99,7 @@ impl ContentConverter<'_> {
         if text.len() <= MAX_TEXT_BLOB_PREVIEW_BYTES {
             return Ok(match kind {
                 TextBlobKind::Text => ContentBlock::text(text),
-                TextBlobKind::Thinking => ContentBlock::Thinking { text: text.into() },
+                TextBlobKind::Thinking => ContentBlock::thinking(text),
             });
         }
         let mut end = MAX_TEXT_BLOB_PREVIEW_BYTES;
@@ -113,6 +113,7 @@ impl ContentConverter<'_> {
             source,
             preview: text[..end].into(),
             kind,
+            seal: None,
         })
     }
 
@@ -313,6 +314,7 @@ mod tests {
                 source,
                 preview,
                 kind,
+                ..
             },
         ] = converted.content.as_slice()
         else {
