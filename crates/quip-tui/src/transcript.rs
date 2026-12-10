@@ -32,14 +32,11 @@ const TRUNCATED: &str = "\n[Preview truncated; full content remains in saved his
 const HISTORY_NOTICE: &str = "[Earlier saved history is outside this view.]";
 const ROW_NOTICE: &str = "[Earlier display rows omitted; saved history is unchanged.]";
 
+/// Expand hints draw in the terminal's faint text.
 const MUTED: Style = Style::new().add_modifier(Modifier::DIM);
-const THINKING: Style = MUTED.add_modifier(Modifier::ITALIC);
-const ACCENT: Style = Style::new().fg(Color::Magenta);
-const WARNING: Style = Style::new().fg(Color::Yellow);
-const ERROR: Style = Style::new().fg(Color::Red);
 
-/// Styles shared by journal entries and the live preview. Default styles use
-/// Pi's ANSI palette fallback when the terminal cannot report its colors.
+/// Styles shared by journal entries and the live preview, from the installed theme's tokens.
+/// Before the terminal reports its colors, they are Pi's ANSI palette fallbacks.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TranscriptTheme {
     /// The [`crate::palette::generation`] these styles came from. Rows that look tokens up as
@@ -54,6 +51,9 @@ pub(crate) struct TranscriptTheme {
     pub(crate) tool_output: Style,
     pub(crate) tool_title: Style,
     pub(crate) accent: Style,
+    /// Pi's bold `customMessageLabel`: the `[label]` of custom messages, skills and panels.
+    pub(crate) custom_label: Style,
+    pub(crate) dim: Style,
     pub(crate) error: Style,
     pub(crate) warning: Style,
 }
@@ -73,29 +73,42 @@ impl TranscriptTheme {
             tool_output: role("toolOutput"),
             tool_title: role("toolTitle").add_modifier(Modifier::BOLD),
             accent: role("accent"),
+            custom_label: role("customMessageLabel").add_modifier(Modifier::BOLD),
+            dim: role("dim"),
             error: role("error"),
             warning: role("warning"),
+        }
+    }
+
+    fn tone(&self, tone: Tone) -> Style {
+        match tone {
+            Tone::Default => Style::new().fg(Color::Reset),
+            Tone::Dim => self.dim,
+            Tone::Thinking => self.thinking,
+            Tone::Warning => self.warning,
+            Tone::Error => self.error,
+            Tone::CustomLabel => self.custom_label,
         }
     }
 }
 
 impl Default for TranscriptTheme {
     fn default() -> Self {
-        Self {
-            generation: 0,
-            user: Style::new(),
-            custom: Style::new(),
-            tool_pending: Style::new(),
-            tool_success: Style::new(),
-            tool_error: Style::new(),
-            thinking: THINKING,
-            tool_output: MUTED,
-            tool_title: Style::new().add_modifier(Modifier::BOLD),
-            accent: ACCENT,
-            error: ERROR,
-            warning: WARNING,
-        }
+        Self::current()
     }
+}
+
+/// A section's color as a theme token. Sections keep the token rather than a color, so saved
+/// entries repaint when the theme changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tone {
+    /// The terminal's default foreground.
+    Default,
+    Dim,
+    Thinking,
+    Warning,
+    Error,
+    CustomLabel,
 }
 
 #[derive(Debug)]
@@ -112,7 +125,7 @@ struct Section {
     title: String,
     body: String,
     kind: Kind,
-    color: Color,
+    tone: Tone,
 }
 
 #[derive(Debug)]
@@ -246,7 +259,7 @@ impl Transcript {
         let mut rows = Rows::new(self.theme);
         let mut builder = Builder::new();
         builder.reasoning("", thinking, 2048, 0);
-        builder.section("", text, Kind::Markdown, Color::Reset);
+        builder.section("", text, Kind::Markdown, Tone::Default);
         let entry = builder.finish(NodeId::new(), EntryKind::Assistant);
         entry.render(&mut rows, width, show_thinking, false, |_| None);
         rows.finish(width)
@@ -398,13 +411,7 @@ impl Transcript {
             // URL or config key stays on one row when it fits.
             match &notice.content {
                 NoticeContent::Status(message) | NoticeContent::Text(message) => {
-                    rows.padded(
-                        message,
-                        width,
-                        crate::palette::role("dim"),
-                        Style::default(),
-                        true,
-                    );
+                    rows.padded(message, width, rows.theme.dim, Style::default(), true);
                 }
                 NoticeContent::Error(message) => {
                     rows.padded(message, width, rows.theme.error, Style::default(), true);
@@ -414,7 +421,7 @@ impl Transcript {
                     rows.blank(style);
                     let mut title = vec![Span::styled(
                         format!("[{}]", panel.label),
-                        rows.theme.accent.add_modifier(Modifier::BOLD),
+                        rows.theme.custom_label,
                     )];
                     if !panel.title.is_empty() {
                         title.push(Span::styled(
@@ -443,7 +450,8 @@ impl Transcript {
         if self.cached_width != Some(width) {
             let mut rows = Rows::new(self.theme);
             if self.earlier_history {
-                rows.wrapped(HISTORY_NOTICE, width, Style::default().fg(Color::DarkGray));
+                let dim = rows.theme.dim;
+                rows.wrapped(HISTORY_NOTICE, width, dim);
             }
             if !self.earlier_history {
                 self.render_notices(&mut rows, width, None);
@@ -575,10 +583,7 @@ impl Entry {
                             let style = rows.theme.custom;
                             rows.blank(style);
                             let mut label = vec![
-                                Span::styled(
-                                    "[skill] ",
-                                    rows.theme.accent.add_modifier(Modifier::BOLD),
-                                ),
+                                Span::styled("[skill] ", rows.theme.custom_label),
                                 Span::raw(section.title.as_str()),
                             ];
                             if !tools {
@@ -599,7 +604,7 @@ impl Entry {
                                 rows.blank(base);
                             }
                             needs_spacer = false;
-                            let style = Style::new().fg(section.color);
+                            let style = rows.theme.tone(section.tone);
                             if !section.title.is_empty() {
                                 rows.padded(
                                     &section.title,
@@ -644,13 +649,7 @@ impl Entry {
                 rows.blank(style);
                 for section in &self.sections {
                     if !section.title.is_empty() {
-                        rows.padded(
-                            &section.title,
-                            width,
-                            rows.theme.accent.add_modifier(Modifier::BOLD),
-                            style,
-                            true,
-                        );
+                        rows.padded(&section.title, width, rows.theme.custom_label, style, true);
                         rows.blank(style);
                     }
                     if let Some(label) = collapsed.filter(|_| !tools) {
@@ -896,8 +895,7 @@ impl Rows {
                 dropped += 1;
             }
             let notice = clip_columns(ROW_NOTICE, usize::from(width));
-            self.rows
-                .push_front(Line::styled(notice, Style::default().fg(Color::DarkGray)));
+            self.rows.push_front(Line::styled(notice, self.theme.dim));
             shift = 1;
         }
         let marks = self
@@ -948,8 +946,8 @@ impl Builder {
         (MAX_NODE_BYTES - TRUNCATED.len()).saturating_sub(self.bytes)
     }
 
-    fn section(&mut self, title: &str, body: &str, kind: Kind, color: Color) {
-        self.limited_section(title, body, kind, color, (usize::MAX, MAX_SCAN_BYTES));
+    fn section(&mut self, title: &str, body: &str, kind: Kind, tone: Tone) {
+        self.limited_section(title, body, kind, tone, (usize::MAX, MAX_SCAN_BYTES));
     }
 
     fn limited_section(
@@ -957,7 +955,7 @@ impl Builder {
         title: &str,
         body: &str,
         kind: Kind,
-        color: Color,
+        tone: Tone,
         limits: (usize, usize),
     ) {
         if self.remaining() < 64 || self.scan_remaining == 0 {
@@ -976,7 +974,7 @@ impl Builder {
             title,
             body,
             kind,
-            color,
+            tone,
         });
     }
 
@@ -995,7 +993,7 @@ impl Builder {
             title,
             body,
             Kind::Reasoning,
-            Color::DarkGray,
+            Tone::Thinking,
             (available, self.reasoning_scan_remaining.min(8 * 1024)),
         );
         self.reasoning_remaining = self.reasoning_remaining.saturating_sub(self.bytes - before);
@@ -1004,13 +1002,7 @@ impl Builder {
             .saturating_sub(scan_before - self.scan_remaining);
     }
 
-    fn content(
-        &mut self,
-        blocks: &[ContentBlock],
-        markdown: bool,
-        color: Color,
-        interrupted: bool,
-    ) {
+    fn content(&mut self, blocks: &[ContentBlock], markdown: bool, tone: Tone, interrupted: bool) {
         let mut pending_calls = blocks
             .iter()
             .take(MAX_BLOCKS)
@@ -1037,7 +1029,7 @@ impl Builder {
                     "",
                     text,
                     kind,
-                    color,
+                    tone,
                     (self.remaining().saturating_sub(reserved), scan_limit),
                 ),
                 ContentBlock::TextBlob {
@@ -1063,13 +1055,13 @@ impl Builder {
                             "",
                             preview,
                             kind,
-                            color,
+                            tone,
                             (
                                 self.remaining().saturating_sub(reserved + reference.len()),
                                 scan_limit,
                             ),
                         );
-                        self.section("", &reference, Kind::Plain, color);
+                        self.section("", &reference, Kind::Plain, tone);
                     }
                 }
                 ContentBlock::Thinking { text } => {
@@ -1111,7 +1103,7 @@ impl Builder {
                         &title,
                         &json,
                         kind,
-                        Color::Yellow,
+                        Tone::Warning,
                         (
                             body_limit,
                             self.scan_remaining
@@ -1126,7 +1118,7 @@ impl Builder {
                         source.byte_length,
                         fragment(&source.sha256)
                     );
-                    self.section("", &body, kind, color);
+                    self.section("", &body, kind, tone);
                 }
                 ContentBlock::Resource {
                     source,
@@ -1139,7 +1131,7 @@ impl Builder {
                         source.byte_length,
                         fragment(&source.sha256)
                     );
-                    self.section("", &body, kind, color);
+                    self.section("", &body, kind, tone);
                 }
                 ContentBlock::Skill {
                     name,
@@ -1152,7 +1144,7 @@ impl Builder {
                         source.byte_length,
                         fragment(&source.sha256)
                     );
-                    self.section(&fragment(name), &body, Kind::Skill, color);
+                    self.section(&fragment(name), &body, Kind::Skill, tone);
                 }
             }
         }
@@ -1165,7 +1157,7 @@ impl Builder {
                 title: String::new(),
                 body: TRUNCATED.trim_start_matches('\n').into(),
                 kind: Kind::Plain,
-                color: Color::DarkGray,
+                tone: Tone::Dim,
             });
             self.bytes += TRUNCATED.len();
         }
@@ -1185,11 +1177,11 @@ fn preview(node: &ConversationNode) -> Entry {
         NodePayload::Message(message) => match message.role {
             Role::User => {
                 kind = EntryKind::User;
-                builder.content(&message.content, true, Color::Reset, false);
+                builder.content(&message.content, true, Tone::Default, false);
             }
             Role::Assistant => {
                 kind = EntryKind::Assistant;
-                builder.content(&message.content, true, Color::Reset, false);
+                builder.content(&message.content, true, Tone::Default, false);
             }
             Role::Tool => {
                 let id = message.tool_call_id.as_deref().and_then(bounded_call_id);
@@ -1200,7 +1192,7 @@ fn preview(node: &ConversationNode) -> Entry {
                 builder.content(
                     &message.content[usize::from(failed)..],
                     false,
-                    Color::Reset,
+                    Tone::Default,
                     false,
                 );
             }
@@ -1221,15 +1213,15 @@ fn preview(node: &ConversationNode) -> Entry {
                 "Interrupted assistant output (not executed)",
                 reason,
                 Kind::Plain,
-                Color::Red,
+                Tone::Error,
             );
-            builder.content(content, true, Color::Reset, true);
+            builder.content(content, true, Tone::Default, true);
             if !partial_response.is_null() {
                 builder.section(
                     "",
                     "Incomplete provider details remain in saved history.",
                     Kind::Plain,
-                    Color::DarkGray,
+                    Tone::Dim,
                 );
             }
         }
@@ -1238,13 +1230,13 @@ fn preview(node: &ConversationNode) -> Entry {
             kind = EntryKind::Custom {
                 collapsed: Some("Context compacted ("),
             };
-            builder.section("[compaction]", summary, Kind::Markdown, Color::Reset);
+            builder.section("[compaction]", summary, Kind::Markdown, Tone::Default);
         }
         NodePayload::BranchSummary { summary, .. } => {
             kind = EntryKind::Custom {
                 collapsed: Some("Branch summary ("),
             };
-            builder.section("[branch]", summary, Kind::Markdown, Color::Reset);
+            builder.section("[branch]", summary, Kind::Markdown, Tone::Default);
         }
         NodePayload::CustomMessage {
             kind: custom_kind,
@@ -1257,14 +1249,14 @@ fn preview(node: &ConversationNode) -> Entry {
                     &format!("[{}]", fragment(custom_kind)),
                     "",
                     Kind::Plain,
-                    Color::Magenta,
+                    Tone::CustomLabel,
                 );
-                builder.content(content, true, Color::Reset, false);
+                builder.content(content, true, Tone::Default, false);
             }
         }
         NodePayload::AgentMail { items } => {
             kind = EntryKind::Custom { collapsed: None };
-            builder.section("Agent activity", "", Kind::Plain, Color::Magenta);
+            builder.section("Agent activity", "", Kind::Plain, Tone::CustomLabel);
             for item in items.iter().take(MAX_BLOCKS) {
                 if builder.remaining() < 64 || builder.scan_remaining == 0 {
                     builder.omitted = true;
@@ -1287,7 +1279,7 @@ fn preview(node: &ConversationNode) -> Entry {
                     &format!("{origin} {mail_kind} from {}", mail.from),
                     &mail.body,
                     Kind::Markdown,
-                    Color::Reset,
+                    Tone::Default,
                 );
             }
             builder.omitted |= items.len() > MAX_BLOCKS;
@@ -1300,7 +1292,7 @@ fn preview(node: &ConversationNode) -> Entry {
                 fragment(source_format)
             ),
             Kind::Plain,
-            Color::DarkGray,
+            Tone::Dim,
         ),
     }
     builder.finish(node.id, kind)
@@ -1341,7 +1333,7 @@ pub(crate) fn text_rows(text: &str, width: u16, style: Style) -> Vec<Line<'stati
 pub(crate) fn wrap_preview(text: &str, width: u16) -> Vec<Line<'static>> {
     let width = width.max(1);
     let mut rows = Rows::default();
-    rows.wrapped(&safe_text(text), width, Style::default().fg(Color::White));
+    rows.wrapped(&safe_text(text), width, crate::palette::role("text"));
     rows.finish(width)
 }
 
@@ -2103,6 +2095,72 @@ mod tests {
                 ..theme
             });
             assert_eq!(heading(&mut transcript).fg, solved);
+        });
+    }
+
+    #[test]
+    fn notices_and_labels_draw_with_pi_theme_tokens() {
+        use crate::palette::{self, ActiveStyles, fixtures, role};
+        // Each row Quip once drew in a fixed color uses the token of its Pi counterpart, both
+        // with the ANSI fallback and with colors solved from the terminal's reports.
+        let check = || {
+            let bold = |name| role(name).add_modifier(Modifier::BOLD);
+            let mut skill = Message::text(Role::Assistant, "long ".repeat(MAX_NODE_BYTES));
+            skill.content.insert(
+                0,
+                ContentBlock::Skill {
+                    name: "fix-slop".into(),
+                    source_path: "/skills/fix-slop/SKILL.md".into(),
+                    source: BlobRef {
+                        sha256: "b".repeat(64),
+                        byte_length: 10,
+                        media_type: "text/plain".into(),
+                    },
+                },
+            );
+            let mut transcript = Transcript::new();
+            transcript.append(&node(NodePayload::Message(skill)));
+            transcript.append(&node(NodePayload::AgentMail { items: Vec::new() }));
+            transcript.add_panel("hello", "Greeting", &["panel line".into()]);
+            transcript.add_notice("Saved.".into(), true);
+            let rows = transcript.rows(80).to_vec();
+            let style = |text: &str| {
+                rows.iter()
+                    .flat_map(|line| &line.spans)
+                    .find(|span| span.content.contains(text))
+                    .map(|span| span.style)
+                    .unwrap_or_else(|| panic!("{text:?} was not drawn"))
+            };
+            assert_eq!(style("[skill]"), bold("customMessageLabel"));
+            assert_eq!(style("[Preview truncated"), role("dim"));
+            assert_eq!(style("Agent activity"), bold("customMessageLabel"));
+            assert_eq!(style("[hello]"), bold("customMessageLabel"));
+            assert_eq!(style("Saved."), role("dim"));
+
+            let preview = wrap_preview("plain status", 40);
+            assert_eq!(preview[0].spans[0].style, role("text"));
+            // One column keeps a single character of the omitted-rows notice.
+            let omitted = wrap_preview(&"x".repeat(2 * MAX_ROWS), 1);
+            assert_eq!(omitted[0].to_string(), "[");
+            assert_eq!(omitted[0].style, role("dim"));
+
+            let mut transcript = Transcript::new();
+            let mut first = node(NodePayload::Message(Message::text(Role::User, "later")));
+            first.parent = Some(NodeId::new());
+            transcript.append(&first);
+            assert_eq!(transcript.rows(80)[0].spans[0].style, role("dim"));
+        };
+        check();
+        palette::with_styles(ActiveStyles::system(&fixtures::midpoint(), true), || {
+            assert!(matches!(role("dim").fg, Some(Color::Rgb(..))));
+            assert!(matches!(role("text").fg, Some(Color::Rgb(..))));
+            check();
+        });
+        // Pi's themes share colors between some tokens; a theme with one color per token tells
+        // custom labels from the accent and dim text from muted text.
+        palette::with_styles(fixtures::distinct(), || {
+            assert_ne!(role("customMessageLabel"), role("accent"));
+            check();
         });
     }
 

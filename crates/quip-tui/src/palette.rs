@@ -634,6 +634,21 @@ pub(crate) mod fixtures {
         }
     }
 
+    /// A theme file that gives every token its own palette index, so each token's use can be
+    /// told apart, unlike in Pi's themes, where several tokens share a color.
+    pub(crate) fn distinct() -> ActiveStyles {
+        use crate::theme::tokens::{Slot, TOKENS};
+        let mut table = [Style::default(); ROLE_COUNT];
+        for token in &TOKENS {
+            let color = Color::Indexed(16 + token.role() as u8);
+            table[token.role()] = match token.slot {
+                Slot::Foreground => Style::new().fg(color),
+                Slot::Background => Style::new().bg(color),
+            };
+        }
+        ActiveStyles::theme(table, &Reports::default(), true)
+    }
+
     /// A truecolor probe whose initial wait is over, without writing a query.
     pub(crate) fn probe(previous: Reports) -> Probe {
         Probe::new(Instant::now() - INITIAL_WAIT, true, previous)

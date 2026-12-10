@@ -3458,6 +3458,94 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_rows_draw_with_the_tokens_pi_uses() {
+        use crate::palette::{ActiveStyles, fixtures, with_styles};
+        use ratatui::style::Color;
+        // Rows Quip once drew in fixed colors use the token of each row's Pi counterpart, with
+        // the ANSI fallback and with colors solved from the terminal's reports.
+        let mut app = attached();
+        let branch = app.branch.clone().unwrap();
+        let node = |payload| ConversationNode {
+            id: NodeId::new(),
+            parent: None,
+            session_id: branch.session_id,
+            branch_id: branch.id,
+            created_at: 1,
+            payload,
+        };
+        let mut first = message(&app, Role::User, "Prompt about opal");
+        first.parent = Some(NodeId::new());
+        let nodes = vec![
+            first,
+            node(NodePayload::InterruptedAssistant {
+                run_id: RunId::new(),
+                content: vec![
+                    ContentBlock::text("partial answer"),
+                    ContentBlock::ToolCall {
+                        call_id: "incomplete".into(),
+                        name: "write".into(),
+                        arguments: serde_json::json!({"path": "not-executed"}),
+                    },
+                ],
+                model: None,
+                usage: None,
+                reason: "stream ended".into(),
+                partial_response: serde_json::json!({"raw": "fragment"}),
+            }),
+            node(NodePayload::CustomMessage {
+                kind: "note".into(),
+                content: vec![ContentBlock::text("custom body")],
+                display: true,
+            }),
+            node(NodePayload::ImportedOpaque {
+                source_format: "pi-x".into(),
+                original: serde_json::json!({}),
+            }),
+        ];
+        app.update(Update::History {
+            branch: branch.clone(),
+            nodes,
+            older: false,
+        });
+        let check = |app: &mut App| {
+            let bold = |name| role(name).add_modifier(Modifier::BOLD);
+            for (text, token) in [
+                ("[Earlier saved history", role("dim")),
+                ("Interrupted assistant output", bold("error")),
+                ("stream ended", role("error")),
+                ("Unexecuted tool fragment: write", bold("warning")),
+                ("not-executed", role("warning")),
+                ("Incomplete provider details", role("dim")),
+                ("[note]", bold("customMessageLabel")),
+                ("Imported entry", bold("dim")),
+                ("Unsupported pi-x payload", role("dim")),
+            ] {
+                let cell = cell_style(app, 100, 60, text);
+                assert_eq!(cell.fg, Some(token.fg.unwrap_or(Color::Reset)), "{text}");
+                assert!(
+                    cell.add_modifier.contains(token.add_modifier),
+                    "{text}: {cell:?}"
+                );
+            }
+        };
+        app.update_theme();
+        assert_eq!(role("dim").add_modifier, Modifier::DIM);
+        check(&mut app);
+        with_styles(ActiveStyles::system(&fixtures::dark(), true), || {
+            app.update_theme();
+            assert_eq!(role("dim").fg, Some(Color::Rgb(127, 127, 127)));
+            check(&mut app);
+        });
+        // Pi's themes share colors between some tokens; a theme with one color per token tells
+        // custom labels from the accent and dim text from muted text.
+        with_styles(fixtures::distinct(), || {
+            app.update_theme();
+            assert_ne!(role("customMessageLabel"), role("accent"));
+            check(&mut app);
+        });
+    }
+
+    #[test]
     fn export_paths_expand_like_pi() {
         let mut app = attached();
         let (tx, mut rx) = mpsc::channel(4);

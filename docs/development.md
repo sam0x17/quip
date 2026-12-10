@@ -726,6 +726,16 @@ and input editor. Live previews are temporary snapshots; saved messages replace
 them when committed. Oversized saved text shows a bounded preview and its blob
 reference. Full text remains stored for model replay and print output.
 
+Colors follow Pi's generated `system` theme. At startup the client asks the
+terminal for its foreground, background and 16 palette colors. It draws with
+Pi's ANSI fallbacks until they arrive, then repaints everything, including
+saved Markdown, with colors solved from them. Transcript notices and labels
+use the theme tokens of their Pi counterparts: status and history notices,
+truncation notes and imported-entry notes use `dim`, interrupted output `error`,
+unexecuted tool fragments `warning`, and the labels of custom messages, skills,
+panels and agent activity a bold `customMessageLabel`. The Q logo keeps its own
+colors.
+
 | Control | Behavior |
 | --- | --- |
 | Enter | Submit the draft or select a picker row |
