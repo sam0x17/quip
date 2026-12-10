@@ -120,7 +120,21 @@ pub struct ToolContext {
     pub process_observer: Arc<dyn ProcessObserver>,
 }
 
+/// The variable naming the chat that a tool or a user shell command runs for,
+/// as `CODEX_THREAD_ID` does in Codex. The chat id is not a secret.
+pub const SESSION_ID_VARIABLE: &str = "QUIP_SESSION_ID";
+
 impl ToolContext {
+    /// Names the chat in the environment of every process this context
+    /// starts, replacing any value captured from the client (a client run
+    /// inside another chat's shell carries that chat's id).
+    pub fn set_session_id(&mut self, id: &str) {
+        self.environment
+            .retain(|(name, _)| name.as_os_str() != SESSION_ID_VARIABLE);
+        self.environment
+            .push((SESSION_ID_VARIABLE.into(), OsString::from(id)));
+    }
+
     pub fn validate(&self) -> Result<(), ToolError> {
         self.limits.validate()?;
         if !self.cwd.is_absolute() || !self.cwd.is_dir() {

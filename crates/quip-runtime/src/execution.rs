@@ -767,7 +767,8 @@ impl Supervisor {
                 "captured SHELL must be an existing absolute file",
             ));
         }
-        let tool_context = ToolContext {
+        let session_id = session.id.to_string();
+        let mut tool_context = ToolContext {
             cwd: PathBuf::from(session.cwd),
             shell,
             exec_helper: self.config.exec_helper.clone(),
@@ -776,6 +777,9 @@ impl Supervisor {
             artifacts: Arc::new(StoredArtifacts(blobs)),
             process_observer: Arc::new(UnboundProcess),
         };
+        // The bash tool, `!` commands, MCP servers and extensions of this
+        // chat all see its id.
+        tool_context.set_session_id(&session_id);
         tool_context
             .validate()
             .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()))?;
