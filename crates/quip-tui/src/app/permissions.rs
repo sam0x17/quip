@@ -36,6 +36,9 @@ pub(super) struct Permissions {
     /// next poll, after a run stops or `/settings` saves: another terminal
     /// or `quip settings permissions` may have changed them.
     check: bool,
+    /// The warning that opening the chat added to the transcript, which a
+    /// change to full permissions removes.
+    warning: Option<String>,
 }
 
 pub(super) struct Selector {
@@ -356,23 +359,56 @@ impl App {
 
     /// Notes the permissions the worker lists a chat's extension commands
     /// under as it opens the chat. A root chat opened while they are
-    /// restricted gets one warning line; under full permissions nothing is
-    /// shown, so the screen stays Pi's.
+    /// restricted, or while settings.toml keeps them from applying as it
+    /// says, gets one warning line; under full permissions nothing is shown,
+    /// so the screen stays Pi's.
     pub(super) fn permissions_attached(&mut self) {
         let saved = self.agent_permissions();
         self.permissions.listed_under = saved;
         self.permissions.check = false;
-        if let Some(saved) = saved.filter(|saved| *saved != AgentPermissions::FULL)
-            && self
-                .session
-                .as_ref()
-                .is_some_and(|session| session.parent_id.is_none())
+        self.permissions.warning = None;
+        if self
+            .session
+            .as_ref()
+            .is_none_or(|session| session.parent_id.is_some())
         {
-            self.transcript.add_warning(format!(
+            return;
+        }
+        let warning = match saved {
+            Some(saved) if saved == AgentPermissions::FULL => None,
+            Some(saved) => Some(format!(
                 "Agent permissions are restricted ({}). Use /permissions to change them.",
                 saved.summary()
-            ));
+            )),
+            None => self.permissions_problem().map(|problem| match problem {
+                PermissionsProblem::Unread(_) => {
+                    format!("Agent permissions may be restricted. {}", problem.note())
+                }
+                PermissionsProblem::Held(_) => problem.note(),
+            }),
+        };
+        if let Some(warning) = warning {
+            self.transcript.add_warning(warning.clone());
+            self.permissions.warning = Some(warning);
         }
+    }
+
+    fn permissions_problem(&self) -> Option<PermissionsProblem> {
+        let (Some(paths), Some(source)) = (self.paths.as_ref(), self.settings_source.as_deref())
+        else {
+            return None;
+        };
+        source.agent_permissions_problem(paths)
+    }
+
+    /// Removes the warning opening the chat added once the permissions are
+    /// full: it no longer holds. Returns whether there was one.
+    fn permissions_now_full(&mut self) -> bool {
+        let warning = self.permissions.warning.take();
+        if let Some(warning) = &warning {
+            self.transcript.remove_warning(warning);
+        }
+        warning.is_some()
     }
 
     /// Checks the saved permissions at the next poll when `next` replaces a
@@ -409,6 +445,14 @@ impl App {
         }
     }
 
+    /// Reads the saved permissions and lists the extension commands again
+    /// when they changed. Returns whether the transcript changed.
+    fn check_saved_permissions(&mut self, actions: &mpsc::Sender<Action>) -> bool {
+        let now = self.agent_permissions();
+        self.relist_extension_commands(actions, now);
+        now == Some(AgentPermissions::FULL) && self.permissions_now_full()
+    }
+
     /// Reports a finished write in the status line, as Pi reports a
     /// thinking level: `Agent permissions: full`, followed by what keeps
     /// the file from applying as written, and what a narrowing or file
@@ -417,16 +461,13 @@ impl App {
     /// extension commands again.
     pub(super) fn poll_permissions(&mut self, actions: &mpsc::Sender<Action>) -> bool {
         use oneshot::error::TryRecvError;
-        if self.permissions.check {
-            let now = self.agent_permissions();
-            self.relist_extension_commands(actions, now);
-        }
+        let checked = self.permissions.check && self.check_saved_permissions(actions);
         let Some((name, receiver)) = &mut self.permissions.pending else {
-            return false;
+            return checked;
         };
         let result = match receiver.try_recv() {
             Ok(result) => result,
-            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Empty) => return checked,
             Err(TryRecvError::Closed) => {
                 Err("Saving agent permissions stopped. Check them with /permissions.".into())
             }
@@ -437,6 +478,9 @@ impl App {
             Ok(saved) => {
                 let permissions = AgentPermissions::preset(&name);
                 self.relist_extension_commands(actions, permissions);
+                if permissions == Some(AgentPermissions::FULL) && saved.problem.is_none() {
+                    self.permissions_now_full();
+                }
                 // The daemon holding, or a file it reads in part, comes
                 // first: it decides whether the change applies as written.
                 let mut notes: Vec<_> =

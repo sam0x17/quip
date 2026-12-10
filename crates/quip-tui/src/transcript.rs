@@ -342,6 +342,16 @@ impl Transcript {
         self.push_notice(NoticeContent::Warning(safe_text(&message)));
     }
 
+    /// Removes the warning lines [`Transcript::add_warning`] added for
+    /// `message`.
+    pub(crate) fn remove_warning(&mut self, message: &str) {
+        let message = safe_text(message);
+        self.notices.retain(
+            |notice| !matches!(&notice.content, NoticeContent::Warning(text) if *text == message),
+        );
+        self.cached_width = None;
+    }
+
     /// Panel lines are untrusted display text; each is sanitized and kept on one row.
     pub(crate) fn add_panel(&mut self, label: &str, title: &str, lines: &[String]) {
         self.push_notice(NoticeContent::Panel(Panel {

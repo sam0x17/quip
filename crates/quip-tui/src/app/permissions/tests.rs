@@ -531,12 +531,71 @@ fn attaching_warns_once_only_while_restricted() {
     );
     assert_ne!(screen(&mut app), plain);
 
-    // Settings that cannot be read whole, and child chats, show nothing.
+    // Settings that cannot be read whole say what keeps the permissions
+    // from applying as they are; with no reason given, nothing is shown.
     *host.saved.lock().unwrap() = None;
     reattach(&mut app);
     assert!(warnings(&mut app).is_empty());
+    for (problem, warning) in [
+        (
+            PermissionsProblem::Unread("misspelled is unknown".into()),
+            "Warning: Agent permissions may be restricted. Until settings.toml is fixed \
+             (misspelled is unknown; quip doctor shows where), Quip allows no more than the last \
+             valid file did.",
+        ),
+        (
+            PermissionsProblem::Held("agents.max_depth is invalid".into()),
+            "Warning: Agent work waits until settings.toml is fixed (agents.max_depth is \
+             invalid; quip doctor shows where).",
+        ),
+    ] {
+        *host.problem.lock().unwrap() = Some(problem);
+        reattach(&mut app);
+        let text: Vec<_> = app
+            .transcript
+            .rows(400)
+            .iter()
+            .map(ToString::to_string)
+            .filter(|line| line.contains("Warning:"))
+            .collect();
+        assert_eq!(text.len(), 1, "{text:?}");
+        assert_eq!(text[0].trim(), warning);
+    }
+
+    // Child chats show nothing.
     *host.saved.lock().unwrap() = Some(AgentPermissions::RESEARCH);
     app.session.as_mut().unwrap().parent_id = Some(SessionId::new());
     reattach(&mut app);
+    assert!(warnings(&mut app).is_empty());
+}
+
+/// The warning goes once the permissions are full, set here or in another
+/// terminal; a write that cannot apply as written keeps it.
+#[tokio::test]
+async fn the_warning_goes_once_the_permissions_are_full() {
+    let host = Host::new(AgentPermissions::NO_SHELL);
+    let mut app = with_host(&host);
+    let (actions, _messages) = mpsc::channel(8);
+    assert_eq!(warnings(&mut app).len(), 1);
+    app.command("/permissions read-only", &actions);
+    settle(&mut app, &actions).await;
+    assert_eq!(warnings(&mut app).len(), 1);
+    *host.problem.lock().unwrap() =
+        Some(PermissionsProblem::Unread("misspelled is unknown".into()));
+    app.command("/permissions full", &actions);
+    settle(&mut app, &actions).await;
+    assert_eq!(warnings(&mut app).len(), 1);
+    *host.problem.lock().unwrap() = None;
+    app.command("/permissions full", &actions);
+    settle(&mut app, &actions).await;
+    assert!(warnings(&mut app).is_empty());
+
+    // Another terminal widening it is seen at the next check.
+    *host.saved.lock().unwrap() = Some(AgentPermissions::RESEARCH);
+    reattach(&mut app);
+    assert_eq!(warnings(&mut app).len(), 1);
+    *host.saved.lock().unwrap() = Some(AgentPermissions::FULL);
+    app.check_permissions();
+    settle(&mut app, &actions).await;
     assert!(warnings(&mut app).is_empty());
 }
