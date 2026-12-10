@@ -23,6 +23,26 @@ use std::{
     path::PathBuf,
 };
 
+/// Shown after the options by `quip session import --help`.
+pub const AFTER_HELP: &str = "\
+Examples:
+  quip session import --from claude --latest --dry-run --json
+  quip session import --from claude --session-id ID --yes
+  quip session import --from codex --session-id THREAD_ID --use-recorded-cwd --yes
+  quip session import ./export.jsonl
+
+A Claude Code session or Codex thread becomes a new chat. Its history is fitted
+to that chat's context window: the newest turns stay in full, older ones lose
+their tool activity or are only listed in a summary, within half the usable
+window unless --fill or --budget-tokens says otherwise. Nothing in it runs, and
+the original file is not changed. Importing the same file again returns the
+same chat.
+
+Exit codes for --from: 0 done, 1 error, 2 usage, 3 refused (a limit, or the
+recorded folder does not match the transcript), 6 confirmation needed without a
+terminal (pass --yes, or --dry-run to preview), 7 store, session or file not
+found.";
+
 #[derive(Args, Clone, Debug, PartialEq)]
 pub struct ImportArgs {
     /// A Quip JSONL export, a Pi v3 session, a Claude Code session or a

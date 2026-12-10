@@ -416,3 +416,56 @@ fn usage_errors_exit_2_and_a_missing_folder_exits_1() {
         "{output:?}"
     );
 }
+
+#[test]
+fn long_help_gives_examples_and_exit_codes_for_each_transfer_command() {
+    let fixture = Fixture::new();
+    for (command, codes) in [
+        (
+            &["session", "external", "list"][..],
+            &["7 the store is missing"][..],
+        ),
+        (
+            &["session", "import"][..],
+            &[
+                "3 refused",
+                "6 confirmation needed",
+                "7 store, session or file",
+            ][..],
+        ),
+        (
+            &["session", "export"][..],
+            &[
+                "1 an\nerror",
+                "3 the target cannot be",
+                "6 confirmation needed",
+                "7 store or chat",
+            ][..],
+        ),
+    ] {
+        let output = fixture
+            .command()
+            .args(command)
+            .arg("--help")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{command:?}");
+        let text = stdout(&output);
+        assert!(text.contains("Examples:\n  quip "), "{command:?}: {text}");
+        assert!(text.contains("Exit codes"), "{command:?}: {text}");
+        for code in codes {
+            assert!(text.contains(code), "{command:?} lacks {code:?}: {text}");
+        }
+        // The short help stays short.
+        let short = fixture.command().args(command).arg("-h").output().unwrap();
+        assert!(!stdout(&short).contains("Exit codes"), "{command:?}");
+    }
+    let export = stdout(
+        &fixture
+            .command()
+            .args(["session", "export", "--help"])
+            .output()
+            .unwrap(),
+    );
+    assert!(export.contains("$QUIP_SESSION_ID"), "{export}");
+}

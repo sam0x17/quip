@@ -383,9 +383,11 @@ enum SessionAction {
     },
     /// Write a chat to HTML (the active branch) or JSONL (every branch), or
     /// with `--to` as a new Claude Code session or Codex thread.
+    #[command(after_long_help = export_cli::AFTER_HELP)]
     Export(export_cli::ExportArgs),
     /// Create a new chat from a Quip JSONL export, a Pi v3 session file, or
     /// a Claude Code session or Codex rollout (`--from`).
+    #[command(after_long_help = import_cli::AFTER_HELP)]
     Import(import_cli::ImportArgs),
     /// Claude Code sessions and Codex threads on this machine.
     External {

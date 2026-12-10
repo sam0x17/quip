@@ -25,12 +25,32 @@ use std::{
     sync::OnceLock,
 };
 
+/// Shown after the options by `quip session export --help`.
+pub const AFTER_HELP: &str = "\
+Examples:
+  quip session export CHAT ./chat.html
+  quip session export CHAT --to claude --dry-run
+  quip session export \"$QUIP_SESSION_ID\" --to codex --yes --json
+
+With --to, Quip sizes the history for the model Claude Code or Codex would use
+in the current folder (--model names another) and writes a new session for that
+folder, keeping the newest turns and summarizing the rest within half the
+usable window unless --fill or --budget-tokens says otherwise. Nothing existing
+is changed. It prints the command that resumes the session; Quip never runs it.
+
+Exit codes for --to: 0 written (or the identical file was already there), 1 an
+error, such as another file with the same name, 2 usage, 3 the target cannot be
+used or the chat cannot be exported, 6 confirmation needed without a terminal
+(pass --yes, or --dry-run to preview), 7 store or chat not found.";
+
 #[derive(Args, Clone, Debug, PartialEq)]
 pub struct ExportArgs {
+    /// The chat's full id. Inside a chat it is in `$QUIP_SESSION_ID`.
     pub id: SessionId,
     /// Destination file. A `.jsonl` extension selects JSONL.
     #[arg(conflicts_with = "to")]
     pub path: Option<PathBuf>,
+    /// The file format, when the destination's extension does not say.
     #[arg(long, value_enum, conflicts_with = "to")]
     pub format: Option<ExportFormat>,
     /// Write the chat as a new Claude Code session or Codex thread.

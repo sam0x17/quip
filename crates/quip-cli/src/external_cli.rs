@@ -13,9 +13,24 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+/// Shown after the options by `quip session external list --help`.
+const LIST_AFTER_HELP: &str = "\
+Examples:
+  quip session external list --from claude
+  quip session external list --from codex --cwd ~/project --json
+  quip session external list --from codex --all --include-archived
+
+Reads $CLAUDE_CONFIG_DIR or ~/.claude, and $CODEX_HOME or ~/.codex, without
+the daemon and without opening their settings. Import a listed session with
+quip session import --from claude|codex --session-id ID.
+
+Exit codes: 0 listed, 1 error (for example a --cwd that does not exist), 2
+usage, 7 the store is missing.";
+
 #[derive(Subcommand)]
 pub enum ExternalAction {
     /// List Claude Code sessions or Codex threads, newest first.
+    #[command(after_long_help = LIST_AFTER_HELP)]
     List {
         /// Whose sessions to list.
         #[arg(long, value_enum)]
