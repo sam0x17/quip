@@ -23,6 +23,27 @@ fn set_permissions(store: &SettingsStore, permissions: AgentPermissions) {
     store.update(&snapshot.stamp, settings).unwrap();
 }
 
+/// Begins the user's turn after the turns the chat has had.
+async fn begin_after(client: &mut Client, session: &Session) -> Run {
+    let ServerResult::Branch(branch) = ask(
+        client,
+        ClientAction::GetBranch {
+            branch_id: session.active_branch,
+        },
+    )
+    .await
+    else {
+        panic!("expected the branch");
+    };
+    receipt_run(&command(
+        ask(
+            client,
+            ClientAction::StartTurn(Box::new(prompt(session, branch.context_revision))),
+        )
+        .await,
+    ))
+}
+
 async fn agent(client: &mut Client, agent_id: AgentId) -> AgentRecord {
     let ServerResult::Agent(record) = ask(client, ClientAction::GetAgent { agent_id }).await else {
         panic!("expected the child");
@@ -99,8 +120,32 @@ async fn sub_agents_off_refuse_a_redirect_and_a_follow_up_but_send_an_update() {
         }
     })
     .await;
+    // The child's status mail wakes the chat, whose turn ends before the
+    // user's begins.
+    let (mut call, woken) = request(&listener).await;
+    assert!(
+        woken["messages"]
+            .to_string()
+            .contains("completed its assignment"),
+        "{woken}"
+    );
+    let ServerResult::ActiveRun(Some(wake)) = ask(
+        &mut client,
+        ClientAction::GetActiveRun {
+            session_id: parent.id,
+        },
+    )
+    .await
+    else {
+        panic!("expected the turn the status mail started");
+    };
+    say(&mut call, "Noted.").await;
+    assert_eq!(
+        finished_run(&mut client, wake.id).await.state,
+        RunState::Completed
+    );
 
-    let run = begin(&mut client, &parent).await;
+    let run = begin_after(&mut client, &parent).await;
     let (mut call, first) = request(&listener).await;
     assert!(advertised(&first, "agent_follow_up"));
     set_permissions(&store, NO_SPAWN);

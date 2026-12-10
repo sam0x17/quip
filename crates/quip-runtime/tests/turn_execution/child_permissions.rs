@@ -49,7 +49,30 @@ pub(super) fn last_result(request: &Value) -> String {
         .rev()
         .find(|message| message["role"] == "tool")
         .unwrap_or_else(|| panic!("expected a tool result: {request}"));
-    match &result["content"] {
+    content_text(&result["content"])
+}
+
+/// The texts of the results a request carries for the calls its model
+/// made, oldest first. The agent mail Quip delivers among them, which can
+/// follow the newest, is left out.
+fn call_results(request: &Value) -> Vec<String> {
+    let messages = request["messages"].as_array().unwrap();
+    let mail: Vec<&Value> = messages
+        .iter()
+        .filter_map(|message| message["tool_calls"].as_array())
+        .flatten()
+        .filter(|call| call["function"]["name"] == "quip_agent_mail")
+        .map(|call| &call["id"])
+        .collect();
+    messages
+        .iter()
+        .filter(|message| message["role"] == "tool" && !mail.contains(&&message["tool_call_id"]))
+        .map(|message| content_text(&message["content"]))
+        .collect()
+}
+
+fn content_text(content: &Value) -> String {
+    match content {
         Value::String(text) => text.clone(),
         Value::Array(parts) => parts
             .iter()
@@ -60,13 +83,20 @@ pub(super) fn last_result(request: &Value) -> String {
     }
 }
 
+/// Answers a turn that a child's status mail started or continued.
+async fn acknowledge_status(call: &mut TcpStream, request: &Value) {
+    let text = request["messages"].to_string();
+    assert!(text.contains("completed its assignment"), "{request}");
+    say(call, "Noted.").await;
+}
+
 /// The JSON a coordination call answered with, which starts its result.
 fn receipt(result: &str) -> Value {
     serde_json::Deserializer::from_str(result)
         .into_iter::<Value>()
         .next()
-        .unwrap()
-        .unwrap()
+        .and_then(Result::ok)
+        .unwrap_or_else(|| panic!("expected a JSON receipt: {result}"))
 }
 
 /// The line a spawn result ends with when the child's cap keeps from it
@@ -212,6 +242,11 @@ async fn a_widening_reaches_a_child_that_left_its_permissions_out_and_not_restri
                 assert!(advertised(&next, "read"));
                 assert!(!writes(&next) && !shell(&next), "{task:?}");
             }
+            // A child's completion wakes the chat with its status mail.
+            None => {
+                acknowledge_status(&mut call, &next).await;
+                continue;
+            }
             _ => panic!("unexpected request: {next}"),
         }
         pending.retain(|done| Some(*done) != task.as_deref());
@@ -309,13 +344,14 @@ async fn a_spawn_that_repeats_the_settings_follows_them_and_one_below_them_stays
 
     // The chat's next three requests, the copy's two after them, since it
     // may write the shared directory, and the strict child's, in any order.
+    // The children's status mail reaches the chat in its turn or after it.
     let (mut turns, mut copied, mut strict) = (0, 0, false);
     while turns < 3 || copied < 2 || !strict {
         let (mut call, next) = request(&listener).await;
-        match delegated(&next).as_deref() {
-            None if turns == 0 => {
+        let turn = call_results(&next).into_iter().nth(turns);
+        match (delegated(&next).as_deref(), turn) {
+            (None, Some(result)) if turns == 0 => {
                 turns += 1;
-                let result = last_result(&next);
                 assert!(!result.contains("Stored permissions"), "{result}");
                 let spawned = receipt(&result);
                 assert_eq!(
@@ -330,9 +366,8 @@ async fn a_spawn_that_repeats_the_settings_follows_them_and_one_below_them_stays
                     "permissions": {"files": "none"}});
                 reply(&mut call, &tool("strict", "agent_spawn", spawn)).await;
             }
-            None if turns == 1 => {
+            (None, Some(result)) if turns == 1 => {
                 turns += 1;
-                let result = last_result(&next);
                 assert!(
                     result.ends_with(&kept("no file access, no shell commands")),
                     "{result}"
@@ -340,9 +375,9 @@ async fn a_spawn_that_repeats_the_settings_follows_them_and_one_below_them_stays
                 assert!(receipt(&result).get("effective_permissions").is_none());
                 reply(&mut call, &tool("list", "agent_list", json!({}))).await;
             }
-            None => {
+            (None, Some(result)) => {
                 turns += 1;
-                let list = receipt(&last_result(&next));
+                let list = receipt(&result);
                 let entries = list.as_array().unwrap();
                 assert_eq!(entries.len(), 2, "{list}");
                 for entry in entries {
@@ -357,23 +392,27 @@ async fn a_spawn_that_repeats_the_settings_follows_them_and_one_below_them_stays
                 }
                 say(&mut call, "Started.").await;
             }
-            Some(COPY) if copied == 0 => {
+            (None, None) => {
+                assert_eq!(turns, 3, "{next}");
+                acknowledge_status(&mut call, &next).await;
+            }
+            (Some(COPY), _) if copied == 0 => {
                 copied += 1;
                 assert!(!writes(&next) && !shell(&next));
                 set_permissions(&store, AgentPermissions::FULL);
                 reply(&mut call, &tool("look", "ls", json!({}))).await;
             }
-            Some(COPY) => {
+            (Some(COPY), _) => {
                 copied += 1;
                 assert!(writes(&next) && shell(&next), "the widening reaches it");
                 say(&mut call, "Summarized.").await;
             }
-            Some(STRICT) => {
+            (Some(STRICT), _) => {
                 assert!(!advertised(&next, "read") && !writes(&next) && !shell(&next));
                 say(&mut call, "Planned.").await;
                 strict = true;
             }
-            other => panic!("unexpected request for {other:?}"),
+            (other, _) => panic!("unexpected request for {other:?}"),
         }
     }
     assert_eq!(
@@ -484,15 +523,16 @@ async fn a_partial_spawn_request_keeps_the_spawners_cap_for_the_fields_it_leaves
         "permissions": {"spawn": false}});
     reply(&mut call, &tool("no-agents", "agent_spawn", spawn)).await;
 
+    // The children's status mail reaches the chat in its turn or after it.
     let (mut turns, mut widened) = (0, false);
     let mut pending = vec![NO_AGENTS, NAMED, DEFAULT];
     while turns < 3 || !pending.is_empty() {
         let (mut call, next) = request(&listener).await;
         let task = delegated(&next);
-        match task.as_deref() {
-            None => {
+        let turn = call_results(&next).into_iter().nth(turns);
+        match (task.as_deref(), turn) {
+            (None, Some(result)) => {
                 turns += 1;
-                let result = last_result(&next);
                 assert!(!result.contains("Stored permissions"), "{result}");
                 if turns == 1 {
                     assert_eq!(
@@ -513,13 +553,17 @@ async fn a_partial_spawn_request_keeps_the_spawners_cap_for_the_fields_it_leaves
                     say(&mut call, "Started.").await;
                 }
             }
-            Some(NO_AGENTS) if !widened => {
+            (None, None) => {
+                assert_eq!(turns, 3, "{next}");
+                acknowledge_status(&mut call, &next).await;
+            }
+            (Some(NO_AGENTS), _) if !widened => {
                 assert!(!writes(&next) && !shell(&next));
                 set_permissions(&store, AgentPermissions::FULL);
                 widened = true;
                 reply(&mut call, &tool("look", "ls", json!({}))).await;
             }
-            Some(NO_AGENTS) => {
+            (Some(NO_AGENTS), _) => {
                 assert!(
                     writes(&next) && shell(&next) && !advertised(&next, "agent_spawn"),
                     "the widening reaches file writes and the shell"
@@ -527,13 +571,13 @@ async fn a_partial_spawn_request_keeps_the_spawners_cap_for_the_fields_it_leaves
                 say(&mut call, "Edited.").await;
                 pending.retain(|done| *done != NO_AGENTS);
             }
-            Some(objective @ (NAMED | DEFAULT)) => {
+            (Some(objective @ (NAMED | DEFAULT)), _) => {
                 assert!(advertised(&next, "read"));
                 assert!(!writes(&next) && !shell(&next) && !advertised(&next, "agent_spawn"));
                 say(&mut call, "Read.").await;
                 pending.retain(|done| *done != objective);
             }
-            Some(other) => panic!("unexpected request for {other:?}"),
+            (Some(other), _) => panic!("unexpected request for {other:?}"),
         }
     }
     assert_eq!(
@@ -661,7 +705,14 @@ async fn a_shared_child_that_may_write_holds_the_directory_while_settings_deny_w
     let (mut call, second) = request(&listener).await;
     assert_eq!(delegated(&second).as_deref(), Some(WRITER));
     say(&mut call, "Rewritten.").await;
-    let (mut call, third) = request(&listener).await;
+    // The writer's status mail can wake the chat before the reader starts.
+    let (mut call, third) = loop {
+        let (mut call, next) = request(&listener).await;
+        if delegated(&next).is_some() {
+            break (call, next);
+        }
+        acknowledge_status(&mut call, &next).await;
+    };
     assert_eq!(delegated(&third).as_deref(), Some(READER));
     say(&mut call, "Read.").await;
     let ServerResult::Agent(record) = ask(
