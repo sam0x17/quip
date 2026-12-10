@@ -16,11 +16,6 @@ include = ["src/**", "tests/**", "Cargo.toml", "README.md", "LICENSE"]
 [lints]
 workspace = true
 
-[features]
-# The hidden `bench` module: the stream and request stages one at a time,
-# for the workspace's performance harness.
-bench = []
-
 [dependencies]
 quip-types.workspace = true
 serde.workspace = true
@@ -34,6 +29,11 @@ sha2.workspace = true
 rustix = { workspace = true, features = ["fs"] }
 fs2.workspace = true
 tokio-util = { version = "0.7.18", features = ["rt"] }
+
+[features]
+# The hidden `bench` module: the stream and request stages one at a time,
+# for the workspace's performance harness.
+bench = []
 
 [dev-dependencies]
 tempfile.workspace = true
