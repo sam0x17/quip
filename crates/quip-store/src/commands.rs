@@ -840,17 +840,10 @@ pub(super) fn transition_run(
             "use resume_run to obtain a fresh executor epoch".into(),
         ));
     }
-    if state == RunState::Completed {
-        let pending: bool = c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM tools WHERE run_id = ?1 AND state != 'settled')",
-            [run.id.to_string()],
-            |r| r.get(0),
-        )?;
-        if pending {
-            return Err(StoreError::Conflict(
-                "cannot complete a run with unsettled tool invocations".into(),
-            ));
-        }
+    if state == RunState::Completed && has_unsettled(c, run.id)? {
+        return Err(StoreError::Conflict(
+            "cannot complete a run with unsettled tool invocations".into(),
+        ));
     }
     let leaving = !matches!(state, RunState::Running | RunState::Waiting);
     if leaving {
@@ -1140,6 +1133,13 @@ fn own_tool(c: &Connection, lease: RunLease, id: ToolInvocationId) -> Result<Too
         ));
     }
     Ok(tool)
+}
+pub(super) fn has_unsettled(c: &Connection, id: RunId) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tools WHERE run_id = ?1 AND state != 'settled')",
+        [id.to_string()],
+        |r| r.get(0),
+    )?)
 }
 pub(super) fn has_unknown(c: &Connection, id: RunId) -> Result<bool> {
     Ok(c.query_row(

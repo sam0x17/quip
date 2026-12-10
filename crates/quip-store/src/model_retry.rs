@@ -5,7 +5,7 @@
 //! so pause, stop, revoke, executor death, and restart recovery stay correct
 //! without knowing about retries.
 
-use crate::commands::{executing_run, transition_run};
+use crate::commands::{executing_run, has_unsettled, transition_run};
 use crate::*;
 
 pub(super) fn record(
@@ -24,6 +24,14 @@ pub(super) fn record(
         } => {
             let mut run = executing_run(c, lease, false)?;
             refuse_pending_pause(&run)?;
+            // Only the failed request is retried. Tool calls are accepted only
+            // from a complete response, and each one settles before the next
+            // model request, so an unsettled tool means a response was accepted.
+            if has_unsettled(c, run.id)? {
+                return Err(StoreError::Conflict(
+                    "a model retry cannot be scheduled with unsettled tool invocations".into(),
+                ));
+            }
             let previous = scheduled_retries(&run)?;
             if Some(*attempt) != previous.checked_add(1) {
                 return Err(StoreError::Conflict(

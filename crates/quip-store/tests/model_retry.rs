@@ -87,6 +87,41 @@ fn status(run: &Run) -> &ModelRetryStatus {
     &run.model_retry.as_ref().expect("retry record").status
 }
 
+/// A tool of `run` advanced to `until`: prepared, started, or settled.
+fn tool(store: &mut Store, run: &Run, call_id: &str, until: ToolState) -> ToolInvocationId {
+    let id = ToolInvocationId::new();
+    let mut commands = vec![Command::PrepareTool {
+        lease: run.lease(),
+        id,
+        call_id: call_id.into(),
+        name: "write".into(),
+        arguments: json!({}),
+        effect: EffectKind::Mutating,
+    }];
+    if matches!(until, ToolState::Started | ToolState::Settled) {
+        commands.push(Command::StartTool {
+            lease: run.lease(),
+            id,
+        });
+    }
+    if until == ToolState::Settled {
+        commands.push(Command::SettleTool {
+            lease: run.lease(),
+            id,
+            outcome: ToolOutcome {
+                content: vec![ContentBlock::text("written")],
+                is_error: false,
+                structured_content: serde_json::Value::Null,
+            },
+        });
+    }
+    for command in commands {
+        store.execute(&CommandRequest::new(command), 20).unwrap();
+    }
+    assert_eq!(store.get_tool(id).unwrap().state, until);
+    id
+}
+
 #[test]
 fn schedule_begin_and_success_keep_the_epoch_and_round_trip_through_the_journal() {
     let (directory, mut store, run) = fixture();
@@ -265,31 +300,46 @@ fn updates_require_the_matching_lease_state_order_and_bounds() {
 }
 
 #[test]
+fn a_retry_is_never_scheduled_while_a_tool_is_unsettled() {
+    for until in [ToolState::Prepared, ToolState::Started] {
+        let (_directory, mut store, run) = fixture();
+        let pending = tool(&mut store, &run, "pending", until);
+        let before = store.get_run(run.id).unwrap();
+        assert!(
+            matches!(
+                refused(&mut store, schedule(run.lease(), 1, 2_000)),
+                StoreError::Conflict(_)
+            ),
+            "{until:?}"
+        );
+        assert_eq!(store.get_run(run.id).unwrap(), before);
+        if until == ToolState::Started {
+            store
+                .execute(
+                    &CommandRequest::new(Command::SettleTool {
+                        lease: run.lease(),
+                        id: pending,
+                        outcome: ToolOutcome {
+                            content: vec![ContentBlock::text("written")],
+                            is_error: false,
+                            structured_content: serde_json::Value::Null,
+                        },
+                    }),
+                    30,
+                )
+                .unwrap();
+            // Once every tool has settled, the next request may be retried.
+            let scheduled = at(&mut store, schedule(run.lease(), 1, 2_000), 40);
+            assert_eq!(scheduled.state, RunState::Waiting);
+        }
+    }
+}
+
+#[test]
 fn fail_blocks_atomically_and_marks_started_tools_unknown() {
     let (_directory, mut store, run) = fixture();
-    let tool = ToolInvocationId::new();
-    store
-        .execute(
-            &CommandRequest::new(Command::PrepareTool {
-                lease: run.lease(),
-                id: tool,
-                call_id: "started".into(),
-                name: "write".into(),
-                arguments: json!({}),
-                effect: EffectKind::Mutating,
-            }),
-            20,
-        )
-        .unwrap();
-    store
-        .execute(
-            &CommandRequest::new(Command::StartTool {
-                lease: run.lease(),
-                id: tool,
-            }),
-            20,
-        )
-        .unwrap();
+    // A tool settled by an earlier generation of the turn does not stop a retry.
+    let settled = tool(&mut store, &run, "settled", ToolState::Settled);
     retrying(&mut store, &run, true);
     let failed = at(
         &mut store,
@@ -323,8 +373,32 @@ fn fail_blocks_atomically_and_marks_started_tools_unknown() {
             },
         })
     );
+    assert_eq!(store.get_tool(settled).unwrap().state, ToolState::Settled);
+
+    // Fail has SetRunState semantics in one transaction, so a started tool's
+    // outcome becomes unknown as the run blocks.
+    let (_directory, mut store, run) = fixture();
+    let started = tool(&mut store, &run, "started", ToolState::Started);
+    let failed = at(
+        &mut store,
+        update(
+            run.lease(),
+            ModelRetryUpdate::Fail {
+                attempt: 0,
+                max_attempts: 2,
+                cause: None,
+                error: "invalid API key".into(),
+                reason: "Authentication: invalid API key".into(),
+            },
+        ),
+        30,
+    );
     assert_eq!(
-        store.get_tool(tool).unwrap().state,
+        (failed.state, failed.epoch),
+        (RunState::Blocked, run.epoch + 1)
+    );
+    assert_eq!(
+        store.get_tool(started).unwrap().state,
         ToolState::OutcomeUnknown
     );
 
