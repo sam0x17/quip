@@ -170,10 +170,16 @@ fn fixture() -> ResourceInventory {
 
 const ISSUES: &[&str] = &["Extension broken: extension could not start: NotFound"];
 
+/// No theme or keybinding loads.
+static NO_CLIENT: ClientResources = ClientResources {
+    sources: Vec::new(),
+    diagnostics: Vec::new(),
+};
+
 fn listing<'a>(
     inventory: &'a ResourceInventory,
     issues: &'a [String],
-    client: &'a [ClientDiagnostic],
+    client: &'a ClientResources,
 ) -> Listing<'a> {
     Listing {
         inventory,
@@ -244,7 +250,7 @@ fn assert_rows(actual: &[Line<'_>], rows: Expected) {
 fn fixture_rows(width: u16, expanded: bool) -> Vec<Line<'static>> {
     let inventory = fixture();
     let issues: Vec<String> = ISSUES.iter().map(|issue| (*issue).to_owned()).collect();
-    listing(&inventory, &issues, &[]).rows(width, expanded)
+    listing(&inventory, &issues, &NO_CLIENT).rows(width, expanded)
 }
 
 #[test]
@@ -279,7 +285,7 @@ fn wrapping_keeps_pi_empty_rows_and_breaks_around_cjk() {
         Listing {
             inventory,
             extension_issues: &[],
-            client: &[],
+            client: &NO_CLIENT,
             cwd: Some(Path::new("/w")),
             home: Some(Path::new(HOME)),
         }
@@ -305,7 +311,7 @@ fn wrapping_keeps_pi_empty_rows_and_breaks_around_cjk() {
     let rows = Listing {
         inventory: &inventory,
         extension_issues: &[],
-        client: &[],
+        client: &NO_CLIENT,
         cwd: Some(Path::new("/w")),
         home: Some(Path::new(HOME)),
     }
@@ -327,7 +333,7 @@ fn trailing_spaces_leave_an_empty_row_only_while_the_color_stays_open() {
         ..Default::default()
     };
     assert_rows(
-        &listing(&inventory, &issues, &[]).rows(11, false),
+        &listing(&inventory, &issues, &NO_CLIENT).rows(11, false),
         TRAILING_SPACES_11,
     );
 }
@@ -344,24 +350,38 @@ fn quip_sections_follow_pi_diagnostics_in_order() {
         ..fixture()
     };
     let issues = vec!["Extension commands are unavailable: timed out".to_owned()];
-    let client = [
-        ClientDiagnostic {
-            section: ClientSection::KeybindingIssues,
-            diagnostic: diagnostic(
-                DiagnosticSeverity::Error,
-                Some("/home/u/.quip/keybindings.toml"),
-                "\"app.sesion.new\": unknown keybinding action",
-            ),
-        },
-        ClientDiagnostic {
-            section: ClientSection::ThemeConflicts,
-            diagnostic: collision(
-                "solarized",
-                "/home/u/.quip/themes/solarized.json",
-                "/home/u/.pi/agent/themes/solarized.json",
-            ),
-        },
-    ];
+    // The loaded theme carries its source, as Pi's loaded themes do; the
+    // skipped one does not.
+    let client = ClientResources {
+        sources: vec![
+            ClientSource {
+                path: "/home/u/.quip/themes/solarized.json".into(),
+                scope: ResourceScope::User,
+            },
+            ClientSource {
+                path: "/home/u/proj/.pi/themes/dark.json".into(),
+                scope: ResourceScope::Project,
+            },
+        ],
+        diagnostics: vec![
+            ClientDiagnostic {
+                section: ClientSection::KeybindingIssues,
+                diagnostic: diagnostic(
+                    DiagnosticSeverity::Error,
+                    Some("/home/u/.quip/keybindings.toml"),
+                    "\"app.sesion.new\": unknown keybinding action",
+                ),
+            },
+            ClientDiagnostic {
+                section: ClientSection::ThemeConflicts,
+                diagnostic: collision(
+                    "solarized",
+                    "/home/u/.quip/themes/solarized.json",
+                    "/home/u/.pi/agent/themes/solarized.json",
+                ),
+            },
+        ],
+    };
     let rows = text(&listing(&inventory, &issues, &client).rows(60, false));
     let tail = &rows[rows
         .iter()
@@ -375,7 +395,7 @@ fn quip_sections_follow_pi_diagnostics_in_order() {
             "",
             "[Theme conflicts]",
             "  \"solarized\" collision:",
-            "    ✓ ~/.quip/themes/solarized.json",
+            "    ✓ user ~/.quip/themes/solarized.json",
             "    ✗ ~/.pi/agent/themes/solarized.json (skipped)",
             "",
             "[Keybinding issues]",
@@ -406,7 +426,7 @@ fn an_older_daemon_lists_its_warnings_under_resource_diagnostics() {
         ],
         ..Default::default()
     };
-    let rows = listing(&legacy, &[], &[]).rows(100, false);
+    let rows = listing(&legacy, &[], &NO_CLIENT).rows(100, false);
     assert_eq!(
         text(&rows),
         [
@@ -429,7 +449,7 @@ fn an_older_daemon_lists_its_warnings_under_resource_diagnostics() {
         ..Default::default()
     };
     assert_eq!(
-        text(&listing(&structured, &[], &[]).rows(100, false)),
+        text(&listing(&structured, &[], &NO_CLIENT).rows(100, false)),
         [
             "[Prompt conflicts]",
             "  ~/a.md",
@@ -438,7 +458,7 @@ fn an_older_daemon_lists_its_warnings_under_resource_diagnostics() {
         ]
     );
     assert!(
-        listing(&ResourceInventory::default(), &[], &[])
+        listing(&ResourceInventory::default(), &[], &NO_CLIENT)
             .rows(100, true)
             .is_empty()
     );
@@ -447,7 +467,7 @@ fn an_older_daemon_lists_its_warnings_under_resource_diagnostics() {
 #[test]
 fn working_directory_templates_are_project_templates() {
     let inventory = ResourceInventory::default();
-    let listing = listing(&inventory, &[], &[]);
+    let listing = listing(&inventory, &[], &NO_CLIENT);
     for (path, scope) in [
         ("/home/u/proj/.quip/prompts/a.md", ResourceScope::Project),
         ("/home/u/proj/.pi/prompts/a.md", ResourceScope::Project),
@@ -471,7 +491,7 @@ fn working_directory_templates_are_project_templates() {
 #[test]
 fn paths_shorten_as_pi_shortens_them() {
     let inventory = ResourceInventory::default();
-    let listing = listing(&inventory, &[], &[]);
+    let listing = listing(&inventory, &[], &NO_CLIENT);
     assert_eq!(listing.display("/home/u"), "~");
     assert_eq!(listing.display("/home/u/a/../b.md"), "~/b.md");
     assert_eq!(listing.display("/home/user/b.md"), "/home/user/b.md");
@@ -517,14 +537,14 @@ fn listing_text_is_terminal_safe() {
         ..Default::default()
     };
     for expanded in [false, true] {
-        for row in text(&listing(&inventory, &[], &[]).rows(80, expanded)) {
+        for row in text(&listing(&inventory, &[], &NO_CLIENT).rows(80, expanded)) {
             assert!(
                 !row.chars().any(|character| character.is_control()),
                 "{row:?}"
             );
         }
     }
-    let rows = text(&listing(&inventory, &[], &[]).rows(80, false));
+    let rows = text(&listing(&inventory, &[], &NO_CLIENT).rows(80, false));
     assert!(rows.contains(&"  AGENTS.md".to_owned()), "{rows:?}");
     assert!(rows.contains(&"  evil".to_owned()), "{rows:?}");
     assert!(
@@ -552,7 +572,7 @@ fn tabs_are_three_spaces_as_in_pi() {
         ["Extension commands are unavailable: x   y"]
     );
     assert_eq!(
-        text(&listing(&inventory, &["x\ty".to_owned()], &[]).rows(60, false)),
+        text(&listing(&inventory, &["x\ty".to_owned()], &NO_CLIENT).rows(60, false)),
         [
             "",
             "[Context]",
@@ -624,7 +644,7 @@ fn listing_follows_the_header_and_ctrl_o() {
     let path = Listing {
         inventory: &app.resources,
         extension_issues: &[],
-        client: &[],
+        client: &NO_CLIENT,
         cwd: None,
         home: std::env::var_os("HOME")
             .filter(|home| !home.is_empty())

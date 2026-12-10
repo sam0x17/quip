@@ -49,6 +49,24 @@ pub(crate) struct ClientDiagnostic {
     pub(crate) diagnostic: ResourceDiagnostic,
 }
 
+/// A file the terminal loaded itself, such as a theme. As in Pi, a
+/// diagnostic path at or under it shows its source, such as
+/// `user ~/.quip/themes/solarized.json`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ClientSource {
+    pub(crate) path: String,
+    pub(crate) scope: ResourceScope,
+}
+
+/// What the terminal's own loads add to the listing. themes-keybindings
+/// fills it from its theme and keybinding loads.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ClientResources {
+    /// Every loaded theme, as Pi adds each loaded theme to `sourceInfos`.
+    pub(crate) sources: Vec<ClientSource>,
+    pub(crate) diagnostics: Vec<ClientDiagnostic>,
+}
+
 impl App {
     /// The listing for the attached chat, after the header's last blank row.
     pub(super) fn loaded_resources(&self, width: u16) -> Vec<Line<'static>> {
@@ -58,7 +76,7 @@ impl App {
         Listing {
             inventory: &self.resources,
             extension_issues: &self.extension_issues,
-            client: &self.client_diagnostics,
+            client: &self.client_resources,
             cwd: self.session.as_ref().map(|session| Path::new(&session.cwd)),
             home: home.as_deref(),
         }
@@ -71,7 +89,7 @@ struct Listing<'a> {
     inventory: &'a ResourceInventory,
     /// Sanitized extension diagnostics, which carry no path or severity.
     extension_issues: &'a [String],
-    client: &'a [ClientDiagnostic],
+    client: &'a ClientResources,
     /// The chat's working directory: `[Context]` shows paths relative to it,
     /// and templates under its `.quip/prompts` or `.pi/prompts` are `project`.
     cwd: Option<&'a Path>,
@@ -196,6 +214,7 @@ impl Listing<'_> {
         let sources = self.sources();
         let client = |section| {
             self.client
+                .diagnostics
                 .iter()
                 .filter(move |diagnostic| diagnostic.section == section)
                 .map(|diagnostic| &diagnostic.diagnostic)
@@ -287,7 +306,8 @@ impl Listing<'_> {
 
     /// Pi's `sourceInfos`: where each loaded resource came from, by path.
     /// A later entry for the same path replaces an earlier one, in Pi's
-    /// order.
+    /// order: extensions, skills, templates, then the terminal's own
+    /// themes.
     fn sources(&self) -> Sources<'_> {
         let inventory = self.inventory;
         let mut map = HashMap::new();
@@ -302,6 +322,9 @@ impl Listing<'_> {
                 template.path.as_str(),
                 (self.template_scope(&template.path), None),
             );
+        }
+        for source in &self.client.sources {
+            map.insert(source.path.as_str(), (source.scope, None));
         }
         Sources { listing: self, map }
     }
