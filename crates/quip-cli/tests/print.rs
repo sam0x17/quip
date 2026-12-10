@@ -424,6 +424,75 @@ fn json_stream_separates_preview_snapshots_and_durable_events() {
     assert!(output.stderr.is_empty());
 }
 
+/// A turn an unusable provider blocked ends with exit 3 and, in JSON mode,
+/// a typed `provider_unavailable` error before `run_end` (EP §6.11).
+#[test]
+fn an_unusable_provider_is_a_typed_error_with_exit_3() {
+    const REASON: &str = "provider_unavailable: claude.no_usable_credential. Quip found no \
+        Claude credential it can use in this chat's environment or your Claude settings.";
+    for json in [false, true] {
+        let fixture = Fixture::new();
+        let mut command = fixture.command(json);
+        let server = std::thread::spawn(move || {
+            let (mut stream, run, _) = fixture.handshake();
+            let request = read(&mut stream);
+            assert_events(&request);
+            let JournalEvent {
+                event: Event::RunChanged(mut blocked),
+                ..
+            } = ended(&run, 12, RunState::Blocked)
+            else {
+                unreachable!()
+            };
+            blocked.reason = Some(REASON.into());
+            reply(
+                &mut stream,
+                &request,
+                ServerResult::Events(vec![JournalEvent {
+                    version: JOURNAL_VERSION,
+                    sequence: 12,
+                    recorded_at: 0,
+                    session_id: run.session_id,
+                    event: Event::RunChanged(blocked),
+                }]),
+            );
+        });
+        let output = command.output().unwrap();
+        server.join().unwrap();
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        if json {
+            let records: Vec<serde_json::Value> = String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let types: Vec<&str> = records
+                .iter()
+                .map(|record| record["type"].as_str().unwrap())
+                .collect();
+            assert_eq!(types, ["session_start", "event", "error", "run_end"]);
+            let error = &records[2];
+            assert_eq!(error["error"], "provider_unavailable");
+            assert_eq!(error["code"], "claude.no_usable_credential");
+            assert!(
+                error["guidance"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Quip found no Claude credential")
+            );
+            assert_eq!(error["run_id"], records[3]["run_id"]);
+        } else {
+            assert!(output.stdout.is_empty());
+        }
+        assert_eq!(
+            stderr,
+            "quip: provider unavailable (claude.no_usable_credential): Quip found no Claude \
+             credential it can use in this chat's environment or your Claude settings.\n"
+        );
+    }
+}
+
 #[test]
 fn stopped_runs_print_partial_text_and_return_distinct_statuses() {
     for (state, code) in [
