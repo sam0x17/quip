@@ -31,8 +31,9 @@ quip-agent.workspace = true
 # The image token profile an external endpoint is charged.
 quip-models.workspace = true
 # Environment snapshots for sessions that run turns, through the public store,
-# and the capacity host fingerprint that matches hardware profiles (server).
-quip-runtime = { workspace = true, features = ["client", "server"] }
+# the capacity host fingerprint that matches hardware profiles (server), and
+# the daemon's journal worker for admission and benchmarks (bench).
+quip-runtime = { workspace = true, features = ["client", "server", "bench"] }
 # The OpenAI stream builders the provider fakes share. A harness may depend on
 # the other harness by path of any kind; neither is ever packaged.
 quip-test-support = { path = "../quip-test-support" }

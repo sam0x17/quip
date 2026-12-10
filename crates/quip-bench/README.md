@@ -178,6 +178,26 @@ build until `activate_schema` covers it.
 M-series Mac, `long` builds in about half a second (15 MB of journal), `xl`
 in about 3 s (130 MB) and `host-heavy` in about 30-45 s (490 MB).
 
+### Admission
+
+A fixture that a turn scenario runs on (`tail`, `small`, `long`,
+`long-active` and `active@N`) must hold a context the daemon sends without
+compacting first. Before it writes the manifest, the builder runs the
+daemon's own path on the built journal: `quip_runtime::bench::journal` (the
+daemon's journal worker), `load_context` on the target branch,
+`context_costs` with `Qwen4Conservative` images and `prepare_request`. Each
+must succeed, and the target's nominal active tokens plus the system prompt
+and tool schema costs must stay 2% or more below
+`CompactionPolicy::for_capacity(window, 32_768).trigger_tokens()`. The window
+is the 1,048,576 tokens the scenarios pass with `--context-tokens`; for
+`active@N` it is the ceiling live mode sizes N from (N / 0.9), never less.
+A failure aborts the build with the profile, seed, failing check and, for the
+trigger, the shortfall in tokens. `manifest.admission` records the window,
+trigger, limit, nominal and fixed tokens and the message counts; a manifest
+without it, on a profile that needs it, rebuilds the fixture.
+`fixtures::admission::admit(state, profile, seed, target, window)` runs the
+same check on a copied state directory for another window.
+
 ## Guard (`guard`)
 
 Before the harness creates, writes or copies into a directory it asks a

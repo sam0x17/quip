@@ -3,7 +3,10 @@
 
 use quip_bench::{
     Error,
-    fixtures::{Fixture, FixtureCache, MANIFEST_FORMAT},
+    fixtures::{
+        Fixture, FixtureCache, MANIFEST_FORMAT,
+        admission::{self, Admission},
+    },
     guard::{Guard, HARNESS_MARKER},
     synth::{self, MemorySink, Profile, TAIL_NODES, tail_marker},
 };
@@ -266,6 +269,90 @@ fn a_small_fixture_shares_the_tail() {
         assert_eq!(stored.payload, generated.payload);
     }
     assert!(small.manifest.target.nominal_tokens > 120_000);
+}
+
+#[test]
+fn turn_fixtures_are_admitted_when_they_are_built() {
+    let cache = cache();
+    for (profile, nominal) in [
+        (Profile::Tail, 20_000..30_000),
+        (Profile::Small, 120_000..130_000),
+    ] {
+        let fixture = cache.cache.fixture(profile, 1).unwrap();
+        let admission: &Admission = fixture.manifest.admission.as_ref().unwrap();
+        assert_eq!(admission.window, synth::MODEL_CONTEXT_TOKENS);
+        assert_eq!(admission.trigger, 983_040);
+        assert_eq!(admission.limit, 983_040 - 19_660);
+        assert!(nominal.contains(&admission.nominal_tokens), "{admission:?}");
+        assert!(admission.fixed_tokens > 0);
+        assert!(admission.messages > 0 && admission.request_messages > 0);
+        assert_eq!(
+            admission.margin(),
+            admission.limit - admission.nominal_tokens - admission.fixed_tokens
+        );
+        // The check leaves nothing behind in the fixture's journal.
+        let mut journal = fixture.journal().into_os_string();
+        journal.push("-wal");
+        assert!(!Path::new(&journal).exists());
+    }
+    // Profiles no turn scenario runs on are not admitted.
+    let tiny = cache.cache.fixture(Profile::Tiny, 1).unwrap();
+    assert_eq!(tiny.manifest.admission, None);
+}
+
+#[test]
+fn admission_names_the_profile_seed_check_and_margin() {
+    let cache = cache();
+    let tail = cache.cache.fixture(Profile::Tail, 1).unwrap();
+    let state = tail.copy_state(&cache.base.join("tail state")).unwrap();
+    let target = &tail.manifest.target;
+    // A 32,768-token window compacts at 24,576 tokens, below the tail.
+    let error = admission::admit(&state, Profile::Tail, 1, target, 32_768)
+        .unwrap_err()
+        .to_string();
+    for part in [
+        "tail seed 1",
+        "compaction trigger",
+        "24576-token trigger of a 32768-token window",
+        "by ",
+    ] {
+        assert!(error.contains(part), "{error}");
+    }
+    // A branch the journal does not hold fails to load.
+    let mut missing = target.clone();
+    missing.branch_id = quip_types::BranchId::new();
+    let error = admission::admit(
+        &state,
+        Profile::Tail,
+        1,
+        &missing,
+        synth::MODEL_CONTEXT_TOKENS,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("tail seed 1 fails admission at load_context"),
+        "{error}"
+    );
+    // A window too small for any policy.
+    let error = admission::admit(&state, Profile::Tail, 1, target, 1)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("at compaction policy"), "{error}");
+}
+
+#[test]
+fn a_fixture_from_before_admission_is_built_again() {
+    let cache = cache();
+    let first = cache.cache.fixture(Profile::Tail, 1).unwrap();
+    let manifest = first.directory.join("manifest.json");
+    drop(first);
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    value.as_object_mut().unwrap().remove("admission");
+    std::fs::write(&manifest, serde_json::to_vec(&value).unwrap()).unwrap();
+    let rebuilt = cache.cache.fixture(Profile::Tail, 1).unwrap();
+    assert!(rebuilt.built && rebuilt.manifest.admission.is_some());
 }
 
 #[test]

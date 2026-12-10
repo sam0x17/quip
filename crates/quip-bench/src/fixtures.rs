@@ -25,6 +25,8 @@
 //! never contains `binding.json`: [`Fixture::copy_state`] copies the state for
 //! one run, where a daemon writes its own.
 
+pub mod admission;
+
 use crate::{
     Error,
     guard::{Guard, mark_state},
@@ -129,6 +131,10 @@ pub struct Manifest {
     pub target: Target,
     pub stats: synth::Stats,
     pub commands: u64,
+    /// What the admission check measured, on the profiles turn scenarios
+    /// run on (see [`admission::runs_turns`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission: Option<admission::Admission>,
     pub journal_bytes: u64,
     pub project: PathBuf,
     pub home: PathBuf,
@@ -306,6 +312,19 @@ impl FixtureCache {
                 "{key}: the stored history differs from the generated one"
             )));
         }
+        // The daemon's own path must load and send the target's context
+        // before a scenario relies on it.
+        let admission = admission::runs_turns(profile)
+            .then(|| {
+                admission::admit(
+                    staging,
+                    profile,
+                    summary.seed,
+                    &built.target,
+                    admission::window(profile),
+                )
+            })
+            .transpose()?;
         let journal = staging.join(JOURNAL);
         for suffix in ["-wal", "-shm"] {
             let mut path = journal.clone().into_os_string();
@@ -349,6 +368,7 @@ impl FixtureCache {
             target: built.target,
             stats: built.stats,
             commands,
+            admission,
             journal_bytes: fs::metadata(&journal)?.len(),
             project: locations.project,
             home: locations.home,
@@ -457,6 +477,11 @@ fn valid(root: &Path, key: &str, summary: &Summary) -> Option<Manifest> {
     let complete = ["blobs", "environments", TEMPLATE]
         .iter()
         .all(|name| directory.join(name).is_dir());
+    // A fixture from before the admission check is built again.
+    let admitted = summary
+        .profile
+        .parse()
+        .is_ok_and(|profile| admission::runs_turns(profile) == manifest.admission.is_some());
     (manifest.format == MANIFEST_FORMAT
         && manifest.key == key
         && manifest.digest == summary.digest
@@ -470,7 +495,8 @@ fn valid(root: &Path, key: &str, summary: &Summary) -> Option<Manifest> {
         && length == manifest.journal_bytes
         && manifest.project == expected.project
         && manifest.home == expected.home
-        && complete)
+        && complete
+        && admitted)
         .then_some(manifest)
 }
 
