@@ -31,7 +31,11 @@ pub struct PreviewToolCall {
     pub name: String,
     /// A partial argument string; never executable tool-call arguments.
     pub arguments: String,
-    /// As [`TurnPreview::text_offset`], for `arguments`.
+    /// As [`TurnPreview::text_offset`], for `arguments` as the model streams
+    /// them in [`TurnPhase::Generating`]. Once a call starts, `tools` holds
+    /// only that call, as index 0 with a prefix of its parsed arguments
+    /// re-encoded and offset 0, until the next call starts or the stream
+    /// ends. That entry continues no streamed tail, so take no deltas from it.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub arguments_offset: u64,
 }

@@ -151,7 +151,8 @@ impl Progress {
         };
         let arguments =
             String::from_utf8(buffer.bytes[..valid].to_vec()).expect("verified UTF-8 prefix");
-        // A prefix of the arguments, so nothing is dropped from the front.
+        // A prefix of the parsed arguments, re-encoded: it continues no
+        // streamed tail, so it starts at offset 0.
         let mut tool = PreviewToolCall {
             index: 0,
             call_id: String::new(),
@@ -360,15 +361,19 @@ mod tests {
         );
         assert!(first.text_offset > 0 && first.thinking_offset > 0 && tool.arguments_offset > 0);
 
-        // A tool's preview is a prefix of its arguments: nothing dropped.
-        progress.tool(
-            "call",
-            "write",
-            &serde_json::json!({"content": whole_arguments}),
-        );
+        // A running tool replaces the streamed tails with a prefix of its
+        // parsed arguments, re-encoded, in the same stream. It continues
+        // none of them, so its offset is 0.
+        let parsed = serde_json::json!({"content": whole_arguments});
+        progress.tool("call", "write", &parsed);
         let executing = snapshots.last();
         assert_eq!(executing.phase, TurnPhase::ExecutingTool);
-        assert_eq!(executing.tools[0].arguments_offset, 0);
+        assert_eq!(executing.stream_id, first.stream_id);
+        let [running] = executing.tools.as_slice() else {
+            panic!("only the running call: {:?}", executing.tools);
+        };
+        assert_eq!((running.index, running.arguments_offset), (0, 0));
+        assert!(parsed.to_string().starts_with(&running.arguments));
         assert_eq!(executing.text_offset, first.text_offset);
 
         progress.generation();

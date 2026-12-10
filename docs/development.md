@@ -995,7 +995,9 @@ each preview replaces the previous display snapshot for its lease. Partial tool
 arguments in a preview are display data only. Once a preview's text, reasoning or
 tool-argument tail has dropped bytes from its front, `text_offset`,
 `thinking_offset` or that tool's `arguments_offset` says how many, counted from
-the start of its stream.
+the start of its stream. Once a call starts, the stream's tools are that call
+alone, a prefix of its parsed arguments at offset 0 that continues no streamed
+tail.
 Diagnostics go to stderr. `rpc` proxies the versioned request/response protocol
 as JSONL without adding human-readable text to stdout.
 A session-level RPC modeled on Pi's `--mode rpc` is in development. Its records,
