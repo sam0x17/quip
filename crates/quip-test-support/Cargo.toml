@@ -1,0 +1,25 @@
+[package]
+name = "quip-test-support"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Fake servers, failure injection and fixtures for Quip tests (not published)"
+readme = "README.md"
+include = ["src/**", "tests/**", "Cargo.toml", "README.md", "LICENSE"]
+
+[lints]
+workspace = true
+
+[features]
+# Base features depend on no Quip crate other than quip-types, so the TUI can
+# use them as a development dependency without crossing its dependency
+# boundary. tests/self_check/manifest.rs enforces this.
+default = []
+
+[dependencies]
+tempfile.workspace = true
+tokio.workspace = true

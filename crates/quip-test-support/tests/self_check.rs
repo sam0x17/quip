@@ -1,0 +1,23 @@
+//! Self-tests for quip-test-support. Building this target also makes Cargo
+//! build the package's binaries.
+
+#[path = "self_check/bounded.rs"]
+mod bounded;
+#[path = "self_check/dirs.rs"]
+mod dirs;
+#[path = "self_check/manifest.rs"]
+mod manifest;
+
+/// The panic message of a task that panicked.
+fn panic_message(error: tokio::task::JoinError) -> String {
+    let payload = error.into_panic();
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| {
+            payload
+                .downcast_ref::<&str>()
+                .map(|text| (*text).to_owned())
+        })
+        .unwrap_or_default()
+}

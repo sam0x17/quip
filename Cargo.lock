@@ -1892,6 +1892,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "quip-test-support"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "quip-tools"
 version = "0.1.0-alpha.1"
 dependencies = [
