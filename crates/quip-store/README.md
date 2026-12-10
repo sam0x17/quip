@@ -170,6 +170,9 @@ refresh so that every live chat naming it is bound again: those with no live
 ancestor that names it too, since a refresh with descendants rebinds the agent
 chats below that ancestor. A snapshot listing uses it for snapshots whose file
 is gone. `read_environment_holders` runs it on a journal file opened read-only.
+`read_environment_roots` lists, from a journal file opened read-only, the live
+root chats that name each snapshot, which `quip doctor` names when their
+snapshots lack an MCP server's credential.
 
 `sessions_under` lists the chats whose stored directory, override or agent
 worktree lies in a directory, and whether each has a live run or an unfinished

@@ -121,9 +121,9 @@ pub fn list_offline(
 /// however many snapshots there are. It works, and is refused, as
 /// `list_offline` does, whether or not a daemon runs.
 pub fn survey_offline(paths: &RuntimePaths) -> crate::Result<SnapshotSurvey> {
-    Ok(SnapshotSurvey {
-        page: list_journal(paths, None, usize::MAX)?,
-    })
+    let page = list_journal(paths, None, usize::MAX)?;
+    let roots = quip_store::read_environment_roots(&paths.database()).map_err(journal_error)?;
+    Ok(SnapshotSurvey { page, roots })
 }
 
 /// What [`survey_offline`] read.
@@ -131,6 +131,9 @@ pub fn survey_offline(paths: &RuntimePaths) -> crate::Result<SnapshotSurvey> {
 pub struct SnapshotSurvey {
     /// Every snapshot, as one page with no next one.
     pub page: EnvironmentPage,
+    /// The live root chats that name each snapshot, in chat ID order: the
+    /// chats that connect to MCP servers.
+    pub roots: BTreeMap<EnvironmentId, Vec<SessionId>>,
 }
 
 /// [`list_offline`] of up to `limit` snapshots.

@@ -453,7 +453,7 @@ fn doctor_names_chats_whose_snapshot_is_gone_old_unnamed_ones_and_missing_mcp_cr
     };
     // The search token is set, to a value no report may show, and so is a
     // variable whose name no report may show. The catalog token is not.
-    new_chat(&[
+    let partial = new_chat(&[
         ("QUIP_DOCTOR_SEARCH_TOKEN", &marker),
         (&hidden_name, &marker),
     ]);
@@ -491,9 +491,11 @@ fn doctor_names_chats_whose_snapshot_is_gone_old_unnamed_ones_and_missing_mcp_cr
     ];
     let expected_credentials = [(
         "notice",
-        "MCP server catalog: QUIP_DOCTOR_CATALOG_TOKEN is not set in the environment snapshot \
-         of 1 chat. Run /env refresh in that chat from a terminal that sets it."
-            .to_owned(),
+        format!(
+            "MCP server catalog: QUIP_DOCTOR_CATALOG_TOKEN is not set in the environment \
+             snapshot of chat {}. Run /env refresh in that chat from a terminal that sets it.",
+            partial.id
+        ),
     )];
     let check = |output: Output| {
         let text = String::from_utf8_lossy(&output.stdout).into_owned()

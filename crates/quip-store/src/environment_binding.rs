@@ -113,6 +113,39 @@ pub fn read_environment_holders(
     }
 }
 
+/// The live root chats that name each snapshot, each list in chat ID order,
+/// of the journal at `database`, opened read-only without a schema step as
+/// [`read_environment_references`] does. Root chats are the ones that are
+/// not agent chats. A missing or empty journal has none.
+pub fn read_environment_roots(database: &Path) -> Result<BTreeMap<EnvironmentId, Vec<SessionId>>> {
+    let Some((c, _)) = read_only(database)? else {
+        return Ok(BTreeMap::new());
+    };
+    let mut statement = c.prepare(
+        "SELECT json_extract(record, '$.environment'), id FROM sessions
+         WHERE archived = 0 AND parent_id IS NULL
+             AND json_extract(record, '$.environment') IS NOT NULL",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut roots = BTreeMap::<_, Vec<SessionId>>::new();
+    for row in rows {
+        let (environment, session) = row?;
+        let session = session
+            .parse()
+            .map_err(|_| StoreError::Corrupt("invalid session ID".into()))?;
+        roots
+            .entry(environment_id(&environment)?)
+            .or_default()
+            .push(session);
+    }
+    for chats in roots.values_mut() {
+        chats.sort_unstable();
+    }
+    Ok(roots)
+}
+
 fn holders(
     c: &Connection,
     environments: &[EnvironmentId],

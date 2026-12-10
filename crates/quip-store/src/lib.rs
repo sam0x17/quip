@@ -33,7 +33,7 @@ pub use branch_summary::BranchSummaryPlan;
 pub use compact::checkpoint_payload;
 pub use environment_binding::{
     AgentWorktree, DirectoryRewrite, DirectoryUse, EnvironmentReferences, read_environment_holders,
-    read_environment_references, sessions_under, worktrees_under,
+    read_environment_references, read_environment_roots, sessions_under, worktrees_under,
 };
 pub use error::{Result, StoreError};
 pub use foreign_import::{

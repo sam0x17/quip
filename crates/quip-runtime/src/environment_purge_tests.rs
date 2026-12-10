@@ -872,8 +872,16 @@ fn an_offline_listing_reads_the_journal_without_the_lock_and_changes_nothing() {
     missing.sort();
     // The daemon still holds the state lock: a listing reads past it.
     let page = list_offline(&paths, None, 10).unwrap();
-    // A survey reads every snapshot at once, as one page.
-    assert_eq!(survey_offline(&paths).unwrap().page, page);
+    // A survey reads every snapshot at once, as one page, and the root
+    // chats that name each.
+    let survey = survey_offline(&paths).unwrap();
+    assert_eq!(survey.page, page);
+    let mut gone_roots = chats[1..].to_vec();
+    gone_roots.sort();
+    assert_eq!(
+        survey.roots,
+        BTreeMap::from([(kept, vec![chats[0]]), (gone, gone_roots)])
+    );
     assert_eq!(page.items.len(), 1);
     assert_eq!(page.items[0].id, kept);
     assert_eq!(

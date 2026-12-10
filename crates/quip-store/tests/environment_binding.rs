@@ -1304,6 +1304,12 @@ fn the_chats_to_refresh_for_a_snapshot_leave_out_agents_below_a_chat_that_names_
     expected.sort();
     assert_eq!(holders(&fixture, &[diverged, snapshot]), expected);
     assert_eq!(fixture.get(below.id).environment, Some(snapshot));
+    // The root chats naming each snapshot leave out agents, whatever they
+    // name.
+    assert_eq!(
+        quip_store::read_environment_roots(&fixture.path).unwrap(),
+        BTreeMap::from([(snapshot, sorted(vec![root, other.id]))])
+    );
 
     // A deleted chat is never one to refresh and covers nobody: with the
     // root marked deleted, the agent below the research agent leads.
@@ -1317,6 +1323,11 @@ fn the_chats_to_refresh_for_a_snapshot_leave_out_agents_below_a_chat_that_names_
     let mut expected = vec![(snapshot, other.id), (snapshot, below.id)];
     expected.sort();
     assert_eq!(holders(&fixture, &[snapshot]), expected);
+    // Nor is it a root chat to name.
+    assert_eq!(
+        quip_store::read_environment_roots(&fixture.path).unwrap(),
+        BTreeMap::from([(snapshot, vec![other.id])])
+    );
     let references = fixture.store.environment_references().unwrap();
     assert_eq!(
         references[&snapshot],
@@ -1340,6 +1351,10 @@ fn a_missing_or_empty_journal_is_absent_and_a_newer_one_is_refused() {
         quip_store::read_environment_holders(&path, &[EnvironmentId::new()]).unwrap(),
         []
     );
+    assert_eq!(
+        quip_store::read_environment_roots(&path).unwrap(),
+        BTreeMap::new()
+    );
     assert!(!path.exists());
     std::fs::write(&path, b"").unwrap();
     assert_eq!(
@@ -1358,6 +1373,10 @@ fn a_missing_or_empty_journal_is_absent_and_a_newer_one_is_refused() {
         .unwrap();
     assert!(matches!(
         quip_store::read_environment_references(&path),
+        Err(StoreError::UnsupportedSchema { .. })
+    ));
+    assert!(matches!(
+        quip_store::read_environment_roots(&path),
         Err(StoreError::UnsupportedSchema { .. })
     ));
 }

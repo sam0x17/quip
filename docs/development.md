@@ -246,10 +246,10 @@ number of snapshot files and how many of them no chat names and were last
 modified over an hour ago, the ones `quip env purge` deletes. The
 `mcp_credentials` check reads the snapshots of root chats, the chats that
 connect to MCP servers, and gives a notice for each enabled MCP server whose
-bearer token variable they do not set, with the number of chats and `/env
-refresh` as the fix. Both name snapshots and chats by ID, and servers and
-variables by the names in the settings; neither shows a snapshot's variable
-names or values.
+bearer token variable they do not set, with the number of chats, the IDs of the
+first five and `/env refresh` as the fix. Both name snapshots and chats by ID,
+and servers and variables by the names in the settings; neither shows a
+snapshot's variable names or values.
 
 The doctor's `context` check reports the context ceiling requested by the
 saved backend settings, the effective ceiling, and why they differ. The

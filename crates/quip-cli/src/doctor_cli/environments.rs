@@ -20,6 +20,8 @@ const SNAPSHOTS: &str = "environment_snapshots";
 const CREDENTIALS: &str = "mcp_credentials";
 /// The chats whose snapshot is gone that the report names one by one.
 const NAMED_MISSING: usize = 10;
+/// The chats a credential notice names.
+const NAMED_CHATS: usize = 5;
 
 /// The snapshot checks of a state directory bound to these directories. The
 /// directory and the journal are read once, directly, whether or not the
@@ -36,8 +38,8 @@ pub(super) async fn check(report: &mut Report, paths: &RuntimePaths) {
         let paths = paths.clone();
         tokio::task::spawn_blocking(move || quip_runtime::survey_offline(&paths))
     };
-    let snapshots = match tokio::time::timeout(Duration::from_secs(8), survey).await {
-        Ok(Ok(Ok(survey))) => survey.page,
+    let survey = match tokio::time::timeout(Duration::from_secs(8), survey).await {
+        Ok(Ok(Ok(survey))) => survey,
         Ok(Ok(Err(error))) => {
             report.record(
                 SNAPSHOTS,
@@ -66,7 +68,7 @@ pub(super) async fn check(report: &mut Report, paths: &RuntimePaths) {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_millis() as TimestampMs);
-    report_snapshots(report, &snapshots, now);
+    report_snapshots(report, &survey.page, now);
     // Settings that do not load were reported by `desired_settings`.
     let Some(settings) = SettingsStore::open(&paths.config)
         .and_then(|store| store.load())
@@ -77,10 +79,11 @@ pub(super) async fn check(report: &mut Report, paths: &RuntimePaths) {
     let servers = credential_servers(&settings.settings);
     // Only root chats connect to MCP servers, and a snapshot whose file is
     // gone was reported above.
-    let roots: Vec<_> = snapshots
+    let roots: Vec<_> = survey
+        .page
         .items
         .iter()
-        .filter(|item| item.root_sessions > 0)
+        .filter_map(|item| Some((item.id, survey.roots.get(&item.id)?.as_slice())))
         .collect();
     if servers.is_empty() || roots.is_empty() {
         return;
@@ -99,7 +102,7 @@ pub(super) async fn check(report: &mut Report, paths: &RuntimePaths) {
     // A snapshot that cannot be read is reported when its chat is used.
     let loaded = roots
         .into_iter()
-        .filter_map(|item| Some((item.root_sessions, store.load(item.id).ok()?)));
+        .filter_map(|(id, chats)| Some((chats, store.load(id).ok()?)));
     report_credentials(report, &servers, loaded);
 }
 
@@ -176,19 +179,20 @@ fn credential_servers(settings: &Settings) -> Vec<(&str, &str)> {
 }
 
 /// For each server in `servers` and the variable it reads its credential
-/// from, how many root chats' snapshots in `loaded` lack it, each snapshot
-/// with the number of root chats that name it. Only names from the settings
+/// from, the root chats whose snapshots in `loaded` lack it, each snapshot
+/// with the root chats that name it. Only names from the settings, chat IDs
 /// and counts are reported.
-fn report_credentials(
+fn report_credentials<'a>(
     report: &mut Report,
     servers: &[(&str, &str)],
-    loaded: impl IntoIterator<Item = (u32, Vec<(OsString, OsString)>)>,
+    loaded: impl IntoIterator<Item = (&'a [SessionId], Vec<(OsString, OsString)>)>,
 ) {
-    // (unset, not UTF-8) chat counts by server and variable.
-    let mut gaps = BTreeMap::<(&str, &str), [u32; 2]>::new();
-    let mut checked = 0_u32;
+    // The chats whose snapshot does not set the variable, and those whose
+    // snapshot sets it to bytes that are not UTF-8, by server and variable.
+    let mut gaps = BTreeMap::<(&str, &str), [Vec<SessionId>; 2]>::new();
+    let mut checked = 0_usize;
     for (chats, variables) in loaded {
-        checked = checked.saturating_add(chats);
+        checked = checked.saturating_add(chats.len());
         for &(name, variable) in servers {
             // The value is read only to see that it is UTF-8 text, as the
             // server's connection does.
@@ -197,8 +201,7 @@ fn report_credentials(
                 Some((_, value)) if value.to_str().is_none() => 1,
                 Some(_) => continue,
             };
-            let counts = gaps.entry((name, variable)).or_default();
-            counts[slot] = counts[slot].saturating_add(chats);
+            gaps.entry((name, variable)).or_default()[slot].extend_from_slice(chats);
         }
     }
     if checked == 0 {
@@ -216,48 +219,58 @@ fn report_credentials(
                 } else {
                     "snapshots"
                 },
-                count(checked as usize, "chat", "chats"),
+                count(checked, "chat", "chats"),
                 if checked == 1 { "sets" } else { "set" },
             ),
         );
         return;
     }
     for ((server, variable), [unset, binary]) in gaps {
-        if unset > 0 {
+        for (mut chats, problem, value) in [
+            (unset, "is not set in", "sets it"),
+            (binary, "is not UTF-8 text in", "sets it to UTF-8 text"),
+        ] {
+            if chats.is_empty() {
+                continue;
+            }
+            chats.sort_unstable();
+            let one = chats.len() == 1;
             report.record(
                 CREDENTIALS,
                 Status::Notice,
                 format!(
-                    "MCP server {server}: {variable} is not set in the environment {} of {}. Run \
-                     /env refresh in {} from a terminal that sets it.",
-                    if unset == 1 { "snapshot" } else { "snapshots" },
-                    count(unset as usize, "chat", "chats"),
-                    if unset == 1 {
-                        "that chat"
-                    } else {
-                        "those chats"
-                    },
-                ),
-            );
-        }
-        if binary > 0 {
-            report.record(
-                CREDENTIALS,
-                Status::Notice,
-                format!(
-                    "MCP server {server}: {variable} is not UTF-8 text in the environment {} of \
-                     {}. Run /env refresh in {} from a terminal that sets it to UTF-8 text.",
-                    if binary == 1 { "snapshot" } else { "snapshots" },
-                    count(binary as usize, "chat", "chats"),
-                    if binary == 1 {
-                        "that chat"
-                    } else {
-                        "those chats"
-                    },
+                    "MCP server {server}: {variable} {problem} the environment {} of {}. Run \
+                     /env refresh in {} from a terminal that {value}.",
+                    if one { "snapshot" } else { "snapshots" },
+                    named_chats(&chats),
+                    if one { "that chat" } else { "those chats" },
                 ),
             );
         }
     }
+}
+
+/// The chats a credential notice names: `chat ID` for one, or how many there
+/// are with the first [`NAMED_CHATS`] IDs and the number of the rest.
+fn named_chats(chats: &[SessionId]) -> String {
+    if let [chat] = chats {
+        return format!("chat {chat}");
+    }
+    let mut named: Vec<String> = chats
+        .iter()
+        .take(NAMED_CHATS)
+        .map(ToString::to_string)
+        .collect();
+    let rest = chats.len() - named.len();
+    if rest > 0 {
+        named.push(format!("{rest} more"));
+    }
+    let last = named.pop().unwrap_or_default();
+    let list = match named.is_empty() {
+        true => last,
+        false => format!("{} and {last}", named.join(", ")),
+    };
+    format!("{} chats ({list})", chats.len())
 }
 
 /// `number` and the singular or plural noun.
@@ -451,43 +464,72 @@ mod tests {
         );
         let secret = OsString::from("doctor-private-value");
         let binary = OsString::from_vec(vec![0xff, b'x']);
+        let mut chats: Vec<_> = (0..10).map(|_| SessionId::new()).collect();
+        chats.sort();
+        // Listed out of order: a notice names its chats in ID order.
         let mut report = empty();
         report_credentials(
             &mut report,
             &servers,
             [
+                (&chats[6..10], snapshot(&[("UNRELATED", secret.clone())])),
                 (
-                    2,
+                    &chats[..2],
                     snapshot(&[
                         ("CATALOG_TOKEN", secret.clone()),
                         ("SEARCH_TOKEN", secret.clone()),
                     ]),
                 ),
-                (1, snapshot(&[("SEARCH_TOKEN", secret.clone())])),
-                (3, snapshot(&[("CATALOG_TOKEN", binary)])),
+                (&chats[2..3], snapshot(&[("SEARCH_TOKEN", secret.clone())])),
+                (&chats[3..6], snapshot(&[("CATALOG_TOKEN", binary)])),
             ],
         );
+        let c = |index: usize| chats[index].to_string();
         assert_eq!(
             lines(&report),
             [
                 (
                     CREDENTIALS,
                     "notice",
-                    "MCP server catalog: CATALOG_TOKEN is not set in the environment snapshot of \
-                     1 chat. Run /env refresh in that chat from a terminal that sets it."
+                    format!(
+                        "MCP server catalog: CATALOG_TOKEN is not set in the environment \
+                         snapshots of 5 chats ({}, {}, {}, {} and {}). Run /env refresh in those \
+                         chats from a terminal that sets it.",
+                        c(2),
+                        c(6),
+                        c(7),
+                        c(8),
+                        c(9),
+                    )
+                    .as_str()
                 ),
                 (
                     CREDENTIALS,
                     "notice",
-                    "MCP server catalog: CATALOG_TOKEN is not UTF-8 text in the environment \
-                     snapshots of 3 chats. Run /env refresh in those chats from a terminal that \
-                     sets it to UTF-8 text."
+                    format!(
+                        "MCP server catalog: CATALOG_TOKEN is not UTF-8 text in the environment \
+                         snapshots of 3 chats ({}, {} and {}). Run /env refresh in those chats \
+                         from a terminal that sets it to UTF-8 text.",
+                        c(3),
+                        c(4),
+                        c(5),
+                    )
+                    .as_str()
                 ),
                 (
                     CREDENTIALS,
                     "notice",
-                    "MCP server search: SEARCH_TOKEN is not set in the environment snapshots of \
-                     3 chats. Run /env refresh in those chats from a terminal that sets it."
+                    format!(
+                        "MCP server search: SEARCH_TOKEN is not set in the environment snapshots \
+                         of 7 chats ({}, {}, {}, {}, {} and 2 more). Run /env refresh in those \
+                         chats from a terminal that sets it.",
+                        c(3),
+                        c(4),
+                        c(5),
+                        c(6),
+                        c(7),
+                    )
+                    .as_str()
                 ),
             ]
         );
@@ -503,8 +545,11 @@ mod tests {
             &mut report,
             &servers,
             [(
-                1,
-                snapshot(&[("CATALOG_TOKEN", secret.clone()), ("SEARCH_TOKEN", secret)]),
+                &chats[..1],
+                snapshot(&[
+                    ("CATALOG_TOKEN", secret.clone()),
+                    ("SEARCH_TOKEN", secret.clone()),
+                ]),
             )],
         );
         assert_eq!(
@@ -514,6 +559,26 @@ mod tests {
                 "ok",
                 "The environment snapshot of 1 chat sets the variables that enabled MCP servers \
                  read credentials from."
+            )]
+        );
+        // One chat is named as such.
+        let mut report = empty();
+        report_credentials(
+            &mut report,
+            &servers,
+            [(&chats[..1], snapshot(&[("CATALOG_TOKEN", secret)]))],
+        );
+        assert_eq!(
+            lines(&report),
+            [(
+                CREDENTIALS,
+                "notice",
+                format!(
+                    "MCP server search: SEARCH_TOKEN is not set in the environment snapshot of \
+                     chat {}. Run /env refresh in that chat from a terminal that sets it.",
+                    c(0)
+                )
+                .as_str()
             )]
         );
         // Nothing checked, nothing said.
