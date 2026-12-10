@@ -29,13 +29,14 @@ pub use fingerprint::{
     HOST_FINGERPRINT_SCHEMA, HostFact, fingerprint, host_facts, host_fingerprint,
 };
 pub use records::{
-    AppliedCapacity, CANDIDATE_LIFETIME_MS, CAPACITY_RECORD_SCHEMA_VERSION, CapacityCandidate,
-    CapacityProbeReport, MAX_APPLIED_CAPACITY_BYTES, MAX_CANDIDATE_BYTES,
+    AppliedCapacity, CANDIDATE_LIFETIME_MS, CAPACITY_RECORD_SCHEMA_VERSION, CalibrationPoint,
+    CapacityCandidate, CapacityProbeReport, MAX_APPLIED_CAPACITY_BYTES, MAX_CANDIDATE_BYTES,
     MAX_CAPACITY_REPORT_BYTES, MAX_PROBE_RUN_BYTES, MemoryModel, OverheadPoint, PlacementFacts,
     PlacementSignal, PlacementVerdict, PredictedLoad, ProbeAlternative, ProbeConditions,
-    ProbeDecision, ProbeEngine, ProbeLoad, ProbePhase, ProbeRun, ProbeStep, ProbeStepKind,
-    ProbeStepOutcome, QuantizationCandidate, VramFit, read_applied, read_candidate, read_probe_run,
-    read_report, report_path, write_applied, write_candidate, write_probe_run, write_report,
+    ProbeDecision, ProbeEngine, ProbeLoad, ProbeMeasurements, ProbePhase, ProbeRun, ProbeStep,
+    ProbeStepKind, ProbeStepOutcome, QuantizationCandidate, RESUME_LIFETIME_MS, VramFit, VramPoint,
+    read_applied, read_candidate, read_probe_run, read_report, report_path, write_applied,
+    write_candidate, write_probe_run, write_report,
 };
 pub use stale::{StaleChange, StaleField, staleness};
 
@@ -877,6 +878,64 @@ pub fn write_receipt(state_dir: &Path, receipt: &CapacityReceipt) -> io::Result<
     Ok(receipt_path(state_dir, &receipt.profile))
 }
 
+/// Put back the receipt `previous` for `profile`'s backend and model, as it
+/// was before a probe replaced it, or remove the receipt when there was
+/// none. Unlike [`write_receipt`], a previous receipt below the minimum is
+/// restored as it was, since the reader ignores it anyway.
+pub fn restore_receipt(
+    state_dir: &Path,
+    profile: &CapacityProfile,
+    previous: Option<&CapacityReceipt>,
+) -> io::Result<()> {
+    let name = receipt_name(profile);
+    match previous {
+        Some(receipt) => {
+            receipt
+                .validate()
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+            if receipt_name(&receipt.profile) != name {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "the previous capacity receipt names another backend or model",
+                ));
+            }
+            let bytes = serde_json::to_vec_pretty(receipt)?;
+            Directory::create(&state_dir.join(RECEIPT_DIRECTORY))
+                .map_err(settings_io)?
+                .write(&name, &bytes, || Ok(()))
+                .map_err(settings_io)
+        }
+        None => {
+            let Some(directory) =
+                Directory::open(&state_dir.join(RECEIPT_DIRECTORY)).map_err(settings_io)?
+            else {
+                return Ok(());
+            };
+            match directory.remove(&name, || Ok(())) {
+                Ok(()) => Ok(()),
+                Err(crate::settings::SettingsError::Io(error))
+                    if error.kind() == io::ErrorKind::NotFound =>
+                {
+                    Ok(())
+                }
+                Err(error) => Err(settings_io(error)),
+            }
+        }
+    }
+}
+
+/// The receipt a probe replaces: the file for `profile`'s backend and
+/// model, whatever profile it was measured for, or `None` when there is
+/// none or it cannot be read.
+pub fn current_receipt(state_dir: &Path, profile: &CapacityProfile) -> Option<CapacityReceipt> {
+    match read_receipt(state_dir, profile) {
+        ReceiptLookup::Matched(receipt)
+        | ReceiptLookup::BelowMinimum(receipt)
+        | ReceiptLookup::Stale { receipt, .. } => Some(receipt),
+        ReceiptLookup::Missing | ReceiptLookup::Invalid(_) => None,
+    }
+}
+
 fn settings_io(error: crate::settings::SettingsError) -> io::Error {
     match error {
         crate::settings::SettingsError::Io(error) => error,
@@ -885,7 +944,7 @@ fn settings_io(error: crate::settings::SettingsError) -> io::Error {
 }
 
 /// Short text without control characters, as identities require.
-fn bounded_text(text: &str) -> bool {
+pub(crate) fn bounded_text(text: &str) -> bool {
     text.len() <= MAX_FIELD_BYTES && !text.chars().any(char::is_control)
 }
 

@@ -309,6 +309,10 @@ pub struct ProbeDecision {
     pub ple_ssd_offload: bool,
     /// For example `guard admission at probe-time memory`.
     pub limited_by: String,
+    /// Why the instance count and slots are what they are, such as Linux's
+    /// bound of one instance with one slot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasons: Vec<String>,
 }
 
 /// A configuration the decision did not choose.
@@ -371,9 +375,21 @@ impl CapacityProbeReport {
 }
 
 /// Where a probe run is.
+///
+/// A run moves `Requested`, `Pending`, `Stopping`, `Measuring`, `Deciding`,
+/// `Applying` and `Applied`. Once production has stopped, a run that ends
+/// without applying passes through `Restoring`, which relaunches production
+/// with the receipt it had, and ends `Cancelled`, `Deferred`, `Failed`, or
+/// `Proposed` for a dry run. A run that has not stopped production ends
+/// without restoring. Crash recovery marks an unfinished record
+/// `Interrupted`, or `Applied` when the applied record shows its receipt
+/// launched. [`ProbePhase::allows`] holds the table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProbePhase {
+    /// Accepted, before the run record exists. A run record is first written
+    /// as `Pending`, so no file holds this phase.
+    Requested,
     /// Waiting for the start policy's drain barrier.
     Pending,
     /// Stopping the production engine.
@@ -409,6 +425,34 @@ impl ProbePhase {
                 | Self::Deferred
                 | Self::Failed
                 | Self::Interrupted
+        )
+    }
+
+    /// Whether a run in this phase may move to `next`.
+    pub fn allows(self, next: Self) -> bool {
+        use ProbePhase::*;
+        match (self, next) {
+            // Crash recovery ends any unfinished run.
+            (from, Interrupted) => !from.is_finished(),
+            (Requested, Pending | Cancelled | Deferred | Failed) => true,
+            // Production is still running: nothing to restore.
+            (Pending, Stopping | Cancelled | Deferred | Failed) => true,
+            // A failed stop leaves production as it was.
+            (Stopping, Measuring | Restoring | Deferred | Failed) => true,
+            (Measuring, Deciding | Restoring) => true,
+            (Deciding, Applying | Restoring) => true,
+            (Applying, Applied | Restoring) => true,
+            (Restoring, Cancelled | Deferred | Failed | Proposed) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether production may be stopped in this phase, so ending the run
+    /// must relaunch it.
+    pub fn production_stopped(self) -> bool {
+        matches!(
+            self,
+            Self::Stopping | Self::Measuring | Self::Deciding | Self::Applying | Self::Restoring
         )
     }
 }
@@ -448,9 +492,67 @@ pub struct ProbeRun {
     /// A short outcome without prompt or response text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// Load and calibration measurements a later run of the same profile
+    /// may reuse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measurements: Option<ProbeMeasurements>,
+}
+
+/// A run's completed load and calibration measurements. A run of the same
+/// profile within [`RESUME_LIFETIME_MS`] reuses them and starts at the
+/// prediction; a validation is never reused, because what else runs on the
+/// host changes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeMeasurements {
+    /// [`CapacityProfile::digest`] of the profile measured, which covers
+    /// the host facts, backend identity, weights and instance count.
+    pub profile_digest: String,
+    pub measured_at_ms: TimestampMs,
+    /// The Mac's calibration peaks, by prompt size.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calibrations: Vec<CalibrationPoint>,
+    /// Linux worker VRAM at each loaded context, after a request of
+    /// production shape.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vram: Vec<VramPoint>,
+}
+
+/// Measurements stay reusable for 7 days.
+pub const RESUME_LIFETIME_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
+impl ProbeMeasurements {
+    /// Whether a run of `profile` at `now_ms` may reuse these measurements.
+    pub fn reusable_for(&self, profile: &CapacityProfile, now_ms: TimestampMs) -> bool {
+        self.profile_digest == profile.digest()
+            && now_ms >= self.measured_at_ms
+            && now_ms - self.measured_at_ms < RESUME_LIFETIME_MS
+            && (!self.calibrations.is_empty() || !self.vram.is_empty())
+    }
+}
+
+/// A Mac calibration's peak footprint at a prompt size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CalibrationPoint {
+    pub prompt_tokens: u64,
+    pub peak_bytes: u64,
+}
+
+/// Linux worker VRAM measured at a context size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VramPoint {
+    pub context_tokens: u64,
+    pub bytes: u64,
 }
 
 impl ProbeRun {
+    /// A run that has not finished: another request must wait for it.
+    pub fn is_active(&self) -> bool {
+        !self.phase.is_finished()
+    }
+
     fn validate(&self) -> Result<(), &'static str> {
         if self.schema_version != CAPACITY_RECORD_SCHEMA_VERSION {
             return Err("unsupported probe run schema");
@@ -474,6 +576,14 @@ impl ProbeRun {
             .flatten()
         {
             receipt.validate()?;
+        }
+        if self.phase == ProbePhase::Requested {
+            return Err("a probe run is first recorded as pending");
+        }
+        if let Some(measurements) = &self.measurements
+            && !super::bounded_text(&measurements.profile_digest)
+        {
+            return Err("probe run measurements are malformed");
         }
         Ok(())
     }
@@ -917,6 +1027,7 @@ mod tests {
                 quantization: None,
                 ple_ssd_offload: false,
                 limited_by: "guard admission at probe-time memory".into(),
+                reasons: Vec::new(),
             },
             alternatives: vec![ProbeAlternative {
                 instances: Some(2),
@@ -1244,6 +1355,15 @@ mod tests {
             previous_receipt: Some(receipt(262_144)),
             candidate: Some(receipt(589_824)),
             detail: None,
+            measurements: Some(ProbeMeasurements {
+                profile_digest: profile().digest(),
+                measured_at_ms: AT,
+                calibrations: vec![CalibrationPoint {
+                    prompt_tokens: 32_768,
+                    peak_bytes: 64_400_000_000,
+                }],
+                vram: Vec::new(),
+            }),
         };
         write_probe_run(&state, &run).unwrap();
         assert_eq!(read_probe_run(&state).unwrap(), Some(run.clone()));
@@ -1280,6 +1400,151 @@ mod tests {
             );
         }
         assert_eq!(read_probe_run(&state).unwrap(), Some(run));
+    }
+
+    #[test]
+    fn a_run_moves_only_along_the_documented_phases() {
+        use ProbePhase::*;
+        let all = [
+            Requested,
+            Pending,
+            Stopping,
+            Measuring,
+            Deciding,
+            Applying,
+            Restoring,
+            Applied,
+            Proposed,
+            Cancelled,
+            Deferred,
+            Failed,
+            Interrupted,
+        ];
+        let allowed: Vec<(ProbePhase, ProbePhase)> = all
+            .iter()
+            .flat_map(|from| all.iter().map(move |to| (*from, *to)))
+            .filter(|(from, to)| from.allows(*to))
+            .collect();
+        let mut expected = vec![
+            (Requested, Pending),
+            (Requested, Cancelled),
+            (Requested, Deferred),
+            (Requested, Failed),
+            (Pending, Stopping),
+            (Pending, Cancelled),
+            (Pending, Deferred),
+            (Pending, Failed),
+            (Stopping, Measuring),
+            (Stopping, Restoring),
+            (Stopping, Deferred),
+            (Stopping, Failed),
+            (Measuring, Deciding),
+            (Measuring, Restoring),
+            (Deciding, Applying),
+            (Deciding, Restoring),
+            (Applying, Restoring),
+            (Applying, Applied),
+            (Restoring, Proposed),
+            (Restoring, Cancelled),
+            (Restoring, Deferred),
+            (Restoring, Failed),
+        ];
+        expected.extend(
+            [
+                Requested, Pending, Stopping, Measuring, Deciding, Applying, Restoring,
+            ]
+            .map(|from| (from, Interrupted)),
+        );
+        let sort = |pairs: &mut Vec<(ProbePhase, ProbePhase)>| {
+            pairs.sort_by_key(|(from, to)| (format!("{from:?}"), format!("{to:?}")));
+        };
+        let mut allowed = allowed;
+        sort(&mut allowed);
+        sort(&mut expected);
+        assert_eq!(allowed, expected);
+        // Only the phases between stopping production and ending the run
+        // need it relaunched.
+        let stopped: Vec<ProbePhase> = all
+            .into_iter()
+            .filter(|phase| phase.production_stopped())
+            .collect();
+        assert_eq!(
+            stopped,
+            [Stopping, Measuring, Deciding, Applying, Restoring]
+        );
+        // A finished phase never moves again.
+        for finished in all.into_iter().filter(|phase| phase.is_finished()) {
+            assert!(
+                all.iter().all(|next| !finished.allows(*next)),
+                "{finished:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_run_record_starts_pending_and_its_measurements_are_reused_for_a_week() {
+        let (_root, state) = super::super::tests::state();
+        let measurements = ProbeMeasurements {
+            profile_digest: profile().digest(),
+            measured_at_ms: AT,
+            calibrations: vec![
+                CalibrationPoint {
+                    prompt_tokens: 32_768,
+                    peak_bytes: 64_400_000_000,
+                },
+                CalibrationPoint {
+                    prompt_tokens: 131_072,
+                    peak_bytes: 69_000_000_000,
+                },
+            ],
+            vram: Vec::new(),
+        };
+        let run = ProbeRun {
+            schema_version: CAPACITY_RECORD_SCHEMA_VERSION,
+            run_id: RUN.into(),
+            phase: ProbePhase::Requested,
+            backend: "omlx".into(),
+            model: "qwen4-abliterated".into(),
+            started_at_ms: AT,
+            updated_at_ms: AT,
+            engine: None,
+            previous_receipt: None,
+            candidate: None,
+            detail: None,
+            measurements: Some(measurements.clone()),
+        };
+        assert_eq!(
+            write_probe_run(&state, &run).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let run = ProbeRun {
+            phase: ProbePhase::Interrupted,
+            ..run
+        };
+        write_probe_run(&state, &run).unwrap();
+        assert!(!run.is_active());
+        assert!(
+            ProbeRun {
+                phase: ProbePhase::Pending,
+                ..run.clone()
+            }
+            .is_active()
+        );
+
+        assert!(measurements.reusable_for(&profile(), AT));
+        assert!(measurements.reusable_for(&profile(), AT + RESUME_LIFETIME_MS - 1));
+        assert!(!measurements.reusable_for(&profile(), AT + RESUME_LIFETIME_MS));
+        assert!(!measurements.reusable_for(&profile(), AT - 1));
+        let changed = CapacityProfile {
+            backend_revision: "0.8.6 0123456789abcdef preset:01234567".into(),
+            ..profile()
+        };
+        assert!(!measurements.reusable_for(&changed, AT));
+        let empty = ProbeMeasurements {
+            calibrations: Vec::new(),
+            ..measurements
+        };
+        assert!(!empty.reusable_for(&profile(), AT));
     }
 
     #[test]

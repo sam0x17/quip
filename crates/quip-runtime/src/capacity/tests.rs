@@ -96,6 +96,58 @@ fn written_receipts_are_private_and_read_back_for_the_same_profile() {
 }
 
 #[test]
+fn a_probe_restores_the_receipt_it_replaced_or_removes_its_own() {
+    let (_root, state) = state();
+    assert_eq!(current_receipt(&state, &profile()), None);
+    // With no previous receipt, restoring removes the probe's.
+    let probed = CapacityReceipt::new(profile(), 589_824, MEASURED_AT, "probe");
+    write_receipt(&state, &probed).unwrap();
+    restore_receipt(&state, &profile(), None).unwrap();
+    assert_eq!(read_receipt(&state, &profile()), ReceiptLookup::Missing);
+    restore_receipt(&state, &profile(), None).unwrap();
+
+    // A stale previous receipt is still the one a probe replaced, and comes
+    // back exactly, as does one below the minimum that `write_receipt`
+    // refuses.
+    let stale = CapacityReceipt::new(
+        CapacityProfile {
+            weights: "fixture/qwen4@old".into(),
+            ..profile()
+        },
+        262_144,
+        MEASURED_AT,
+        "older probe",
+    );
+    write_receipt(&state, &stale).unwrap();
+    assert_eq!(current_receipt(&state, &profile()), Some(stale.clone()));
+    write_receipt(&state, &probed).unwrap();
+    restore_receipt(&state, &profile(), Some(&stale)).unwrap();
+    assert_eq!(current_receipt(&state, &profile()), Some(stale));
+    let small = CapacityReceipt::new(profile(), 4_096, MEASURED_AT, "tiny");
+    restore_receipt(&state, &profile(), Some(&small)).unwrap();
+    assert_eq!(current_receipt(&state, &profile()), Some(small));
+
+    // A receipt for another backend or model is never written in its place.
+    let other = CapacityReceipt::new(
+        CapacityProfile {
+            model: "another-model".into(),
+            ..profile()
+        },
+        262_144,
+        MEASURED_AT,
+        "other",
+    );
+    assert_eq!(
+        restore_receipt(&state, &profile(), Some(&other))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    std::fs::write(receipt_path(&state, &profile()), b"{").unwrap();
+    assert_eq!(current_receipt(&state, &profile()), None);
+}
+
+#[test]
 fn receipts_for_another_host_or_profile_are_ignored_and_name_the_field() {
     let (_root, state) = state();
     for (changed, field) in [

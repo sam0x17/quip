@@ -987,6 +987,7 @@ fn report_for(receipt: &CapacityReceipt, facts: &HostFacts) -> CapacityProbeRepo
             quantization: Some("Q3_K_M".into()),
             ple_ssd_offload: false,
             limited_by: "free VRAM reserve".into(),
+            reasons: Vec::new(),
         },
         alternatives: Vec::new(),
         quantizations: Vec::new(),
