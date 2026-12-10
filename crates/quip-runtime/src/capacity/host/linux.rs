@@ -333,9 +333,13 @@ impl CgroupLimit {
 }
 
 /// A process's cgroup v2 memory limits. Each limit is the tightest of the
-/// cgroup's and its ancestors' files, because any of them caps the process.
-/// A limit is `None` when no level has the file: the root cgroup, or a tree
-/// without the memory controller.
+/// cgroup's and its ancestors' files up to the root of the mounted tree,
+/// because any of them caps the process. Inside a container's cgroup
+/// namespace that root is the container's own cgroup: the process reads as
+/// `/` or a path below it, and the root's files hold the container's limit.
+/// Limits above a namespace's root are not visible. A limit is `None` when
+/// no level has the file: the host's root cgroup, which has no limit files,
+/// or a tree without the memory controller.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CgroupMemory {
     /// Such as `/user.slice/user-1000.slice/user@1000.service/app.slice/quip.service`.
@@ -356,6 +360,8 @@ impl CgroupMemory {
             levels.push(root.join(level));
             level = level.parent().unwrap_or(Path::new(""));
         }
+        // The root of a cgroup namespace is the container's cgroup.
+        levels.push(root.to_path_buf());
         let read =
             |directory: &Path, file: &str| std::fs::read_to_string(directory.join(file)).ok();
         let tightest = |file: &str| {

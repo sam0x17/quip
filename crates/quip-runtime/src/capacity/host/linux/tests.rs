@@ -117,6 +117,50 @@ fn cgroup_files_read_max_and_numeric_limits() {
 }
 
 #[test]
+fn a_container_limit_at_the_cgroup_namespace_root_caps_its_processes() {
+    // Docker, LXC, systemd-nspawn and Kubernetes give a container its own
+    // cgroup namespace: its processes read as `/` or below, and the
+    // container's limit is in the files at the root of the mounted tree.
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path();
+    let write = |path: &str, text: &str| {
+        let path = base.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write("proc/1/cgroup", "0::/\n");
+    write("proc/2/cgroup", "0::/inner\n");
+    write("sys/fs/cgroup/memory.max", "536870912\n");
+    write("sys/fs/cgroup/memory.high", "max\n");
+    write("sys/fs/cgroup/memory.swap.max", "0\n");
+    write("sys/fs/cgroup/memory.current", "4096\n");
+    write("sys/fs/cgroup/inner/memory.max", "max\n");
+    write("sys/fs/cgroup/inner/memory.current", "1024\n");
+    let linux = LinuxRoot::at(base);
+    assert_eq!(
+        linux.cgroup_memory(1).unwrap(),
+        CgroupMemory {
+            path: "/".into(),
+            max: Some(CgroupLimit::Bytes(536_870_912)),
+            high: Some(CgroupLimit::Unlimited),
+            swap_max: Some(CgroupLimit::Bytes(0)),
+            current_bytes: Some(4096),
+        }
+    );
+    // An inner cgroup without its own limit is still capped by the root's.
+    assert_eq!(
+        linux.cgroup_memory(2).unwrap(),
+        CgroupMemory {
+            path: "/inner".into(),
+            max: Some(CgroupLimit::Bytes(536_870_912)),
+            high: Some(CgroupLimit::Unlimited),
+            swap_max: Some(CgroupLimit::Bytes(0)),
+            current_bytes: Some(1024),
+        }
+    );
+}
+
+#[test]
 fn vmstat_reads_swap_in_and_out_pages() {
     let text = "nr_free_pages 123\npswpin 4567\npswpout 891011\npswpin_extra 1\n";
     assert_eq!(
@@ -255,6 +299,17 @@ fn this_hosts_own_files_parse() {
     linux.process_io(pid).unwrap();
     let cgroup = linux.cgroup_memory(pid).unwrap();
     assert!(cgroup.path.starts_with('/'), "{cgroup:?}");
+    // The host's root cgroup has no `memory.max`. A container's namespace
+    // root does, such as `docker run --memory 512m`, and it caps the process.
+    let container = fs::read_to_string("/sys/fs/cgroup/memory.max")
+        .ok()
+        .and_then(|text| CgroupLimit::parse(&text));
+    if let Some(CgroupLimit::Bytes(limit)) = container {
+        assert!(
+            matches!(cgroup.max, Some(CgroupLimit::Bytes(max)) if max <= limit),
+            "{cgroup:?} under a {limit}-byte container limit"
+        );
+    }
     // Kernels without pressure stall information have no file.
     if Path::new("/proc/pressure/memory").exists() {
         linux.pressure(PressureResource::Memory).unwrap();
