@@ -20,13 +20,16 @@
 //! benchmark with the router's key. Their work holds no Quip lease, so the
 //! controller compares what the router reports at each check with what it
 //! reported when the idle period began: a change in the worker's prompt or
-//! generated token totals, or a load Quip did not request, restarts the idle
-//! period instead of unloading a model in use.
+//! generated token totals, its prompt or generation seconds or its decode
+//! calls, or a load Quip did not request, restarts the idle period instead of
+//! unloading a model in use. The server prints these totals with six
+//! significant digits, so the seconds show a small request after the token
+//! totals pass a million.
 
 #[cfg(test)]
 mod tests;
 
-use super::{LlamaError, ModelState, Router, TokenCounters};
+use super::{LlamaError, ModelState, Router, WorkCounters};
 use std::{sync::Arc, time::Duration};
 use tokio::{
     sync::{Mutex, MutexGuard, OwnedRwLockReadGuard, RwLock, watch},
@@ -202,18 +205,18 @@ pub(super) enum Release {
 pub(super) struct Observation {
     /// A worker was loaded, loading or sleeping.
     running: bool,
-    /// The loaded worker's token totals, when `/metrics` reported them.
-    tokens: Option<TokenCounters>,
+    /// The loaded worker's work totals, when `/metrics` reported them.
+    work: Option<WorkCounters>,
 }
 
 impl Observation {
     /// Whether the router did work between two checks with no Quip lease in
     /// between: a worker appeared, which only a load Quip did not request can
-    /// start, or the worker's token totals changed. Unknown readings, such as
+    /// start, or the worker's work totals changed. Unknown readings, such as
     /// an unreadable `/metrics`, show nothing.
     pub fn shows_activity_since(&self, before: &Self) -> bool {
         (!before.running && self.running)
-            || matches!((before.tokens, self.tokens), (Some(before), Some(after)) if before != after)
+            || matches!((before.work, self.work), (Some(before), Some(after)) if before != after)
     }
 }
 
@@ -222,12 +225,12 @@ impl Router {
     /// when the router cannot be read.
     pub async fn observe(&self) -> Option<Observation> {
         let state = self.state().await.ok()?;
-        let tokens = if state == ModelState::Loaded && self.verify().is_ok() {
+        let work = if state == ModelState::Loaded && self.verify().is_ok() {
             self.control
                 .metrics(&self.model_id)
                 .await
                 .ok()
-                .and_then(|metrics| metrics.tokens)
+                .and_then(|metrics| metrics.work)
         } else {
             None
         };
@@ -236,7 +239,7 @@ impl Router {
                 state,
                 ModelState::Loaded | ModelState::Loading | ModelState::Sleeping
             ),
-            tokens,
+            work,
         })
     }
 

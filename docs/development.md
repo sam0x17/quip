@@ -246,7 +246,7 @@ new router is healthy. The record of full loads, `managed-llama/vram-loads.json`
 stays.
 
 The idle unload counts requests other clients send to the router directly:
-when its prompt or generated token counters change, or a load Quip did not
+when its token, time or decode counters change, or a load Quip did not
 request appears, the idle period starts again.
 
 `quip engine status` reports the inference backend, automatic loading status,

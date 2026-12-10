@@ -142,6 +142,46 @@ async fn direct_requests_that_advance_the_token_counters_keep_the_model_loaded()
     assert!(!alive(model));
 }
 
+#[test]
+fn the_fake_router_prints_counters_as_the_pinned_server_does() {
+    use crate::engine::llama::fake_router::stream_double;
+    for (value, printed) in [
+        (0.0, "0"),
+        (4_096.0, "4096"),
+        (164.598_2, "164.598"),
+        (1_234_567.0, "1.23457e+06"),
+        (1_234_569.0, "1.23457e+06"),
+        (12_000_000.0, "1.2e+07"),
+        (0.002, "0.002"),
+    ] {
+        assert_eq!(stream_double(value), printed);
+    }
+}
+
+#[tokio::test]
+async fn direct_requests_below_the_printed_token_precision_still_keep_the_model_loaded() {
+    let router = FakeRouter::start().await;
+    let activity = Activity::new();
+    let _controller = control(&activity, &router);
+    drop(infer(&activity, &router).await);
+    let model = router.model_pid().unwrap();
+    // A long benchmark session pushed the token and decode totals past the
+    // printed precision, so the dozen requests below leave their printed
+    // values unchanged. Only the seconds show each request.
+    router.with(|state| {
+        state.prompt_tokens = 123_456_000;
+        state.predicted_tokens = 12_345_600;
+        state.prompt_seconds = 164.5;
+        state.predicted_seconds = 950.0;
+        state.decodes = 125_000_000;
+    });
+    direct_requests(&router, 4).await;
+    assert_eq!(router.unload_requests(), 0);
+    assert!(alive(model));
+    router.wait_for("unloaded").await;
+    assert!(!alive(model));
+}
+
 #[tokio::test]
 async fn a_load_quip_did_not_request_restarts_the_idle_period() {
     let idle = Duration::from_millis(500);

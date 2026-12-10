@@ -942,37 +942,52 @@ struct Metrics {
     processing: u64,
     deferred: u64,
     /// `None` when the worker does not report both token counters.
-    tokens: Option<TokenCounters>,
+    work: Option<WorkCounters>,
 }
 
-/// The worker's running totals of processed prompt tokens and generated
-/// tokens. Requests sent to the router directly advance them too.
+/// The worker's running totals of its work. Requests sent to the router
+/// directly advance them too.
+///
+/// The pinned server prints each total as a `double` with six significant
+/// digits, so once a token total reaches a million a small request may leave
+/// its printed value unchanged. The time totals keep millisecond resolution
+/// until about 1,000 seconds of prompt processing or generation, and 10 ms
+/// until 10,000, so any request still advances one of them in practice.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct TokenCounters {
-    prompt: f64,
-    predicted: f64,
+struct WorkCounters {
+    prompt_tokens: f64,
+    predicted_tokens: f64,
+    /// Seconds spent on prompts and on generation, and `llama_decode()`
+    /// calls, when the worker reports them.
+    prompt_seconds: Option<f64>,
+    predicted_seconds: Option<f64>,
+    decodes: Option<f64>,
 }
 
 fn parse_metrics(bytes: &[u8]) -> Result<Metrics, LlamaError> {
     let metrics = std::str::from_utf8(bytes).map_err(|_| LlamaError::InvalidStatus)?;
     let mut processing = None;
     let mut queued = None;
-    let (mut prompt, mut predicted) = (Counter::Missing, Counter::Missing);
+    let mut counters = [Counter::Missing; 5];
     for line in metrics.lines() {
         let Some((name, value)) = line.split_once(' ') else {
             continue;
         };
+        let counter = match name {
+            "llamacpp:prompt_tokens_total" => Some(0),
+            "llamacpp:tokens_predicted_total" => Some(1),
+            "llamacpp:prompt_seconds_total" => Some(2),
+            "llamacpp:tokens_predicted_seconds_total" => Some(3),
+            "llamacpp:n_decode_total" => Some(4),
+            _ => None,
+        };
+        if let Some(counter) = counter {
+            counters[counter].read(value);
+            continue;
+        }
         let target = match name {
             "llamacpp:requests_processing" => &mut processing,
             "llamacpp:requests_deferred" => &mut queued,
-            "llamacpp:prompt_tokens_total" => {
-                prompt.read(value);
-                continue;
-            }
-            "llamacpp:tokens_predicted_total" => {
-                predicted.read(value);
-                continue;
-            }
             _ => continue,
         };
         let value: u64 = value
@@ -987,10 +1002,20 @@ fn parse_metrics(bytes: &[u8]) -> Result<Metrics, LlamaError> {
         (Some(processing), Some(deferred)) => Ok(Metrics {
             processing,
             deferred,
-            tokens: match (prompt, predicted) {
-                (Counter::Value(prompt), Counter::Value(predicted)) => {
-                    Some(TokenCounters { prompt, predicted })
-                }
+            work: match counters {
+                [
+                    Counter::Value(prompt_tokens),
+                    Counter::Value(predicted_tokens),
+                    prompt_seconds,
+                    predicted_seconds,
+                    decodes,
+                ] => Some(WorkCounters {
+                    prompt_tokens,
+                    predicted_tokens,
+                    prompt_seconds: prompt_seconds.value(),
+                    predicted_seconds: predicted_seconds.value(),
+                    decodes: decodes.value(),
+                }),
                 _ => None,
             },
         }),
@@ -1014,6 +1039,13 @@ impl Counter {
             (Self::Missing, Ok(value)) if value.is_finite() && value >= 0.0 => Self::Value(value),
             _ => Self::Invalid,
         };
+    }
+
+    fn value(self) -> Option<f64> {
+        match self {
+            Self::Value(value) => Some(value),
+            Self::Missing | Self::Invalid => None,
+        }
     }
 }
 

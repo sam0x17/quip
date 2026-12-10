@@ -119,10 +119,13 @@ pub(super) struct RouterState {
     pub processing: u64,
     pub deferred: u64,
     pub metrics: MetricsScript,
-    /// The worker's token counters. A new worker starts at zero, and each
-    /// request it answers adds to both.
+    /// The worker's work counters. A new worker starts at zero, and each
+    /// request it answers adds to all of them.
     pub prompt_tokens: u64,
     pub predicted_tokens: u64,
+    pub prompt_seconds: f64,
+    pub predicted_seconds: f64,
+    pub decodes: u64,
     pub unload_requests: usize,
     pub unload_delay: Duration,
     pub load_requests: usize,
@@ -185,6 +188,9 @@ impl Default for RouterState {
             metrics: MetricsScript::Counters,
             prompt_tokens: 0,
             predicted_tokens: 0,
+            prompt_seconds: 0.0,
+            predicted_seconds: 0.0,
+            decodes: 0,
             unload_requests: 0,
             unload_delay: Duration::ZERO,
             load_requests: 0,
@@ -451,18 +457,27 @@ impl FakeRouter {
                     state.processing, state.deferred
                 );
                 match state.metrics {
-                    MetricsScript::Counters => (
-                        "200 OK",
-                        format!(
-                            "# HELP llamacpp:prompt_tokens_total Number of prompt tokens processed.\n\
-                             # TYPE llamacpp:prompt_tokens_total counter\n\
-                             llamacpp:prompt_tokens_total {}\n\
-                             # HELP llamacpp:tokens_predicted_total Number of generation tokens processed.\n\
-                             # TYPE llamacpp:tokens_predicted_total counter\n\
-                             llamacpp:tokens_predicted_total {}\n{requests}",
-                            state.prompt_tokens, state.predicted_tokens
-                        ),
-                    ),
+                    MetricsScript::Counters => {
+                        let counters = [
+                            ("prompt_tokens_total", state.prompt_tokens as f64),
+                            ("prompt_seconds_total", state.prompt_seconds),
+                            ("tokens_predicted_total", state.predicted_tokens as f64),
+                            ("tokens_predicted_seconds_total", state.predicted_seconds),
+                            ("n_decode_total", state.decodes as f64),
+                        ];
+                        let counters: String = counters
+                            .iter()
+                            .map(|(name, value)| {
+                                format!(
+                                    "# HELP llamacpp:{name} A total.\n\
+                                     # TYPE llamacpp:{name} counter\n\
+                                     llamacpp:{name} {}\n",
+                                    stream_double(*value)
+                                )
+                            })
+                            .collect();
+                        ("200 OK", format!("{counters}{requests}"))
+                    }
                     MetricsScript::RequestsOnly => ("200 OK", requests),
                     MetricsScript::Unreadable => {
                         ("500 Internal Server Error", r#"{"error":"busy"}"#.into())
@@ -530,8 +545,13 @@ impl FakeRouter {
                 ),
                 "loading" => ("503 Service Unavailable", "{}".into()),
                 _ => {
+                    // A short request with a cached prompt: 12 new prompt
+                    // tokens in 2 ms and 3 generated tokens in 27 ms.
                     state.prompt_tokens += 12;
                     state.predicted_tokens += 3;
+                    state.prompt_seconds += 0.002;
+                    state.predicted_seconds += 0.027;
+                    state.decodes += 4;
                     ("200 OK", "{}".into())
                 }
             },
@@ -577,6 +597,8 @@ impl FakeRouter {
                         state.model = Some(model);
                         state.status = "loaded";
                         (state.prompt_tokens, state.predicted_tokens) = (0, 0);
+                        (state.prompt_seconds, state.predicted_seconds) = (0.0, 0.0);
+                        state.decodes = 0;
                     });
                     let mut data = json!({
                         "status": "loaded",
@@ -600,6 +622,34 @@ impl FakeRouter {
                 LoadScript::Stuck | LoadScript::Refuse(_) => {}
             }
         });
+    }
+}
+
+/// A `double` as a default `std::stringstream` prints it: six significant
+/// digits, in exponent notation from a million up.
+pub(super) fn stream_double(value: f64) -> String {
+    if value == 0.0 {
+        return "0".into();
+    }
+    let scientific = format!("{value:.5e}");
+    let (mantissa, exponent) = scientific.split_once('e').unwrap();
+    let exponent: i32 = exponent.parse().unwrap();
+    let trim = |number: &str| {
+        if number.contains('.') {
+            number
+                .trim_end_matches('0')
+                .trim_end_matches('.')
+                .to_owned()
+        } else {
+            number.to_owned()
+        }
+    };
+    if (-5..6).contains(&exponent) {
+        let decimals = usize::try_from(5 - exponent).unwrap_or(0);
+        trim(&format!("{value:.decimals$}"))
+    } else {
+        let sign = if exponent < 0 { '-' } else { '+' };
+        format!("{}e{sign}{:02}", trim(mantissa), exponent.abs())
     }
 }
 

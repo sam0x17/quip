@@ -276,6 +276,9 @@ fn metrics_read_the_token_counters_in_the_pinned_server_format() {
         # HELP llamacpp:tokens_predicted_total Number of generation tokens processed.\n\
         # TYPE llamacpp:tokens_predicted_total counter\n\
         llamacpp:tokens_predicted_total 4096\n\
+        llamacpp:prompt_seconds_total 164.598\n\
+        llamacpp:tokens_predicted_seconds_total 37.2364\n\
+        llamacpp:n_decode_total 4130\n\
         llamacpp:requests_processing 0\n\
         llamacpp:requests_deferred 0\n";
     assert_eq!(
@@ -283,11 +286,23 @@ fn metrics_read_the_token_counters_in_the_pinned_server_format() {
         Metrics {
             processing: 0,
             deferred: 0,
-            tokens: Some(TokenCounters {
-                prompt: 1_234_570.0,
-                predicted: 4_096.0,
+            work: Some(WorkCounters {
+                prompt_tokens: 1_234_570.0,
+                predicted_tokens: 4_096.0,
+                prompt_seconds: Some(164.598),
+                predicted_seconds: Some(37.2364),
+                decodes: Some(4_130.0),
             }),
         }
+    );
+    // A server without the time totals still reports its token totals.
+    let tokens_only = b"llamacpp:prompt_tokens_total 12\nllamacpp:tokens_predicted_total 3\n\
+        llamacpp:n_decode_total oops\nllamacpp:requests_processing 0\n\
+        llamacpp:requests_deferred 0\n";
+    let work = parse_metrics(tokens_only).unwrap().work.unwrap();
+    assert_eq!(
+        (work.prompt_tokens, work.prompt_seconds, work.decodes),
+        (12.0, None, None)
     );
     // Missing, repeated or malformed counters leave the request counts
     // usable and the token counters unknown.
@@ -302,7 +317,7 @@ fn metrics_read_the_token_counters_in_the_pinned_server_format() {
     ] {
         let metrics = parse_metrics(format!("{counters}{requests}").as_bytes()).unwrap();
         assert_eq!((metrics.processing, metrics.deferred), (1, 2), "{counters}");
-        assert_eq!(metrics.tokens, None, "{counters}");
+        assert_eq!(metrics.work, None, "{counters}");
     }
 }
 
