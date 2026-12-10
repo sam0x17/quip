@@ -1337,3 +1337,88 @@ async fn parent_wait_on_a_child_awaiting_its_read_question_is_refused_with_text(
     assert_eq!(done.result.unwrap().summary, RESULT);
     daemon.stop().await;
 }
+
+const GUIDANCE: &str = "Drop the old API and carry on.";
+
+/// A child that asked is answered informally: by guidance the user types into
+/// the child chat (sent from the parent's side as a redirect, as the TUI does),
+/// or by the parent model's update naming the question. Once the child has read
+/// the reply its wait ends, and it completes with its report.
+#[tokio::test]
+async fn child_completes_after_reading_an_informal_reply() {
+    for typed in [true, false] {
+        informal_reply(typed).await;
+    }
+}
+
+async fn informal_reply(typed: bool) {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let parent = fixture.session(&mut client).await;
+    let child = spawn_research_child(
+        &mut client,
+        parent.id,
+        "Ask whether to keep the old API, then report.",
+    )
+    .await;
+    let (mut call, _) = request(&listener).await;
+    ask_parent(&mut call, parent.id).await;
+    let (mut call, _) = request(&listener).await;
+    say(&mut call, "I will wait for the parent's answer.").await;
+
+    let (mut call, body) = request(&listener).await;
+    assert!(!from_child(&body));
+    assert_model_mail(&body, QUESTION, AgentMailOrigin::Agent);
+    let waiting = child_at(&mut client, child.id, AgentState::Waiting).await;
+    assert_eq!(waiting.reason.as_deref(), Some("awaiting answer"));
+    let question = inbox(&mut client, parent.id).await.pop().unwrap();
+    let question = question.context.unwrap().id;
+    if typed {
+        let run = active_run(&mut client, parent.id).await;
+        say(&mut call, "Let me check with the user.").await;
+        finished_run(&mut client, run.id).await;
+        control(
+            &mut client,
+            &AgentControlRequest {
+                id: CommandId::new(),
+                session_id: parent.id,
+                command: AgentUserCommand::Send(Box::new(AgentSendArgs {
+                    recipient: child.id,
+                    kind: MailKind::Redirect,
+                    body: GUIDANCE.into(),
+                    reply_to: None,
+                    attachments: Vec::new(),
+                })),
+            },
+        )
+        .await;
+    } else {
+        reply(
+            &mut call,
+            &tool(
+                "informal",
+                "agent_send",
+                json!({
+                    "recipient": child.id, "kind": "update", "reply_to": question, "body": GUIDANCE,
+                }),
+            ),
+        )
+        .await;
+        let (mut call, _) = request(&listener).await;
+        say(&mut call, "Told the child.").await;
+    }
+
+    let (mut call, body) = request(&listener).await;
+    assert!(from_child(&body), "typed {typed}");
+    let origin = if typed {
+        AgentMailOrigin::User
+    } else {
+        AgentMailOrigin::Agent
+    };
+    assert_model_mail(&body, GUIDANCE, origin);
+    say(&mut call, RESULT).await;
+    let done = child_at(&mut client, child.id, AgentState::Complete).await;
+    assert_eq!(done.result.unwrap().summary, RESULT, "typed {typed}");
+    daemon.stop().await;
+}

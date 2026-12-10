@@ -282,7 +282,7 @@ fn bad_reply(c: &Connection, mail: &AgentMail, reply_to: MailId) -> Result<Store
 }
 
 fn open_question_list(c: &Connection, asker: SessionId, owner: SessionId) -> Result<String> {
-    let open = open_questions(c, asker, Some(owner), false, 8)?;
+    let open = open_questions(c, asker, owner, 8)?;
     Ok(if open.is_empty() {
         "Open questions: none.".into()
     } else {
@@ -291,15 +291,15 @@ fn open_question_list(c: &Connection, asker: SessionId, owner: SessionId) -> Res
     })
 }
 
-/// Questions `asker` sent that have no answer and whose recipient can still
-/// answer: its chat is not deleted and it is not a finished or cancelled agent.
-/// With `agent_only`, a question the user sent while acting as `asker` is not
-/// the asker's own.
-pub(super) fn open_questions(
+/// Questions `asker` sent to `owner`, including those the user sent acting as
+/// `asker`, that have no answer and whose recipient can still answer: its chat
+/// is not deleted and it is not a finished or cancelled agent. A question stays
+/// open for an answer after the asker read a reply in another form; only the
+/// asker's implicit wait ends then.
+fn open_questions(
     c: &Connection,
     asker: SessionId,
-    owner: Option<SessionId>,
-    agent_only: bool,
+    owner: SessionId,
     limit: u32,
 ) -> Result<Vec<MailId>> {
     if !schema_available(c)? {
@@ -307,24 +307,44 @@ pub(super) fn open_questions(
     }
     page_records(
         c,
-        "SELECT json_quote(q.id) FROM mail q
-             JOIN agent_mail a ON a.id = q.id
-             JOIN sessions s ON s.id = q.recipient
-         WHERE q.sender = ?1 AND (?2 IS NULL OR q.recipient = ?2)
-           AND json_extract(q.record, '$.mail.kind') = 'question'
-           AND (?3 = 0 OR json_extract(a.record, '$.origin') = 'agent')
-           AND s.archived = 0
-           AND NOT EXISTS(SELECT 1 FROM agents r WHERE r.id = q.recipient
-                          AND r.state IN ('complete','failed','cancelled'))
-           AND NOT EXISTS(SELECT 1 FROM mail answer WHERE answer.reply_to = q.id
-                          AND json_extract(answer.record, '$.mail.kind') = 'answer')
-         ORDER BY a.first_event LIMIT ?4",
-        params![
-            asker.to_string(),
-            owner.map(|id| id.to_string()),
-            agent_only,
-            limit
-        ],
+        concat!(
+            "SELECT json_quote(q.id) FROM mail q JOIN agent_mail qa ON qa.id = q.id
+             WHERE q.sender = ?1 AND q.recipient = ?2
+               AND json_extract(q.record, '$.mail.kind') = 'question'
+               AND ",
+            answerable!(),
+            " AND ",
+            unanswered!(),
+            " ORDER BY qa.first_event LIMIT ?3"
+        ),
+        params![asker.to_string(), owner.to_string(), limit],
+    )
+}
+
+/// The questions `asker`'s own turns sent and still wait for, oldest first.
+const AWAITED_QUESTIONS: &str = concat!(
+    "SELECT json_quote(q.id) FROM mail q JOIN agent_mail qa ON qa.id = q.id
+     WHERE q.sender = ?1 AND ",
+    awaited!(),
+    " ORDER BY qa.first_event LIMIT ?2"
+);
+
+pub(super) fn awaited_questions(
+    c: &Connection,
+    asker: SessionId,
+    limit: u32,
+) -> Result<Vec<MailId>> {
+    if !schema_available(c)? {
+        return Ok(Vec::new());
+    }
+    page_records(c, AWAITED_QUESTIONS, params![asker.to_string(), limit])
+}
+
+/// The JSON arguments of the `agent_send` call that answers `question` from
+/// `asker`, for texts that tell a model exactly how to reply.
+pub(super) fn answer_call(asker: SessionId, question: MailId) -> String {
+    format!(
+        r#"{{"recipient": "{asker}", "kind": "answer", "reply_to": "{question}", "body": "..."}}"#
     )
 }
 

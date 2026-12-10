@@ -183,22 +183,7 @@ fn admit_wait(
     }
     let question = c
         .query_row(
-            "SELECT q.id FROM mail q
-                 JOIN agent_mail a ON a.id = q.id
-                 JOIN mailbox_cursors b ON b.session_id = q.recipient
-             WHERE q.recipient = ?1 AND q.sender = ?2
-               AND json_extract(q.record, '$.mail.kind') = 'question'
-               AND json_extract(a.record, '$.origin') = 'agent'
-               AND q.sequence <= b.consumed
-               AND NOT EXISTS(SELECT 1 FROM mail reply WHERE reply.reply_to = q.id
-                              AND json_extract(reply.record, '$.mail.kind') = 'answer')
-               AND (EXISTS(SELECT 1 FROM agent_waits w WHERE w.session_id = q.sender
-                           AND w.retired = 0 AND json_extract(w.wait, '$.kind') = 'answer'
-                           AND json_extract(w.wait, '$.correlation_id') = q.id)
-                    OR EXISTS(SELECT 1 FROM agents x WHERE x.id = q.sender
-                              AND x.state = 'waiting'
-                              AND json_extract(x.record, '$.reason') = 'awaiting answer'))
-             ORDER BY q.sequence LIMIT 1",
+            ADMIT_CHILD_WAIT,
             params![owner.to_string(), target.to_string()],
             |row| row.get::<_, String>(0),
         )
@@ -206,15 +191,39 @@ fn admit_wait(
     let Some(question) = question else {
         return Ok(());
     };
+    let question: MailId = question
+        .parse()
+        .map_err(|_| StoreError::Corrupt("invalid question mail ID".into()))?;
     let name = session_label(c, target)?;
     Err(StoreError::Conflict(format!(
         "Not waiting: answer question {} from {name} first. {name} is waiting for your answer, so waiting for it to finish would never end. Reply with agent_send {}.",
-        short_id(&question),
-        format_args!(
-            r#"{{"recipient": "{target}", "kind": "answer", "reply_to": "{question}", "body": "..."}}"#
-        )
+        short_id(question),
+        mail::answer_call(target, question)
     )))
 }
+
+/// A question from the child (?2) that the waiting parent (?1) has read and
+/// not answered, while the child waits for it explicitly or implicitly.
+const ADMIT_CHILD_WAIT: &str = concat!(
+    "SELECT q.id FROM mail q
+         JOIN agent_mail qa ON qa.id = q.id
+         JOIN mailbox_cursors b ON b.session_id = q.recipient
+     WHERE q.recipient = ?1 AND q.sender = ?2 AND q.sequence <= b.consumed
+       AND ",
+    agent_question!(),
+    " AND ",
+    unanswered!(),
+    " AND (EXISTS(SELECT 1 FROM agent_waits w WHERE w.session_id = q.sender
+                  AND w.retired = 0 AND json_extract(w.wait, '$.kind') = 'answer'
+                  AND json_extract(w.wait, '$.correlation_id') = q.id)
+            OR (EXISTS(SELECT 1 FROM agents x WHERE x.id = q.sender
+                       AND x.state = 'waiting'
+                       AND json_extract(x.record, '$.reason') = 'awaiting answer')
+                AND ",
+    unreplied!(),
+    "))
+     ORDER BY q.sequence LIMIT 1"
+);
 
 pub(crate) fn condition(c: &Connection, id: SessionId) -> Result<Option<AgentWait>> {
     Ok(stored(c, id)?.map(|wait| wait.condition))
@@ -315,15 +324,22 @@ pub(super) fn resolved(c: &Connection, wait: &StoredWait) -> Result<bool> {
     }
 }
 
+/// The first unread message that wakes the session: a question, answer,
+/// redirect or result, or any reply to a question it still waits on.
 pub(super) fn wake_mail(c: &Connection, id: SessionId) -> Result<Option<MailSequence>> {
-    Ok(c.query_row(
-        "SELECT m.sequence FROM mail m JOIN mailbox_cursors b ON b.session_id = m.recipient
-            JOIN agent_mail a ON a.id = m.id
-         WHERE m.recipient = ?1 AND m.sequence > b.consumed
-           AND json_extract(m.record, '$.mail.kind') IN ('question','answer','redirect','result')
-         ORDER BY m.sequence LIMIT 1",
-        [id.to_string()],
-        |row| read_u64(row, 0),
+    Ok(
+        c.query_row(WAKE_MAIL, [id.to_string()], |row| read_u64(row, 0))
+            .optional()?,
     )
-    .optional()?)
 }
+
+const WAKE_MAIL: &str = concat!(
+    "SELECT m.sequence FROM mail m JOIN mailbox_cursors b ON b.session_id = m.recipient
+        JOIN agent_mail a ON a.id = m.id
+     WHERE m.recipient = ?1 AND m.sequence > b.consumed
+       AND (json_extract(m.record, '$.mail.kind') IN ('question','answer','redirect','result')
+            OR ",
+    replies_to_awaited!(),
+    ")
+     ORDER BY m.sequence LIMIT 1"
+);

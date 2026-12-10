@@ -227,8 +227,9 @@ impl Supervisor {
                             None,
                         ),
                         // A child that ends its turn with an unanswered question
-                        // waits for the answer, which wakes it as mail.
-                        RunState::Completed if store.agent_has_open_question(child.id)? => {
+                        // waits until the answer, or another reply it reads.
+                        // Either arrives as mail that wakes it.
+                        RunState::Completed if store.agent_awaits_answer(child.id)? => {
                             (AgentState::Waiting, Some("awaiting answer".into()), None)
                         }
                         RunState::Completed => match child_result(store, &run)? {
@@ -299,7 +300,7 @@ impl Supervisor {
                     || store.agent_wait(run.session_id)?.is_some()
                     || store.agent_wake_pending(run.session_id)?
                     || store.has_pending_agent_children(child.id)?
-                    || store.agent_has_open_question(child.id)?
+                    || store.agent_awaits_answer(child.id)?
                 {
                     return Ok(None);
                 }

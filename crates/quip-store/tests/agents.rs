@@ -1832,7 +1832,7 @@ fn answer_wakes_an_idle_asker() {
             )
             .unwrap(),
     );
-    assert!(fixture.store.agent_has_open_question(child.id).unwrap());
+    assert!(fixture.store.agent_awaits_answer(child.id).unwrap());
     await_answer(&mut fixture, child.id, &run);
     // Waiting for an answer that has not come is not a reason to run.
     assert!(!candidates(&fixture).contains(&child.id));
@@ -1858,7 +1858,7 @@ fn answer_wakes_an_idle_asker() {
             )
             .unwrap(),
     );
-    assert!(!fixture.store.agent_has_open_question(child.id).unwrap());
+    assert!(!fixture.store.agent_awaits_answer(child.id).unwrap());
     assert!(candidates(&fixture).contains(&child.id));
     let woken = fixture
         .store
@@ -2038,7 +2038,7 @@ fn cancelled_recipient_ends_an_implicit_answer_wait() {
             &change(&grandchild, AgentState::Cancelled),
         )
         .unwrap();
-    assert!(!fixture.store.agent_has_open_question(child.id).unwrap());
+    assert!(!fixture.store.agent_awaits_answer(child.id).unwrap());
     assert!(candidates(&fixture).contains(&child.id));
     let ended = fixture
         .store
@@ -2051,4 +2051,286 @@ fn cancelled_recipient_ends_an_implicit_answer_wait() {
             questions: vec![question.context.id]
         }
     );
+}
+
+/// Read `session`'s unread mail through `through` in a turn of `lease`.
+fn consume(
+    fixture: &mut Fixture,
+    session: SessionId,
+    branch: BranchId,
+    lease: RunLease,
+    through: MailSequence,
+) {
+    let expected_consumed = fixture.store.mailbox_cursor(session).unwrap().consumed;
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::MarkMailDelivered {
+                session_id: session,
+                through,
+            }),
+            11,
+        )
+        .unwrap();
+    let revision = fixture.store.get_branch(branch).unwrap().context_revision;
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::AppendNode {
+                session_id: session,
+                branch_id: branch,
+                expected_revision: revision,
+                id: NodeId::new(),
+                payload: NodePayload::Message(Message::text(Role::Assistant, "I read the mail.")),
+                lease: Some(lease),
+                consume_mail: Some(MailConsumption {
+                    expected_consumed,
+                    through,
+                }),
+            }),
+            11,
+        )
+        .unwrap();
+}
+
+/// A child asks the root and settles waiting for the answer.
+fn child_awaiting_answer(fixture: &mut Fixture) -> (AgentRecord, AgentMailEnvelope) {
+    let root = fixture.root;
+    let child = fixture.spawn(root);
+    let run = fixture
+        .store
+        .claim_agent_turn(child.id, "fixture-qwen", 5)
+        .unwrap()
+        .unwrap()
+        .run;
+    let question = accepted(
+        fixture
+            .operation(
+                AgentActor::Session {
+                    id: child.id,
+                    lease: run.lease(),
+                },
+                &send(
+                    child.id,
+                    root,
+                    MailKind::Question,
+                    None,
+                    "Keep the old API?",
+                ),
+            )
+            .unwrap(),
+    );
+    await_answer(fixture, child.id, &run);
+    (child, question)
+}
+
+#[test]
+fn a_read_reply_in_any_form_ends_the_implicit_answer_wait() {
+    use quip_store::AgentTurnTrigger;
+    // Guidance typed into the child chat arrives as a redirect; a parent model
+    // may also reply informally with an update, with or without reply_to.
+    for (kind, reply_to) in [
+        (MailKind::Redirect, false),
+        (MailKind::Update, true),
+        (MailKind::Update, false),
+    ] {
+        let mut fixture = Fixture::new();
+        let root = fixture.root;
+        let (child, question) = child_awaiting_answer(&mut fixture);
+        let reply = accepted(
+            fixture
+                .operation(
+                    AgentActor::User,
+                    &send(
+                        root,
+                        child.id,
+                        kind,
+                        reply_to.then_some(question.context.id),
+                        "Drop the old API and carry on.",
+                    ),
+                )
+                .unwrap(),
+        );
+        // The reply wakes the asker, but its wait ends only once it reads it.
+        assert!(candidates(&fixture).contains(&child.id), "{kind:?}");
+        assert!(fixture.store.agent_awaits_answer(child.id).unwrap());
+        let woken = fixture
+            .store
+            .claim_agent_turn(child.id, "fixture-qwen", 6)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            woken.trigger,
+            AgentTurnTrigger::Mailbox {
+                sequence: reply.item.sequence
+            },
+            "{kind:?}"
+        );
+        consume(
+            &mut fixture,
+            child.id,
+            child.branch_id,
+            woken.run.lease(),
+            reply.item.sequence,
+        );
+        assert!(
+            !fixture.store.agent_awaits_answer(child.id).unwrap(),
+            "{kind:?}"
+        );
+        // The question can still be answered formally.
+        fixture
+            .operation(
+                AgentActor::User,
+                &send(
+                    root,
+                    child.id,
+                    MailKind::Answer,
+                    Some(question.context.id),
+                    "Drop it.",
+                ),
+            )
+            .unwrap();
+    }
+}
+
+#[test]
+fn a_counter_question_or_earlier_mail_does_not_end_the_implicit_answer_wait() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let child = fixture.spawn(root);
+    // An update the parent sent before the question is not a reply to it.
+    let earlier = accepted(
+        fixture
+            .operation(
+                AgentActor::User,
+                &send(root, child.id, MailKind::Update, None, "Context first."),
+            )
+            .unwrap(),
+    );
+    let run = fixture
+        .store
+        .claim_agent_turn(child.id, "fixture-qwen", 5)
+        .unwrap()
+        .unwrap()
+        .run;
+    let question = accepted(
+        fixture
+            .operation(
+                AgentActor::Session {
+                    id: child.id,
+                    lease: run.lease(),
+                },
+                &send(
+                    child.id,
+                    root,
+                    MailKind::Question,
+                    None,
+                    "Keep the old API?",
+                ),
+            )
+            .unwrap(),
+    );
+    consume(
+        &mut fixture,
+        child.id,
+        child.branch_id,
+        run.lease(),
+        earlier.item.sequence,
+    );
+    assert!(fixture.store.agent_awaits_answer(child.id).unwrap());
+    await_answer(&mut fixture, child.id, &run);
+
+    // A clarifying question from the parent asks; it does not answer.
+    let counter = accepted(
+        fixture
+            .operation(
+                AgentActor::User,
+                &send(
+                    root,
+                    child.id,
+                    MailKind::Question,
+                    Some(question.context.id),
+                    "Who still calls it?",
+                ),
+            )
+            .unwrap(),
+    );
+    let woken = fixture
+        .store
+        .claim_agent_turn(child.id, "fixture-qwen", 6)
+        .unwrap()
+        .unwrap();
+    consume(
+        &mut fixture,
+        child.id,
+        child.branch_id,
+        woken.run.lease(),
+        counter.item.sequence,
+    );
+    assert!(fixture.store.agent_awaits_answer(child.id).unwrap());
+}
+
+#[test]
+fn a_reply_to_an_idle_roots_question_wakes_it() {
+    use quip_store::AgentTurnTrigger;
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let child = fixture.spawn(root);
+    let root_lease = fixture.run(root, fixture.branch);
+    accepted(
+        fixture
+            .operation(
+                AgentActor::Session {
+                    id: root,
+                    lease: root_lease,
+                },
+                &send(root, child.id, MailKind::Question, None, "How far along?"),
+            )
+            .unwrap(),
+    );
+    run_state(&mut fixture, root_lease, RunState::Completed);
+    let child_run = fixture
+        .store
+        .claim_agent_turn(child.id, "fixture-qwen", 6)
+        .unwrap()
+        .unwrap()
+        .run;
+    // Unrelated updates do not wake a root before B3, but a reply does.
+    let progress = accepted(
+        fixture
+            .operation(
+                AgentActor::Session {
+                    id: child.id,
+                    lease: child_run.lease(),
+                },
+                &send(child.id, root, MailKind::Update, None, "Halfway done."),
+            )
+            .unwrap(),
+    );
+    assert!(candidates(&fixture).contains(&root));
+    let woken = fixture
+        .store
+        .claim_agent_turn(root, "fixture-qwen", 7)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        woken.trigger,
+        AgentTurnTrigger::Mailbox {
+            sequence: progress.item.sequence
+        }
+    );
+    consume_question(&mut fixture, woken.run.lease(), progress.item.sequence);
+    run_state(&mut fixture, woken.run.lease(), RunState::Completed);
+    fixture.store.settle_agent_turn(woken.run.id).unwrap();
+    // Further updates are ordinary mail again.
+    fixture
+        .operation(
+            AgentActor::Session {
+                id: child.id,
+                lease: child_run.lease(),
+            },
+            &send(child.id, root, MailKind::Update, None, "Nearly done."),
+        )
+        .unwrap();
+    assert!(!candidates(&fixture).contains(&root));
 }

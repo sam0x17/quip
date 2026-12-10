@@ -1,5 +1,80 @@
 //! Durable delegated session identities, policy snapshots, and lifecycle.
 
+// SQL conditions on a question `q` (a `mail` row) and its context row `qa`
+// (`agent_mail`). They are macros so that queries stay compile-time literals.
+
+/// `q` is a question that its sender's own turn asked.
+macro_rules! agent_question {
+    () => {
+        "json_extract(q.record, '$.mail.kind') = 'question'
+         AND json_extract(qa.record, '$.origin') = 'agent'"
+    };
+}
+
+/// No answer names `q`.
+macro_rules! unanswered {
+    () => {
+        "NOT EXISTS(SELECT 1 FROM mail qanswer WHERE qanswer.reply_to = q.id
+                    AND json_extract(qanswer.record, '$.mail.kind') = 'answer')"
+    };
+}
+
+/// The asker has read no later message from the question's recipient other
+/// than another question. A reply in any other form, such as guidance typed
+/// into the asker's chat or an update, has been seen by the asker.
+macro_rules! unreplied {
+    () => {
+        "NOT EXISTS(SELECT 1 FROM mail qreply
+                        JOIN agent_mail qreplya ON qreplya.id = qreply.id
+                        JOIN mailbox_cursors qread ON qread.session_id = qreply.recipient
+                    WHERE qreply.sender = q.recipient AND qreply.recipient = q.sender
+                      AND qreply.sequence <= qread.consumed
+                      AND qreplya.first_event > qa.first_event
+                      AND json_extract(qreply.record, '$.mail.kind') != 'question')"
+    };
+}
+
+/// The question's recipient can still answer: its chat is not deleted and it
+/// is not a finished or cancelled agent.
+macro_rules! answerable {
+    () => {
+        "NOT EXISTS(SELECT 1 FROM sessions qs WHERE qs.id = q.recipient AND qs.archived = 1)
+         AND NOT EXISTS(SELECT 1 FROM agents qr WHERE qr.id = q.recipient
+                        AND qr.state IN ('complete','failed','cancelled'))"
+    };
+}
+
+/// The asking agent still waits for an answer to `q`. The wait ends with an
+/// answer, with a reply in another form that the asker has read, or when the
+/// recipient can no longer answer. `agent_wait {kind: answer}` stays strict.
+macro_rules! awaited {
+    () => {
+        concat!(
+            agent_question!(),
+            " AND ",
+            answerable!(),
+            " AND ",
+            unanswered!(),
+            " AND ",
+            unreplied!()
+        )
+    };
+}
+
+/// Unread mail `m` (with context `a`) comes from the recipient of a question
+/// its recipient still waits on, so it is a reply that wakes the asker.
+macro_rules! replies_to_awaited {
+    () => {
+        concat!(
+            "EXISTS(SELECT 1 FROM mail q JOIN agent_mail qa ON qa.id = q.id
+                    WHERE q.sender = m.recipient AND q.recipient = m.sender
+                      AND qa.first_event < a.first_event AND ",
+            awaited!(),
+            ")"
+        )
+    };
+}
+
 mod mail;
 pub(super) mod recovery;
 pub(super) mod turns;

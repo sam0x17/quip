@@ -42,10 +42,12 @@ impl Store {
             || waits::wake_mail(&self.connection, session_id)?.is_some())
     }
 
-    /// Whether the agent sent a question that is unanswered and that its
-    /// recipient can still answer. Such an agent waits instead of finishing.
-    pub fn agent_has_open_question(&self, session_id: SessionId) -> Result<bool> {
-        Ok(!mail::open_questions(&self.connection, session_id, None, true, 1)?.is_empty())
+    /// Whether the agent still waits for an answer to a question it sent: the
+    /// question is unanswered, its recipient can still answer, and the agent
+    /// has not read a reply in another form. Such an agent waits instead of
+    /// finishing.
+    pub fn agent_awaits_answer(&self, session_id: SessionId) -> Result<bool> {
+        Ok(!mail::awaited_questions(&self.connection, session_id, 1)?.is_empty())
     }
 
     /// Return a bounded page of potential candidates. Claiming rechecks the
@@ -57,54 +59,7 @@ impl Store {
         }
         page_records(
             &self.connection,
-            "WITH candidates(id) AS (
-                 SELECT id FROM agents WHERE state = 'pending'
-                 UNION
-                 SELECT a.id FROM agents a WHERE a.state = 'waiting'
-                       AND json_extract(a.record, '$.reason') = 'awaiting delegated work'
-                       AND NOT EXISTS(SELECT 1 FROM agents child WHERE child.parent_id = a.id
-                                      AND child.state NOT IN ('complete','failed','cancelled'))
-                 UNION
-                 SELECT g.session_id FROM goal_heads g JOIN agents a ON a.parent_goal = g.id
-                     WHERE g.slot = 'active' AND g.status = 'waiting'
-                       AND a.state IN ('complete','failed','cancelled')
-                 UNION
-                 SELECT a.session_id FROM agent_turns a JOIN runs r ON r.id = a.run_id
-                     WHERE a.settled = 0 AND r.state = 'interrupted'
-                 UNION
-                 SELECT w.session_id FROM agent_waits w JOIN agents a ON a.id = w.dependency_id
-                     WHERE w.retired = 0 AND a.state IN ('complete','failed','cancelled')
-                 UNION
-                 SELECT w.session_id FROM agent_waits w
-                     JOIN agent_mail a ON a.correlation_id = json_extract(w.wait, '$.correlation_id')
-                     JOIN mail m ON m.id = a.id
-                     WHERE w.retired = 0 AND json_extract(w.wait, '$.kind') = 'answer'
-                       AND m.reply_to = a.correlation_id
-                       AND json_extract(m.record, '$.mail.kind') = 'answer'
-                 UNION
-                 SELECT m.recipient FROM mail m
-                     JOIN agent_mail a ON a.id = m.id
-                     JOIN mailbox_cursors c ON c.session_id = m.recipient
-                     WHERE m.sequence > c.consumed
-                       AND json_extract(m.record, '$.mail.kind') IN ('question','answer','redirect','result')
-                 UNION
-                 SELECT a.id FROM agents a WHERE a.state = 'waiting'
-                       AND json_extract(a.record, '$.reason') = 'awaiting answer'
-                       AND NOT EXISTS(SELECT 1 FROM mail q JOIN agent_mail qa ON qa.id = q.id
-                                          JOIN sessions s ON s.id = q.recipient
-                                      WHERE q.sender = a.id
-                                        AND json_extract(q.record, '$.mail.kind') = 'question'
-                                        AND json_extract(qa.record, '$.origin') = 'agent'
-                                        AND s.archived = 0
-                                        AND NOT EXISTS(SELECT 1 FROM agents r WHERE r.id = q.recipient
-                                                       AND r.state IN ('complete','failed','cancelled'))
-                                        AND NOT EXISTS(SELECT 1 FROM mail reply WHERE reply.reply_to = q.id
-                                                       AND json_extract(reply.record, '$.mail.kind') = 'answer'))
-             )
-             SELECT json_quote(id) FROM candidates
-             WHERE id > ?1
-               AND NOT EXISTS(SELECT 1 FROM sessions s WHERE s.id = candidates.id AND s.archived = 1)
-             ORDER BY id LIMIT ?2",
+            CANDIDATES,
             params![after.map(|id| id.to_string()).unwrap_or_default(), limit],
         )
     }
@@ -172,6 +127,69 @@ impl Store {
         Ok(())
     }
 }
+
+const CANDIDATES: &str = concat!(
+    "WITH candidates(id) AS (
+         SELECT id FROM agents WHERE state = 'pending'
+         UNION
+         SELECT a.id FROM agents a WHERE a.state = 'waiting'
+               AND json_extract(a.record, '$.reason') = 'awaiting delegated work'
+               AND NOT EXISTS(SELECT 1 FROM agents child WHERE child.parent_id = a.id
+                              AND child.state NOT IN ('complete','failed','cancelled'))
+         UNION
+         SELECT g.session_id FROM goal_heads g JOIN agents a ON a.parent_goal = g.id
+             WHERE g.slot = 'active' AND g.status = 'waiting'
+               AND a.state IN ('complete','failed','cancelled')
+         UNION
+         SELECT a.session_id FROM agent_turns a JOIN runs r ON r.id = a.run_id
+             WHERE a.settled = 0 AND r.state = 'interrupted'
+         UNION
+         SELECT w.session_id FROM agent_waits w JOIN agents a ON a.id = w.dependency_id
+             WHERE w.retired = 0 AND a.state IN ('complete','failed','cancelled')
+         UNION
+         SELECT w.session_id FROM agent_waits w
+             JOIN agent_mail a ON a.correlation_id = json_extract(w.wait, '$.correlation_id')
+             JOIN mail m ON m.id = a.id
+             WHERE w.retired = 0 AND json_extract(w.wait, '$.kind') = 'answer'
+               AND m.reply_to = a.correlation_id
+               AND json_extract(m.record, '$.mail.kind') = 'answer'
+         UNION
+         SELECT m.recipient FROM mail m
+             JOIN agent_mail a ON a.id = m.id
+             JOIN mailbox_cursors c ON c.session_id = m.recipient
+             WHERE m.sequence > c.consumed
+               AND (json_extract(m.record, '$.mail.kind') IN ('question','answer','redirect','result')
+                    OR ",
+    replies_to_awaited!(),
+    ")
+         UNION
+         SELECT a.id FROM agents a WHERE a.state = 'waiting'
+               AND json_extract(a.record, '$.reason') = 'awaiting answer'
+               AND NOT EXISTS(SELECT 1 FROM mail q JOIN agent_mail qa ON qa.id = q.id
+                              WHERE q.sender = a.id AND ",
+    awaited!(),
+    ")
+     )
+     SELECT json_quote(id) FROM candidates
+     WHERE id > ?1
+       AND NOT EXISTS(SELECT 1 FROM sessions s WHERE s.id = candidates.id AND s.archived = 1)
+     ORDER BY id LIMIT ?2"
+);
+
+/// The agent's unanswered questions whose recipients were cancelled, finished
+/// or deleted, newest first. Questions it has read a reply to are not lost.
+const ENDED_QUESTIONS: &str = concat!(
+    "SELECT json_quote(q.id) FROM mail q JOIN agent_mail qa ON qa.id = q.id
+     WHERE q.sender = ?1 AND ",
+    agent_question!(),
+    " AND ",
+    unanswered!(),
+    " AND ",
+    unreplied!(),
+    " AND NOT (",
+    answerable!(),
+    ") ORDER BY qa.first_event DESC LIMIT 8"
+);
 
 /// A run cancelled by chat deletion needs no controller settlement.
 pub(crate) fn settle_cancelled(c: &Connection, id: RunId) -> Result<()> {
@@ -279,32 +297,27 @@ fn claim(
             take_agent_wake(c, id)?.unwrap_or(AgentTurnTrigger::Initial)
         }
         None => {
-            let wake = take_agent_wake(c, id)?;
             let waiting_for = |reason: &str| {
                 agent.as_ref().is_some_and(|agent| {
                     agent.state == AgentState::Waiting && agent.reason.as_deref() == Some(reason)
                 })
             };
-            let implicit_child_completion =
-                waiting_for("awaiting delegated work") && !has_pending_children(c, id)?;
-            // Every answer wakes its asker as mail, so an implicit answer wait
-            // ends here only when no open question remains to be answered.
-            let answer_wait_ended = waiting_for("awaiting answer")
-                && mail::open_questions(c, id, None, true, 1)?.is_empty();
-            let Some(trigger) = wake
-                .or(implicit_child_completion.then_some(AgentTurnTrigger::ChildrenSettled))
-                .map(Ok)
-                .or_else(|| {
-                    answer_wait_ended.then(|| {
-                        ended_questions(c, id)
-                            .map(|questions| AgentTurnTrigger::AnswerWaitEnded { questions })
-                    })
-                })
-                .transpose()?
-            else {
+            if let Some(wake) = take_agent_wake(c, id)? {
+                wake
+            } else if waiting_for("awaiting delegated work") && !has_pending_children(c, id)? {
+                AgentTurnTrigger::ChildrenSettled
+            } else if waiting_for("awaiting answer")
+                && mail::awaited_questions(c, id, 1)?.is_empty()
+            {
+                // Every answer and reply wakes its asker as mail, so an
+                // implicit answer wait ends here only when no awaited question
+                // can still be answered.
+                AgentTurnTrigger::AnswerWaitEnded {
+                    questions: ended_questions(c, id)?,
+                }
+            } else {
                 return Ok(None);
-            };
-            trigger
+            }
         }
     };
     if let Some(child) = &mut agent
@@ -345,24 +358,8 @@ fn claim(
     }))
 }
 
-/// The agent's unanswered questions whose recipients were cancelled, finished
-/// or deleted, newest first.
 fn ended_questions(c: &Connection, asker: SessionId) -> Result<Vec<MailId>> {
-    page_records(
-        c,
-        "SELECT json_quote(q.id) FROM mail q
-             JOIN agent_mail a ON a.id = q.id
-             JOIN sessions s ON s.id = q.recipient
-         WHERE q.sender = ?1
-           AND json_extract(q.record, '$.mail.kind') = 'question'
-           AND json_extract(a.record, '$.origin') = 'agent'
-           AND (s.archived = 1 OR EXISTS(SELECT 1 FROM agents r WHERE r.id = q.recipient
-                                         AND r.state IN ('complete','failed','cancelled')))
-           AND NOT EXISTS(SELECT 1 FROM mail reply WHERE reply.reply_to = q.id
-                          AND json_extract(reply.record, '$.mail.kind') = 'answer')
-         ORDER BY a.first_event DESC LIMIT 8",
-        [asker.to_string()],
-    )
+    page_records(c, ENDED_QUESTIONS, [asker.to_string()])
 }
 
 fn parse_run_id(raw: &str) -> Result<RunId> {
