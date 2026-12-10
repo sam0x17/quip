@@ -407,3 +407,6 @@ fn serialized_size(value: &impl Serialize, limit: usize) -> Option<usize> {
     serde_json::to_writer(&mut budget, value).ok()?;
     Some(limit - budget.0)
 }
+
+#[cfg(test)]
+mod tests;

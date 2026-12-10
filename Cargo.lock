@@ -2093,7 +2093,6 @@ dependencies = [
  "globset",
  "ignore",
  "libproc",
- "quip-test-support",
  "quip-types",
  "regex",
  "reqwest 0.13.5",

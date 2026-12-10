@@ -666,3 +666,6 @@ fn remote_message(name: &str, message: &str) -> String {
         message.to_owned()
     }
 }
+
+#[cfg(test)]
+mod tests;

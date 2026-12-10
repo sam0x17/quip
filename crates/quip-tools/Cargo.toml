@@ -11,17 +11,7 @@ documentation = "https://docs.rs/quip-tools"
 keywords = ["agent", "llm", "tools", "mcp", "quip"]
 categories = ["development-tools", "artificial-intelligence"]
 readme = "README.md"
-include = [
-    "src/**",
-    "tests/**",
-    # Tests that use the workspace's test harness need the workspace; they run
-    # in CI, not from the package.
-    "!tests/extension_host.rs",
-    "!tests/mcp_host.rs",
-    "Cargo.toml",
-    "README.md",
-    "LICENSE",
-]
+include = ["src/**", "tests/**", "Cargo.toml", "README.md", "LICENSE"]
 
 [lints]
 workspace = true
@@ -64,8 +54,6 @@ libproc = { version = "0.15.0", optional = true }
 sysctl = { version = "0.7.1", optional = true }
 
 [dev-dependencies]
-# The shared MCP and extension fakes, for tests the package leaves out.
-quip-test-support = { path = "../quip-test-support" }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["process"] }
 sha2.workspace = true
