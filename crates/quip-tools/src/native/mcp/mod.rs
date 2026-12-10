@@ -3,7 +3,10 @@
 mod connection;
 mod output;
 
-use super::{Cancellation, ToolContext};
+use super::{
+    Cancellation, ToolContext,
+    launch_check::{FileIdentity, LaunchCheckError},
+};
 use crate::{ToolError, ToolResult};
 use connection::{Connection, ServerTarget, map_service_error};
 use quip_types::ToolDefinition;
@@ -38,6 +41,10 @@ pub enum McpEndpoint {
         args: Vec<OsString>,
         cwd: PathBuf,
         environment: Vec<(OsString, OsString)>,
+        /// Files checked with [`launch_check::verify`](super::launch_check::verify)
+        /// before each spawn: empty, or the executable's identity followed by
+        /// those of files the arguments name. A mismatch refuses the spawn.
+        verify: Vec<FileIdentity>,
     },
     Http {
         url: String,
@@ -67,6 +74,8 @@ pub enum McpError {
     Http(u16),
     #[error("MCP stdio process could not start ({0})")]
     Spawn(io::ErrorKind),
+    #[error("MCP stdio process was not started: {0}")]
+    LaunchCheck(#[from] LaunchCheckError),
     #[error("MCP session expired")]
     Expired,
     #[error("MCP connection ended")]

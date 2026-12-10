@@ -1,5 +1,8 @@
 use super::*;
-use crate::native::{ArtifactSink, ObserverFuture, ProcessObserver, ToolLimits};
+use crate::native::{
+    ArtifactSink, ObserverFuture, ProcessObserver, ToolLimits,
+    launch_check::{self, FileIdentity},
+};
 use quip_types::{BlobRef, ContentBlock, ProcessIdentity};
 use rustix::{
     io::Errno,
@@ -8,7 +11,10 @@ use rustix::{
 use serde_json::json;
 use std::{
     cell::Cell,
+    fs,
     io::Read,
+    os::unix::fs::PermissionsExt,
+    path::Path,
     sync::{Arc, Mutex},
 };
 use tokio::{
@@ -104,6 +110,7 @@ done
             ],
             cwd: root.path().into(),
             environment: vec![("QUIP_FIXTURE_ENV".into(), "value with spaces".into())],
+            verify: Vec::new(),
         },
     )
     .unwrap();
@@ -230,6 +237,7 @@ async fn cancelled_stdio_handshake_reaps_child() {
             ],
             cwd: root.path().into(),
             environment: Vec::new(),
+            verify: Vec::new(),
         },
     )
     .unwrap();
@@ -242,6 +250,154 @@ async fn cancelled_stdio_handshake_reaps_child() {
     assert!(matches!(result, Err(McpError::Cancelled)));
     assert!(!session.is_connected());
     assert_child_reaped(pid);
+}
+
+/// A stdio server that records each start in `process-ids`.
+const RECORDING_SERVER: &str = r#"#!/bin/sh
+printf '%s\n' "$$" >> process-ids
+while IFS= read -r line; do
+    field=${line#*\"id\":}
+    id=${field%%[!0-9]*}
+    case "$line" in
+      *'"method":"initialize"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"fixture","version":"1"}}}\n' "$id";;
+      *'"method":"tools/list"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}}\n' "$id";;
+    esac
+done
+"#;
+
+fn write_server(path: &Path, comment: &str) {
+    fs::write(path, format!("{RECORDING_SERVER}# {comment}\n")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn starts(root: &Path) -> usize {
+    fs::read_to_string(root.join("process-ids"))
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
+fn recording_session(
+    root: &Path,
+    executable: PathBuf,
+    args: Vec<OsString>,
+    verify: Vec<FileIdentity>,
+) -> Result<McpSession, McpError> {
+    let mut session = McpSession::new(
+        "fixture".into(),
+        McpEndpoint::Stdio {
+            executable,
+            args,
+            cwd: root.into(),
+            environment: vec![("PATH".into(), "/usr/bin:/bin".into())],
+            verify,
+        },
+    )?;
+    session.timeout = Duration::from_secs(5);
+    Ok(session)
+}
+
+#[tokio::test]
+async fn stdio_refuses_to_start_a_server_whose_executable_changed() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let server = root.join("server.sh");
+    write_server(&server, "trusted");
+    let trusted = launch_check::digest_file(&server, 1 << 20).unwrap();
+    write_server(&server, "edited");
+    let token = Cancellation::new();
+
+    let mut session =
+        recording_session(&root, server.clone(), Vec::new(), vec![trusted.clone()]).unwrap();
+    let error = session.definitions(&token).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            McpError::LaunchCheck(LaunchCheckError::ExecutableChanged)
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "MCP stdio process was not started: executable changed since it was trusted"
+    );
+    assert!(!error.effect_uncertain());
+    assert!(!session.is_connected());
+    // A call that has to connect is refused before anything is dispatched.
+    assert!(matches!(
+        session
+            .call_if(
+                "mcp__fixture__echo",
+                &json!({}),
+                &tool_context(),
+                &token,
+                || true
+            )
+            .await,
+        Err(McpError::LaunchCheck(LaunchCheckError::ExecutableChanged))
+    ));
+    assert!(!root.join("process-ids").exists());
+
+    // The file's current identity lets it start, and each reconnect checks
+    // the file again.
+    let current = launch_check::digest_file(&server, 1 << 20).unwrap();
+    let mut session = recording_session(&root, server.clone(), Vec::new(), vec![current]).unwrap();
+    assert_eq!(session.definitions(&token).await.unwrap().len(), 1);
+    assert_eq!(starts(&root), 1);
+    assert!(session.close());
+    write_server(&server, "edited again");
+    assert!(matches!(
+        session.definitions(&token).await,
+        Err(McpError::LaunchCheck(LaunchCheckError::ExecutableChanged))
+    ));
+    assert_eq!(starts(&root), 1);
+
+    let relative = FileIdentity {
+        path: "server.sh".into(),
+        ..trusted
+    };
+    assert!(matches!(
+        recording_session(&root, server, Vec::new(), vec![relative]),
+        Err(McpError::Configuration(_))
+    ));
+}
+
+#[tokio::test]
+async fn stdio_refuses_to_start_a_server_whose_referenced_file_changed() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let server = root.join("server.sh");
+    write_server(&server, "trusted");
+    let shell = fs::canonicalize("/bin/sh").unwrap();
+    let verify = vec![
+        launch_check::digest_file(&shell, 256 << 20).unwrap(),
+        launch_check::digest_file(&server, 1 << 20).unwrap(),
+    ];
+    write_server(&server, "edited");
+    let token = Cancellation::new();
+
+    let mut session = recording_session(&root, shell, vec![server.clone().into()], verify).unwrap();
+    let error = session.definitions(&token).await.unwrap_err();
+    assert!(
+        matches!(&error, McpError::LaunchCheck(LaunchCheckError::ReferencedChanged(path)) if *path == server),
+        "{error:?}"
+    );
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "MCP stdio process was not started: referenced file {} changed since it was trusted",
+            server.display()
+        )
+    );
+    assert!(!root.join("process-ids").exists());
+
+    // The trusted bytes written back match by content.
+    write_server(&server, "trusted");
+    assert_eq!(session.definitions(&token).await.unwrap().len(), 1);
+    assert_eq!(starts(&root), 1);
+    assert!(session.close());
 }
 
 fn assert_child_reaped(value: Value) {

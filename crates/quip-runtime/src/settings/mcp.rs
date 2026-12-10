@@ -150,6 +150,9 @@ impl McpServerSettings {
                     cwd: cwd.clone(),
                     args: args.iter().map(OsString::from).collect(),
                     environment,
+                    // The user approved this global definition by enabling it,
+                    // whatever the executable holds.
+                    verify: Vec::new(),
                 }
             }
             Self::StreamableHttp { url, auth, .. } => McpEndpoint::Http {

@@ -137,7 +137,11 @@ tool names under the server's `mcp__SERVER__` prefix. `call_if` checks the calle
 policy before connecting and before dispatch. It sends one tool request and
 reports lost or incomplete responses through `McpError::effect_uncertain`.
 Record those outcomes for reconciliation before issuing a replacement call.
-Stdio processes are reaped when the session closes. The caller owns server
+Stdio processes are reaped when the session closes. A stdio endpoint's `verify`
+list holds [launch check](#launch-checks) identities for its executable and the
+files its arguments name. Every spawn, including a reconnect, checks them first
+on a blocking thread and fails with `McpError::LaunchCheck`, starting nothing,
+when one differs; an empty list skips the check. The caller owns server
 configuration, trust, credentials, and the tool journal.
 
 ## Native extensions
