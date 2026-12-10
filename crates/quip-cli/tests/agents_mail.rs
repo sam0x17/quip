@@ -35,6 +35,7 @@ impl Fixture {
             .unwrap();
         std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::create_dir(root.path().join("work")).unwrap();
+        std::fs::create_dir(root.path().join("home")).unwrap();
         Self { root }
     }
 
@@ -58,6 +59,8 @@ impl Fixture {
             .arg("--config-dir")
             .arg(self.config())
             .current_dir(self.work())
+            // Skills and settings come from this fixture, not the user's home.
+            .env("HOME", self.root.path().join("home"))
             .env_remove("SHELL");
         command
     }
@@ -366,6 +369,120 @@ fn agents_wait_timeout() {
     // Giving up the wait leaves the agent as it was.
     let status = fixture.json(&["agents", &root, "status", &child]);
     assert_eq!(status["state"], "pending", "{status}");
+}
+
+#[test]
+fn agents_follow_up_reopens_a_finished_child() {
+    let fixture = Fixture::new();
+    let mut journal = fixture.journal();
+    let root = journal.root;
+    let child = journal.spawn("Builder");
+    let (lease, _) = journal.start(&child);
+    // The child's run completes and the controller records its result, as
+    // the scheduler does when a child reports.
+    journal.run_state(lease, RunState::Completed, None);
+    let child = journal.store.get_agent(child.id).unwrap();
+    journal.agent(
+        AgentActor::Controller,
+        AgentCommand::Update {
+            id: child.id,
+            expected_revision: child.revision,
+            state: AgentState::Complete,
+            reason: None,
+            result: Some(Box::new(AgentResult {
+                summary: "Read the fixture.".into(),
+                commit: None,
+                diff: None,
+                checks: Vec::new(),
+                changed_paths: Vec::new(),
+                unresolved: Vec::new(),
+            })),
+        },
+    );
+    journal.store.settle_agent_turn(lease.run_id, 9).unwrap();
+    drop(journal);
+    let (root, child) = (root.to_string(), child.id.to_string());
+    // The child's turns read mail to it; the parent's turns, which may read
+    // Quip's copy of the follow-up, end at once.
+    let (endpoint, requests) = model_holding(format!(r#"\"to\":\"{child}\""#));
+    let _daemon = fixture.daemon(&["--endpoint", &endpoint, "--model", MODEL]);
+    let finished = fixture.json(&["agents", &root, "status", &child]);
+    assert_eq!(finished["state"], "complete", "{finished}");
+
+    let sent = fixture.json(&["agents", &root, "follow-up", &child, "Also write the docs."]);
+    let delivery = &sent["result"]["data"]["delivery"];
+    assert_eq!(
+        delivery,
+        &json!({"decision": {"kind": "wake"}, "text": "Sent."}),
+        "{sent}"
+    );
+    // The reopened child's next turn reads the follow-up as its objective.
+    let request = requests
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the reopened child asks the model");
+    assert!(request.contains("Also write the docs."), "{request}");
+    // Its turn runs, and the result of the finished assignment is gone.
+    let status = fixture.json(&["agents", &root, "status", &child]);
+    assert_eq!(status["state"], "running", "{status}");
+    assert_eq!(status["result"], Value::Null, "{status}");
+}
+
+/// A model endpoint that never answers a request containing `held`, so
+/// that turn stays in flight, and answers every other request with a final
+/// "Noted.". Returns its URL and the held request bodies.
+fn model_holding(held: String) -> (String, std::sync::mpsc::Receiver<String>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let (sender, receiver) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let mut open = Vec::new();
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { return };
+            let mut reader = BufReader::new(stream);
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let line = line.trim_end();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0; length];
+            if reader.read_exact(&mut body).is_err() {
+                continue;
+            }
+            let body = String::from_utf8_lossy(&body).into_owned();
+            if body.contains(&held) {
+                open.push(reader);
+                if sender.send(body).is_err() {
+                    return;
+                }
+                continue;
+            }
+            let events = format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({"choices": [{"index": 0, "delta": {"content": "Noted."}, "finish_reason": "stop"}]})
+            );
+            let _ = write!(
+                reader.get_mut(),
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}",
+                events.len()
+            );
+        }
+    });
+    (url, receiver)
 }
 
 /// The update-only exchanges counted between `parent` and `child`.

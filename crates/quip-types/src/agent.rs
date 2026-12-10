@@ -475,6 +475,76 @@ impl AnswerRun {
     pub const REQUEST_LIMIT: u8 = 16;
 }
 
+/// Why the agent of a one-turn answer run is stopped, as the first sentence
+/// of the run's framing states it. The store writes the framing from it and
+/// the terminal reads it back to label the run, so the two cannot drift.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AnswerCause {
+    /// It finished its assignment, and failed when `failed`.
+    Finished { failed: bool },
+    /// It is paused: `why` says how, such as "paused by your parent".
+    Paused { why: String },
+    /// The chat's goal is blocked.
+    GoalBlocked,
+}
+
+impl AnswerCause {
+    /// What follows the first sentence of an answer run's framing.
+    const WOKEN: &'static str = " Quip woke you for one turn to read and answer the mail below.";
+
+    /// The first sentence of the framing.
+    pub fn sentence(&self) -> String {
+        match self {
+            Self::Finished { failed } => format!(
+                "You finished your assignment ({}); your recorded result stays as it is.",
+                if *failed { "failed" } else { "complete" }
+            ),
+            Self::Paused { why } => format!("You are {why}."),
+            Self::GoalBlocked => {
+                "Your goal is blocked; it stays blocked until its blocker is resolved.".into()
+            }
+        }
+    }
+
+    /// The framing that opens an answer run's mail: why the agent is
+    /// stopped, that it answers in one turn, and `tools`, the tools it may
+    /// use.
+    pub fn framing(&self, tools: &str) -> String {
+        format!(
+            "{}{} Do not continue your task. You can use {tools}. End your turn when you have replied.",
+            self.sentence(),
+            Self::WOKEN
+        )
+    }
+
+    /// The cause `framing` states, when Quip wrote it.
+    pub fn parse(framing: &str) -> Option<Self> {
+        let (first, _) = framing.split_once(Self::WOKEN)?;
+        if let Some(rest) = first.strip_prefix("You finished your assignment (") {
+            return match rest.split_once(')')?.0 {
+                "complete" => Some(Self::Finished { failed: false }),
+                "failed" => Some(Self::Finished { failed: true }),
+                _ => None,
+            };
+        }
+        if first == Self::GoalBlocked.sentence() {
+            return Some(Self::GoalBlocked);
+        }
+        let why = first.strip_prefix("You are ")?.strip_suffix('.')?;
+        Some(Self::Paused { why: why.into() })
+    }
+
+    /// The state the agent returns to once the run ends.
+    pub fn returns_to(&self) -> &'static str {
+        match self {
+            Self::Finished { failed: false } => "complete",
+            Self::Finished { failed: true } => "failed",
+            Self::Paused { .. } => "paused",
+            Self::GoalBlocked => "blocked",
+        }
+    }
+}
+
 /// The stopped state an answer run restores when it ends.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunReturn {

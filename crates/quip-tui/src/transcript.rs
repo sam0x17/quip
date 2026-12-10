@@ -2187,6 +2187,13 @@ mod tests {
         }
     }
 
+    fn paused_by_parent() -> String {
+        quip_types::AnswerCause::Paused {
+            why: "paused by your parent".into(),
+        }
+        .framing("agent_send")
+    }
+
     fn reply(text: &str) -> NodePayload {
         NodePayload::Message(Message::text(Role::Assistant, text))
     }
@@ -2194,6 +2201,8 @@ mod tests {
     #[test]
     fn answer_run_labels_in_child_and_parent() {
         let (parent, child) = (SessionId::new(), SessionId::new());
+        // The framing the store writes for an agent its parent paused.
+        let framing = paused_by_parent();
         // The child, paused by its parent, is woken for one turn to answer.
         let mut transcript = Transcript::new();
         transcript.append(&node(NodePayload::Message(Message::text(
@@ -2206,9 +2215,7 @@ mod tests {
             child,
             MailKind::Question,
             "Which grammar?",
-            Some(
-                "You are paused by your parent. Quip woke you for one turn to read and answer the mail below.",
-            ),
+            Some(&framing),
             None,
         );
         let NodePayload::AgentMail { items, .. } = &question else {
@@ -2342,7 +2349,7 @@ mod tests {
     #[test]
     fn an_answer_run_without_a_final_response_ends_before_the_next_run_writes() {
         let (parent, child) = (SessionId::new(), SessionId::new());
-        let framing = "You are paused by your parent. Quip woke you for one turn to read and answer the mail below.";
+        let framing = &paused_by_parent();
         // Stopped after a tool call; the resumed run reads its note first.
         let mut transcript = Transcript::new();
         transcript.append(&node(staged_mail(

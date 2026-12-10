@@ -278,27 +278,22 @@ pub fn resume_badges(badges: &MailBadges) -> String {
 }
 
 /// What a one-turn answer run's framing says about why the agent is
-/// stopped, and the state it returns to. It reads the first sentence of the
-/// framing Quip writes; other text gets a plain label.
+/// stopped, and the state it returns to, as [`AnswerCause`] reads it back
+/// from the framing Quip writes. Other text gets a plain label.
 pub(crate) fn answer_run(framing: &str) -> (String, &'static str) {
-    let first = framing.split(". ").next().unwrap_or_default();
-    let (cause, back) = if let Some(rest) = first.strip_prefix("You finished your assignment (") {
-        let outcome = rest.split(')').next().unwrap_or_default();
-        if outcome == "failed" {
-            ("finished: failed".to_owned(), "failed")
-        } else {
-            ("finished: complete".to_owned(), "complete")
-        }
-    } else if let Some(why) = first.strip_prefix("You are ") {
-        let why = why.trim_end_matches('.');
-        let why = why.replace("your parent", "parent");
-        (why, "paused")
-    } else if first.starts_with("Your goal is blocked") {
-        ("goal blocked".to_owned(), "blocked")
-    } else {
+    let Some(cause) = AnswerCause::parse(framing) else {
         return ("Woken for one turn to answer mail".into(), "where it was");
     };
-    (format!("Woken for one turn to answer mail ({cause})"), back)
+    let why = match &cause {
+        AnswerCause::Finished { failed: false } => "finished: complete".to_owned(),
+        AnswerCause::Finished { failed: true } => "finished: failed".to_owned(),
+        AnswerCause::Paused { why } => why.replace("your parent", "parent"),
+        AnswerCause::GoalBlocked => "goal blocked".to_owned(),
+    };
+    (
+        format!("Woken for one turn to answer mail ({why})"),
+        cause.returns_to(),
+    )
 }
 
 /// The header of a turn that mail started.
@@ -379,30 +374,41 @@ mod tests {
 
     #[test]
     fn answer_run_labels_name_the_cause_and_the_return() {
+        // The framing as the store writes it, from the same cause.
+        let framed = |cause: AnswerCause| answer_run(&cause.framing("agent_send"));
         assert_eq!(
-            answer_run("You are paused by your parent. Quip woke you for one turn."),
+            framed(AnswerCause::Paused {
+                why: "paused by your parent".into()
+            }),
             (
                 "Woken for one turn to answer mail (paused by parent)".into(),
                 "paused"
             )
         );
         assert_eq!(
-            answer_run(
-                "You finished your assignment (complete); your recorded result stays as it is. Quip woke you."
-            ),
+            framed(AnswerCause::Finished { failed: false }),
             (
                 "Woken for one turn to answer mail (finished: complete)".into(),
                 "complete"
             )
         );
         assert_eq!(
-            answer_run(
-                "Your goal is blocked; it stays blocked until its blocker is resolved. Quip"
-            ),
+            framed(AnswerCause::Finished { failed: true }),
+            (
+                "Woken for one turn to answer mail (finished: failed)".into(),
+                "failed"
+            )
+        );
+        assert_eq!(
+            framed(AnswerCause::GoalBlocked),
             (
                 "Woken for one turn to answer mail (goal blocked)".into(),
                 "blocked"
             )
+        );
+        assert_eq!(
+            answer_run("Read the mail below."),
+            ("Woken for one turn to answer mail".into(), "where it was")
         );
     }
 

@@ -23,6 +23,17 @@ fn running(fixture: &mut Fixture) -> (AgentRecord, RunLease, AgentActor) {
     )
 }
 
+/// The cause the framing of answer run `run` states, read back the way the
+/// terminal reads it.
+fn framed(fixture: &Fixture, run: RunId) -> Option<AnswerCause> {
+    let framing = fixture
+        .store
+        .answer_framing(run)
+        .unwrap()
+        .expect("a framing");
+    AnswerCause::parse(&framing)
+}
+
 fn delivery(envelope: &AgentMailEnvelope) -> &MailDelivery {
     envelope.delivery.as_ref().expect("a decision")
 }
@@ -229,6 +240,13 @@ fn redirect_to_a_paused_child_starts_an_answer_run_without_resuming() {
     assert_eq!(ret.pause_reason.as_deref(), Some("parent"));
     assert_eq!(answer.run.id, child_lease.run_id);
     assert_eq!(answer.run.state, RunState::Running);
+    // The terminal labels the run from the cause its framing states.
+    assert_eq!(
+        framed(&fixture, answer.run.id),
+        Some(AnswerCause::Paused {
+            why: "paused by your parent".into()
+        })
+    );
     assert_eq!(
         fixture.store.get_agent(child.id).unwrap().state,
         AgentState::Paused
@@ -277,6 +295,10 @@ fn question_to_a_finished_child_starts_an_answer_run() {
     let record = answer.answer.expect("an answer run");
     assert_eq!(record.resumed, None);
     assert_ne!(answer.run.id, child_lease.run_id);
+    assert_eq!(
+        framed(&fixture, answer.run.id),
+        Some(AnswerCause::Finished { failed: false })
+    );
     assert_eq!(
         fixture.store.get_agent(child.id).unwrap(),
         finished,

@@ -2298,12 +2298,9 @@ async fn agents_follow_up_reopens_a_finished_child() {
             assert_eq!(message.recipient, Some(builder_id));
             assert_eq!(message.kind, MailKind::Redirect);
             assert_eq!(message.body, "Also write the docs.");
-            let receipt = mail_receipt(
-                command,
-                builder_id,
-                None,
-                "Sent. Builder reopens with this as its new objective.",
-            );
+            // The receipt the daemon sends for it; quip-cli's
+            // agents_follow_up_reopens_a_finished_child runs it end to end.
+            let receipt = mail_receipt(command, builder_id, None, "Sent.");
             reply(&mut stream, &request, receipt).await;
             reply_session_name(&mut stream, builder_id, "Builder").await;
         });
@@ -2316,7 +2313,7 @@ async fn agents_follow_up_reopens_a_finished_child() {
         assert!(matches!(
             rx.recv().await,
             Some(Update::AgentNotice(notice))
-                if notice == "Sent to Builder. Builder reopens with this as its new objective."
+                if notice == "Sent to Builder."
         ));
         server.await.unwrap();
     })

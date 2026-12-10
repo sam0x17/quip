@@ -474,6 +474,45 @@ fn badges_count_deferred_mail_and_turns_mail_started_since_the_user_wrote() {
             ..MailBadges::default()
         })
     );
+    // Once the user writes, the turns mail started before it are no news.
+    let branch = fixture.branch;
+    let revision = fixture.store.get_branch(branch).unwrap().context_revision;
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::AppendNode {
+                session_id: root,
+                branch_id: branch,
+                expected_revision: revision,
+                id: NodeId::new(),
+                payload: NodePayload::Message(Message::text(Role::User, "Carry on.")),
+                lease: None,
+                consume_mail: None,
+            }),
+            4_000,
+        )
+        .unwrap();
+    assert_eq!(
+        fixture.store.mail_badges(root, ENGINE, 4_500).unwrap(),
+        None
+    );
+    // Mail that starts a turn after it counts again.
+    mail(
+        &mut fixture,
+        actor,
+        (child.id, root),
+        MailKind::Update,
+        None,
+        "Four.",
+    );
+    root_reads(&mut fixture, 5_000);
+    assert_eq!(
+        fixture.store.mail_badges(root, ENGINE, 5_500).unwrap(),
+        Some(MailBadges {
+            mail_turns: 1,
+            ..MailBadges::default()
+        })
+    );
 }
 
 #[test]

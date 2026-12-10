@@ -338,19 +338,14 @@ pub(in crate::agents) fn framing(
     agent: Option<&AgentRecord>,
     tools: AnswerTools,
 ) -> Result<String> {
-    let first = match agent {
+    let cause = match agent {
         Some(agent) if matches!(agent.state, AgentState::Complete | AgentState::Failed) => {
-            let outcome = if agent.state == AgentState::Complete {
-                "complete"
-            } else {
-                "failed"
-            };
-            format!(
-                "You finished your assignment ({outcome}); your recorded result stays as it is."
-            )
+            AnswerCause::Finished {
+                failed: agent.state == AgentState::Failed,
+            }
         }
-        Some(agent) => {
-            let why = match agent.paused_by() {
+        Some(agent) => AnswerCause::Paused {
+            why: match agent.paused_by() {
                 Some(PauseCause::Parent) => "paused by your parent".to_owned(),
                 Some(PauseCause::User | PauseCause::Unknown) => "paused by the user".to_owned(),
                 Some(PauseCause::System) => {
@@ -362,14 +357,15 @@ pub(in crate::agents) fn framing(
                     }
                     None => "paused".to_owned(),
                 },
-            };
-            format!("You are {why}.")
-        }
+            },
+        },
         None => match goals::active(c, id)? {
             Some(goal) if goal.checkpoint.status == GoalStatusKind::Blocked => {
-                "Your goal is blocked; it stays blocked until its blocker is resolved.".to_owned()
+                AnswerCause::GoalBlocked
             }
-            _ => "You are paused by the user.".to_owned(),
+            _ => AnswerCause::Paused {
+                why: "paused by the user".into(),
+            },
         },
     };
     let tools = match tools {
@@ -380,9 +376,7 @@ pub(in crate::agents) fn framing(
             "agent_send (update, question, answer), agent_list, agent_result and agent_mail_read"
         }
     };
-    Ok(format!(
-        "{first} Quip woke you for one turn to read and answer the mail below. Do not continue your task. You can use {tools}. End your turn when you have replied."
-    ))
+    Ok(cause.framing(tools))
 }
 
 /// End the answer run in `run`: restore the stopped run it resumed, or
