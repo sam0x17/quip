@@ -123,6 +123,8 @@ fn assert_widened(patches: &[&SystemPatch]) {
     assert!(widening.sections.is_empty() && widening.text.is_none());
 }
 
+/// A regression guard for checks that predate the re-check before each
+/// request: the tool dispatch check and the turn loop's own patch.
 #[tokio::test]
 async fn a_widening_between_requests_runs_a_prepared_write_and_offers_write_next() {
     let fixture = Fixture::new();

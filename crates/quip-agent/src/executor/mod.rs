@@ -253,7 +253,7 @@ impl Executor {
         let mut skills_refreshed = false;
         let mut mail_staged = false;
         let mut steering_checked = false;
-        'turn: loop {
+        loop {
             if cancellation.is_cancelled() {
                 return self.pause(lease, "turn cancelled").await;
             }
@@ -451,6 +451,13 @@ impl Executor {
                 permit = admission.acquire() => permit.map_err(|_| ExecutorError::Invariant("model admission closed".into()))?,
             };
             let permit = (slot, inference_lease);
+            // Tools of a browser, MCP server or extension allowed while the
+            // request waited are discovered at the loop top, never under a
+            // permit, so the request then queues again.
+            if self.adds_external_family(permissions, self.current_permissions()) {
+                drop(permit);
+                continue;
+            }
             if let Some(gate) = gate {
                 let dispatch = tokio::select! {
                     biased;
@@ -465,29 +472,10 @@ impl Executor {
                 }
             }
             let mut recovered_capacity = false;
-            // The permissions this pass prepared its request with.
-            let mut prepared_permissions;
             let generation = loop {
                 if revoked.is_some_and(Cancellation::is_cancelled) {
                     return self.block(lease, ENGINE_DISABLED_RUN_REASON).await;
                 }
-                // Every pass: after admission, after a compaction and after a
-                // capacity retry, so a change made while the request waited
-                // reaches it.
-                prepared_permissions = match self
-                    .recheck_permissions(lease, &mut loaded, &mut initialized_permissions)
-                    .await?
-                {
-                    coordinated::Recheck::Ready(permissions) => permissions,
-                    coordinated::Recheck::Requeue => {
-                        drop(permit);
-                        continue 'turn;
-                    }
-                    coordinated::Recheck::Blocked(reason) => {
-                        drop(permit);
-                        return self.block(lease, reason).await;
-                    }
-                };
                 let mut policy = self.policy;
                 policy.replay_thinking = self.request_options.replay_thinking;
                 policy = match policy
@@ -497,6 +485,19 @@ impl Executor {
                     Err(error) => {
                         drop(permit);
                         return self.block(lease, error.to_string()).await;
+                    }
+                };
+                // Every pass: after admission, after a compaction and after a
+                // capacity retry, so a change made while the request waited
+                // reaches it.
+                let prepared_permissions = match self
+                    .recheck_permissions(lease, &mut loaded, &mut initialized_permissions)
+                    .await?
+                {
+                    coordinated::Recheck::Ready(permissions) => permissions,
+                    coordinated::Recheck::Blocked(reason) => {
+                        drop(permit);
+                        return self.block(lease, reason).await;
                     }
                 };
                 let costs = context_costs(

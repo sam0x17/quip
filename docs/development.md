@@ -249,10 +249,12 @@ change needs no restart and applies to running chats and goals. Quip checks
 the permissions when each tool call starts and again before each model
 request, so the model's next request lists only the tools they allow. That
 includes a request that was already waiting for an inference slot, a
-compaction or a token count when you saved. When the change allows the
-browser, MCP servers or extensions, that request gives up its place in the
-queue while Quip loads their tools, then queues again. A tool that has
-already started is not stopped.
+compaction or a token count when you saved. When a change made while the
+request waited for its slot allows the browser, MCP servers or extensions,
+the request gives up its place in the queue while Quip loads their tools,
+then queues again. Their tools reach the next request when the change comes
+during a compaction or a token count. A tool that has already started is not
+stopped.
 
 ### Lightpanda browser tools
 

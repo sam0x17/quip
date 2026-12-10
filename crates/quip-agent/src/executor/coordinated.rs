@@ -1,11 +1,12 @@
 use super::{
-    Executor, ExecutorError, Future, LoadedContext, NativeProjection, Pin, ToolError, ToolResult,
+    Executor, ExecutorError, Future, LoadedContext, NativeProjection, NodePayload, Pin, ToolError,
+    ToolResult,
 };
 use quip_tools::native::Cancellation;
 use quip_types::{
     AgentFileAccess, AgentId, AgentPermissions, AgentSendArgs, AgentSpawnArgs, AgentWait,
-    AgentWorkspaceChange, AgentWorkspaceChangeKind, NodePayload, RunLease, SystemPatch,
-    ToolDefinition, ToolInvocation, ToolInvocationId,
+    AgentWorkspaceChange, AgentWorkspaceChangeKind, RunLease, SystemPatch, ToolDefinition,
+    ToolInvocation, ToolInvocationId,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -262,10 +263,6 @@ pub(super) fn refusal(message: impl Into<String>) -> ToolResult {
 pub(super) enum Recheck {
     /// The context's tools match these permissions; prepare the request.
     Ready(Option<AgentPermissions>),
-    /// Return to the turn loop top without the inference permit: a newly
-    /// permitted external tool family needs discovery, which never runs
-    /// while a request holds a permit. The request then queues again.
-    Requeue,
     /// The tool list cannot be patched; block the run with this reason.
     Blocked(String),
 }
@@ -276,6 +273,12 @@ impl Executor {
     /// from `initialized`, the permissions the context's tools were last
     /// computed for, patch the tools in place. Any number of changes since
     /// then give one patch for the net state, or none when nothing differs.
+    ///
+    /// The request holds its inference permit here, so the tools of a newly
+    /// permitted browser, MCP server or extension are not discovered: the
+    /// check right after admission already gave up the permit for a family
+    /// allowed during the wait, and one allowed during a compaction or token
+    /// count is added at the loop top, for the next request.
     pub(super) async fn recheck_permissions(
         &self,
         lease: RunLease,
@@ -283,15 +286,8 @@ impl Executor {
         initialized: &mut Option<Option<AgentPermissions>>,
     ) -> Result<Recheck, ExecutorError> {
         let latest = self.current_permissions();
-        let Some(previous) = *initialized else {
-            // The loop top initializes the tools before any request.
-            return Ok(Recheck::Requeue);
-        };
-        if previous == latest {
+        if *initialized == Some(latest) {
             return Ok(Recheck::Ready(latest));
-        }
-        if self.adds_external_family(previous, latest) {
-            return Ok(Recheck::Requeue);
         }
         let mut patch = SystemPatch::default();
         if let Err(error) = self.skill_index_patch(&loaded.projection, &mut patch, latest) {

@@ -251,36 +251,58 @@ async fn a_narrowing_while_queued_removes_write_edit_and_bash() {
     assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
 }
 
+/// Each check sees the permissions of its moment: full access when the slot
+/// is granted, no shell again while the request is counted. The request is
+/// prepared and counted again and sent without bash, and the tool list ends
+/// where it started.
 #[tokio::test]
-async fn shell_toggled_on_and_off_during_one_wait_changes_nothing() {
-    let mut requests = Vec::new();
-    let mut histories = Vec::new();
-    for toggle in [false, true] {
-        let mut model = ScriptedModel::start(false).await;
-        let (fixture, ceiling, gate) = queued_fixture(&model, NO_SHELL);
-        let (request, _) = queued_turn(&fixture, &gate, &mut model, || {
-            if toggle {
-                ceiling.set(AgentPermissions::FULL);
-                ceiling.set(NO_SHELL);
-            }
-        })
-        .await;
-        assert!(!tool_names(&request).contains("bash"));
-        requests.push(request);
-        histories.push(
+async fn shell_allowed_while_queued_and_turned_off_during_counting_is_not_sent() {
+    let mut model = ScriptedModel::start(true).await;
+    let (fixture, ceiling, gate) = queued_fixture(&model, NO_SHELL);
+    let slot = fixture
+        .executor
+        .admission
+        .clone()
+        .try_acquire_owned()
+        .unwrap();
+    let script = async {
+        gate.acquired.notified().await;
+        ceiling.set(AgentPermissions::FULL);
+        drop(slot);
+        let (stream, first) = model.next().await;
+        assert!(is_count(&first));
+        assert!(tool_names(&first).contains("bash"), "the first check");
+        ceiling.set(NO_SHELL);
+        count(stream).await;
+        let (stream, second) = model.next().await;
+        assert!(is_count(&second), "the request is counted again");
+        assert!(!tool_names(&second).contains("bash"));
+        count(stream).await;
+        let (stream, request) = model.next().await;
+        assert!(!is_count(&request));
+        say(stream, "Done.").await;
+        request
+    };
+    let (outcome, request) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
             fixture
-                .history()
-                .into_iter()
-                .map(|node| serde_json::to_value(node.payload).unwrap())
-                .collect::<Vec<_>>(),
-        );
-        assert_eq!(system_patches(&fixture).len(), 1, "no patch for the toggle");
-    }
-    assert_eq!(
-        requests[0], requests[1],
-        "the request is byte-for-byte the one sent without the toggle"
-    );
-    assert_eq!(histories[0], histories[1]);
+                .executor
+                .execute(fixture.run.lease(), Cancellation::new()),
+            script
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(outcome.unwrap(), TurnOutcome::Completed);
+    let patches = system_patches(&fixture);
+    assert_eq!(patches.len(), 3, "first patch, bash added and removed");
+    assert_eq!(added(&patches[1]), names(&["bash"]));
+    assert!(patches[1].tools_removed.is_empty());
+    assert!(patches[2].tools_added.is_empty());
+    assert_eq!(patches[2].tools_removed, ["bash"]);
+    assert_eq!(tool_names(&request), added(&patches[0]));
+    assert!(!tool_names(&request).contains("bash"));
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1, "it keeps its permit");
 }
 
 #[tokio::test]
@@ -497,4 +519,91 @@ async fn a_browser_turned_off_while_queued_loses_its_tools_without_requeueing() 
     let last = system_patches(&fixture).pop().unwrap();
     assert_eq!(last.tools_removed, [goto]);
     assert!(last.tools_added.is_empty());
+}
+
+/// Routes requests through the executor's own admission slot with a 64K
+/// context ceiling, so a long chat compacts at its lower trigger.
+struct SmallContext {
+    provider: OpenAiProvider,
+    permit: Arc<Semaphore>,
+}
+
+impl InferenceRouter for SmallContext {
+    fn route(&self, _: SessionId, _: Option<RunId>, _: bool) -> InferenceFuture<'_> {
+        Box::pin(async move {
+            Ok(Some(InferenceRoute {
+                provider: self.provider.clone(),
+                permit: self.permit.clone(),
+                gate: None,
+                reasoning: None,
+                context_tokens: Some(65_536),
+                revoked: Cancellation::new(),
+                assignment: Box::new(()),
+            }))
+        })
+    }
+}
+
+/// The re-check after a compaction never discovers tools: the request that
+/// held its slot through it goes without a browser allowed meanwhile, and
+/// the next request has its tools, discovered without a permit.
+#[tokio::test]
+async fn a_browser_allowed_during_compaction_reaches_the_next_request() {
+    let mut model = ScriptedModel::start(false).await;
+    let mut fixture = Fixture::new(model.endpoint.clone());
+    // About 54K estimated tokens, above a 64K chat ceiling's 49,152-token trigger.
+    fixture.append(NodePayload::Message(Message::text(
+        Role::Assistant,
+        "ceiling-padding|".repeat(3_000),
+    )));
+    fixture.append(NodePayload::Message(Message::text(
+        Role::User,
+        "Continue the report.",
+    )));
+    fixture.executor.inference_router = Some(Arc::new(SmallContext {
+        provider: fixture.executor.provider.clone(),
+        permit: fixture.executor.admission.clone(),
+    }));
+    let ceiling = Ceiling::install(&mut fixture, NO_BROWSER);
+    let browser = with_browser(&mut fixture, &Arc::new(InferenceProbe::default()));
+    let goto = format!("{LIGHTPANDA_TOOL_PREFIX}goto");
+    let script = async {
+        let (stream, summary) = model.next().await;
+        assert!(summary.get("tools").is_none(), "the summary request");
+        ceiling.set(AgentPermissions::FULL);
+        say(
+            stream,
+            "The user asked for a report after a long padded exchange.",
+        )
+        .await;
+        let (stream, compacted) = model.next().await;
+        assert!(!tool_names(&compacted).contains(&goto), "{compacted}");
+        respond(
+            stream,
+            "text/event-stream",
+            &tool_reply("list", "ls", json!({})).bytes,
+        )
+        .await;
+        let (stream, next) = model.next().await;
+        say(stream, "Done.").await;
+        next
+    };
+    let (outcome, next) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            fixture
+                .executor
+                .execute(fixture.run.lease(), Cancellation::new()),
+            script
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(outcome.unwrap(), TurnOutcome::Completed);
+    assert!(tool_names(&next).contains(&goto), "{next}");
+    let discoveries = browser.discoveries.lock().unwrap().clone();
+    assert!(!discoveries.is_empty());
+    assert!(
+        discoveries.iter().all(|state| *state == (1, 0)),
+        "discovery never runs under the permit: {discoveries:?}"
+    );
 }
