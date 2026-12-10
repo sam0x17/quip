@@ -244,17 +244,17 @@ Q4_K_M was not loaded. Its GGUF headers put 21,626 MiB of tensors on the GPU, or
 ### Open findings
 
 - With the qualification builds, CPU offload was silent: 188,416 tokens stayed on the GPU and 196,608 did not, and the requests still succeeded. Quip now loads with fit off, so a load that does not fit fails, and a load with tensors on the CPU is unloaded ([GPU placement](#gpu-placement)). Quip now compares free VRAM with the expected size before a load and waits for GPU memory and for other compute processes ([GPU admission and waiting](#gpu-admission-and-waiting)). It cannot see memory taken between its reading and the load.
-- The default stays at 32,768 tokens. No capacity receipt records the measured ceiling, so `quip doctor` still describes the configured limit as not measured on this host.
+- The default stays at 32,768 tokens until `quip probe` measures the GPU. No probe has run on the RTX 4090 yet, so `quip doctor`'s capacity check calls the limit the conservative default and names `quip probe`.
 - During the qualification the idle controller counted only Quip's inference leases, and the re-run saw the model unloaded under a direct client. It now also counts changes in the router's token counters and loads it did not request; this is tested against fake routers only.
-- After `quip engine stop`, automatic loading stays inhibited through `quip setup`, which still prints "Quip is ready". `quip doctor` does not report the inhibition.
+- After `quip engine stop`, automatic loading stays inhibited through `quip setup`. Setup now ends by naming `quip engine start` and `quip probe` instead of "Quip is ready", and `quip doctor`'s `engine` check warns while the intent is `inhibited-v1`.
 
 ## Remaining milestone-0 gates
 
 The December 9 runs covered staging the server, verifying both variants on the host, resource measurements, reasoning, tool, rendering and image checks, cancellation, idle unload and reload, and Lightpanda with the managed service. What remains:
 
 1. Tensor placement is now visible: an oversized load fails and a degraded one is unloaded. Quip checks free VRAM against the last full load before loading and waits for GPU memory instead of blocking the run. Still open: confirming the wait, the worker VRAM records and the direct-client idle handling on the RTX 4090.
-2. Decide the shipped context: record a capacity receipt from a hardware probe, or keep 32,768 and document raising it to the measured 184,320 on an otherwise idle GPU. `quip probe --plan` predicts 184,320 for an idle RTX 4090 but records nothing.
-3. Measure the idle unload delay after a real Quip turn. Report engine inhibition in setup and `quip doctor`.
+2. Decide the shipped context: run `quip probe` on the RTX 4090 to record a capacity receipt, or keep 32,768 and document raising it to the measured 184,320 on an otherwise idle GPU. `quip probe --plan` predicts 184,320 for an idle RTX 4090; `quip probe --instances-only` reports the one-instance bound.
+3. Measure the idle unload delay after a real Quip turn.
 4. Mark the runtime catalog entry qualified only after these results exist. Q4_K_M stays out of scope for 24 GiB cards.
 
 Until then, portable runtime work and Mac integration may proceed, but the complete release cannot claim managed Linux inference is ready.
