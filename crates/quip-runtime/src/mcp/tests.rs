@@ -1151,3 +1151,96 @@ async fn a_connect_still_running_at_a_reload_closes_what_it_opens() {
     assert_eq!(fixture.status("notes").connected_sessions, 0);
     fixture.servers.shutdown().await.unwrap();
 }
+
+/// The notes server. Its first start waits for `go`, then answers if
+/// `answer` exists and exits otherwise. Later starts exit at once while
+/// `broken` exists. Each start appends its process ID to `starts`.
+const FIRST_WAITS: &str = r#"
+printf '%s\n' "$$" >> starts
+if mkdir first 2>/dev/null; then
+    while ! test -f go; do /bin/sleep 0.02; done
+    test -f answer || exit 3
+elif test -f broken; then
+    exit 3
+fi
+while IFS= read -r line; do
+    field=${line#*\"id\":}
+    id=${field%%[!0-9]*}
+    case "$line" in
+      *'"method":"initialize"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"notes","version":"1"}}}\n' "$id";;
+      *'"method":"tools/list"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"write_note","inputSchema":{"type":"object"}}]}}\n' "$id";;
+    esac
+done
+"#;
+
+impl Fixture {
+    /// Waits for every connect and close that clients started.
+    async fn idle(&mut self) {
+        timeout(Duration::from_secs(5), async {
+            while self.servers.tasks.join_next().await.is_some() {}
+        })
+        .await
+        .expect("the clients' connects finished");
+    }
+}
+
+#[tokio::test]
+async fn a_connect_that_fails_after_a_newer_reconnect_records_nothing() {
+    let mut fixture = Fixture::new(&[("notes", FIRST_WAITS)]);
+    let session = SessionId::new();
+    fixture.control(session, CONNECT);
+    fixture.started(1).await;
+    fixture.control(session, reconnect("notes", None));
+    let view = fixture.settled(session).await;
+    assert_eq!(row(&view, "notes").state, McpConnectionState::Connected);
+    let attempt = row(&view, "notes").attempt;
+
+    // The first connect fails once the reconnect has connected. The newest
+    // attempt decides the state, so a view's connect has nothing to retry.
+    fs::write(fixture.marker("go"), "").unwrap();
+    fixture.idle().await;
+    let view = fixture.control(session, CONNECT);
+    let notes = row(&view, "notes");
+    assert_eq!(
+        (&notes.state, notes.attempt),
+        (&McpConnectionState::Connected, attempt)
+    );
+    assert_eq!(fixture.status("notes").last_error, None);
+    assert_eq!(fixture.status("notes").connected_sessions, 1);
+    assert_eq!(fixture.pids().len(), 2);
+    fixture.servers.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_connect_that_succeeds_after_a_newer_reconnect_failed_closes_its_session() {
+    let mut fixture = Fixture::new(&[("notes", FIRST_WAITS)]);
+    for marker in ["answer", "broken"] {
+        fs::write(fixture.marker(marker), "").unwrap();
+    }
+    let session = SessionId::new();
+    fixture.control(session, CONNECT);
+    let first = fixture.started(1).await.remove(0);
+    fixture.control(session, reconnect("notes", None));
+    let view = fixture.settled(session).await;
+    assert!(failed(row(&view, "notes")), "{view:?}");
+    let attempt = row(&view, "notes").attempt;
+
+    // The first connect succeeds after the reconnect failed. It closes
+    // what it opened, so no session outlives the failure the row shows.
+    fs::write(fixture.marker("go"), "").unwrap();
+    fixture.idle().await;
+    timeout(Duration::from_secs(5), async {
+        while alive(&first) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the first connect closed its session");
+    let view = fixture.control(session, VIEW);
+    assert!(failed(row(&view, "notes")), "{view:?}");
+    assert_eq!(row(&view, "notes").attempt, attempt);
+    assert_eq!(fixture.status("notes").connected_sessions, 0);
+    fixture.servers.shutdown().await.unwrap();
+}

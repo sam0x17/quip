@@ -306,9 +306,7 @@ impl Chat {
         self.health.lock().expect("MCP health lock")
     }
 
-    /// Updates the chat's status for a server. A status recorded under other
-    /// settings starts over. An ephemeral chat's errors keep no text, since
-    /// `quip mcp status` shows them to every client.
+    /// Updates the chat's status for a server.
     fn record(
         &self,
         now: Instant,
@@ -318,31 +316,15 @@ impl Chat {
         connected: bool,
         outcome: Outcome,
     ) {
-        let redact = |error: String| {
-            if ephemeral {
-                "ephemeral tool request failed".to_owned()
-            } else {
-                error
-            }
-        };
-        let mut health = self.health();
-        let status = health
-            .entry(name.to_owned())
-            .or_insert_with(|| Health::new(settings, now));
-        if status.settings != *settings {
-            *status = Health::new(settings, now);
-        }
-        status.connected = connected;
-        status.observed = now;
-        match outcome {
-            Outcome::Connected => {
-                status.error = None;
-                status.failure = None;
-            }
-            Outcome::Failed(error) => status.failure = Some(redact(error)),
-            Outcome::Called(error) => status.error = error.map(redact),
-            Outcome::Cancelled => {}
-        }
+        record(
+            &mut self.health(),
+            now,
+            ephemeral,
+            name,
+            settings,
+            connected,
+            outcome,
+        );
     }
 
     fn forget_failure(&self, name: &str) {
@@ -372,6 +354,44 @@ impl Chat {
                 .as_ref()
                 .is_some_and(|entry| entry.settings == *settings && entry.session.is_connected())
         })
+    }
+}
+
+/// Updates a chat's status for a server. A status recorded under other
+/// settings starts over. An ephemeral chat's errors keep no text, since
+/// `quip mcp status` shows them to every client.
+fn record(
+    health: &mut BTreeMap<String, Health>,
+    now: Instant,
+    ephemeral: bool,
+    name: &str,
+    settings: &McpServerSettings,
+    connected: bool,
+    outcome: Outcome,
+) {
+    let redact = |error: String| {
+        if ephemeral {
+            "ephemeral tool request failed".to_owned()
+        } else {
+            error
+        }
+    };
+    let status = health
+        .entry(name.to_owned())
+        .or_insert_with(|| Health::new(settings, now));
+    if status.settings != *settings {
+        *status = Health::new(settings, now);
+    }
+    status.connected = connected;
+    status.observed = now;
+    match outcome {
+        Outcome::Connected => {
+            status.error = None;
+            status.failure = None;
+        }
+        Outcome::Failed(error) => status.failure = Some(redact(error)),
+        Outcome::Called(error) => status.error = error.map(redact),
+        Outcome::Cancelled => {}
     }
 }
 
@@ -635,7 +655,7 @@ impl McpServers {
                 if expected_attempt.is_some_and(|expected| expected < current) {
                     return Ok(());
                 }
-                chat.forget_failure(name);
+                // The attempt forgets the server's failure when it starts.
                 self.connect(&chat, name, settings, environment, ephemeral, Kind::Replace);
             }
             McpSessionAction::Sync {
@@ -783,13 +803,25 @@ impl McpServers {
         ephemeral: bool,
         kind: Kind,
     ) {
-        self.last_attempt += 1;
-        let id = self.last_attempt;
-        slot.attempt.send_replace(Attempt {
-            id,
-            running: true,
-            rediscovery: kind == Kind::Rediscover,
-        });
+        let id = {
+            // Under the chat's status lock, which an attempt holds while it
+            // checks that it is still the newest and records its outcome.
+            // So a reconnect forgets the failure in the same step that
+            // replaces the older attempt, which cannot record one after it.
+            let mut health = chat.health();
+            if kind == Kind::Replace
+                && let Some(status) = health.get_mut(name)
+            {
+                status.failure = None;
+            }
+            self.last_attempt += 1;
+            slot.attempt.send_replace(Attempt {
+                id: self.last_attempt,
+                running: true,
+                rediscovery: kind == Kind::Rediscover,
+            });
+            self.last_attempt
+        };
         let attempt = AttemptJob {
             chat: chat.clone(),
             slot,
@@ -968,12 +1000,14 @@ impl McpServers {
             return ChatReload::TurnRunning;
         }
         let slots = std::mem::take(&mut *chat.slots.lock().expect("MCP slots lock"));
+        // Retired before the statuses are cleared, so an attempt that
+        // records later finds its slot retired.
+        for slot in slots.values() {
+            slot.retired.store(true, Ordering::Release);
+        }
         chat.health().clear();
         if slots.is_empty() {
             return ChatReload::Restarted;
-        }
-        for slot in slots.values() {
-            slot.retired.store(true, Ordering::Release);
         }
         self.tasks.spawn(async move {
             for slot in slots.into_values() {
@@ -1027,17 +1061,20 @@ impl AttemptJob {
             Kind::Missing | Kind::Replace => self.connect().await,
             Kind::Rediscover => self.rediscover().await,
         };
-        if let Some((connected, outcome)) = learned
-            && !self.slot.retired()
-        {
-            self.chat.record(
-                self.clock.now(),
-                self.ephemeral,
-                &self.name,
-                &self.settings,
-                connected,
-                outcome,
-            );
+        if let Some((connected, outcome)) = learned {
+            let mut health = self.chat.health();
+            // Only the newest attempt decides the server's state.
+            if self.current() {
+                record(
+                    &mut health,
+                    self.clock.now(),
+                    self.ephemeral,
+                    &self.name,
+                    &self.settings,
+                    connected,
+                    outcome,
+                );
+            }
         }
         self.slot.attempt.send_if_modified(|attempt| {
             let current = attempt.id == self.id && attempt.running;
@@ -1048,10 +1085,16 @@ impl AttemptJob {
         });
     }
 
+    /// Connects and swaps the session in, unless a newer attempt replaced
+    /// this one meanwhile. A replaced attempt closes what it opened and
+    /// leaves the slot to the newer one.
     async fn connect(&self) -> Option<(bool, Outcome)> {
         if self.kind == Kind::Replace {
             let previous = {
                 let mut open = self.slot.open.lock().await;
+                if !self.current() {
+                    return None;
+                }
                 self.slot.clear();
                 open.take()
             };
@@ -1087,9 +1130,9 @@ impl AttemptJob {
             _admission: admission,
         };
         let mut open = self.slot.open.lock().await;
-        // The settings, the chat's access or the chat's slots changed
-        // while connecting.
-        if self.slot.retired() || !self.admitted() {
+        // A newer attempt started, or the settings, the chat's access or
+        // the chat's slots changed while connecting.
+        if !self.current() || !self.admitted() {
             drop(open);
             close(Some(fresh)).await;
             return None;
@@ -1123,7 +1166,7 @@ impl AttemptJob {
             .filter(|entry| entry.settings == self.settings && entry.endpoint == self.endpoint)?;
         if !entry.session.is_connected()
             || !entry.session.needs_discovery()
-            || self.slot.retired()
+            || !self.current()
             || !self.admitted()
         {
             return None;
@@ -1142,6 +1185,12 @@ impl AttemptJob {
         };
         self.slot.clear();
         Some((connected, Outcome::Failed(error)))
+    }
+
+    /// Whether this is still the slot's newest attempt and the chat still
+    /// has the slot.
+    fn current(&self) -> bool {
+        !self.slot.retired() && self.slot.attempt.borrow().id == self.id
     }
 
     fn admitted(&self) -> bool {
