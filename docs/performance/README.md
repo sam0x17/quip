@@ -142,7 +142,8 @@ it is never compared with a baseline, and it cannot become one without
   descendants over the same span (on macOS, whole `iostat` rows).
 - Linux runs on a shared host pin the harness, daemon and TUI to two cores that
   are idle at the start (`taskset`), run at `nice 10` and record the cpuset.
-  Live runs there need a coordinated window.
+  The CPU rule then counts only those cores. Live runs there need a
+  coordinated window.
 
 A fact the harness cannot read (power source, thermal state, pressure) counts
 as a missed precondition, not a pass.

@@ -8,7 +8,10 @@
 //!
 //! - On Linux, host CPU comes from `/proc/stat`, read where the window
 //!   starts and ends, each time right after the measured processes are
-//!   sampled.
+//!   sampled. When the harness, the measured processes and their descendants
+//!   may run on only some of the host's CPUs (`Cpus_allowed_list`, as under
+//!   `taskset`), only those CPUs' lines count: all the measured CPU time
+//!   lands there, and the other CPUs are not theirs to share.
 //! - On macOS, host CPU comes from `iostat -n 0 -w 1`, the one source there
 //!   that needs no privilege. Each row covers the time since the previous
 //!   one, so the measured processes are sampled as each row arrives and the
@@ -28,7 +31,8 @@
 use super::{MAX_CPU_SOME_AVG10, Platform, Pressure, pressure};
 use crate::{metrics, report};
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
+    fmt,
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -49,12 +53,35 @@ pub const NEIGHBOR_COMMANDS: &[&str] = &[
     "lightpanda",
     "quip",
 ];
+/// The most CPUs a CPU list may name; a longer one is not believed.
+const MAX_CPUS: usize = 1 << 16;
+
+/// The CPUs a window's host CPU covers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum CpuScope {
+    /// Every CPU of the host.
+    #[default]
+    Host,
+    /// Only these CPUs, sorted: the harness, the measured processes and
+    /// their descendants were allowed no others (Linux).
+    Cpus(Vec<u32>),
+}
+
+impl fmt::Display for CpuScope {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CpuScope::Host => formatter.write_str("the host"),
+            CpuScope::Cpus(cpus) => write!(formatter, "CPUs {}", format_cpu_list(cpus)),
+        }
+    }
+}
 
 /// Host and measured CPU over the same span of time.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CpuSpan {
+    pub scope: CpuScope,
     pub span: Duration,
-    /// Core-seconds the host's CPUs were busy.
+    /// Core-seconds the scope's CPUs were busy.
     pub host: f64,
     /// CPU time the measured processes, the harness and their descendants
     /// used.
@@ -65,12 +92,14 @@ pub struct CpuSpan {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScenarioConditions {
     pub wall: Duration,
+    /// The CPUs host CPU covers.
+    pub cpu_scope: CpuScope,
     /// The span host and measured CPU were compared over: about the window
     /// on Linux, whole `iostat` rows on macOS (shorter than the window by
     /// the part after the last row, or longer when the window is shorter
     /// than one row). Zero when host CPU is unknown.
     pub cpu_span: Duration,
-    /// Average cores busy on the whole host over `cpu_span`.
+    /// Average cores busy in the scope over `cpu_span`.
     pub host_cpu_cores: Option<f64>,
     /// Average cores the measured processes, the harness and their
     /// descendants used over `cpu_span`, or over the whole window when host
@@ -110,9 +139,13 @@ impl ScenarioConditions {
             Some(cpu) => cores(cpu.measured.as_secs_f64(), cpu.span),
             None => cores(measured_in_window.as_secs_f64(), wall),
         };
+        let (cpu_scope, cpu_span) = cpu.map_or((CpuScope::Host, Duration::ZERO), |cpu| {
+            (cpu.scope, cpu.span)
+        });
         Self {
             wall,
-            cpu_span: cpu.map_or(Duration::ZERO, |cpu| cpu.span),
+            cpu_scope,
+            cpu_span,
             host_cpu_cores,
             measured_cpu_cores,
             other_cpu_cores: host_cpu_cores.map(|host| (host - measured_cpu_cores).max(0.0)),
@@ -131,10 +164,14 @@ impl ScenarioConditions {
     /// caller names the scenario.
     pub fn unqualified_reasons(&self) -> Vec<String> {
         let mut reasons = Vec::new();
+        let scope = match &self.cpu_scope {
+            CpuScope::Host => String::new(),
+            scope => format!(" on {scope}"),
+        };
         match self.other_cpu_cores {
             Some(cores) if cores <= MAX_OTHER_CPU_CORES => {}
             Some(cores) => reasons.push(format!(
-                "CPU outside the measured processes: {cores:.2} cores, limit {MAX_OTHER_CPU_CORES}"
+                "CPU outside the measured processes{scope}: {cores:.2} cores, limit {MAX_OTHER_CPU_CORES}"
             )),
             None => reasons.push("CPU outside the measured processes unknown".into()),
         }
@@ -289,7 +326,7 @@ impl TreeCpu {
 
 /// Builds a [`CpuSpan`] from readings of host CPU and of the measured
 /// processes taken together. Each mark gives the measured processes' CPU
-/// time so far and the host's average busy cores since the previous mark;
+/// time so far and the scope's average busy cores since the previous mark;
 /// an interval whose host CPU is unknown is left out of both.
 #[derive(Clone, Debug, Default)]
 struct CpuMarks {
@@ -311,8 +348,9 @@ impl CpuMarks {
     }
 
     /// The intervals marked so far; `None` before the first whole one.
-    fn span(&self) -> Option<CpuSpan> {
+    fn span(&self, scope: CpuScope) -> Option<CpuSpan> {
         (!self.span.is_zero()).then_some(CpuSpan {
+            scope,
             span: self.span,
             host: self.host,
             measured: self.measured,
@@ -397,7 +435,7 @@ impl Window {
         let mut tree = TreeCpu::default();
         tree.sample(&measured, true);
         let mut marks = CpuMarks::default();
-        let host = HostCpu::start(wake);
+        let host = HostCpu::start(&measured, wake);
         if let HostCpu::ProcStat { at, .. } = &host {
             marks.mark(*at, None, tree.used());
         }
@@ -443,24 +481,33 @@ impl Window {
     /// sample, and the span both cover.
     fn finish_host(&mut self, wakes: &mpsc::Receiver<Wake>) -> Option<CpuSpan> {
         match std::mem::replace(&mut self.host, HostCpu::Unknown) {
-            HostCpu::ProcStat { before, at: _ } => {
+            HostCpu::ProcStat {
+                before,
+                at: _,
+                mut allowed,
+            } => {
                 let after = read_proc_stat();
                 let at = Instant::now();
+                let after = after?;
+                for pid in tree(&self.measured) {
+                    allowed.extend(allowed_cpus(pid).into_iter().flatten());
+                }
+                let scope = cpu_scope(&allowed, &before, &after);
                 self.marks
-                    .mark(at, busy_cores(before, after?), self.tree.used());
-                self.marks.span()
+                    .mark(at, busy_cores(&before, &after, &scope), self.tree.used());
+                self.marks.span(scope)
             }
             #[cfg(target_os = "macos")]
             HostCpu::Iostat(mut iostat) => {
                 let deadline = self.started + macos::FIRST_ROW;
-                while self.marks.span().is_none() {
+                while self.marks.span(CpuScope::Host).is_none() {
                     match wakes.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                         Ok(Wake::Row(row)) => self.row(row),
                         _ => break,
                     }
                 }
                 iostat.stop();
-                self.marks.span()
+                self.marks.span(CpuScope::Host)
             }
             HostCpu::Unknown => {
                 let _ = wakes;
@@ -472,10 +519,12 @@ impl Window {
 
 /// Where host CPU comes from.
 enum HostCpu {
-    /// `/proc/stat` when the window started, and when it was read.
+    /// `/proc/stat` when the window started, when it was read, and the CPUs
+    /// the harness and the measured processes were allowed then.
     ProcStat {
-        before: CpuTimes,
+        before: ProcStatCpus,
         at: Instant,
+        allowed: BTreeSet<u32>,
     },
     /// Rows arrive as [`Wake::Row`].
     #[cfg(target_os = "macos")]
@@ -484,12 +533,21 @@ enum HostCpu {
 }
 
 impl HostCpu {
-    fn start(wake: &mpsc::Sender<Wake>) -> Self {
+    fn start(measured: &[u32], wake: &mpsc::Sender<Wake>) -> Self {
         match Platform::current() {
             Platform::Linux => {
+                let allowed = roots(measured)
+                    .into_iter()
+                    .filter_map(allowed_cpus)
+                    .flatten()
+                    .collect();
                 let before = read_proc_stat();
                 let at = Instant::now();
-                before.map_or(HostCpu::Unknown, |before| HostCpu::ProcStat { before, at })
+                before.map_or(HostCpu::Unknown, |before| HostCpu::ProcStat {
+                    before,
+                    at,
+                    allowed,
+                })
             }
             #[cfg(target_os = "macos")]
             Platform::MacOs => {
@@ -503,23 +561,37 @@ impl HostCpu {
     }
 }
 
-/// Host CPU time from the `cpu` line of `/proc/stat`, in clock ticks, and
-/// the number of CPUs it lists. Guest time is already in user time.
+/// Busy and total time of a `/proc/stat` CPU line, in clock ticks. Guest
+/// time is already in user time.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct CpuTimes {
+pub struct CpuTicks {
     /// user + nice + system + irq + softirq + steal.
     pub busy: u64,
     /// busy + idle + iowait.
     pub total: u64,
-    pub cpus: u32,
 }
 
-/// Parses `/proc/stat`.
-pub fn parse_proc_stat(text: &str) -> Option<CpuTimes> {
-    let line = text.lines().find(|line| line.starts_with("cpu "))?;
-    let fields: Vec<u64> = line
+/// The CPU lines of `/proc/stat`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProcStatCpus {
+    /// The `cpu` line: every CPU together.
+    pub all: CpuTicks,
+    /// The `cpuN` lines of the online CPUs, by N, sorted.
+    pub each: Vec<(u32, CpuTicks)>,
+}
+
+impl ProcStatCpus {
+    fn cpu(&self, cpu: u32) -> Option<CpuTicks> {
+        self.each
+            .binary_search_by_key(&cpu, |(number, _)| *number)
+            .ok()
+            .map(|index| self.each[index].1)
+    }
+}
+
+fn parse_cpu_ticks(fields: &str) -> Option<CpuTicks> {
+    let fields: Vec<u64> = fields
         .split_whitespace()
-        .skip(1)
         .map(|field| field.parse().ok())
         .collect::<Option<_>>()?;
     if fields.len() < 4 {
@@ -529,29 +601,129 @@ pub fn parse_proc_stat(text: &str) -> Option<CpuTimes> {
     let busy = [0, 1, 2, 5, 6, 7]
         .into_iter()
         .fold(0u64, |sum, index| sum.saturating_add(field(index)));
-    let cpus = text
-        .lines()
-        .filter(|line| {
-            line.strip_prefix("cpu")
-                .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
-        })
-        .count();
-    Some(CpuTimes {
+    Some(CpuTicks {
         busy,
         total: busy.saturating_add(field(3)).saturating_add(field(4)),
-        cpus: u32::try_from(cpus).ok()?,
     })
 }
 
-/// Average cores busy between two `/proc/stat` readings.
-pub fn busy_cores(before: CpuTimes, after: CpuTimes) -> Option<f64> {
-    let total = after.total.checked_sub(before.total)?;
-    let busy = after.busy.checked_sub(before.busy)?;
-    (total > 0 && after.cpus > 0).then(|| busy as f64 / total as f64 * f64::from(after.cpus))
+/// Parses the CPU lines of `/proc/stat`.
+pub fn parse_proc_stat(text: &str) -> Option<ProcStatCpus> {
+    let mut all = None;
+    let mut each = Vec::new();
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("cpu") else {
+            continue;
+        };
+        if let Some(fields) = rest.strip_prefix(' ') {
+            all = Some(parse_cpu_ticks(fields)?);
+        } else if let Some((number, fields)) = rest.split_once(' ')
+            && let Ok(number) = number.parse::<u32>()
+        {
+            each.push((number, parse_cpu_ticks(fields)?));
+        }
+    }
+    each.sort_unstable_by_key(|(number, _)| *number);
+    each.dedup_by_key(|(number, _)| *number);
+    Some(ProcStatCpus { all: all?, each })
 }
 
-fn read_proc_stat() -> Option<CpuTimes> {
+/// The scope for the CPUs in `allowed` between two `/proc/stat` readings:
+/// the host when `allowed` is empty (unknown) or holds every CPU online in
+/// both, else the allowed CPUs online in both.
+pub fn cpu_scope(allowed: &BTreeSet<u32>, before: &ProcStatCpus, after: &ProcStatCpus) -> CpuScope {
+    let online: Vec<u32> = after
+        .each
+        .iter()
+        .map(|(cpu, _)| *cpu)
+        .filter(|cpu| before.cpu(*cpu).is_some())
+        .collect();
+    let scoped: Vec<u32> = online
+        .iter()
+        .copied()
+        .filter(|cpu| allowed.contains(cpu))
+        .collect();
+    if scoped.is_empty() || scoped.len() == online.len() {
+        CpuScope::Host
+    } else {
+        CpuScope::Cpus(scoped)
+    }
+}
+
+/// Average cores busy in `scope` between two `/proc/stat` readings.
+pub fn busy_cores(before: &ProcStatCpus, after: &ProcStatCpus, scope: &CpuScope) -> Option<f64> {
+    let (busy, total, cpus) = match scope {
+        CpuScope::Host => (
+            after.all.busy.checked_sub(before.all.busy)?,
+            after.all.total.checked_sub(before.all.total)?,
+            after.each.len(),
+        ),
+        CpuScope::Cpus(scope) => {
+            let (mut busy, mut total, mut cpus) = (0u64, 0u64, 0usize);
+            for cpu in scope {
+                let (Some(start), Some(end)) = (before.cpu(*cpu), after.cpu(*cpu)) else {
+                    continue;
+                };
+                busy = busy.saturating_add(end.busy.checked_sub(start.busy)?);
+                total = total.saturating_add(end.total.checked_sub(start.total)?);
+                cpus += 1;
+            }
+            (busy, total, cpus)
+        }
+    };
+    (total > 0 && cpus > 0).then(|| busy as f64 / total as f64 * cpus as f64)
+}
+
+fn read_proc_stat() -> Option<ProcStatCpus> {
     parse_proc_stat(&super::read("/proc/stat")?)
+}
+
+/// The CPUs a Linux process may run on.
+fn allowed_cpus(pid: u32) -> Option<Vec<u32>> {
+    let status = super::read(&format!("/proc/{pid}/status"))?;
+    parse_cpu_list(&super::parse_status_cpus(&status)?)
+}
+
+/// A Linux CPU list such as `0-3,8,10-11` (`Cpus_allowed_list`), sorted.
+/// `None` when it is malformed or names implausibly many CPUs.
+pub fn parse_cpu_list(text: &str) -> Option<Vec<u32>> {
+    let mut cpus = BTreeSet::new();
+    for part in text.trim().split(',') {
+        let (first, last) = match part.split_once('-') {
+            Some((first, last)) => (first.trim().parse().ok()?, last.trim().parse().ok()?),
+            None => {
+                let cpu: u32 = part.trim().parse().ok()?;
+                (cpu, cpu)
+            }
+        };
+        if last < first || (last - first) as usize >= MAX_CPUS - cpus.len().min(MAX_CPUS) {
+            return None;
+        }
+        cpus.extend(first..=last);
+    }
+    Some(cpus.into_iter().collect())
+}
+
+/// A sorted CPU list in `Cpus_allowed_list` form: `0-3,8,10-11`.
+pub fn format_cpu_list(cpus: &[u32]) -> String {
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    for &cpu in cpus {
+        match ranges.last_mut() {
+            Some((_, last)) if last.checked_add(1) == Some(cpu) => *last = cpu,
+            _ => ranges.push((cpu, cpu)),
+        }
+    }
+    ranges
+        .into_iter()
+        .map(|(first, last)| {
+            if first == last {
+                first.to_string()
+            } else {
+                format!("{first}-{last}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// One data row of `iostat`.
@@ -686,25 +858,171 @@ softirq 183433 0 21755 12 39 1137 231 21459 2263
     fn proc_stat_gives_busy_cores() {
         let before = parse_proc_stat(PROC_STAT).unwrap();
         assert_eq!(
-            before,
-            CpuTimes {
+            before.all,
+            CpuTicks {
                 busy: 10_132_153 + 290_696 + 3_084_719 + 25_195 + 1_000,
                 total: 10_132_153 + 290_696 + 3_084_719 + 25_195 + 1_000 + 46_828_483 + 16_683,
-                cpus: 2,
             }
         );
+        assert_eq!(
+            before.each,
+            [
+                (
+                    0,
+                    CpuTicks {
+                        busy: 1_393_280 + 32_966 + 572_056 + 17_875,
+                        total: 1_393_280 + 32_966 + 572_056 + 17_875 + 13_343_292 + 6_130,
+                    }
+                ),
+                (
+                    1,
+                    CpuTicks {
+                        busy: 1_335_466 + 32_713 + 570_321 + 3_014,
+                        total: 1_335_466 + 32_713 + 570_321 + 3_014 + 13_356_917 + 5_100,
+                    }
+                ),
+            ]
+        );
         // 150 busy ticks of 200 on two CPUs: one and a half cores.
-        let after = CpuTimes {
-            busy: before.busy + 150,
-            total: before.total + 200,
-            ..before
+        let after = ProcStatCpus {
+            all: CpuTicks {
+                busy: before.all.busy + 150,
+                total: before.all.total + 200,
+            },
+            ..before.clone()
         };
-        assert_eq!(busy_cores(before, after), Some(1.5));
-        assert_eq!(busy_cores(after, before), None);
-        assert_eq!(busy_cores(before, before), None);
+        assert_eq!(busy_cores(&before, &after, &CpuScope::Host), Some(1.5));
+        assert_eq!(busy_cores(&after, &before, &CpuScope::Host), None);
+        assert_eq!(busy_cores(&before, &before, &CpuScope::Host), None);
         assert_eq!(parse_proc_stat("cpu  1 2 x 4\n"), None);
         assert_eq!(parse_proc_stat("cpu  1 2\n"), None);
+        assert_eq!(parse_proc_stat("cpu  1 2 3 4\ncpu0 1 2\n"), None);
         assert_eq!(parse_proc_stat("intr 1 2 3\n"), None);
+        assert_eq!(parse_proc_stat("cpu0 1 2 3 4\n"), None);
+    }
+
+    /// `/proc/stat` on a four-CPU host 100 ticks later, with each CPU's
+    /// busy ticks given.
+    fn four_cpus(busy: [u64; 4]) -> (ProcStatCpus, ProcStatCpus) {
+        let line =
+            |name: &str, user: u64, idle: u64| format!("{name} {user} 0 0 {idle} 0 0 0 0 0 0\n");
+        let start = [
+            line("cpu ", 4_000, 36_000),
+            line("cpu0", 1_000, 9_000),
+            line("cpu1", 1_000, 9_000),
+            line("cpu2", 1_000, 9_000),
+            line("cpu3", 1_000, 9_000),
+            "intr 1 2 3\n".to_owned(),
+        ]
+        .concat();
+        let total: u64 = busy.iter().sum();
+        let mut end = line("cpu ", 4_000 + total, 36_000 + 400 - total);
+        for (cpu, busy) in busy.iter().enumerate() {
+            end.push_str(&line(
+                &format!("cpu{cpu}"),
+                1_000 + busy,
+                9_000 + 100 - busy,
+            ));
+        }
+        (
+            parse_proc_stat(&start).unwrap(),
+            parse_proc_stat(&end).unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_cpuset_counts_only_its_own_cpus() {
+        // Training jobs keep CPUs 0 and 1 busy; 2 and 3, the run's, are
+        // idle but for the measured processes' 30 ticks on CPU 2.
+        let (before, after) = four_cpus([100, 100, 30, 0]);
+        let pinned = BTreeSet::from([2, 3]);
+        let scope = cpu_scope(&pinned, &before, &after);
+        assert_eq!(scope, CpuScope::Cpus(vec![2, 3]));
+        assert_eq!(scope.to_string(), "CPUs 2-3");
+        assert_eq!(busy_cores(&before, &after, &scope), Some(0.3));
+        assert_eq!(busy_cores(&before, &after, &CpuScope::Host), Some(2.3));
+
+        // Over the same 100 ticks, one second at 100 Hz, the measured
+        // processes used 30: nothing else ran beside them.
+        let span = |scope: CpuScope| {
+            let started = Instant::now();
+            let mut marks = CpuMarks::default();
+            marks.mark(started, None, Duration::ZERO);
+            marks.mark(
+                started + Duration::from_secs(1),
+                busy_cores(&before, &after, &scope),
+                Duration::from_millis(300),
+            );
+            marks.span(scope)
+        };
+        let pinned_run = ScenarioConditions::from_samples(
+            Duration::from_secs(1),
+            span(scope.clone()),
+            Duration::from_millis(300),
+            &[],
+        );
+        assert_eq!(pinned_run.cpu_scope, scope);
+        assert!(pinned_run.other_cpu_cores.unwrap() < 1e-9, "{pinned_run:?}");
+        // Counted over the whole host, the training jobs disqualify it.
+        let host_run = ScenarioConditions::from_samples(
+            Duration::from_secs(1),
+            span(CpuScope::Host),
+            Duration::from_millis(300),
+            &[],
+        );
+        assert!((host_run.other_cpu_cores.unwrap() - 2.0).abs() < 1e-9);
+
+        // A busy neighbor on the run's CPUs still counts.
+        let (before, after) = four_cpus([0, 0, 30, 90]);
+        assert_eq!(busy_cores(&before, &after, &scope), Some(1.2));
+
+        // Every CPU, or an unknown set, is the host.
+        assert_eq!(
+            cpu_scope(&BTreeSet::from([0, 1, 2, 3, 7]), &before, &after),
+            CpuScope::Host
+        );
+        assert_eq!(cpu_scope(&BTreeSet::new(), &before, &after), CpuScope::Host);
+        assert_eq!(
+            cpu_scope(&BTreeSet::from([9]), &before, &after),
+            CpuScope::Host
+        );
+        // A CPU offline in either reading is left out.
+        let mut offline = after.clone();
+        offline.each.retain(|(cpu, _)| *cpu != 3);
+        assert_eq!(
+            cpu_scope(&BTreeSet::from([2, 3]), &before, &offline),
+            CpuScope::Cpus(vec![2])
+        );
+        assert_eq!(
+            busy_cores(&before, &offline, &CpuScope::Cpus(vec![2, 3])),
+            Some(0.3)
+        );
+        assert_eq!(busy_cores(&before, &after, &CpuScope::Cpus(vec![9])), None);
+    }
+
+    #[test]
+    fn cpu_lists_parse_and_format() {
+        assert_eq!(parse_cpu_list("2-3\n"), Some(vec![2, 3]));
+        assert_eq!(
+            parse_cpu_list("0-3,8,10-11"),
+            Some(vec![0, 1, 2, 3, 8, 10, 11])
+        );
+        assert_eq!(parse_cpu_list("5"), Some(vec![5]));
+        assert_eq!(parse_cpu_list("3,1-2,2"), Some(vec![1, 2, 3]));
+        for malformed in ["", "a", "3-1", "1-", "1,,2", "0-4294967295"] {
+            assert_eq!(parse_cpu_list(malformed), None, "{malformed}");
+        }
+        assert_eq!(format_cpu_list(&[0, 1, 2, 3, 8, 10, 11]), "0-3,8,10-11");
+        assert_eq!(format_cpu_list(&[2]), "2");
+        assert_eq!(format_cpu_list(&[]), "");
+        assert_eq!(
+            format_cpu_list(&[u32::MAX - 1, u32::MAX]),
+            "4294967294-4294967295"
+        );
+        assert_eq!(
+            parse_cpu_list(&format_cpu_list(&[1, 4, 5, 6, 9])),
+            Some(vec![1, 4, 5, 6, 9])
+        );
     }
 
     #[test]
@@ -773,7 +1091,7 @@ softirq 183433 0 21755 12 39 1137 231 21459 2263
         let mut previous = None;
         // The rows that arrived by the stop, then, if none was whole, the
         // next one.
-        while row <= stop || marks.span().is_none() {
+        while row <= stop || marks.span(CpuScope::Host).is_none() {
             let cores = previous.map(|previous| host(previous, row));
             let tree = Duration::from_secs_f64(used(Duration::ZERO, row));
             marks.mark(started + row, cores, tree);
@@ -783,7 +1101,7 @@ softirq 183433 0 21755 12 39 1137 231 21459 2263
         let waited = previous.unwrap().saturating_sub(stop);
         let conditions = ScenarioConditions::from_samples(
             stop,
-            marks.span(),
+            marks.span(CpuScope::Host),
             Duration::from_secs_f64(used(Duration::ZERO, stop)),
             &[],
         );
@@ -843,12 +1161,12 @@ softirq 183433 0 21755 12 39 1137 231 21459 2263
         marks.mark(started + second, Some(1.5), second);
         marks.mark(started + 2 * second, None, 5 * second);
         marks.mark(started + 3 * second, Some(2.5), 7 * second);
-        let span = marks.span().unwrap();
+        let span = marks.span(CpuScope::Host).unwrap();
         assert_eq!(
             (span.span, span.host, span.measured),
             (2 * second, 4.0, 3 * second)
         );
-        assert_eq!(CpuMarks::default().span(), None);
+        assert_eq!(CpuMarks::default().span(CpuScope::Host), None);
     }
 
     fn sampled(memory: &str, cpu_avg10: Option<f64>) -> Pressure {
@@ -861,6 +1179,7 @@ softirq 183433 0 21755 12 39 1137 231 21459 2263
 
     fn host_span(seconds: u64, host_cores: f64, measured: Duration) -> Option<CpuSpan> {
         Some(CpuSpan {
+            scope: CpuScope::Host,
             span: Duration::from_secs(seconds),
             host: host_cores * seconds as f64,
             measured,
@@ -901,6 +1220,14 @@ softirq 183433 0 21755 12 39 1137 231 21459 2263
                 "memory pressure: warn",
                 "CPU pressure: some avg10 12.50, limit 10",
             ]
+        );
+        let pinned = ScenarioConditions {
+            cpu_scope: CpuScope::Cpus(vec![2, 3]),
+            ..busy.clone()
+        };
+        assert_eq!(
+            pinned.unqualified_reasons()[0],
+            "CPU outside the measured processes on CPUs 2-3: 2.50 cores, limit 0.5"
         );
 
         // Without host CPU, the measured share is over the whole window.
@@ -1117,6 +1444,7 @@ softirq 183433 0 21755 12 39 1137 231 21459 2263
         assert!(!conditions.cpu_span.is_zero());
         if Platform::current() == Platform::MacOs {
             assert!(conditions.memory_pressure.is_some(), "{conditions:?}");
+            assert_eq!(conditions.cpu_scope, CpuScope::Host);
         }
     }
 
