@@ -57,6 +57,15 @@ pub(crate) fn bytes_within(tokens: u64) -> u64 {
     tokens.saturating_mul(8) / 9
 }
 
+/// What controller notes add to the checkpoint message that restates them.
+pub fn notes_tokens(notes: &str) -> u64 {
+    if notes.trim().is_empty() {
+        0
+    } else {
+        estimate_text(notes.trim()).tokens.saturating_add(1)
+    }
+}
+
 pub fn estimate_text(text: &str) -> TokenEstimate {
     TokenEstimate::new(byte_tokens(text.len() as u64))
 }
@@ -517,6 +526,9 @@ pub struct PreparedCheckpoint {
     pub source_revision: Revision,
     pub first_kept: Option<NodeId>,
     pub summary: String,
+    /// What the controller restates after the summary; empty for nothing.
+    /// The plan that produced the checkpoint must have budgeted for it.
+    pub controller_notes: String,
     pub excerpted_mail: Option<NodeId>,
     pub system_checkpoint: SystemPatch,
     pub estimated_tokens_before: TokenEstimate,
@@ -529,8 +541,17 @@ impl PreparedCheckpoint {
     pub fn matches_revision(&self, current: Revision) -> bool {
         self.source_revision == current
     }
+    /// Restate `notes` after the summary. The plan must have counted
+    /// `notes_tokens(notes)` among its fixed costs.
+    #[must_use]
+    pub fn with_controller_notes(mut self, notes: String) -> Self {
+        self.controller_notes = notes;
+        self
+    }
+
     pub fn into_payload(self) -> NodePayload {
         let notes = CheckpointNotes {
+            text: self.controller_notes,
             excerpted_mail: self.excerpted_mail,
         };
         NodePayload::Compaction {
@@ -931,6 +952,7 @@ pub async fn prepare_checkpoint_with_progress<P: SummaryProvider>(
         source_revision: plan.source_revision,
         first_kept: plan.first_kept,
         summary: result.text,
+        controller_notes: String::new(),
         excerpted_mail: plan.excerpted_mail,
         system_checkpoint: plan.system_checkpoint,
         estimated_tokens_before: plan.estimated_tokens_before,

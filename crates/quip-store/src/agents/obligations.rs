@@ -3,6 +3,7 @@
 
 use super::*;
 use serde::Deserialize;
+use std::fmt::Write;
 
 /// A question someone asked and its recipient has not answered.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -608,3 +609,143 @@ pub(super) fn capture(
     )?;
     Ok(Some(id))
 }
+
+/// The most entries of each kind checkpoint notes list.
+const NOTE_ENTRIES: u32 = 16;
+
+/// What a compaction checkpoint of `id` restates after the model's summary,
+/// read from the journal rather than the conversation: the questions `id`
+/// owes and awaits, its child agents, and how much of the mail it sent is
+/// held. `None` when there is nothing to say.
+pub(super) fn checkpoint_notes(c: &Connection, id: SessionId) -> Result<Option<String>> {
+    if !schema_available(c)? {
+        return Ok(None);
+    }
+    let agent = find_agent(c, id)?;
+    let describe = |peer: SessionId| -> Result<String> {
+        let name = session_label(c, peer)?;
+        Ok(
+            if agent.as_ref().is_some_and(|agent| agent.parent_id == peer) {
+                format!("your parent, {name}")
+            } else if find_agent(c, peer)?.is_some_and(|child| child.parent_id == id) {
+                format!("{name} (your child agent)")
+            } else {
+                name
+            },
+        )
+    };
+    let more = |shown: usize, text: &mut String| {
+        if shown > NOTE_ENTRIES as usize {
+            text.push_str("- and more, which are not shown.\n");
+        }
+    };
+    let mut sections = Vec::new();
+    let owed = owed_questions(c, id, NOTE_ENTRIES + 1)?;
+    if !owed.is_empty() {
+        let mut text = String::from("Questions you owe answers to:\n");
+        for question in owed.iter().take(NOTE_ENTRIES as usize) {
+            let _ = writeln!(
+                text,
+                "- {} from {}{}: \"{}\". Answer with agent_send {}.",
+                question.id,
+                describe(question.asker)?,
+                if question.waiting {
+                    ", who is waiting"
+                } else {
+                    ""
+                },
+                preview(&question.body, 200),
+                mail::answer_call(question.asker, question.id)
+            );
+        }
+        more(owed.len(), &mut text);
+        sections.push(text);
+    }
+    let awaited = asked_questions(c, id, NOTE_ENTRIES + 1)?;
+    if !awaited.is_empty() {
+        let mut text = String::from(
+            "Questions you are waiting for answers to; each answer arrives automatically:\n",
+        );
+        for question in awaited.iter().take(NOTE_ENTRIES as usize) {
+            let _ = writeln!(
+                text,
+                "- {} to {}: \"{}\"",
+                question.id,
+                describe(question.owner)?,
+                preview(&question.body, 200)
+            );
+        }
+        more(awaited.len(), &mut text);
+        sections.push(text);
+    }
+    let children: Vec<AgentRecord> = page_records(
+        c,
+        "SELECT record FROM agents WHERE parent_id = ?1
+         ORDER BY state IN ('complete','failed','cancelled'), id LIMIT ?2",
+        params![id.to_string(), NOTE_ENTRIES + 1],
+    )?;
+    if !children.is_empty() {
+        let mut text = String::from("Your child agents:\n");
+        for child in children.iter().take(NOTE_ENTRIES as usize) {
+            let state = serde_json::to_value(child.state)?;
+            let _ = write!(
+                text,
+                "- {} ({}): {}",
+                session_label(c, child.id)?,
+                child.id,
+                state.as_str().unwrap_or("unknown")
+            );
+            if let Some(reason) = child.reason.as_deref().filter(|reason| !reason.is_empty()) {
+                let _ = write!(text, " ({})", preview(reason, 120));
+            }
+            text.push('\n');
+        }
+        if children.len() > NOTE_ENTRIES as usize {
+            text.push_str("- and more; agent_list lists them all.\n");
+        }
+        sections.push(text);
+    }
+    let held: Vec<(String, i64)> = {
+        let mut statement = c.prepare(HELD_MAIL)?;
+        statement
+            .query_map([id.to_string()], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    if !held.is_empty() {
+        let mut text = String::from("Held mail, which its recipient reads when that changes:\n");
+        for (recipient, count) in held {
+            let recipient: SessionId = recipient
+                .parse()
+                .map_err(|_| StoreError::Corrupt("invalid mail recipient".into()))?;
+            let _ = writeln!(
+                text,
+                "- {count} {} you sent to {}",
+                if count == 1 { "message" } else { "messages" },
+                describe(recipient)?
+            );
+        }
+        sections.push(text);
+    }
+    if sections.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "Quip's notes at this checkpoint, from its records:\n\n{}",
+        sections.join("\n").trim_end()
+    )))
+}
+
+/// Unread agent mail a session sent that is held, by recipient: held when
+/// it was accepted, or later reported held to the sender.
+const HELD_MAIL: &str = "
+    SELECT m.recipient, count(*) FROM mail m JOIN agent_mail a ON a.id = m.id
+        JOIN mailbox_cursors b ON b.session_id = m.recipient
+    WHERE m.sender = ?1 AND m.recipient != m.sender AND m.sequence > b.consumed
+      AND json_extract(a.record, '$.origin') = 'agent'
+      AND (json_extract(a.delivery, '$.decision.kind') = 'held'
+           OR EXISTS(SELECT 1 FROM mail n JOIN agent_mail na ON na.id = n.id,
+                         json_each(na.record, '$.event.mail') e
+                     WHERE n.recipient = m.sender AND n.sender = m.recipient
+                       AND json_extract(na.record, '$.event.kind') = 'held'
+                       AND e.value = m.id))
+    GROUP BY m.recipient ORDER BY min(m.sequence) LIMIT 16";

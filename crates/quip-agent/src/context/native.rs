@@ -1,6 +1,6 @@
 use super::{
     BRANCH_PREFIX, BRANCH_SUFFIX, IssueKind, MessageGroup, ProjectionError, ProjectionIssue,
-    SystemState, compaction_message,
+    SystemState, checkpoint_message,
     groups::{MessageShape, group_messages},
     system::SystemAccumulator,
     user_shell_message,
@@ -166,6 +166,7 @@ impl ProjectionBuilder {
                 NodePayload::Compaction {
                     summary,
                     system_checkpoint,
+                    controller_notes,
                     ..
                 } if index == 0 => {
                     result.checkpoint_summary = Some(summary.clone());
@@ -178,7 +179,12 @@ impl ProjectionBuilder {
                             "compaction requires nonempty summary text",
                         ));
                     }
-                    Some(compaction_message(summary))
+                    Some(checkpoint_message(
+                        summary,
+                        controller_notes
+                            .as_ref()
+                            .map_or("", |notes| notes.text.as_str()),
+                    ))
                 }
                 NodePayload::Compaction { .. } => None,
                 NodePayload::BranchSummary { summary, .. } => Some(Message::text(

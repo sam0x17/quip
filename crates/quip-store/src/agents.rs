@@ -429,6 +429,14 @@ impl Store {
         obligations::envelope(&self.connection, id, items, now)
     }
 
+    /// What a compaction checkpoint of `id` restates after the model's
+    /// summary: the questions it owes and awaits, its child agents, and how
+    /// much of the mail it sent is held. `None` when there is nothing to say.
+    pub fn checkpoint_notes(&self, id: SessionId) -> Result<Option<String>> {
+        let snapshot = self.connection.unchecked_transaction()?;
+        obligations::checkpoint_notes(&snapshot, id)
+    }
+
     /// The whole messages `mail`, for `agent_mail_read`: each one `id` sent,
     /// or received and has already been shown. Anything else is refused,
     /// naming it, and nothing is read.

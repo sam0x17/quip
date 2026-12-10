@@ -974,3 +974,40 @@ fn an_answer_wait_on_a_finished_agent_holds_until_it_answers() {
         Some(false)
     );
 }
+
+#[test]
+fn checkpoint_notes_count_held_mail_and_are_absent_without_relations() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    assert_eq!(fixture.store.checkpoint_notes(root).unwrap(), None);
+    let (child, actor) = running_child(&mut fixture, root);
+    // The root has no live run, and the engine is stopped: its mail is held.
+    fixture.policy.engine_available = false;
+    for body in ["First finding.", "Second finding."] {
+        let held = accepted(
+            fixture
+                .operation(actor, &send(child.id, root, MailKind::Update, None, body))
+                .unwrap(),
+        );
+        assert!(matches!(
+            held.delivery.as_ref().map(|delivery| &delivery.decision),
+            Some(DeliveryDecision::Held {
+                reason: HoldReason::EngineStopped
+            })
+        ));
+    }
+    let notes = fixture.store.checkpoint_notes(child.id).unwrap().unwrap();
+    assert!(
+        notes.contains("Held mail, which its recipient reads when that changes:\n- 2 messages you sent to your parent,"),
+        "{notes}"
+    );
+    let notes = fixture.store.checkpoint_notes(root).unwrap().unwrap();
+    assert!(
+        notes.contains(&format!(
+            "Your child agents:\n- Research child ({}): running",
+            child.id
+        )),
+        "{notes}"
+    );
+    assert!(!notes.contains("Held mail"), "{notes}");
+}

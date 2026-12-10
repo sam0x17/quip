@@ -174,6 +174,11 @@ pub enum ImportedMetadata {
 /// What Quip adds to a compaction checkpoint beside the model's summary.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointNotes {
+    /// Facts the controller restates after the summary, such as the
+    /// questions the session owes and awaits. They are written anew at each
+    /// checkpoint and never summarized.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
     /// A kept agent mail node too large to keep whole, which is shown as
     /// excerpts. `agent_mail_read` returns its messages in full.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -61,11 +61,23 @@ impl Executor {
         reason: CompactionReason,
         (cancellation, revoked): (&Cancellation, Option<&Cancellation>),
     ) -> Result<bool, ExecutorError> {
+        // The notes follow the summary in every later request, so the plan
+        // makes room for them as it does for the system prompt.
+        let notes = self
+            .journal
+            .controller_notes(loaded.branch.session_id)
+            .await?
+            .unwrap_or_default();
+        let mut costs = costs.clone();
+        costs.fixed.other = costs
+            .fixed
+            .other
+            .saturating_add(compaction::notes_tokens(&notes));
         let plan = compaction::plan_compaction(
             &loaded.projection,
             loaded.branch.context_revision,
             policy,
-            costs.clone(),
+            costs,
             reason,
         )
         .map_err(|error| match error {
@@ -90,6 +102,7 @@ impl Executor {
             result = &mut preparation => result,
         }
         .map_err(|error| ExecutorError::Invariant(error.to_string()))?;
+        let prepared = prepared.with_controller_notes(notes);
         if cancellation.is_cancelled() {
             return Err(ExecutorError::Invariant("compaction cancelled".into()));
         }

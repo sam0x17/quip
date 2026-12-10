@@ -222,6 +222,10 @@ impl Journal for MemoryJournal {
     ) -> JournalFuture<'_, Option<MailEnvelope>> {
         Box::pin(async move { self.store.lock().unwrap().mail_envelope(id, &items, 1_000) })
     }
+
+    fn controller_notes(&self, id: SessionId) -> JournalFuture<'_, Option<String>> {
+        Box::pin(async move { self.store.lock().unwrap().checkpoint_notes(id) })
+    }
 }
 
 struct NoProcesses;

@@ -835,3 +835,91 @@ async fn agent_mail_read_returns_full_bodies() {
     };
     assert!(refusal.contains("has not reached you yet"), "{refusal}");
 }
+
+#[tokio::test]
+async fn controller_notes_restate_open_questions() {
+    let server = FakeServer::start(vec![
+        capacity_error(),
+        answer("The user asked for a file write, a read and a report."),
+        answer("I will answer the child next."),
+    ])
+    .await;
+    let fixture = Fixture::new(server.endpoint.clone());
+    let (root, child) = (fixture.run.session_id, child_of(&fixture));
+    let actor = running_child(&fixture, child);
+    let (owed, awaited) = (MailId::new(), MailId::new());
+    send_with_id(
+        &fixture,
+        actor,
+        owed,
+        (child, root),
+        MailKind::Question,
+        "Which configuration file should I read first?",
+    );
+    send_with_id(
+        &fixture,
+        AgentActor::User,
+        awaited,
+        (root, child),
+        MailKind::Question,
+        "How far along are you?",
+    );
+    assert_eq!(
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new())
+            .await
+            .unwrap(),
+        TurnOutcome::Completed
+    );
+    let notes = fixture
+        .history()
+        .into_iter()
+        .find_map(|node| match node.payload {
+            NodePayload::Compaction {
+                controller_notes, ..
+            } => controller_notes,
+            _ => None,
+        })
+        .expect("the checkpoint restates obligations")
+        .text;
+    let expected = [
+        "Quip's notes at this checkpoint, from its records:".to_owned(),
+        "Questions you owe answers to:".to_owned(),
+        format!(
+            r#"- {owed} from Research child (your child agent): "Which configuration file should I read first?". Answer with agent_send {{"recipient": "{child}", "kind": "answer", "reply_to": "{owed}", "body": "..."}}."#
+        ),
+        "Questions you are waiting for answers to; each answer arrives automatically:".to_owned(),
+        format!(r#"- {awaited} to Research child (your child agent): "How far along are you?""#),
+        "Your child agents:".to_owned(),
+        format!("- Research child ({child}): running"),
+    ];
+    for line in &expected {
+        assert!(notes.lines().any(|text| text == line), "{line}\n{notes}");
+    }
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 3);
+    let retry = &requests[2]["messages"];
+    let checkpoint = retry
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["content"].to_string().contains("<summary>"))
+        .expect("the retry starts from the checkpoint")
+        .to_string();
+    assert!(checkpoint.contains("Questions you owe answers to:"));
+    assert!(checkpoint.contains(&owed.to_string()));
+    // The question itself was unread, so it stays verbatim after the notes.
+    assert!(retry.as_array().unwrap().iter().any(|message| {
+        message["role"] == "tool"
+            && message["content"]
+                .to_string()
+                .contains("Which configuration file should I read first?")
+    }));
+    assert!(
+        !requests[1]["messages"]
+            .to_string()
+            .contains("Quip's notes at this checkpoint"),
+        "the notes are never summarized"
+    );
+}

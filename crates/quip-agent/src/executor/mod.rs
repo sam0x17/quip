@@ -108,6 +108,12 @@ pub trait Journal: Send + Sync {
     ) -> JournalFuture<'_, Option<MailEnvelope>> {
         Box::pin(async { Ok(None) })
     }
+    /// What a compaction checkpoint restates after the model's summary: the
+    /// questions the session owes and awaits, its children and its held
+    /// mail. `None` adds nothing.
+    fn controller_notes(&self, _id: SessionId) -> JournalFuture<'_, Option<String>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 /// Lets the engine track work from the moment an executor enters its inference

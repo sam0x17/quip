@@ -155,4 +155,8 @@ impl Journal for JournalHandle {
     ) -> JournalFuture<'_, Option<MailEnvelope>> {
         Box::pin(self.call(move |store| store.mail_envelope(id, &items, crate::now_ms())))
     }
+
+    fn controller_notes(&self, id: SessionId) -> JournalFuture<'_, Option<String>> {
+        Box::pin(self.call(move |store| store.checkpoint_notes(id)))
+    }
 }
