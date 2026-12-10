@@ -11,7 +11,12 @@ use quip_runtime::{
     service::{ServiceResult, ServiceStatus},
 };
 use quip_types::{AgentPermissions, DaemonIdentity};
+use serde_json::{Value, json};
 use std::{os::unix::fs::PermissionsExt, path::Path};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+};
 
 const NO_SHELL: AgentPermissions = AgentPermissions {
     shell: false,
@@ -757,82 +762,72 @@ async fn saving_with_no_edits_after_a_live_save_restarts_nothing() {
     daemon.stop().await;
 }
 
-/// T18 end to end. While a foreground daemon waits for the model, a save of
-/// full permissions with a model change applies the permissions to the
-/// running turn's next request; the model waits for a restart.
-#[tokio::test]
-async fn a_permission_saved_with_a_model_reaches_the_next_request_of_a_running_turn() {
-    use quip_types::{
-        BranchId, Command, CommandRequest, CommandResult, Message, NodeId, Role, RunId, SessionId,
-    };
-    use serde_json::{Value, json};
-    use tokio::{
-        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-        net::{TcpListener, TcpStream},
-    };
-
-    async fn bounded<T>(future: impl std::future::Future<Output = T>) -> T {
-        tokio::time::timeout(Duration::from_secs(10), future)
-            .await
-            .expect("bounded")
-    }
-    async fn request(listener: &TcpListener) -> (TcpStream, Value) {
-        let (stream, _) = bounded(listener.accept()).await.unwrap();
-        let mut stream = BufReader::new(stream);
-        let mut length = None;
-        loop {
-            let mut line = String::new();
-            assert!(bounded(stream.read_line(&mut line)).await.unwrap() > 0);
-            if line == "\r\n" {
-                break;
-            }
-            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                length = Some(value.trim().parse::<usize>().unwrap());
-            }
+/// Reads one chat-completions request from the loopback model endpoint.
+async fn model_request(listener: &TcpListener) -> (TcpStream, Value) {
+    let (stream, _) = bounded(listener.accept()).await.unwrap();
+    let mut stream = BufReader::new(stream);
+    let mut length = None;
+    loop {
+        let mut line = String::new();
+        assert!(bounded(stream.read_line(&mut line)).await.unwrap() > 0);
+        if line == "\r\n" {
+            break;
         }
-        let mut body = vec![0; length.unwrap()];
-        bounded(stream.read_exact(&mut body)).await.unwrap();
-        (stream.into_inner(), serde_json::from_slice(&body).unwrap())
-    }
-    async fn reply(stream: &mut TcpStream, delta: Value, finish: &str) {
-        let body = format!(
-            "data: {}\n\ndata: [DONE]\n\n",
-            json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}]})
-        );
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        bounded(stream.write_all(response.as_bytes()))
-            .await
-            .unwrap();
-        bounded(stream.shutdown()).await.unwrap();
-    }
-    fn offers(request: &Value, name: &str) -> bool {
-        request["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|tool| tool["function"]["name"] == name)
-    }
-    async fn ask(client: &mut Client, action: ClientAction) -> Box<quip_types::CommandOutcome> {
-        match bounded(client.request(action)).await.unwrap() {
-            ServerResult::Command(outcome) => outcome,
-            _ => panic!("expected a command outcome"),
+        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            length = Some(value.trim().parse::<usize>().unwrap());
         }
     }
+    let mut body = vec![0; length.unwrap()];
+    bounded(stream.read_exact(&mut body)).await.unwrap();
+    (stream.into_inner(), serde_json::from_slice(&body).unwrap())
+}
 
+/// Answers a model request with one streamed delta.
+async fn model_reply(stream: &mut TcpStream, delta: Value, finish: &str) {
+    let body = format!(
+        "data: {}\n\ndata: [DONE]\n\n",
+        json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}]})
+    );
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    bounded(stream.write_all(response.as_bytes()))
+        .await
+        .unwrap();
+    bounded(stream.shutdown()).await.unwrap();
+}
+
+async fn bounded<T>(future: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(10), future)
+        .await
+        .expect("bounded")
+}
+
+fn offers(request: &Value, name: &str) -> bool {
+    request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tool| tool["function"]["name"] == name)
+}
+
+async fn ask(client: &mut Client, action: ClientAction) -> Box<quip_types::CommandOutcome> {
+    match bounded(client.request(action)).await.unwrap() {
+        ServerResult::Command(outcome) => outcome,
+        _ => panic!("expected a command outcome"),
+    }
+}
+
+/// A private state root for a daemon whose model is the loopback endpoint
+/// `listener`, with `permissions` saved.
+fn model_fixture(listener: &TcpListener, permissions: AgentPermissions) -> tempfile::TempDir {
     let root = tempfile::Builder::new()
         .prefix("quip-live-")
         .tempdir_in("/tmp")
         .unwrap();
     std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    let paths = paths(root.path());
-    let cwd = root.path().join("project");
-    std::fs::create_dir(&cwd).unwrap();
-    let cwd = std::fs::canonicalize(cwd).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let store = SettingsStore::open(&paths.config).unwrap();
+    let store = SettingsStore::open(&paths(root.path()).config).unwrap();
     let mut settings = external(
         "fixture-qwen",
         format!(
@@ -840,11 +835,19 @@ async fn a_permission_saved_with_a_model_reaches_the_next_request_of_a_running_t
             listener.local_addr().unwrap()
         ),
     );
-    settings.agents.permissions = AgentPermissions::RESEARCH;
+    settings.agents.permissions = permissions;
     store.initialize(settings).unwrap();
-    let daemon = Daemon::start(&paths, &store, Daemon::FOREGROUND).await;
+    root
+}
 
-    let mut client = Client::connect(&paths).await.unwrap();
+/// Creates a chat under `root` and starts a turn with `text`.
+async fn begin_turn(client: &mut Client, paths: &RuntimePaths, root: &Path, text: &str) {
+    use quip_types::{
+        BranchId, Command, CommandRequest, CommandResult, Message, NodeId, Role, RunId, SessionId,
+    };
+    let cwd = root.join("project");
+    std::fs::create_dir(&cwd).unwrap();
+    let cwd = std::fs::canonicalize(cwd).unwrap();
     let environment = quip_runtime::EnvironmentStore::open(&paths.state)
         .unwrap()
         .save(vec![
@@ -853,7 +856,7 @@ async fn a_permission_saved_with_a_model_reaches_the_next_request_of_a_running_t
         ])
         .unwrap();
     let created = ask(
-        &mut client,
+        client,
         ClientAction::Execute(Box::new(CommandRequest::new(Command::CreateSession {
             id: SessionId::new(),
             branch_id: BranchId::new(),
@@ -868,19 +871,39 @@ async fn a_permission_saved_with_a_model_reaches_the_next_request_of_a_running_t
         panic!("expected a session");
     };
     ask(
-        &mut client,
+        client,
         ClientAction::StartTurn(Box::new(CommandRequest::new(Command::BeginTurn {
             id: RunId::new(),
             session_id: session.id,
             branch_id: session.active_branch,
             expected_revision: 0,
             user_node_id: NodeId::new(),
-            message: Message::text(Role::User, "List the project, then change it."),
+            message: Message::text(Role::User, text),
         }))),
     )
     .await;
+}
 
-    let (mut call, first) = request(&listener).await;
+/// T18 end to end. While a foreground daemon waits for the model, a save of
+/// full permissions with a model change applies the permissions to the
+/// running turn's next request; the model waits for a restart.
+#[tokio::test]
+async fn a_permission_saved_with_a_model_reaches_the_next_request_of_a_running_turn() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let root = model_fixture(&listener, AgentPermissions::RESEARCH);
+    let paths = paths(root.path());
+    let store = SettingsStore::open(&paths.config).unwrap();
+    let daemon = Daemon::start(&paths, &store, Daemon::FOREGROUND).await;
+    let mut client = Client::connect(&paths).await.unwrap();
+    begin_turn(
+        &mut client,
+        &paths,
+        root.path(),
+        "List the project, then change it.",
+    )
+    .await;
+
+    let (mut call, first) = model_request(&listener).await;
     assert!(offers(&first, "ls") && !offers(&first, "bash") && !offers(&first, "write"));
     assert_eq!(first["model"], "fixture-qwen");
     let mut panel = SettingsSource.open(&paths).unwrap();
@@ -893,16 +916,16 @@ async fn a_permission_saved_with_a_model_reaches_the_next_request_of_a_running_t
     );
     assert!(applied.retry.is_none());
 
-    reply(
+    model_reply(
         &mut call,
         json!({"tool_calls":[{"index":0,"id":"listing","type":"function","function":{"name":"ls","arguments":"{\"path\":\".\"}"}}]}),
         "tool_calls",
     )
     .await;
-    let (mut call, second) = request(&listener).await;
+    let (mut call, second) = model_request(&listener).await;
     assert!(offers(&second, "bash") && offers(&second, "write"));
     assert_eq!(second["model"], "fixture-qwen", "the model waits");
-    reply(&mut call, json!({"content": "Done."}), "stop").await;
+    model_reply(&mut call, json!({"content": "Done."}), "stop").await;
     drop(client);
     daemon.stop().await;
 }
