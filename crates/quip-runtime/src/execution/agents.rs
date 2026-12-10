@@ -604,7 +604,7 @@ pub(super) fn direct_child(
     let record = store.get_agent(id)?;
     if record.parent_id != parent {
         return Err(StoreError::Invalid(format!(
-            "agent {id} is not your direct child; you can only control agents you started"
+            "agent {id} is not your direct child; you can only act on agents you started"
         )));
     }
     Ok(record)

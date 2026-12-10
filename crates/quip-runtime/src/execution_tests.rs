@@ -742,6 +742,58 @@ async fn refused_coordination_calls_are_refusals_not_unknown_outcomes() {
     .expect("coordination refusals must not hang");
 }
 
+/// Reading and pausing share one check that the target is a direct child, so
+/// its refusal must suit both.
+#[tokio::test]
+async fn reading_or_pausing_an_agent_that_is_not_a_direct_child_is_refused() {
+    use quip_agent::executor::{AgentTargetArgs, CoordinatedCall};
+    timeout(Duration::from_secs(10), async {
+        let mut fixture = Fixture::new().await;
+        let run = fixture.begin().await;
+        let child = coordinated_child(&fixture, &run).await;
+        let session = fixture.journal.get_session(run.session_id).await.unwrap();
+        let prepared = fixture.supervisor.prepare_execution(session).unwrap();
+        // The child asks about itself: its parent is the root, not the child.
+        let tools = fixture
+            .supervisor
+            .agent_tools(child, &prepared.tool_context);
+        let live = Cancellation::new();
+        for (verb, call) in [
+            (
+                "Not read",
+                CoordinatedCall::Result(AgentTargetArgs { agent_id: child }),
+            ),
+            (
+                "Not paused",
+                CoordinatedCall::Interrupt(AgentTargetArgs { agent_id: child }),
+            ),
+        ] {
+            let Err(ToolError::Refused(text)) = tools
+                .call(run.lease(), ToolInvocationId::new(), call, &live)
+                .await
+            else {
+                panic!("{verb}: expected a refusal");
+            };
+            assert_eq!(
+                text,
+                format!(
+                    "{verb}: agent {child} is not your direct child; \
+                     you can only act on agents you started. Nothing was changed."
+                )
+            );
+        }
+        let record = fixture
+            .journal
+            .call(move |store| store.get_agent(child))
+            .await
+            .unwrap();
+        assert_ne!(record.state, AgentState::Paused);
+        fixture.stop().await;
+    })
+    .await
+    .expect("direct-child refusals must not hang");
+}
+
 /// A call that a stopped turn has not run yet is refused as not run, whether
 /// the turn stopped before dispatch or while a spawn waited for its turn.
 #[tokio::test]
