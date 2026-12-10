@@ -83,7 +83,7 @@ impl Supervisor {
         let prepared = match self.prepare_execution(session) {
             Ok(prepared) => prepared,
             Err(error) => {
-                self.block_before_claim(record, error.message)
+                self.block_before_claim(record, preparation_block(error))
                     .await
                     .map_err(runtime_error)?;
                 return self.refresh_goal_wake().await.map_err(runtime_error);
@@ -118,7 +118,7 @@ impl Supervisor {
                 | StoreError::Busy(reason)
                 | StoreError::Invalid(reason),
             ) => {
-                self.block_before_claim(record, reason)
+                self.block_before_claim(record, dependency(reason))
                     .await
                     .map_err(runtime_error)?;
             }
@@ -127,14 +127,13 @@ impl Supervisor {
         self.refresh_goal_wake().await.map_err(runtime_error)
     }
 
-    async fn block_before_claim(&self, previous: GoalRecord, reason: String) -> StoreResult<()> {
-        self.observe_before_claim(
-            previous,
-            WorkAvailability::Blocked {
-                reason: dependency(reason),
-            },
-        )
-        .await
+    async fn block_before_claim(
+        &self,
+        previous: GoalRecord,
+        reason: BlockReason,
+    ) -> StoreResult<()> {
+        self.observe_before_claim(previous, WorkAvailability::Blocked { reason })
+            .await
     }
 
     async fn observe_before_claim(
@@ -672,7 +671,41 @@ fn release_engine_waiters(
     Ok(())
 }
 
-fn dependency(mut detail: String) -> BlockReason {
+fn dependency(detail: String) -> BlockReason {
+    BlockReason::Dependency {
+        dependency: DependencyId(1),
+        detail: bounded_detail(detail),
+        next_action: "Resolve the run dependency and re-evaluate the goal.".into(),
+    }
+}
+
+/// The block for a goal whose turn could not be prepared. A missing
+/// directory or an unusable snapshot gets a dependency of its own, which a
+/// fix to the chat's binding re-evaluates without the user.
+fn preparation_block(error: ProtocolError) -> BlockReason {
+    let (dependency, next_action) = match &error.detail {
+        Some(ErrorDetail::MissingWorkingDirectory { session_id, .. }) => (
+            DependencyId::WORKING_DIRECTORY,
+            format!(
+                "Resume the chat in the TUI to choose a directory, or run `quip session refresh-env {session_id} --cwd DIR`; the goal re-evaluates automatically."
+            ),
+        ),
+        Some(ErrorDetail::EnvironmentUnavailable { session_id, .. }) => (
+            DependencyId::ENVIRONMENT,
+            format!(
+                "Run /env refresh or `quip session refresh-env {session_id}`; the goal re-evaluates automatically."
+            ),
+        ),
+        _ => return dependency(error.message),
+    };
+    BlockReason::Dependency {
+        dependency,
+        detail: bounded_detail(error.message),
+        next_action,
+    }
+}
+
+fn bounded_detail(mut detail: String) -> String {
     if detail.len() > 1_024 {
         let end = detail
             .char_indices()
@@ -682,11 +715,7 @@ fn dependency(mut detail: String) -> BlockReason {
             .unwrap_or(0);
         detail.truncate(end);
     }
-    BlockReason::Dependency {
-        dependency: DependencyId(1),
-        detail,
-        next_action: "Resolve the run dependency and re-evaluate the goal.".into(),
-    }
+    detail
 }
 
 fn mutate(

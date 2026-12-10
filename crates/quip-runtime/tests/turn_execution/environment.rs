@@ -64,26 +64,7 @@ async fn a_turn_in_a_missing_directory_is_refused_before_it_commits() {
     let (daemon, mut client) = fixture.start(&endpoint).await;
     let gone = fixture.cwd.join("gone");
     fs::create_dir(&gone).unwrap();
-    // The fixture creates its chats in its project directory; this one
-    // records a directory that is removed afterwards.
-    let template = fixture.session(&mut client).await;
-    let created = command(
-        ask(
-            &mut client,
-            ClientAction::Execute(Box::new(CommandRequest::new(Command::CreateSession {
-                id: SessionId::new(),
-                branch_id: BranchId::new(),
-                parent_id: None,
-                cwd: gone.to_str().unwrap().into(),
-                name: String::new(),
-                environment: template.environment,
-            }))),
-        )
-        .await,
-    );
-    let CommandResult::Session(chat) = created.result else {
-        panic!("expected a chat");
-    };
+    let chat = chat_in(&fixture, &mut client, &gone).await;
     fs::remove_dir(&gone).unwrap();
 
     let expected = Some(ErrorDetail::MissingWorkingDirectory {
@@ -201,5 +182,126 @@ async fn an_unusable_snapshot_is_refused_by_kind_without_its_values() {
     );
     assert!(!format!("{error:?}").contains(private), "{error:?}");
     nothing_committed(&mut client, &shell_gone).await;
+    daemon.stop().await;
+}
+
+fn create_goal(session_id: SessionId) -> GoalRequest {
+    GoalRequest {
+        id: CommandId::new(),
+        session_id,
+        command: GoalUserCommand::Create {
+            spec: GoalSpec {
+                objective: "Summarize the project.".into(),
+                criteria: vec!["Name every file.".into()],
+            },
+        },
+    }
+}
+
+async fn goal_view(client: &mut Client, session_id: SessionId, id: GoalId) -> GoalView {
+    let ServerResult::Goal(Some(view)) = ask(
+        client,
+        ClientAction::GetGoal {
+            session_id,
+            goal_id: Some(id),
+        },
+    )
+    .await
+    else {
+        panic!("expected goal view");
+    };
+    *view
+}
+
+async fn goal_status(
+    client: &mut Client,
+    session_id: SessionId,
+    id: GoalId,
+    status: GoalStatusKind,
+) -> GoalView {
+    bounded(async {
+        loop {
+            let view = goal_view(client, session_id, id).await;
+            if view.record.checkpoint.status == status && view.record.checkpoint.attempt.is_none() {
+                break view;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+}
+
+/// A chat whose stored directory is `directory`, sharing the snapshot of a
+/// chat the fixture created.
+async fn chat_in(fixture: &Fixture, client: &mut Client, directory: &std::path::Path) -> Session {
+    let template = fixture.session(client).await;
+    let created = command(
+        ask(
+            client,
+            ClientAction::Execute(Box::new(CommandRequest::new(Command::CreateSession {
+                id: SessionId::new(),
+                branch_id: BranchId::new(),
+                parent_id: None,
+                cwd: directory.to_str().unwrap().into(),
+                name: String::new(),
+                environment: template.environment,
+            }))),
+        )
+        .await,
+    );
+    let CommandResult::Session(chat) = created.result else {
+        panic!("expected a chat");
+    };
+    chat
+}
+
+#[tokio::test]
+async fn a_goal_blocks_on_its_missing_directory_or_snapshot_by_dependency() {
+    let (_provider, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+
+    let gone = fixture.cwd.join("gone");
+    fs::create_dir(&gone).unwrap();
+    let chat = chat_in(&fixture, &mut client, &gone).await;
+    fs::remove_dir(&gone).unwrap();
+    let request = create_goal(chat.id);
+    let goal = GoalId(request.id.0);
+    let ServerResult::GoalCommand(_) =
+        ask(&mut client, ClientAction::GoalCommand(Box::new(request))).await
+    else {
+        panic!("expected a goal receipt");
+    };
+    let view = goal_status(&mut client, chat.id, goal, GoalStatusKind::Blocked).await;
+    let reason = view.reason.unwrap();
+    assert!(reason.contains("DependencyId(2)"), "{reason}");
+    assert!(
+        reason.contains(&format!("Session cwd does not exist: {}", gone.display())),
+        "{reason}"
+    );
+    assert!(
+        reason.contains(&format!(
+            "Resume the chat in the TUI to choose a directory, or run `quip session refresh-env {} --cwd DIR`; the goal re-evaluates automatically.",
+            chat.id
+        )),
+        "{reason}"
+    );
+
+    let unbound = fixture.session(&mut client).await;
+    fs::remove_file(snapshot_path(&fixture, &unbound)).unwrap();
+    let request = create_goal(unbound.id);
+    let goal = GoalId(request.id.0);
+    ask(&mut client, ClientAction::GoalCommand(Box::new(request))).await;
+    let view = goal_status(&mut client, unbound.id, goal, GoalStatusKind::Blocked).await;
+    let reason = view.reason.unwrap();
+    assert!(reason.contains("DependencyId(3)"), "{reason}");
+    assert!(reason.contains("snapshot is missing"), "{reason}");
+    assert!(
+        reason.contains(&format!(
+            "Run /env refresh or `quip session refresh-env {}`; the goal re-evaluates automatically.",
+            unbound.id
+        )),
+        "{reason}"
+    );
     daemon.stop().await;
 }
