@@ -107,9 +107,12 @@ impl ContentBlock {
     }
 }
 
-/// Largest seal payload kept with a thinking block. A larger seal is dropped
-/// and the block keeps its readable text.
-pub const MAX_SEAL_PAYLOAD_BYTES: usize = 1024 * 1024;
+/// Largest seal kept with a thinking block, counted by
+/// [`ReasoningSeal::byte_length`]: half a journal record, the most an
+/// assistant message may hold. A larger seal is dropped and the block keeps
+/// its readable text. Smaller seals are also dropped, largest first, while
+/// their message is too large for its record.
+pub const MAX_SEAL_PAYLOAD_BYTES: usize = 512 * 1024;
 
 /// Opaque reasoning a provider returned with a thinking block, kept so that
 /// the same provider can read it again in a later request. Only the family,

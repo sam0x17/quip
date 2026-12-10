@@ -9,13 +9,7 @@ impl Executor {
     }
 
     pub(super) fn bound_message(&self, message: &mut Message) -> Result<(), ExecutorError> {
-        message.content = self.bound_content(std::mem::take(&mut message.content))?;
-        if serialized_size(&message, quip_store::MAX_RECORD_BYTES / 2).is_none() {
-            return Err(ExecutorError::Invariant(
-                "assistant tool arguments exceed journal record capacity; no calls executed".into(),
-            ));
-        }
-        Ok(())
+        bound_message(&self.blobs, message)
     }
 
     pub(super) async fn persist_rejected_message(
@@ -41,7 +35,11 @@ impl Executor {
                         .put(bytes.as_slice(), "application/json", bytes.len() as u64)?;
                 calls.push(serde_json::json!({"id":call_id,"name":name,"arguments_blob":source}));
             } else {
-                content.push(block.clone());
+                // A rejected response is never sent again, so its seals
+                // would only take room its record may not have.
+                let mut block = block.clone();
+                take_seal(&mut block);
+                content.push(block);
             }
         }
         *branch = self
@@ -100,6 +98,66 @@ impl Executor {
         };
         *branch = self.append(lease, branch, payload).await?;
         Ok(())
+    }
+}
+
+/// Largest serialized assistant message, so that its node fits a journal
+/// record.
+const MAX_MESSAGE_BYTES: usize = quip_store::MAX_RECORD_BYTES / 2;
+
+/// Bound an assistant message for the journal. Long text and thinking move
+/// into blobs. When the message is still too large, its seals are dropped,
+/// largest first, until it fits: each block keeps its readable text and
+/// loses only the opaque reasoning, so the response is kept and the turn
+/// continues. Only content without seals, in practice tool arguments, can
+/// make the message too large to keep.
+fn bound_message(blobs: &BlobStore, message: &mut Message) -> Result<(), ExecutorError> {
+    message.content = bound_content(blobs, std::mem::take(&mut message.content))?;
+    fit_seals(message, MAX_MESSAGE_BYTES);
+    if serialized_size(&message, MAX_MESSAGE_BYTES).is_none() {
+        return Err(ExecutorError::Invariant(
+            "assistant tool arguments exceed journal record capacity; no calls executed".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Drop seals, largest first, until `message` serializes in at most `limit`
+/// bytes or has no seal left.
+fn fit_seals(message: &mut Message, limit: usize) {
+    if serialized_size(&message, limit).is_some() {
+        return;
+    }
+    let Some(mut excess) =
+        serialized_size(&message, usize::MAX).map(|length| length.saturating_sub(limit))
+    else {
+        return;
+    };
+    let mut sealed = message
+        .content
+        .iter()
+        .enumerate()
+        .filter_map(|(index, block)| Some((sealed_bytes(block.seal()?), index)))
+        .collect::<Vec<_>>();
+    // Stable, so equal seals go in block order.
+    sealed.sort_by_key(|(bytes, _)| std::cmp::Reverse(*bytes));
+    for (bytes, index) in sealed {
+        if excess == 0 {
+            break;
+        }
+        take_seal(&mut message.content[index]);
+        excess = excess.saturating_sub(bytes);
+    }
+}
+
+/// Bytes a seal adds to its block's JSON: `,"seal":` and the seal.
+fn sealed_bytes(seal: &ReasoningSeal) -> usize {
+    serialized_size(seal, usize::MAX).map_or(usize::MAX, |length| length + 8)
+}
+
+fn take_seal(block: &mut ContentBlock) {
+    if let ContentBlock::Thinking { seal, .. } | ContentBlock::TextBlob { seal, .. } = block {
+        *seal = None;
     }
 }
 
@@ -252,17 +310,136 @@ mod tests {
                 other => panic!("unexpected block {other:?}"),
             }
         }
-        // A seal at the limit, model and endpoint included, is kept.
-        let mut fits = seal(String::new());
-        fits.payload = "x".repeat(MAX_SEAL_PAYLOAD_BYTES - fits.byte_length());
-        let bounded = bound_content(
-            &blobs,
-            vec![ContentBlock::Thinking {
-                text: "short".into(),
-                seal: Some(fits.clone()),
-            }],
-        )
-        .unwrap();
-        assert_eq!(bounded[0].seal(), Some(&*fits));
+    }
+
+    fn sealed_thinking(text: &str, payload_bytes: usize) -> ContentBlock {
+        ContentBlock::Thinking {
+            text: text.into(),
+            seal: Some(seal("x".repeat(payload_bytes))),
+        }
+    }
+
+    fn assistant(content: Vec<ContentBlock>) -> Message {
+        Message {
+            role: Role::Assistant,
+            content,
+            tool_call_id: None,
+            model: Some("claude/claude-opus-5-5".into()),
+            usage: None,
+        }
+    }
+
+    fn kept_seals(message: &Message) -> Vec<usize> {
+        message
+            .content
+            .iter()
+            .map(|block| block.seal().map_or(0, |seal| seal.payload.len()))
+            .collect()
+    }
+
+    #[test]
+    fn seals_are_dropped_largest_first_until_the_message_fits_its_record() {
+        let blobs = BlobStore::in_memory();
+        const KIB: usize = 1024;
+        // One seal larger than a message can hold, as long reasoning gives.
+        let mut single = assistant(vec![
+            sealed_thinking("reasoning one", 600 * KIB),
+            ContentBlock::text("answer"),
+        ]);
+        bound_message(&blobs, &mut single).unwrap();
+        assert_eq!(kept_seals(&single), [0, 0]);
+        assert_eq!(
+            single.content,
+            [
+                ContentBlock::thinking("reasoning one"),
+                ContentBlock::text("answer")
+            ]
+        );
+
+        // Several seals that fit alone but not together: the largest go
+        // first, and only as many as needed.
+        let mut several = assistant(vec![
+            sealed_thinking("a", 100 * KIB),
+            sealed_thinking("b", 200 * KIB),
+            sealed_thinking("c", 150 * KIB),
+            sealed_thinking("d", 200 * KIB),
+            ContentBlock::ToolCall {
+                call_id: "call_1".into(),
+                name: "read".into(),
+                arguments: serde_json::json!({"path": "src/lib.rs"}),
+            },
+        ]);
+        bound_message(&blobs, &mut several).unwrap();
+        assert_eq!(
+            kept_seals(&several),
+            [100 * KIB, 0, 150 * KIB, 200 * KIB, 0]
+        );
+        let ContentBlock::Thinking { text, .. } = &several.content[1] else {
+            panic!("thinking expected");
+        };
+        assert_eq!(text, "b");
+        let size = serialized_size(&several, usize::MAX).unwrap();
+        assert!(size <= MAX_MESSAGE_BYTES, "{size}");
+
+        // A seal at the per-seal limit is dropped, because no message can
+        // hold it; one that leaves the message exactly at its limit is kept.
+        let mut at_seal_limit =
+            assistant(vec![sealed_thinking("long", 0), ContentBlock::text("ok")]);
+        let ContentBlock::Thinking {
+            seal: Some(seal), ..
+        } = &mut at_seal_limit.content[0]
+        else {
+            unreachable!();
+        };
+        seal.payload = "x".repeat(MAX_SEAL_PAYLOAD_BYTES - seal.byte_length());
+        let mut exact = at_seal_limit.clone();
+        bound_message(&blobs, &mut at_seal_limit).unwrap();
+        assert_eq!(kept_seals(&at_seal_limit), [0, 0]);
+        let overhead = serialized_size(&exact, usize::MAX).unwrap() - MAX_MESSAGE_BYTES;
+        let ContentBlock::Thinking {
+            seal: Some(seal), ..
+        } = &mut exact.content[0]
+        else {
+            unreachable!();
+        };
+        seal.payload.truncate(seal.payload.len() - overhead);
+        let fits = exact.clone();
+        bound_message(&blobs, &mut exact).unwrap();
+        assert_eq!(exact, fits);
+        assert_eq!(serialized_size(&exact, usize::MAX), Some(MAX_MESSAGE_BYTES));
+        let ContentBlock::Thinking {
+            seal: Some(seal), ..
+        } = &mut exact.content[0]
+        else {
+            unreachable!();
+        };
+        seal.payload.push('x');
+        bound_message(&blobs, &mut exact).unwrap();
+        assert_eq!(kept_seals(&exact), [0, 0]);
+
+        // Every message the bound keeps fits a journal record as a node.
+        for message in [single, several, at_seal_limit, fits] {
+            let node = serde_json::to_vec(&NodePayload::Message(message)).unwrap();
+            assert!(node.len() < quip_store::MAX_RECORD_BYTES);
+        }
+    }
+
+    #[test]
+    fn tool_arguments_too_large_for_a_record_are_refused() {
+        let blobs = BlobStore::in_memory();
+        let mut message = assistant(vec![
+            sealed_thinking("plan", 64),
+            ContentBlock::ToolCall {
+                call_id: "call_1".into(),
+                name: "write".into(),
+                arguments: serde_json::json!({"content": "y".repeat(MAX_MESSAGE_BYTES)}),
+            },
+        ]);
+        let error = bound_message(&blobs, &mut message).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "executor invariant: assistant tool arguments exceed journal record capacity; \
+             no calls executed"
+        );
     }
 }
