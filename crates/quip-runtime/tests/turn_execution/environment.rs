@@ -798,6 +798,45 @@ async fn a_binding_change_returns_its_receipt_when_its_goals_cannot_be_re_evalua
 }
 
 #[tokio::test]
+async fn an_ephemeral_chat_with_an_unusable_shell_names_a_new_ephemeral_chat_as_the_recovery() {
+    use base64::Engine as _;
+    let (_provider, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let ClientAction::OpenEphemeral { request, .. } = fixture.ephemeral_create() else {
+        panic!("expected an ephemeral chat request");
+    };
+    let variables =
+        base64::engine::general_purpose::STANDARD.encode(b"SHELL=/nonexistent/quip-shell\0");
+    let CommandResult::Session(ephemeral) = command(
+        ask(
+            &mut client,
+            ClientAction::OpenEphemeral {
+                request,
+                environment: InlineEnvironment(variables),
+            },
+        )
+        .await,
+    )
+    .result
+    else {
+        panic!("expected an ephemeral chat");
+    };
+    let error = remote_error(&mut client, begin(&ephemeral, 0)).await;
+    unavailable(&error, &ephemeral, EnvironmentProblem::InvalidShell);
+    // Its environment lives in the daemon's memory, so a refresh cannot fix
+    // it; a new ephemeral chat from a terminal with a valid SHELL can.
+    assert_eq!(
+        error.message,
+        "The captured SHELL is not an existing absolute file. Start a new ephemeral chat from a terminal with a valid SHELL."
+    );
+    let error = remote_error(&mut client, shell(&ephemeral, "true")).await;
+    unavailable(&error, &ephemeral, EnvironmentProblem::InvalidShell);
+    drop(client);
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn a_temporary_chat_has_no_binding_to_change() {
     let (_provider, endpoint) = listener().await;
     let fixture = Fixture::new();

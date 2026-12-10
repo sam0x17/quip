@@ -880,10 +880,7 @@ impl Supervisor {
             .map(|(_, value)| PathBuf::from(value))
             .unwrap_or_else(|| PathBuf::from("/bin/sh"));
         if !shell.is_absolute() || !shell.is_file() {
-            return Err(environment::unavailable(
-                &session,
-                EnvironmentProblem::InvalidShell,
-            ));
+            return Err(environment::invalid_shell(&session, ephemeral.is_some()));
         }
         // An override chosen for a missing stored directory moves execution
         // only; the stored `cwd` stays the chat's identity.

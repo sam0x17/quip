@@ -327,6 +327,20 @@ pub(crate) fn unavailable(session: &Session, problem: EnvironmentProblem) -> Pro
     })
 }
 
+/// The refusal for a chat whose captured `SHELL` is set but names no
+/// absolute file. An ephemeral chat keeps its environment in the daemon's
+/// memory and cannot be refreshed, so its recovery is a new ephemeral chat.
+pub(crate) fn invalid_shell(session: &Session, ephemeral: bool) -> ProtocolError {
+    let refusal = unavailable(session, EnvironmentProblem::InvalidShell);
+    if !ephemeral {
+        return refusal;
+    }
+    ProtocolError {
+        message: "The captured SHELL is not an existing absolute file. Start a new ephemeral chat from a terminal with a valid SHELL.".into(),
+        ..refusal
+    }
+}
+
 /// The refusal for a chat whose directory is missing, in Pi's words for its
 /// prompt. The path is the override when the chat has one.
 pub(crate) fn missing_directory(session: &Session) -> ProtocolError {
