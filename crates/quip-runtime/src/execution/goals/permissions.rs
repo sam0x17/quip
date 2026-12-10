@@ -125,9 +125,10 @@ impl PermissionView {
 
     /// The directive for an attempt that would be charged as one without
     /// progress, while the settings held it back: a block on the first
-    /// capability a call was refused by the settings, or, when the charge
-    /// would exhaust the item, on everything the settings keep from the
-    /// session. Otherwise `directive` as it is.
+    /// capability a call was refused by the settings that they still keep
+    /// from the session, or, when the charge would exhaust the item, on
+    /// everything the settings keep from the session. Otherwise `directive`
+    /// as it is, so a refusal no grant could lift is charged.
     pub(super) fn instead_of_charge(
         &self,
         goal: &Goal,
@@ -143,8 +144,13 @@ impl PermissionView {
         else {
             return Ok(directive);
         };
+        let refused: Vec<_> = refused
+            .iter()
+            .copied()
+            .filter(|capability| self.restricts(*capability))
+            .collect();
         if !refused.is_empty() {
-            return Ok(AttemptDirective::ObserveBlocked(needs(refused)));
+            return Ok(AttemptDirective::ObserveBlocked(needs(&refused)));
         }
         let restricted = self.restricted();
         if charge.exhausted() && !restricted.is_empty() {

@@ -352,9 +352,9 @@ impl Fixture {
     }
 
     /// Runs an attempt whose calls were each refused for `capability` by
-    /// `source`, then settles it under `permissions` and returns whether its
+    /// `source`, then settles it under `settings` and returns whether its
     /// work waits for a permission.
-    fn refused(&mut self, refusals: &[(&str, &str)], permissions: AgentPermissions) -> bool {
+    fn refused(&mut self, refusals: &[(&str, &str)], settings: GoalSettings) -> bool {
         let lease = self.claim().lease();
         for (capability, source) in refusals {
             let id = ToolInvocationId::new();
@@ -390,7 +390,7 @@ impl Fixture {
             self.goal,
             lease,
             true,
-            settings(permissions),
+            settings,
         )
         .unwrap()
     }
@@ -399,7 +399,10 @@ impl Fixture {
 #[test]
 fn a_call_the_settings_refused_blocks_on_it_without_a_charge() {
     let mut fixture = Fixture::new();
-    assert!(fixture.refused(&[("file_write", "settings")], AgentPermissions::RESEARCH));
+    assert!(fixture.refused(
+        &[("browser", "settings"), ("file_write", "settings")],
+        settings(AgentPermissions::RESEARCH)
+    ));
     let view = fixture.view();
     assert_eq!(view.record.checkpoint.status, GoalStatusKind::Blocked);
     assert_eq!(view.work_items[0].consecutive_unchanged, 0);
@@ -419,7 +422,35 @@ fn a_call_the_settings_refused_blocks_on_it_without_a_charge() {
 fn refusals_the_settings_cannot_lift_keep_the_no_progress_charge() {
     for source in ["assignment", "workspace", "settings_unreadable"] {
         let mut fixture = Fixture::new();
-        assert!(!fixture.refused(&[("shell", source)], NO_SHELL), "{source}");
+        assert!(
+            !fixture.refused(&[("shell", source)], settings(NO_SHELL)),
+            "{source}"
+        );
+        let view = fixture.view();
+        assert_eq!(view.record.checkpoint.status, GoalStatusKind::Waiting);
+        assert_eq!(view.work_items[0].consecutive_unchanged, 1);
+    }
+}
+
+/// A settings refusal that no grant could lift, such as one of browser tools
+/// on a daemon without a browser, or that the settings lifted since, is
+/// charged like any attempt without progress, so it cannot keep the goal
+/// from stopping on its third.
+#[test]
+fn settings_refusals_no_grant_is_needed_for_are_charged() {
+    let no_browser = GoalSettings {
+        permissions: AgentPermissions {
+            browser: false,
+            ..AgentPermissions::FULL
+        },
+        browser: false,
+    };
+    for (capability, settings) in [("browser", no_browser), ("shell", FULL)] {
+        let mut fixture = Fixture::new();
+        assert!(
+            !fixture.refused(&[(capability, "settings")], settings),
+            "{capability}"
+        );
         let view = fixture.view();
         assert_eq!(view.record.checkpoint.status, GoalStatusKind::Waiting);
         assert_eq!(view.work_items[0].consecutive_unchanged, 1);
