@@ -1416,3 +1416,130 @@ fn input_typed_during_a_paused_roots_answer_run_waits_for_the_resume() {
     ));
     assert!(fixture.store.queued_inputs(root, branch).unwrap().is_empty());
 }
+
+/// Answer runs started by each other's mail stop at three: the third's mail
+/// is held with the chain limit and starts nothing.
+#[test]
+fn answer_run_chains_stop_at_three() {
+    let mut fixture = Fixture::new();
+    fixture.store.set_mail_limits(MailLimits {
+        spacing_ms: 0,
+        ..MailLimits::default()
+    });
+    fixture.policy.paused_root = PausedRootMail::OneTurn;
+    let (root, branch) = (fixture.root, fixture.branch);
+    let (child, child_lease, _) = running(&mut fixture);
+    run_state(&mut fixture, child_lease, RunState::Completed);
+    fixture
+        .operation(
+            AgentActor::Controller,
+            &change(&child, AgentState::Complete),
+        )
+        .unwrap();
+    fixture
+        .store
+        .settle_agent_turn(child_lease.run_id, 4)
+        .unwrap();
+    // The root reads the child's completion, then the user pauses it.
+    let root_lease = fixture.run(root, branch);
+    let completion = fixture.store.mailbox_cursor(root).unwrap().accepted;
+    consume(&mut fixture, root, branch, root_lease, completion);
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::RequestRunPause { lease: root_lease }),
+            5,
+        )
+        .unwrap();
+    run_state(&mut fixture, root_lease, RunState::Paused);
+    let finished = fixture.store.get_agent(child.id).unwrap();
+    // The user's question starts a chain of one.
+    let mut last = accepted(
+        fixture
+            .operation(
+                AgentActor::User,
+                &send(root, child.id, MailKind::Question, None, "Ready?"),
+            )
+            .unwrap(),
+    );
+    let mut at = 10;
+    for (chain, (from, to)) in [(child.id, root), (root, child.id), (child.id, root)]
+        .into_iter()
+        .enumerate()
+    {
+        let AgentClaim::Started(answer) = fixture
+            .store
+            .try_claim_agent_turn_with(from, "fixture-qwen", PausedRootMail::OneTurn, at)
+            .unwrap()
+        else {
+            panic!("expected answer run {}", chain + 1);
+        };
+        assert_eq!(answer.answer.as_ref().unwrap().chain as usize, chain + 1);
+        let lease = answer.run.lease();
+        if from == root {
+            consume(&mut fixture, root, branch, lease, last.item.sequence);
+        } else {
+            stage(&mut fixture, &finished, lease);
+        }
+        last = accepted(
+            fixture
+                .operation(
+                    AgentActor::Session { id: from, lease },
+                    &send(from, to, MailKind::Question, None, "And you?"),
+                )
+                .unwrap(),
+        );
+        fixture
+            .store
+            .execute(&CommandRequest::new(Command::EndAnswerRun { lease }), at + 1)
+            .unwrap();
+        fixture.store.settle_agent_turn(answer.run.id, at + 1).unwrap();
+        at += 10;
+    }
+    assert_eq!(
+        delivery(&last).decision,
+        DeliveryDecision::Held {
+            reason: HoldReason::ChainLimit
+        }
+    );
+    assert_eq!(
+        fixture
+            .store
+            .try_claim_agent_turn_with(root, "fixture-qwen", PausedRootMail::OneTurn, at)
+            .unwrap(),
+        AgentClaim::Idle
+    );
+}
+
+/// Mail to a root whose turn was interrupted is held with that reason, its
+/// receipt names what resumes it, and it starts no turn.
+#[test]
+fn interrupted_root_holds_mail_with_its_action() {
+    let mut fixture = Fixture::new();
+    let (root, branch) = (fixture.root, fixture.branch);
+    let (child, _, actor) = running(&mut fixture);
+    let root_lease = fixture.run(root, branch);
+    run_state(&mut fixture, root_lease, RunState::Interrupted);
+    let sent = accepted(
+        fixture
+            .operation(
+                actor,
+                &send(child.id, root, MailKind::Question, None, "Still there?"),
+            )
+            .unwrap(),
+    );
+    assert_eq!(
+        delivery(&sent).decision,
+        DeliveryDecision::Held {
+            reason: HoldReason::Interrupted
+        }
+    );
+    assert!(
+        delivery(&sent)
+            .text
+            .contains("was interrupted and waits for the user to resume it"),
+        "{:?}",
+        delivery(&sent)
+    );
+    assert!(claim(&mut fixture, root, 10).is_none());
+}

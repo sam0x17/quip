@@ -539,6 +539,65 @@ async fn restart_during_an_answer_run_resumes_it_and_returns_to_paused() {
     daemon.stop().await;
 }
 
+/// The user's resume during an answer run takes effect after it: the answer
+/// run ends, and the resumed run reads that its pause ended and continues the
+/// assignment.
+#[tokio::test]
+async fn resume_during_an_answer_run_continues_after_it() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(concurrent_config(&endpoint)))
+        .await;
+    let root = fixture.session(&mut client).await;
+    let child = spawn_research_child(&mut client, root.id, "Report the fixture value.").await;
+    let (_child_call, _) = request(&listener).await;
+    user_pause(&mut client, root.id, child.id).await;
+    child_at(&mut client, child.id, AgentState::Paused).await;
+    settle_root(&mut client, &listener, root.id).await;
+    let paused_run = stopped_run(&mut client, child.id).await;
+
+    user_mail(
+        &mut client,
+        (root.id, child.id),
+        MailKind::Question,
+        QUESTION,
+    )
+    .await;
+    let (mut call, body) = request(&listener).await;
+    assert!(from_child(&body));
+    assert!(
+        text(&body).contains("You are paused by the user. Quip woke you for one turn"),
+        "{}",
+        text(&body)
+    );
+    let paused = agent(&mut client, child.id).await;
+    control(
+        &mut client,
+        &AgentControlRequest {
+            id: CommandId::new(),
+            session_id: root.id,
+            command: AgentUserCommand::Resume {
+                agent_id: child.id,
+                expected_revision: paused.revision,
+            },
+        },
+    )
+    .await;
+    say(&mut call, "The value is 42.").await;
+    let (mut call, body) = next_child_request(&listener).await;
+    let resumed = text(&body);
+    let note = "Your pause ended. Continue your assignment.";
+    assert_eq!(resumed.matches(note).count(), 1, "{resumed}");
+    assert!(resumed.rfind(note) > resumed.rfind("The value is 42."), "{resumed}");
+    assert_eq!(active_run(&mut client, child.id).await.id, paused_run.id);
+    say(&mut call, RESULT).await;
+    let completed = child_at(&mut client, child.id, AgentState::Complete).await;
+    assert_eq!(completed.result.unwrap().summary, RESULT);
+    settle_root(&mut client, &listener, root.id).await;
+    daemon.stop().await;
+}
+
 /// A stop escalates the user's pause already in place: the turn that pause
 /// let run to its boundary stops now.
 #[tokio::test]
