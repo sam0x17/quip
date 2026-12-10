@@ -1124,16 +1124,16 @@ running tool call shown twice while its message is still the preview.
 
 Regular mode has its own model test. The inline renderer plans each update
 (unchanged, rows repainted in place, or a reprint from a row) and then writes
-it. Tests in `crates/quip-tui/src/terminal/model.rs` and the baseline walk feed
-the written bytes to a small terminal with scrollback and check that it shows
-exactly the document after each update. The cursor can climb only over the
-document rows still on the screen: at most one row less than the terminal's
-height, and fewer after the document shrinks, because the rows above it have
-scrolled into scrollback. A change above that window, such as Ctrl+O on a long
-chat, is not reprinted. The tests record that gap and check that the screen
-still ends with the document. A randomized test applies appends, edits,
-insertions, removals and truncations to a document printed below a shell
-prompt.
+it. Tests in `crates/quip-tui/src/terminal/model.rs` and the baseline walk,
+which draws after every update and key as the run loop does, feed the written
+bytes to a small terminal with scrollback and check that it shows exactly the
+document after each update. The cursor can climb only over the document rows
+still on the screen: at most one row less than the terminal's height, and fewer
+after the document shrinks, because the rows above it have scrolled into
+scrollback. A change above that window, such as Ctrl+O on a long chat, is not
+reprinted. The tests record that gap and check that the screen still ends with
+the document. A randomized test applies appends, edits, insertions, removals
+and truncations to a document printed below a shell prompt.
 
 The PTY goldens run a debug `quip` in a pseudo-terminal against a scripted fake
 model and are kept out of Git in `.local/verification/transcript-ui/`. The

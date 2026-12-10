@@ -318,7 +318,7 @@ impl Replay {
 
     /// How many of those rows are on the screen; the cursor can reach only
     /// them.
-    fn rows_on_screen(&self) -> usize {
+    pub(crate) fn rows_on_screen(&self) -> usize {
         self.screen.row.min(self.shown_rows())
     }
 

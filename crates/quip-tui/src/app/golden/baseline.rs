@@ -9,11 +9,13 @@
 //! and checks each of its screens at 120x40 and 80x24, and the screens the
 //! scenario captured tall at a tall size too. The PTY captures `02` and `03`
 //! are one screen here: on `main` the root's screen does not change while the
-//! child works.
+//! child works. In regular mode the walk draws after every update and key, as
+//! the run loop does, and the named screens only label the draws.
 
 use super::{super::*, Goldens};
 use crate::{app::render::Clock, network::SummaryUpdate, terminal::model::Replay};
 use crossterm::event::KeyEvent;
+use std::cell::{Cell, RefCell};
 
 const PROJECT: &str = "/work/fixture/project";
 const OBJECTIVE: &str = "Survey notes.txt and report the fixture value.";
@@ -110,6 +112,15 @@ fn run(session: &Session, state: RunState) -> Run {
     }
 }
 
+/// What a walk shows its visitor.
+#[derive(Clone, Copy, Debug)]
+enum Visit<'a> {
+    /// The app after an update or key, which the run loop draws.
+    Step,
+    /// One of the scenario's named screens, reached by the steps before it.
+    Screen(&'a str),
+}
+
 struct Walk<F> {
     app: App,
     actions: mpsc::Sender<Action>,
@@ -117,9 +128,18 @@ struct Walk<F> {
     visit: F,
 }
 
-impl<F: FnMut(&str, &mut App)> Walk<F> {
+impl<F: FnMut(Visit<'_>, &mut App)> Walk<F> {
     fn check(&mut self, name: &str) {
-        (self.visit)(name, &mut self.app);
+        (self.visit)(Visit::Screen(name), &mut self.app);
+    }
+
+    fn step(&mut self) {
+        (self.visit)(Visit::Step, &mut self.app);
+    }
+
+    fn update(&mut self, update: Update) {
+        self.app.update(update);
+        self.step();
     }
 
     fn attach(&mut self, session: &Session, nodes: &[ConversationNode]) {
@@ -132,10 +152,11 @@ impl<F: FnMut(&str, &mut App)> Walk<F> {
         });
         // The worker reads the branch from the chat's directory.
         self.app.git_branch = Some("main".into());
+        self.step();
     }
 
     fn history(&mut self, session: &Session, nodes: &[ConversationNode]) {
-        self.app.update(Update::History {
+        self.update(Update::History {
             branch: branch(session, nodes),
             nodes: nodes.to_vec(),
             older: false,
@@ -144,20 +165,30 @@ impl<F: FnMut(&str, &mut App)> Walk<F> {
 
     fn key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
         self.app.key(KeyEvent::new(code, modifiers), &self.actions);
+        self.step();
     }
 
     fn control(&mut self, character: char) {
         self.key(KeyCode::Char(character), KeyModifiers::CONTROL);
     }
+
+    fn type_text(&mut self, text: &str) {
+        for character in text.chars() {
+            self.key(KeyCode::Char(character), KeyModifiers::NONE);
+        }
+    }
 }
 
-/// Replay the scenario on a fullscreen or regular-mode `App`, passing each
-/// screen's name and the app to `visit`.
-fn walk(fullscreen: bool, visit: impl FnMut(&str, &mut App)) {
+/// The fixture's sessions and a walk over a fullscreen or regular-mode `App`
+/// drawn with the golden palette.
+fn start<F: FnMut(Visit<'_>, &mut App)>(
+    fullscreen: bool,
+    visit: F,
+) -> (Fixture, Session, Session, Walk<F>) {
     let fixture = Fixture::load();
     let (root, child) = (fixture.session(false), fixture.session(true));
     let (actions, received) = mpsc::channel(64);
-    let mut walk = Walk {
+    let walk = Walk {
         app: App {
             fullscreen,
             launch_cwd: PROJECT.into(),
@@ -177,6 +208,26 @@ fn walk(fullscreen: bool, visit: impl FnMut(&str, &mut App)) {
         received,
         visit,
     };
+    (fixture, root, child, walk)
+}
+
+fn picker_row(session: &Session, first_prompt: Option<&str>, message_count: u64) -> PickerRow {
+    PickerRow {
+        ephemeral: false,
+        session: session.clone(),
+        run: None,
+        shell: None,
+        goal: None,
+        first_prompt: first_prompt.map(Into::into),
+        message_count,
+        coordination: Default::default(),
+    }
+}
+
+/// Replay the scenario on a fullscreen or regular-mode `App`, visiting the
+/// app after every update and key and at each named screen.
+fn walk(fullscreen: bool, visit: impl FnMut(Visit<'_>, &mut App)) {
+    let (fixture, root, child, mut walk) = start(fullscreen, visit);
 
     walk.attach(&root, &[]);
     walk.check("01-startup");
@@ -184,9 +235,9 @@ fn walk(fullscreen: bool, visit: impl FnMut(&str, &mut App)) {
     // The build call is held while the message that made it is still the
     // streaming preview, so the call shows twice (P4).
     let running = run(&root, RunState::Running);
-    walk.app.update(Update::Run(Some(running.clone())));
+    walk.update(Update::Run(Some(running.clone())));
     walk.history(&root, &fixture.root[..7]);
-    walk.app.update(Update::Preview(TurnPreview {
+    walk.update(Update::Preview(TurnPreview {
         lease: running.lease(),
         stream_id: "fixture".into(),
         revision: 3,
@@ -205,8 +256,7 @@ fn walk(fullscreen: bool, visit: impl FnMut(&str, &mut App)) {
     walk.check("01b-bash-running");
 
     // The root's turn ends on `agent_wait` while the child works.
-    walk.app
-        .update(Update::Run(Some(run(&root, RunState::Completed))));
+    walk.update(Update::Run(Some(run(&root, RunState::Completed))));
     walk.history(&root, &fixture.root[..11]);
     walk.check("02-child-running");
 
@@ -226,36 +276,26 @@ fn walk(fullscreen: bool, visit: impl FnMut(&str, &mut App)) {
 
     // `/agents`.
     let child_id = child.id;
-    walk.app.update(Update::AgentNotice(format!(
+    walk.update(Update::AgentNotice(format!(
         "{child_id} · complete · {OBJECTIVE}"
     )));
     walk.check("09-agents-list");
 
     // `/resume`, threaded, with the child under its parent.
-    let row = |session: &Session, first_prompt: Option<&str>, message_count| PickerRow {
-        ephemeral: false,
-        session: session.clone(),
-        run: None,
-        shell: None,
-        goal: None,
-        first_prompt: first_prompt.map(Into::into),
-        message_count,
-        coordination: Default::default(),
-    };
     let mut rows = vec![
-        row(&root, Some("Run the transcript fixture scenario."), 12),
-        row(&child, None, 5),
+        picker_row(&root, Some("Run the transcript fixture scenario."), 12),
+        picker_row(&child, None, 5),
     ];
     rows[0].coordination.child_count = 1;
     rows[1].coordination.agent = Some(fixture.agent());
     rows[1].coordination.depth = 1;
-    walk.app.update(Update::Picker(rows));
+    walk.update(Update::Picker(rows));
     walk.check("10-resume-threaded");
     walk.key(KeyCode::Esc, KeyModifiers::NONE);
 
     // `/agents open <child>`.
     walk.attach(&child, &fixture.child);
-    walk.app.update(Update::AgentCard {
+    walk.update(Update::AgentCard {
         session_id: child.id,
         agent: Some(fixture.agent()),
     });
@@ -270,13 +310,14 @@ fn walk(fullscreen: bool, visit: impl FnMut(&str, &mut App)) {
 
     // `/compact`, which the daemon refuses.
     assert!(walk.app.start_compaction("", &walk.actions));
+    walk.step();
     let mut compaction = None;
     while let Ok(action) = walk.received.try_recv() {
         if let Action::Compact(request) = action {
             compaction = Some(request.id);
         }
     }
-    walk.app.update(Update::Compaction {
+    walk.update(Update::Compaction {
         id: compaction.expect("a compaction request"),
         state: SummaryUpdate::Finished("Nothing to compact (session too small)"),
     });
@@ -287,22 +328,29 @@ fn walk(fullscreen: bool, visit: impl FnMut(&str, &mut App)) {
 fn baseline_screens_match_their_goldens() {
     let mut goldens = Goldens::new();
     for (width, height) in SIZES {
-        walk(true, |name, app| {
-            goldens.check(&format!("baseline-{name}"), app, width, height);
+        walk(true, |visit, app| {
+            if let Visit::Screen(name) = visit {
+                goldens.check(&format!("baseline-{name}"), app, width, height);
+            }
         });
     }
-    walk(true, |name, app| {
-        if let Some((_, (width, height))) = TALL.iter().find(|(tall, _)| *tall == name) {
+    walk(true, |visit, app| {
+        if let Visit::Screen(name) = visit
+            && let Some((_, (width, height))) = TALL.iter().find(|(tall, _)| *tall == name)
+        {
             goldens.check(&format!("baseline-{name}"), app, *width, *height);
         }
     });
     goldens.finish("baseline-");
 }
 
-/// Regular mode prints the same walk inline. While each change starts inside
-/// the rewind window, the terminal shows exactly the document. On `main`,
-/// Ctrl+O changes rows above that window and they stay as they were (P5);
-/// on a terminal tall enough for the whole chat, every step matches.
+/// Regular mode prints the same walk inline, drawing after every update and
+/// key as the run loop does. While each change starts inside the rewind
+/// window, the terminal shows exactly the document. On `main`, Ctrl+O
+/// changes rows above that window and they stay as they were (P5); the test
+/// names the first screen at or after the first draw that differs. Every
+/// draw, before and after that, leaves the screen ending with the document.
+/// On a terminal tall enough for the whole chat, every draw matches.
 #[test]
 fn regular_mode_shows_the_document_until_a_change_above_the_window() {
     for (width, height, diverges) in [
@@ -311,14 +359,76 @@ fn regular_mode_shows_the_document_until_a_change_above_the_window() {
         (120, 200, None),
     ] {
         let mut replay = Replay::new(width, height);
-        let mut first_difference = None;
-        walk(false, |name, app| {
-            let lines = app.inline_document(width, height);
-            replay.draw(lines.clone());
-            if first_difference.is_none() && replay.check(&lines).is_err() {
-                first_difference = Some(name.to_owned());
+        let (mut draws, mut differs, mut first_difference) = (0, false, None);
+        walk(false, |visit, app| match visit {
+            Visit::Step => {
+                let lines = app.inline_document(width, height);
+                replay.draw(lines.clone());
+                draws += 1;
+                if let Err(problem) = replay.check_screen(&lines) {
+                    panic!("draw {draws} at {width}x{height}: {problem}");
+                }
+                differs |= replay.check(&lines).is_err();
+            }
+            Visit::Screen(name) => {
+                if differs && first_difference.is_none() {
+                    first_difference = Some(name.to_owned());
+                }
             }
         });
+        assert!(draws > 20, "{draws} draws");
         assert_eq!(first_difference.as_deref(), diverges, "at {width}x{height}");
     }
+}
+
+/// Closing a long picker shrinks the document, so fewer than `height - 1`
+/// of its rows stay on screen. Typing then changes rows near the end, and
+/// each draw must reach only the rows still on screen: rewinding further
+/// would print rows that are already in scrollback a second time.
+#[test]
+fn regular_mode_redraws_the_rows_left_on_screen_after_the_picker_closes() {
+    let (width, height) = (80, 24);
+    let replay = RefCell::new(Replay::new(width, height));
+    let exact = Cell::new(true);
+    let (fixture, root, child, mut walk) = start(false, |visit, app| {
+        let Visit::Step = visit else {
+            return;
+        };
+        let lines = app.inline_document(width, height);
+        let mut replay = replay.borrow_mut();
+        let plan = replay.draw(lines.clone());
+        if let Err(problem) = replay.check_screen(&lines) {
+            panic!("{plan:?}: {problem}");
+        }
+        assert_eq!(replay.shown_rows(), lines.len(), "{plan:?}");
+        if exact.get()
+            && let Err(problem) = replay.check(&lines)
+        {
+            panic!("{plan:?}: {problem}");
+        }
+    });
+    walk.attach(&child, &fixture.child);
+    let mut rows = vec![picker_row(
+        &root,
+        Some("Run the transcript fixture scenario."),
+        12,
+    )];
+    for index in 1..18 {
+        let mut session = child.clone();
+        session.id = SessionId::new();
+        session.name = format!("Surveyor {index}");
+        rows.push(picker_row(&session, None, 5));
+    }
+    walk.update(Update::Picker(rows));
+    walk.key(KeyCode::Esc, KeyModifiers::NONE);
+    walk.type_text("/");
+    walk.key(KeyCode::Backspace, KeyModifiers::NONE);
+    walk.type_text("hello");
+    assert_eq!(walk.app.editor.text(), "hello");
+    let window = replay.borrow().rows_on_screen();
+    assert!(window < usize::from(height) - 1, "{window} rows on screen");
+    // Ctrl+T reaches rows in scrollback, which only Pi's full reprint can
+    // redraw (P5); the screen must still end with the document.
+    exact.set(false);
+    walk.control('t');
 }
