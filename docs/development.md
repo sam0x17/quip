@@ -852,11 +852,13 @@ Pi's box as Pi draws it, with no line.
 
 While a run is live, a call that has not settled is a live row at the end of
 the transcript: Quip's spinner, the call's verb in the present tense with its
-target, and, from the first second, how long it has run by the terminal's
-clock since the terminal first saw the call: `⠋ Reading src/lib.rs`, `⠋
-Searching /TODO/ in src`, `⠋ Writing NOTES.md…`, `⠋ Editing src/calc.py…`,
-`⠋ Running cargo test · 12s`. A write's or edit's text is not shown, hence the
-`…`. The row is cut as other rows are. With the kind's switch off, while
+target, and, for the call the run is executing, from the first second, how
+long it has run by the terminal's clock since the terminal first saw it start:
+`⠋ Reading src/lib.rs`, `⠋ Searching /TODO/ in src`, `⠋ Writing NOTES.md…`, `⠋
+Editing src/calc.py…`, `⠋ Running cargo test · 12s`. Quip runs a message's
+calls in order, so the calls after it wait, and they, like a call the model is
+still streaming, show no time. A write's or edit's text is not shown, hence
+the `…`. The row is cut as other rows are. With the kind's switch off, while
 Ctrl-O is on, and for agent tools, the call is Pi's pending box instead, with
 Pi's write preview. The rows before the first such call are drawn once; the
 calls after it are drawn on every frame, before the notices that follow them,
@@ -868,7 +870,7 @@ above it and the thinking is absorbed. A click on a live row shows the call's
 pending box, and a click on that box returns the row. In regular mode, a live
 row that rows after it have pushed into scrollback keeps the spinner frame and
 time it was last drawn with, since a change there would take a full reprint on
-every frame.
+every frame; the live rows still on the screen keep moving.
 
 Ctrl-O shows everything a row folds, as Claude Code's show-all view does, but
 in place, as Pi's Ctrl-O does. A row of one call becomes the call's box at

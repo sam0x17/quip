@@ -295,6 +295,8 @@ struct Overlay {
     regions: Vec<Region>,
     /// The last of them is a live row, which a row after it joins.
     ends_with_row: bool,
+    /// Each call's ID and the first of its rows, counted from `at`.
+    calls: Vec<(String, usize)>,
 }
 
 impl Default for Transcript {
@@ -603,15 +605,14 @@ impl Transcript {
             result: None,
             summary: None,
         };
-        let elapsed = (live.elapsed)(call_id);
         let row = self.live_call(
             &mut rows,
             width.max(1),
             &call,
             None,
             spaced,
-            live.spinner,
-            elapsed,
+            (live.spinner)(Some(call_id)),
+            (live.elapsed)(call_id),
         );
         (rows.finish(width.max(1)), row)
     }
@@ -630,6 +631,12 @@ impl Transcript {
     /// The row of the last `rows` call where [`Transcript::live_rows`] go.
     pub(crate) fn live_row(&self) -> Option<usize> {
         self.cached_live
+    }
+
+    /// The ID of each call the last [`Transcript::live_rows`] drew, with
+    /// the first of its rows, counted from where they go.
+    pub(crate) fn live_call_rows(&self) -> &[(String, usize)] {
+        &self.overlay.calls
     }
 
     pub(crate) fn shell_preview_rows(

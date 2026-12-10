@@ -19,6 +19,7 @@ use ratatui::{
     text::{Line, Span},
 };
 use std::{
+    collections::HashMap,
     path::Path,
     time::{Duration, Instant},
 };
@@ -382,10 +383,34 @@ impl App {
         self.transcript.set_live(self.is_working() && !self.older);
         let cached = self.transcript.rows(width).len();
         let at = self.transcript.live_row().unwrap_or(cached).min(cached);
-        let now = self.live_time(offset + at);
-        let elapsed = |id: &str| self.live_seen.get(id).map(|seen| now.saturating_sub(*seen));
+        let now = self.clock.since(self.started);
+        let executing = self.executing_call();
+        if let Some(id) = &executing {
+            self.live_seen.retain(|seen, _| seen == id);
+            self.live_seen.entry(id.clone()).or_insert(now);
+        } else {
+            self.live_seen.clear();
+        }
+        // In regular mode, a live row the last draw left in scrollback keeps
+        // the spinner frame and time it was drawn with: a change there would
+        // take a full reprint on every frame. Rows still on the screen move.
+        let still: HashMap<String, Duration> = if self.fullscreen {
+            HashMap::new()
+        } else {
+            self.live_drawn
+                .iter()
+                .filter(|(_, (row, _))| *row < self.view.shown.start)
+                .map(|(id, (_, time))| (id.clone(), *time))
+                .collect()
+        };
+        let time = |id: Option<&str>| id.and_then(|id| still.get(id).copied()).unwrap_or(now);
+        let spinner = |id: Option<&str>| spinner_at(time(id));
+        let elapsed = |id: &str| {
+            let seen = self.live_seen.get(id)?;
+            Some(time(Some(id)).saturating_sub(*seen))
+        };
         let live = Live {
-            spinner: spinner_at(now),
+            spinner: &spinner,
             elapsed: &elapsed,
         };
         let overlay = self.transcript.live_rows(width, &live);
@@ -395,6 +420,12 @@ impl App {
         lines.extend(overlay);
         lines.extend_from_slice(&rows[at..]);
         self.view.transcript = offset..lines.len();
+        let mut drawn: HashMap<String, (usize, Duration)> = self
+            .transcript
+            .live_call_rows()
+            .iter()
+            .map(|(id, row)| (id.clone(), (offset + at + row, time(Some(id)))))
+            .collect();
         let mut prompts: Vec<usize> = self
             .transcript
             .prompt_rows()
@@ -402,8 +433,13 @@ impl App {
             .map(|&row| row + offset + if row >= at { shift } else { 0 })
             .collect();
         if !self.older {
-            let (preview, mark) = self.preview_rows(width, &live);
+            let (preview, mark, calls) = self.preview_rows(width, &live);
             prompts.extend(mark.map(|row| row + lines.len()));
+            drawn.extend(
+                calls
+                    .into_iter()
+                    .map(|(id, row)| (id.clone(), (lines.len() + row, time(Some(&id))))),
+            );
             lines.extend(preview);
             for shell in &self.shells {
                 lines.extend(
@@ -452,6 +488,7 @@ impl App {
             }));
             lines.push(Line::styled("↳ Alt+Up to edit all queued messages", dim));
         }
+        self.live_drawn = drawn;
         (lines, prompts)
     }
 
@@ -682,37 +719,33 @@ impl App {
         spinner_at(self.clock.since(self.started))
     }
 
-    /// The time live rows are drawn at, when they start at document row
-    /// `row`, after noting when each call drawn live was first seen. In
-    /// regular mode, rows that the last draw left in scrollback keep the
-    /// time they were drawn at: a new spinner frame or elapsed time there
-    /// would take a full reprint on every frame.
-    fn live_time(&mut self, row: usize) -> Duration {
-        let mut ids = self.transcript.live_calls();
-        let mut now = self.clock.since(self.started);
-        if !self.fullscreen && !ids.is_empty() && row < self.view.shown.start {
-            now = self.live_drawn;
+    /// The call the run is executing: the executor's preview names it,
+    /// under its durable ID, from the moment it starts the call. Quip runs
+    /// a message's calls in order, so the calls after it wait.
+    fn executing_call(&self) -> Option<String> {
+        let preview = self.preview.as_ref()?;
+        if !self.is_working() || preview.phase != TurnPhase::ExecutingTool {
+            return None;
         }
-        self.live_drawn = now;
-        if let Some(preview) = &self.preview {
-            ids.extend(preview.tools.iter().map(|tool| tool.call_id.clone()));
-        }
-        self.live_seen.retain(|id, _| ids.contains(id));
-        for id in ids {
-            self.live_seen.entry(id).or_insert(now);
-        }
-        now
+        let call_id = &preview.tools.first()?.call_id;
+        (!call_id.is_empty()).then(|| call_id.clone())
     }
 
     /// The streaming reply, and its prompt mark: like Pi's streaming
     /// assistant message, a reply without tool calls marks its first row.
     /// Its calls are drawn as the transcript draws calls that have not
-    /// settled: live rows, or Pi's pending boxes.
-    fn preview_rows(&self, width: u16, live: &Live<'_>) -> (Vec<Line<'static>>, Option<usize>) {
+    /// settled: live rows, or Pi's pending boxes. Also returns the ID of
+    /// each call drawn, with the first of its rows.
+    fn preview_rows(
+        &self,
+        width: u16,
+        live: &Live<'_>,
+    ) -> (Vec<Line<'static>>, Option<usize>, Vec<(String, usize)>) {
         let Some(preview) = &self.preview else {
-            return (Vec::new(), None);
+            return (Vec::new(), None, Vec::new());
         };
         let mut lines = Vec::new();
+        let mut calls = Vec::new();
         // Every generation starts by clearing the preview, and only a
         // generating stream holds text no window row shows yet. In any other
         // phase the text, thinking and calls are left over from a generation
@@ -736,9 +769,10 @@ impl App {
                     live,
                     &tool.call_id,
                 );
+                calls.push((tool.call_id.clone(), usize::from(spaced)));
                 lines.extend(rows);
             }
-            return (lines, None);
+            return (lines, None, calls);
         }
         if preview.truncated {
             lines.push(Line::styled(
@@ -764,10 +798,11 @@ impl App {
                 live,
                 &tool.call_id,
             );
+            calls.push((tool.call_id.clone(), lines.len() + usize::from(spaced)));
             lines.extend(rows);
             spaced = !row;
         }
-        (lines, mark)
+        (lines, mark, calls)
     }
 
     fn picker(&mut self, width: u16, height: u16) -> (Vec<Line<'static>>, (u16, u16)) {

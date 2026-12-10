@@ -1545,8 +1545,9 @@ fn a_change_draws_only_the_pieces_it_changes() {
 fn with_live(transcript: &mut Transcript, width: u16, elapsed: Duration) -> Vec<String> {
     let rows = text(transcript, width);
     let since = |_: &str| Some(elapsed);
+    let spinner = |_: Option<&str>| '⠋';
     let live = Live {
-        spinner: '⠋',
+        spinner: &spinner,
         elapsed: &since,
     };
     let overlay: Vec<String> = transcript

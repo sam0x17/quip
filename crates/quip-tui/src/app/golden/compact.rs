@@ -589,6 +589,195 @@ fn regular_mode_keeps_a_live_row_in_scrollback_still() {
     }
 }
 
+/// An app whose last message runs `cargo test` and then reads each of
+/// `reads` files, none of them settled, while the run executes the command:
+/// Quip runs a message's calls in order, so the reads wait behind it.
+fn queued(reads: usize) -> App {
+    let mut app = attached(TURN);
+    let session = app.session.clone().expect("a session");
+    let mut all = nodes()[..TURN].to_vec();
+    let last = all.last().expect("the answer").clone();
+    let call = |call_id: String, name: &str, arguments: serde_json::Value| ContentBlock::ToolCall {
+        call_id,
+        name: name.into(),
+        arguments,
+    };
+    let mut content = vec![call(
+        "call_test".into(),
+        "bash",
+        serde_json::json!({ "command": "cargo test" }),
+    )];
+    content.extend((0..reads).map(|index| {
+        call(
+            format!("call_read_{index}"),
+            "read",
+            serde_json::json!({ "path": format!("src/file_{index}.rs") }),
+        )
+    }));
+    all.push(ConversationNode {
+        id: NodeId::new(),
+        parent: Some(last.id),
+        session_id: last.session_id,
+        branch_id: last.branch_id,
+        created_at: last.created_at + 1,
+        payload: NodePayload::Message(Message {
+            content,
+            ..Message::text(Role::Assistant, "")
+        }),
+    });
+    app.update(Update::History {
+        branch: Branch {
+            id: session.active_branch,
+            session_id: session.id,
+            head: all.last().map(|node| node.id),
+            context_revision: all.len() as u64,
+        },
+        summaries: summaries(&all),
+        nodes: all,
+        older: false,
+    });
+    let run = Run {
+        id: RunId::new(),
+        session_id: session.id,
+        branch_id: session.active_branch,
+        epoch: 1,
+        state: RunState::Running,
+        reason: None,
+        pause_requested: false,
+        pause_reason: None,
+    };
+    app.update(Update::Run(Some(run.clone())));
+    app.update(Update::Preview(TurnPreview {
+        lease: run.lease(),
+        stream_id: "fixture".into(),
+        revision: 2,
+        phase: TurnPhase::ExecutingTool,
+        text: String::new(),
+        thinking: String::new(),
+        tools: vec![PreviewToolCall {
+            index: 0,
+            call_id: "call_test".into(),
+            name: "bash".into(),
+            arguments: r#"{"command":"cargo test"}"#.into(),
+        }],
+        usage: TokenUsage::default(),
+        truncated: false,
+    }));
+    app
+}
+
+fn at(app: &mut App, millis: u64) {
+    let Clock::Fixed { now_ms, .. } = app.clock else {
+        panic!("a fixed clock");
+    };
+    app.clock = Clock::Fixed {
+        since_start: Duration::from_millis(millis),
+        now_ms,
+    };
+}
+
+/// Only the call that is executing has an elapsed time. The calls waiting
+/// behind it keep their spinner and present-tense verb, without a time,
+/// until they start.
+#[test]
+fn only_the_executing_call_counts_its_time() {
+    let _palette = TestPalette::Dark.install();
+    let mut app = queued(2);
+    // The TUI first sees the call executing at the frame drawn now.
+    screen_text(&mut app, 80, 24);
+    at(&mut app, 5_200);
+    let screen = screen_text(&mut app, 80, 24);
+    let rows: Vec<&str> = screen
+        .iter()
+        .map(|row| row.trim_end())
+        .filter(|row| row.contains("Running") || row.contains("Reading"))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            " ⠴ Running cargo test · 5s",
+            " ⠴ Reading src/file_0.rs",
+            " ⠴ Reading src/file_1.rs",
+        ],
+        "{screen:#?}"
+    );
+
+    // When the executor starts the first read, the read's time counts from
+    // then, and the command's row has none.
+    let mut preview = app.preview.clone().expect("the preview");
+    preview.revision += 1;
+    preview.tools = vec![PreviewToolCall {
+        index: 0,
+        call_id: "call_read_0".into(),
+        name: "read".into(),
+        arguments: r#"{"path":"src/file_0.rs"}"#.into(),
+    }];
+    app.update(Update::Preview(preview));
+    screen_text(&mut app, 80, 24);
+    at(&mut app, 7_300);
+    let screen = screen_text(&mut app, 80, 24);
+    assert!(
+        screen
+            .iter()
+            .any(|row| row.trim_end().ends_with("Reading src/file_0.rs · 2s")),
+        "{screen:#?}"
+    );
+    assert!(
+        screen
+            .iter()
+            .any(|row| row.trim_end().ends_with("Running cargo test")),
+        "{screen:#?}"
+    );
+}
+
+/// In regular mode, each live row in scrollback keeps the spinner frame
+/// and time it was last drawn with, and only those: the rows still on the
+/// screen move, without a full reprint, while the command that is running
+/// stays where scrollback holds it.
+#[test]
+fn regular_mode_keeps_only_the_live_rows_in_scrollback_still() {
+    let _palette = TestPalette::Dark.install();
+    let mut app = queued(12);
+    app.fullscreen = false;
+    let (width, height) = (100, 16);
+    let mut replay = Replay::new(width, height);
+    let mut draw = |app: &mut App, millis: u64| {
+        at(app, millis);
+        let lines = app.inline_document(width, height);
+        let plan = replay.draw(lines.clone());
+        app.inline_drawn(width, lines.len() - replay.rows_on_screen());
+        replay
+            .check(&lines)
+            .expect("the terminal shows the document");
+        let rows: Vec<String> = lines.iter().map(ToString::to_string).collect();
+        let find = |text: &str| {
+            rows.iter()
+                .position(|row| row.contains(text))
+                .unwrap_or_else(|| panic!("no row shows {text:?}"))
+        };
+        let (command, last) = (find("Running cargo test"), find("src/file_11.rs"));
+        assert!(
+            command < lines.len() - replay.rows_on_screen(),
+            "the command's row is in scrollback"
+        );
+        assert!(
+            last >= lines.len() - replay.rows_on_screen(),
+            "the last read is on screen"
+        );
+        (plan, rows[command].clone(), rows[last].clone())
+    };
+    let (_, command, mut last) = draw(&mut app, 0);
+    let mut moved = 0;
+    for millis in (1..=60).map(|step| step * 90) {
+        let (plan, still, now) = draw(&mut app, millis);
+        assert_ne!(plan, InlinePlan::Full, "at {millis} ms");
+        assert_eq!(still, command, "at {millis} ms");
+        moved += usize::from(now != last);
+        last = now;
+    }
+    assert!(moved > 40, "the rows on screen move: {moved} of 60 frames");
+}
+
 /// TX-12 (design 3.13): in regular mode, Ctrl+O first fetches the patch of
 /// the edit whose box it shows, then changes the transcript once. The edit
 /// is above the screen, so the change takes one full reprint, which already

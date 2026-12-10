@@ -898,10 +898,11 @@ impl Transcript {
     }
 }
 
-/// What live rows show besides their calls: the spinner frame, and how
-/// long each call has run, by call ID.
+/// What live rows show besides their calls, by call ID: the spinner frame
+/// of each, and how long the call that is executing has run. A call that
+/// waits behind it, or that the model is still streaming, has no time.
 pub(crate) struct Live<'a> {
-    pub(crate) spinner: char,
+    pub(crate) spinner: &'a dyn Fn(Option<&str>) -> char,
     pub(crate) elapsed: &'a dyn Fn(&str) -> Option<Duration>,
 }
 
@@ -977,6 +978,7 @@ impl Transcript {
             .collect();
         let mut rows = Rows::new(self.theme);
         let (mut spaced, mut ends_with_row) = (*spaced, false);
+        let mut starts = Vec::new();
         for call in calls {
             let Some(view) = self.call_view(call, &index) else {
                 continue;
@@ -985,14 +987,19 @@ impl Transcript {
                 node: call.node,
                 section: call.section,
             };
-            let elapsed = view.preview.id.as_deref().and_then(live.elapsed);
+            let id = view.preview.id.as_deref();
+            // A live row follows the blank row that spaces it.
+            if let Some(id) = id {
+                starts.push((id.to_owned(), rows.pushed + usize::from(spaced)));
+            }
+            let elapsed = id.and_then(live.elapsed);
             ends_with_row = self.live_call(
                 &mut rows,
                 width,
                 &view,
                 Some(row),
                 spaced,
-                live.spinner,
+                (live.spinner)(id),
                 elapsed,
             );
             spaced = !ends_with_row;
@@ -1003,12 +1010,14 @@ impl Transcript {
             rows: rendered.rows.len(),
             regions: rendered.regions,
             ends_with_row,
+            calls: starts,
         };
         (rendered.rows, overlay)
     }
 
     /// Call IDs of the calls the last `rows` call left to the live overlay,
     /// which [`Transcript::live_rows`] draws.
+    #[cfg(test)]
     pub(crate) fn live_calls(&self) -> Vec<String> {
         let Some(Piece::Live { calls, .. }) = self
             .cache
