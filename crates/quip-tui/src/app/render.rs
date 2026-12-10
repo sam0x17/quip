@@ -9,7 +9,7 @@ use crate::{
     agents,
     goal::status_label,
     palette::{editor_border, logo, role},
-    transcript::{safe_text, wrap_preview},
+    transcript::{Live, safe_text, wrap_preview},
 };
 use quip_types::{QueuedInputKind, ResourceInventory, RunState, SessionShellActivity, TurnPhase};
 use ratatui::{
@@ -377,16 +377,32 @@ impl App {
             &self.extension_issues,
         );
         let offset = lines.len();
-        lines.extend_from_slice(self.transcript.rows(width));
+        // The calls of a live run that have not settled are drawn on every
+        // frame, where they go among the cached rows (design 3.6).
+        self.transcript.set_live(self.is_working() && !self.older);
+        let cached = self.transcript.rows(width).len();
+        let at = self.transcript.live_row().unwrap_or(cached).min(cached);
+        let now = self.live_time(offset + at);
+        let elapsed = |id: &str| self.live_seen.get(id).map(|seen| now.saturating_sub(*seen));
+        let live = Live {
+            spinner: spinner_at(now),
+            elapsed: &elapsed,
+        };
+        let overlay = self.transcript.live_rows(width, &live);
+        let rows = self.transcript.rows(width);
+        lines.extend_from_slice(&rows[..at]);
+        let shift = overlay.len();
+        lines.extend(overlay);
+        lines.extend_from_slice(&rows[at..]);
         self.view.transcript = offset..lines.len();
         let mut prompts: Vec<usize> = self
             .transcript
             .prompt_rows()
             .iter()
-            .map(|row| row + offset)
+            .map(|&row| row + offset + if row >= at { shift } else { 0 })
             .collect();
         if !self.older {
-            let (preview, mark) = self.preview_rows(width);
+            let (preview, mark) = self.preview_rows(width, &live);
             prompts.extend(mark.map(|row| row + lines.len()));
             lines.extend(preview);
             for shell in &self.shells {
@@ -663,14 +679,36 @@ impl App {
     }
 
     fn spinner(&self) -> char {
-        let spinner = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-        let frame = (self.clock.since(self.started).as_millis() / 80) as usize % spinner.len();
-        spinner[frame]
+        spinner_at(self.clock.since(self.started))
+    }
+
+    /// The time live rows are drawn at, when they start at document row
+    /// `row`, after noting when each call drawn live was first seen. In
+    /// regular mode, rows that the last draw left in scrollback keep the
+    /// time they were drawn at: a new spinner frame or elapsed time there
+    /// would take a full reprint on every frame.
+    fn live_time(&mut self, row: usize) -> Duration {
+        let mut ids = self.transcript.live_calls();
+        let mut now = self.clock.since(self.started);
+        if !self.fullscreen && !ids.is_empty() && row < self.view.shown.start {
+            now = self.live_drawn;
+        }
+        self.live_drawn = now;
+        if let Some(preview) = &self.preview {
+            ids.extend(preview.tools.iter().map(|tool| tool.call_id.clone()));
+        }
+        self.live_seen.retain(|id, _| ids.contains(id));
+        for id in ids {
+            self.live_seen.entry(id).or_insert(now);
+        }
+        now
     }
 
     /// The streaming reply, and its prompt mark: like Pi's streaming
     /// assistant message, a reply without tool calls marks its first row.
-    fn preview_rows(&self, width: u16) -> (Vec<Line<'static>>, Option<usize>) {
+    /// Its calls are drawn as the transcript draws calls that have not
+    /// settled: live rows, or Pi's pending boxes.
+    fn preview_rows(&self, width: u16, live: &Live<'_>) -> (Vec<Line<'static>>, Option<usize>) {
         let Some(preview) = &self.preview else {
             return (Vec::new(), None);
         };
@@ -689,10 +727,16 @@ impl App {
                 .first()
                 .filter(|tool| !self.transcript.shows_call(&tool.call_id))
             {
-                lines.extend(
-                    self.transcript
-                        .tool_preview_rows(&tool.name, &tool.arguments, width),
+                let spaced = !self.transcript.ends_with_row();
+                let (rows, _) = self.transcript.tool_preview_rows(
+                    &tool.name,
+                    &tool.arguments,
+                    width,
+                    spaced,
+                    live,
+                    &tool.call_id,
                 );
+                lines.extend(rows);
             }
             return (lines, None);
         }
@@ -710,11 +754,18 @@ impl App {
             width,
         ));
         let mark = (preview.tools.is_empty() && lines.len() > first).then_some(first);
+        let mut spaced = !lines.is_empty() || !self.transcript.ends_with_row();
         for tool in &preview.tools {
-            lines.extend(
-                self.transcript
-                    .tool_preview_rows(&tool.name, &tool.arguments, width),
+            let (rows, row) = self.transcript.tool_preview_rows(
+                &tool.name,
+                &tool.arguments,
+                width,
+                spaced,
+                live,
+                &tool.call_id,
             );
+            lines.extend(rows);
+            spaced = !row;
         }
         (lines, mark)
     }
@@ -1121,6 +1172,13 @@ fn visible_status(status: &str) -> bool {
             | "Submitting prompt..."
             | "Search chats. Enter attaches without starting a turn; Esc returns."
     )
+}
+
+/// Quip's spinner frame `elapsed` after the app started: one frame per
+/// 80 ms.
+fn spinner_at(elapsed: Duration) -> char {
+    const FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+    FRAMES[(elapsed.as_millis() / 80) as usize % FRAMES.len()]
 }
 
 fn rule(width: u16, style: Style) -> Line<'static> {

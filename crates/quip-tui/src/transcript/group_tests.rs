@@ -7,6 +7,7 @@ use super::super::*;
 use quip_types::{
     Appearance, BranchId, DiffStat, Message, RunId, SessionId, ToolInvocationId, ToolState,
 };
+use std::time::Duration;
 
 /// A chat built node by node, with the display facts the daemon would send.
 #[derive(Default)]
@@ -1472,4 +1473,297 @@ fn a_change_draws_only_the_pieces_it_changes() {
     let before = transcript.cache.drawn;
     transcript.rows(100);
     assert_eq!(transcript.cache.drawn - before, transcript.group().len());
+}
+
+/// The rows of the last `rows` call with the live calls in place, drawn
+/// with the first spinner frame when each call has run `elapsed`.
+fn with_live(transcript: &mut Transcript, width: u16, elapsed: Duration) -> Vec<String> {
+    let rows = text(transcript, width);
+    let since = |_: &str| Some(elapsed);
+    let live = Live {
+        spinner: '⠋',
+        elapsed: &since,
+    };
+    let overlay: Vec<String> = transcript
+        .live_rows(width, &live)
+        .iter()
+        .map(|line| line.to_string().trim_end().to_owned())
+        .collect();
+    let at = transcript.live_row().unwrap_or(rows.len());
+    rows[..at]
+        .iter()
+        .chain(&overlay)
+        .chain(&rows[at..])
+        .cloned()
+        .collect()
+}
+
+/// The rows from the first that contains `from`, with the live calls.
+fn shown_live(
+    transcript: &mut Transcript,
+    width: u16,
+    from: &str,
+    elapsed: Duration,
+) -> Vec<String> {
+    let rows = with_live(transcript, width, elapsed);
+    let start = rows
+        .iter()
+        .position(|row| row.contains(from))
+        .unwrap_or_else(|| panic!("no row shows {from:?}:\n{}", rows.join("\n")));
+    rows[start..].to_vec()
+}
+
+/// A turn whose read settled and whose next message's command still runs,
+/// with hidden thinking in that message.
+fn running() -> Chat {
+    let mut chat = Chat::default();
+    chat.user("Run the tests.")
+        .assistant(vec![read("r1", "src/lib.rs")])
+        .result("r1", "fn main() {}", false)
+        .assistant(vec![thinking("Run them."), bash("b1", "cargo test")]);
+    chat.fact(summary("r1", "read")).fact(ToolSummary {
+        lines: Some(3),
+        exit_code: Some(0),
+        wall_ms: Some(12_400),
+        ..summary("b1", "bash")
+    });
+    chat
+}
+
+/// TX-04 (design 3.6): while a run is live, a call that has not settled is
+/// a live row after the cached rows, with the spinner, the verb in the
+/// present tense and its elapsed time. The run's hidden thinking shows
+/// once, as a pending call ends a run. On release the call joins the row
+/// above it and the thinking is absorbed.
+#[test]
+fn a_running_call_is_a_live_row_that_joins_the_row_above_when_it_settles() {
+    let mut chat = running();
+    // Facts arrive once the call settles.
+    let fact = chat.summaries.remove("b1").expect("the command's fact");
+    let mut transcript = chat.transcript(Appearance::default());
+    transcript.set_live(true);
+    let rows = with_live(&mut transcript, 80, Duration::from_millis(12_300));
+    let start = rows
+        .iter()
+        .position(|row| row.contains("Read src/lib.rs"))
+        .expect("the read's row");
+    assert_eq!(
+        rows[start..],
+        [
+            " Read src/lib.rs",
+            "",
+            " Thinking...",
+            "",
+            " ⠋ Running cargo test · 12s",
+        ]
+    );
+    // The cached rows stop before the call, which is drawn on every frame.
+    let cached = text(&mut transcript, 80);
+    assert_eq!(transcript.live_row(), Some(cached.len()));
+    assert!(!cached.iter().any(|row| row.contains("cargo test")));
+    assert_eq!(transcript.live_calls(), ["b1"]);
+    // Under a second there is no time; longer runs count minutes.
+    assert_eq!(
+        shown_live(
+            &mut transcript,
+            80,
+            "cargo test",
+            Duration::from_millis(999)
+        ),
+        [" ⠋ Running cargo test"]
+    );
+    assert_eq!(
+        shown_live(&mut transcript, 80, "cargo test", Duration::from_secs(65)),
+        [" ⠋ Running cargo test · 1m 5s"]
+    );
+
+    // On release the call joins the read's row, and the thinking is
+    // absorbed into it.
+    chat.result("b1", "ok", false).fact(fact);
+    transcript.replace(&chat.nodes);
+    transcript.set_summaries(&chat.summaries);
+    let rows = shown_live(&mut transcript, 80, "Read", Duration::from_secs(13));
+    assert_eq!(rows, [" Read 1 file, ran 1 command"]);
+    assert_eq!(transcript.live_row(), None);
+    assert!(transcript.live_calls().is_empty());
+}
+
+/// With the kind's switch off, under Ctrl+O, for agent tools, and once no
+/// run is live, a call that has not settled is Pi's pending box.
+#[test]
+fn a_running_call_is_pi_pending_box_when_its_switch_is_off_or_ctrl_o_is_on() {
+    let chat = running();
+    // The title, then the box's bottom padding.
+    let pending = [" $ cargo test", ""];
+
+    let mut appearance = Appearance::default();
+    appearance.collapse.shell = false;
+    let mut transcript = chat.transcript(appearance);
+    transcript.set_live(true);
+    let rows = shown_live(&mut transcript, 80, "Thinking...", Duration::from_secs(3));
+    assert_eq!(rows[rows.len() - 2..], pending, "{rows:#?}");
+    // The box is drawn on every frame too, so it stays after the rows.
+    assert!(
+        !text(&mut transcript, 80)
+            .iter()
+            .any(|row| row.contains("cargo test"))
+    );
+
+    let mut transcript = chat.transcript(Appearance::default());
+    transcript.set_live(true);
+    transcript.set_visibility(false, true);
+    let rows = shown_live(&mut transcript, 80, "Thinking...", Duration::from_secs(3));
+    assert_eq!(rows[rows.len() - 2..], pending, "{rows:#?}");
+
+    // Without a live run, the call is the pending box Pi draws for a call
+    // the history left unanswered.
+    let mut transcript = chat.transcript(Appearance::default());
+    let rows = shown(&mut transcript, 80, "Thinking...");
+    assert_eq!(rows[rows.len() - 1..], pending[..1], "{rows:#?}");
+    assert_eq!(transcript.live_row(), None);
+
+    // Agent tools keep Pi's box until their rows land (T4).
+    let mut chat = Chat::default();
+    chat.user("Wait for the reviewer.").assistant(vec![call(
+        "w1",
+        "agent_wait",
+        serde_json::json!({ "agent": "reviewer" }),
+    )]);
+    let mut transcript = chat.transcript(Appearance::default());
+    transcript.set_live(true);
+    let rows = shown_live(&mut transcript, 80, "Wait for", Duration::from_secs(3));
+    assert!(
+        rows.iter().any(|row| row.starts_with(" agent_wait")),
+        "{rows:#?}"
+    );
+    assert!(!rows.iter().any(|row| row.contains('⠋')), "{rows:#?}");
+}
+
+/// Each kind's verb in the present tense with its target; edits and
+/// writes end with `…` for the text they do not show. Consecutive live
+/// rows have no blank row between them, and a live row after a row joins
+/// it without one. Notices after the calls stay after them.
+#[test]
+fn live_rows_name_each_kind_in_the_present_tense() {
+    let mut chat = Chat::default();
+    chat.user("Go.")
+        .assistant(vec![read("r1", "README.md")])
+        .result("r1", "# readme", false)
+        .assistant(vec![
+            read("r2", "src/lib.rs"),
+            call(
+                "g1",
+                "grep",
+                serde_json::json!({ "pattern": "TODO", "path": "src" }),
+            ),
+            call("l1", "ls", serde_json::json!({ "path": "crates" })),
+            call(
+                "w1",
+                "write",
+                serde_json::json!({ "path": "NOTES.md", "content": "line\n".repeat(40) }),
+            ),
+            call(
+                "e1",
+                "edit",
+                serde_json::json!({ "path": "src/calc.py", "edits": [] }),
+            ),
+            call(
+                "m1",
+                "mcp__github__get_issue",
+                serde_json::json!({ "number": 42 }),
+            ),
+            call("x1", "agent_list", serde_json::json!({})),
+        ]);
+    chat.fact(summary("r1", "read"));
+    let mut transcript = chat.transcript(Appearance::default());
+    transcript.set_live(true);
+    transcript.add_notice("Tool output: collapsed".into(), true);
+    let rows = shown_live(&mut transcript, 80, "Read README.md", Duration::ZERO);
+    assert_eq!(
+        rows,
+        [
+            " Read README.md",
+            " ⠋ Reading src/lib.rs",
+            " ⠋ Searching /TODO/ in src",
+            " ⠋ Listing crates",
+            " ⠋ Writing NOTES.md…",
+            " ⠋ Editing src/calc.py…",
+            " ⠋ Calling mcp__github__get_issue number=42",
+            " ⠋ Checking agents",
+            "",
+            " Tool output: collapsed",
+        ]
+    );
+}
+
+/// A live row never wraps, and drops parts in the order of 3.3: the target
+/// is cut, then the time goes, then the verb is cut. The `…` of an edit is
+/// not doubled by a cut.
+#[test]
+fn narrow_live_rows_cut_the_target_then_drop_the_time() {
+    let mut chat = Chat::default();
+    chat.user("Go.").assistant(vec![
+        bash("b1", "cargo test --workspace --all-features"),
+        call(
+            "e1",
+            "edit",
+            serde_json::json!({ "path": "crates/quip-tui/src/transcript/compact.rs", "edits": [] }),
+        ),
+    ]);
+    let mut transcript = chat.transcript(Appearance::default());
+    transcript.set_live(true);
+    let rows = |transcript: &mut Transcript, width| {
+        shown_live(transcript, width, "⠋", Duration::from_secs(42))
+    };
+    assert_eq!(
+        rows(&mut transcript, 60),
+        [
+            " ⠋ Running cargo test --workspace --all-features · 42s",
+            " ⠋ Editing crates/quip-tui/src/transcript/compact.rs… · 42s",
+        ]
+    );
+    assert_eq!(
+        rows(&mut transcript, 40),
+        [
+            " ⠋ Running cargo test --workspac… · 42s",
+            " ⠋ Editing crates/quip-tui/src/… · 42s",
+        ]
+    );
+    assert_eq!(
+        rows(&mut transcript, 24),
+        [" ⠋ Running cargo test…", " ⠋ Editing crates/qui…"]
+    );
+    for width in [40, 30, 20, 12] {
+        for row in rows(&mut transcript, width) {
+            assert!(row.width() <= usize::from(width), "{row:?} at {width}");
+        }
+    }
+}
+
+/// A live row opens like a row (D10): a click shows the call's pending
+/// box, which has no output to expand, so the next click returns to the
+/// row.
+#[test]
+fn a_click_opens_a_live_row_into_its_pending_box() {
+    let chat = running();
+    let mut transcript = chat.transcript(Appearance::default());
+    transcript.set_live(true);
+    let click_live = |transcript: &mut Transcript, on: &str| {
+        let rows = with_live(transcript, 80, Duration::from_secs(3));
+        let row = rows
+            .iter()
+            .position(|row| row.contains(on))
+            .unwrap_or_else(|| panic!("no row shows {on:?}:\n{}", rows.join("\n")));
+        assert!(transcript.click(row, 3, 80), "nothing to click on {on:?}");
+    };
+    click_live(&mut transcript, "Running cargo test");
+    let rows = shown_live(&mut transcript, 80, "Thinking...", Duration::from_secs(3));
+    assert_eq!(rows[rows.len() - 2..], [" $ cargo test", ""], "{rows:#?}");
+    click_live(&mut transcript, "$ cargo test");
+    let rows = shown_live(&mut transcript, 80, "Thinking...", Duration::from_secs(3));
+    assert_eq!(rows[rows.len() - 1..], [" ⠋ Running cargo test · 3s"]);
+    // A row before the live calls still opens.
+    click_live(&mut transcript, "Read src/lib.rs");
+    let rows = with_live(&mut transcript, 80, Duration::from_secs(3));
+    assert!(rows.contains(&" read src/lib.rs".to_owned()), "{rows:#?}");
 }

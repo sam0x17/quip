@@ -28,6 +28,7 @@ use std::{
 use tool::{BoxState, call_details, render_tool, tool_argument_preview};
 
 pub(crate) use diff::{DiffView, EditFile};
+pub(crate) use group::Live;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -276,6 +277,24 @@ pub(crate) struct Transcript {
     ephemeral: bool,
     /// Rows of the pieces the last `rows` call drew.
     cache: group::Cache,
+    /// A run is live, so the calls of the last message that have not
+    /// settled are drawn on every frame (design 3.6).
+    live: bool,
+    /// The row of the last `rows` call where those calls go.
+    cached_live: Option<usize>,
+    /// Those calls as the last `live_rows` call drew them.
+    overlay: Overlay,
+}
+
+/// The live calls as last drawn into the rows: where, how many rows, and
+/// the items they show.
+#[derive(Default)]
+struct Overlay {
+    at: usize,
+    rows: usize,
+    regions: Vec<Region>,
+    /// The last of them is a live row, which a row after it joins.
+    ends_with_row: bool,
 }
 
 impl Default for Transcript {
@@ -299,6 +318,9 @@ impl Default for Transcript {
             summaries: HashMap::new(),
             ephemeral: false,
             cache: group::Cache::default(),
+            live: false,
+            cached_live: None,
+            overlay: Overlay::default(),
         }
     }
 }
@@ -372,8 +394,18 @@ impl Transcript {
     /// run or card toggles as Pi's click does, except that a single call's
     /// box at its last level returns to its row. Returns whether an item was
     /// there. Inside a box or card, the padding columns are not part of it.
+    /// Rows count from the transcript's first as drawn with the live
+    /// calls ([`Transcript::live_rows`]).
     pub(crate) fn click(&mut self, row: usize, column: u16, width: u16) -> bool {
-        let Some(region) = self.cached_regions.iter().find(|region| {
+        let overlay = &self.overlay;
+        let (regions, row) = if row < overlay.at {
+            (&self.cached_regions, row)
+        } else if row < overlay.at + overlay.rows {
+            (&overlay.regions, row - overlay.at)
+        } else {
+            (&self.cached_regions, row - overlay.rows)
+        };
+        let Some(region) = regions.iter().find(|region| {
             region.rows.contains(&row)
                 && (!region.inner || (1..width.saturating_sub(1)).contains(&column))
         }) else {
@@ -413,6 +445,15 @@ impl Transcript {
     pub(crate) fn set_summaries(&mut self, summaries: &HashMap<String, ToolSummary>) {
         if self.summaries != *summaries {
             self.summaries.clone_from(summaries);
+            self.cached_width = None;
+        }
+    }
+
+    /// Set whether a run is live, which draws the calls of the last message
+    /// that have not settled on every frame ([`Transcript::live_rows`]).
+    pub(crate) fn set_live(&mut self, live: bool) {
+        if self.live != live {
+            self.live = live;
             self.cached_width = None;
         }
     }
@@ -496,12 +537,19 @@ impl Transcript {
         rows.finish(width)
     }
 
+    /// A call the model is still streaming, or one the window does not
+    /// hold yet, drawn as [`Transcript::live_rows`] draws the window's.
+    /// `spaced`: a blank row separates a live row from what is above.
+    /// Returns the rows and whether they are a live row.
     pub(crate) fn tool_preview_rows(
         &self,
         name: &str,
         arguments: &str,
         width: u16,
-    ) -> Vec<Line<'static>> {
+        spaced: bool,
+        live: &Live<'_>,
+        call_id: &str,
+    ) -> (Vec<Line<'static>>, bool) {
         let mut rows = Rows::new(self.theme);
         let name = fragment(name);
         let arguments = safe_text(arguments);
@@ -510,6 +558,10 @@ impl Transcript {
             .as_ref()
             .map(|json| call_details(&name, json))
             .unwrap_or_default();
+        let target = parsed
+            .as_ref()
+            .and_then(|json| quip_types::tool_target(&name, json))
+            .map(|target| fragment_of(&target, 512));
         let arguments = if name == "write" {
             parsed
                 .as_ref()
@@ -522,7 +574,7 @@ impl Transcript {
             id: None,
             detail,
             range,
-            target: None,
+            target,
         };
         let call = CallView {
             name: &name,
@@ -531,12 +583,33 @@ impl Transcript {
             result: None,
             summary: None,
         };
-        let state = BoxState {
-            expanded: self.tools,
-            ..BoxState::default()
-        };
-        render_tool(&mut rows, width, &call, &state);
-        rows.finish(width)
+        let elapsed = (live.elapsed)(call_id);
+        let row = self.live_call(
+            &mut rows,
+            width.max(1),
+            &call,
+            None,
+            spaced,
+            live.spinner,
+            elapsed,
+        );
+        (rows.finish(width.max(1)), row)
+    }
+
+    /// The calls of the window's last message that have not settled while
+    /// a run is live, drawn on every frame for the spinner and the elapsed
+    /// times. They go at transcript row [`Transcript::live_row`] of the last
+    /// `rows` call, which must be for the same `width`, and clicks count
+    /// rows with them in place.
+    pub(crate) fn live_rows(&mut self, width: u16, live: &Live<'_>) -> Vec<Line<'static>> {
+        let (rows, overlay) = self.render_live(width.max(1), live);
+        self.overlay = overlay;
+        rows
+    }
+
+    /// The row of the last `rows` call where [`Transcript::live_rows`] go.
+    pub(crate) fn live_row(&self) -> Option<usize> {
+        self.cached_live
     }
 
     pub(crate) fn shell_preview_rows(
@@ -711,6 +784,7 @@ impl Transcript {
             self.cached_rows = finished.rows;
             self.cached_prompts = finished.marks;
             self.cached_regions = finished.regions;
+            self.cached_live = finished.live;
             self.cached_width = Some(width);
         }
         &self.cached_rows
@@ -962,6 +1036,8 @@ struct Rows {
     marks: Vec<usize>,
     /// Items by pushed-row positions.
     regions: Vec<Region>,
+    /// The pushed-row position where the live overlay goes.
+    live: Option<usize>,
 }
 
 /// Rows rendered once, with where prompts start and where items lie.
@@ -969,6 +1045,7 @@ struct Finished {
     rows: Vec<Line<'static>>,
     marks: Vec<usize>,
     regions: Vec<Region>,
+    live: Option<usize>,
 }
 
 impl Rows {
@@ -1218,10 +1295,12 @@ impl Rows {
                 ..region
             })
             .collect();
+        let live = self.live.map(|row| row.saturating_sub(dropped) + shift);
         Finished {
             rows: self.rows.into_iter().collect(),
             marks,
             regions,
+            live,
         }
     }
 }

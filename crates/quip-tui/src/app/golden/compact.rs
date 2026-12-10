@@ -1,5 +1,6 @@
 //! The compact transcript of design 3.12 (TX-01, TX-05, TX-15), opened by
-//! Ctrl+O (TX-02) and by clicks (TX-03).
+//! Ctrl+O (TX-02) and by clicks (TX-03), and a call drawn live while it runs
+//! (TX-04).
 //! `goldens/compact.json` holds the chat the local PTY `compact` scenario
 //! recorded (`.local/verification/transcript-ui`): the calc fix turn, whose
 //! root lists the project and reads two files in parallel, runs a failing test
@@ -17,10 +18,11 @@ use super::{super::*, Goldens};
 use crate::{
     app::render::Clock,
     palette::TestPalette,
+    terminal::{InlinePlan, model::Replay},
     transcript::{DiffView, EditFile},
 };
 use crossterm::event::{KeyEvent, MouseButton, MouseEvent};
-use quip_types::Appearance;
+use quip_types::{Appearance, PreviewToolCall, Run, RunState, TokenUsage, TurnPhase, TurnPreview};
 use ratatui::{Terminal, backend::TestBackend};
 use std::sync::Arc;
 
@@ -399,4 +401,189 @@ fn click_screens_match_their_goldens() {
         assert_eq!(rows[..compact.len()], compact);
     }
     goldens.finish("compact-click-");
+}
+
+/// The second turn's count of the sample rows, which follows its read of
+/// the notes and shares a message with hidden thinking.
+const COUNT: usize = 18;
+
+/// TX-04 (design 3.6): the second turn's count of the sample rows held
+/// while it runs, 12 seconds after the TUI first saw it. The call is a live
+/// row after the cached rows, and the message's hidden thinking shows once:
+/// the executor's preview keeps the committed message's thinking and the
+/// call under its durable ID, and draws neither (P4). On release the call
+/// joins the read's row above it, which absorbs the thinking.
+#[test]
+fn live_screens_match_their_goldens() {
+    let _palette = TestPalette::Dark.install();
+    let mut goldens = Goldens::new();
+    let all = nodes();
+    for (width, height) in [(120, 40), (80, 24)] {
+        let mut app = attached(COUNT + 1);
+        let session = app.session.clone().expect("a session");
+        run_count(&mut app);
+        // The TUI first sees the call at the frame drawn now.
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
+        terminal.draw(|frame| app.draw(frame)).expect("test draw");
+        let Clock::Fixed { now_ms, .. } = app.clock else {
+            panic!("a fixed clock");
+        };
+        app.clock = Clock::Fixed {
+            since_start: Duration::from_millis(12_300),
+            now_ms,
+        };
+        let styles = goldens.check("compact-live-01-running", &mut app, width, height);
+        let screen = screen_text(&mut app, width, height);
+        let turn = screen
+            .iter()
+            .position(|row| row.contains("Check the notes"))
+            .expect("the second prompt");
+        let count = |text: &str| {
+            screen[turn..]
+                .iter()
+                .filter(|row| row.contains(text))
+                .count()
+        };
+        assert_eq!(count("Thinking..."), 1, "{screen:#?}");
+        assert_eq!(
+            count("⠸ Running wc -l data/sample.csv · 12s"),
+            1,
+            "{screen:#?}"
+        );
+        assert!(styles.contains("fg=#e45be2"), "the spinner's accent role");
+
+        let released = &all[..COUNT + 2];
+        app.update(Update::History {
+            branch: Branch {
+                id: session.active_branch,
+                session_id: session.id,
+                head: released.last().map(|node| node.id),
+                context_revision: released.len() as u64,
+            },
+            nodes: released.to_vec(),
+            older: false,
+            summaries: summaries(released),
+        });
+        goldens.check("compact-live-02-released", &mut app, width, height);
+        let rows = transcript_text(&mut app, width);
+        let turn = rows
+            .iter()
+            .position(|row| row.contains("Check the notes"))
+            .expect("the second prompt");
+        assert_eq!(
+            rows[turn..]
+                .iter()
+                .filter(|row| !row.is_empty())
+                .collect::<Vec<_>>(),
+            [
+                " Check the notes against the sample data.",
+                " Read 1 file, ran 1 command"
+            ]
+        );
+    }
+    goldens.finish("compact-live-");
+}
+
+/// The text of a `width` x `height` screen, row by row.
+fn screen_text(app: &mut App, width: u16, height: u16) -> Vec<String> {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
+    terminal.draw(|frame| app.draw(frame)).expect("test draw");
+    let buffer = terminal.backend().buffer();
+    (0..height)
+        .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
+        .collect()
+}
+
+/// Start a run on an app attached through the count's message, with the
+/// executor's preview of the count as it runs.
+fn run_count(app: &mut App) {
+    let all = nodes();
+    let NodePayload::Message(message) = &all[COUNT].payload else {
+        panic!("the count's message");
+    };
+    let Some(ContentBlock::ToolCall {
+        call_id,
+        name,
+        arguments,
+    }) = message.content.last()
+    else {
+        panic!("the count's call");
+    };
+    let session = app.session.clone().expect("a session");
+    let run = Run {
+        id: RunId::new(),
+        session_id: session.id,
+        branch_id: session.active_branch,
+        epoch: 1,
+        state: RunState::Running,
+        reason: None,
+        pause_requested: false,
+        pause_reason: None,
+    };
+    app.update(Update::Run(Some(run.clone())));
+    app.update(Update::Preview(TurnPreview {
+        lease: run.lease(),
+        stream_id: "fixture".into(),
+        revision: 4,
+        phase: TurnPhase::ExecutingTool,
+        text: String::new(),
+        thinking: "Then count the sample rows.".into(),
+        tools: vec![PreviewToolCall {
+            index: 0,
+            call_id: call_id.clone(),
+            name: name.clone(),
+            arguments: arguments.to_string(),
+        }],
+        usage: TokenUsage::default(),
+        truncated: false,
+    }));
+}
+
+/// In regular mode, a live row's spinner and time change on every frame
+/// only while the row is on the screen. Once rows after it push it into
+/// scrollback, where a change would take a full reprint on every frame, it
+/// keeps the frame and time it was last drawn with.
+#[test]
+fn regular_mode_keeps_a_live_row_in_scrollback_still() {
+    let _palette = TestPalette::Dark.install();
+    let mut app = attached(COUNT + 1);
+    app.fullscreen = false;
+    run_count(&mut app);
+    let (width, height) = (80, 24);
+    let mut replay = Replay::new(width, height);
+    let mut draw = |app: &mut App, millis: u64| {
+        let Clock::Fixed { now_ms, .. } = app.clock else {
+            panic!("a fixed clock");
+        };
+        app.clock = Clock::Fixed {
+            since_start: Duration::from_millis(millis),
+            now_ms,
+        };
+        let lines = app.inline_document(width, height);
+        let plan = replay.draw(lines.clone());
+        app.inline_drawn(width, lines.len() - replay.rows_on_screen());
+        replay
+            .check(&lines)
+            .expect("the terminal shows the document");
+        let live = lines
+            .iter()
+            .map(|line| line.to_string())
+            .find(|row| row.contains("Running wc"))
+            .expect("the live row");
+        (plan, live)
+    };
+    let (_, first) = draw(&mut app, 0);
+    let (plan, moving) = draw(&mut app, 2_500);
+    assert_ne!(plan, InlinePlan::Full);
+    assert_ne!(first, moving, "the row moves while it is on the screen");
+    assert!(moving.contains(" · 2s"), "{moving:?}");
+
+    // `/hotkeys` pushes the row into scrollback.
+    app.transcript.show_hotkeys(false);
+    let (_, pushed) = draw(&mut app, 2_600);
+    for millis in [2_700, 3_500, 9_000] {
+        let (plan, still) = draw(&mut app, millis);
+        assert_ne!(plan, InlinePlan::Full, "at {millis} ms");
+        assert_eq!(still, pushed, "at {millis} ms");
+    }
 }

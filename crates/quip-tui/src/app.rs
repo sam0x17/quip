@@ -442,6 +442,11 @@ struct App {
     picker_flash: Option<delete::Flash>,
     started: Instant,
     clock: render::Clock,
+    /// When each call drawn live was first seen, as `clock.since(started)`.
+    live_seen: HashMap<String, Duration>,
+    /// The time live rows were last drawn at, which regular mode keeps
+    /// while they are in scrollback, where a change would take a reprint.
+    live_drawn: Duration,
     logo_frame: usize,
     logo_visible: bool,
     /// The live layout: the standalone picker stays on the main screen
@@ -525,6 +530,8 @@ impl Default for App {
             picker_flash: None,
             started: Instant::now(),
             clock: render::Clock::System,
+            live_seen: HashMap::new(),
+            live_drawn: Duration::ZERO,
             logo_frame: 0,
             logo_visible: false,
             fullscreen: false,

@@ -561,8 +561,8 @@ const COMPACT: [&str; 6] = [
 
 /// The same walk with the default appearance: calls are rows, an edit has
 /// its counts and no diff until Ctrl+O shows its box, and hidden thinking in
-/// messages of folded calls draws nothing. The running build and the agent
-/// tools keep Pi's boxes until later batches.
+/// messages of folded calls draws nothing. The running build is a live row;
+/// the agent tools keep Pi's boxes until a later batch.
 #[test]
 fn compact_screens_match_their_goldens() {
     let mut goldens = Goldens::new();

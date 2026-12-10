@@ -11,13 +11,16 @@
 //! pieces it changes, and a fact arriving draws only the rows that show it.
 
 use super::{
-    Display, Entry, EntryKind, Item, Kind, MAX_ROWS, Region, Rows, Section, ToolPreview,
+    Display, Entry, EntryKind, Item, Kind, MAX_ROWS, Overlay, Region, Rows, Section, ToolPreview,
     Transcript, TranscriptTheme, compact,
     tool::{BoxState, render_tool},
 };
 use quip_types::{Collapse, NodeId, ToolSummary};
-use ratatui::text::Line;
-use std::collections::{HashMap, HashSet};
+use ratatui::{style::Style, text::Line};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 /// A tool call of the window: the assistant entry and section that made it,
 /// the result that answers it, and its display facts.
@@ -60,6 +63,10 @@ pub(super) enum Piece {
     /// The notices after an entry. They change often and are cheap to draw,
     /// so they are drawn on every assembly.
     Notices(NodeId),
+    /// Where the calls of the last message that have not settled go while
+    /// a run is live. They are drawn on every frame, not here (design 3.6).
+    /// `spaced`: a blank row separates the first from what is above.
+    Live { calls: Vec<Call>, spaced: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -76,7 +83,7 @@ impl Piece {
             Self::Entry { node, .. } => Some(Key::Entry(*node)),
             Self::Box { call, .. } => Some(Key::Call(call.node, call.section)),
             Self::Activity { calls, .. } | Self::Change { calls, .. } => first(calls),
-            Self::Notices(_) => None,
+            Self::Notices(_) | Self::Live { .. } => None,
         }
     }
 
@@ -547,10 +554,63 @@ impl Transcript {
         self.entries.iter().find(|entry| entry.id == node)
     }
 
+    /// The first call of the window's last message that has not settled
+    /// while a run is live, as entry and section: it and the calls after it
+    /// are drawn on every frame. Quip runs a message's calls in order, so
+    /// they are the window's last; calls found otherwise are left in place.
+    /// A call whose outcome is unknown has settled as far as it ever will.
+    fn live_split(
+        &self,
+        results: &HashMap<(usize, usize), usize>,
+        consumed: &HashSet<usize>,
+    ) -> Option<(usize, usize)> {
+        if !self.live {
+            return None;
+        }
+        let (entry_index, entry) = self
+            .entries
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(index, _)| !consumed.contains(index))?;
+        if !matches!(entry.kind, EntryKind::Assistant | EntryKind::Diagnostic) {
+            return None;
+        }
+        let unsettled: Vec<bool> = entry
+            .sections
+            .iter()
+            .enumerate()
+            .filter_map(|(section_index, section)| {
+                let Kind::Tool(preview) = &section.kind else {
+                    return None;
+                };
+                let unknown = preview
+                    .id
+                    .as_ref()
+                    .and_then(|id| self.summaries.get(id))
+                    .is_some_and(|summary| summary.uncertain);
+                Some(!results.contains_key(&(entry_index, section_index)) && !unknown)
+            })
+            .collect();
+        let first = unsettled.iter().position(|unsettled| *unsettled)?;
+        if !unsettled[first..].iter().all(|unsettled| *unsettled) {
+            return None;
+        }
+        let section = entry
+            .sections
+            .iter()
+            .enumerate()
+            .filter(|(_, section)| matches!(section.kind, Kind::Tool(_)))
+            .nth(first)?
+            .0;
+        Some((entry_index, section))
+    }
+
     /// The window's pieces, in the order they are drawn after the notices
     /// that precede every entry.
     pub(super) fn group(&self) -> Vec<Piece> {
         let (results, consumed) = self.tool_results();
+        let split = self.live_split(&results, &consumed);
         let display = self.display();
         let noticed: HashSet<NodeId> = self
             .notices
@@ -567,7 +627,16 @@ impl Transcript {
         for (entry_index, entry) in self.entries.iter().enumerate() {
             if !consumed.contains(&entry_index) {
                 if matches!(entry.kind, EntryKind::Assistant | EntryKind::Diagnostic) {
-                    self.group_message(&mut grouping, entry_index, &results);
+                    let live = split
+                        .filter(|(split, _)| *split == entry_index)
+                        .map(|(_, section)| section);
+                    let calls = self.group_message(&mut grouping, entry_index, &results, live);
+                    if !calls.is_empty() {
+                        // A pending call ends a run.
+                        grouping.flush();
+                        let spaced = !grouping.after_row;
+                        grouping.push(Piece::Live { calls, spaced });
+                    }
                 } else if entry.draws_text(false) {
                     grouping.push(Piece::Entry {
                         node: entry.id,
@@ -587,13 +656,16 @@ impl Transcript {
     /// An assistant message: its text, then each call as Pi orders them.
     /// Hidden thinking is absorbed when the message has no other text and
     /// every call it makes folds into a row; it shows again when that row
-    /// opens.
+    /// opens. Calls from section `live` on are left to the live overlay and
+    /// returned; until they settle, they keep the thinking from being
+    /// absorbed.
     fn group_message(
         &self,
         grouping: &mut Grouping<'_>,
         entry_index: usize,
         results: &HashMap<(usize, usize), usize>,
-    ) {
+        live: Option<usize>,
+    ) -> Vec<Call> {
         let display = grouping.display;
         let entry = &self.entries[entry_index];
         let mut calls = Vec::new();
@@ -640,7 +712,15 @@ impl Transcript {
             });
         }
         let mut thinking = (absorb && entry.thinking_runs() > 0).then_some(entry.id);
+        let mut pending = Vec::new();
         for (call, shape, kind, preview, unknown) in calls {
+            if live.is_some_and(|live| call.section >= live) {
+                pending.push(Call {
+                    summary: None,
+                    ..call
+                });
+                continue;
+            }
             match shape {
                 Shape::Activity | Shape::Change => {
                     let path = (kind == ToolKind::Edit && !preview.detail.is_empty())
@@ -675,6 +755,7 @@ impl Transcript {
                 }
             }
         }
+        pending
     }
 
     /// Draw `pieces` at `width`, reusing each piece's rows from the last
@@ -728,6 +809,9 @@ impl Transcript {
         }
         let mut kept = HashMap::with_capacity(shown.len());
         for (piece, rendered) in shown.into_iter().rev() {
+            if matches!(piece, Piece::Live { .. }) {
+                rows.live = Some(rows.pushed);
+            }
             rows.extend_rendered(&rendered);
             if let Some(key) = piece.key() {
                 kept.insert(key, (piece.clone(), rendered));
@@ -808,9 +892,158 @@ impl Transcript {
                     rows.region(start..rows.pushed, false, item, *open);
                 }
             }
-            Piece::Notices(_) => {}
+            Piece::Notices(_) | Piece::Live { .. } => {}
         }
         rows.into_rendered()
+    }
+}
+
+/// What live rows show besides their calls: the spinner frame, and how
+/// long each call has run, by call ID.
+pub(crate) struct Live<'a> {
+    pub(crate) spinner: char,
+    pub(crate) elapsed: &'a dyn Fn(&str) -> Option<Duration>,
+}
+
+impl Transcript {
+    /// Draw a call that has not settled (design 3.6): a live row while its
+    /// kind folds and Ctrl+O is off, otherwise Pi's pending box. `row` is
+    /// the call's row in the window, which a click opens into the box;
+    /// `elapsed`, how long the call has run. Returns whether it drew a live
+    /// row.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn live_call(
+        &self,
+        rows: &mut Rows,
+        width: u16,
+        view: &CallView<'_>,
+        row: Option<Item>,
+        spaced: bool,
+        spinner: char,
+        elapsed: Option<Duration>,
+    ) -> bool {
+        let open = row
+            .as_ref()
+            .is_some_and(|row| self.overrides.get(row) == Some(&true));
+        let folds = view.kind().switch(self.collapse) == Some(true);
+        if folds && !self.tools && !open {
+            if spaced {
+                rows.blank(Style::default());
+            }
+            let start = rows.pushed;
+            compact::live(rows, width, view, spinner, elapsed);
+            if let Some(row) = row {
+                rows.region(start..rows.pushed, false, row, false);
+            }
+            return true;
+        }
+        let expanded = match &view.preview.id {
+            Some(id) => self.display().expanded(&Item::Tool(id.clone())),
+            None => self.tools,
+        };
+        let state = BoxState {
+            expanded,
+            row: row.filter(|_| open),
+            ..BoxState::default()
+        };
+        render_tool(rows, width, view, &state);
+        false
+    }
+
+    /// Draw the calls of the last message that have not settled, which the
+    /// last `rows` call left out, for the row it says they go at.
+    pub(super) fn render_live(&self, width: u16, live: &Live<'_>) -> (Vec<Line<'static>>, Overlay) {
+        let (Some(at), Some(Piece::Live { calls, spaced })) = (
+            self.cached_live,
+            self.cache
+                .last
+                .iter()
+                .rev()
+                .find(|piece| matches!(piece, Piece::Live { .. })),
+        ) else {
+            return (Vec::new(), Overlay::default());
+        };
+        // The calls are the last message's.
+        let index: HashMap<NodeId, usize> = calls
+            .first()
+            .and_then(|call| {
+                let entry = self
+                    .entries
+                    .iter()
+                    .rposition(|entry| entry.id == call.node)?;
+                Some((call.node, entry))
+            })
+            .into_iter()
+            .collect();
+        let mut rows = Rows::new(self.theme);
+        let (mut spaced, mut ends_with_row) = (*spaced, false);
+        for call in calls {
+            let Some(view) = self.call_view(call, &index) else {
+                continue;
+            };
+            let row = Item::Row {
+                node: call.node,
+                section: call.section,
+            };
+            let elapsed = view.preview.id.as_deref().and_then(live.elapsed);
+            ends_with_row = self.live_call(
+                &mut rows,
+                width,
+                &view,
+                Some(row),
+                spaced,
+                live.spinner,
+                elapsed,
+            );
+            spaced = !ends_with_row;
+        }
+        let rendered = rows.into_rendered();
+        let overlay = Overlay {
+            at,
+            rows: rendered.rows.len(),
+            regions: rendered.regions,
+            ends_with_row,
+        };
+        (rendered.rows, overlay)
+    }
+
+    /// Call IDs of the calls the last `rows` call left to the live overlay,
+    /// which [`Transcript::live_rows`] draws.
+    pub(crate) fn live_calls(&self) -> Vec<String> {
+        let Some(Piece::Live { calls, .. }) = self
+            .cache
+            .last
+            .iter()
+            .rev()
+            .find(|piece| matches!(piece, Piece::Live { .. }))
+        else {
+            return Vec::new();
+        };
+        let Some(entry) = calls.first().and_then(|call| {
+            self.entries
+                .iter()
+                .rev()
+                .find(|entry| entry.id == call.node)
+        }) else {
+            return Vec::new();
+        };
+        calls
+            .iter()
+            .filter_map(|call| match &entry.sections.get(call.section)?.kind {
+                Kind::Tool(ToolPreview { id, .. }) => id.clone(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Whether the rows drawn last, live rows included, end with a row,
+    /// which a live row after them joins without a blank row.
+    pub(crate) fn ends_with_row(&self) -> bool {
+        match self.cache.last.last() {
+            Some(Piece::Activity { open, .. } | Piece::Change { open, .. }) => !open,
+            Some(Piece::Live { .. }) => self.overlay.ends_with_row,
+            _ => false,
+        }
     }
 }
 

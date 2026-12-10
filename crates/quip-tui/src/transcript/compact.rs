@@ -11,7 +11,7 @@ use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
 };
-use std::collections::HashSet;
+use std::{collections::HashSet, time::Duration};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -109,6 +109,49 @@ pub(super) fn change(rows: &mut Rows, width: u16, calls: &[CallView<'_>]) {
             row.diff = Some(Diff { totals, edits });
         }
     }
+    row.push(rows, width);
+}
+
+/// A call that has not settled (design 3.6): the spinner, the call's verb
+/// in the present tense with its target, and how long the call has run once
+/// that is a second. An edit or write ends with `…`, since what it writes
+/// is not shown.
+pub(super) fn live(
+    rows: &mut Rows,
+    width: u16,
+    call: &CallView<'_>,
+    spinner: char,
+    elapsed: Option<Duration>,
+) {
+    let kind = call.kind();
+    let changes = matches!(kind, ToolKind::Edit | ToolKind::Write);
+    let target = call.target().or_else(|| {
+        let path = &call.preview.detail;
+        (changes && !path.is_empty()).then(|| path.clone())
+    });
+    let calling = format!("Calling {}", call.name);
+    let (verb, unnamed) = match kind {
+        ToolKind::Read => ("Reading", "Reading a file"),
+        ToolKind::Search => ("Searching", "Searching files"),
+        ToolKind::List => ("Listing", "Listing a directory"),
+        ToolKind::WebSearch => ("Searching the web for", "Searching the web"),
+        ToolKind::WebFetch => ("Fetching", "Fetching a page"),
+        ToolKind::Skill => ("Loading skill", "Loading a skill"),
+        ToolKind::AgentList => ("Checking agents", "Checking agents"),
+        ToolKind::AgentResult => ("Reading an agent's result", "Reading an agent's result"),
+        ToolKind::Shell => ("Running", "Running a command"),
+        ToolKind::Edit => ("Editing", "Editing a file"),
+        ToolKind::Write => ("Writing", "Writing a file"),
+        ToolKind::Agent | ToolKind::Other => (calling.as_str(), calling.as_str()),
+    };
+    let mut row =
+        match target.filter(|_| !matches!(kind, ToolKind::AgentList | ToolKind::AgentResult)) {
+            Some(target) => Row::target(verb, Some(target)),
+            None => Row::new(vec![Phrase::text(unnamed)]),
+        };
+    row.spinner = Some(spinner);
+    row.ellipsis = changes;
+    row.elapsed = elapsed.and_then(running);
     row.push(rows, width);
 }
 
@@ -300,6 +343,12 @@ struct Row {
     time: Option<String>,
     diff: Option<Diff>,
     mark: Option<String>,
+    /// A live row's spinner frame, before the phrase.
+    spinner: Option<char>,
+    /// A live row's `…` after its target, for what is not shown.
+    ellipsis: bool,
+    /// How long a live row's call has run, which goes with the time.
+    elapsed: Option<String>,
 }
 
 impl Row {
@@ -311,6 +360,9 @@ impl Row {
             time: None,
             diff: None,
             mark: None,
+            spinner: None,
+            ellipsis: false,
+            elapsed: None,
         }
     }
 
@@ -335,6 +387,7 @@ impl Row {
         for stage in 0..6 {
             if stage >= 1 {
                 self.time = None;
+                self.elapsed = None;
             }
             if stage >= 2 {
                 self.lines = None;
@@ -395,13 +448,25 @@ impl Row {
     fn spans(&self, theme: TranscriptTheme) -> Vec<Span<'static>> {
         let style = theme.tool_output;
         let bold = style.add_modifier(Modifier::BOLD);
-        let mut spans: Vec<Span<'static>> = self
-            .phrase
-            .iter()
-            .map(|part| Span::styled(part.text.clone(), if part.bold { bold } else { style }))
-            .collect();
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        if let Some(spinner) = self.spinner {
+            spans.push(Span::styled(spinner.to_string(), theme.accent));
+            spans.push(Span::styled(" ", style));
+        }
+        spans.extend(
+            self.phrase
+                .iter()
+                .map(|part| Span::styled(part.text.clone(), if part.bold { bold } else { style })),
+        );
         if let Some(target) = &self.target {
             spans.push(Span::styled(target.clone(), style));
+        }
+        // A target cut with `…` needs no second one.
+        if self.ellipsis && !spans.last().is_some_and(|span| span.content.ends_with('…')) {
+            spans.push(Span::styled("…", style));
+        }
+        if let Some(elapsed) = &self.elapsed {
+            spans.push(Span::styled(format!(" · {elapsed}"), style));
         }
         let facts: Vec<&String> = self.lines.iter().chain(self.time.iter()).collect();
         if !facts.is_empty() {
@@ -546,6 +611,18 @@ fn elapsed(milliseconds: u64) -> Option<String> {
     } else {
         format!("{}h {:02}m", seconds / 3600, seconds / 60 % 60)
     })
+}
+
+/// How long a live call has run, in whole seconds so that it changes once
+/// a second, or `None` under one second.
+fn running(elapsed: Duration) -> Option<String> {
+    let seconds = elapsed.as_secs();
+    match seconds {
+        0 => None,
+        1..60 => Some(format!("{seconds}s")),
+        60..3600 => Some(format!("{}m {}s", seconds / 60, seconds % 60)),
+        _ => Some(format!("{}h {:02}m", seconds / 3600, seconds / 60 % 60)),
+    }
 }
 
 fn plural(count: u64, one: &str, many: &str) -> String {

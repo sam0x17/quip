@@ -15,8 +15,8 @@
 
  Thinking...
 
+ ⠋ Running cat .gates/build >/dev/null; seq 1 60 | sed 's/^/build step /'
 
- $ cat .gates/build >/dev/null; seq 1 60 | sed 's/^/build step /'
 
 
 

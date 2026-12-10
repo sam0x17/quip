@@ -1,3 +1,5 @@
+ Press ctrl+o to show full startup help and loaded resources.
+
  Quip can explain its own features and look up its docs. Ask it how to use or ex
  tend Quip.
 
@@ -11,9 +13,7 @@
 
  Thinking...
 
-
- $ cat .gates/build >/dev/null; seq 1 60 | sed 's/^/build step /'
-
+ ⠋ Running cat .gates/build >/dev/null; seq 1 60 | sed 's/^/build step /'
 
  ⠋ Working
 

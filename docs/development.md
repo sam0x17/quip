@@ -839,9 +839,8 @@ out. A row never wraps. When it is too wide, the target is cut with `…` first,
 then the time and the line count are dropped, then the verb phrase is cut, and
 the diff counts and failure marks go last. These stay in Pi's boxes whatever
 the switches say: failed calls other than a shell command's exit, including
-refusals and cancellations; a command whose exit is not known; a call that is
-still running; and agent tools and `propose_plan`, until their rows are built
-(batch T4). A call whose outcome is unknown
+refusals and cancellations; a command whose exit is not known; and agent tools
+and `propose_plan`, until their rows are built (batch T4). A call whose outcome is unknown
 is an error box followed by a dim line. In an ephemeral chat whose call is
 still unknown, that line names the command that settles it, `quip run
 reconcile-effect RUN_ID TOOL_ID succeeded|failed`, which reads only the
@@ -850,6 +849,26 @@ call recorded as settled whose result still reports an unknown effect has
 nothing left to settle, so for those the line says to check the effect before
 you continue. With every switch off, as in the `Pi 1.8` preset, the call is
 Pi's box as Pi draws it, with no line.
+
+While a run is live, a call that has not settled is a live row at the end of
+the transcript: Quip's spinner, the call's verb in the present tense with its
+target, and, from the first second, how long it has run by the terminal's
+clock since the terminal first saw the call: `⠋ Reading src/lib.rs`, `⠋
+Searching /TODO/ in src`, `⠋ Writing NOTES.md…`, `⠋ Editing src/calc.py…`,
+`⠋ Running cargo test · 12s`. A write's or edit's text is not shown, hence the
+`…`. The row is cut as other rows are. With the kind's switch off, while
+Ctrl-O is on, and for agent tools, the call is Pi's pending box instead, with
+Pi's write preview. The rows before the first such call are drawn once; the
+calls after it are drawn on every frame, before the notices that follow them,
+so the spinner and the time move without drawing the transcript again. A call
+the model is still streaming is drawn the same way under the streaming reply.
+A pending call ends a run of rows, so a message's hidden thinking shows
+`Thinking...` while its call runs; when the call settles, it joins the row
+above it and the thinking is absorbed. A click on a live row shows the call's
+pending box, and a click on that box returns the row. In regular mode, a live
+row that rows after it have pushed into scrollback keeps the spinner frame and
+time it was last drawn with, since a change there would take a full reprint on
+every frame.
 
 Ctrl-O shows everything a row folds, as Claude Code's show-all view does,
 but in place, as Pi's Ctrl-O does. A row of one call becomes the call's box at
@@ -1362,7 +1381,11 @@ thinking hidden takes 112, and the second turn before and after Ctrl-T. The
 `compact-ctrl-o-*` goldens draw the turn after Ctrl-O, before and after the
 edit's patch arrives, at 120x40, 80x24 and a tall 120x260 (TX-02),
 and the `compact-click-*` goldens draw the clicks of TX-03: the group opened
-into its boxes, a read opened, a command's last lines and an edit's diff. Unit
+into its boxes, a read opened, a command's last lines and an edit's diff. The
+`compact-live-*` goldens draw the second turn's count of the sample rows while
+it runs, 12 seconds after the terminal first saw it, as a live row under the
+message's `Thinking...`, and after it settles, joined to the read's row
+(TX-04). Unit
 tests in `crates/quip-tui/src/transcript/group_tests.rs` cover each switch,
 failed commands, rows without facts, the boxes that stay, narrow widths, and
 the piece cache: rows drawn piece by piece as nodes, facts, switches and

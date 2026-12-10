@@ -142,12 +142,15 @@ pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, stat
     rows.blank(base);
     // A settled call's box is clickable between its padding rows, inside its
     // padding columns, as in Pi; the separator above it is not part of it.
+    // So is a pending box a click opened from its live row.
     if let Some(id) = &call.id
-        && result.is_some()
+        && (result.is_some() || row.is_some())
     {
-        // An edit shows the same diff at both levels, so its box returns to
-        // its row at once.
-        let closes = row.clone().filter(|_| expanded || name == "edit");
+        // An edit shows the same diff at both levels, and a pending box has
+        // no output to expand, so their boxes return to their rows at once.
+        let closes = row
+            .clone()
+            .filter(|_| expanded || name == "edit" || result.is_none());
         rows.closing_region(
             start + 2..rows.pushed - 1,
             true,
