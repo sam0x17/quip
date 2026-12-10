@@ -32,6 +32,9 @@ pub struct ResourceInventory {
     /// The `[Skill warnings]` section.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skill_diagnostics: Vec<ResourceDiagnostic>,
+    /// The `[Extensions]` section, and its only source: every extension that
+    /// may launch in the chat, from global settings (`User`) and admitted
+    /// project manifests (`Project`), whether started yet or not.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extensions: Vec<ExtensionInfo>,
 }
