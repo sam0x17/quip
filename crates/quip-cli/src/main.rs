@@ -8,6 +8,7 @@ mod asset_download;
 mod daemon_cli;
 mod doctor_cli;
 mod engine_cli;
+mod exit;
 mod extension_cli;
 mod goal_cli;
 mod mcp_cli;
@@ -415,17 +416,7 @@ fn main() {
             std::process::exit(1);
         }
         eprintln!("quip: {}", terminal_safe(&error.to_string()));
-        let code = if let Some(error) = error.downcast_ref::<print::PrintExitError>() {
-            i32::from(error.exit_code())
-        } else if matches!(
-            error.downcast_ref::<quip_models::download::DownloadError>(),
-            Some(quip_models::download::DownloadError::Cancelled)
-        ) {
-            130
-        } else {
-            1
-        };
-        std::process::exit(code);
+        std::process::exit(exit::code_for(error.as_ref()).code());
     }
 }
 

@@ -910,12 +910,24 @@ arguments in a preview are display data only.
 Diagnostics go to stderr. `rpc` proxies the versioned request/response protocol
 as JSONL without adding human-readable text to stdout.
 
-| Print exit code | Meaning |
+Every command exits with a code from one table. Print mode keeps its own
+meanings for 2 to 5.
+
+| Exit code | Meaning |
 | --- | --- |
-| 0 | Requested turn completed |
-| 1 | Client, protocol, or other operational error |
-| 2 / 3 / 4 / 5 | Run paused / blocked / interrupted / cancelled |
+| 0 | Done; in print mode, the requested turn completed |
+| 1 | Client, protocol, or other operational error, with a message on stderr |
+| 2 | Usage error; in print mode, the run paused |
+| 3 | Blocked or unusable: the daemon refused or the target cannot be used; in print mode, the run is blocked |
+| 4 / 5 | Print mode only: the run was interrupted / cancelled |
+| 6 | A choice is needed and there is no terminal or `--yes`; the message names the flag |
+| 7 | Not found: a Claude Code or Codex store, a session ID, or a file |
+| 8 | Unreachable: a provider endpoint or the daemon |
+| 9 | A provider rejected the credentials |
 | 130 | This client received Ctrl-C |
+
+`crates/quip-cli/src/exit.rs` defines the table. A command picks a code by
+returning a `CliExit`; other errors exit 1.
 
 Ctrl-C records a pause request for the accepted execution epoch and waits for
 cleanup. A second Ctrl-C detaches while cleanup remains owned by the daemon.

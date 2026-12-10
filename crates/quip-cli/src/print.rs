@@ -1,5 +1,6 @@
 //! One-shot clients attach to daemon-owned turns. Dropping this client detaches.
 
+use crate::exit::ExitCode;
 use quip_runtime::prompt::UserPrompt;
 use quip_runtime::{Client, EnvironmentStore, RuntimeError, RuntimePaths};
 use quip_types::*;
@@ -36,17 +37,27 @@ pub struct PrintExitError {
 }
 
 impl PrintExitError {
-    pub fn exit_code(&self) -> u8 {
+    pub fn exit_code(&self) -> ExitCode {
         if self.user_interrupt {
-            return 130;
+            return ExitCode::CtrlC;
         }
         match self.state {
-            Some(RunState::Completed) => 0,
-            Some(RunState::Paused) => 2,
-            Some(RunState::Blocked) => 3,
-            Some(RunState::Interrupted) => 4,
-            Some(RunState::Cancelled) => 5,
-            Some(RunState::Running | RunState::Waiting) | None => 1,
+            Some(RunState::Completed) => ExitCode::Ok,
+            Some(RunState::Paused) => ExitCode::Usage,
+            Some(RunState::Blocked) => ExitCode::Blocked,
+            Some(RunState::Interrupted) => ExitCode::Interrupted,
+            Some(RunState::Cancelled) => ExitCode::Cancelled,
+            Some(RunState::Running | RunState::Waiting) | None => ExitCode::Error,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(state: Option<RunState>, user_interrupt: bool) -> Self {
+        Self {
+            state,
+            reason: None,
+            user_interrupt,
+            detached: false,
         }
     }
 
