@@ -332,8 +332,9 @@ Use `--install-path` to choose a different entry. Queued updates remember that p
 
 Agents have full access by default: file reads and writes, shell commands,
 sub-agents and, once Lightpanda is set up (below), the browser. Narrow it
-under **Agent permissions and coordination** in `/settings` or in
-`[agents.permissions]` in `~/.quip/settings.toml`. A change needs no restart
+with `/permissions` in chat, `quip settings permissions`, under **Agent
+permissions and coordination** in `/settings`, or in `[agents.permissions]`
+in `~/.quip/settings.toml`. A change needs no restart
 and applies to running chats, goals and sub-agents, including sub-agents
 started while the settings were narrower (below). Quip checks the
 permissions when each tool call starts and again before each model
@@ -352,6 +353,37 @@ when the change comes during a compaction or a token count. A tool that has
 already started is not stopped. A `/settings` save that also changes the
 model or another setting read only at startup writes the permissions first, so
 they apply at once while the rest waits for a restart or a busy service.
+
+`/permissions` opens a selector laid out as Pi's `/thinking` selector, with
+three presets: `full` (the default), `no-shell` (files, the browser and
+sub-agents, without shell commands) and `read-only` (reading files, the
+browser and sub-agents). Each row says what it leaves out, MCP and extension
+tools included, since they need full access. Saved permissions that match no
+preset get a first `custom` row, which Enter leaves as it is. Type to filter
+the rows, Enter to choose one and Esc to close. `/permissions full`, `no-shell`
+or `read-only` sets a preset without the selector. The status line then says
+`Agent permissions: full`, as Pi says a thinking level. After a narrowing it
+adds `Commands already running are not stopped.`, and after `no-shell` also
+`Goals that change files need shell commands to verify them.` `quip settings
+permissions` prints the saved preset, or `custom (...)` for another value,
+and `quip settings permissions no-shell` sets one and prints the same notes.
+
+Both write `[agents.permissions]` and the revision on their own and leave the
+rest of `settings.toml` as it is, comments and keys this Quip does not know
+included, so they work while a whole save in `/settings` or `quip settings
+set` refuses the file. They refuse a file with a syntax error (`settings.toml
+has a syntax error; fix it first (quip doctor shows where).`) or one another
+Quip version wrote. A hand edit saved during the write is kept and the write
+tried again on it, up to three times. Without a file, `full` writes nothing
+and another preset writes the defaults with it. While the file cannot be read
+whole, a change that allows more says that it waits until the file is fixed
+(below).
+
+Opening a root chat while the permissions are narrower than full access shows
+one warning line, such as `Warning: Agent permissions are restricted (no
+shell commands). Use /permissions to change them.` Under full access nothing
+changes on screen. Your own `!` and `!!` commands run whatever the agent
+permissions allow, as in Pi: you are the one running them.
 
 A sub-agent's stored permissions are its cap: the most its parent let it
 have. What it can use is that cap within the current settings, worked out at
@@ -603,8 +635,12 @@ the process, or gets a malformed reply after dispatch is recorded as
 `outcome_unknown`, and the turn blocks for reconciliation instead of retrying.
 Disabling an extension refuses later calls, including calls to tools already
 advertised to a running turn. Extension commands also need full agent
-permissions, as `!` shell commands need shell access. With narrower permissions
-the terminal reports `extensions require full agent permissions in settings`.
+permissions. With narrower permissions the terminal reports `extensions
+require full agent permissions in settings`. The terminal lists the commands
+again, without `/reload`, after `/permissions` or a `/settings` save changes
+the permissions, and when a run stops after another terminal or `quip settings
+permissions` changed them; the status line keeps naming the change, and ctrl+o
+lists any issues.
 
 In the terminal, extension commands appear in the `/` menu after built-in
 commands and prompt templates, tagged `[u]` like Pi's user-scope extension
@@ -1766,7 +1802,7 @@ installed version and source revision with a link to the commit history.
 fullscreen mode a Fullscreen table follows Pi's tables. It is a Quip
 addition, since Pi has no fullscreen mode, and regular mode leaves it out
 because its keys work only in fullscreen.
-Available commands also include `/settings`, `/model`, `/effort`, `/goal`, `/tree`,
+Available commands also include `/settings`, `/permissions`, `/model`, `/effort`, `/goal`, `/tree`,
 `/fork`, `/clone`, `/new`, `/delete`,
 `/resume [ID]`, `/pause`, `/run-resume`, `/session`, `/older`, `/latest`, and
 `/quit`. `/run-resume` retries an unfinished turn after its blockers are resolved.
