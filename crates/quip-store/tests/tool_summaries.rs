@@ -474,6 +474,164 @@ fn older_invocations_count_lines_only_from_fields_that_counted_the_same_lines() 
     );
 }
 
+fn append(store: &mut Store, session: &Session, run: Option<&Run>, message: Message) -> NodeId {
+    let branch = store.get_branch(session.active_branch).unwrap();
+    let id = NodeId::new();
+    execute(
+        store,
+        Command::AppendNode {
+            session_id: session.id,
+            branch_id: branch.id,
+            expected_revision: branch.context_revision,
+            id,
+            payload: NodePayload::Message(message),
+            lease: run.map(Run::lease),
+            consume_mail: None,
+        },
+    );
+    id
+}
+
+fn copy(store: &mut Store, source: &Session, target: SessionForkTarget) -> Session {
+    let source = store.get_session(source.id).unwrap();
+    let branch = store.get_branch(source.active_branch).unwrap();
+    match execute(
+        store,
+        Command::ForkSession {
+            source_session_id: source.id,
+            expected_revision: source.metadata_revision,
+            expected_context_revision: branch.context_revision,
+            target,
+            id: SessionId::new(),
+            branch_id: BranchId::new(),
+        },
+    ) {
+        CommandResult::Session(session) => session,
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+/// A turn that makes one call with this outcome and finishes.
+fn turn(store: &mut Store, session: &Session, call_id: &str, name: &str, structured: Value) {
+    append(store, session, None, Message::text(Role::User, "go on"));
+    let run = begin(store, session);
+    append(
+        store,
+        session,
+        Some(&run),
+        Message {
+            content: vec![ContentBlock::ToolCall {
+                call_id: call_id.into(),
+                name: name.into(),
+                arguments: json!({"path": "src/lib.rs"}),
+            }],
+            ..Message::text(Role::Assistant, "")
+        },
+    );
+    let tool = prepare(store, &run, call_id, name);
+    start(store, &run, &tool);
+    let branch = store.get_branch(session.active_branch).unwrap();
+    execute(
+        store,
+        Command::SettleToolAndAppend {
+            lease: run.lease(),
+            id: tool.id,
+            outcome: ToolOutcome {
+                content: vec![ContentBlock::text("done")],
+                is_error: false,
+                structured_content: structured,
+            },
+            expected_revision: branch.context_revision,
+            node_id: NodeId::new(),
+        },
+    );
+    execute(
+        store,
+        Command::SetRunState {
+            lease: run.lease(),
+            state: RunState::Completed,
+            reason: None,
+        },
+    );
+}
+
+#[test]
+fn forks_and_clones_find_the_calls_they_copied_in_the_chat_they_came_from() {
+    let mut store = Store::in_memory().unwrap();
+    let source = create(&mut store);
+    let patch = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n";
+    turn(
+        &mut store,
+        &source,
+        "call_x",
+        "edit",
+        json!({"patch": patch, "display": {"added": 1, "removed": 1, "hunks": 1}}),
+    );
+    let next = append(&mut store, &source, None, Message::text(Role::User, "next"));
+    let (original, _) = store.tool_summaries(source.id, &ids(&["call_x"])).unwrap();
+    assert_eq!(original.len(), 1);
+    assert!(original[0].has_patch);
+
+    // Copies take the call's node, with its ID, but not its invocation.
+    let clone = copy(&mut store, &source, SessionForkTarget::ActiveLeaf);
+    let fork = copy(&mut store, &source, SessionForkTarget::BeforeUser(next));
+    let clone_of_fork = copy(&mut store, &fork, SessionForkTarget::ActiveLeaf);
+    for chat in [&clone, &fork, &clone_of_fork] {
+        let nodes = store.read_branch(chat.active_branch, None, 10).unwrap();
+        assert!(nodes.iter().any(|node| matches!(
+            &node.payload,
+            NodePayload::Message(message) if message.content.iter().any(|block| matches!(
+                block,
+                ContentBlock::ToolCall { call_id, .. } if call_id == "call_x"
+            ))
+        )));
+        assert_eq!(
+            store.tool_summaries(chat.id, &ids(&["call_x"])).unwrap(),
+            (original.clone(), Vec::new())
+        );
+    }
+
+    // A copy's own calls are found in the copy, and never in its source.
+    turn(
+        &mut store,
+        &fork,
+        "call_y",
+        "write",
+        json!({"display": {"lines": 3, "created": true}}),
+    );
+    let (summaries, _) = store
+        .tool_summaries(fork.id, &ids(&["call_y", "call_x", "call_missing"]))
+        .unwrap();
+    assert_eq!(
+        summaries
+            .iter()
+            .map(|summary| (summary.call_id.as_str(), summary.lines))
+            .collect::<Vec<_>>(),
+        [("call_y", Some(3)), ("call_x", None)]
+    );
+    assert_eq!(
+        store.tool_summaries(source.id, &ids(&["call_y"])).unwrap(),
+        (Vec::new(), Vec::new())
+    );
+
+    // Copies are followed at most 16 back.
+    let mut copies = 2;
+    let mut chat = clone_of_fork;
+    while copies < 16 {
+        chat = copy(&mut store, &chat, SessionForkTarget::ActiveLeaf);
+        copies += 1;
+    }
+    assert_eq!(
+        store.tool_summaries(chat.id, &ids(&["call_x"])).unwrap().0,
+        original
+    );
+    let chat = copy(&mut store, &chat, SessionForkTarget::ActiveLeaf);
+    assert_eq!(
+        store.tool_summaries(chat.id, &ids(&["call_x"])).unwrap(),
+        (Vec::new(), Vec::new())
+    );
+}
+
 #[test]
 fn a_call_whose_outcome_is_unknown_is_uncertain() {
     let mut store = Store::in_memory().unwrap();

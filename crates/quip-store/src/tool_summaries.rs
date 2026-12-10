@@ -27,11 +27,18 @@ const SUMMARY: &str = "SELECT id, state, record ->> '$.name',
   WHERE session_id = ?1 AND call_id = ?2
   ORDER BY rowid DESC LIMIT 1";
 
+/// Forks and clones copy a chat's nodes, call IDs included, but not its tool
+/// invocations. A call missing from a chat is looked up in the chat it was
+/// copied from, and so on, at most this many copies back.
+const MAX_COPY_DEPTH: usize = 16;
+
 impl Store {
-    /// Summaries of a chat's tool calls, in the order asked. An ID with no
-    /// invocation in this chat is left out. When the summaries reach
-    /// [`MAX_TOOL_SUMMARY_BYTES`], the remaining IDs are returned unread as
-    /// the second list, to be asked for again.
+    /// Summaries of a chat's tool calls, in the order asked. A call this chat
+    /// copied from another is summarized from the chat that made it; the
+    /// daemon names every call it accepts `call_<uuid>`, so an ID found there
+    /// is the copied call. An ID with no invocation is left out. When the
+    /// summaries reach [`MAX_TOOL_SUMMARY_BYTES`], the remaining IDs are
+    /// returned unread as the second list, to be asked for again.
     pub fn tool_summaries(
         &self,
         session_id: SessionId,
@@ -42,7 +49,7 @@ impl Store {
                 "tool summaries accept at most {MAX_TOOL_SUMMARY_IDS} call IDs"
             )));
         }
-        let session = session_id.to_string();
+        let chats = self.copied_from(session_id)?;
         let mut statement = self.connection.prepare(SUMMARY)?;
         let (mut summaries, mut more) = (Vec::new(), Vec::new());
         let mut asked = HashSet::new();
@@ -55,10 +62,16 @@ impl Store {
                 more.push(call_id.clone());
                 continue;
             }
-            let Some(summary) = statement
-                .query_row(params![session, call_id], |row| summary(row, call_id))
-                .optional()?
-            else {
+            let mut found = None;
+            for chat in &chats {
+                found = statement
+                    .query_row(params![chat, call_id], |row| summary(row, call_id))
+                    .optional()?;
+                if found.is_some() {
+                    break;
+                }
+            }
+            let Some(summary) = found else {
                 continue;
             };
             let summary = summary?;
@@ -71,6 +84,26 @@ impl Store {
             summaries.push(summary);
         }
         Ok((summaries, more))
+    }
+
+    /// The chat, then the chats its history was copied from, nearest first.
+    fn copied_from(&self, session_id: SessionId) -> Result<Vec<String>> {
+        let mut source = self
+            .connection
+            .prepare("SELECT record ->> '$.copied_from.session_id' FROM sessions WHERE id = ?1")?;
+        let mut chats = vec![session_id.to_string()];
+        while chats.len() <= MAX_COPY_DEPTH {
+            let Some(from) = source
+                .query_row([chats.last()], |row| row.get::<_, Option<String>>(0))
+                .optional()?
+                .flatten()
+                .filter(|from| !chats.contains(from))
+            else {
+                break;
+            };
+            chats.push(from);
+        }
+        Ok(chats)
     }
 }
 
