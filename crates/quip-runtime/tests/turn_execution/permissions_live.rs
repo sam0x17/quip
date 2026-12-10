@@ -133,12 +133,32 @@ pub(super) fn system_patches(nodes: &[ConversationNode]) -> Vec<&SystemPatch> {
         .collect()
 }
 
-/// The last patch widened the tools from research to full access, and
-/// nothing else changed.
+/// The section a restricted root chat's system prompt carries under
+/// research settings.
+pub(super) const RESEARCH_SECTION: &str = "Agent permissions now: reading files and sub-agents. \
+     Off: file writes and shell commands (Quip settings). MCP and extension tools need full \
+     permissions. Tools that are off are not in your tool list. The user can change Quip settings \
+     at any time, and a change applies at your next request. If you need something that is off, \
+     say so. Sub-agents you start without a permissions argument get your permissions and follow \
+     the same settings.";
+
+/// The text `patch` gives the permissions section: `None` leaves it as it
+/// was, `Some(None)` removes it.
+pub(super) fn permissions_section(patch: &SystemPatch) -> Option<Option<&str>> {
+    patch
+        .sections
+        .iter()
+        .find(|(name, _)| name == "agent_permissions")
+        .map(|(_, text)| text.as_deref())
+}
+
+/// The first patch described research settings, and the last widened the
+/// tools to full access and removed that section, and nothing else changed.
 pub(super) fn assert_widened(patches: &[&SystemPatch]) {
-    let [_, widening] = patches else {
+    let [first, widening] = patches else {
         panic!("expected the first patch and one widening: {patches:?}");
     };
+    assert_eq!(permissions_section(first), Some(Some(RESEARCH_SECTION)));
     let added: Vec<_> = widening
         .tools_added
         .iter()
@@ -148,7 +168,12 @@ pub(super) fn assert_widened(patches: &[&SystemPatch]) {
         assert!(added.contains(&name), "{added:?}");
     }
     assert!(widening.tools_removed.is_empty());
-    assert!(widening.sections.is_empty() && widening.text.is_none());
+    assert_eq!(
+        widening.sections,
+        [("agent_permissions".to_owned(), None)],
+        "full access needs no section"
+    );
+    assert!(widening.text.is_none());
 }
 
 /// A regression guard for checks that predate the re-check before each

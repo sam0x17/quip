@@ -7,6 +7,7 @@ mod hold;
 mod journal;
 mod mail;
 mod model;
+mod notice;
 mod output;
 mod preview;
 mod refusal;

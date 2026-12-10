@@ -348,6 +348,8 @@ impl Executor {
             .is_some_and(|needs| needs.iter().all(|need| need.allowed_by(permissions)))
     }
 
+    /// Patches the tools `permissions` add or remove, and the section that
+    /// describes them while they are restricted.
     pub(super) fn tool_scope_patch(
         &self,
         projection: &NativeProjection,
@@ -378,6 +380,7 @@ impl Executor {
                 patch.tools_removed.push(tool.name.clone());
             }
         }
+        self.permissions_section_patch(projection, patch, permissions);
     }
 
     fn add_tool_changes(

@@ -141,6 +141,19 @@ fn system_patches(fixture: &Fixture) -> Vec<SystemPatch> {
         .collect()
 }
 
+/// The system section that describes restricted permissions.
+const SECTION: &str = "agent_permissions";
+
+/// What `patch` does to the permissions section: `None` leaves it, `Some(None)`
+/// removes it.
+fn section(patch: &SystemPatch) -> Option<Option<&str>> {
+    patch
+        .sections
+        .iter()
+        .find(|(name, _)| name == SECTION)
+        .map(|(_, text)| text.as_deref())
+}
+
 fn added(patch: &SystemPatch) -> BTreeSet<String> {
     patch
         .tools_added
@@ -210,6 +223,7 @@ async fn a_widening_while_queued_reaches_the_first_request_in_one_patch() {
     .await;
     assert_eq!(waiting.len(), 1, "the new chat's first patch");
     assert!(added(&waiting[0]).is_disjoint(&names(&["write", "edit", "bash"])));
+    assert!(section(&waiting[0]).is_some_and(|text| text.is_some()));
     let tools = tool_names(&request);
     assert!(
         tools.is_superset(&names(&["read", "write", "edit", "bash"])),
@@ -219,7 +233,12 @@ async fn a_widening_while_queued_reaches_the_first_request_in_one_patch() {
     assert_eq!(patches.len(), 2, "one patch for the widening");
     assert_eq!(added(&patches[1]), names(&["write", "edit", "bash"]));
     assert!(patches[1].tools_removed.is_empty());
-    assert!(patches[1].sections.is_empty() && patches[1].text.is_none());
+    assert_eq!(
+        patches[1].sections,
+        [(SECTION.to_owned(), None)],
+        "the same patch removes the section"
+    );
+    assert!(patches[1].text.is_none());
     assert_eq!(
         gate.calls.load(Ordering::SeqCst),
         1,
@@ -525,8 +544,16 @@ async fn a_newly_allowed_browser_requeues_the_request_and_discovers_without_a_pe
         "the request queued again"
     );
     let patches = system_patches(&fixture);
-    assert_eq!(patches.len(), 2);
-    assert_eq!(added(&patches[1]), names(&[&goto]));
+    assert_eq!(patches.len(), 3);
+    assert_eq!(
+        patches[1],
+        SystemPatch {
+            sections: vec![(SECTION.into(), None)],
+            ..SystemPatch::default()
+        },
+        "full access needs no section"
+    );
+    assert_eq!(added(&patches[2]), names(&[&goto]));
 }
 
 #[tokio::test]
