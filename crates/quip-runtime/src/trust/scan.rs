@@ -547,6 +547,11 @@ impl Scanner<'_> {
     /// server's working directory, leads to a regular file inside the
     /// project base. Other arguments are flags, values or files outside the
     /// project and are not hashed.
+    ///
+    /// Data files are not told apart from code: a database named by
+    /// `--db notes.db` is hashed like `server.js`, so each write the server
+    /// makes to it changes the entry's digest, and one over 64 MiB makes the
+    /// entry invalid.
     fn referenced(&self, cwd: &Path, args: &[OsString]) -> Result<Vec<LaunchFile>, String> {
         let mut files: Vec<LaunchFile> = Vec::new();
         for arg in args.iter().filter(|arg| !arg.is_empty()) {
