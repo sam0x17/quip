@@ -442,7 +442,7 @@ impl App {
         let width = usize::from(width);
         let mut cwd = self.session.as_ref().map_or_else(
             || short_path(&self.launch_cwd.to_string_lossy()),
-            |session| short_path(&session.cwd),
+            |session| short_path(session.effective_cwd()),
         );
         if let Some(branch) = &self.git_branch {
             cwd.push_str(&format!(" ({branch})"));

@@ -41,7 +41,7 @@ impl Transcript {
             id: session.id,
             name: single_line(&session.name),
             file: single_line(file),
-            cwd: single_line(&session.cwd),
+            cwd: single_line(session.effective_cwd()),
             stats,
             context,
         }));

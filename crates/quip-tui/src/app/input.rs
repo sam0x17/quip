@@ -427,7 +427,7 @@ impl App {
                 .session
                 .as_ref()
                 .map_or(self.launch_cwd.as_path(), |session| {
-                    std::path::Path::new(&session.cwd)
+                    std::path::Path::new(session.effective_cwd())
                 });
             self.input
                 .menu

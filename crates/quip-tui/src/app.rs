@@ -829,7 +829,7 @@ impl App {
                 self.usage = None;
                 self.totals = TokenUsage::default();
                 self.usage_tail = None;
-                self.git_branch = git_branch(Path::new(&session.cwd));
+                self.git_branch = git_branch(Path::new(session.effective_cwd()));
                 self.observe_messages(&nodes);
                 self.session = Some(*session);
                 self.branch = Some(branch);
@@ -1347,11 +1347,16 @@ impl App {
         {
             row.session = session.clone();
         }
-        if self
+        if let Some(current) = self
             .session
             .as_ref()
-            .is_some_and(|current| current.id == session.id)
+            .filter(|current| current.id == session.id)
         {
+            // Another client continued the chat in another directory, or a
+            // refresh moved it: the footer's branch follows where it runs.
+            if current.effective_cwd() != session.effective_cwd() {
+                self.git_branch = git_branch(Path::new(session.effective_cwd()));
+            }
             self.session = Some(session);
         }
     }
@@ -1746,7 +1751,9 @@ impl App {
             }
             "/new" => {
                 let cwd = match self.session.as_ref() {
-                    Some(session) => PathBuf::from(&session.cwd),
+                    // Where the chat runs, as Pi's runtime directory after
+                    // "Continue in".
+                    Some(session) => PathBuf::from(session.effective_cwd()),
                     None => match std::env::current_dir() {
                         Ok(cwd) => cwd,
                         Err(error) => {
@@ -3634,6 +3641,59 @@ mod tests {
             assert!(!app.pending);
             assert!(drawn_screen(&mut app, 90, 24).contains("Import cancelled"));
         }
+    }
+
+    #[test]
+    fn the_footer_session_report_new_and_branch_follow_where_the_chat_runs() {
+        let root = tempfile::tempdir().unwrap();
+        let elsewhere = root.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let git = std::process::Command::new("git")
+            .args(["init", "--quiet", "-b", "moved-branch"])
+            .current_dir(&elsewhere)
+            .status()
+            .unwrap();
+        assert!(git.success());
+        let elsewhere = elsewhere.canonicalize().unwrap();
+        let mut app = attached();
+        let shown = drawn_screen(&mut app, 120, 24);
+        assert!(shown.contains("/project with spaces"), "{shown}");
+        // "Continue in" another directory: the stored directory stays the
+        // chat's identity, and everything that shows where it runs follows
+        // the override.
+        let mut session = app.session.clone().unwrap();
+        session.binding = Some(SessionBinding {
+            environment_revision: 1,
+            environment_bound_at: 5,
+            environment_source: EnvironmentSource::Created,
+            cwd_override: Some(elsewhere.to_str().unwrap().into()),
+        });
+        session.metadata_revision += 1;
+        app.update(Update::Session(session.clone()));
+        let shown = drawn_screen(&mut app, 120, 24);
+        let footer = shown
+            .lines()
+            .find(|row| row.contains("elsewhere"))
+            .unwrap_or_else(|| panic!("{shown}"));
+        assert!(footer.contains("(moved-branch)"), "{shown}");
+        assert!(!shown.contains("/project with spaces"), "{shown}");
+
+        app.update(Update::SessionStats {
+            session_id: session.id,
+            stats: SessionStats::default(),
+        });
+        let shown = drawn_screen(&mut app, 200, 40);
+        assert!(
+            shown.contains(&format!("Directory: {}", elsewhere.display())),
+            "{shown}"
+        );
+
+        let (tx, mut rx) = mpsc::channel(1);
+        app.command("/new", &tx);
+        assert!(
+            matches!(rx.try_recv(), Ok(Action::New { cwd, .. }) if cwd == elsewhere),
+            "/new starts where the chat runs"
+        );
     }
 
     #[test]
