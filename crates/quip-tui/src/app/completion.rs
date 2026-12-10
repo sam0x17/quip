@@ -909,6 +909,29 @@ mod tests {
         press(&mut app, KeyCode::Char('s'));
         assert!(app.input.menu.open());
         press(&mut app, KeyCode::Esc);
+        // Deleting one character after the caret reopens it too, with Delete
+        // or Ctrl+D; deleting a word in either direction does not.
+        for (code, modifiers, text, opens) in [
+            (KeyCode::Delete, KeyModifiers::NONE, "/model r", true),
+            (KeyCode::Char('d'), KeyModifiers::CONTROL, "/model r", true),
+            (KeyCode::Delete, KeyModifiers::ALT, "/model r", false),
+            (KeyCode::Backspace, KeyModifiers::ALT, "/model ", false),
+        ] {
+            app.editor.set_text("/model rX").unwrap();
+            if code == KeyCode::Backspace {
+                app.editor.end();
+            } else {
+                app.editor.left();
+            }
+            assert!(!app.input.menu.open());
+            app.key(KeyEvent::new(code, modifiers), &tx);
+            assert_eq!(app.editor.text(), text, "{modifiers:?} {code:?}");
+            assert_eq!(app.input.menu.open(), opens, "{modifiers:?} {code:?}");
+            if opens {
+                assert_eq!(rows(&app.input.menu, 80), ["→ reconnect"]);
+            }
+            app.input.menu.close();
+        }
         app.editor.set_text("/model reconnect").unwrap();
         press(&mut app, KeyCode::Char(' '));
         assert!(!app.input.menu.open());

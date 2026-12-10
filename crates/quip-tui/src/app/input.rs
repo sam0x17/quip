@@ -343,7 +343,14 @@ impl App {
             }
             _ => {}
         }
-        if menu_was_active || key.code == KeyCode::Backspace {
+        // pi-tui's editor reopens a closed menu after deleting one character
+        // either way (Backspace, Delete, Ctrl+D), but not after deleting a word.
+        let deleted_character = match key.code {
+            KeyCode::Backspace | KeyCode::Delete => !alt,
+            KeyCode::Char('d') => control && !alt,
+            _ => false,
+        };
+        if menu_was_active || deleted_character {
             self.refresh_completion();
         }
         false
