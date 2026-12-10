@@ -97,7 +97,7 @@ impl Store {
             });
         }
         let c = &snapshot;
-        let owed = obligations::owed_questions(c, id, MAX_QUERY_ITEMS)?;
+        let owed = owed(c, id)?;
         let mut questions = Vec::new();
         for question in owed.iter().take(MailboxSummary::LINES) {
             if let Some(mut line) = line(c, question.id)? {
@@ -174,10 +174,7 @@ impl Store {
         )?;
         let badges = MailBadges {
             held: state.hold(c, id)?.map_or(0, |hold| hold.messages),
-            open_questions: u32::try_from(
-                obligations::owed_questions(c, id, MAX_QUERY_ITEMS)?.len(),
-            )
-            .unwrap_or(u32::MAX),
+            open_questions: u32::try_from(owed(c, id)?.len()).unwrap_or(u32::MAX),
             deferred: if state.deferred.is_some() {
                 u32::try_from(state.waking_from_agents().len()).unwrap_or(u32::MAX)
             } else {
@@ -210,12 +207,20 @@ const UNREAD_LINES: &str = "SELECT m.id FROM mail m JOIN agent_mail a ON a.id = 
      ORDER BY m.sequence DESC LIMIT ?3";
 
 /// What the user wrote on `?1`'s edges since `?2`, or that is still unread,
-/// newest first.
+/// newest first. Unread mail whose recipient was cancelled or deleted is
+/// never read, so it stays only until `?2` passes the end of its recipient.
 const SENT_LINES: &str = "SELECT m.id FROM mail m JOIN agent_mail a ON a.id = m.id
          LEFT JOIN mailbox_cursors b ON b.session_id = m.recipient
+         JOIN sessions s ON s.id = m.recipient
+         LEFT JOIN agents g ON g.id = m.recipient
      WHERE (m.sender = ?1 OR m.recipient = ?1) AND m.sender != m.recipient
        AND json_extract(a.record, '$.origin') = 'user'
-       AND (coalesce(a.accepted_at, 0) >= ?2 OR m.sequence > coalesce(b.read, 0))
+       AND (coalesce(a.accepted_at, 0) >= ?2
+            OR (m.sequence > coalesce(b.read, 0)
+                AND CASE WHEN s.archived = 1 OR g.state = 'cancelled'
+                         THEN max(s.updated_at,
+                                  coalesce(json_extract(g.record, '$.updated_at'), 0)) >= ?2
+                         ELSE 1 END))
      ORDER BY a.first_event DESC LIMIT ?3";
 
 /// Unconsumed mail to `?1` that starts a turn by itself, with whether a
@@ -272,12 +277,35 @@ fn line(c: &Connection, id: MailId) -> Result<Option<MailLine>> {
         preview: preview(&mail.body, MailboxSummary::PREVIEW),
         accepted_at: accepted_at.map(|at| at.max(0) as u64),
         read,
+        undelivered: if read { None } else { ended(c, mail.to)? },
         waiting: false,
     }))
 }
 
+/// Why mail to `id` that it has not read never will be: it is a cancelled
+/// agent, or its chat was deleted.
+fn ended(c: &Connection, id: SessionId) -> Result<Option<UndeliveredCause>> {
+    if session(c, id)?.archived {
+        return Ok(Some(UndeliveredCause::Deleted));
+    }
+    Ok(find_agent(c, id)?
+        .filter(|agent| agent.state == AgentState::Cancelled)
+        .map(|_| UndeliveredCause::Cancelled))
+}
+
+/// The questions `id` owes answers to. A cancelled or deleted chat can no
+/// longer answer any.
+fn owed(c: &Connection, id: SessionId) -> Result<Vec<obligations::OpenQuestion>> {
+    if ended(c, id)?.is_some() {
+        return Ok(Vec::new());
+    }
+    obligations::owed_questions(c, id, MAX_QUERY_ITEMS)
+}
+
 /// Why unread mail to one session waits, as of one read.
 struct Unread {
+    /// The session was cancelled or deleted, so it reads nothing more.
+    ended: Option<UndeliveredCause>,
     /// A live turn reads it before its next model request.
     live: bool,
     hold: Option<HoldReason>,
@@ -296,6 +324,16 @@ impl Unread {
         limits: &MailLimits,
         now: TimestampMs,
     ) -> Result<Self> {
+        let ended = ended(c, id)?;
+        if ended.is_some() {
+            return Ok(Self {
+                ended,
+                live: false,
+                hold: None,
+                deferred: None,
+                waking: Vec::new(),
+            });
+        }
         let live = commands::live_run(c, id)?.is_some_and(|run| {
             matches!(run.state, RunState::Running | RunState::Waiting) && !run.pause_requested
         });
@@ -336,6 +374,7 @@ impl Unread {
             delivery::deferral(c, limits, id, now)?
         };
         Ok(Self {
+            ended,
             live,
             hold,
             deferred,
@@ -372,6 +411,9 @@ impl Unread {
         if sequence <= cursor.read {
             return Ok(MailState::Read);
         }
+        if let Some(cause) = self.ended {
+            return Ok(MailState::Undelivered { cause });
+        }
         if sequence <= cursor.consumed {
             return Ok(MailState::Staged);
         }
@@ -400,7 +442,7 @@ impl Unread {
     /// The hold on `id`'s unconsumed mail from others, with what would
     /// release it.
     fn hold(&self, c: &Connection, id: SessionId) -> Result<Option<MailHold>> {
-        if self.live {
+        if self.live || self.ended.is_some() {
             return Ok(None);
         }
         let (reason, messages): (HoldReason, u32) = match &self.hold {

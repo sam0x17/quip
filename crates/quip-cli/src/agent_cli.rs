@@ -42,7 +42,8 @@ enum AgentAction {
     /// Read incoming mail and its user or agent provenance, including
     /// Quip's reminders of questions the chat has not answered. Each item
     /// shows when it was accepted and its state: pending, queued, held,
-    /// deferred, staged, read or answered.
+    /// deferred, staged, read, answered, or undelivered when its recipient
+    /// was cancelled or deleted before reading it.
     #[command(visible_alias = "mail")]
     Inbox {
         #[arg(long, default_value_t = 0)]

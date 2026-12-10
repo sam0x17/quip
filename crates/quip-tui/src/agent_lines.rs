@@ -55,12 +55,28 @@ pub(crate) fn pending(summary: &MailboxSummary, now: TimestampMs) -> Vec<String>
     lines
 }
 
-/// What the user wrote, while it waits and once its recipient read it.
+/// What the user wrote, while it waits, once its recipient read it, or
+/// when its recipient ended before reading it.
 pub(crate) fn sent_line(line: &MailLine) -> String {
     if line.read {
         format!("Read by {}: {}", line.to_name, line.preview)
+    } else if let Some(cause) = line.undelivered {
+        format!(
+            "Not delivered to {} ({}): {}",
+            line.to_name,
+            undelivered_label(cause),
+            line.preview
+        )
     } else {
         format!("Sent to {}: {}", line.to_name, line.preview)
+    }
+}
+
+fn undelivered_label(cause: UndeliveredCause) -> &'static str {
+    match cause {
+        UndeliveredCause::Cancelled => "cancelled",
+        UndeliveredCause::Deleted => "deleted",
+        UndeliveredCause::Unknown => "ended",
     }
 }
 
@@ -127,6 +143,9 @@ pub(crate) fn state_label(state: &MailState) -> String {
         MailState::Staged => "staged".into(),
         MailState::Read => "read".into(),
         MailState::Answered { .. } => "answered".into(),
+        MailState::Undelivered { cause } => {
+            format!("not delivered: recipient {}", undelivered_label(*cause))
+        }
         MailState::Unknown => "unknown state".into(),
     }
 }
@@ -302,6 +321,7 @@ mod tests {
             preview: preview.into(),
             accepted_at: None,
             read: false,
+            undelivered: None,
             waiting: false,
         }
     }

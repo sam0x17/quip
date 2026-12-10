@@ -475,3 +475,138 @@ fn badges_count_deferred_mail_and_turns_mail_started_since_the_user_wrote() {
         })
     );
 }
+
+#[test]
+fn unread_mail_to_a_cancelled_agent_is_reported_undelivered() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let child = fixture.spawn(root);
+    mail(
+        &mut fixture,
+        AgentActor::User,
+        (root, child.id),
+        MailKind::Question,
+        None,
+        "Which grammar?",
+    );
+    mail(
+        &mut fixture,
+        AgentActor::User,
+        (root, child.id),
+        MailKind::Update,
+        None,
+        "Use the new API.",
+    );
+    // Long after the user wrote, the unread message still shows as sent.
+    let before = fixture
+        .store
+        .mailbox_summary(root, ENGINE, 900_000)
+        .unwrap();
+    assert_eq!(
+        before
+            .sent
+            .iter()
+            .map(|line| (line.preview.as_str(), line.read, line.undelivered))
+            .collect::<Vec<_>>(),
+        [
+            ("Use the new API.", false, None),
+            ("Which grammar?", false, None)
+        ]
+    );
+
+    let cancelled_at = 1_000_000;
+    fixture
+        .store
+        .execute_agent(
+            &change(&child, AgentState::Cancelled),
+            AgentActor::User,
+            &fixture.policy,
+            &fixture.blobs,
+            cancelled_at,
+        )
+        .unwrap();
+    let cancelled = MailState::Undelivered {
+        cause: UndeliveredCause::Cancelled,
+    };
+    assert_eq!(
+        page(&fixture, child.id, all(), ENGINE, cancelled_at),
+        [
+            ("Which grammar?".into(), cancelled.clone()),
+            ("Use the new API.".into(), cancelled.clone()),
+        ]
+    );
+    assert!(!cancelled.unread());
+    // The parent's pending area says so for a few minutes after the
+    // cancellation, then drops the lines.
+    let summary = fixture
+        .store
+        .mailbox_summary(root, ENGINE, cancelled_at + 60_000)
+        .unwrap();
+    assert_eq!(
+        summary
+            .sent
+            .iter()
+            .map(|line| (line.preview.as_str(), line.read, line.undelivered))
+            .collect::<Vec<_>>(),
+        [
+            ("Use the new API.", false, Some(UndeliveredCause::Cancelled)),
+            ("Which grammar?", false, Some(UndeliveredCause::Cancelled)),
+        ]
+    );
+    assert!(
+        fixture
+            .store
+            .mailbox_summary(root, ENGINE, cancelled_at + 6 * 60 * 1_000)
+            .unwrap()
+            .sent
+            .is_empty()
+    );
+    // The cancelled agent owes nothing and holds nothing.
+    let own = fixture
+        .store
+        .mailbox_summary(child.id, ENGINE, cancelled_at)
+        .unwrap();
+    assert_eq!((own.open_questions, &own.held), (0, &None), "{own:?}");
+    assert_eq!(
+        fixture
+            .store
+            .mail_badges(child.id, ENGINE, cancelled_at)
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn unread_mail_to_a_deleted_chat_is_reported_undelivered() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let child = fixture.spawn(root);
+    mail(
+        &mut fixture,
+        AgentActor::User,
+        (root, child.id),
+        MailKind::Update,
+        None,
+        "Use the new API.",
+    );
+    let chat = fixture.store.get_session(root).unwrap();
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::ArchiveSession {
+                session_id: root,
+                expected_revision: chat.metadata_revision,
+            }),
+            50,
+        )
+        .unwrap();
+    assert_eq!(
+        page(&fixture, child.id, all(), ENGINE, 60),
+        [(
+            "Use the new API.".into(),
+            MailState::Undelivered {
+                cause: UndeliveredCause::Deleted
+            }
+        )]
+    );
+}

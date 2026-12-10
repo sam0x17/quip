@@ -39,6 +39,7 @@ fn line(kind: MailKind, from: &str, to: &str, preview: &str) -> MailLine {
         preview: preview.into(),
         accepted_at: None,
         read: false,
+        undelivered: None,
         waiting: false,
     }
 }
@@ -228,6 +229,33 @@ fn sent_then_read_by_wording() {
         summary: None,
     });
     row(&screen(&mut app), "Read by Builder: Use the new API.");
+}
+
+#[test]
+fn mail_a_cancelled_agent_never_read_is_not_delivered() {
+    let mut app = super::tests::attached();
+    let mut sent = line(MailKind::Update, "A chat", "Builder", "Use the new API.");
+    sent.origin = AgentMailOrigin::User;
+    sent.undelivered = Some(UndeliveredCause::Cancelled);
+    mailbox(
+        &mut app,
+        MailboxSummary {
+            sent: vec![sent],
+            ..MailboxSummary::default()
+        },
+    );
+    let shown = screen(&mut app);
+    row(
+        &shown,
+        "Not delivered to Builder (cancelled): Use the new API.",
+    );
+    assert!(!shown.iter().any(|row| row.contains("Sent to Builder")));
+    assert_eq!(
+        crate::agent_lines::state_label(&MailState::Undelivered {
+            cause: UndeliveredCause::Deleted
+        }),
+        "not delivered: recipient deleted"
+    );
 }
 
 #[test]

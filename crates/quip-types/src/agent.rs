@@ -592,15 +592,33 @@ pub enum MailState {
     Read,
     /// A question that has an answer.
     Answered { answer: MailId },
+    /// Never read: its recipient was cancelled or its chat deleted first.
+    Undelivered { cause: UndeliveredCause },
     #[serde(other)]
     Unknown,
 }
 
 impl MailState {
-    /// Whether the recipient's model has not answered after reading it.
+    /// Whether the message still waits for its recipient's model to read
+    /// it. Mail that will never be read does not.
     pub fn unread(&self) -> bool {
-        !matches!(self, Self::Read | Self::Answered { .. } | Self::Unknown)
+        !matches!(
+            self,
+            Self::Read | Self::Answered { .. } | Self::Undelivered { .. } | Self::Unknown
+        )
     }
+}
+
+/// Why accepted mail will never be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UndeliveredCause {
+    /// Its recipient agent was cancelled.
+    Cancelled,
+    /// Its recipient's chat was deleted.
+    Deleted,
+    #[serde(other)]
+    Unknown,
 }
 
 /// What a chat's pending area shows about its agent mail. It is bounded to
@@ -629,7 +647,9 @@ pub struct MailboxSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deferred: Option<MailDeferral>,
     /// Messages the user wrote on this chat's edges in the last few minutes
-    /// or still unread, newest first, with whether each was read.
+    /// or still unread, newest first, with whether each was read. Mail
+    /// whose recipient was cancelled or deleted before reading it stays for
+    /// the same few minutes after that, as not delivered.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sent: Vec<MailLine>,
     /// Tool processes running in the background for this chat.
@@ -661,6 +681,10 @@ pub struct MailLine {
     /// The recipient's model answered after reading it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read: bool,
+    /// Why an unread message will never be read: its recipient was
+    /// cancelled or its chat deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undelivered: Option<UndeliveredCause>,
     /// For a question: its asker waits for the answer.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub waiting: bool,

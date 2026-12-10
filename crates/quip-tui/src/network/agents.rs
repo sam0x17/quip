@@ -600,7 +600,10 @@ impl Worker {
                     .filter(|item| {
                         item.item.mail.from == from
                             && item.item.mail.kind == MailKind::Question
-                            && !matches!(item.state, Some(MailState::Answered { .. }))
+                            && !matches!(
+                                item.state,
+                                Some(MailState::Answered { .. } | MailState::Undelivered { .. })
+                            )
                     })
                     .count()
             };
