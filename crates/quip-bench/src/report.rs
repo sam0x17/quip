@@ -7,6 +7,7 @@
 //! summary statistics, and refreshes the report index in the README beside
 //! the reports directory.
 
+pub mod criterion;
 mod markdown;
 pub mod redact;
 
