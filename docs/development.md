@@ -1120,6 +1120,15 @@ The TUI's normal, build, and development dependency trees must exclude
 the TUI separately and checks all three dependency kinds so test helpers cannot
 silently pull execution back into the terminal client.
 
+`quip-external-config` has a `credentials` feature reserved for external
+providers. The runtime client and TUI trees include the crate without that
+feature, and CI checks both. Its tests run with the feature on and off, so the
+credential canary passes either way:
+
+```sh
+cargo test -p quip-external-config --no-default-features --locked
+```
+
 ## CI and packaging
 
 [Checks](../.github/workflows/checks.yml) runs on macOS 15 ARM64 and Ubuntu 24.04

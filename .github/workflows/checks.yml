@@ -72,6 +72,8 @@ jobs:
         run: cargo check -p quip-tools --no-default-features --features sdk --all-targets --locked
       - name: Tools check without the SDK
         run: cargo check -p quip-tools --no-default-features --all-targets --locked
+      - name: External config tests without credentials
+        run: cargo test -p quip-external-config --no-default-features --locked
       - name: Example extension SDK-only build and dependency boundary
         run: |
           cargo build -p quip-hello-extension --locked
@@ -120,6 +122,7 @@ jobs:
               raise SystemExit("TUI dependency tree is missing its root")
           forbidden = {"quip-agent", "quip-store", "quip-models", "quip-tools"}
           runtime_found = False
+          config_found = False
           for row in rows:
               package, separator, features = row.removesuffix(" (*)").rpartition(" features=[")
               if not separator or not features.endswith("]") or not package.split():
@@ -131,8 +134,14 @@ jobs:
                   runtime_found = True
                   if features != "client]":
                       raise SystemExit(f"TUI runtime must enable only client: {row}")
+              if name == "quip-external-config":
+                  config_found = True
+                  if "credentials" in features.removesuffix("]").split(","):
+                      raise SystemExit(f"TUI must not enable quip-external-config/credentials: {row}")
           if not runtime_found:
               raise SystemExit("TUI dependency tree is missing quip-runtime")
+          if not config_found:
+              raise SystemExit("TUI dependency tree is missing quip-external-config")
           print("quip-tui: client-only dependency boundary passed")
           PY
       - name: Check dependency boundaries
@@ -140,7 +149,7 @@ jobs:
           python3 - <<'PY'
           import subprocess
 
-          def check_tree(package, feature, forbidden):
+          def check_tree(package, feature, forbidden, without=None):
               output = subprocess.check_output([
                   "cargo", "tree", "-p", package, "--no-default-features",
                   "--features", feature, "--edges", "normal", "--prefix", "none",
@@ -151,10 +160,18 @@ jobs:
               names = {row.split()[0] for row in rows}
               unexpected = names & forbidden
               assert not unexpected, f"{package}: unexpected dependencies: {sorted(unexpected)}"
+              # Dependencies that must be present without the named feature.
+              for name, banned in (without or {}).items():
+                  matching = [row for row in rows if row.split()[0] == name]
+                  assert matching, f"{package}: missing dependency {name}"
+                  for row in matching:
+                      features = row.removesuffix(" (*)").rpartition(" features=[")[2]
+                      enabled = features.removesuffix("]").split(",")
+                      assert banned not in enabled, f"{package}: {name} enables {banned}: {row}"
               print(f"{package} ({feature}): dependency boundary passed")
 
           server = {"quip-store", "quip-agent", "quip-models"}
-          check_tree("quip-runtime", "client", server)
+          check_tree("quip-runtime", "client", server, {"quip-external-config": "credentials"})
           native = {"ignore", "globset", "regex", "libproc", "sysctl", "yaml-rust2"}
           check_tree("quip-tools", "sdk", server | native | {"quip-runtime", "rmcp"})
           PY
