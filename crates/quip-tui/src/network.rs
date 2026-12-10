@@ -465,8 +465,8 @@ pub(crate) async fn work(
 
 struct Worker {
     paths: RuntimePaths,
-    /// The launch flags, until the first chat the client attaches to has
-    /// them.
+    /// The launch flags, until the first chat the client attaches to is
+    /// shown with them, or with the error that refused them.
     launch_setup: Option<PreparedSetup>,
     ephemeral_launch: bool,
     private_scope: Option<SessionId>,
@@ -1598,8 +1598,9 @@ impl Worker {
         }
         self.private_scope = ephemeral.then_some(id);
         // Before the chat is shown, so its first chat model state already
-        // has the flags' model and level.
-        let setup_error = match self.launch_setup.take() {
+        // has the flags' model and level. They stay until the chat is shown:
+        // a bind that fails first applies them again when it is retried.
+        let setup_error = match self.launch_setup.clone() {
             Some(setup) => self.apply_launch_setup(id, &setup).await.err(),
             None => None,
         };
@@ -1616,6 +1617,7 @@ impl Worker {
         self.viewing_older = false;
         self.refresh_runs().await?;
         self.pending_attach = None;
+        self.launch_setup = None;
         self.emit(Update::Attached {
             ephemeral,
             session: Box::new(session.clone()),
