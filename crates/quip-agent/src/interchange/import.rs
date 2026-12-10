@@ -27,6 +27,7 @@ use crate::{
             IMPORT_BOUNDARY_KIND, IMPORT_END_NOTICE, import_start_notice, with_import_notices,
         },
         project_native,
+        stored::{admit_image, text_or_blob},
     },
     secrets::KnownSecrets,
 };
@@ -528,19 +529,11 @@ impl<'a> Builder<'a> {
     /// Prompt or assistant text: inline up to the preview limit, else a
     /// text blob with a preview, as the Pi importer stores long text.
     fn text_block(&self, text: &str) -> Result<ContentBlock, ImportError> {
-        let text = self.redact(text);
-        if text.len() <= MAX_TEXT_BLOB_PREVIEW_BYTES {
-            return Ok(ContentBlock::text(text));
-        }
-        let end = floor_char_boundary(&text, MAX_TEXT_BLOB_PREVIEW_BYTES);
-        let source = self
-            .blobs
-            .put(text.as_bytes(), "text/plain", text.len() as u64)?;
-        Ok(ContentBlock::TextBlob {
-            source,
-            preview: text[..end].into(),
-            kind: TextBlobKind::Text,
-        })
+        Ok(text_or_blob(
+            self.blobs,
+            &self.redact(text),
+            TextBlobKind::Text,
+        )?)
     }
 
     /// Tool output, bounded when it is long.
@@ -565,23 +558,12 @@ impl<'a> Builder<'a> {
         ])
     }
 
+    /// Admits an image as the Pi importer does; a rejected one leaves a
+    /// placeholder instead of failing the import.
     fn image(&mut self, media_type: &str, data: &str) -> Result<ContentBlock, ImportError> {
-        let maximum = self.options.max_image_bytes;
-        let decoded = (data.len() <= maximum.div_ceil(3) * 4)
-            .then(|| STANDARD.decode(data).ok())
-            .flatten()
-            .filter(|bytes| {
-                !bytes.is_empty()
-                    && bytes.len() <= maximum
-                    && image_media_type(bytes) == Some(media_type)
-            });
-        match decoded {
-            Some(bytes) => Ok(ContentBlock::Image {
-                source: self
-                    .blobs
-                    .put(bytes.as_slice(), media_type, maximum as u64)?,
-            }),
-            None => {
+        match admit_image(self.blobs, media_type, data, self.options.max_image_bytes)? {
+            Ok(block) => Ok(block),
+            Err(_) => {
                 self.findings.rejected_images += 1;
                 Ok(ContentBlock::text("[An image was not imported.]"))
             }

@@ -10,6 +10,7 @@ mod groups;
 mod native;
 pub mod notices;
 pub mod pi;
+pub(crate) mod stored;
 mod system;
 
 pub use groups::MessageGroup;
