@@ -942,3 +942,69 @@ fn auth_status_stderr_is_scrubbed_with_the_resolutions_secrets() {
         )
     );
 }
+
+/// A secret across the end of the 4 KiB capture window is cut before it can
+/// be matched whole; the window's last word is dropped, so no part of it
+/// survives even when earlier redactions shrink the text into the 512 bytes.
+#[test]
+fn a_secret_across_the_capture_window_never_survives_in_part() {
+    let sandbox = Sandbox::new();
+    let spawner = sandbox.spawner().allow_explicit_queries();
+    let fixture = sandbox.root.path().join("auth.json");
+    std::fs::write(&fixture, "warning: not json").unwrap();
+    let first = Sentinel::new();
+    let second = Sentinel::new();
+    let long_key = format!(
+        "{}{}",
+        first.as_str(),
+        "k".repeat(797 - first.as_str().len())
+    );
+    let long_token = format!(
+        "{}{}",
+        second.as_str(),
+        "t".repeat(301 - second.as_str().len())
+    );
+    // Five keys and their spaces fill 3,990 bytes, so the token starts 106
+    // bytes before the window ends.
+    let stderr = format!(
+        "{}{long_token} {}",
+        format!("{long_key} ").repeat(5),
+        "x".repeat(10_000)
+    );
+    let env = explicit_env(
+        &sandbox,
+        &fixture,
+        &[
+            ("ANTHROPIC_API_KEY", &long_key),
+            ("ANTHROPIC_AUTH_TOKEN", &long_token),
+            ("FAKE_CLAUDE_AUTH_STDERR", &stderr),
+        ],
+    );
+    let output = spawner
+        .run_explicit(
+            ExplicitQuery::ClaudeAuthStatus,
+            &env,
+            &Scrubber::from_env(&env),
+        )
+        .unwrap();
+    assert_eq!(output.stderr, "<redacted> ".repeat(5));
+    second.assert_absent("the cut stderr", &output.stderr);
+    assert!(!output.stderr.contains("tttttttt"));
+    // Without a cut the whole stream is scrubbed as before.
+    let env = explicit_env(
+        &sandbox,
+        &fixture,
+        &[
+            ("ANTHROPIC_AUTH_TOKEN", &long_token),
+            ("FAKE_CLAUDE_AUTH_STDERR", &format!("failed {long_token}")),
+        ],
+    );
+    let output = spawner
+        .run_explicit(
+            ExplicitQuery::ClaudeAuthStatus,
+            &env,
+            &Scrubber::from_env(&env),
+        )
+        .unwrap();
+    assert_eq!(output.stderr, "failed <redacted>\n");
+}

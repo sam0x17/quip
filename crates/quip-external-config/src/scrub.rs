@@ -214,6 +214,35 @@ impl<'a> Scrubber<'a> {
     pub fn scrub(&self, text: &str) -> String {
         scrub(text, &self.known)
     }
+
+    /// [`Self::scrub`] for the start of a longer stream, cut at an arbitrary
+    /// byte. A secret that straddles the cut is not whole in `text`, so the
+    /// exact-match rule can't see it: the last, unfinished word is dropped,
+    /// and then the start of any known secret that still ends the text (one
+    /// with whitespace in it) becomes [`REDACTED`].
+    pub fn scrub_cut(&self, text: &str) -> String {
+        let end = text
+            .char_indices()
+            .rev()
+            .find(|(_, c)| c.is_whitespace())
+            .map_or(0, |(index, c)| index + c.len_utf8());
+        let mut text = text[..end].to_owned();
+        let started = self
+            .known
+            .iter()
+            .filter_map(|secret| {
+                (1..secret.len().min(text.len() + 1))
+                    .rev()
+                    .filter(|length| secret.is_char_boundary(*length))
+                    .find(|length| text.ends_with(&secret[..*length]))
+            })
+            .max();
+        if let Some(length) = started {
+            text.truncate(text.len() - length);
+            text.push_str(REDACTED);
+        }
+        self.scrub(&text)
+    }
 }
 
 impl fmt::Debug for Scrubber<'_> {
@@ -431,5 +460,30 @@ mod tests {
             url_secret_parts("https://gw.example\\@api.anthropic.com"),
             Vec::<&str>::new()
         );
+    }
+
+    #[test]
+    fn a_cut_stream_keeps_no_part_of_a_straddling_secret() {
+        let mut scrubber = Scrubber::default();
+        scrubber.add("QUIP-CUT-SECRET-0123456789");
+        scrubber.add("Basic QUIP-SPACED-SECRET-01");
+        let cases = [
+            // A whole secret, then the start of one the cut split.
+            (
+                "a QUIP-CUT-SECRET-0123456789 b QUIP-CUT-SEC",
+                "a <redacted> b ",
+            ),
+            // Any unfinished word goes, a token shape too.
+            ("ok Bearer abc", "ok Bearer "),
+            ("a b c", "a b "),
+            ("QUIP-CUT-SECRET-0123456789", ""),
+            // A secret with a space in it, cut after its first word.
+            ("auth Basic QUIP-SPA", "auth <redacted>"),
+            ("auth Basic ", "auth <redacted>"),
+            ("é ü", "é "),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(scrubber.scrub_cut(text), expected, "{text}");
+        }
     }
 }

@@ -50,8 +50,11 @@ pub const MAX_CATALOG_STDOUT_BYTES: usize = crate::codex::catalog::MAX_CATALOG_B
 /// Standard error kept from an explicit query, after scrubbing.
 pub const MAX_EXPLICIT_STDERR_BYTES: usize = 512;
 /// Standard error scrubbed before the cut to
-/// [`MAX_EXPLICIT_STDERR_BYTES`], so a secret that straddles the cut is
-/// still recognised whole. The rest is read and discarded.
+/// [`MAX_EXPLICIT_STDERR_BYTES`], so a secret that straddles that cut is
+/// still recognised whole. The rest is read and discarded; when there was
+/// more, the window's last word is dropped before scrubbing
+/// ([`Scrubber::scrub_cut`]), so a secret across the window's own end never
+/// survives in part.
 const STDERR_SCRUB_WINDOW: usize = 4096;
 
 /// Variables that make a CLI think it runs inside another session. They are
@@ -377,7 +380,7 @@ impl Spawner for ProcessSpawner {
         Ok(ExplicitOutput {
             status: status.code(),
             stdout: finished.stdout,
-            stderr: scrubbed_stderr(&finished.stderr, env, scrubber),
+            stderr: scrubbed_stderr(&finished.stderr, finished.stderr_cut, env, scrubber),
         })
     }
 }
@@ -393,11 +396,17 @@ fn is_child_session_variable(name: &OsStr) -> bool {
 }
 
 /// Scrubs the captured window with the caller's secrets and the view's, then
-/// cuts it to [`MAX_EXPLICIT_STDERR_BYTES`] on a character boundary.
-fn scrubbed_stderr(bytes: &[u8], env: &EnvView, scrubber: &Scrubber<'_>) -> String {
+/// cuts it to [`MAX_EXPLICIT_STDERR_BYTES`] on a character boundary. `cut`
+/// says the stream went on past the window.
+fn scrubbed_stderr(bytes: &[u8], cut: bool, env: &EnvView, scrubber: &Scrubber<'_>) -> String {
     let mut known = Scrubber::from_env(env);
     known.extend(scrubber);
-    let text = known.scrub(&String::from_utf8_lossy(bytes));
+    let text = String::from_utf8_lossy(bytes);
+    let text = if cut {
+        known.scrub_cut(&text)
+    } else {
+        known.scrub(&text)
+    };
     let mut end = text.len().min(MAX_EXPLICIT_STDERR_BYTES);
     while !text.is_char_boundary(end) {
         end -= 1;
@@ -431,14 +440,18 @@ struct Finished {
     stdout: Vec<u8>,
     /// The first `keep_stderr` bytes of standard error, when it is piped.
     stderr: Vec<u8>,
+    /// Whether standard error went on past `stderr`.
+    stderr_cut: bool,
 }
 
 /// Reads the whole of `stream` on a thread, keeping at most `keep` bytes,
-/// so a chatty child never blocks on a full pipe.
-fn drain<R: Read + Send + 'static>(mut stream: R, keep: usize) -> mpsc::Receiver<Vec<u8>> {
+/// so a chatty child never blocks on a full pipe. Sends the kept bytes and
+/// whether more were read.
+fn drain<R: Read + Send + 'static>(mut stream: R, keep: usize) -> mpsc::Receiver<(Vec<u8>, bool)> {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
         let mut kept = Vec::new();
+        let mut cut = false;
         let mut chunk = [0_u8; 4096];
         loop {
             match stream.read(&mut chunk) {
@@ -446,12 +459,13 @@ fn drain<R: Read + Send + 'static>(mut stream: R, keep: usize) -> mpsc::Receiver
                 Ok(read) => {
                     let room = keep.saturating_sub(kept.len());
                     kept.extend_from_slice(&chunk[..read.min(room)]);
+                    cut |= read > room;
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(_) => break,
             }
         }
-        let _ = sender.send(kept);
+        let _ = sender.send((kept, cut));
     });
     receiver
 }
@@ -500,13 +514,17 @@ fn run_process(
     let stdout = receiver
         .recv_timeout(Duration::from_millis(500))
         .unwrap_or_default();
-    let stderr = stderr
-        .and_then(|receiver| receiver.recv_timeout(Duration::from_millis(500)).ok())
-        .unwrap_or_default();
+    let (stderr, stderr_cut) = match stderr {
+        Some(receiver) => receiver
+            .recv_timeout(Duration::from_millis(500))
+            .unwrap_or_default(),
+        None => (Vec::new(), false),
+    };
     Ok(Finished {
         status,
         stdout,
         stderr,
+        stderr_cut,
     })
 }
 
