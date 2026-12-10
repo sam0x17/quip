@@ -15,7 +15,8 @@
 //! - A result without a pending call becomes assistant text after the group.
 //! - Tool output over 16 KiB or 2,000 lines is kept as a bounded head and
 //!   tail with the full text in a `Resource` blob.
-//! - Known secret values and token shapes are redacted from all text.
+//! - Known secret values and token shapes are redacted from all text,
+//!   Claude Code's tool-result sidecars included.
 //!
 //! Counts of everything changed are reported; none of them hold source text.
 
@@ -92,7 +93,10 @@ pub struct ImportOptions<'a> {
     /// The largest decoded image accepted.
     pub max_image_bytes: usize,
     /// Claude Code tool-result sidecars already in the blob store, by id.
+    /// [`ImportOptions::store_sidecar`] redacts a sidecar before storing it.
     pub sidecars: BTreeMap<String, BlobRef>,
+    /// Sidecars in which a known secret value or token shape was replaced.
+    pub sidecar_redactions: u32,
 }
 
 impl<'a> ImportOptions<'a> {
@@ -102,7 +106,29 @@ impl<'a> ImportOptions<'a> {
             now,
             max_image_bytes: quip_models::StreamLimits::default().image_bytes,
             sidecars: BTreeMap::new(),
+            sidecar_redactions: 0,
         }
+    }
+
+    /// Redacts a Claude Code tool-result sidecar as the transcript's own
+    /// text is redacted, then stores it for the result that names it. The
+    /// model can read a sidecar and a Quip export carries it, so its raw
+    /// bytes are never stored. A sidecar holds text: bytes that are not
+    /// UTF-8 become U+FFFD.
+    pub fn store_sidecar(
+        &mut self,
+        blobs: &BlobStore,
+        id: String,
+        bytes: &[u8],
+    ) -> Result<BlobRef, StoreError> {
+        let text = String::from_utf8_lossy(bytes);
+        let redacted = self.secrets.redact(&text);
+        if matches!(redacted, std::borrow::Cow::Owned(_)) {
+            self.sidecar_redactions = self.sidecar_redactions.saturating_add(1);
+        }
+        let stored = blobs.put(redacted.as_bytes(), "text/plain", redacted.len() as u64)?;
+        self.sidecars.insert(id, stored.clone());
+        Ok(stored)
     }
 }
 
@@ -192,8 +218,8 @@ pub struct PreparedForeign {
     pub findings: ImportFindings,
     /// Problems the native projector found; any makes the import read-only.
     pub issue_counts: BTreeMap<IssueKind, usize>,
-    /// Texts and arguments in which a known secret value or token shape was
-    /// replaced.
+    /// Texts, arguments and sidecars in which a known secret value or token
+    /// shape was replaced.
     pub redactions: u32,
     /// Sidecars attached to a result, by id.
     pub attached_sidecars: BTreeSet<String>,
@@ -546,7 +572,7 @@ impl<'a> Builder<'a> {
             options,
             drafts: Vec::new(),
             findings: ImportFindings::default(),
-            redactions: std::cell::Cell::new(0),
+            redactions: std::cell::Cell::new(options.sidecar_redactions),
             attached: BTreeSet::new(),
         }
     }

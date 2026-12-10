@@ -800,7 +800,10 @@ directory handles that do not follow links, and must be regular files with one
 link. At most 2,048 files and 64 MiB are read, newest mention first. Files
 skipped for being links, not regular files or past the limits are counted in a
 notice, and the daemon counts results that name a file that did not arrive as
-lossy. An attached sidecar becomes a text `Resource` next to its result.
+lossy. The daemon redacts each sidecar as it redacts the history, before
+storing it, and counts it with the redactions; bytes that are not UTF-8
+become U+FFFD. An attached sidecar becomes a text `Resource` next to its
+result.
 
 Everything travels as one bundle over the existing transfer protocol: JSON
 header lines framing the raw bytes and a trailing SHA-256, with each file's

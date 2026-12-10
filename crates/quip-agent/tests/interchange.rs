@@ -501,6 +501,47 @@ fn a_collected_sidecar_is_attached_to_its_result_only() {
 }
 
 #[test]
+fn a_sidecar_is_redacted_before_it_is_stored() {
+    let blobs = BlobStore::in_memory();
+    let secrets = KnownSecrets::from_vars([("DEPLOY_TOKEN", "synthetic-value-0123")]);
+    let mut options = ImportOptions::new(&secrets, 1);
+    let clean = options
+        .store_sidecar(&blobs, "toolu_a".into(), b"nothing secret\n")
+        .unwrap();
+    assert_eq!(options.sidecar_redactions, 0);
+    let redacted = options
+        .store_sidecar(
+            &blobs,
+            "toolu_b".into(),
+            b"DEPLOY_TOKEN=synthetic-value-0123\n\xff end\n",
+        )
+        .unwrap();
+    assert_eq!(options.sidecar_redactions, 1);
+    assert_eq!(options.sidecars["toolu_a"], clean);
+    assert_eq!(options.sidecars["toolu_b"], redacted);
+    assert_eq!(redacted.media_type, "text/plain");
+    // Bytes that are not UTF-8 are replaced, so the sidecar stays text.
+    assert_eq!(
+        String::from_utf8(blobs.read_range(&redacted, 0, 1024).unwrap()).unwrap(),
+        "DEPLOY_TOKEN=<redacted:DEPLOY_TOKEN>\n\u{fffd} end\n"
+    );
+    // The conversion counts the sidecar with the history's redactions.
+    let bytes = chain(vec![
+        user("Hello."),
+        assistant("msg_1", json!([{"type": "text", "text": "Hi."}])),
+    ]);
+    let transcript = claude::read(&bytes, &claude::ReadOptions::default()).unwrap();
+    let prepared = prepare_claude(
+        &transcript,
+        source(ExternalAgent::ClaudeCode),
+        &blobs,
+        &options,
+    )
+    .unwrap();
+    assert_eq!(prepared.redactions, 1);
+}
+
+#[test]
 fn ledger_entries_have_unique_keys_and_roles() {
     let bytes = chain(vec![
         user("Do it."),

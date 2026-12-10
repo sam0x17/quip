@@ -591,6 +591,108 @@ async fn sidecars_attach_and_missing_ones_are_reported() {
     assert!(node_text(&nodes).contains(&revision.details.sidecars[0].sha256));
 }
 
+/// The contents of every file under a directory, recursively.
+fn files_under(directory: &std::path::Path) -> Vec<Vec<u8>> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(directory).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(files_under(&path));
+        } else {
+            files.push(std::fs::read(&path).unwrap());
+        }
+    }
+    files
+}
+
+fn contains(haystack: &[u8], needle: &str) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle.as_bytes())
+}
+
+#[tokio::test]
+async fn sidecars_are_redacted_before_they_are_stored_or_exported() {
+    let fixture = Fixture::new();
+    let token = "sk-ant-api03-SyntheticShape0123456789abcdefXYZ";
+    let saved = format!(
+        "Output too large. Full output saved to: /home/u/.claude/projects/-work-demo/{CLAUDE_SESSION}/tool-results/toolu_01.txt"
+    );
+    let messages = vec![
+        user("Print the environment."),
+        call("toolu_01", "env"),
+        result("toolu_01", &saved),
+        reply("It printed the environment."),
+    ];
+    // The secrets are only in the sidecar, never in the transcript.
+    let sidecar = format!("HOME=/home/u\nANTHROPIC_API_KEY={SENTINEL}\nBACKUP={token}\n");
+    let bytes = claude_bundle(
+        &claude_lines(&messages),
+        &[("toolu_01", sidecar.as_bytes())],
+    );
+    let environment = fixture.environment(&[("ANTHROPIC_API_KEY", SENTINEL)]);
+    let mut transfer = Transfer::default();
+    fixture.upload(&mut transfer, &bytes).await;
+    let preview = fixture
+        .inspect(&mut transfer, inspect_at(WORK, Some(environment)))
+        .await
+        .unwrap();
+    assert_eq!(preview.redactions, 1, "the sidecar counts as one redaction");
+    let receipt = fixture
+        .commit(&mut transfer, commit_for(&preview, Some(environment)))
+        .await
+        .unwrap();
+    let session = receipt.session.id;
+    let revision = fixture
+        .call(move |store| store.session_foreign_import(session))
+        .await
+        .unwrap();
+    assert_eq!(revision.details.sidecars.len(), 1);
+    let attached = fixture
+        .services
+        .blobs
+        .read_range(&revision.details.sidecars[0], 0, 4096)
+        .unwrap();
+    let attached = String::from_utf8(attached).unwrap();
+    assert_eq!(
+        attached,
+        "HOME=/home/u\nANTHROPIC_API_KEY=<redacted:ANTHROPIC_API_KEY>\nBACKUP=<redacted>\n"
+    );
+    assert!(
+        node_text(&fixture.history(&receipt.session).await)
+            .contains(&revision.details.sidecars[0].sha256)
+    );
+    for file in files_under(&fixture.state.join("blobs")) {
+        assert!(!contains(&file, SENTINEL), "a blob holds the credential");
+        assert!(!contains(&file, token), "a blob holds the token");
+    }
+
+    // A Quip export of the chat carries the redacted sidecar only.
+    let blobs = fixture.services.blobs.clone();
+    let exported = fixture
+        .call(move |store| {
+            let mut bytes = Vec::new();
+            store.export_session_jsonl(session, &blobs, &mut bytes, now_ms())?;
+            Ok(bytes)
+        })
+        .await;
+    let mut carried = Vec::new();
+    for line in String::from_utf8(exported.clone()).unwrap().lines() {
+        let record: Value = serde_json::from_str(line).unwrap();
+        if record["type"] == "blob_chunk" {
+            carried.extend(STANDARD.decode(record["base64"].as_str().unwrap()).unwrap());
+        }
+    }
+    assert!(contains(&carried, "<redacted:ANTHROPIC_API_KEY>"));
+    for bytes in [&exported, &carried] {
+        assert!(
+            !contains(bytes, SENTINEL),
+            "the export holds the credential"
+        );
+        assert!(!contains(bytes, token), "the export holds the token");
+    }
+}
+
 #[tokio::test]
 async fn transcript_limits_skip_lines_window_turns_and_refuse_huge_files() {
     let fixture = Fixture::new();

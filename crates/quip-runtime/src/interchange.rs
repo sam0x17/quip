@@ -388,10 +388,9 @@ fn convert(
     let secrets = secrets(services, inspect.environment)?;
     let mut options = ImportOptions::new(&secrets, now_ms());
     for sidecar in &bundle.sidecars {
-        let stored = blobs
-            .put(&sidecar.bytes[..], "text/plain", sidecar.bytes.len() as u64)
+        options
+            .store_sidecar(blobs, sidecar.id.clone(), &sidecar.bytes)
             .map_err(store_error)?;
-        options.sidecars.insert(sidecar.id.clone(), stored);
     }
     let source = ImportSource {
         agent,
