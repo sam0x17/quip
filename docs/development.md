@@ -1563,8 +1563,8 @@ quip provider check [claude] [--cwd DIR]
 ```
 
 - `list` prints one row per provider: `enabled`, a status (`ready`,
-  `disabled`, `not configured (code)` or `unavailable (code)`) and the
-  credential and host.
+  `disabled` or `unavailable`) and a detail, which is the credential and
+  host when ready and otherwise the reason with its code.
 - `show claude` names the Claude Code version, the status and reason, the
   config directory, the endpoint and the variable and layer that set it,
   each credential slot ("Bearer token  (ANTHROPIC_AUTH_TOKEN, user settings

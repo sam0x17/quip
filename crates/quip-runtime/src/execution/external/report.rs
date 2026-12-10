@@ -88,7 +88,8 @@ pub struct ClaudeCli {
 }
 
 impl ClaudeCli {
-    /// A notice when the version is newer or older than the tested one.
+    /// A notice when the version is newer than the tested one or older than
+    /// the oldest one Quip expects.
     pub fn drift(&self) -> Option<String> {
         let version = self.version.as_deref()?;
         if compare_versions(version, TESTED_CLAUDE_VERSION).is_gt() {
@@ -97,7 +98,7 @@ impl ClaudeCli {
             ))
         } else if compare_versions(version, MIN_CLAUDE_VERSION).is_lt() {
             Some(format!(
-                "{version} is older than the tested {TESTED_CLAUDE_VERSION}"
+                "{version} is older than {MIN_CLAUDE_VERSION}, the oldest version Quip expects"
             ))
         } else {
             None
@@ -624,7 +625,7 @@ mod tests {
         );
         assert_eq!(
             cli("2.0.9").drift().as_deref(),
-            Some("2.0.9 is older than the tested 2.1.340")
+            Some("2.0.9 is older than 2.1.0, the oldest version Quip expects")
         );
         let unknown = ClaudeCli {
             path: PathBuf::from("/bin/claude"),
