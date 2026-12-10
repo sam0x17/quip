@@ -8,7 +8,8 @@
 //! or fingerprints. [`Redactor::text`] applies in order:
 //!
 //! 1. URL authorities (`scheme://user@host:port`) that are not loopback, or
-//!    that carry user information, become `<remote>`.
+//!    that carry user information, become `<remote>`, and every URL's query
+//!    and fragment become `<redacted>`.
 //! 2. The home directory, as given and as resolved, becomes `~` where it is
 //!    a whole path component.
 //! 3. Any other `/Users/<name>` or `/home/<name>` becomes `/Users/<user>` or
@@ -34,6 +35,8 @@ pub const HOST: &str = "<host>";
 pub const USER: &str = "<user>";
 pub const IP: &str = "<ip>";
 pub const MAC: &str = "<mac>";
+/// A URL's query or fragment, which can carry a token.
+pub const REDACTED: &str = "<redacted>";
 
 /// Redacts report text for one host and user.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -333,7 +336,37 @@ fn loopback_host(host: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
 }
 
-/// Replaces non-loopback URL authorities, and any with user information.
+/// Characters that end a URL in text. Anything else, `,` and `)` included,
+/// may belong to a query that holds a secret.
+fn ends_url(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>' | '|' | '\\')
+}
+
+/// `rest` of a URL after its authority with a non-empty query and fragment
+/// replaced: `?api_key=…` and `#access_token=…` hold tokens.
+fn hide_query(rest: &str) -> String {
+    let (before_fragment, fragment) = match rest.split_once('#') {
+        Some((before, fragment)) => (before, Some(fragment)),
+        None => (rest, None),
+    };
+    let (path, query) = match before_fragment.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (before_fragment, None),
+    };
+    let mut output = path.to_owned();
+    for (separator, part) in [('?', query), ('#', fragment)] {
+        if let Some(part) = part {
+            output.push(separator);
+            if !part.is_empty() {
+                output.push_str(REDACTED);
+            }
+        }
+    }
+    output
+}
+
+/// Replaces non-loopback URL authorities, and any with user information,
+/// and every URL's query and fragment.
 fn urls(text: &str) -> String {
     let mut output = String::with_capacity(text.len());
     let mut rest = text;
@@ -365,6 +398,9 @@ fn urls(text: &str) -> String {
         } else {
             output.push_str(authority);
         }
+        rest = &rest[end..];
+        let end = rest.find(ends_url).unwrap_or(rest.len());
+        output.push_str(&hide_query(&rest[..end]));
         rest = &rest[end..];
     }
     output.push_str(rest);
@@ -648,6 +684,28 @@ mod tests {
             redactor.text("http://[fe80::1]:8000/v1"),
             "http://<remote>/v1"
         );
+        // Queries and fragments can carry tokens, on loopback too.
+        for (text, redacted) in [
+            (
+                "--upstream http://127.0.0.1:8000/v1/chat/completions?api_key=sk-live-SECRET123",
+                "--upstream http://127.0.0.1:8000/v1/chat/completions?<redacted>",
+            ),
+            (
+                "http://localhost:2455/cb#token=SECRET then",
+                "http://localhost:2455/cb#<redacted> then",
+            ),
+            (
+                "(https://gpu-box.lan/x?a=1,SECRET#b)",
+                "(https://<remote>/x?<redacted>#<redacted>",
+            ),
+            (
+                "http://127.0.0.1:8000?key=SECRET",
+                "http://127.0.0.1:8000?<redacted>",
+            ),
+            ("http://127.0.0.1:8000/v1?", "http://127.0.0.1:8000/v1?"),
+        ] {
+            assert_eq!(redactor.text(text), redacted, "{text}");
+        }
     }
 
     #[test]
@@ -718,6 +776,7 @@ mod tests {
             "/home/runner",
             "Binary at /home/runner/work/quip/target/release/quip",
             "/Users/sam/workspace and /Users/samuel/x",
+            "http://127.0.0.1:8/v1?key=SECRET#frag and http://gpu-box/x?y",
         ] {
             for redactor in &redactors {
                 let once = redactor.text(text);

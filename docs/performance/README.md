@@ -228,7 +228,8 @@ so they lose paths and addresses but keep their words (`Apple M5 Max`). Free
 text is redacted in this order:
 
 1. URLs to a host other than loopback, or with user information, lose their
-   authority (`https://<remote>/v1`).
+   authority (`https://<remote>/v1`), and every URL's query and fragment
+   become `<redacted>` (`http://127.0.0.1:8000/v1?<redacted>`).
 2. The home directory becomes `~`.
 3. Any other `/Users/<name>` or `/home/<name>` becomes `/Users/<user>` or
    `/home/<user>`.
