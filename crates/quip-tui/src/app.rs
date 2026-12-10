@@ -590,7 +590,7 @@ impl App {
         };
         match settings::Modal::open(source, paths, self.profile.as_ref()) {
             Ok(mut modal) => {
-                modal.follow_daemon(source.display_profile(paths));
+                modal.follow_daemon(self.models.state(), source.display_profile(paths));
                 self.settings = Some(modal);
                 self.status.clear();
             }

@@ -60,6 +60,7 @@ impl Modal {
             title: TITLE.into(),
             context: Vec::new(),
             options,
+            note: None,
         }
     }
 

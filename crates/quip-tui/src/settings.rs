@@ -95,6 +95,64 @@ pub struct Snapshot {
     /// The saved preference tables, defaults included, as the snapshot read
     /// them.
     pub preferences: Preferences,
+    /// What the settings say about the backend, MCP servers and extensions,
+    /// which `/settings` shows without editing them.
+    pub overview: Overview,
+}
+
+/// The parts of the settings that `/settings` shows read-only: switching
+/// backends stays in `quip setup`, and MCP servers and extensions are
+/// changed in the settings file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Overview {
+    pub backend: Backend,
+    /// `[mcp.servers]`, in name order.
+    pub mcp_servers: Vec<Configured>,
+    /// `[extensions]`, in name order.
+    pub extensions: Vec<Configured>,
+}
+
+/// The configured inference backend.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Backend {
+    pub mode: BackendMode,
+    /// The model ID or alias the backend serves.
+    pub model: Option<String>,
+    /// Where an external backend is reached.
+    pub endpoint: Option<String>,
+    /// The configured context window, before any capacity measurement.
+    pub context_tokens: Option<u64>,
+    /// The configured output limit of one request.
+    pub output_tokens: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BackendMode {
+    #[default]
+    JournalOnly,
+    ExternalQwen,
+    ManagedOmlx,
+    ManagedLlamaCpp,
+}
+
+impl BackendMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::JournalOnly => "Journal only",
+            Self::ExternalQwen => "External Qwen",
+            Self::ManagedOmlx => "Managed oMLX",
+            Self::ManagedLlamaCpp => "Managed llama.cpp",
+        }
+    }
+}
+
+/// One configured MCP server or extension.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Configured {
+    pub name: String,
+    /// An MCP server's transport: `stdio` or `http`.
+    pub transport: Option<&'static str>,
+    pub enabled: bool,
 }
 
 /// The saved preference tables a terminal reads. The terminal applies

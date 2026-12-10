@@ -218,6 +218,7 @@ mod tests {
                 ui,
                 ..Saved::default()
             },
+            overview: Default::default(),
         })
     }
 

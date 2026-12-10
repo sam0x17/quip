@@ -10,10 +10,11 @@ use quip_runtime::{
     settings::apply::changes,
 };
 use quip_tui::settings::{
-    Applied, Draft, ManagedOmlxDraft, ModelSummary, PreferenceFuture, Preferences, ProfileFuture,
-    SaveControl, SaveFuture, Session, Snapshot, Source,
+    Applied, Backend, BackendMode, Configured, Draft, ManagedOmlxDraft, ModelSummary, Overview,
+    PreferenceFuture, Preferences, ProfileFuture, SaveControl, SaveFuture, Session, Snapshot,
+    Source,
 };
-use quip_types::{ClientAction, DisplayProfile, LifecycleStatus, ServerResult};
+use quip_types::{ClientAction, DisplayProfile, LifecycleStatus, McpTransport, ServerResult};
 use std::{io, path::PathBuf, sync::Arc, time::Duration};
 
 pub(crate) struct SettingsSource;
@@ -148,11 +149,13 @@ impl Source for SettingsSource {
             context: original.context,
             thinking: original.thinking.clone(),
         };
+        let overview = overview(&original);
         Ok(Snapshot {
             draft,
             models,
             max_instances,
             preferences,
+            overview,
             session: Arc::new(EditSession {
                 paths: paths.clone(),
                 store,
@@ -161,6 +164,65 @@ impl Source for SettingsSource {
                 max_instances,
             }),
         })
+    }
+}
+
+/// What `/settings` shows read-only: the backend with its configured window,
+/// and the MCP servers and extensions with whether each is enabled.
+fn overview(settings: &Settings) -> Overview {
+    let backend = match &settings.execution {
+        ExecutionSettings::JournalOnly => Backend::default(),
+        ExecutionSettings::ExternalQwen(external) => Backend {
+            mode: BackendMode::ExternalQwen,
+            model: Some(external.model.clone()),
+            endpoint: Some(external.endpoint.clone()),
+            context_tokens: Some(external.context_tokens),
+            output_tokens: Some(u64::from(external.output_tokens)),
+        },
+        ExecutionSettings::ManagedOmlx(managed) => {
+            let profile =
+                quip_models::catalog::catalog_entry(&managed.model).map(|entry| entry.mac_profile);
+            Backend {
+                mode: BackendMode::ManagedOmlx,
+                model: Some(managed.model.clone()),
+                endpoint: None,
+                context_tokens: profile.map(|profile| u64::from(profile.context_tokens)),
+                output_tokens: profile.map(|profile| u64::from(profile.max_output_tokens)),
+            }
+        }
+        ExecutionSettings::ManagedLlamaCpp(managed) => Backend {
+            mode: BackendMode::ManagedLlamaCpp,
+            model: Some(managed.model.clone()),
+            endpoint: None,
+            context_tokens: Some(u64::from(managed.context_tokens)),
+            output_tokens: Some(u64::from(managed.output_tokens)),
+        },
+    };
+    Overview {
+        backend,
+        mcp_servers: settings
+            .mcp
+            .servers
+            .iter()
+            .map(|(name, server)| Configured {
+                name: name.clone(),
+                transport: Some(match server.transport() {
+                    McpTransport::Stdio => "stdio",
+                    McpTransport::StreamableHttp => "http",
+                }),
+                enabled: server.enabled(),
+            })
+            .collect(),
+        extensions: settings
+            .extensions
+            .0
+            .iter()
+            .map(|(name, extension)| Configured {
+                name: name.clone(),
+                transport: None,
+                enabled: extension.enabled,
+            })
+            .collect(),
     }
 }
 
@@ -1263,7 +1325,7 @@ mod tests {
     }
 
     /// `/settings` edits `[context]`, `[thinking].default` and `[goals]` in
-    /// its draft, and saves them beside the tables it leaves alone.
+    /// its draft and shows the backend, MCP servers and extensions as saved.
     #[tokio::test]
     async fn the_panel_maps_its_new_rows_and_reports_each_save() {
         use quip_types::PiThinkingLevel;
@@ -1284,6 +1346,29 @@ mod tests {
         store.update_document(&initial.stamp, &document).unwrap();
 
         let panel = SettingsSource.open(&paths).unwrap();
+        assert_eq!(
+            panel.overview,
+            Overview {
+                backend: Backend::default(),
+                mcp_servers: vec![
+                    Configured {
+                        name: "files".into(),
+                        transport: Some("stdio"),
+                        enabled: true,
+                    },
+                    Configured {
+                        name: "search".into(),
+                        transport: Some("http"),
+                        enabled: false,
+                    },
+                ],
+                extensions: vec![Configured {
+                    name: "hello".into(),
+                    transport: None,
+                    enabled: false,
+                }],
+            }
+        );
         let mut draft = panel.draft;
         assert!(draft.context.auto_compaction && draft.goals.resume_after_restart);
         assert_eq!(draft.thinking_default, None);
@@ -1347,6 +1432,62 @@ mod tests {
         );
     }
 
+    /// The backend overview follows each execution mode's configured window.
+    #[test]
+    fn the_overview_reports_each_backends_configured_window() {
+        let external = Settings {
+            execution: ExecutionSettings::ExternalQwen(ExternalQwenSettings {
+                endpoint: "http://127.0.0.1:9/v1/chat/completions".into(),
+                context_tokens: 32_768,
+                output_tokens: 2_048,
+                ..ExternalQwenSettings::default()
+            }),
+            ..Settings::default()
+        };
+        assert_eq!(
+            overview(&external).backend,
+            Backend {
+                mode: BackendMode::ExternalQwen,
+                model: Some("local-qwen4".into()),
+                endpoint: Some("http://127.0.0.1:9/v1/chat/completions".into()),
+                context_tokens: Some(32_768),
+                output_tokens: Some(2_048),
+            }
+        );
+        let omlx = Settings {
+            execution: ExecutionSettings::ManagedOmlx(ManagedOmlxSettings::new(
+                "/fixture/python".into(),
+            )),
+            ..Settings::default()
+        };
+        let profile = quip_models::catalog::MAC_QWEN_PROFILE;
+        assert_eq!(
+            overview(&omlx).backend,
+            Backend {
+                mode: BackendMode::ManagedOmlx,
+                model: Some(quip_models::catalog::DEFAULT_MODEL_ID.into()),
+                endpoint: None,
+                context_tokens: Some(u64::from(profile.context_tokens)),
+                output_tokens: Some(u64::from(profile.max_output_tokens)),
+            }
+        );
+        let llama = Settings {
+            execution: ExecutionSettings::ManagedLlamaCpp(Default::default()),
+            ..Settings::default()
+        };
+        assert_eq!(
+            overview(&llama).backend,
+            Backend {
+                mode: BackendMode::ManagedLlamaCpp,
+                model: Some(quip_models::catalog::DEFAULT_MODEL_ID.into()),
+                endpoint: None,
+                context_tokens: Some(32_768),
+                output_tokens: Some(1_024),
+            }
+        );
+        assert_eq!(overview(&Settings::default()), Overview::default());
+    }
+
     /// The panel reads the running daemon's display profile, and a save of
     /// `[context]` or `[thinking]` returns the profile with it, so the
     /// footer's ` (auto)` and the context page follow the save at once.
@@ -1376,6 +1517,7 @@ mod tests {
         assert_eq!(policy.reserve.configured, None);
 
         let mut panel = SettingsSource.open(&paths).unwrap();
+        assert_eq!(panel.overview.backend.mode, BackendMode::ExternalQwen);
         panel.draft.context.auto_compaction = false;
         panel.draft.context.reserve_tokens = Some(65_536);
         let applied = panel.session.save(Some(panel.draft)).await.unwrap();

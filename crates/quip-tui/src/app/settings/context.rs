@@ -158,6 +158,7 @@ impl Modal {
                 Budget::KeepRecent.row(draft, policy),
                 "Back to settings".into(),
             ],
+            note: None,
         }
     }
 

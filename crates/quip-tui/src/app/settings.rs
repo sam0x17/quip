@@ -1,17 +1,19 @@
 mod agents;
 mod context;
+mod info;
 mod thinking;
 
 use crate::{
     editor::Editor,
     settings::{
-        Draft, ModelSummary, ProfileFuture, SaveControl, SaveStatus, Session, Snapshot, Source,
+        Draft, ModelSummary, Overview, ProfileFuture, SaveControl, SaveStatus, Session, Snapshot,
+        Source,
     },
     transcript::safe_text,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use quip_runtime::RuntimePaths;
-use quip_types::DisplayProfile;
+use quip_types::{ChatModelState, DisplayProfile};
 use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
@@ -49,6 +51,7 @@ enum MainRow {
     Model,
     Instances,
     IdleUnload,
+    Backend,
     Lightpanda,
     Prompt,
     SkillDiscovery,
@@ -60,15 +63,18 @@ enum MainRow {
     ResumeGoals,
     Appearance,
     Agents,
+    McpServers,
+    Extensions,
     AutoUpdate,
     Save,
     Close,
 }
 
-const MAIN_ROWS: [MainRow; 17] = [
+const MAIN_ROWS: [MainRow; 20] = [
     MainRow::Model,
     MainRow::Instances,
     MainRow::IdleUnload,
+    MainRow::Backend,
     MainRow::Lightpanda,
     MainRow::Prompt,
     MainRow::SkillDiscovery,
@@ -80,6 +86,8 @@ const MAIN_ROWS: [MainRow; 17] = [
     MainRow::ResumeGoals,
     MainRow::Appearance,
     MainRow::Agents,
+    MainRow::McpServers,
+    MainRow::Extensions,
     MainRow::AutoUpdate,
     MainRow::Save,
     MainRow::Close,
@@ -91,21 +99,25 @@ impl MainRow {
     }
 }
 
-/// What the daemon reported, for the context page.
+/// What the daemon reported, for the read-only rows and the context page.
 #[derive(Default)]
 struct Live {
     /// The daemon's display profile: the one the terminal had when the
     /// panel opened, then the daemon's answer when one arrives.
     profile: Option<DisplayProfile>,
+    /// The daemon's context ceiling, why it has that value and what would
+    /// raise it, from the chat's model state.
+    ceiling: Option<(u64, String, String)>,
     refresh: Option<oneshot::Receiver<Option<DisplayProfile>>>,
 }
 
-/// One page of choices: a bold title, muted lines under it, and the
-/// choices.
+/// One page of choices: a bold title, muted lines under it, the choices,
+/// and a muted note after them.
 struct ListPage {
     title: String,
     context: Vec<String>,
     options: Vec<String>,
+    note: Option<&'static str>,
 }
 
 pub(super) struct Outcome {
@@ -119,6 +131,7 @@ pub(super) struct Modal {
     session: Arc<dyn Session>,
     models: Vec<ModelSummary>,
     max_instances: Option<u32>,
+    overview: Overview,
     live: Live,
     original: Draft,
     draft: Draft,
@@ -155,6 +168,7 @@ enum Mode {
     Agents(agents::Page),
     Context,
     Thinking,
+    Info(info::Page),
     Edit(Box<Edit>),
 }
 
@@ -209,6 +223,7 @@ impl Modal {
             max_instances,
             session,
             preferences: _,
+            overview,
         } = source.open(paths)?;
         Ok(Self {
             path: paths.config.join("settings.toml"),
@@ -217,6 +232,7 @@ impl Modal {
             models,
             max_instances,
             session,
+            overview,
             live: Live {
                 profile: profile.cloned(),
                 ..Live::default()
@@ -234,13 +250,27 @@ impl Modal {
         })
     }
 
-    /// Follows the daemon: `profile` is the daemon's display profile now,
-    /// which replaces the one the panel opened with when it arrives.
-    pub(super) fn follow_daemon(&mut self, profile: ProfileFuture) {
+    /// Follows the daemon: the chat's model state gives the context
+    /// ceiling and its reason, and `profile` the daemon's display profile
+    /// now, which replaces the one the panel opened with when it arrives.
+    pub(super) fn follow_daemon(&mut self, chat: Option<&ChatModelState>, profile: ProfileFuture) {
+        self.follow_ceiling(chat);
         let (sender, receiver) = oneshot::channel();
         self.live.refresh = Some(receiver);
         tokio::spawn(async move {
             let _ = sender.send(profile.await);
+        });
+    }
+
+    /// The daemon's context ceiling and why it has that value, which a
+    /// chat's model state reports. Daemons that predate them send zero.
+    fn follow_ceiling(&mut self, chat: Option<&ChatModelState>) {
+        self.live.ceiling = chat.filter(|state| state.context_limit > 0).map(|state| {
+            (
+                state.context_limit,
+                state.context_reason.clone(),
+                state.context_hint.clone(),
+            )
         });
     }
 
@@ -369,6 +399,7 @@ impl Modal {
             Mode::Appearance => 3,
             Mode::Context => context::ROWS,
             Mode::Thinking => self.thinking_choices().len() + 1,
+            Mode::Info(page) => self.info_entries(page).len() + 1,
             Mode::Unavailable(..) => 1,
             Mode::Edit(_) => unreachable!(),
         };
@@ -422,6 +453,7 @@ impl Modal {
                         "Idle unloading is controlled by the external inference backend.",
                     ),
                 )),
+                MainRow::Backend => self.show(Mode::Info(info::Page::Backend)),
                 MainRow::Lightpanda => self.show(Mode::Unavailable(
                     "Enable Lightpanda web search and browsing",
                     "Configure the Lightpanda executable in settings.toml.",
@@ -432,6 +464,8 @@ impl Modal {
                 MainRow::Thinking => self.show(Mode::Thinking),
                 MainRow::Appearance => self.open_appearance(),
                 MainRow::Agents => self.show(Mode::Agents(agents::Page::Permissions)),
+                MainRow::McpServers => self.show(Mode::Info(info::Page::McpServers)),
+                MainRow::Extensions => self.show(Mode::Info(info::Page::Extensions)),
                 MainRow::Save => self.save(),
                 MainRow::Close => return Effect::Close,
                 // Checkboxes change above.
@@ -465,7 +499,7 @@ impl Modal {
             Mode::Agents(page) => self.select_agent_option(page),
             Mode::Context => self.select_context_option(),
             Mode::Thinking => self.select_thinking_default(),
-            Mode::Unavailable(..) => self.show(Mode::Main),
+            Mode::Info(_) | Mode::Unavailable(..) => self.show(Mode::Main),
             Mode::Edit(_) => unreachable!(),
         }
         Effect::Stay
@@ -750,6 +784,7 @@ impl Modal {
                 }
                 None => format!("Unload after idle: {unmanaged}"),
             },
+            MainRow::Backend => info::Page::Backend.row(&self.overview),
             MainRow::Lightpanda => self.draft.lightpanda.map_or_else(
                 || "Lightpanda: not configured".into(),
                 |enabled| checkbox("Lightpanda browsing", enabled),
@@ -780,6 +815,8 @@ impl Modal {
             ),
             MainRow::Appearance => "Appearance".into(),
             MainRow::Agents => agents::Page::Permissions.title().into(),
+            MainRow::McpServers => info::Page::McpServers.row(&self.overview),
+            MainRow::Extensions => info::Page::Extensions.row(&self.overview),
             MainRow::AutoUpdate => checkbox("Automatic Quip updates", self.draft.auto_update),
             MainRow::Save if dirty => "Save and apply changes".into(),
             MainRow::Save => "Apply saved settings / reload resources".into(),
@@ -794,6 +831,7 @@ impl Modal {
             title: title.into(),
             context: Vec::new(),
             options,
+            note: None,
         };
         Some(match &self.mode {
             Mode::Main => ListPage {
@@ -805,6 +843,7 @@ impl Modal {
                 .into(),
                 context: vec![self.path.to_string_lossy().into_owned()],
                 options: self.main_options(),
+                note: None,
             },
             Mode::Model => page(
                 if self.draft.managed_omlx.is_some() {
@@ -838,6 +877,7 @@ impl Modal {
             ),
             Mode::Context => self.context_page(),
             Mode::Thinking => self.thinking_page(),
+            Mode::Info(info_page) => self.info_page(*info_page),
             Mode::Unavailable(..) | Mode::Edit(_) => return None,
         })
     }
@@ -895,11 +935,13 @@ impl Modal {
                 | Mode::Appearance
                 | Mode::Agents(_)
                 | Mode::Context
-                | Mode::Thinking => {
+                | Mode::Thinking
+                | Mode::Info(_) => {
                     let ListPage {
                         title,
                         context,
                         options,
+                        note,
                     } = self.list_page().expect("a list mode has a page");
                     push_text(
                         &mut rows,
@@ -928,14 +970,20 @@ impl Modal {
                     } else {
                         hint(SELECT_HINT, muted)
                     };
-                    // Reserve space for the position, controls, bottom padding and any error.
+                    let mut note_rows = Vec::new();
+                    if let Some(note) = note {
+                        note_rows.push(Line::raw(""));
+                        push_text(&mut note_rows, note, " ", width, muted);
+                    }
+                    // Reserve space for the position, controls, bottom padding,
+                    // any note and any error.
                     let error_height = self.error.as_ref().map_or(0, |error| {
                         let mut lines = Vec::new();
                         push_text(&mut lines, error, " ", width, muted);
                         1 + lines.len()
                     });
                     let available = usize::from(height)
-                        .saturating_sub(rows.len() + 4 + error_height)
+                        .saturating_sub(rows.len() + 4 + note_rows.len() + error_height)
                         .max(1);
                     self.hit_rows = push_choices(
                         &mut rows,
@@ -946,6 +994,7 @@ impl Modal {
                         accent,
                         muted,
                     );
+                    rows.extend(note_rows);
                     rows.push(Line::raw(""));
                     rows.push(footer);
                 }
@@ -1181,13 +1230,16 @@ pub(super) fn test_modal() -> Modal {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::{Applied, ManagedOmlxDraft, SaveFuture};
+    use crate::settings::{
+        Applied, Backend, BackendMode, Configured, ManagedOmlxDraft, SaveFuture,
+    };
     use quip_types::{ContextBudget, ContextClamp, ContextPolicyView, PiThinkingLevel};
     use std::sync::Mutex;
 
     pub(super) struct Host {
         initial: Draft,
         max_instances: Option<u32>,
+        overview: Overview,
         session: Arc<HostSession>,
     }
 
@@ -1213,6 +1265,7 @@ mod tests {
                 max_instances: self.max_instances,
                 session: self.session.clone(),
                 preferences: Default::default(),
+                overview: self.overview.clone(),
             })
         }
     }
@@ -1255,6 +1308,7 @@ mod tests {
                 ..Draft::default()
             },
             max_instances: None,
+            overview: Overview::default(),
             session: Arc::new(HostSession {
                 saved: Mutex::new(Vec::new()),
                 fail,
@@ -1670,13 +1724,35 @@ mod tests {
     /// add left to them.
     #[test]
     fn the_main_page_lists_every_setting_in_order() {
-        let (_, modal) = fixture(false);
+        let (mut host, _) = fixture(false);
+        host.overview = Overview {
+            backend: Backend {
+                mode: BackendMode::ExternalQwen,
+                ..Backend::default()
+            },
+            mcp_servers: vec![
+                Configured {
+                    name: "files".into(),
+                    transport: Some("stdio"),
+                    enabled: true,
+                },
+                Configured {
+                    name: "search".into(),
+                    transport: Some("http"),
+                    enabled: false,
+                },
+            ],
+            extensions: Vec::new(),
+        };
+        let paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
+        let modal = Modal::open(&host, &paths, None).unwrap();
         assert_eq!(
             modal.main_options(),
             [
                 "External model: local-qwen4",
                 "Separate model instances: external backend",
                 "Unload after idle: external backend",
+                "Inference backend: External Qwen",
                 "Lightpanda: not configured",
                 "System prompt additions: 8 characters",
                 "[✔]  Skill discovery",
@@ -1688,6 +1764,8 @@ mod tests {
                 "[✔]  Resume goals after restart",
                 "Appearance",
                 "Agent permissions and coordination",
+                "MCP servers: 1 of 2 enabled",
+                "Extensions: 0 of 0 enabled",
                 "[ ]  Automatic Quip updates",
                 "Apply saved settings / reload resources",
                 "Close",
@@ -1880,6 +1958,114 @@ mod tests {
         assert!(host.session.saved.lock().unwrap().is_empty());
     }
 
+    #[test]
+    fn read_only_pages_show_the_backend_servers_and_extensions() {
+        let (mut host, _) = fixture(false);
+        host.overview = Overview {
+            backend: Backend {
+                mode: BackendMode::ExternalQwen,
+                model: Some("local-qwen4".into()),
+                endpoint: Some("http://127.0.0.1:8000/v1/chat/completions".into()),
+                context_tokens: Some(32_768),
+                output_tokens: Some(2_048),
+            },
+            mcp_servers: vec![
+                Configured {
+                    name: "files".into(),
+                    transport: Some("stdio"),
+                    enabled: true,
+                },
+                Configured {
+                    name: "search\u{1b}[2J".into(),
+                    transport: Some("http"),
+                    enabled: false,
+                },
+            ],
+            extensions: Vec::new(),
+        };
+        let paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
+        let mut modal = Modal::open(&host, &paths, Some(&small_window())).unwrap();
+        select_row(&mut modal, MainRow::Backend);
+        assert_eq!(
+            screen(&mut modal, 100, 40)[1..12],
+            [
+                " Inference backend",
+                " Mode: External Qwen",
+                " Model: local-qwen4",
+                " Endpoint: http://127.0.0.1:8000/v1/chat/completions",
+                " Configured context: 32,768 tokens, output 2,048 tokens",
+                " Effective ceiling: 32,768 tokens",
+                " System prompt and tools: 9,000 tokens (counted)",
+                " Change the backend with quip setup.",
+                "",
+                " ▸ Back to settings",
+                "",
+            ]
+        );
+        // The chat's model state says why the ceiling has its value.
+        let mut state = crate::app::tests::model_state(&crate::app::tests::attached());
+        state.context_limit = 32_768;
+        modal.live.ceiling = None;
+        modal.follow_ceiling(Some(&state));
+        assert!(
+            modal.info_page(info::Page::Backend).context.contains(
+                &"Effective ceiling: 32,768 tokens (configured backend limit)".to_owned()
+            )
+        );
+        assert_eq!(modal.key(key(KeyCode::Enter)), Effect::Stay);
+        assert!(matches!(modal.mode, Mode::Main));
+        assert_eq!(modal.selected, MainRow::Backend.index());
+
+        select_row(&mut modal, MainRow::McpServers);
+        let text = screen(&mut modal, 100, 40);
+        assert_eq!(text[1], " MCP servers");
+        assert_eq!(text[3], " ▸ files (stdio) enabled");
+        // Names are the user's text: terminal controls are dropped.
+        assert_eq!(text[5], "   search (http) disabled");
+        assert_eq!(text[7], "   Back to settings");
+        assert_eq!(
+            text[9],
+            " Change servers in [mcp.servers] (quip settings edit)."
+        );
+        // Enter on any row returns, since nothing here changes.
+        assert_eq!(modal.key(key(KeyCode::Enter)), Effect::Stay);
+        assert_eq!(modal.selected, MainRow::McpServers.index());
+
+        select_row(&mut modal, MainRow::Extensions);
+        let text = screen(&mut modal, 100, 40);
+        assert_eq!(
+            text[1..6],
+            [
+                " Extensions",
+                " No extensions are configured.",
+                "",
+                " ▸ Back to settings",
+                "",
+            ]
+        );
+        assert_eq!(
+            text[6],
+            " Change extensions in [extensions] (quip settings edit)."
+        );
+        modal.key(key(KeyCode::Esc));
+        assert_eq!(modal.selected, MainRow::Extensions.index());
+        assert!(modal.draft == host.initial);
+    }
+
+    #[test]
+    fn a_journal_only_backend_says_it_runs_no_model() {
+        let (_, mut modal) = fixture(false);
+        select_row(&mut modal, MainRow::Backend);
+        assert_eq!(
+            modal.info_page(info::Page::Backend).context,
+            [
+                "Mode: Journal only",
+                "This daemon records chats without running a model.",
+                "Change the backend with quip setup.",
+            ]
+        );
+    }
+
     struct Answering(Option<DisplayProfile>);
 
     impl Source for Answering {
@@ -1903,7 +2089,7 @@ mod tests {
         for answer in [Some(small_window()), None] {
             let source = Answering(answer.clone());
             let mut modal = Modal::open(&source, &paths, Some(&stale)).unwrap();
-            modal.follow_daemon(source.display_profile(&paths));
+            modal.follow_daemon(None, source.display_profile(&paths));
             assert!(modal.refreshing());
             let changed = tokio::time::timeout(std::time::Duration::from_secs(1), async {
                 loop {
