@@ -49,7 +49,7 @@ struct Arguments {
     #[arg(long, global = true)]
     config_dir: Option<PathBuf>,
     /// Choose how chat uses the terminal screen. Without it, chat uses the
-    /// saved [ui] tui_mode setting, which defaults to fullscreen.
+    /// saved ui.tui_mode setting, which defaults to fullscreen.
     #[arg(long, global = true, value_enum)]
     tui_mode: Option<TuiMode>,
     /// Initial prompt and any @file attachments. Quote paths or prompts containing spaces.
