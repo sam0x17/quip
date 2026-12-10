@@ -63,6 +63,31 @@ pub const CODEX_MANAGED_MAY_APPLY: Guidance = Guidance {
     text: "managed Codex configuration may apply",
 };
 
+/// macOS managed preferences or the managed-settings drop-in folder exist.
+/// Quip reads neither.
+pub const CLAUDE_MANAGED_MAY_APPLY: Guidance = Guidance {
+    code: "claude.managed_may_apply",
+    text: "<source> may hold managed Claude Code settings, which Quip can't read",
+};
+
+/// `forceLoginMethod` in a settings layer.
+pub const CLAUDE_FORCE_LOGIN_METHOD: Guidance = Guidance {
+    code: "claude.force_login_method",
+    text: "<layer> sets forceLoginMethod = <value>, which limits how Claude Code signs in; Quip uses only the credentials it can read",
+};
+
+/// `allowedProviders` in a settings layer.
+pub const CLAUDE_ALLOWED_PROVIDERS: Guidance = Guidance {
+    code: "claude.allowed_providers",
+    text: "<layer> sets allowedProviders = <list>, which Quip doesn't apply yet",
+};
+
+/// `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST` is set.
+pub const CLAUDE_MANAGED_BY_HOST: Guidance = Guidance {
+    code: "claude.managed_by_host",
+    text: "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST is set, so provider, credential and model-name settings from Claude settings files are ignored, as Claude Code ignores them",
+};
+
 /// A configuration layer could not be parsed and was skipped, as the CLIs
 /// skip it.
 pub const CONFIG_LAYER_IGNORED: Guidance = Guidance {

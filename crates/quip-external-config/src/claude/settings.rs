@@ -1,13 +1,20 @@
 //! Claude Code settings layers, read through an allowlist.
 //!
 //! Only the keys below are deserialized. Every other key, including every
-//! credential-bearing `env` entry, `apiKeyHelper` and unknown keys, is
-//! skipped with `serde::de::IgnoredAny`, so its value is never copied out of
-//! the input buffer.
+//! credential-bearing `env` entry and unknown keys, is skipped with
+//! `serde::de::IgnoredAny`, so its value is never copied out of the input
+//! buffer. `apiKeyHelper` is checked for presence and type only.
+//!
+//! A layer is applied or dropped as Claude Code 2.1.340 does
+//! (`fixtures/claude-2.1.340/settings-layers.json`): a syntax error, a top
+//! level that is not an object, or a wrong type on `model`,
+//! `availableModels`, `apiKeyHelper` or `env` drops the whole file. Other
+//! keys are lenient: Quip drops a wrong-typed value and reports it. When a
+//! key appears twice, the last one wins, as in JavaScript.
 
 use crate::{
-    ConfigError, ConfigErrorKind, EnvView, Fs, Notice, PathLabel, Platform, ReadError, guidance,
-    home_dir,
+    ConfigError, ConfigErrorKind, EnvView, FileKind, Fs, Notice, PathLabel, Platform, ReadError,
+    guidance, home_dir,
 };
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
 use std::{
@@ -16,18 +23,34 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// The `env` names the non-credential views read.
-pub const ENV_ALLOWLIST: [&str; 10] = [
+/// The `env` names the non-credential views read: model names, the window,
+/// output, effort and caching knobs, and the provider switches.
+pub const ENV_ALLOWLIST: &[&str] = &[
     "ANTHROPIC_MODEL",
     "ANTHROPIC_DEFAULT_MODEL",
     "ANTHROPIC_DEFAULT_OPUS_MODEL",
     "ANTHROPIC_DEFAULT_SONNET_MODEL",
     "ANTHROPIC_DEFAULT_HAIKU_MODEL",
     "ANTHROPIC_DEFAULT_FABLE_MODEL",
+    "ANTHROPIC_CUSTOM_MODEL_OPTION",
     "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
     "CLAUDE_CODE_DISABLE_1M_CONTEXT",
     "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
+    "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+    "CLAUDE_CODE_EFFORT_LEVEL",
+    "CLAUDE_CODE_PROMPT_CACHE_TTL",
+    "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
     "DISABLE_AUTO_COMPACT",
+    "DISABLE_PROMPT_CACHING",
+    "DISABLE_PROMPT_CACHING_OPUS",
+    "DISABLE_PROMPT_CACHING_SONNET",
+    "DISABLE_PROMPT_CACHING_HAIKU",
+    "DISABLE_PROMPT_CACHING_FABLE",
+    "DISABLE_PROMPT_CACHING_MYTHOS",
 ];
 
 /// Settings files larger than this are reported and skipped.
@@ -35,6 +58,11 @@ pub const MAX_SETTINGS_BYTES: u64 = 4 * 1024 * 1024;
 
 const MANAGED_MACOS: &str = "/Library/Application Support/ClaudeCode/managed-settings.json";
 const MANAGED_LINUX: &str = "/etc/claude-code/managed-settings.json";
+const MANAGED_DROP_INS_MACOS: &str = "/Library/Application Support/ClaudeCode/managed-settings.d";
+const MANAGED_DROP_INS_LINUX: &str = "/etc/claude-code/managed-settings.d";
+/// The macOS managed-preferences domain, device-level and per user.
+const MANAGED_PREFERENCES_DIR: &str = "/Library/Managed Preferences";
+const MANAGED_PREFERENCES_FILE: &str = "com.anthropic.claudecode.plist";
 
 /// The allowlisted contents of one settings file.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -45,6 +73,45 @@ pub struct ClaudeSettingsView {
     pub model: Option<String>,
     pub auto_compact_window: Option<u64>,
     pub available_models: Option<Vec<String>>,
+    /// Whether the file sets `apiKeyHelper`. The command is never read.
+    pub api_key_helper: bool,
+    pub force_login_method: Option<LoginMethod>,
+    /// `allowedProviders`, as labels (see [`plain_label`]).
+    pub allowed_providers: Option<Vec<String>>,
+}
+
+/// `forceLoginMethod`: Claude Code accepts `claudeai` and `console`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoginMethod {
+    ClaudeAi,
+    Console,
+    /// Any other string, which Claude Code ignores.
+    Other,
+}
+
+impl LoginMethod {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ClaudeAi => "claudeai",
+            Self::Console => "console",
+            Self::Other => "<other>",
+        }
+    }
+}
+
+/// A value shown as is only when it is a plain identifier
+/// (`^[A-Za-z0-9._-]{1,64}$`); anything else shows as `<other>`.
+pub fn plain_label(value: &str) -> String {
+    let plain = (1..=64).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
+    if plain {
+        value.to_owned()
+    } else {
+        "<other>".to_owned()
+    }
 }
 
 /// A parsed file and the allowlisted keys whose values had the wrong type.
@@ -54,15 +121,30 @@ pub struct ParsedSettings {
     pub problems: Vec<ConfigError>,
 }
 
-/// Parses one settings file. A syntax error rejects the whole file; a wrong
-/// type on an allowlisted key drops that key and is reported.
+/// Parses one settings file. A syntax error, a top level that is not an
+/// object, or a wrong type on `model`, `availableModels`, `apiKeyHelper` or
+/// `env` rejects the whole file, as Claude Code does. A wrong type on another
+/// allowlisted key, or on an allowlisted `env` entry, drops that value and is
+/// reported.
 pub fn parse(bytes: &[u8], file: &PathLabel) -> Result<ParsedSettings, ConfigError> {
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
     let mut wrong = Vec::new();
-    let view = RootSeed { wrong: &mut wrong }
-        .deserialize(&mut deserializer)
-        .and_then(|view| deserializer.end().map(|()| view))
-        .map_err(|error| ConfigError::from_json(file.clone(), &error))?;
+    let mut rejected = Vec::new();
+    let view = RootSeed {
+        wrong: &mut wrong,
+        rejected: &mut rejected,
+    }
+    .deserialize(&mut deserializer)
+    .and_then(|view| deserializer.end().map(|()| view))
+    .map_err(|error| ConfigError::from_json(file.clone(), &error))?;
+    if let Some(key) = rejected.first() {
+        return Err(ConfigError::new(
+            file.clone(),
+            ConfigErrorKind::WrongType {
+                key_path: (*key).to_owned(),
+            },
+        ));
+    }
     let problems = wrong
         .into_iter()
         .map(|key_path| ConfigError::new(file.clone(), ConfigErrorKind::WrongType { key_path }))
@@ -102,6 +184,9 @@ pub struct ClaudeSettings {
     pub managed: Option<ClaudeLayer>,
     /// Unreadable or invalid files (skipped) and wrong-typed keys (dropped).
     pub errors: Vec<ConfigError>,
+    /// Layers whose file exists but is not applied, because it is unreadable,
+    /// too large or invalid. Their errors are in `errors`.
+    pub skipped: Vec<ClaudeLayerKind>,
 }
 
 impl ClaudeSettings {
@@ -115,7 +200,7 @@ impl ClaudeSettings {
             &user,
             ClaudeLayerKind::User,
             home.as_deref(),
-            &mut settings.errors,
+            &mut settings,
         );
         let managed = PathBuf::from(managed_settings_path(platform));
         settings.managed = load_layer(
@@ -123,7 +208,7 @@ impl ClaudeSettings {
             &managed,
             ClaudeLayerKind::Managed,
             home.as_deref(),
-            &mut settings.errors,
+            &mut settings,
         );
         settings
     }
@@ -151,6 +236,56 @@ impl ClaudeSettings {
             })
             .last()
     }
+
+    /// The highest layer that sets `apiKeyHelper`. Claude Code ignores it
+    /// while `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST` is set; pass that flag.
+    pub fn api_key_helper(&self, managed_by_host: bool) -> Option<ClaudeLayerKind> {
+        if managed_by_host {
+            return None;
+        }
+        self.layers()
+            .filter(|layer| layer.view.api_key_helper)
+            .map(|layer| layer.kind)
+            .last()
+    }
+
+    /// The highest layer's `availableModels`.
+    pub fn available_models(&self) -> Option<(&[String], ClaudeLayerKind)> {
+        self.layers()
+            .filter_map(|layer| {
+                layer
+                    .view
+                    .available_models
+                    .as_deref()
+                    .map(|models| (models, layer.kind))
+            })
+            .last()
+    }
+
+    /// The highest layer's `forceLoginMethod`.
+    pub fn force_login_method(&self) -> Option<(LoginMethod, ClaudeLayerKind)> {
+        self.layers()
+            .filter_map(|layer| {
+                layer
+                    .view
+                    .force_login_method
+                    .map(|method| (method, layer.kind))
+            })
+            .last()
+    }
+
+    /// The highest layer's `allowedProviders`.
+    pub fn allowed_providers(&self) -> Option<(&[String], ClaudeLayerKind)> {
+        self.layers()
+            .filter_map(|layer| {
+                layer
+                    .view
+                    .allowed_providers
+                    .as_deref()
+                    .map(|providers| (providers, layer.kind))
+            })
+            .last()
+    }
 }
 
 /// Claude Code's managed settings file for `platform`.
@@ -161,25 +296,34 @@ pub fn managed_settings_path(platform: Platform) -> &'static str {
     }
 }
 
+/// The macOS managed-settings drop-in folder for `platform`.
+pub fn managed_drop_ins_path(platform: Platform) -> &'static str {
+    match platform {
+        Platform::MacOs => MANAGED_DROP_INS_MACOS,
+        Platform::Linux => MANAGED_DROP_INS_LINUX,
+    }
+}
+
 fn load_layer(
     fs: &dyn Fs,
     path: &Path,
     kind: ClaudeLayerKind,
     home: Option<&Path>,
-    errors: &mut Vec<ConfigError>,
+    settings: &mut ClaudeSettings,
 ) -> Option<ClaudeLayer> {
     let file = PathLabel::new(path, home);
     let bytes = match fs.read(path, MAX_SETTINGS_BYTES) {
         Ok(bytes) => bytes,
         Err(ReadError::NotFound) => return None,
         Err(error) => {
-            errors.push(read_error(file, error));
+            settings.errors.push(read_error(file, error));
+            settings.skipped.push(kind);
             return None;
         }
     };
     match parse(&bytes, &file) {
         Ok(parsed) => {
-            errors.extend(parsed.problems);
+            settings.errors.extend(parsed.problems);
             Some(ClaudeLayer {
                 kind,
                 file,
@@ -187,10 +331,71 @@ fn load_layer(
             })
         }
         Err(error) => {
-            errors.push(error);
+            settings.errors.push(error);
+            settings.skipped.push(kind);
             None
         }
     }
+}
+
+/// Notices for Claude Code configuration Quip sees but does not apply:
+/// macOS managed preferences and the managed-settings drop-in folder (both
+/// unread), `forceLoginMethod`, `allowedProviders`, and
+/// `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST`. The texts hold labels only.
+pub fn hints(
+    fs: &dyn Fs,
+    settings: &ClaudeSettings,
+    platform: Platform,
+    snapshot: &EnvView,
+) -> Vec<Notice> {
+    let mut notices = Vec::new();
+    let mut may_apply = |path: PathBuf, expected: FileKind| {
+        if fs.kind(&path).is_ok_and(|kind| kind == expected) {
+            notices.push(Notice {
+                code: guidance::CLAUDE_MANAGED_MAY_APPLY.code,
+                text: guidance::CLAUDE_MANAGED_MAY_APPLY
+                    .render(&[("source", crate::label(&path, snapshot).as_str())]),
+            });
+        }
+    };
+    if platform == Platform::MacOs {
+        let dir = Path::new(MANAGED_PREFERENCES_DIR);
+        may_apply(dir.join(MANAGED_PREFERENCES_FILE), FileKind::File);
+        if let Some(user) = snapshot
+            .get("USER")
+            .filter(|user| !user.is_empty() && plain_label(user) == *user)
+        {
+            may_apply(
+                dir.join(user).join(MANAGED_PREFERENCES_FILE),
+                FileKind::File,
+            );
+        }
+    }
+    may_apply(
+        PathBuf::from(managed_drop_ins_path(platform)),
+        FileKind::Directory,
+    );
+    if let Some((method, layer)) = settings.force_login_method() {
+        notices.push(Notice {
+            code: guidance::CLAUDE_FORCE_LOGIN_METHOD.code,
+            text: guidance::CLAUDE_FORCE_LOGIN_METHOD
+                .render(&[("layer", layer.label()), ("value", method.label())]),
+        });
+    }
+    if let Some((providers, layer)) = settings.allowed_providers() {
+        notices.push(Notice {
+            code: guidance::CLAUDE_ALLOWED_PROVIDERS.code,
+            text: guidance::CLAUDE_ALLOWED_PROVIDERS
+                .render(&[("layer", layer.label()), ("list", &providers.join(", "))]),
+        });
+    }
+    if super::env::managed_by_host(snapshot) {
+        notices.push(Notice {
+            code: guidance::CLAUDE_MANAGED_BY_HOST.code,
+            text: guidance::CLAUDE_MANAGED_BY_HOST.text.to_owned(),
+        });
+    }
+    notices
 }
 
 pub(crate) fn read_error(file: PathLabel, error: ReadError) -> ConfigError {
@@ -204,8 +409,8 @@ pub(crate) fn read_error(file: PathLabel, error: ReadError) -> ConfigError {
 }
 
 /// The notice for project settings files in `cwd` that hold keys Quip would
-/// otherwise read (`env`, `model` or `autoCompactWindow`). Only the presence
-/// of those top-level keys is checked; no value is read.
+/// otherwise read (`env`, `model`, `autoCompactWindow` or `apiKeyHelper`).
+/// Only the presence of those top-level keys is checked; no value is read.
 pub fn project_notice(fs: &dyn Fs, cwd: &Path, env: &EnvView) -> Option<Notice> {
     let dir = cwd.join(".claude");
     let relevant = ["settings.json", "settings.local.json"].iter().any(|name| {
@@ -232,7 +437,10 @@ fn has_relevant_keys(bytes: &[u8]) -> bool {
             while let Some(key) = map.next_key_seed(RootKeySeed)? {
                 found |= matches!(
                     key,
-                    RootKey::Env | RootKey::Model | RootKey::AutoCompactWindow
+                    RootKey::Env
+                        | RootKey::Model
+                        | RootKey::AutoCompactWindow
+                        | RootKey::ApiKeyHelper
                 );
                 map.next_value::<IgnoredAny>()?;
             }
@@ -243,13 +451,31 @@ fn has_relevant_keys(bytes: &[u8]) -> bool {
     deserializer.deserialize_map(Presence).unwrap_or(false)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum RootKey {
     Env,
     Model,
     AutoCompactWindow,
     AvailableModels,
+    ApiKeyHelper,
+    ForceLoginMethod,
+    AllowedProviders,
     Other,
+}
+
+impl RootKey {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Env => "env",
+            Self::Model => "model",
+            Self::AutoCompactWindow => "autoCompactWindow",
+            Self::AvailableModels => "availableModels",
+            Self::ApiKeyHelper => "apiKeyHelper",
+            Self::ForceLoginMethod => "forceLoginMethod",
+            Self::AllowedProviders => "allowedProviders",
+            Self::Other => "",
+        }
+    }
 }
 
 struct RootKeySeed;
@@ -262,6 +488,9 @@ impl<'de> DeserializeSeed<'de> for RootKeySeed {
             "model" => RootKey::Model,
             "autoCompactWindow" => RootKey::AutoCompactWindow,
             "availableModels" => RootKey::AvailableModels,
+            "apiKeyHelper" => RootKey::ApiKeyHelper,
+            "forceLoginMethod" => RootKey::ForceLoginMethod,
+            "allowedProviders" => RootKey::AllowedProviders,
             _ => RootKey::Other,
         }))
     }
@@ -285,6 +514,9 @@ where
 
 struct RootSeed<'a> {
     wrong: &'a mut Vec<String>,
+    /// Keys whose wrong type rejects the whole file. A later occurrence of
+    /// the same key replaces the earlier one, so it clears the entry.
+    rejected: &'a mut Vec<&'static str>,
 }
 
 impl<'de> DeserializeSeed<'de> for RootSeed<'_> {
@@ -304,31 +536,30 @@ impl<'de> Visitor<'de> for RootSeed<'_> {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let mut view = ClaudeSettingsView::default();
         while let Some(key) = map.next_key_seed(RootKeySeed)? {
-            match key {
-                RootKey::Env => map.next_value_seed(EnvSeed {
-                    env: &mut view.env,
-                    wrong: self.wrong,
-                })?,
-                RootKey::Model => {
-                    view.model = match map.next_value::<serde_json::Value>()? {
-                        serde_json::Value::String(model) => Some(model),
-                        _ => {
-                            self.wrong.push("model".into());
-                            None
-                        }
-                    }
+            if key == RootKey::Other {
+                map.next_value::<IgnoredAny>()?;
+                continue;
+            }
+            let name = key.name();
+            self.rejected.retain(|rejected| *rejected != name);
+            self.wrong.retain(|wrong| wrong != name);
+            let valid = match key {
+                RootKey::Env => {
+                    // The last `env` object wins, as in JavaScript.
+                    view.env.clear();
+                    self.wrong.retain(|wrong| !wrong.starts_with("env."));
+                    map.next_value_seed(EnvSeed {
+                        env: &mut view.env,
+                        wrong: self.wrong,
+                    })?
                 }
-                RootKey::AutoCompactWindow => {
-                    view.auto_compact_window = match map.next_value::<serde_json::Value>()? {
-                        serde_json::Value::Number(number) if number.as_u64().is_some() => {
-                            number.as_u64()
-                        }
-                        _ => {
-                            self.wrong.push("autoCompactWindow".into());
-                            None
-                        }
+                RootKey::Model => match map.next_value::<serde_json::Value>()? {
+                    serde_json::Value::String(model) => {
+                        view.model = Some(model);
+                        true
                     }
-                }
+                    _ => false,
+                },
                 RootKey::AvailableModels => {
                     view.available_models = match map.next_value::<serde_json::Value>()? {
                         serde_json::Value::Array(items) => items
@@ -340,16 +571,99 @@ impl<'de> Visitor<'de> for RootSeed<'_> {
                             .collect::<Option<Vec<_>>>(),
                         _ => None,
                     };
-                    if view.available_models.is_none() {
-                        self.wrong.push("availableModels".into());
+                    view.available_models.is_some()
+                }
+                RootKey::ApiKeyHelper => {
+                    view.api_key_helper = map.next_value_seed(StringPresence)?;
+                    view.api_key_helper
+                }
+                RootKey::AutoCompactWindow => {
+                    view.auto_compact_window = match map.next_value::<serde_json::Value>()? {
+                        serde_json::Value::Number(number) => number.as_u64(),
+                        _ => None,
+                    };
+                    if view.auto_compact_window.is_none() {
+                        self.wrong.push(name.into());
                     }
+                    true
                 }
-                RootKey::Other => {
-                    map.next_value::<IgnoredAny>()?;
+                RootKey::ForceLoginMethod => {
+                    view.force_login_method = match map.next_value::<serde_json::Value>()? {
+                        serde_json::Value::String(method) => Some(match method.as_str() {
+                            "claudeai" => LoginMethod::ClaudeAi,
+                            "console" => LoginMethod::Console,
+                            _ => LoginMethod::Other,
+                        }),
+                        _ => None,
+                    };
+                    if view.force_login_method.is_none() {
+                        self.wrong.push(name.into());
+                    }
+                    true
                 }
+                RootKey::AllowedProviders => {
+                    view.allowed_providers = match map.next_value::<serde_json::Value>()? {
+                        serde_json::Value::Array(items) => items
+                            .iter()
+                            .map(|item| item.as_str().map(plain_label))
+                            .collect::<Option<Vec<_>>>(),
+                        _ => None,
+                    };
+                    if view.allowed_providers.is_none() {
+                        self.wrong.push(name.into());
+                    }
+                    true
+                }
+                RootKey::Other => true,
+            };
+            if !valid {
+                self.rejected.push(name);
             }
         }
         Ok(view)
+    }
+}
+
+/// Whether a value is a string, without keeping it.
+struct StringPresence;
+
+impl<'de> DeserializeSeed<'de> for StringPresence {
+    type Value = bool;
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for StringPresence {
+    type Value = bool;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a string")
+    }
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<bool, E> {
+        Ok(true)
+    }
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<bool, E> {
+        Ok(false)
+    }
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<bool, E> {
+        Ok(false)
+    }
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<bool, E> {
+        Ok(false)
+    }
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<bool, E> {
+        Ok(false)
+    }
+    fn visit_unit<E: de::Error>(self) -> Result<bool, E> {
+        Ok(false)
+    }
+    fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(false)
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(false)
     }
 }
 
@@ -359,25 +673,31 @@ struct EnvSeed<'a> {
 }
 
 impl<'de> DeserializeSeed<'de> for EnvSeed<'_> {
-    type Value = ();
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+    /// Whether the value was an object.
+    type Value = bool;
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
         deserializer.deserialize_any(self)
     }
 }
 
 impl<'de> Visitor<'de> for EnvSeed<'_> {
-    type Value = ();
+    type Value = bool;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("an env object")
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
         while let Some(name) = map.next_key_seed(EnvKeySeed)? {
             let Some(name) = name else {
                 map.next_value::<IgnoredAny>()?;
                 continue;
             };
+            let path = format!("env.{name}");
+            self.wrong.retain(|wrong| *wrong != path);
+            // Claude Code converts numbers and booleans to strings. It also
+            // converts null and objects ("null", "[object Object]"), which no
+            // allowlisted variable can use, so Quip drops and reports those.
             match map.next_value::<serde_json::Value>()? {
                 serde_json::Value::String(value) => {
                     self.env.insert(name, value);
@@ -388,41 +708,37 @@ impl<'de> Visitor<'de> for EnvSeed<'_> {
                 serde_json::Value::Bool(flag) => {
                     self.env.insert(name, flag.to_string());
                 }
-                _ => self.wrong.push(format!("env.{name}")),
+                _ => {
+                    self.env.remove(name);
+                    self.wrong.push(path);
+                }
             }
         }
-        Ok(())
+        Ok(true)
     }
 
-    // Any other shape is the wrong type. The value is discarded unread.
-    fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
-        self.wrong.push("env".into());
-        Ok(())
+    // Any other shape rejects the file. The value is discarded unread.
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<bool, E> {
+        Ok(false)
     }
-    fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
-        self.wrong.push("env".into());
-        Ok(())
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<bool, E> {
+        Ok(false)
     }
-    fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
-        self.wrong.push("env".into());
-        Ok(())
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<bool, E> {
+        Ok(false)
     }
-    fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
-        self.wrong.push("env".into());
-        Ok(())
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<bool, E> {
+        Ok(false)
     }
-    fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
-        self.wrong.push("env".into());
-        Ok(())
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<bool, E> {
+        Ok(false)
     }
-    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
-        self.wrong.push("env".into());
-        Ok(())
+    fn visit_unit<E: de::Error>(self) -> Result<bool, E> {
+        Ok(false)
     }
-    fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+    fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
         while seq.next_element::<IgnoredAny>()?.is_some() {}
-        self.wrong.push("env".into());
-        Ok(())
+        Ok(false)
     }
 }
 

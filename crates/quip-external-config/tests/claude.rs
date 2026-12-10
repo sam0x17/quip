@@ -8,7 +8,7 @@ use quip_external_config::{
     claude::{
         self,
         env::{EnvSource, effective},
-        models::{ModelSource, resolve_model},
+        models::{ModelSource, TESTED_CLAUDE_VERSION, resolve_model},
         settings::{self, ClaudeLayerKind, ClaudeSettings},
         windows::{WindowSource, working_window},
     },
@@ -100,23 +100,240 @@ fn broken_layers_are_reported_and_skipped() {
     let tree = Tree::new();
     tree.file(USER, "{\"model\": \"x\",\n  \"env\": {\n").file(
         MANAGED,
-        r#"{"model": 7, "autoCompactWindow": "big", "env": {"ANTHROPIC_MODEL": ["a"]}}"#,
+        r#"{"model": 7, "autoCompactWindow": 300000, "env": {"ANTHROPIC_MODEL": "m"}}"#,
     );
-    let (_, settings) = load(&tree, &[]);
+    let (view, settings) = load(&tree, &[]);
+    // A syntax error and a wrong-typed `model` both drop the whole file.
     assert!(settings.user.is_none());
-    let managed = settings.managed.as_ref().unwrap();
-    assert_eq!(managed.view.model, None);
-    let kinds: Vec<_> = settings.errors.iter().map(|error| &error.kind).collect();
-    assert!(matches!(kinds[0], ConfigErrorKind::UnexpectedEof));
+    assert!(settings.managed.is_none());
+    assert_eq!(
+        settings.skipped,
+        [ClaudeLayerKind::User, ClaudeLayerKind::Managed]
+    );
+    assert!(matches!(
+        settings.errors[0].kind,
+        ConfigErrorKind::UnexpectedEof
+    ));
     assert_eq!(settings.errors[0].file.as_str(), "~/.claude/settings.json");
-    let wrong: Vec<_> = settings.errors[1..]
+    assert_eq!(wrong_types(&settings.errors[1..]), ["model"]);
+    assert_eq!(effective(&view, &settings).get("ANTHROPIC_MODEL"), None);
+    assert_eq!(settings.auto_compact_window(), None);
+
+    // Lenient keys and env entries are dropped one by one; the layer stays.
+    let tree = Tree::new();
+    tree.file(
+        MANAGED,
+        r#"{"model": "m", "autoCompactWindow": "big", "forceLoginMethod": 5, "allowedProviders": "x", "env": {"ANTHROPIC_MODEL": ["a"], "CLAUDE_CODE_EFFORT_LEVEL": null, "CLAUDE_CODE_MAX_OUTPUT_TOKENS": 4096, "CLAUDE_CODE_DISABLE_1M_CONTEXT": true}}"#,
+    );
+    let (view, settings) = load(&tree, &[]);
+    let managed = settings.managed.as_ref().unwrap();
+    assert_eq!(managed.view.model.as_deref(), Some("m"));
+    assert!(settings.skipped.is_empty());
+    assert_eq!(
+        wrong_types(&settings.errors),
+        [
+            "autoCompactWindow",
+            "forceLoginMethod",
+            "allowedProviders",
+            "env.ANTHROPIC_MODEL",
+            "env.CLAUDE_CODE_EFFORT_LEVEL"
+        ]
+    );
+    let merged = effective(&view, &settings);
+    assert_eq!(merged.value("CLAUDE_CODE_MAX_OUTPUT_TOKENS"), Some("4096"));
+    assert!(merged.is_truthy("CLAUDE_CODE_DISABLE_1M_CONTEXT"));
+}
+
+fn wrong_types(errors: &[quip_external_config::ConfigError]) -> Vec<&str> {
+    errors
         .iter()
         .map(|error| match &error.kind {
             ConfigErrorKind::WrongType { key_path } => key_path.as_str(),
             other => panic!("{other:?}"),
         })
+        .collect()
+}
+
+/// Each case in the fixture is a user settings file and whether Claude Code
+/// 2.1.340 applied it; Quip applies exactly the same files.
+#[test]
+fn layers_are_applied_or_dropped_as_claude_code_does() {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../fixtures/claude-2.1.340/settings-layers.json"
+    ))
+    .unwrap();
+    assert_eq!(fixture["claude_code"], TESTED_CLAUDE_VERSION);
+    let cases = fixture["cases"].as_array().unwrap();
+    assert!(cases.len() >= 20);
+    let file = quip_external_config::PathLabel::new(path(USER), None);
+    for case in cases {
+        let name = case["name"].as_str().unwrap();
+        let text = case["settings"].as_str().unwrap();
+        let applied = case["applied"].as_bool().unwrap();
+        assert_eq!(
+            settings::parse(text.as_bytes(), &file).is_ok(),
+            applied,
+            "{name}"
+        );
+    }
+    // A repeated key keeps its last value, as JSON.parse does.
+    let parsed = settings::parse(
+        br#"{"env":{"ANTHROPIC_MODEL":"a"},"model":7,"env":{"CLAUDE_CODE_EFFORT_LEVEL":"low"},"model":"m","autoCompactWindow":"x","autoCompactWindow":5}"#,
+        &file,
+    )
+    .unwrap();
+    assert_eq!(
+        parsed.view.env.into_iter().collect::<Vec<_>>(),
+        [("CLAUDE_CODE_EFFORT_LEVEL", "low".to_owned())]
+    );
+    assert_eq!(parsed.view.model.as_deref(), Some("m"));
+    assert_eq!(parsed.view.auto_compact_window, Some(5));
+    assert!(parsed.problems.is_empty(), "{:?}", parsed.problems);
+    let parsed = settings::parse(br#"{"model":"m","model":null}"#, &file);
+    assert!(parsed.is_err());
+}
+
+#[test]
+fn login_hints_and_helpers_are_read_as_labels_only() {
+    let tree = Tree::new();
+    tree.file(
+        USER,
+        r#"{"apiKeyHelper":"/opt/get-key --secret QUIP_LABEL_TEST","forceLoginMethod":"console","allowedProviders":["firstParty","custom endpoint!"]}"#,
+    )
+    .file(MANAGED, r#"{"forceLoginMethod":"claudeai"}"#);
+    let (view, settings) = load(&tree, &[]);
+    assert_eq!(settings.api_key_helper(false), Some(ClaudeLayerKind::User));
+    assert_eq!(settings.api_key_helper(true), None);
+    assert_eq!(
+        settings.force_login_method(),
+        Some((settings::LoginMethod::ClaudeAi, ClaudeLayerKind::Managed))
+    );
+    let (providers, layer) = settings.allowed_providers().unwrap();
+    assert_eq!(
+        (providers, layer),
+        (
+            &["firstParty".to_owned(), "<other>".to_owned()][..],
+            ClaudeLayerKind::User
+        )
+    );
+    assert!(!format!("{settings:?}").contains("QUIP_LABEL_TEST"));
+    let notices = settings::hints(&tree.fs(), &settings, Platform::Linux, &view);
+    let texts: Vec<_> = notices.iter().map(|notice| notice.text.as_str()).collect();
+    assert_eq!(
+        texts,
+        [
+            "managed settings sets forceLoginMethod = claudeai, which limits how Claude Code signs in; Quip uses only the credentials it can read",
+            "user settings sets allowedProviders = firstParty, <other>, which Quip doesn't apply yet"
+        ]
+    );
+}
+
+#[test]
+fn unread_managed_sources_get_a_notice() {
+    let tree = Tree::new();
+    tree.file(
+        "/Library/Managed Preferences/com.anthropic.claudecode.plist",
+        "",
+    )
+    .file(
+        "/Library/Managed Preferences/u/com.anthropic.claudecode.plist",
+        "",
+    )
+    .dir("/Library/Application Support/ClaudeCode/managed-settings.d")
+    .dir("/etc/claude-code/managed-settings.d");
+    let view = env(&[("HOME", "/home/u"), ("USER", "u")]);
+    let settings = ClaudeSettings::default();
+    let notices = settings::hints(&tree.fs(), &settings, Platform::MacOs, &view);
+    let texts: Vec<_> = notices.iter().map(|notice| notice.text.as_str()).collect();
+    assert_eq!(
+        texts,
+        [
+            "/Library/Managed Preferences/com.anthropic.claudecode.plist may hold managed Claude Code settings, which Quip can't read",
+            "/Library/Managed Preferences/u/com.anthropic.claudecode.plist may hold managed Claude Code settings, which Quip can't read",
+            "/Library/Application Support/ClaudeCode/managed-settings.d may hold managed Claude Code settings, which Quip can't read"
+        ]
+    );
+    assert!(
+        notices
+            .iter()
+            .all(|notice| notice.code == "claude.managed_may_apply")
+    );
+    let linux = settings::hints(&tree.fs(), &settings, Platform::Linux, &view);
+    assert_eq!(linux.len(), 1);
+    assert!(
+        linux[0]
+            .text
+            .starts_with("/etc/claude-code/managed-settings.d")
+    );
+    // A user name that is not a plain label is not used in a path.
+    let odd = env(&[("HOME", "/home/u"), ("USER", "../u")]);
+    assert_eq!(
+        settings::hints(&tree.fs(), &settings, Platform::MacOs, &odd).len(),
+        2
+    );
+}
+
+/// `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST` in the shell bars settings files
+/// from the provider, credential and model-name variables and
+/// `apiKeyHelper`, but not from `model` or the window knobs. Set only in
+/// settings, it does nothing (fixtures/claude-2.1.340/managed-by-host.json).
+#[test]
+fn managed_by_host_keeps_settings_from_choosing_the_provider() {
+    let tree = Tree::new();
+    tree.file(
+        USER,
+        r#"{"model":"settings-model","apiKeyHelper":"/bin/key","env":{"ANTHROPIC_MODEL":"settings-env-model","ANTHROPIC_DEFAULT_SONNET_MODEL":"settings-sonnet","CLAUDE_CODE_USE_BEDROCK":"1","CLAUDE_CODE_AUTO_COMPACT_WINDOW":"300000","CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST":"1"}}"#,
+    );
+    let (view, settings) = load(&tree, &[("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "1")]);
+    let merged = effective(&view, &settings);
+    assert!(merged.managed_by_host());
+    assert_eq!(merged.get("ANTHROPIC_MODEL"), None);
+    assert_eq!(merged.get("ANTHROPIC_DEFAULT_SONNET_MODEL"), None);
+    assert_eq!(merged.get("CLAUDE_CODE_USE_BEDROCK"), None);
+    assert_eq!(
+        merged.number("CLAUDE_CODE_AUTO_COMPACT_WINDOW"),
+        Some((300_000, EnvSource::UserSettings))
+    );
+    let model = resolve_model(None, &merged, &settings);
+    assert_eq!(
+        (model.id.as_str(), model.source),
+        (
+            "settings-model",
+            ModelSource::Setting(ClaudeLayerKind::User)
+        )
+    );
+    assert_eq!(
+        resolve_model(Some("sonnet"), &merged, &settings).id,
+        "claude-sonnet-5-5"
+    );
+    assert_eq!(settings.api_key_helper(merged.managed_by_host()), None);
+    let codes: Vec<_> = settings::hints(&tree.fs(), &settings, Platform::Linux, &view)
+        .into_iter()
+        .map(|notice| notice.code)
         .collect();
-    assert_eq!(wrong, ["model", "autoCompactWindow", "env.ANTHROPIC_MODEL"]);
+    assert_eq!(codes, ["claude.managed_by_host"]);
+
+    // Shell values still apply under the switch.
+    let (view, settings) = load(
+        &tree,
+        &[
+            ("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "TRUE"),
+            ("ANTHROPIC_MODEL", "shell-model"),
+        ],
+    );
+    let merged = effective(&view, &settings);
+    assert_eq!(merged.value("ANTHROPIC_MODEL"), Some("shell-model"));
+
+    for value in ["0", "false", "", "2"] {
+        let (view, settings) = load(&tree, &[("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", value)]);
+        let merged = effective(&view, &settings);
+        assert!(!merged.managed_by_host(), "{value:?}");
+        assert_eq!(merged.value("ANTHROPIC_MODEL"), Some("settings-env-model"));
+        assert!(merged.is_truthy("CLAUDE_CODE_USE_BEDROCK"));
+    }
+    // Only the snapshot counts: the settings entry above changed nothing.
+    let (view, settings) = load(&tree, &[]);
+    assert!(!effective(&view, &settings).managed_by_host());
 }
 
 #[test]
@@ -127,6 +344,7 @@ fn project_settings_are_never_applied_but_get_a_notice() {
         r#"{"env":{"ANTHROPIC_MODEL":"project-model"},"model":"project-model","autoCompactWindow":5}"#,
     )
     .file("/work/plain/.claude/settings.local.json", r#"{"permissions":{"allow":[]}}"#)
+    .file("/work/helper/.claude/settings.json", r#"{"apiKeyHelper":"./get-key"}"#)
     .file("/work/local/.claude/settings.local.json", r#"{"autoCompactWindow":100000}"#);
     let (view, settings) = load(&tree, &[]);
     let merged = effective(&view, &settings);
@@ -142,6 +360,7 @@ fn project_settings_are_never_applied_but_get_a_notice() {
     assert!(!notice.text.contains("project-model"));
     assert!(settings::project_notice(&tree.fs(), path("/work/plain"), &view).is_none());
     assert!(settings::project_notice(&tree.fs(), path("/work/local"), &view).is_some());
+    assert!(settings::project_notice(&tree.fs(), path("/work/helper"), &view).is_some());
     assert!(settings::project_notice(&tree.fs(), path("/work/none"), &view).is_none());
 }
 
