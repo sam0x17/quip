@@ -7,11 +7,16 @@ mod gpu;
 mod idle;
 mod load;
 mod placement;
+mod probe;
 #[cfg(test)]
 pub(super) mod tests;
 mod vram;
 
 pub use placement::WeightPlacement;
+pub use probe::{
+    DeviceMemory, LlamaLoad, LlamaOracle, PROBE_MEMORY_MARGIN_MIB, PROBE_NICE, ProbePreset,
+    ProbeRouter, RouterMemory,
+};
 
 use crate::capacity::plan::{OverheadEstimate, VramModel};
 use fs2::FileExt;
@@ -84,6 +89,34 @@ struct GpuDevice {
     uuid: String,
     driver: String,
     read: GpuRead,
+}
+
+/// Which router a staged generation runs.
+enum Launch {
+    /// The production router, which takes the engine lease of the
+    /// generation's parent directory.
+    Production,
+    /// A capacity probe's router, under the engine lease the probe holds.
+    Probe(ProbePreset),
+}
+
+impl GpuDevice {
+    /// The supported GPU of this host, which full offload uses.
+    async fn select() -> Result<Self, LlamaError> {
+        if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            return Err(LlamaError::UnsupportedPlatform);
+        }
+        let gpu = tokio::task::spawn_blocking(gpu::NvidiaGpu::select)
+            .await
+            .map_err(|_| LlamaError::GpuUnavailable)??;
+        let gpu = Arc::new(gpu);
+        let reader = gpu.clone();
+        Ok(Self {
+            uuid: gpu.uuid().to_owned(),
+            driver: gpu.driver().to_owned(),
+            read: Arc::new(move |pid| reader.state(pid)),
+        })
+    }
 }
 
 /// A staged generation, ready to start.
@@ -227,48 +260,23 @@ impl Router {
 
 impl LlamaEngine {
     pub async fn start(config: LlamaConfig) -> Result<Self, LlamaError> {
-        if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-            return Err(LlamaError::UnsupportedPlatform);
-        }
-        let gpu = tokio::task::spawn_blocking(gpu::NvidiaGpu::select)
-            .await
-            .map_err(|_| LlamaError::GpuUnavailable)??;
-        let gpu = Arc::new(gpu);
-        let reader = gpu.clone();
-        let device = GpuDevice {
-            uuid: gpu.uuid().to_owned(),
-            driver: gpu.driver().to_owned(),
-            read: Arc::new(move |pid| reader.state(pid)),
-        };
-        Self::launch(config, Some(device)).await
+        Self::launch(config, Some(GpuDevice::select().await?)).await
     }
 
     async fn launch(config: LlamaConfig, device: Option<GpuDevice>) -> Result<Self, LlamaError> {
         let Prepared {
-            mut command,
+            command,
             api_key,
             lease_directory,
             preset_digest,
         } = config.prepare(device.as_ref())?;
-        let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-        let address = match reservation.local_addr()? {
-            std::net::SocketAddr::V4(address) => address,
-            _ => return Err(LlamaError::Invalid("llama.cpp requires an IPv4 listener")),
-        };
-        let endpoint = EndpointConfig::new(&format!("http://{address}/v1/chat/completions"))
-            .map_err(|_| LlamaError::Invalid("invalid llama.cpp endpoint"))?
-            .with_tokenizer_endpoint(&format!(
-                "http://{address}/v1/chat/completions/input_tokens"
-            ))
-            .map_err(|_| LlamaError::Invalid("invalid llama.cpp tokenizer endpoint"))?
-            .with_api_key(&api_key);
-        let control = Arc::new(Control::new(address, api_key)?);
-        command.arg("--port").arg(address.port().to_string());
-
-        drop(reservation);
-        let child = command.spawn()?;
-        let pid = child.id().ok_or(LlamaError::StartupExit)?;
-        let owned: ListenerCheck = Arc::new(move || owns_listener(pid, address).unwrap_or(false));
+        let Spawned {
+            child,
+            pid,
+            control,
+            endpoint,
+            owned,
+        } = Spawned::start(command, api_key)?;
         let router = || Router {
             control: control.clone(),
             model_id: config.model_id.clone(),
@@ -341,20 +349,13 @@ impl LlamaEngine {
     }
 
     async fn wait_for_ready(&mut self) -> Result<(), LlamaError> {
-        loop {
-            if !self.running()? {
-                return Err(LlamaError::StartupExit);
-            }
-            if self.control.owns_listener(self.gate.pid)? {
-                match self.control.model_state(&self.model_id).await {
-                    Ok(ModelState::Unloaded) => return Ok(()),
-                    Err(LlamaError::Starting | LlamaError::Unreachable) => {}
-                    Ok(_) => return Err(LlamaError::InvalidStatus),
-                    Err(error) => return Err(error),
-                }
-            }
-            sleep(Duration::from_millis(100)).await;
-        }
+        wait_for_router(
+            &mut self.child,
+            &self.control,
+            self.gate.pid,
+            &self.model_id,
+        )
+        .await
     }
 
     pub fn endpoint_config(&self) -> Result<EndpointConfig, LlamaError> {
@@ -500,8 +501,83 @@ impl Drop for LlamaEngine {
     }
 }
 
+/// A router process started on a reserved loopback port, not yet ready.
+struct Spawned {
+    child: Child,
+    pid: u32,
+    control: Arc<Control>,
+    endpoint: EndpointConfig,
+    /// Confirms the listener belongs to this router.
+    owned: ListenerCheck,
+}
+
+impl Spawned {
+    /// Start the staged `command` on a free loopback port. The router and
+    /// its workers authenticate with `api_key`.
+    fn start(mut command: Command, api_key: String) -> Result<Self, LlamaError> {
+        let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let address = match reservation.local_addr()? {
+            std::net::SocketAddr::V4(address) => address,
+            _ => return Err(LlamaError::Invalid("llama.cpp requires an IPv4 listener")),
+        };
+        let endpoint = EndpointConfig::new(&format!("http://{address}/v1/chat/completions"))
+            .map_err(|_| LlamaError::Invalid("invalid llama.cpp endpoint"))?
+            .with_tokenizer_endpoint(&format!(
+                "http://{address}/v1/chat/completions/input_tokens"
+            ))
+            .map_err(|_| LlamaError::Invalid("invalid llama.cpp tokenizer endpoint"))?
+            .with_api_key(&api_key);
+        let control = Arc::new(Control::new(address, api_key)?);
+        command.arg("--port").arg(address.port().to_string());
+
+        drop(reservation);
+        let child = command.spawn()?;
+        let pid = child.id().ok_or(LlamaError::StartupExit)?;
+        let owned: ListenerCheck = Arc::new(move || owns_listener(pid, address).unwrap_or(false));
+        Ok(Self {
+            child,
+            pid,
+            control,
+            endpoint,
+            owned,
+        })
+    }
+}
+
+/// Wait until the router `child` with process ID `pid` owns its listener and
+/// reports `model_id` unloaded.
+async fn wait_for_router(
+    child: &mut Child,
+    control: &Control,
+    pid: u32,
+    model_id: &str,
+) -> Result<(), LlamaError> {
+    loop {
+        if child.try_wait()?.is_some() {
+            return Err(LlamaError::StartupExit);
+        }
+        if control.owns_listener(pid)? {
+            match control.model_state(model_id).await {
+                Ok(ModelState::Unloaded) => return Ok(()),
+                Err(LlamaError::Starting | LlamaError::Unreachable) => {}
+                Ok(_) => return Err(LlamaError::InvalidStatus),
+                Err(error) => return Err(error),
+            }
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
 impl LlamaConfig {
     fn prepare(&self, device: Option<&GpuDevice>) -> Result<Prepared, LlamaError> {
+        self.prepare_as(device, Launch::Production)
+    }
+
+    fn prepare_as(
+        &self,
+        device: Option<&GpuDevice>,
+        launch: Launch,
+    ) -> Result<Prepared, LlamaError> {
         if self.model_id.is_empty()
             || self.model_id.len() > 96
             || !self
@@ -561,13 +637,28 @@ impl LlamaConfig {
         let parent = weights.parent().ok_or(LlamaError::Invalid(
             "llama.cpp weights need a parent directory",
         ))?;
-        let lease_directory = root
-            .parent()
-            .ok_or(LlamaError::Invalid(
-                "llama.cpp needs a stable generation parent",
-            ))?
-            .to_owned();
-        let lease = engine_lease(&lease_directory)?;
+        let generation_parent = root.parent().ok_or(LlamaError::Invalid(
+            "llama.cpp needs a stable generation parent",
+        ))?;
+        let (lease, lease_directory, router_arguments) = match launch {
+            Launch::Production => {
+                let lease_directory = generation_parent.to_owned();
+                (
+                    engine_lease(&lease_directory)?,
+                    lease_directory,
+                    ROUTER_ARGUMENTS.to_vec(),
+                )
+            }
+            Launch::Probe(preset) => {
+                if generation_parent != preset.directory {
+                    return Err(LlamaError::Invalid(
+                        "a llama.cpp probe generation belongs in its probe directory",
+                    ));
+                }
+                let arguments = [&ROUTER_ARGUMENTS[..], &probe::ROUTER_ARGUMENTS[..]].concat();
+                (preset.lease, preset.lease_directory, arguments)
+            }
+        };
 
         symlink(parent, root.join("weights"))?;
         symlink(&projector, root.join("projector.gguf"))?;
@@ -588,7 +679,7 @@ impl LlamaConfig {
             device: device.map(|device| (device.uuid.as_str(), device.driver.as_str())),
             model: &preset.model,
             runtime: &preset.runtime,
-            router_arguments: &ROUTER_ARGUMENTS,
+            router_arguments: &router_arguments,
             placement: self.placement,
             files: [
                 (weight_name, weights.metadata()?.len()),
@@ -607,7 +698,7 @@ impl LlamaConfig {
         // worker, so a request after a worker exits is refused instead of
         // loading a model whose placement nobody checked.
         command
-            .args(ROUTER_ARGUMENTS)
+            .args(&router_arguments)
             .current_dir(&root)
             .env_clear()
             .env("HOME", &root)
@@ -804,7 +895,7 @@ fn private_file(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-fn engine_lease(parent: &Path) -> Result<File, LlamaError> {
+pub(super) fn engine_lease(parent: &Path) -> Result<File, LlamaError> {
     private_directory(parent)?;
     let lease = OpenOptions::new()
         .read(true)

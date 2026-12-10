@@ -5,7 +5,8 @@
 //! markers, adds one image at the backend's largest size, and asks the model
 //! to list the markers and then count. [`RecallPrompt`] sizes that request
 //! with the backend's own token count, and an [`Oracle`] loads a probe engine
-//! and sends it: [`crate::engine::omlx::OmlxOracle`] on a Mac. The response's first line
+//! and sends it: [`crate::engine::omlx::OmlxOracle`] on a Mac and
+//! [`crate::engine::llama::LlamaOracle`] on Linux. The response's first line
 //! shows whether the model still recalls the whole context, and the stream
 //! timing gives client-side time to first token and decode rate even when
 //! the backend reports no timings.

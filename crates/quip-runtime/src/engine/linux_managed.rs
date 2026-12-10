@@ -1,7 +1,10 @@
 //! Bind the provisioned server and the verified GGUF pair to daemon execution.
 use super::{
-    generations, linux_provision,
-    llama::{LlamaConfig, LlamaEngine, LlamaError, WeightPlacement},
+    generations::{self, ProbeGenerations},
+    linux_provision,
+    llama::{
+        self, LlamaConfig, LlamaEngine, LlamaError, ProbePreset, ProbeRouter, WeightPlacement,
+    },
     llama_weights::{self, GgufTier, VerifiedWeights},
     omlx::ManagedInference,
 };
@@ -217,6 +220,58 @@ impl ManagedLlamaPlan {
             engine.gate(),
         ));
         Ok((config, engine))
+    }
+
+    /// Take the llama.cpp engine lease for capacity probe `run` and create
+    /// the probe's directory under it. The production router must have
+    /// stopped, since it holds the lease while it runs.
+    pub fn begin_probe(&self, paths: &RuntimePaths, run: &str) -> RuntimeResult<ProbeGenerations> {
+        if paths.state != self.state_dir || paths.config != self.config_dir {
+            return Err(super::state_error(
+                "managed llama.cpp preflight belongs to a different state or config directory",
+            ));
+        }
+        let lease_dir = paths.state.join("managed-llama");
+        Directory::create(&lease_dir).map_err(super::state_error)?;
+        let lease = llama::engine_lease(&lease_dir).map_err(super::state_error)?;
+        ProbeGenerations::create(&lease_dir, lease, run).map_err(super::state_error)
+    }
+
+    /// Stage and start a probe router in `probe` at `context_tokens` with the
+    /// weights verified now: the production preset and placement keys at
+    /// that context with the output limit a launch derives for it, the
+    /// router's memory figures, no idle release, and nice 19.
+    pub async fn start_probe(
+        &self,
+        probe: &ProbeGenerations,
+        context_tokens: u32,
+    ) -> RuntimeResult<ProbeRouter> {
+        self.start_probe_with(probe, context_tokens, ProbeRouter::start)
+            .await
+    }
+
+    /// [`Self::start_probe`], with `launch` starting the router.
+    async fn start_probe_with<Started>(
+        &self,
+        probe: &ProbeGenerations,
+        context_tokens: u32,
+        launch: impl FnOnce(LlamaConfig, ProbePreset) -> Started,
+    ) -> RuntimeResult<ProbeRouter>
+    where
+        Started: Future<Output = Result<ProbeRouter, LlamaError>>,
+    {
+        let (environment, weights) = self.verified_inputs().map_err(super::state_error)?;
+        let work = probe.next_generation();
+        Directory::create(&work).map_err(super::state_error)?;
+        let mut config = self.launch_config(
+            (environment.executable(), environment.library_directory()),
+            &weights,
+            &ContextCapacity::configured(u64::from(context_tokens)),
+            work,
+        );
+        config.idle_timeout_seconds = 0;
+        let preset = ProbePreset::new(probe).map_err(super::state_error)?;
+        launch(config, preset).await.map_err(super::state_error)
     }
 
     /// The execution profile without a generation. Its compaction policy is
@@ -588,6 +643,68 @@ mod tests {
             ),
             (184_320, 184_320, 184_320)
         );
+    }
+
+    /// A probe router starts in the probe's directory under the engine
+    /// lease, with the production preset at the candidate context, the
+    /// memory margin and nice 19, and the probe's directory goes when the
+    /// probe ends.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_probe_router_runs_in_the_probe_directory_at_nice_19_with_production_keys() {
+        use super::super::llama::tests::linux::{
+            launch_fixture_probe_router, launch_fixture_router,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let (plan, _) = fixture_plan(
+            &private(root.path().join("plan")),
+            ManagedLlamaSettings::default(),
+        );
+        linux_provision::sparse_installed_fixture(&plan.state_dir.join(ENVIRONMENTS));
+        let paths = RuntimePaths::new(plan.state_dir.clone(), plan.config_dir.clone()).unwrap();
+        let probe = plan.begin_probe(&paths, "run-9").unwrap();
+        let runtime = private(root.path().join("probe router"));
+        let mut router = plan
+            .start_probe_with(&probe, 65_536, |config, preset| {
+                launch_fixture_probe_router(config, preset, runtime)
+            })
+            .await
+            .unwrap();
+
+        let generations: Vec<_> = std::fs::read_dir(probe.directory())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        let [generation] = generations.as_slice() else {
+            panic!("one probe generation: {generations:?}");
+        };
+        let preset = std::fs::read_to_string(generation.join("models.ini")).unwrap();
+        assert!(
+            preset.contains("ctx-size = 65536\npredict = 8192\n"),
+            "{preset}"
+        );
+        assert!(preset.contains("device = CUDA0\nn-gpu-layers = all\nfit = off\n"));
+        assert!(preset.contains("sleep-idle-seconds = -1\n"));
+        let arguments = std::fs::read_to_string(generation.join("router-args")).unwrap();
+        assert!(
+            arguments.contains("--models-memory-margin\n1024\n"),
+            "{arguments}"
+        );
+        assert!(arguments.contains("--no-models-autoload\n"));
+        let group = rustix::process::Pid::from_raw(router.pid() as i32).unwrap();
+        assert_eq!(rustix::process::getpriority_pgrp(Some(group)).unwrap(), 19);
+
+        // Production cannot start beside the probe router.
+        let production = private(root.path().join("production router"));
+        assert!(
+            plan.start_with(&paths, |config| launch_fixture_router(config, production))
+                .await
+                .is_err()
+        );
+        router.stop().await.unwrap();
+        let directory = probe.directory().to_owned();
+        probe.finish().unwrap();
+        assert!(!directory.exists());
     }
 
     /// An RTX 4090 host with NVIDIA driver `driver`.

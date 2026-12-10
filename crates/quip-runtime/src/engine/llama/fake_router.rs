@@ -59,6 +59,89 @@ pub(super) enum MetricsScript {
     Unreadable,
 }
 
+/// What a streamed chat request answers on its first line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum RecallScript {
+    /// The prompt's markers in order.
+    #[default]
+    Echo,
+    /// The prompt's first two markers swapped.
+    Reorder,
+}
+
+/// Prompt tokens the fake charges: a token per four characters of message
+/// text and tool schemas, and each image at the pinned projector's maximum.
+pub(super) fn prompt_tokens(body: &Value) -> u64 {
+    let (mut chars, mut images) = (0, 0);
+    for message in body["messages"].as_array().into_iter().flatten() {
+        match &message["content"] {
+            Value::String(text) => chars += text.len(),
+            Value::Array(parts) => {
+                for part in parts {
+                    match part["type"].as_str() {
+                        Some("text") => chars += part["text"].as_str().unwrap_or("").len(),
+                        Some("image_url") => images += 1,
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(tools) = body.get("tools") {
+        chars += tools.to_string().len();
+    }
+    chars.div_ceil(4) as u64 + images * 2_118
+}
+
+/// The four codes after `Marker A: ` to `Marker D: ` in the request.
+fn markers(body: &Value) -> Vec<String> {
+    let text = body["messages"].to_string();
+    ['A', 'B', 'C', 'D']
+        .iter()
+        .filter_map(|label| {
+            let prefix = format!("Marker {label}: ");
+            let start = text.find(&prefix)? + prefix.len();
+            text.get(start..start + 9).map(str::to_owned)
+        })
+        .collect()
+}
+
+/// The streamed answer to a recall request: the marker line and then the
+/// numbers from 1, one token each, until `max_tokens`.
+fn recall_stream(body: &Value, script: RecallScript) -> String {
+    let mut markers = markers(body);
+    if script == RecallScript::Reorder && markers.len() >= 2 {
+        markers.swap(0, 1);
+    }
+    let limit = body["max_tokens"].as_u64().unwrap_or(16);
+    let chunk = |delta: Value, finish: Value| {
+        format!(
+            "data: {}\n\n",
+            json!({"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
+        )
+    };
+    let mut stream = chunk(
+        json!({"role": "assistant", "content": format!("{}\n", markers.join(" "))}),
+        Value::Null,
+    );
+    for number in 1..limit {
+        stream.push_str(&chunk(
+            json!({"content": format!("{number}\n")}),
+            Value::Null,
+        ));
+    }
+    stream.push_str(&chunk(json!({}), json!("length")));
+    stream.push_str(&format!(
+        "data: {}\n\ndata: [DONE]\n\n",
+        json!({"choices": [], "usage": {
+            "prompt_tokens": prompt_tokens(body),
+            "completion_tokens": limit,
+        }})
+    ));
+    stream
+}
+
 /// Loading progress the fake worker reports while a load runs, after the
 /// router's first 0% report.
 #[derive(Clone, Copy, Debug)]
@@ -139,6 +222,13 @@ pub(super) struct RouterState {
     pub progress: Option<ProgressScript>,
     /// Close `GET /v1/models` connections without a response.
     pub drop_status: bool,
+    /// The `min` and `effective` figures of the router's `memory` object, as
+    /// a router started with `--models-memory-margin` reports them. The
+    /// effective figure is reported only while the model is loaded.
+    pub margin: Option<(Value, Value)>,
+    pub recall: RecallScript,
+    /// The `ignore_eos` and `max_tokens` of each streamed chat request.
+    pub chats: Vec<(Option<bool>, Option<u64>)>,
     pub model: Option<Child>,
     /// Process IDs of every worker a load started.
     pub workers: Vec<u32>,
@@ -203,6 +293,9 @@ impl Default for RouterState {
             memory: None,
             progress: None,
             drop_status: false,
+            margin: None,
+            recall: RecallScript::Echo,
+            chats: Vec::new(),
             model: None,
             workers: Vec::new(),
             proc: None,
@@ -409,6 +502,37 @@ impl FakeRouter {
             // Drop the connection without an answer.
             return;
         }
+        if method == "POST" && path == "/v1/chat/completions/input_tokens" {
+            let request: Value = serde_json::from_slice(&body).unwrap();
+            let count =
+                json!({"object": "response.input_tokens", "input_tokens": prompt_tokens(&request)});
+            return reply(stream, "200 OK", &count.to_string()).await;
+        }
+        if method == "POST" && path == "/v1/chat/completions" {
+            let request: Value = serde_json::from_slice(&body).unwrap();
+            if request["stream"] == true {
+                let answer = self.with(|state| {
+                    (state.status == "loaded").then(|| {
+                        state.chats.push((
+                            request["ignore_eos"].as_bool(),
+                            request["max_tokens"].as_u64(),
+                        ));
+                        recall_stream(&request, state.recall)
+                    })
+                });
+                if let Some(answer) = answer {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        answer.len()
+                    );
+                    let _ = stream.get_mut().write_all(head.as_bytes()).await;
+                    let _ = stream.get_mut().write_all(answer.as_bytes()).await;
+                    let _ = stream.get_mut().shutdown().await;
+                    return;
+                }
+            }
+        }
         let (status, response) = self.respond(&method, &path, &body);
         reply(stream, status, &response).await;
     }
@@ -449,10 +573,19 @@ impl FakeRouter {
                     status["exit_code"] = json!(code);
                     status["failed"] = json!(true);
                 }
+                let mut model = json!({"id": MODEL, "status": status});
+                if let Some((min, effective)) = &state.margin {
+                    let loaded = state.status == "loaded";
+                    model["memory"] = json!({
+                        "status": "measured",
+                        "min": min,
+                        "max": min,
+                        "effective": if loaded { effective.clone() } else { Value::Null },
+                    });
+                }
                 (
                     "200 OK",
-                    json!({"data": [{"id": MODEL, "status": status}], "object": "list"})
-                        .to_string(),
+                    json!({"data": [model], "object": "list"}).to_string(),
                 )
             }
             ("GET", "/metrics?model=local-qwen4&autoload=false") => {

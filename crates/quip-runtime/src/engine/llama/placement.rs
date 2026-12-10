@@ -313,6 +313,22 @@ pub(super) fn classify(
     }
 }
 
+/// Whether the memory report and the file-backed RSS each say full, for the
+/// signals that are available.
+pub(super) fn votes(
+    expected: WeightPlacement,
+    report: Option<MemoryReport>,
+    rss_file: Option<u64>,
+) -> (Option<bool>, Option<bool>) {
+    (
+        report.map(|report| {
+            report.gpu_model >= expected.minimum_gpu()
+                && report.host_model <= expected.maximum_host()
+        }),
+        rss_file.map(|resident| resident < expected.maximum_file_resident()),
+    )
+}
+
 /// A worker process, identified by PID and start time so that a reused PID
 /// is never taken for an already verified worker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

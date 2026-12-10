@@ -1,0 +1,594 @@
+//! A capacity probe's llama.cpp router and the oracle that loads and asks it.
+//!
+//! The probe router is the production router with probe-only staging
+//! ([`ProbePreset`]). Its preset is production's at the candidate context,
+//! with the production placement keys, so a context that does not fit fails
+//! at load instead of moving tensors to the CPU. It also passes
+//! `--models-memory-margin`, with which `GET /v1/models` carries llama.cpp's
+//! own estimate at that context (`memory.min`, from a short-lived measure
+//! child the probe owns the GPU for) and what the loaded worker allocated
+//! (`memory.effective`). Production leaves the flag out, because the measure
+//! child creates a CUDA context whenever a router starts. The probe router
+//! runs in the probe's directory under the engine lease the probe holds,
+//! without Quip's idle controller, and with its output discarded like
+//! production's. Its process group runs at nice 19, so under the BFQ and CFQ
+//! I/O schedulers a cold load's disk reads also drop to the lowest
+//! best-effort priority.
+//!
+//! [`LlamaOracle`] loads the model explicitly, reports a failed worker's
+//! exit code, checks placement from the router's memory report and the
+//! worker's file-backed RSS as every production load does, reads the
+//! router's memory figures, and sends recall prompts with `ignore_eos`.
+
+use super::{
+    Control, GpuDevice, Launch, ListenerCheck, LlamaConfig, LlamaError, ModelState, Prepared,
+    Router, STARTUP_TIMEOUT, STOP_TIMEOUT, Spawned, WeightPlacement,
+    placement::{self, Mark, MemoryReport, MemoryReports, PlacementCheck, SseTask, Verdict},
+    wait_for_router,
+};
+use crate::{
+    capacity::{
+        PlacementFacts, PlacementSignal, PlacementVerdict,
+        probe::{Answer, Oracle, OracleError, RecallPrompt, collect},
+    },
+    engine::ProbeGenerations,
+};
+use quip_models::{EndpointConfig, OpenAiProvider, ProviderProfile, StreamLimits};
+use rustix::process::{Pid, Signal, kill_process, kill_process_group};
+use serde::Deserialize;
+use std::{
+    fs::File,
+    io,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{
+    process::Child,
+    time::{sleep, timeout},
+};
+
+/// MiB of GPU memory the probe router's memory accounting keeps free. With
+/// one model and no other to unload it changes nothing the router does; it
+/// turns on the router's memory figures.
+pub const PROBE_MEMORY_MARGIN_MIB: u32 = 1_024;
+/// The nice value of the probe router's process group.
+pub const PROBE_NICE: i32 = 19;
+/// Router options a probe adds to production's.
+pub(super) const ROUTER_ARGUMENTS: [&str; 2] = ["--models-memory-margin", "1024"];
+
+/// How long the oracle waits for the router.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ProbeTiming {
+    pub poll: Duration,
+    /// A load that reports no progress for this long is stuck.
+    pub stall: Duration,
+    /// The longest a progressing load may take.
+    pub limit: Duration,
+    pub unload: Duration,
+    /// Consecutive failed status reads that end a load.
+    pub unresponsive_polls: u32,
+}
+
+pub(super) const PROBE_TIMING: ProbeTiming = ProbeTiming {
+    poll: Duration::from_millis(250),
+    stall: Duration::from_secs(300),
+    limit: Duration::from_secs(3600),
+    unload: Duration::from_secs(30),
+    unresponsive_polls: 12,
+};
+
+/// How a capacity probe's router is staged: in the probe's directory, under
+/// the engine lease the probe holds, with the production preset and
+/// placement keys and the router's memory figures turned on.
+pub struct ProbePreset {
+    pub(super) lease: File,
+    /// The probe's directory, which holds the router's generation.
+    pub(super) directory: PathBuf,
+    /// The engine lease directory, the probe directory's parent.
+    pub(super) lease_directory: PathBuf,
+}
+
+impl ProbePreset {
+    /// Stage a router in `probe`'s directory. Its working directory must be
+    /// a new empty private directory there, such as
+    /// [`ProbeGenerations::next_generation`] created with mode 0700.
+    pub fn new(probe: &ProbeGenerations) -> io::Result<Self> {
+        let directory = probe.directory().canonicalize()?;
+        let lease_directory = directory
+            .parent()
+            .ok_or_else(|| io::Error::other("a probe directory has a parent"))?
+            .to_owned();
+        Ok(Self {
+            lease: probe.lease()?,
+            directory,
+            lease_directory,
+        })
+    }
+}
+
+/// A running probe router. Nothing routes chats to it.
+pub struct ProbeRouter {
+    child: Child,
+    pid: u32,
+    control: Arc<Control>,
+    owned: ListenerCheck,
+    endpoint: EndpointConfig,
+    model_id: String,
+    placement: WeightPlacement,
+}
+
+impl ProbeRouter {
+    /// Start a probe router for `config` on this host's supported GPU.
+    /// `config.working_directory` must be a new generation in `preset`'s
+    /// probe directory.
+    pub async fn start(config: LlamaConfig, preset: ProbePreset) -> Result<Self, LlamaError> {
+        Self::launch(config, preset, Some(GpuDevice::select().await?)).await
+    }
+
+    pub(super) async fn launch(
+        config: LlamaConfig,
+        preset: ProbePreset,
+        device: Option<GpuDevice>,
+    ) -> Result<Self, LlamaError> {
+        let Prepared {
+            command, api_key, ..
+        } = config.prepare_as(device.as_ref(), Launch::Probe(preset))?;
+        let Spawned {
+            child,
+            pid,
+            control,
+            endpoint,
+            owned,
+        } = Spawned::start(command, api_key)?;
+        let mut router = Self {
+            child,
+            pid,
+            control,
+            owned,
+            endpoint,
+            model_id: config.model_id.clone(),
+            placement: config.placement,
+        };
+        // The router leads its own process group, which its measure child
+        // and worker join. Lowering the group now reaches a child the router
+        // has already started, and every later one inherits the priority.
+        let started = match lower_priority(pid) {
+            Ok(()) => timeout(
+                STARTUP_TIMEOUT,
+                wait_for_router(&mut router.child, &router.control, pid, &router.model_id),
+            )
+            .await
+            .unwrap_or(Err(LlamaError::StartupTimeout)),
+            Err(error) => Err(error.into()),
+        };
+        if let Err(error) = started {
+            router.stop().await?;
+            return Err(error);
+        }
+        Ok(router)
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// An oracle that loads and asks this router's model.
+    pub fn oracle(&self) -> Result<LlamaOracle, LlamaError> {
+        let router = || Router {
+            control: self.control.clone(),
+            model_id: self.model_id.clone(),
+            owned: self.owned.clone(),
+        };
+        let reports = MemoryReports::new();
+        LlamaOracle::new(
+            router(),
+            router(),
+            self.pid,
+            PlacementCheck::new(self.placement, reports.clone()),
+            reports,
+            self.endpoint.clone(),
+            PROBE_TIMING,
+        )
+    }
+
+    /// Stop the router, which stops its worker, and kill the process group
+    /// if it does not exit in time.
+    pub async fn stop(&mut self) -> Result<(), LlamaError> {
+        if self.child.try_wait()?.is_some() {
+            return Ok(());
+        }
+        // The unreaped child keeps its PID, and so the group's ID, from being
+        // reused.
+        let pid = self.process_id()?;
+        match kill_process(pid, Signal::TERM) {
+            Ok(()) | Err(rustix::io::Errno::SRCH) => {}
+            Err(error) => return Err(io::Error::from(error).into()),
+        }
+        if let Ok(result) = timeout(STOP_TIMEOUT, self.child.wait()).await {
+            result?;
+            return Ok(());
+        }
+        match kill_process_group(pid, Signal::KILL) {
+            Ok(()) | Err(rustix::io::Errno::SRCH) => {}
+            Err(error) => return Err(io::Error::from(error).into()),
+        }
+        timeout(STOP_TIMEOUT, self.child.wait())
+            .await
+            .map_err(|_| LlamaError::ShutdownTimeout)??;
+        Ok(())
+    }
+
+    fn process_id(&self) -> Result<Pid, LlamaError> {
+        i32::try_from(self.pid)
+            .ok()
+            .and_then(Pid::from_raw)
+            .ok_or(LlamaError::Invalid("invalid llama.cpp process ID"))
+    }
+}
+
+impl Drop for ProbeRouter {
+    fn drop(&mut self) {
+        // The probe engine serves nobody, so killing its group is always
+        // safe. Without it a worker could outlive a dropped router.
+        if matches!(self.child.try_wait(), Ok(None))
+            && let Ok(pid) = self.process_id()
+        {
+            let _ = kill_process_group(pid, Signal::KILL);
+        }
+    }
+}
+
+/// Lower process group `group` to [`PROBE_NICE`].
+pub(super) fn lower_priority(group: u32) -> io::Result<()> {
+    let group = i32::try_from(group)
+        .ok()
+        .and_then(Pid::from_raw)
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    rustix::process::setpriority_pgrp(Some(group), PROBE_NICE).map_err(io::Error::from)
+}
+
+/// The memory figures of `GET /v1/models` with `--models-memory-margin`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RouterMemory {
+    /// The measure child reported its estimate.
+    pub measured: bool,
+    /// llama.cpp's own estimate at the preset's context. The projector is
+    /// not included.
+    pub min: Option<DeviceMemory>,
+    /// What the loaded worker allocated, without the projector.
+    pub effective: Option<DeviceMemory>,
+}
+
+/// One of the router's memory figures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceMemory {
+    pub context_tokens: u64,
+    /// Model, context and compute bytes on `CUDA0`.
+    pub gpu_bytes: u64,
+    /// Model, context and compute bytes in host memory.
+    pub host_bytes: u64,
+}
+
+/// What a probe load reported.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LlamaLoad {
+    /// From the load request until the router reported the model loaded.
+    pub load_time: Duration,
+    pub worker_pid: Option<u32>,
+    pub placement: PlacementFacts,
+    /// The weight bytes the router's memory report put on the GPU and in
+    /// host memory.
+    pub reported_gpu_model_bytes: Option<u64>,
+    pub reported_host_model_bytes: Option<u64>,
+    pub memory: RouterMemory,
+    /// The short request after the load.
+    pub warmup: Answer,
+}
+
+/// Loads a probe router's model and sends it recall prompts.
+pub struct LlamaOracle {
+    router: Router,
+    router_pid: u32,
+    placement: PlacementCheck,
+    _reports: SseTask,
+    provider: OpenAiProvider,
+    timing: ProbeTiming,
+}
+
+impl LlamaOracle {
+    /// `router` sends control requests and `events` reads the event stream
+    /// for `placement`'s `reports`.
+    pub(super) fn new(
+        router: Router,
+        events: Router,
+        router_pid: u32,
+        placement: PlacementCheck,
+        reports: Arc<MemoryReports>,
+        endpoint: EndpointConfig,
+        timing: ProbeTiming,
+    ) -> Result<Self, LlamaError> {
+        let provider = OpenAiProvider::new(
+            endpoint,
+            ProviderProfile::qwen_llama_cpp(router.model_id.as_str()),
+            StreamLimits::default(),
+        )
+        .map_err(|_| LlamaError::Invalid("invalid llama.cpp probe endpoint"))?;
+        Ok(Self {
+            _reports: placement::watch_memory_reports(events, reports),
+            router,
+            router_pid,
+            placement,
+            provider,
+            timing,
+        })
+    }
+
+    fn verify(&self) -> Result<(), OracleError> {
+        self.router
+            .verify()
+            .map_err(|error| OracleError::Backend(error.to_string()))
+    }
+
+    async fn request_load(&self) -> Result<(Mark, Instant), OracleError> {
+        self.verify()?;
+        let mark = self.placement.mark().await;
+        let started = Instant::now();
+        match self.router.control.load(&self.router.model_id).await {
+            // A load already under way is followed like a new one.
+            Ok(_) => Ok((mark, started)),
+            Err(LlamaError::Starting | LlamaError::Unreachable) => Err(OracleError::Disconnected),
+            Err(error) => Err(OracleError::Backend(error.to_string())),
+        }
+    }
+
+    async fn wait_loaded(&self, started: Instant) -> Result<(), OracleError> {
+        let (mut progress, mut progressed) = (self.placement.load_progress(), Instant::now());
+        let mut unreachable = 0;
+        loop {
+            match self.router.state().await {
+                Ok(ModelState::Loaded | ModelState::Sleeping) => return Ok(()),
+                Ok(ModelState::Failed { exit_code }) => {
+                    return Err(OracleError::LoadFailed { exit_code });
+                }
+                Ok(ModelState::Unloaded) => {
+                    return Err(OracleError::Backend(
+                        "llama.cpp stopped loading the model before it was ready".into(),
+                    ));
+                }
+                Ok(ModelState::Loading) => unreachable = 0,
+                Err(LlamaError::Starting | LlamaError::Unreachable) => {
+                    unreachable += 1;
+                    if unreachable >= self.timing.unresponsive_polls {
+                        return Err(OracleError::Disconnected);
+                    }
+                }
+                Err(error) => return Err(OracleError::Backend(error.to_string())),
+            }
+            let now = Instant::now();
+            let current = self.placement.load_progress();
+            if current != progress {
+                (progress, progressed) = (current, now);
+            }
+            if now >= progressed + self.timing.stall || now >= started + self.timing.limit {
+                // The router kills a worker that is still loading.
+                self.unload().await;
+                return Err(OracleError::LoadTimeout {
+                    seconds: now.duration_since(started).as_secs(),
+                });
+            }
+            sleep(self.timing.poll).await;
+        }
+    }
+
+    /// The router's memory figures, or none when it reports none.
+    async fn memory(&self) -> RouterMemory {
+        if self.router.verify().is_err() {
+            return RouterMemory::default();
+        }
+        match self.router.control.get("/v1/models").await {
+            Ok(bytes) => router_memory(&bytes, &self.router.model_id),
+            Err(_) => RouterMemory::default(),
+        }
+    }
+
+    /// Ask the router to unload the model and wait until it reports the
+    /// worker gone, for at most the unload timeout.
+    async fn unload(&self) {
+        if self.router.verify().is_err()
+            || self
+                .router
+                .control
+                .unload(&self.router.model_id)
+                .await
+                .is_err()
+        {
+            return;
+        }
+        let deadline = Instant::now() + self.timing.unload;
+        while Instant::now() < deadline {
+            if matches!(
+                self.router.state().await,
+                Ok(ModelState::Unloaded | ModelState::Failed { .. })
+            ) {
+                return;
+            }
+            sleep(self.timing.poll).await;
+        }
+    }
+
+    fn facts(
+        &self,
+        verdict: Verdict,
+        report: Option<MemoryReport>,
+        rss_file: Option<u64>,
+    ) -> PlacementFacts {
+        let (reported, resident) = placement::votes(self.placement.expected(), report, rss_file);
+        let (verdict, agreeing) = match verdict {
+            Verdict::Full => (PlacementVerdict::Full, Some(true)),
+            Verdict::Spilled(_) => (PlacementVerdict::Spilled, Some(false)),
+            Verdict::Unknown(_) => (PlacementVerdict::Unknown, None),
+        };
+        PlacementFacts {
+            verdict,
+            signals: [
+                (PlacementSignal::MemoryReport, reported),
+                (PlacementSignal::RssFile, resident),
+            ]
+            .into_iter()
+            .filter(|(_, vote)| agreeing.is_some() && *vote == agreeing)
+            .map(|(signal, _)| signal)
+            .collect(),
+            worker_vram_bytes: None,
+            expected_vram_bytes: None,
+            rss_file_bytes: rss_file,
+            gpu_free_bytes: None,
+        }
+    }
+
+    fn placement_message(&self, verdict: Verdict) -> String {
+        let model = &self.router.model_id;
+        match verdict {
+            Verdict::Spilled(evidence) => format!(
+                "llama.cpp loaded {model} with part of it on the CPU instead of the GPU ({evidence})"
+            ),
+            Verdict::Unknown(evidence) => format!(
+                "Quip could not confirm that llama.cpp loaded {model} entirely on the GPU ({evidence})"
+            ),
+            Verdict::Full => String::new(),
+        }
+    }
+}
+
+impl Oracle for LlamaOracle {
+    type Load = LlamaLoad;
+
+    fn provider(&self) -> &OpenAiProvider {
+        &self.provider
+    }
+
+    /// Load the model explicitly, check its placement, read the router's
+    /// memory figures and answer `warmup`. A load that is not on the GPU in
+    /// full is unloaded and fails.
+    async fn load(&mut self, warmup: &RecallPrompt) -> Result<LlamaLoad, OracleError> {
+        let (mark, started) = self.request_load().await?;
+        self.wait_loaded(started).await?;
+        let load_time = started.elapsed();
+        let worker = self.placement.worker(self.router_pid).await;
+        let report = self.placement.report_after(mark).await;
+        let rss_file = match worker {
+            Some(worker) => self.placement.rss_file(worker).await,
+            None => None,
+        };
+        let verdict = placement::classify(self.placement.expected(), report, rss_file, None);
+        let facts = self.facts(verdict, report, rss_file);
+        let memory = self.memory().await;
+        if verdict != Verdict::Full {
+            self.unload().await;
+            return Err(OracleError::Placement {
+                facts,
+                message: self.placement_message(verdict),
+            });
+        }
+        let warmup = self.ask(warmup).await?;
+        Ok(LlamaLoad {
+            load_time,
+            worker_pid: worker.map(|worker| worker.pid),
+            placement: facts,
+            reported_gpu_model_bytes: report.map(|report| report.gpu_model),
+            reported_host_model_bytes: report.map(|report| report.host_model),
+            memory,
+            warmup,
+        })
+    }
+
+    /// Send `prompt`, which generates its full output past any
+    /// end-of-sequence token. A worker that exits during the request reports
+    /// its exit code.
+    async fn ask(&mut self, prompt: &RecallPrompt) -> Result<Answer, OracleError> {
+        self.verify()?;
+        match collect(&self.provider, prompt).await {
+            Ok(answer) => Ok(answer),
+            Err(error) => Err(match self.router.state().await {
+                Ok(ModelState::Failed { exit_code }) => OracleError::WorkerExited { exit_code },
+                Ok(ModelState::Unloaded) => OracleError::Evicted,
+                _ => error.into(),
+            }),
+        }
+    }
+}
+
+/// The memory figures of `model_id` in a `GET /v1/models` response.
+fn router_memory(bytes: &[u8], model_id: &str) -> RouterMemory {
+    #[derive(Deserialize)]
+    struct Models {
+        data: Vec<Model>,
+    }
+    #[derive(Deserialize)]
+    struct Model {
+        id: String,
+        #[serde(default)]
+        memory: Option<Memory>,
+    }
+    #[derive(Deserialize)]
+    struct Memory {
+        #[serde(default)]
+        status: Option<String>,
+        #[serde(default)]
+        min: Option<Measured>,
+        #[serde(default)]
+        effective: Option<Measured>,
+    }
+    #[derive(Deserialize)]
+    struct Measured {
+        n_ctx: u64,
+        devices: Vec<Device>,
+    }
+    #[derive(Deserialize)]
+    struct Device {
+        kind: String,
+        name: String,
+        model: u64,
+        context: u64,
+        compute: u64,
+    }
+
+    let device_memory = |measured: Measured| {
+        let mut figures = DeviceMemory {
+            context_tokens: measured.n_ctx,
+            gpu_bytes: 0,
+            host_bytes: 0,
+        };
+        for device in measured.devices {
+            let bytes = device
+                .model
+                .saturating_add(device.context)
+                .saturating_add(device.compute);
+            match (device.kind.as_str(), device.name.as_str()) {
+                ("device", "CUDA0") => figures.gpu_bytes = figures.gpu_bytes.saturating_add(bytes),
+                ("host", _) => figures.host_bytes = figures.host_bytes.saturating_add(bytes),
+                _ => {}
+            }
+        }
+        figures
+    };
+    let Ok(models) = serde_json::from_slice::<Models>(bytes) else {
+        return RouterMemory::default();
+    };
+    let Some(memory) = models
+        .data
+        .into_iter()
+        .find(|model| model.id == model_id)
+        .and_then(|model| model.memory)
+    else {
+        return RouterMemory::default();
+    };
+    RouterMemory {
+        measured: memory.status.as_deref() == Some("measured"),
+        min: memory.min.map(device_memory),
+        effective: memory.effective.map(device_memory),
+    }
+}
+
+#[cfg(test)]
+mod tests;

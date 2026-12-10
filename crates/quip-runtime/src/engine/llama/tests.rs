@@ -5,12 +5,12 @@ use std::{
     os::unix::fs::{DirBuilderExt, PermissionsExt},
 };
 
-fn directory(path: &Path) -> PathBuf {
+pub(super) fn directory(path: &Path) -> PathBuf {
     fs::DirBuilder::new().mode(0o700).create(path).unwrap();
     path.to_path_buf()
 }
 
-fn fixture(root: &Path) -> LlamaConfig {
+pub(super) fn fixture(root: &Path) -> LlamaConfig {
     let libraries = directory(&root.join("runtime"));
     let state = directory(&root.join("state"));
     let model = directory(&root.join("models # with spaces"));
@@ -41,7 +41,7 @@ fn fixture(root: &Path) -> LlamaConfig {
     }
 }
 
-fn device(read: GpuRead) -> GpuDevice {
+pub(super) fn device(read: GpuRead) -> GpuDevice {
     GpuDevice {
         uuid: "GPU-00000001-2345-6789-abcd-ef0123456789".into(),
         driver: "580.95.05".into(),
@@ -49,11 +49,11 @@ fn device(read: GpuRead) -> GpuDevice {
     }
 }
 
-fn unreadable_gpu() -> GpuRead {
+pub(super) fn unreadable_gpu() -> GpuRead {
     Arc::new(|_| Err("no GPU in this test".into()))
 }
 
-fn private_temp() -> tempfile::TempDir {
+pub(super) fn private_temp() -> tempfile::TempDir {
     tempfile::Builder::new()
         .permissions(Permissions::from_mode(0o700))
         .tempdir()
@@ -591,6 +591,7 @@ pub(crate) mod linux {
         let runner = std::env::current_exe().unwrap();
         let wrapper = format!(
             "#!/bin/sh\nexport QUIP_TEST_LLAMA_FIXTURE_MODEL={}\n\
+             printf '%s\\n' \"$@\" > router-args\n\
              while [ \"$#\" -gt 0 ]; do\n\
              if [ \"$1\" = --port ]; then export QUIP_TEST_LLAMA_FIXTURE_PORT=\"$2\"; fi\n\
              shift\ndone\nexec {} --exact engine::llama::tests::linux::router_fixture_child\n",
@@ -599,6 +600,20 @@ pub(crate) mod linux {
         );
         fs::write(&config.executable, wrapper).unwrap();
         fs::set_permissions(&config.executable, Permissions::from_mode(0o700)).unwrap();
+    }
+
+    /// Start a probe router for `config` on the fixture router, with a GPU
+    /// device the fixture ignores, as a managed plan's probe would start
+    /// `llama-server`. The router script goes into `runtime`.
+    pub(crate) async fn launch_fixture_probe_router(
+        mut config: LlamaConfig,
+        preset: ProbePreset,
+        runtime: PathBuf,
+    ) -> Result<ProbeRouter, LlamaError> {
+        config.executable = runtime.join("llama-server");
+        config.library_directory = runtime;
+        write_fixture_router(&config);
+        ProbeRouter::launch(config, preset, Some(device(unreadable_gpu()))).await
     }
 
     /// Start `config` on the fixture router without a GPU, as a managed
