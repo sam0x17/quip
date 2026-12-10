@@ -7,6 +7,8 @@
 //! - `capacity/candidates/<run>.json`: a proposed receipt that is not live.
 //! - `capacity/applied.json`: what the daemon applied at its last engine
 //!   launch.
+//! - `capacity/history.json`: an audit of the receipts probes applied, with
+//!   the limits before and after, newest last.
 //!
 //! Every record is owner-only, versioned, bounded and rejects unknown
 //! fields. Older builds ignore these files, so none of them affects a
@@ -31,10 +33,16 @@ pub const MAX_CAPACITY_REPORT_BYTES: usize = 64 * 1024;
 pub const MAX_PROBE_RUN_BYTES: usize = 64 * 1024;
 pub const MAX_CANDIDATE_BYTES: usize = 2 * MAX_CAPACITY_RECEIPT_BYTES;
 pub const MAX_APPLIED_CAPACITY_BYTES: usize = 16 * 1024;
+pub const MAX_CAPACITY_HISTORY_BYTES: usize = 64 * 1024;
+/// Entries `history.json` keeps; older ones are dropped first.
+pub const CAPACITY_HISTORY_ENTRIES: usize = 32;
 /// A candidate receipt expires after 7 days.
 pub const CANDIDATE_LIFETIME_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 const PROBE_RUN_FILE: &str = "probe-run.json";
 const APPLIED_FILE: &str = "applied.json";
+const HISTORY_FILE: &str = "history.json";
+/// A history entry's reason is a summary, not the whole explanation.
+const MAX_HISTORY_REASON_BYTES: usize = 512;
 const CANDIDATE_DIRECTORY: &str = "candidates";
 const MAX_RECORD_TEXT_BYTES: usize = 4096;
 const MAX_RECORD_LIST: usize = 64;
@@ -708,6 +716,142 @@ impl AppliedCapacity {
         }
         Ok(())
     }
+}
+
+/// The limits a generation ran with, as the history records them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapacityLimits {
+    pub context_tokens: u64,
+    pub instances: u32,
+    pub automatic: bool,
+    pub reason: String,
+}
+
+impl CapacityLimits {
+    pub fn of(capacity: &ContextCapacity) -> Self {
+        Self {
+            context_tokens: capacity.limit,
+            instances: capacity.instances,
+            automatic: capacity.automatic,
+            reason: super::probe::decision::record_text(
+                &capacity.reason(),
+                MAX_HISTORY_REASON_BYTES,
+            ),
+        }
+    }
+
+    fn validate(&self) -> Result<(), &'static str> {
+        if self.context_tokens < 2
+            || self.instances == 0
+            || self.reason.len() > MAX_HISTORY_REASON_BYTES
+        {
+            return Err("capacity history limits are malformed");
+        }
+        Ok(())
+    }
+}
+
+/// What a history entry records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapacityEventKind {
+    /// A probe wrote a receipt and production launched with it, or, while
+    /// `quip engine stop` holds the engine, will at its next start.
+    CapacityApplied,
+}
+
+/// One audit entry: summaries only, never prompts or backend output.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapacityEvent {
+    pub kind: CapacityEventKind,
+    pub run_id: String,
+    pub at_ms: TimestampMs,
+    pub backend: String,
+    pub model: String,
+    /// The limits production had before the run, when it knew them.
+    pub before: Option<CapacityLimits>,
+    pub after: CapacityLimits,
+    /// The engine stays stopped, so `after` applies at its next start.
+    #[serde(default)]
+    pub applies_at_next_start: bool,
+}
+
+impl CapacityEvent {
+    fn validate(&self) -> Result<(), &'static str> {
+        check_run_id(&self.run_id)?;
+        if self.backend.is_empty() || self.model.is_empty() {
+            return Err("capacity history entry is malformed");
+        }
+        if let Some(before) = &self.before {
+            before.validate()?;
+        }
+        self.after.validate()
+    }
+}
+
+/// `capacity/history.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapacityHistory {
+    pub schema_version: u32,
+    pub events: Vec<CapacityEvent>,
+}
+
+impl CapacityHistory {
+    fn validate(&self) -> Result<(), &'static str> {
+        if self.schema_version != CAPACITY_RECORD_SCHEMA_VERSION {
+            return Err("unsupported capacity history schema");
+        }
+        if self.events.len() > CAPACITY_HISTORY_ENTRIES {
+            return Err("capacity history has too many entries");
+        }
+        self.events.iter().try_for_each(CapacityEvent::validate)
+    }
+}
+
+/// Add `event` to `capacity/history.json`, keeping the newest
+/// [`CAPACITY_HISTORY_ENTRIES`]. A history this build cannot read is
+/// replaced rather than blocking the record of what was applied.
+pub fn append_capacity_event(state_dir: &Path, event: CapacityEvent) -> io::Result<()> {
+    event.validate().map_err(invalid_input)?;
+    let mut history = read_capacity_history(state_dir)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    history.schema_version = CAPACITY_RECORD_SCHEMA_VERSION;
+    history.events.push(event);
+    let excess = history
+        .events
+        .len()
+        .saturating_sub(CAPACITY_HISTORY_ENTRIES);
+    history.events.drain(..excess);
+    loop {
+        match write_record(
+            &state_dir.join(RECEIPT_DIRECTORY),
+            HISTORY_FILE,
+            &history,
+            MAX_CAPACITY_HISTORY_BYTES,
+            CapacityHistory::validate,
+        ) {
+            Err(error)
+                if error.kind() == io::ErrorKind::InvalidInput && history.events.len() > 1 =>
+            {
+                history.events.remove(0);
+            }
+            result => return result,
+        }
+    }
+}
+
+pub fn read_capacity_history(state_dir: &Path) -> io::Result<Option<CapacityHistory>> {
+    read_record(
+        &state_dir.join(RECEIPT_DIRECTORY),
+        HISTORY_FILE,
+        MAX_CAPACITY_HISTORY_BYTES,
+        CapacityHistory::validate,
+    )
 }
 
 /// `<state>/capacity/report-<backend>-<model>.json`.
@@ -1588,5 +1732,81 @@ mod tests {
         // A file renamed to another run's name is refused.
         std::fs::rename(&path, state.join("capacity/candidates/01other.json")).unwrap();
         assert!(read_candidate(&state, "01other").is_err());
+    }
+
+    fn event(run: usize, context_tokens: u64) -> CapacityEvent {
+        let limits = |context_tokens, reason: &str| CapacityLimits {
+            context_tokens,
+            instances: 1,
+            automatic: true,
+            reason: reason.into(),
+        };
+        CapacityEvent {
+            kind: CapacityEventKind::CapacityApplied,
+            run_id: format!("run-{run}"),
+            at_ms: AT + run as u64,
+            backend: "omlx".into(),
+            model: "qwen4-abliterated".into(),
+            before: Some(limits(262_144, "the planned fallback")),
+            after: limits(context_tokens, "quip-probe v1 fixture"),
+            applies_at_next_start: false,
+        }
+    }
+
+    #[test]
+    fn the_capacity_history_keeps_its_newest_entries_within_its_bounds() {
+        let (_root, state) = super::super::tests::state();
+        assert_eq!(read_capacity_history(&state).unwrap(), None);
+        for run in 0..CAPACITY_HISTORY_ENTRIES + 5 {
+            append_capacity_event(&state, event(run, 524_288)).unwrap();
+        }
+        let history = read_capacity_history(&state).unwrap().unwrap();
+        assert_eq!(history.events.len(), CAPACITY_HISTORY_ENTRIES);
+        assert_eq!(history.events[0].run_id, "run-5");
+        assert_eq!(history.events[31].run_id, "run-36");
+        assert_eq!(mode(&state.join("capacity/history.json")), 0o600);
+
+        // Entries too large together drop the oldest until the file fits.
+        for run in 100..100 + CAPACITY_HISTORY_ENTRIES {
+            let mut large = event(run, 393_216);
+            large.model = "m".repeat(4096);
+            append_capacity_event(&state, large).unwrap();
+        }
+        let history = read_capacity_history(&state).unwrap().unwrap();
+        assert!(history.events.len() < CAPACITY_HISTORY_ENTRIES);
+        assert_eq!(history.events.last().unwrap().run_id, "run-131");
+        assert!(
+            std::fs::metadata(state.join("capacity/history.json"))
+                .unwrap()
+                .len()
+                <= MAX_CAPACITY_HISTORY_BYTES as u64
+        );
+
+        // A malformed entry is refused and leaves the history as it was.
+        let mut long = event(200, 524_288);
+        long.after.reason = "z".repeat(MAX_HISTORY_REASON_BYTES + 1);
+        let error = append_capacity_event(&state, long).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        let mut empty = event(201, 524_288);
+        empty.after.instances = 0;
+        assert!(append_capacity_event(&state, empty).is_err());
+        assert_eq!(read_capacity_history(&state).unwrap().unwrap(), history);
+    }
+
+    #[test]
+    fn a_capacity_history_this_build_cannot_read_is_replaced() {
+        let (_root, state) = super::super::tests::state();
+        let directory = Directory::create(&state.join("capacity")).unwrap();
+        directory
+            .write(
+                "history.json",
+                br#"{"schema_version":2,"events":[]}"#,
+                || Ok(()),
+            )
+            .unwrap();
+        assert!(read_capacity_history(&state).is_err());
+        append_capacity_event(&state, event(1, 131_072)).unwrap();
+        let history = read_capacity_history(&state).unwrap().unwrap();
+        assert_eq!(history.events, [event(1, 131_072)]);
     }
 }
