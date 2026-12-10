@@ -952,6 +952,7 @@ impl App {
             }
             Update::Branch(branch) => self.branch = Some(branch),
             Update::Run(run) => {
+                self.observe_retry_end(run.as_ref());
                 if run
                     .as_ref()
                     .is_none_or(|run| !matches!(run.state, RunState::Running | RunState::Waiting))
