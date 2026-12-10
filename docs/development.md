@@ -322,6 +322,14 @@ shows that its service was removed. A service removed by hand counts too.
 A rebind interrupted before its final rename leaves the previous binding in
 place, and the next rebind removes its temporary file.
 
+A rebind that moves chats gives each one a `SessionDirectoryChanged` event
+in the journal. Clients from before environment bindings cannot read that
+event, so a page of journal events that holds one, such as `quip events`
+returns, fails for them. Environment bindings therefore take the next local
+protocol version when they merge, and such a client gets a version mismatch
+instead. Update every `quip` that talks to the daemon, and run `quip restart`,
+before rebinding with `--rewrite-worktrees`.
+
 ### Lightpanda browser tools
 
 Set `lightpanda_executable` at the top level of `~/.quip/settings.toml` to the
