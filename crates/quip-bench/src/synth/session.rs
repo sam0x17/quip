@@ -21,9 +21,14 @@ use quip_types::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-/// Compaction keeps at least this many recent tokens, like Quip's default
-/// policy (`keep_recent_tokens`).
+/// Compaction keeps the newest whole tool groups (a turn's prompt, or an
+/// assistant message with its tool results) that fit in this many tokens, or
+/// the newest group alone when it is larger, like Quip's default policy
+/// (`keep_recent_tokens`).
 pub(crate) const KEEP_RECENT_TOKENS: u64 = 16_384;
+/// A checkpoint waits until the window holds at least this many eighths of
+/// its threshold, so it always summarizes most of the window.
+const CHECKPOINT_FLOOR_EIGHTHS: u64 = 7;
 /// A closing turn needs room for a short prompt and answer.
 const CLOSING_RESERVE: u64 = 120;
 /// How far a session sized in nodes and tokens may run ahead of its share
@@ -51,15 +56,29 @@ impl Events for Vec<Event> {
     }
 }
 
+/// Where compaction checkpoints go. A checkpoint goes before a turn that
+/// would take the active window to the threshold, once the window holds at
+/// least seven eighths of it; a turn that would reach the threshold from a
+/// smaller window is drawn again, so the window stays below the threshold.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Checkpoints {
     None,
-    /// One compaction before a turn would take the active window to this
-    /// many tokens.
+    /// One compaction as the active window nears this many tokens.
     Once(u64),
-    /// A compaction before every turn that would take the active window to
-    /// this many tokens.
+    /// A compaction each time the active window nears this many tokens.
     Every(u64),
+}
+
+/// What [`Segment::checkpoint_due`] decides about the next turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Due {
+    /// The turn fits below the threshold, or no checkpoint applies.
+    No,
+    /// A checkpoint goes before the turn.
+    Now,
+    /// The turn would reach the threshold from a window too small to
+    /// summarize, so another turn is drawn instead.
+    Early,
 }
 
 /// How long a session is, including its tail.
@@ -192,7 +211,7 @@ pub(crate) fn session(
     prefix.node(&mut system, NodePayload::SystemPatch(initial_patch()));
     prefix.system_tokens = system.context;
     prefix.commit(system, out)?;
-    prefix.window_turns.clear();
+    prefix.window_cuts.clear();
     prefix.turns_since_checkpoint = 0;
     let marker = if tail.is_some() {
         None
@@ -263,14 +282,20 @@ struct Turn {
     context: u64,
     /// Offset within the turn and size of each image.
     images: Vec<(usize, u64)>,
+    /// Where tool groups start after the turn's first node.
+    cuts: Vec<Cut>,
     first: Option<NodeId>,
     last: Option<NodeId>,
 }
 
-/// The start of a committed turn, for choosing what a compaction keeps.
-struct TurnMark {
+/// Where a compaction may start keeping nodes: a turn's first node or an
+/// assistant message, which starts a tool group.
+struct Cut {
+    /// Main-path index; within a [`Turn`], the offset from its first node.
     position: usize,
     id: NodeId,
+    /// Window tokens before the node; within a [`Turn`], the turn's tokens
+    /// before it.
     context_before: u64,
 }
 
@@ -295,7 +320,7 @@ struct Segment {
     context: u64,
     system_tokens: u64,
     window_images: Vec<(usize, u64)>,
-    window_turns: Vec<TurnMark>,
+    window_cuts: Vec<Cut>,
     image_cap: usize,
     user_turns: u64,
     images: usize,
@@ -327,7 +352,7 @@ impl Segment {
             context: 0,
             system_tokens: 0,
             window_images: Vec::new(),
-            window_turns: Vec::new(),
+            window_cuts: Vec::new(),
             image_cap,
             user_turns: 0,
             images: 0,
@@ -338,14 +363,15 @@ impl Segment {
     }
 
     /// Turns until `target` tokens, ending with a closing turn that lands on
-    /// it. A checkpoint goes before any turn that would take the active window
-    /// to the checkpoint threshold, so the window stays below it.
+    /// it. Checkpoints go where [`Checkpoints`] says, so the window stays
+    /// below the checkpoint threshold.
     fn run_tokens(
         &mut self,
         target: u64,
         marker: Option<&str>,
         out: &mut dyn Events,
     ) -> Result<(), Error> {
+        let mut redraws = 0;
         loop {
             let turn = self.turn(None);
             let closing = self.tokens + turn.tokens + CLOSING_RESERVE > target;
@@ -356,11 +382,21 @@ impl Segment {
             };
             // The summary must still leave room for the closing turn.
             let room = target.saturating_sub(self.tokens) >= MAX_SUMMARY_TOKENS + CLOSING_RESERVE;
-            if room && self.checkpoint_due(size) {
-                // The turn is discarded: its nodes already name the old head.
-                self.checkpoint(out)?;
-                continue;
+            // A turn that is not committed is discarded: its nodes already
+            // name the old head.
+            match self.checkpoint_due(size) {
+                Due::Now if room => {
+                    self.checkpoint(out)?;
+                    redraws = 0;
+                    continue;
+                }
+                Due::Early if redraws < MAX_REDRAWS => {
+                    redraws += 1;
+                    continue;
+                }
+                _ => {}
             }
+            redraws = 0;
             if closing {
                 break;
             }
@@ -420,28 +456,37 @@ impl Segment {
         self.commit(closing, out)
     }
 
-    /// Whether adding `tokens` would take the window to the threshold. Never
-    /// twice in a row, so a turn larger than the threshold cannot loop.
-    fn checkpoint_due(&self, tokens: u64) -> bool {
+    /// Whether adding `tokens` to the window calls for a checkpoint first.
+    /// Never twice in a row, and only when part of the window can be
+    /// summarized, so a turn larger than the threshold cannot loop.
+    fn checkpoint_due(&self, tokens: u64) -> Due {
         let threshold = match self.checkpoints {
-            Checkpoints::None => return false,
-            Checkpoints::Once(_) if self.compactions > 0 => return false,
+            Checkpoints::None => return Due::No,
+            Checkpoints::Once(_) if self.compactions > 0 => return Due::No,
             Checkpoints::Once(tokens) | Checkpoints::Every(tokens) => tokens,
         };
-        self.context + tokens >= threshold && self.turns_since_checkpoint > 0
+        if self.context + tokens < threshold {
+            Due::No
+        } else if self.context < threshold / 8 * CHECKPOINT_FLOOR_EIGHTHS {
+            Due::Early
+        } else if self.turns_since_checkpoint > 0 && self.window_cuts.len() > 1 {
+            Due::Now
+        } else {
+            Due::No
+        }
     }
 
-    /// A compaction node that keeps the most recent turns.
+    /// A compaction node that summarizes the oldest part of the window.
     fn checkpoint(&mut self, out: &mut dyn Events) -> Result<(), Error> {
-        // Keep the most recent turns that hold at least KEEP_RECENT_TOKENS.
-        let mut kept = 0;
-        for (index, mark) in self.window_turns.iter().enumerate().rev() {
-            kept = index;
-            if self.context - mark.context_before >= KEEP_RECENT_TOKENS {
-                break;
-            }
+        // Keep the newest groups that fit in KEEP_RECENT_TOKENS, or the newest
+        // group alone when it is larger, but never from the window's start.
+        let mut kept = self.window_cuts.len() - 1;
+        while kept > 1
+            && self.context - self.window_cuts[kept - 1].context_before <= KEEP_RECENT_TOKENS
+        {
+            kept -= 1;
         }
-        let mark = &self.window_turns[kept];
+        let mark = &self.window_cuts[kept];
         let (first_kept, kept_from, kept_tokens) =
             (mark.id, mark.position, self.context - mark.context_before);
         let bytes = self.rng.range_usize(1_500, MAX_SUMMARY_TOKENS as usize * 4);
@@ -458,14 +503,14 @@ impl Segment {
         );
         let summary_tokens = turn.context;
         self.commit(turn, out)?;
-        // A later checkpoint keeps user turns, never this node.
-        self.window_turns.pop();
+        // A later checkpoint never keeps from this node.
+        self.window_cuts.pop();
         self.context = self.system_tokens + summary_tokens + kept_tokens;
         self.window_images
             .retain(|(position, _)| *position >= kept_from);
-        let base = self.window_turns[kept].context_before;
-        self.window_turns.drain(..kept);
-        for mark in &mut self.window_turns {
+        let base = self.window_cuts[kept].context_before;
+        self.window_cuts.drain(..kept);
+        for mark in &mut self.window_cuts {
             mark.context_before = mark.context_before - base + self.system_tokens + summary_tokens;
         }
         self.compactions += 1;
@@ -476,10 +521,17 @@ impl Segment {
     fn commit(&mut self, turn: Turn, out: &mut dyn Events) -> Result<(), Error> {
         self.turns_since_checkpoint += 1;
         if let Some(first) = turn.first {
-            self.window_turns.push(TurnMark {
+            self.window_cuts.push(Cut {
                 position: self.position,
                 id: first,
                 context_before: self.context,
+            });
+        }
+        for cut in turn.cuts {
+            self.window_cuts.push(Cut {
+                position: self.position + cut.position,
+                id: cut.id,
+                context_before: self.context + cut.context_before,
             });
         }
         for (offset, bytes) in &turn.images {
@@ -755,7 +807,8 @@ impl Segment {
 
     fn assistant(&mut self, turn: &mut Turn, content: Vec<ContentBlock>) -> NodeId {
         let usage = self.usage(turn, &content);
-        self.node(
+        let (position, context_before) = (turn.nodes, turn.context);
+        let id = self.node(
             turn,
             NodePayload::Message(Message {
                 role: Role::Assistant,
@@ -764,7 +817,15 @@ impl Segment {
                 model: Some(MODEL.into()),
                 usage: Some(usage),
             }),
-        )
+        );
+        if position > 0 {
+            turn.cuts.push(Cut {
+                position,
+                id,
+                context_before,
+            });
+        }
+        id
     }
 
     fn answer(&mut self, turn: &mut Turn, text: String, reasoning: bool) {

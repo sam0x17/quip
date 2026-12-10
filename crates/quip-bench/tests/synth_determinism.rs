@@ -17,8 +17,8 @@ use std::collections::{HashMap, HashSet};
 
 /// Changes to the generator or to payload serialization change these on
 /// purpose; bump `SYNTH_VERSION` with them.
-const TINY_DIGEST: &str = "8808f4a70aab6328d7bcbc45951be6c2be019f817d0b47325bb4e7c802f38efe";
-const TAIL_DIGEST: &str = "9b034847f123e3edfe56df29c3fb63b3d838ad1d5a2474c8b938efd6d25e136e";
+const TINY_DIGEST: &str = "694d3ca7ba4be796d986a9f5b9cb0b07c5fd51235e7839513d21953e53ade009";
+const TAIL_DIGEST: &str = "f9eb1b8e3b415ac565e724601cdfbd4c0a93e73d6a340badfcd6cb7d864a8d29";
 
 fn memory(profile: Profile) -> (synth::Summary, MemorySink) {
     let mut sink = MemorySink::new();
@@ -154,26 +154,92 @@ fn the_xl_profile_reaches_ten_million_tokens_with_two_children() {
     assert!(compactions >= 40, "{compactions} checkpoints");
 }
 
+/// One compaction on a target's path, measured the way projection reads it.
+#[derive(Debug)]
+struct Checkpoint {
+    /// Path index of the first kept node.
+    first_kept: usize,
+    /// Context tokens of the window just before the compaction.
+    window: u64,
+    /// Context tokens of the nodes it keeps.
+    kept: u64,
+}
+
+/// The target's checkpoints and the context tokens of its final window.
+fn checkpoints(profile: Profile, seed: u64) -> (synth::Summary, Vec<Checkpoint>, u64) {
+    let mut sink = MemorySink::new();
+    let summary = synth::generate(profile, seed, &mut sink).unwrap();
+    let path = sink.path(summary.target.session_id);
+    let position: HashMap<_, _> = path
+        .iter()
+        .enumerate()
+        .map(|(index, node)| (node.id, index))
+        .collect();
+    let tokens = |nodes: &[&ConversationNode]| -> u64 {
+        nodes
+            .iter()
+            .map(|node| synth::context_tokens(&node.payload))
+            .sum()
+    };
+    let system = tokens(&path[..1]);
+    let mut window = 0;
+    let mut found = Vec::new();
+    for (index, node) in path.iter().enumerate() {
+        if let NodePayload::Compaction { first_kept, .. } = &node.payload {
+            let first_kept = position[&first_kept.expect("a checkpoint keeps recent turns")];
+            let kept = tokens(&path[first_kept..index]);
+            found.push(Checkpoint {
+                first_kept,
+                window,
+                kept,
+            });
+            window = system + synth::context_tokens(&node.payload) + kept;
+        } else {
+            window += synth::context_tokens(&node.payload);
+        }
+    }
+    (summary, found, window)
+}
+
+/// Each checkpoint fires as the window nears its threshold and summarizes
+/// most of it, keeping recent groups near Quip's 16,384-token default.
+fn assert_checkpoints(name: &str, found: &[Checkpoint], threshold: u64) {
+    for checkpoint in found {
+        assert!(
+            (threshold * 7 / 8..threshold).contains(&checkpoint.window),
+            "{name}: {checkpoint:?}"
+        );
+        assert!(checkpoint.first_kept > 1, "{name}: {checkpoint:?}");
+        assert!(checkpoint.kept <= 2 * 16_384, "{name}: {checkpoint:?}");
+        assert!(
+            checkpoint.kept * 4 < checkpoint.window,
+            "{name}: {checkpoint:?}"
+        );
+    }
+}
+
 #[test]
 fn checkpointed_profiles_keep_the_active_window_bounded() {
     let policy = CompactionPolicy::for_capacity(1_048_576, 32_768).unwrap();
     let margin = policy.trigger_tokens() * 98 / 100;
     for seed in 1..=4 {
-        let long = synth::summarize(Profile::Long, seed).unwrap();
-        assert!(
-            long.target.active_tokens <= 250_000,
-            "long s{seed}: {long:?}"
-        );
+        let (long, found, window) = checkpoints(Profile::Long, seed);
+        assert_eq!(long.target.active_tokens, window, "long s{seed}");
+        assert!(window <= 250_000, "long s{seed}: {long:?}");
+        assert!(found.len() >= 4, "long s{seed}: {found:?}");
+        assert_checkpoints(&format!("long s{seed}"), &found, 200_000);
         let active = synth::summarize(Profile::LongActive, seed).unwrap();
         assert!(active.target.active_tokens <= margin, "long-active s{seed}");
     }
-    let (summary, sink) = memory(Profile::Medium);
-    let compactions = sink
-        .path(summary.target.session_id)
-        .iter()
-        .filter(|node| matches!(node.payload, NodePayload::Compaction { .. }))
-        .count();
-    assert_eq!(compactions, 1);
+    // The single checkpoint of a medium history removes about 100K tokens,
+    // whatever the seed.
+    for seed in 1..=8 {
+        let (medium, found, window) = checkpoints(Profile::Medium, seed);
+        assert_eq!(found.len(), 1, "medium s{seed}");
+        assert_checkpoints(&format!("medium s{seed}"), &found, 112_000);
+        assert_eq!(medium.target.active_tokens, window, "medium s{seed}");
+        assert!(window < 180_000, "medium s{seed}: {found:?}");
+    }
     let (summary, sink) = memory(Profile::LongActive);
     assert!(
         sink.path(summary.target.session_id)

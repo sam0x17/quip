@@ -46,7 +46,7 @@ use sha2::{Digest, Sha256};
 use std::{fmt, str::FromStr};
 
 /// Changes whenever generated content changes on purpose.
-pub const SYNTH_VERSION: u32 = 1;
+pub const SYNTH_VERSION: u32 = 2;
 /// Seed of the tail every history profile ends with.
 pub const TAIL_SEED: u64 = 0x5eed_7a11;
 /// Nodes in the shared tail: more than the terminal's 200-node window and
@@ -163,9 +163,10 @@ pub enum Profile {
     Tiny,
     /// 125K tokens: a 100K-token prefix and the tail.
     Small,
-    /// 250K tokens with one compaction checkpoint.
+    /// 250K tokens with one compaction checkpoint as the window nears 112K.
     Medium,
-    /// 1M tokens with checkpoints; the active context stays within 250K.
+    /// 1M tokens with a checkpoint each time the window nears 200K; the
+    /// active context stays within 250K.
     Long,
     /// 900K tokens with no checkpoint, below the automatic compaction trigger
     /// of a 1,048,576-token window.

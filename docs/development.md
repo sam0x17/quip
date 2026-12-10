@@ -1208,8 +1208,8 @@ and a seed with no model or network: `tail` (the shared 320-node, 25K-token
 tail), `tiny`, `small`, `medium`, `long`, `long-active`, `active@N`, `xl` and
 `host-heavy`. Sizes are nominal tokens, a quarter of the UTF-8 bytes. Every
 history profile ends with the same tail, whose last answer carries
-`⟦quip-tail-1⟧`, and each active window holds at most 12 images and 75% of the
-request's image bytes. The same profile and seed give the same digest on every
+`⟦quip-tail-<SYNTH_VERSION>⟧`, and each active window holds at most 12 images
+and 75% of the request's image bytes. The same profile and seed give the same digest on every
 platform and compiler; `tests/synth_determinism.rs` pins `tiny` and `tail`, and
 a change that alters them on purpose bumps `SYNTH_VERSION`. Histories go to
 memory (`MemorySink`), to OpenAI stream scripts for a fake backend

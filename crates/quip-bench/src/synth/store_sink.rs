@@ -309,22 +309,24 @@ mod tests {
         }
     }
 
-    fn build(profile: Profile, journal: &mut Journal) -> synth::Summary {
+    fn build(profile: Profile, seed: u64, journal: &mut Journal) -> synth::Summary {
         let mut sink = StoreSink::new(
             &mut journal.store,
             &journal.blobs,
             &journal.environments,
             journal.locations.clone(),
         );
-        synth::generate(profile, synth::DEFAULT_SEED, &mut sink).unwrap()
+        synth::generate(profile, seed, &mut sink).unwrap()
     }
 
     #[test]
     fn the_journal_holds_exactly_the_generated_history() {
         let mut journal = journal();
-        let summary = build(Profile::Medium, &mut journal);
+        // This history has a checkpoint, forks and interrupted output.
+        let seed = 2;
+        let summary = build(Profile::Medium, seed, &mut journal);
         let mut memory = MemorySink::new();
-        synth::generate(Profile::Medium, synth::DEFAULT_SEED, &mut memory).unwrap();
+        synth::generate(Profile::Medium, seed, &mut memory).unwrap();
         let session = journal
             .store
             .get_session(summary.target.session_id)

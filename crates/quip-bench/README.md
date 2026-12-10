@@ -39,8 +39,8 @@ images by `ImageTokenProfile::Qwen4Conservative` at 512x512.
 | `tail` | 25,601 | The system patch and the shared 320-node tail (25,000 tokens) |
 | `tiny` | 20,000 | One session of exactly 120 nodes, no tail |
 | `small` | 125,000 | A 100K prefix and the tail |
-| `medium` | 250,000 | A prefix with one compaction checkpoint, and the tail |
-| `long` | 1,000,000 | Checkpoints whenever the window would reach 200K, so the active context stays below about 225K |
+| `medium` | 250,000 | A prefix with one compaction checkpoint as the window nears 112K, and the tail |
+| `long` | 1,000,000 | A checkpoint each time the window nears 200K, so the active context stays below about 225K |
 | `long-active` | 900,000 | No checkpoint: at least 2% below the compaction trigger of a 1,048,576-token window |
 | `active@N` | N | No checkpoint; N from 32,000 to 10,000,000 |
 | `xl` | 10,000,000 | A long-running goal with many checkpoints and two child sessions that exchange mail with it |
@@ -48,9 +48,16 @@ images by `ImageTokenProfile::Qwen4Conservative` at 512x512.
 
 Every history profile ends with the same tail, byte for byte: its node IDs
 come from `TAIL_SEED`, and only its first node's parent depends on the
-prefix. Its last answer carries `⟦quip-tail-1⟧`. Each active window carries at
-most 12 images and at most 75% of the request's image byte budget; the tail
-holds two of them.
+prefix. Its last answer carries `⟦quip-tail-<SYNTH_VERSION>⟧`. Each active
+window carries at most 12 images and at most 75% of the request's image byte
+budget; the tail holds two of them.
+
+A checkpoint goes before a turn that would take the window to the profile's
+threshold, once the window holds at least seven eighths of it; a turn that
+would reach the threshold from a smaller window is drawn again. Like Quip's
+default compaction policy, a checkpoint keeps the newest tool groups (a
+prompt, or an assistant message with its tool results) that fit in 16,384
+tokens, or the newest group alone when it is larger.
 
 `host-heavy` writes, newest last: 46 small sessions, 16 `medium`-sized ones
 and one `long-active`-sized one in the fixture directory, each with its own
