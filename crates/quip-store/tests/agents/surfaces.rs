@@ -419,6 +419,76 @@ fn a_held_tool_call_names_its_command_and_badges_count_mail() {
     );
 }
 
+/// Esc during a command pauses the root and leaves the command's outcome
+/// unknown. Resuming is refused until the user reconciles that call, so held
+/// mail names reconciliation, not a resume that would fail.
+#[test]
+fn a_root_stopped_during_a_command_holds_mail_until_it_is_reconciled() {
+    let mut fixture = Fixture::new();
+    let (root, branch) = (fixture.root, fixture.branch);
+    let (child, actor) = running_child(&mut fixture);
+    let lease = fixture.run(root, branch);
+    tool_call(
+        &mut fixture,
+        lease,
+        "bash",
+        serde_json::json!({"command": "cargo build"}),
+        EffectKind::Mutating,
+    );
+    fixture
+        .store
+        .execute(&CommandRequest::new(Command::RequestRunPause { lease }), 9)
+        .unwrap();
+    run_state(&mut fixture, lease, RunState::Blocked);
+    let question = mail(
+        &mut fixture,
+        actor,
+        (child.id, root),
+        MailKind::Question,
+        None,
+        "Which file?",
+    );
+    let receipt = question.delivery.as_ref().expect("a decision");
+    assert_eq!(
+        receipt.decision,
+        DeliveryDecision::Held {
+            reason: HoldReason::UnknownEffect
+        }
+    );
+    assert!(receipt.text.contains("reconcile"), "{}", receipt.text);
+    let summary = fixture.store.mailbox_summary(root, ENGINE, 10).unwrap();
+    assert_eq!(
+        summary.held,
+        Some(MailHold {
+            reason: HoldReason::UnknownEffect,
+            messages: 1,
+            detail: Some("bash `cargo build`".into()),
+        })
+    );
+    assert_eq!(
+        page(&fixture, root, all(), ENGINE, 10),
+        [(
+            "Which file?".to_owned(),
+            MailState::Held {
+                reason: HoldReason::UnknownEffect
+            }
+        )]
+    );
+    // With one-turn answers on, the paused root answers instead of holding.
+    let one_turn = MailView {
+        engine_available: true,
+        paused_root: PausedRootMail::OneTurn,
+    };
+    assert_eq!(
+        fixture
+            .store
+            .mailbox_summary(root, one_turn, 10)
+            .unwrap()
+            .held,
+        None
+    );
+}
+
 #[test]
 fn badges_count_deferred_mail_and_turns_mail_started_since_the_user_wrote() {
     let mut fixture = Fixture::new();

@@ -445,18 +445,20 @@ pub(in crate::agents) fn decide(
                             "{subject}'s goal is paused by the user; it answers in one turn."
                         ));
                     }
+                    GoalStatusKind::Paused | GoalStatusKind::Blocked
+                        if commands::session_has_unknown(c, mail.to)? =>
+                    {
+                        return Ok(held(
+                            HoldReason::UnknownEffect,
+                            format!("{name} is waiting for the user to reconcile a tool call."),
+                        ));
+                    }
                     GoalStatusKind::Paused => {
                         return Ok(held(
                             HoldReason::UserPaused,
                             format!(
                                 "{name} is paused by the user. It sees this when the user resumes it."
                             ),
-                        ));
-                    }
-                    GoalStatusKind::Blocked if commands::session_has_unknown(c, mail.to)? => {
-                        return Ok(held(
-                            HoldReason::UnknownEffect,
-                            format!("{name} is waiting for the user to reconcile a tool call."),
                         ));
                     }
                     GoalStatusKind::Blocked => {
@@ -489,18 +491,21 @@ pub(in crate::agents) fn decide(
                                 "{subject} is paused by the user and answers in one turn."
                             ));
                         }
+                        // A stop that left a call's outcome unknown, such as
+                        // Esc during a command, cannot be resumed until the
+                        // user reconciles that call, so the hold names it.
+                        _ if commands::session_has_unknown(c, mail.to)? => {
+                            return Ok(held(
+                                HoldReason::UnknownEffect,
+                                format!("{name} is waiting for the user to reconcile a tool call."),
+                            ));
+                        }
                         _ if run.pause_requested || run.state == RunState::Paused => {
                             return Ok(held(
                                 HoldReason::UserPaused,
                                 format!(
                                     "{name} is paused by the user. It sees this when the user resumes it."
                                 ),
-                            ));
-                        }
-                        RunState::Blocked if commands::session_has_unknown(c, mail.to)? => {
-                            return Ok(held(
-                                HoldReason::UnknownEffect,
-                                format!("{name} is waiting for the user to reconcile a tool call."),
                             ));
                         }
                         RunState::Blocked => {

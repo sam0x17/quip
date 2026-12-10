@@ -629,10 +629,10 @@ pub(in crate::agents) fn hold_reason(
         // A root the user paused answers in one turn when that is on.
         if !resumes && !(paused && paused_root == PausedRootMail::OneTurn) {
             return Ok(Some(match run.state {
+                // Resuming needs the unknown call reconciled first, however
+                // the run stopped, so the hold names that action.
+                _ if commands::session_has_unknown(c, id)? => HoldReason::UnknownEffect,
                 _ if paused => HoldReason::UserPaused,
-                RunState::Blocked if commands::session_has_unknown(c, id)? => {
-                    HoldReason::UnknownEffect
-                }
                 RunState::Blocked => HoldReason::Blocked {
                     reason: run
                         .reason
