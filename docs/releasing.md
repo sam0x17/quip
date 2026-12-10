@@ -41,6 +41,13 @@ the terminal client and the exec helper are the same binary, and setup
 downloads its pinned backends at run time. Its crates.io page is the
 repository README.
 
+Cargo reads build profiles only from the manifest at the root of the build.
+The workspace's `[profile.release]` (thin LTO, one codegen unit, stripped
+symbols) therefore applies to the Git install but not to
+`cargo install quip-cli` from crates.io, which builds with Cargo's default
+release profile. That binary is larger and may be slightly slower. The fresh
+install in step 7 checks the build crates.io users get.
+
 Each package ships its unit tests and the integration tests that run from the
 package alone. Integration tests that read the repository's shared `fixtures/`
 or build the example extension need the workspace, so the crate's `include`
