@@ -1460,33 +1460,87 @@ fn reasoning_history() -> NativeProjection {
 
 #[test]
 fn the_local_estimator_reproduces_the_previous_estimates() {
-    let fixtures = [
-        reasoning_history(),
-        tool_history("small tool result".repeat(30)),
-        tool_history("oversized tool output 🦊".repeat(20_000)),
-        screenshot_turns(4, image_prompt("Compare these four.", 4)),
-        checkpoint_projection("Prior summary", vec![Message::text(Role::User, "Continue")]),
+    // Per fixture: each message's tokens with thinking replayed and without,
+    // the request's tokens both ways, and the system prompt and tool schema
+    // costs. These are the numbers the local estimate gave before the
+    // estimator existed; a change to the byte count that both share fails
+    // here even when the two still agree.
+    type Pinned = (&'static [u64], &'static [u64], [u64; 2], [u64; 2]);
+    let fixtures: [(NativeProjection, Pinned); 5] = [
+        (
+            reasoning_history(),
+            (
+                &[58, 1_301, 309],
+                &[58, 72, 309],
+                [15_752, 14_523],
+                [92, 161],
+            ),
+        ),
+        (
+            tool_history("small tool result".repeat(30)),
+            (
+                &[508, 103, 616],
+                &[508, 103, 616],
+                [11_227, 11_227],
+                [32, 0],
+            ),
+        ),
+        (
+            tool_history("oversized tool output 🦊".repeat(20_000)),
+            (
+                &[508, 103, 585_042],
+                &[508, 103, 585_042],
+                [595_653, 595_653],
+                [32, 0],
+            ),
+        ),
+        (
+            screenshot_turns(4, image_prompt("Compare these four.", 4)),
+            (
+                &[183, 59, 183, 59, 183, 59, 183, 59, 552],
+                &[183, 59, 183, 59, 183, 59, 183, 59, 552],
+                [27_856, 27_856],
+                [32, 0],
+            ),
+        ),
+        (
+            checkpoint_projection("Prior summary", vec![Message::text(Role::User, "Continue")]),
+            (&[170, 44], &[170, 44], [10_214, 10_214], [32, 0]),
+        ),
     ];
-    for history in &fixtures {
+    for (history, (replayed, without, requests, [system_prompt, tool_schemas])) in &fixtures {
         let costs = image_costs(history, 10_000);
-        for replay in [true, false] {
+        for (replay, pinned, request) in
+            [(true, replayed, requests[0]), (false, without, requests[1])]
+        {
             let estimator = LocalEstimator::new(replay);
-            let previous = estimate_messages_for_context(&history.messages, replay);
+            let tokens = history
+                .messages
+                .iter()
+                .map(|message| estimator.message_tokens(message))
+                .collect::<Vec<_>>();
+            assert_eq!(&tokens, pinned, "replay: {replay}");
+            let total = pinned.iter().sum::<u64>();
+            assert_eq!(estimator.messages_tokens(&history.messages), total);
             assert_eq!(
-                estimator.messages_tokens(&history.messages),
-                previous.tokens
+                estimate_messages_for_context(&history.messages, replay).tokens,
+                total
             );
-            for message in &history.messages {
-                assert_eq!(
-                    estimator.message_tokens(message),
-                    estimate_messages_for_context(std::slice::from_ref(message), replay).tokens
-                );
-            }
             assert_eq!(
                 estimator.request_tokens(history, &costs),
                 TokenEstimate {
-                    tokens: previous.tokens + costs.total(),
+                    tokens: request,
                     method: EstimateMethod::ConservativeUtf8BytesPlusOneEighth,
+                }
+            );
+            assert_eq!(request, total + costs.total());
+            assert_eq!(
+                estimator.fixed_costs(&history.system),
+                FixedContextCosts {
+                    system_prompt: *system_prompt,
+                    tool_schemas: *tool_schemas,
+                    images: 0,
+                    other: 0,
                 }
             );
             assert_eq!(
@@ -1495,6 +1549,7 @@ fn the_local_estimator_reproduces_the_previous_estimates() {
             );
         }
     }
+    let fixtures = fixtures.map(|(history, _)| history);
     let reasoning = &fixtures[0];
     assert!(
         LocalEstimator::REPLAY.messages_tokens(&reasoning.messages)

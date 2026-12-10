@@ -1023,9 +1023,18 @@ async fn the_provider_enum_sends_chat_completions_bytes_unchanged() {
 
     let captured = server.await.unwrap();
     assert_eq!(captured[0].1, captured[1].1, "identical request bytes");
-    let body: Value = serde_json::from_slice(&captured[1].1).unwrap();
-    assert_eq!(body["max_tokens"], 4_096);
-    assert_eq!(body["messages"][2]["reasoning_content"], "earlier thought");
+    // Exactly the bytes OpenAiProvider sent before the enum existed.
+    assert_eq!(
+        String::from_utf8(captured[1].1.clone()).unwrap(),
+        concat!(
+            r#"{"model":"local-qwen4","messages":[{"role":"system","content":"Act carefully."},"#,
+            r#"{"role":"user","content":[{"type":"text","text":"Hello"}]},"#,
+            r#"{"role":"assistant","content":"earlier answer","reasoning_content":"earlier thought"},"#,
+            r#"{"role":"user","content":[{"type":"text","text":"And now?"}]}],"#,
+            r#""stream":true,"max_tokens":4096,"stream_options":{"include_usage":true},"#,
+            r#""reasoning_effort":"high","temperature":1.0,"top_p":0.95,"top_k":20}"#,
+        )
+    );
     assert_eq!(captured[2].1, captured[0].1);
     let no_store = |headers: &[String]| {
         headers
