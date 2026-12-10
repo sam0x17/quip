@@ -35,10 +35,14 @@ const MIB: usize = 1024 * 1024;
 
 /// Longest command `id`, in UTF-8 bytes.
 pub const MAX_RPC_ID_BYTES: usize = 256;
-/// Longest input line without its LF: sixteen images totaling 32 MiB
-/// ([`MAX_PROMPT_IMAGE_BYTES`](crate::MAX_PROMPT_IMAGE_BYTES)) as base64,
-/// plus text.
-pub const MAX_RPC_INPUT_RECORD_BYTES: usize = 48 * MIB;
+/// Longest input line without its LF, counted as encoded. It holds the
+/// largest prompt the daemon accepts however its JSON is escaped: sixteen
+/// images totaling 32 MiB
+/// ([`MAX_PROMPT_IMAGE_BYTES`](crate::MAX_PROMPT_IMAGE_BYTES)) as base64, and
+/// 4 MiB of text ([`MAX_STORED_TEXT_BYTES`](crate::MAX_STORED_TEXT_BYTES))
+/// whose bytes may each take six as `\u00XX` escapes, with over 5 MiB left
+/// for the image objects and the other fields.
+pub const MAX_RPC_INPUT_RECORD_BYTES: usize = 72 * MIB;
 /// Input that parsed requests may hold at once. Reading stdin pauses while
 /// this budget is spent.
 pub const RPC_IN_FLIGHT_INPUT_BYTES: usize = 128 * MIB;

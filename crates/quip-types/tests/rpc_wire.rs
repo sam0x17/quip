@@ -141,7 +141,7 @@ fn parse_failures_name_no_id_and_use_pis_prefix() {
         &parse,
         r#"{"type":"response","command":"parse","success":false,"error":"Failed to parse command: expected value at line 1","code":"parse_error","retryable":false}"#,
     );
-    let large = RpcResponse::parse_failure(RpcErrorCode::TooLarge, "the line is over 48 MiB");
+    let large = RpcResponse::parse_failure(RpcErrorCode::TooLarge, "the line is over 72 MiB");
     assert_eq!(large.code, Some(RpcErrorCode::TooLarge));
     assert_eq!(large.command.as_deref(), Some("parse"));
 }
@@ -378,7 +378,7 @@ fn ready() -> RpcReady {
 #[test]
 fn ready_record_advertises_the_protocol_session_cursor_and_limits() {
     let golden = format!(
-        r#"{{"type":"rpc_ready","protocol":"quip-rpc","version":1,"minVersion":1,"quipVersion":"0.1.0","session":{{"id":"{SESSION}","ephemeral":false,"cwd":"/abs","name":""}},"eventCursor":1234,"limits":{{"maxInputRecordBytes":50331648,"maxInFlight":32,"maxOutputRecordBytes":67108864,"outputBudgetBytes":134217728}},"capabilities":["cancel","subscribe","get_events","journal_events","inline_images","extension_ui"]}}"#
+        r#"{{"type":"rpc_ready","protocol":"quip-rpc","version":1,"minVersion":1,"quipVersion":"0.1.0","session":{{"id":"{SESSION}","ephemeral":false,"cwd":"/abs","name":""}},"eventCursor":1234,"limits":{{"maxInputRecordBytes":75497472,"maxInFlight":32,"maxOutputRecordBytes":67108864,"outputBudgetBytes":134217728}},"capabilities":["cancel","subscribe","get_events","journal_events","inline_images","extension_ui"]}}"#
     );
     assert_golden(&RpcEvent::RpcReady(Box::new(ready())), &golden);
     assert_ignores_unknown_fields(&ready());
@@ -416,16 +416,20 @@ fn ready_session_names_the_bound_chat() {
 #[test]
 fn limits_hold_the_largest_prompt_and_order_their_budgets() {
     let limits = RpcLimits::DEFAULT;
-    assert_eq!(limits.max_input_record_bytes, 48 << 20);
+    assert_eq!(limits.max_input_record_bytes, 72 << 20);
     assert_eq!(limits.max_in_flight, 32);
     assert_eq!(limits.max_output_record_bytes, 64 << 20);
     assert_eq!(limits.output_budget_bytes, 128 << 20);
 
     const {
-        // Sixteen images totaling 32 MiB, as base64, fit in one input line
-        // with room left for the message text.
+        // Sixteen images totaling 32 MiB as base64, and 4 MiB of text with
+        // every byte escaped as `\u00XX`, fit in one input line with 5 MiB
+        // left for the image objects, the other fields and the `\/` some
+        // encoders write for the `/` in base64.
         let images = MAX_PROMPT_IMAGE_BYTES.div_ceil(3) * 4;
-        assert!(images + MAX_STORED_TEXT_BYTES < MAX_RPC_INPUT_RECORD_BYTES);
+        let text = 6 * MAX_STORED_TEXT_BYTES;
+        assert!(images + text + (5 << 20) < MAX_RPC_INPUT_RECORD_BYTES);
+        // One largest line may be in flight beside smaller ones.
         assert!(MAX_RPC_INPUT_RECORD_BYTES <= RPC_IN_FLIGHT_INPUT_BYTES);
         assert!(MAX_RPC_OUTPUT_RECORD_BYTES <= RPC_RESPONSE_QUEUE_BYTES);
         assert!(RPC_EVENT_QUEUE_BYTES < MAX_RPC_OUTPUT_RECORD_BYTES);
@@ -436,6 +440,54 @@ fn limits_hold_the_largest_prompt_and_order_their_budgets() {
         assert!(RPC_GENERAL_IDLE_CLOSE.as_secs() < 60);
         assert!(RPC_ANCHOR_KEEPALIVE.as_secs() < 60);
         assert!(RPC_HANDSHAKE_TIMEOUT.as_secs() < RPC_BARRIER_TIMEOUT.as_secs());
+    }
+}
+
+/// Counts the bytes written to it.
+#[derive(Default)]
+struct Counter(usize);
+
+impl std::io::Write for Counter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn input_lines_hold_the_largest_prompt_however_its_text_is_escaped() {
+    // Sixteen images of 2 MiB each total the 32 MiB a prompt may attach.
+    let image_bytes = MAX_PROMPT_IMAGE_BYTES / MAX_PROMPT_IMAGES;
+    let data = "A".repeat(image_bytes.div_ceil(3) * 4);
+    let base64 = MAX_PROMPT_IMAGES * data.len();
+    let images: Vec<_> = (0..MAX_PROMPT_IMAGES)
+        .map(|_| json!({"type": "image", "data": data, "mimeType": "image/png"}))
+        .collect();
+    drop(data);
+    let mut command = json!({
+        "id": "r".repeat(MAX_RPC_ID_BYTES),
+        "type": "prompt",
+        "message": "",
+        "images": images,
+        "streamingBehavior": "followUp",
+        "expectedRevision": u64::MAX
+    });
+    drop(images);
+    // The 4 MiB of text a prompt may hold, as plain text and as terminal
+    // escapes, which take the most room: six bytes each.
+    for (unit, escaped) in [("a", 1), ("\u{1b}", 6)] {
+        command["message"] = Value::String(unit.repeat(MAX_STORED_TEXT_BYTES));
+        let mut line = Counter::default();
+        serde_json::to_writer(&mut line, &command).unwrap();
+        assert!(
+            line.0 > base64 + escaped * MAX_STORED_TEXT_BYTES,
+            "{unit:?}"
+        );
+        assert!(line.0 <= MAX_RPC_INPUT_RECORD_BYTES, "{unit:?}: {}", line.0);
     }
 }
 
