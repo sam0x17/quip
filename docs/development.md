@@ -1077,7 +1077,7 @@ checks version requirements on local path dependencies, and lists each package's
 files. It requires source targets, README, and the MIT license, and rejects files
 outside the declared source/test and package-metadata paths.
 
-`quip-test-support` is a workspace-only test harness, as `quip-bench` will be.
+`quip-test-support` and `quip-bench` are workspace-only test harnesses.
 A product crate may list a harness only as a development dependency with a path
 and no version, which Cargo strips when it packages the crate. CI rejects a
 normal, build, or versioned dependency on a harness. Harnesses are never
@@ -1102,8 +1102,8 @@ Cargo reads the workspace lock and fetches any missing dependencies into its
 usual cache. The script verifies their SHA-256 digests and copies them to a
 temporary local registry. It then runs Cargo offline with a fresh build
 directory and Cargo home. Cargo packages and builds each workspace member
-except the test harnesses. That will leave out `quip-bench` too, which will
-depend on `quip-test-support`. Normal and build dependencies set the order. The run
+except the test harnesses, `quip-test-support` and `quip-bench` (which
+depends on `quip-test-support`). Normal and build dependencies set the order. The run
 fails if a versioned local development dependency is not yet staged or a crate
 depends on a harness other than through a path-only development dependency.
 The script checks each archive's lockfile against the staged digests before
@@ -1197,6 +1197,43 @@ Run the package's self-tests with:
 
 ```sh
 cargo test -p quip-test-support --all-targets --locked
+```
+
+### Synthetic performance fixtures
+
+`crates/quip-bench` is the performance harness. Like `quip-test-support` it is
+never packaged, and it depends on that package by path for the OpenAI stream
+builders. Its `synth` module generates deterministic histories from a profile
+and a seed with no model or network: `tail` (the shared 320-node, 25K-token
+tail), `tiny`, `small`, `medium`, `long`, `long-active`, `active@N`, `xl` and
+`host-heavy`. Sizes are nominal tokens, a quarter of the UTF-8 bytes. Every
+history profile ends with the same tail, whose last answer carries
+`⟦quip-tail-1⟧`, and each active window holds at most 12 images and 75% of the
+request's image bytes. The same profile and seed give the same digest on every
+platform and compiler; `tests/synth_determinism.rs` pins `tiny` and `tail`, and
+a change that alters them on purpose bumps `SYNTH_VERSION`. Histories go to
+memory (`MemorySink`), to OpenAI stream scripts for a fake backend
+(`SseScriptSink`), or into a journal through `Store::execute` (`StoreSink`),
+which uses only the session, append, fork, mail, archive and run commands and
+checks that every node and blob lands as generated.
+
+`fixtures::FixtureCache` builds a profile into a journal with its blobs,
+environment snapshots and a Git project template, keyed by
+`<profile>-s<seed>-d<digest12>-j<SCHEMA_VERSION>`, so a generator, location,
+template or schema change builds a new fixture. Builders take a per-key lock
+and rename a finished build into place. A run copies the state into its own
+directory with `Fixture::copy_state` and resets the project with
+`Fixture::reset_cwd`; the fixture itself is never opened by a daemon and never
+holds `binding.json`. The default cache is `.local/perf/fixtures` in the
+checkout, which Git ignores; tests build fixtures in temporary directories
+instead. `guard::Guard` refuses every live and legacy state and config
+directory (`~/.local/share/quip`, `~/.quip`, the `strapon` and qwen-pi
+directories and their environment overrides), anything with a
+`service/owner.json`, a `binding.json` the harness did not create and a socket
+a live daemon answers on. Run the harness's tests with:
+
+```sh
+cargo test -p quip-bench --all-targets --locked
 ```
 
 ### Fault injection

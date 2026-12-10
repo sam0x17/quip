@@ -133,9 +133,9 @@ its own.
 
 Fixtures keep the journal at the schema step their commands needed (the base
 step for every profile but `host-heavy`, whose archives activate the last
-one); `manifest.journal_user_version` records it. In a release build on an M-series Mac,
-`long` builds in about a second (14 MB of journal), `xl` in about 3 s
-(130 MB) and `host-heavy` in about 45 s (490 MB).
+one); `manifest.journal_user_version` records it. In a release build on an
+M-series Mac, `long` builds in about a second (14 MB of journal), `xl` in
+about 3 s (130 MB) and `host-heavy` in about 45 s (490 MB).
 
 ## Guard (`guard`)
 

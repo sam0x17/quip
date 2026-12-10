@@ -54,9 +54,11 @@ impl Events for Vec<Event> {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Checkpoints {
     None,
-    /// One compaction once the active window reaches this many tokens.
+    /// One compaction before a turn would take the active window to this
+    /// many tokens.
     Once(u64),
-    /// A compaction whenever the active window reaches this many tokens.
+    /// A compaction before every turn that would take the active window to
+    /// this many tokens.
     Every(u64),
 }
 
