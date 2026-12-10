@@ -251,6 +251,24 @@ async fn a_stopped_worker_ends_every_wait() {
 }
 
 #[tokio::test]
+async fn a_job_that_panics_ends_every_wait_while_handles_remain() {
+    let (journal, bus, worker) = worker();
+    let id = create(&journal).await;
+    settle(&journal).await;
+    let mut commits = journal.watch_commits(id);
+    assert!(
+        journal
+            .call(|_| -> quip_store::Result<()> { panic!("injected job panic") })
+            .await
+            .is_err()
+    );
+    assert!(worker.join().is_err());
+    assert!(timeout(WAIT, commits.changed()).await.unwrap().is_err());
+    assert!(journal.watch_commits(id).changed().await.is_err());
+    assert_eq!(state(&bus), (None, 0));
+}
+
+#[tokio::test]
 async fn an_ephemeral_chat_publishes_its_own_commits_on_its_own_bus() {
     let (durable, durable_bus, _worker) = worker();
     for _ in 0..3 {

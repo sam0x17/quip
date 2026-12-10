@@ -130,14 +130,25 @@ impl CommitBus {
 
 /// A journal worker's loop: runs each job in order until every handle is
 /// gone, publishing each job's commits before the next job starts, then
-/// closes the bus. Publish once before handing out the first handle, so the
-/// bus knows where the journal ends before anyone can watch it.
+/// closes the bus. A job that panics stops the worker and closes the bus as
+/// it unwinds. Publish once before handing out the first handle, so the bus
+/// knows where the journal ends before anyone can watch it.
 pub(crate) fn run_jobs(store: &mut Store, jobs: &mut mpsc::Receiver<Job>, commits: &CommitBus) {
+    let _close = CloseOnDrop(commits);
     while let Some(job) = jobs.blocking_recv() {
         job(store);
         commits.publish(store);
     }
-    commits.close();
+}
+
+/// Closes the bus however the worker's loop ends, so that live handles do
+/// not leave a stopped worker's watchers waiting.
+struct CloseOnDrop<'a>(&'a CommitBus);
+
+impl Drop for CloseOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.close();
+    }
 }
 
 #[cfg(test)]
