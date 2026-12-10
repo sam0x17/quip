@@ -989,11 +989,14 @@ the same chat again, as a tree change does, connects nothing new.
 takes a server that connects, is connected, disconnected or failed. Without a
 name it picks the only such server, or the only one that failed or
 disconnected, and otherwise asks which in Pi's selector, which takes the
-editor's place until Enter, Escape or Ctrl+C. It then waits for the attempt and
-reports `Reconnected to MCP server "<name>" (<state>).`, or the error's first
-line. Pi signs in to OAuth servers with `/mcp login` and `/mcp logout`; Quip's
-servers use bearer credentials from the settings, so these say how to
-configure one instead. An unknown server name is an error. Subcommands
+editor's place until Enter, Escape or Ctrl+C. A question that arrives while a
+dialog, the tree, or the model or settings panel is open waits until it
+closes, and a reconnect picked without asking leaves a delete confirmation
+open. It then waits for the attempt and reports
+`Reconnected to MCP server "<name>" (<state>).`, or the error's first line. Pi
+signs in to OAuth servers with `/mcp login` and `/mcp logout`; Quip's servers
+use bearer credentials from the settings, so these say how to configure one
+instead. An unknown server name is an error. Subcommands
 started right after opening a chat wait for its servers to settle, as Pi's
 wait for the startup connections. Other arguments show Pi's usage. Tab
 completes the subcommands and, after `reconnect `, the chat's servers with
