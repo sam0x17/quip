@@ -1,0 +1,21 @@
+[package]
+name = "quip-secrets"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Known-value and token-shape secret redaction shared by Quip's client and daemon"
+documentation = "https://docs.rs/quip-secrets"
+keywords = ["redaction", "secrets", "credentials", "api-keys", "quip"]
+categories = ["text-processing", "security"]
+readme = "README.md"
+include = ["src/**", "tests/**", "Cargo.toml", "README.md", "LICENSE"]
+
+[lints]
+workspace = true
+
+[dependencies]
+aho-corasick = "1.1.5"
+regex = "1.13.2"

@@ -1274,6 +1274,14 @@ mod tests {
         assert_eq!(modal.selected, 2);
         modal.key(key(KeyCode::Esc));
         assert_eq!(modal.selected, 6);
+        // One-turn answers for paused chats toggle in place.
+        use quip_types::PausedRootMail;
+        assert_eq!(modal.draft.agents.mail.paused_root, PausedRootMail::Hold);
+        select(&mut modal, 7);
+        assert_eq!(modal.draft.agents.mail.paused_root, PausedRootMail::OneTurn);
+        assert_eq!(modal.selected, 7);
+        modal.key(key(KeyCode::Char(' ')));
+        assert_eq!(modal.draft.agents.mail.paused_root, PausedRootMail::Hold);
         modal.key(key(KeyCode::Esc));
         assert_eq!(modal.selected, 10);
         assert_eq!(modal.key(key(KeyCode::Esc)), Effect::Close);

@@ -4,6 +4,7 @@ use crate::{
     engine::{EngineShutdownPermit, ManagedEngine},
     execution::{Supervisor, protocol},
     journal::JournalHandle,
+    settings::LiveSettings,
 };
 use quip_types::*;
 use std::sync::{Arc, Mutex};
@@ -69,6 +70,9 @@ pub(crate) struct LifecycleControl {
 
 pub(crate) struct Lifecycle {
     status: LifecycleStatus,
+    /// Reported by inspections, which read it on a blocking thread. Absent
+    /// when the daemon has no settings baseline.
+    pub settings: Option<Arc<LiveSettings>>,
     pub admission: Admission,
     pauses_recorded: bool,
     commit_attempted: bool,
@@ -85,7 +89,9 @@ impl Lifecycle {
                 generation: 0,
                 admission_open: true,
                 operation: None,
+                settings: None,
             },
+            settings: None,
             admission: Admission::new(),
             pauses_recorded: false,
             commit_attempted: false,
@@ -143,6 +149,26 @@ impl Lifecycle {
         supervisor: Option<&Supervisor>,
         engine: Option<&mut ManagedEngine>,
     ) -> Option<oneshot::Receiver<()>> {
+        // Reading the settings file can take a parse, so it happens off the
+        // daemon loop, and the reply follows when it is done.
+        if let (LifecycleCommand::Inspect, Some(live)) = (&control.command, &self.settings) {
+            let mut status = self.status();
+            let live = Arc::clone(live);
+            tokio::spawn(async move {
+                let response = match tokio::task::spawn_blocking(move || live.status()).await {
+                    Ok(settings) => {
+                        status.settings = Some(settings);
+                        Ok(ServerResult::Lifecycle(status))
+                    }
+                    Err(_) => Err(protocol(
+                        ErrorCode::Internal,
+                        "the settings inspection stopped",
+                    )),
+                };
+                let _ = control.reply.send(response);
+            });
+            return None;
+        }
         let commit = matches!(&control.command, LifecycleCommand::Commit { .. });
         let response = self
             .command(control.command, journal, supervisor, engine)
@@ -166,6 +192,7 @@ impl Lifecycle {
         engine: Option<&mut ManagedEngine>,
     ) -> std::result::Result<LifecycleStatus, ProtocolError> {
         let ticket = match &command {
+            // `handle` adds the live settings.
             LifecycleCommand::Inspect => return Ok(self.status()),
             LifecycleCommand::Prepare { ticket }
             | LifecycleCommand::Commit { ticket }

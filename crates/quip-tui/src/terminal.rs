@@ -3,8 +3,9 @@ use base64::Engine;
 use crossterm::{
     cursor::{Hide, MoveDown, MoveTo, MoveToColumn, MoveUp, Show},
     event::{
-        DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+        DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+        EnableFocusChange, EnableMouseCapture, KeyboardEnhancementFlags,
+        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute, queue,
     style::{Attribute, Print, SetAttribute, SetStyle},
@@ -256,13 +257,16 @@ impl TerminalGuard {
         let mut keyboard = false;
         let setup = (|| -> io::Result<_> {
             let mut output = io::stdout();
+            // Like Pi's alternate screen, fullscreen also reports focus
+            // changes, so a drag the terminal loses ends there.
             if mode == TerminalMode::Fullscreen {
                 execute!(
                     output,
                     EnterAlternateScreen,
                     Clear(ClearType::All),
                     MoveTo(0, 0),
-                    EnableMouseCapture
+                    EnableMouseCapture,
+                    EnableFocusChange
                 )?;
             }
             enable_keyboard(&mut output)?;
@@ -294,7 +298,13 @@ impl TerminalGuard {
             self.keyboard = false;
         }
         self.mode = TerminalMode::Fullscreen;
-        execute!(output, EnterAlternateScreen, EnableMouseCapture, Hide)?;
+        execute!(
+            output,
+            EnterAlternateScreen,
+            EnableMouseCapture,
+            EnableFocusChange,
+            Hide
+        )?;
         enable_keyboard(&mut output)?;
         self.keyboard = true;
         self.terminal = Terminal::new(CrosstermBackend::new(output))?;
@@ -381,7 +391,34 @@ fn write_rows(output: &mut impl Write, width: u16, lines: &[Line<'_>]) -> io::Re
 }
 
 fn write_row(output: &mut impl Write, width: u16, line: &Line<'_>) -> io::Result<()> {
-    let mut remaining = usize::from(width);
+    let remaining = write_spans(output, usize::from(width), line)?;
+    if remaining > 0 {
+        queue!(
+            output,
+            SetAttribute(Attribute::Reset),
+            SetStyle(line.style.into_crossterm()),
+            Clear(ClearType::UntilNewLine)
+        )?;
+    }
+    queue!(output, SetAttribute(Attribute::Reset))
+}
+
+/// A line as the styled text [`write_row`] sends for it in a row of `width` columns, ending with a
+/// reset but without the clear to the end of the row, and the columns that text covers. Like the
+/// row, it is cut at `width`. `/debug` records rows this way.
+pub(crate) fn line_to_ansi(line: &Line<'_>, width: u16) -> (String, usize) {
+    let mut bytes = Vec::new();
+    let remaining = write_spans(&mut bytes, usize::from(width), line)
+        .and_then(|remaining| queue!(bytes, SetAttribute(Attribute::Reset)).map(|()| remaining))
+        .expect("writing to memory cannot fail");
+    let text = String::from_utf8(bytes).expect("styled text stays UTF-8");
+    (text, usize::from(width) - remaining)
+}
+
+/// Write a line's spans, each after a reset and its SGR style, up to `width` columns. Returns
+/// the columns left over.
+fn write_spans(output: &mut impl Write, width: usize, line: &Line<'_>) -> io::Result<usize> {
+    let mut remaining = width;
     for span in &line.spans {
         let text = truncate(&span.content, remaining, "");
         remaining -= text.width();
@@ -395,33 +432,7 @@ fn write_row(output: &mut impl Write, width: u16, line: &Line<'_>) -> io::Result
             break;
         }
     }
-    if remaining > 0 {
-        queue!(
-            output,
-            SetAttribute(Attribute::Reset),
-            SetStyle(line.style.into_crossterm()),
-            Clear(ClearType::UntilNewLine)
-        )?;
-    }
-    queue!(output, SetAttribute(Attribute::Reset))
-}
-
-/// Pi 1.8.0 swaps several fullscreen bindings on Windows and WSL, where
-/// terminals intercept Ctrl+Shift+F and Ctrl+Shift+Up/Down. WSL shells set
-/// one of these variables; services and some terminals only reveal the
-/// kernel name, as in Pi's `isWSL`.
-pub(crate) fn windows_keybindings() -> bool {
-    static WINDOWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *WINDOWS.get_or_init(|| {
-        cfg!(target_os = "linux")
-            && (["WSL_DISTRO_NAME", "WSL_INTEROP", "WSLENV"]
-                .iter()
-                .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
-                || std::fs::read_to_string("/proc/version").is_ok_and(|release| {
-                    let release = release.to_ascii_lowercase();
-                    release.contains("microsoft") || release.contains("wsl")
-                }))
-    })
+    Ok(remaining)
 }
 
 fn enable_keyboard(output: &mut impl Write) -> io::Result<()> {
@@ -442,7 +453,12 @@ fn restore(mode: TerminalMode, keyboard: &mut bool) -> io::Result<()> {
         Ok(())
     };
     let alternate = if mode == TerminalMode::Fullscreen {
-        execute!(output, DisableMouseCapture, LeaveAlternateScreen)
+        execute!(
+            output,
+            DisableFocusChange,
+            DisableMouseCapture,
+            LeaveAlternateScreen
+        )
     } else {
         Ok(())
     };
@@ -460,5 +476,57 @@ impl Drop for TerminalGuard {
         if self.active {
             let _ = restore(self.mode, &mut self.keyboard);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{
+        style::{Color, Modifier, Style},
+        text::Span,
+    };
+
+    #[test]
+    fn line_to_ansi_is_the_row_without_the_clear_to_its_end() {
+        let line = Line::from(vec![
+            Span::styled(
+                "ab",
+                Style::new()
+                    .fg(Color::Indexed(4))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("界"),
+        ])
+        .style(Style::new().bg(Color::Indexed(1)));
+        let (ansi, width) = line_to_ansi(&line, 4);
+        assert_eq!(
+            ansi,
+            "\x1b[0m\x1b[48;5;1m\x1b[38;5;4m\x1b[1mab\x1b[0m\x1b[48;5;1m界\x1b[0m"
+        );
+        assert_eq!(width, 4);
+        // A row exactly as wide as the line sends the same bytes.
+        let mut row = Vec::new();
+        write_row(&mut row, 4, &line).unwrap();
+        assert_eq!(String::from_utf8(row).unwrap(), ansi);
+        // A wider row also clears to its end in the line's style.
+        assert_eq!(line_to_ansi(&line, 10), (ansi.clone(), 4));
+        let mut row = Vec::new();
+        write_row(&mut row, 10, &line).unwrap();
+        let row = String::from_utf8(row).unwrap();
+        assert!(row.starts_with(ansi.strip_suffix("\x1b[0m").unwrap()));
+        assert!(row.ends_with("\x1b[0m\x1b[48;5;1m\x1b[K\x1b[0m"));
+        // A narrower row is cut as the row is, here before the wide character that would not fit.
+        let (cut, width) = line_to_ansi(&line, 3);
+        assert_eq!(
+            cut,
+            "\x1b[0m\x1b[48;5;1m\x1b[38;5;4m\x1b[1mab\x1b[0m\x1b[48;5;1m\x1b[0m"
+        );
+        assert_eq!(width, 2);
+        let mut row = Vec::new();
+        write_row(&mut row, 3, &line).unwrap();
+        let row = String::from_utf8(row).unwrap();
+        assert!(row.starts_with(cut.strip_suffix("\x1b[0m").unwrap()));
+        assert!(row.ends_with("\x1b[K\x1b[0m"));
     }
 }

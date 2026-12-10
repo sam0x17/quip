@@ -13,9 +13,11 @@ mod commands;
 mod compact;
 mod ephemeral;
 mod error;
+mod foreign_import;
 mod goals;
 mod input_queue;
 mod migration;
+mod model_retry;
 mod pi_import;
 mod schema;
 mod session_stats;
@@ -25,19 +27,32 @@ mod tool_summaries;
 mod transfer;
 mod user_shell;
 
-pub use agents::turns::{AgentTurnClaim, AgentTurnTrigger};
-pub use agents::{AgentActor, AgentExecution, AgentPolicy};
+pub use agents::delivery::MailLimits;
+pub use agents::turns::{AgentClaim, AgentTurnClaim};
+pub use agents::{
+    AgentActor, AgentExecution, AgentPolicy, FinalReply, InboxQuery, JobEnding, JobLimits,
+    MailView, NewJob, RunFence,
+};
 pub use blobs::{BlobReader, BlobStore, MAX_BLOB_RANGE_BYTES};
 pub use branch_summary::BranchSummaryPlan;
+pub use compact::checkpoint_payload;
 pub use error::{Result, StoreError};
+pub use foreign_import::{
+    ForeignCheckpoint, ForeignEntryRole, ForeignImportDetails, ForeignImportMetadata,
+    ForeignImportOutcome, ForeignImportRequest, ForeignImportRevision, ForeignSourceIdentity,
+    MAX_FOREIGN_NODES, MAX_FOREIGN_PAYLOAD_BYTES, MAX_FOREIGN_SOURCE_BYTES,
+    MAX_FOREIGN_TITLE_BYTES, PreparedForeignImport, PreparedForeignNode, check_foreign_descriptors,
+    check_foreign_entries,
+};
 pub use goals::{
     GOAL_EVENT_MEDIA_TYPE, GOAL_STATE_MEDIA_TYPE, GoalOperationExecution, GoalTransaction,
 };
-pub use input_queue::InputAdvance;
+pub use input_queue::{InputAdvance, InputBoundary};
 pub use pi_import::{
     PiImportBranch, PiImportEntryMapping, PiImportOutcome, PiImportRequest, PiImportRevision,
     PreparedImport, PreparedImportEntry,
 };
+pub use quip_types::AgentTurnTrigger;
 pub use schema::SCHEMA_VERSION;
 pub use tool_patch::{PatchSource, ToolPatchRecord, ToolPatchText};
 pub use transfer::{
@@ -64,6 +79,7 @@ pub const MAX_PAGE_BYTES: usize = 2 * 1024 * 1024;
 pub struct Store {
     connection: Connection,
     path: Option<PathBuf>,
+    limits: MailLimits,
 }
 
 /// Whether this transaction applied a command or returned its historical receipt.
@@ -133,10 +149,11 @@ impl Store {
         }
         let path = std::path::absolute(path)?;
         let mut connection = Connection::open(&path)?;
-        schema::initialize(&mut connection)?;
+        schema::initialize(&mut connection, Some(&path))?;
         Ok(Self {
             connection,
             path: Some(path),
+            limits: MailLimits::default(),
         })
     }
 
@@ -144,10 +161,11 @@ impl Store {
         let mut connection = Connection::open_in_memory()?;
         // Temporary b-trees (including sorts) must stay in this process too.
         connection.pragma_update(None, "temp_store", "MEMORY")?;
-        schema::initialize(&mut connection)?;
+        schema::initialize(&mut connection, None)?;
         Ok(Self {
             connection,
             path: None,
+            limits: MailLimits::default(),
         })
     }
 
@@ -253,6 +271,7 @@ impl Store {
             shell,
             goal: None,
             agent: self.agent_card(id)?,
+            mail: None,
         })
     }
     pub fn get_branch(&self, id: BranchId) -> Result<Branch> {
@@ -389,6 +408,21 @@ impl Store {
         read_history_page(&self.connection, branch.session_id, start, None, limit)
     }
 
+    /// A page of `node` and its ancestors, newest first: `node` itself, then
+    /// its parent, and so on. Continue from the last node's parent. The node
+    /// must belong to the session.
+    pub fn read_ancestry(
+        &self,
+        session_id: SessionId,
+        node: NodeId,
+        limit: u32,
+    ) -> Result<Vec<ConversationNode>> {
+        query_limit(limit)?;
+        session(&self.connection, session_id)?;
+        commands::own_node(&self.connection, session_id, node)?;
+        read_history_page(&self.connection, session_id, Some(node), None, limit)
+    }
+
     pub fn read_events(&self, after: EventSequence, limit: u32) -> Result<Vec<JournalEvent>> {
         query_limit(limit)?;
         let mut stmt = self.connection.prepare(
@@ -441,6 +475,159 @@ impl Store {
         last_sequence(&self.connection)
     }
 
+    /// One chat's events after `after`, oldest first, read through the
+    /// `events_session` index. Pages are bounded as [`Store::read_events`]
+    /// pages are; continue from the last returned sequence.
+    pub fn read_session_events(
+        &self,
+        session_id: SessionId,
+        after: EventSequence,
+        limit: u32,
+    ) -> Result<Vec<JournalEvent>> {
+        query_limit(limit)?;
+        session(&self.connection, session_id)?;
+        let mut stmt = self.connection.prepare(
+            "SELECT sequence, version, recorded_at, event FROM events WHERE session_id = ?1 AND sequence > ?2 ORDER BY sequence LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![session_id.to_string(), sql_integer(after)?, limit],
+            |r| {
+                Ok((
+                    read_u64(r, 0)?,
+                    r.get::<_, u32>(1)?,
+                    read_u64(r, 2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            },
+        )?;
+        let mut result = Vec::new();
+        let mut bytes = 0;
+        for r in rows {
+            let (sequence, version, recorded_at, payload) = r?;
+            check_record(&payload)?;
+            let size = payload.len() + 256;
+            if !result.is_empty() && bytes + size > MAX_PAGE_BYTES {
+                break;
+            }
+            bytes += size;
+            result.push(JournalEvent {
+                sequence,
+                version,
+                recorded_at,
+                session_id,
+                event: serde_json::from_str(&payload)?,
+            });
+        }
+        Ok(result)
+    }
+
+    /// The sequence of one chat's newest event, or 0 if it has none.
+    pub fn session_head(&self, session_id: SessionId) -> Result<EventSequence> {
+        session(&self.connection, session_id)?;
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT sequence FROM events WHERE session_id = ?1 ORDER BY sequence DESC LIMIT 1",
+                [session_id.to_string()],
+                |r| read_u64(r, 0),
+            )
+            .optional()?
+            .unwrap_or(0))
+    }
+
+    /// Every chat with events after `after`, each with the sequence of its
+    /// newest event, in no particular order. A caller that remembers the
+    /// [`Store::last_event_sequence`] it last read learns which chats later
+    /// commits touched; numbers a rolled-back transaction used are never
+    /// reported, though a later commit may use them again.
+    pub fn session_heads_since(
+        &self,
+        after: EventSequence,
+    ) -> Result<Vec<(SessionId, EventSequence)>> {
+        // Without NOT INDEXED, SQLite groups by walking all of `events_session`
+        // instead of reading only the rows after the cursor.
+        let mut stmt = self.connection.prepare(
+            "SELECT session_id, max(sequence) FROM events NOT INDEXED WHERE sequence > ?1 GROUP BY session_id",
+        )?;
+        let rows = stmt.query_map([sql_integer(after)?], |r| {
+            Ok((r.get::<_, String>(0)?, read_u64(r, 1)?))
+        })?;
+        rows.map(|r| {
+            let (session_id, head) = r?;
+            let session_id = session_id
+                .parse()
+                .map_err(|_| StoreError::Corrupt("invalid journal session ID".into()))?;
+            Ok((session_id, head))
+        })
+        .collect()
+    }
+
+    /// One chat's nodes after `after`, in the order they were appended, read
+    /// through the `nodes_session` index. Every node comes after its parent.
+    /// `after` is an exclusive cursor; one that is not this chat's node, as
+    /// another chat's is not, is not found. Pages are bounded as
+    /// [`Store::read_events`] pages are; continue from the last returned node.
+    pub fn read_session_nodes(
+        &self,
+        session_id: SessionId,
+        after: Option<NodeId>,
+        limit: u32,
+    ) -> Result<Vec<ConversationNode>> {
+        query_limit(limit)?;
+        let c = &self.connection;
+        session(c, session_id)?;
+        let ordinal = match after {
+            None => 0,
+            Some(node_id) => c
+                .query_row(
+                    "SELECT ordinal FROM nodes WHERE id = ?1 AND session_id = ?2",
+                    params![node_id.to_string(), session_id.to_string()],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?
+                .ok_or_else(|| StoreError::NotFound {
+                    kind: "node",
+                    id: node_id.to_string(),
+                })?,
+        };
+        page_records(
+            c,
+            "SELECT record FROM nodes INDEXED BY nodes_session WHERE session_id = ?1 AND ordinal > ?2 ORDER BY ordinal LIMIT ?3",
+            params![session_id.to_string(), ordinal, limit],
+        )
+    }
+
+    /// When each of `ids`, all nodes of one chat, was appended, in the order
+    /// given, read without decoding the nodes. At most [`MAX_QUERY_ITEMS`]
+    /// IDs are read at once.
+    pub fn session_node_times(
+        &self,
+        session_id: SessionId,
+        ids: &[NodeId],
+    ) -> Result<Vec<TimestampMs>> {
+        query_limit(u32::try_from(ids.len()).unwrap_or(u32::MAX))?;
+        let c = &self.connection;
+        session(c, session_id)?;
+        let mut query = c.prepare(
+            "SELECT json_extract(record, '$.created_at') FROM nodes WHERE id = ?1 AND session_id = ?2",
+        )?;
+        ids.iter()
+            .map(|id| {
+                let time: Option<i64> = query
+                    .query_row(params![id.to_string(), session_id.to_string()], |row| {
+                        row.get(0)
+                    })
+                    .optional()?
+                    .ok_or_else(|| StoreError::NotFound {
+                        kind: "node",
+                        id: id.to_string(),
+                    })?;
+                time.and_then(|time| TimestampMs::try_from(time).ok())
+                    .ok_or_else(|| StoreError::Corrupt(format!("node {id} has no creation time")))
+            })
+            .collect()
+    }
+
     /// Only the current daemon directory-lock owner may invoke recovery.
     /// Prepared invocations never crossed the dispatch boundary and stay prepared.
     pub fn recover_interrupted(&mut self, now: TimestampMs) -> Result<Vec<Run>> {
@@ -457,9 +644,6 @@ impl Store {
         let mut changed = Vec::new();
         for mut run in runs {
             let active = matches!(run.state, RunState::Running | RunState::Waiting);
-            if active {
-                agents::recovery::recover_known_tools(&tx, &run, now)?;
-            }
             let unknown = commands::mark_started_unknown(&tx, &run, now)?;
             if active || unknown {
                 run.epoch = increment(run.epoch)?;
@@ -486,6 +670,8 @@ impl Store {
                         }
                         .into(),
                     );
+                    // A scheduled retry is never resumed at startup (Q1).
+                    model_retry::stamp(&mut run);
                 }
                 put_run(&tx, &run)?;
                 emit(&tx, run.session_id, Event::RunChanged(run.clone()), now)?;
@@ -502,9 +688,19 @@ impl Store {
 /// Callers must include envelope overhead or reserve room before spilling data;
 /// validating only a payload does not guarantee its eventual record fits.
 pub fn validate_record_size<T: Serialize + ?Sized>(value: &T) -> Result<()> {
+    validate_record_size_within(value, MAX_RECORD_BYTES)
+}
+
+/// [`validate_record_size`] against a smaller limit, for content that a
+/// record wraps.
+pub(crate) fn validate_record_size_within<T: Serialize + ?Sized>(
+    value: &T,
+    limit: usize,
+) -> Result<()> {
     #[derive(Default)]
     struct Counter {
         bytes: usize,
+        limit: usize,
         exceeded: bool,
     }
     impl std::io::Write for Counter {
@@ -512,7 +708,7 @@ pub fn validate_record_size<T: Serialize + ?Sized>(value: &T) -> Result<()> {
             let Some(bytes) = self
                 .bytes
                 .checked_add(value.len())
-                .filter(|&n| n <= MAX_RECORD_BYTES)
+                .filter(|&n| n <= self.limit)
             else {
                 self.exceeded = true;
                 return Err(std::io::Error::other("record size limit exceeded"));
@@ -524,7 +720,10 @@ pub fn validate_record_size<T: Serialize + ?Sized>(value: &T) -> Result<()> {
             Ok(())
         }
     }
-    let mut counter = Counter::default();
+    let mut counter = Counter {
+        limit,
+        ..Counter::default()
+    };
     let result = serde_json::to_writer(&mut counter, value);
     if counter.exceeded {
         return Err(StoreError::Invalid(
@@ -555,7 +754,13 @@ fn execute_command(
         || (after == before
             && !matches!(
                 request.command,
-                Command::NavigateTree { .. } | Command::TakeQueuedInputs { .. }
+                Command::NavigateTree { .. }
+                    | Command::TakeQueuedInputs { .. }
+                    // Success without a retry record changes nothing.
+                    | Command::RecordModelRetry {
+                        update: ModelRetryUpdate::Succeeded,
+                        ..
+                    }
             ))
     {
         return Err(StoreError::Corrupt(
@@ -801,14 +1006,24 @@ fn read_mail(
 
 fn mailbox(c: &Connection, id: SessionId) -> Result<MailboxCursor> {
     session(c, id)?;
+    // Before waking mail, nothing tracked what a model had answered, so
+    // everything consumed counts as read.
+    let read = if schema::version(c)? >= schema::AGENT_COMMS_SCHEMA_VERSION {
+        "read"
+    } else {
+        "consumed"
+    };
     Ok(c.query_row(
-        "SELECT accepted, delivered, consumed FROM mailbox_cursors WHERE session_id = ?1",
+        &format!(
+            "SELECT accepted, delivered, consumed, {read} FROM mailbox_cursors WHERE session_id = ?1"
+        ),
         [id.to_string()],
         |r| {
             Ok(MailboxCursor {
                 accepted: read_u64(r, 0)?,
                 delivered: read_u64(r, 1)?,
                 consumed: read_u64(r, 2)?,
+                read: read_u64(r, 3)?,
             })
         },
     )?)

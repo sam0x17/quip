@@ -61,6 +61,15 @@ impl App {
         if other {
             return false;
         }
+        // pi-tui's global debug key comes before search, modals and the focused component. Pi's
+        // `--resume` selector sets no debug handler, and Pi has no screen without a session, so
+        // without an attached chat the key does nothing.
+        if super::debug::is_key(&key, &self.keymap.platform()) {
+            if self.session.is_some() {
+                self.write_debug_log();
+            }
+            return false;
+        }
         // Alt+O's item focus takes its keys first, and gives up any other.
         if self.focus.is_some() && self.focus_key(key) {
             return false;
@@ -251,7 +260,7 @@ impl App {
                 );
             }
             KeyCode::Char('x') if control && !alt => {
-                self.copy_last_assistant(actions);
+                self.copy_last_assistant(actions, self.fullscreen);
             }
             KeyCode::Char('g') if control && !alt => {
                 self.input.menu.close();

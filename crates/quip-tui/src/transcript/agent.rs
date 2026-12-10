@@ -19,7 +19,7 @@ use super::{
 };
 use quip_types::{
     AgentFileAccess, AgentMailOrigin, AgentPermissions, AgentState, ContentBlock, ConversationNode,
-    MailId, MailKind, NodePayload, Role, SessionId,
+    MailEnvelope, MailId, MailKind, NodePayload, Role, SessionId,
 };
 use ratatui::{
     style::{Modifier, Style},
@@ -531,24 +531,43 @@ fn outcome(value: &Value) -> Outcome {
 pub(super) struct MailView {
     id: MailId,
     from: SessionId,
+    /// The sender's name as the node's envelope recorded it at delivery,
+    /// which never changes. Older nodes have none.
+    from_name: Option<String>,
+    /// A chat's note to itself, such as the copy of what the user sent as
+    /// it, which names no sender.
+    note: bool,
     kind: MailKind,
     origin: Option<AgentMailOrigin>,
+    /// It was sent from a one-turn answer run.
+    sent_from: bool,
     /// Terminal-safe, and bounded with the node's other messages.
     body: String,
 }
 
 impl MailView {
-    /// The agent the message names: its sender.
-    pub(super) fn from(&self) -> SessionId {
-        self.from
+    /// The agent the message names: its sender. A name the envelope
+    /// recorded does not change with the name map.
+    pub(super) fn from(&self) -> Option<SessionId> {
+        (self.from_name.is_none() && !self.note).then_some(self.from)
+    }
+
+    /// The sender's name: the one recorded at delivery, else the name map's,
+    /// else its short ID.
+    fn sender(&self, names: &AgentNames) -> String {
+        match &self.from_name {
+            Some(name) => name.clone(),
+            None => name(names, Some(self.from)),
+        }
     }
 
     /// The first `limit` messages of a mail node, their bodies within
     /// `remaining` bytes, and the bytes they hold. A body that was cut, or
     /// the last body when later messages were left out, ends with the
-    /// preview's truncation notice.
+    /// preview's truncation notice. Senders' names come from `envelope`.
     pub(super) fn of(
         items: &[quip_types::AgentInboxItem],
+        envelope: Option<&MailEnvelope>,
         mut remaining: usize,
         limit: usize,
     ) -> (Vec<Self>, usize) {
@@ -566,14 +585,23 @@ impl MailView {
             if cut {
                 body.push_str(TRUNCATED);
             }
-            let size = body.len() + 64;
+            let from_name = envelope
+                .and_then(|envelope| envelope.parties.iter().find(|party| party.id == mail.from))
+                .map(|party| fragment_of(&party.name, NAME_LIMIT));
+            let size = body.len() + 64 + from_name.as_ref().map_or(0, String::len);
             remaining = remaining.saturating_sub(size);
             bytes += size;
             views.push(Self {
                 id: mail.id,
                 from: mail.from,
+                from_name,
+                note: mail.from == mail.to,
                 kind: mail.kind,
                 origin: item.context.as_ref().map(|context| context.origin),
+                sent_from: item
+                    .context
+                    .as_ref()
+                    .is_some_and(|context| context.sent_from.is_some()),
                 body,
             });
         }
@@ -974,7 +1002,9 @@ fn single(rows: &mut Rows, width: u16, call: &CallView<'_>) {
                 Some(MailKind::Result) => {
                     lead.extend([styles.text("Reported the result to "), who]);
                 }
-                None => lead.extend([styles.text("Sent "), who, styles.text(" a message")]),
+                Some(MailKind::Status | MailKind::Unknown) | None => {
+                    lead.extend([styles.text("Sent "), who, styles.text(" a message")]);
+                }
             }
             tail = said(&mut lead, body);
         }
@@ -1186,6 +1216,8 @@ fn kind_word(kind: MailKind) -> &'static str {
         MailKind::Answer => "answer",
         MailKind::Redirect => "redirect",
         MailKind::Result => "result",
+        MailKind::Status => "status",
+        MailKind::Unknown => "message",
     }
 }
 
@@ -1435,9 +1467,12 @@ fn more(lines: &mut Vec<String>, count: usize, one: &str, many: &str) {
 /// the body, a question's up to Pi's ten lines.
 pub(super) fn mail_row(rows: &mut Rows, width: u16, mail: &MailView, names: &AgentNames) {
     let styles = Styles::of(rows);
-    let who = styles.bold(name(names, Some(mail.from)));
+    let who = styles.bold(mail.sender(names));
     let mut lead = vec![styles.mark()];
-    let (words, body): (&[&str], _) = if mail.origin == Some(AgentMailOrigin::User) {
+    let (words, body): (&[&str], _) = if mail.note {
+        // A chat's note to itself names no sender.
+        (&[], None)
+    } else if mail.origin == Some(AgentMailOrigin::User) {
         lead.extend([styles.text("You, from "), who, styles.text(":")]);
         (&[], Some(usize::MAX))
     } else {
@@ -1445,7 +1480,7 @@ pub(super) fn mail_row(rows: &mut Rows, width: u16, mail: &MailView, names: &Age
         match mail.kind {
             MailKind::Redirect => (&[" redirected you:"], Some(usize::MAX)),
             MailKind::Question => (&[" asks:"], Some(QUESTION_LINES)),
-            MailKind::Update => (&[], None),
+            MailKind::Update | MailKind::Status | MailKind::Unknown => (&[], None),
             MailKind::Result => (&[" reported its result"], None),
             MailKind::Answer => (&[" answered"], None),
         }
@@ -1455,7 +1490,9 @@ pub(super) fn mail_row(rows: &mut Rows, width: u16, mail: &MailView, names: &Age
     if body.is_none() {
         let line = first_line(&mail.body);
         if !line.is_empty() {
-            lead.push(styles.text(": "));
+            if !mail.note {
+                lead.push(styles.text(": "));
+            }
             tail = Some(styles.text(line));
         }
     }
@@ -1499,42 +1536,48 @@ pub(super) fn mail_row(rows: &mut Rows, width: u16, mail: &MailView, names: &Age
 }
 
 /// One message as agent-comms' transcript item shows it, inside Pi's custom
-/// message card: its origin and kind, who sent it, its short ID, and the
-/// whole body. Returns the rows a click toggles: the card's inside.
+/// message card: its origin and kind, who sent it unless it is the chat's
+/// note to itself, the short ID that `/agents reply` takes, whether a
+/// one-turn answer run sent it, and the whole body. Labels are Pi's bold
+/// `customMessageLabel` and the body is card Markdown in
+/// `customMessageText`. Returns the rows a click toggles: the card's inside.
 pub(super) fn mail_card(
     rows: &mut Rows,
     width: u16,
     mail: &MailView,
     names: &AgentNames,
 ) -> std::ops::Range<usize> {
-    let style = rows.theme.custom;
-    rows.blank(crate::palette::role("text"));
-    rows.blank(style);
-    let start = rows.pushed;
-    let title = rows.theme.accent.add_modifier(Modifier::BOLD);
-    rows.padded("Agent activity", width, title, style, true);
-    rows.blank(style);
-    let origin = match mail.origin {
-        Some(AgentMailOrigin::Agent) => "Agent",
-        Some(AgentMailOrigin::User) => "User",
-        None => "Legacy",
-    };
-    rows.padded(
-        &format!(
-            "{origin} {} from {} · {}",
-            kind_word(mail.kind),
-            name(names, Some(mail.from)),
-            short(mail.id)
-        ),
-        width,
-        title,
-        style,
-        true,
+    let (card, text, label) = (
+        rows.theme.custom,
+        rows.theme.custom_text,
+        rows.theme.custom_label,
     );
-    rows.blank(style);
-    rows.markdown(mail.body.trim(), width, style, false);
+    rows.blank(crate::palette::role("text"));
+    rows.blank(card);
+    let start = rows.pushed;
+    rows.padded("Agent activity", width, label, card, true);
+    rows.blank(card);
+    let from = if mail.note {
+        String::new()
+    } else {
+        format!(" from {}", mail.sender(names))
+    };
+    let mut title = format!(
+        "{} {}{from} · {}",
+        crate::agent_lines::origin_label(mail.origin),
+        crate::agent_lines::kind_label(mail.kind),
+        short(mail.id)
+    );
+    if mail.sent_from {
+        title.push_str(" · sent from a one-turn answer run");
+    }
+    rows.padded(&title, width, label, card, true);
+    rows.blank(card);
+    // Pi colors a card's Markdown text, not its headings, quotes or code.
+    let options = crate::markdown::MarkdownOptions::default().text(text);
+    rows.markdown_with(mail.body.trim(), width, card, options);
     let end = rows.pushed;
-    rows.blank(style);
+    rows.blank(card);
     start..end
 }
 

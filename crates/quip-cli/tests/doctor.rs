@@ -38,6 +38,17 @@ fn diagnostic<'a>(report: &'a Value, name: &str) -> &'a str {
         .unwrap()
 }
 
+fn detail<'a>(report: &'a Value, name: &str) -> &'a str {
+    report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["name"] == name)
+        .unwrap()["detail"]
+        .as_str()
+        .unwrap()
+}
+
 #[test]
 fn doctor_reports_fresh_state_without_initializing_it() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
@@ -137,15 +148,34 @@ fn doctor_compares_live_startup_settings_and_keeps_endpoint_secrets_private() {
     for check in ["daemon", "desired_settings", "applied_settings", "backend"] {
         assert_eq!(diagnostic(&current, check), "ok");
     }
+    // Settings read after startup apply without a restart.
     let mut desired = original.settings;
     desired.lightpanda = false;
-    let saved = store.update(&original.stamp, desired).unwrap();
+    desired.system_prompt = "quip-doctor-private-prompt-changed".into();
+    let hot = store.update(&original.stamp, desired.clone()).unwrap();
+    let output = doctor(&paths);
+    assert!(output.status.success(), "{output:?}");
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("quip-doctor-private"));
+    let applied: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(diagnostic(&applied, "applied_settings"), "ok");
+    assert!(
+        detail(&applied, "applied_settings").contains("without a restart"),
+        "{applied}"
+    );
+
+    // Settings read only at startup wait for a restart.
+    desired.lightpanda_idle_timeout_seconds = 5;
+    let saved = store.update(&hot.stamp, desired).unwrap();
     let output = doctor(&paths);
     assert!(output.status.success(), "{output:?}");
     assert!(!String::from_utf8_lossy(&output.stdout).contains("quip-doctor-private"));
     assert!(!String::from_utf8_lossy(&output.stderr).contains("quip-doctor-private"));
     let changed: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(diagnostic(&changed, "applied_settings"), "notice");
+    assert!(
+        detail(&changed, "applied_settings").contains("lightpanda_idle_timeout_seconds"),
+        "{changed}"
+    );
     assert_eq!(store.load().unwrap().stamp, saved.stamp);
     assert_eq!(
         endpoint.accept().unwrap_err().kind(),

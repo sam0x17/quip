@@ -79,6 +79,9 @@ pub(super) enum Piece {
     /// The notices after an entry. They change often and are cheap to draw,
     /// so they are drawn on every assembly.
     Notices(NodeId),
+    /// A label between entries for a turn that agent mail started or a
+    /// one-turn answer run. Like notices, it is drawn on every assembly.
+    Label(String),
     /// Where the calls of the last message that have not settled go while
     /// a run is live, with the spawns before them that wait for their
     /// launch tree. They are drawn on every frame, not here (design 3.6).
@@ -104,7 +107,7 @@ impl Piece {
             | Self::Change { calls, .. }
             | Self::Agent { calls, .. } => first(calls),
             Self::Mail { node, item, .. } => Some(Key::Mail(*node, *item)),
-            Self::Notices(_) | Self::Live { .. } => None,
+            Self::Notices(_) | Self::Label(_) | Self::Live { .. } => None,
         }
     }
 
@@ -758,7 +761,11 @@ impl Transcript {
             group: None,
             after_row: false,
         };
+        let mut turns = super::Turns::new(self.earlier_history);
         for (entry_index, entry) in self.entries.iter().enumerate() {
+            for label in turns.before(&entry.turn) {
+                grouping.push(Piece::Label(label));
+            }
             if !consumed.contains(&entry_index) {
                 if matches!(entry.kind, EntryKind::Assistant | EntryKind::Diagnostic) {
                     let live = split
@@ -793,6 +800,9 @@ impl Transcript {
                         levels: entry.levels(&display),
                     });
                 }
+            }
+            if let Some(label) = turns.after(&entry.turn) {
+                grouping.push(Piece::Label(label));
             }
             if noticed.contains(&entry.id) {
                 grouping.push(Piece::Notices(entry.id));
@@ -949,8 +959,12 @@ impl Transcript {
             let rendered = match piece.key() {
                 None => {
                     let mut notices = Rows::new(self.theme);
-                    if let Piece::Notices(after) = piece {
-                        self.render_notices(&mut notices, width, Some(*after));
+                    match piece {
+                        Piece::Notices(after) => {
+                            self.render_notices(&mut notices, width, Some(*after));
+                        }
+                        Piece::Label(text) => super::turn_label(&mut notices, text, width),
+                        _ => {}
                     }
                     notices.into_rendered()
                 }
@@ -1010,9 +1024,9 @@ impl Transcript {
                         EntryKind::Mail(items) => items.get(*item),
                         _ => None,
                     })
-                    .is_some_and(|mail| agents.contains(&mail.from()));
+                    .is_some_and(|mail| mail.from().is_some_and(|from| agents.contains(&from)));
             }
-            Piece::Entry { .. } | Piece::Notices(_) => return false,
+            Piece::Entry { .. } | Piece::Notices(_) | Piece::Label(_) => return false,
         };
         calls
             .iter()
@@ -1129,7 +1143,7 @@ impl Transcript {
                     }
                 }
             }
-            Piece::Notices(_) | Piece::Live { .. } => {}
+            Piece::Notices(_) | Piece::Label(_) | Piece::Live { .. } => {}
         }
         rows.into_rendered()
     }

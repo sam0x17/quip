@@ -35,6 +35,8 @@ const PROMPT_LABEL: usize = 40;
 pub(super) struct Flash {
     pub(super) text: String,
     pub(super) kind: FlashKind,
+    /// The text may name an ephemeral chat, which the debug log leaves out.
+    pub(super) ephemeral: bool,
     until: Option<Instant>,
 }
 
@@ -142,6 +144,17 @@ impl App {
 
     /// Show a picker delete's outcome in the header.
     pub(super) fn flash(&mut self, text: impl Into<String>, kind: FlashKind) {
+        self.flash_naming(text, kind, false);
+    }
+
+    /// [`Self::flash`] for text that names a chat, which the debug log leaves out while it shows
+    /// if the chat was ephemeral.
+    pub(super) fn flash_naming(
+        &mut self,
+        text: impl Into<String>,
+        kind: FlashKind,
+        ephemeral: bool,
+    ) {
         let lasts = match kind {
             FlashKind::Error => Some(Duration::from_secs(3)),
             FlashKind::Done | FlashKind::Cancelled => Some(Duration::from_secs(2)),
@@ -150,6 +163,7 @@ impl App {
         self.picker_flash = Some(Flash {
             text: text.into(),
             kind,
+            ephemeral,
             until: lasts.map(|lasts| Instant::now() + lasts),
         });
     }

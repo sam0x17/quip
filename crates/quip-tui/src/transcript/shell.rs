@@ -215,6 +215,7 @@ mod tests {
             output,
             truncated: false,
             artifact: None,
+            output_offset: 0,
         }
     }
 

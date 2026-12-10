@@ -1,6 +1,9 @@
+#[cfg(test)]
+mod agent_mail_tests;
 mod attachments;
 mod compaction;
 pub(crate) mod completion;
+mod debug;
 mod delete;
 mod extensions;
 mod focus;
@@ -13,6 +16,7 @@ mod picker;
 pub(crate) mod render;
 mod scroll;
 mod search;
+mod selection;
 mod service;
 mod settings;
 mod shell;
@@ -21,11 +25,13 @@ mod transfer;
 mod tree;
 
 use crate::{
-    LaunchMode, TerminalMode, TuiError, agents,
+    Launch, LaunchMode, TerminalMode, TuiError, agents,
     editor::{Editor, MAX_INPUT_BYTES},
     external_editor, goal,
+    keymap::{Keymap, Platform},
     network::{self, Action, PickerRow, Update},
-    palette::{Probe, role},
+    palette::{self, Probe},
+    presentation,
     terminal::TerminalGuard,
     transcript::{Transcript, TranscriptTheme, safe_text},
 };
@@ -46,10 +52,12 @@ use tokio::{
 
 /// Transcript rows per mouse wheel event.
 const WHEEL_ROWS: isize = 3;
+/// Image headers the worker reads per request, each at most 64 KiB.
+const IMAGE_READS_PER_BATCH: usize = 8;
 
 pub(crate) async fn run(
     paths: RuntimePaths,
-    mode: LaunchMode,
+    launch: Launch,
     terminal_mode: TerminalMode,
     settings_source: Option<Arc<dyn crate::settings::Source>>,
 ) -> Result<(), TuiError> {
@@ -59,15 +67,24 @@ pub(crate) async fn run(
     )
     .await
     .map_err(|_| {
-        TuiError::Message(
+        TuiError::Unreachable(
             "daemon connection timed out; start quip daemon run --endpoint URL in another terminal"
                 .into(),
         )
     })?
     .map_err(|error| {
-        TuiError::Message(format!(
-            "{error}; start quip daemon run --endpoint URL in another terminal"
-        ))
+        let message = format!("{error}; start quip daemon run --endpoint URL in another terminal");
+        match &error {
+            quip_runtime::RuntimeError::Io(io)
+                if matches!(
+                    io.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                TuiError::Unreachable(message)
+            }
+            _ => TuiError::Message(message),
+        }
     })?;
     let profile = match tokio::time::timeout(
         Duration::from_millis(250),
@@ -80,13 +97,13 @@ pub(crate) async fn run(
     };
     drop(client);
     let ephemeral = matches!(
-        mode,
+        launch.mode,
         LaunchMode::New {
             ephemeral: true,
             ..
         }
     );
-    let standalone_picker = matches!(mode, LaunchMode::Resume { session: None });
+    let standalone_picker = matches!(launch.mode, LaunchMode::Resume { session: None });
     let mut layout = if standalone_picker {
         TerminalMode::Regular
     } else {
@@ -97,7 +114,7 @@ pub(crate) async fn run(
     let mut terminal = TerminalGuard::enter(layout)?;
     let (actions, action_rx) = mpsc::channel(16);
     let (updates, mut update_rx) = mpsc::channel(8);
-    let worker = tokio::spawn(network::work(paths.clone(), mode, action_rx, updates));
+    let worker = tokio::spawn(network::work(paths.clone(), launch, action_rx, updates));
     struct Worker(tokio::task::JoinHandle<()>);
     impl Drop for Worker {
         fn drop(&mut self) {
@@ -118,13 +135,20 @@ pub(crate) async fn run(
         ..App::default()
     };
     app.fullscreen = layout == TerminalMode::Fullscreen;
-    // Resolve display preferences before the first frame, including on resume.
+    // Key bindings and display preferences apply before the first frame, including on resume.
+    let platform = Platform::detect();
+    app.keymap = Keymap::defaults(platform);
+    if let Some(paths) = &app.paths {
+        app.apply_keybindings(presentation::load(paths, platform).keybindings);
+    }
     if let (Some(source), Some(paths)) = (&app.settings_source, &app.paths)
         && let Ok(snapshot) = source.open(paths)
     {
         app.apply_appearance(snapshot.draft.appearance);
     }
-    let mut palette = Probe::query();
+    let mut probe = Probe::query();
+    app.truecolor = probe.truecolor();
+    app.apply_palette();
     let mut events = EventStream::new();
     let mut draw = tokio::time::interval(Duration::from_millis(33));
     draw.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -138,8 +162,12 @@ pub(crate) async fn run(
             app.logo_frame = frame;
             dirty = true;
         }
+        let pointer_deadline = app.pointer_deadline();
         tokio::select! {
             _ = tokio::time::sleep(next_logo_frame), if app.logo_visible => {},
+            _ = sleep_until(pointer_deadline), if pointer_deadline.is_some() => {
+                dirty |= app.poll_pointer(Instant::now());
+            }
             _ = interrupts.recv() => break,
             _ = suspends.recv() => app.input.suspend = true,
             insert_single = app.input.menu.wait_for_paths(&app.editor.text()[..app.editor.cursor()]) => {
@@ -180,16 +208,13 @@ pub(crate) async fn run(
             event = events.next() => match event {
                 Some(Ok(event)) => {
                     let mut exit = false;
-                    let changed = palette.filter(event, |event| {
+                    probe.filter(event, |event| {
                         let (quit, redraw) = app.event(event, &actions);
                         exit |= quit;
                         dirty |= redraw;
                     });
                     if exit { break; }
-                    if changed {
-                        app.update_theme();
-                        dirty = true;
-                    }
+                    dirty |= app.take_palette(&mut probe);
                 }
                 Some(Err(error)) => return Err(error.into()),
                 None => break,
@@ -205,22 +230,20 @@ pub(crate) async fn run(
                     app.apply_requested_chat_model(&actions);
                     app.poll_prefetch();
                     app.sync_patches(&actions);
+                    app.read_image_dimensions(&actions);
                     dirty = true;
                 },
                 None => return Err(TuiError::Message("terminal client worker stopped".into())),
             },
-            _ = draw.tick(), if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() || palette.needs_tick() || app.settings_pending() || app.picker_flash.is_some() || app.prefetch.is_some() => {
+            _ = draw.tick(), if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() || probe.needs_tick() || app.settings_pending() || app.picker_flash.is_some() || app.prefetch.is_some() => {
                 let mut exit = false;
-                let changed = palette.tick(|event| {
+                probe.tick(|event| {
                     let (quit, redraw) = app.event(event, &actions);
                     exit |= quit;
                     dirty |= redraw;
                 });
                 if exit { break; }
-                if changed {
-                    app.update_theme();
-                    dirty = true;
-                }
+                dirty |= app.take_palette(&mut probe);
                 dirty |= app.poll_settings(&actions);
                 dirty |= app.poll_flash();
                 dirty |= app.poll_prefetch();
@@ -305,6 +328,14 @@ pub(crate) async fn run(
     );
     app.thinking_save.finish().await;
     finished
+}
+
+/// Sleep until `deadline`, or forever without one.
+async fn sleep_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+        None => std::future::pending().await,
+    }
 }
 
 /// Hold the front face between turns. The event loop sleeps until the next
@@ -397,11 +428,15 @@ struct App {
     import_prompt: Option<transfer::Prompt>,
     editor: Editor,
     transcript: Transcript,
+    /// The history page the transcript was built from, oldest first. `/debug` writes it.
+    nodes: Vec<ConversationNode>,
     session: Option<Session>,
     branch: Option<Branch>,
     run: Option<Run>,
     goal: Option<GoalCard>,
     agent: Option<AgentCard>,
+    /// The attached chat's agent mail, for the pending area.
+    mailbox: Option<Box<MailboxSummary>>,
     preview: Option<TurnPreview>,
     rows: Vec<PickerRow>,
     selected: usize,
@@ -457,6 +492,9 @@ struct App {
     /// The live layout: the standalone picker stays on the main screen
     /// until it attaches, even when the chat will be fullscreen.
     fullscreen: bool,
+    /// The terminal's last known columns and rows. A zero width during a resize keeps the
+    /// previous size.
+    screen_size: Option<(u16, u16)>,
     search: Option<search::Search>,
     view: render::TranscriptView,
     /// Display facts for the window's tool calls, by call ID. They arrive
@@ -470,6 +508,28 @@ struct App {
     focus: Option<focus::Focus>,
     /// The rows regular mode's last draw highlighted for that focus.
     printed: focus::Printed,
+    /// The fullscreen mouse selection over the transcript.
+    selection: selection::Selection,
+    /// Fullscreen flashes at the top right, oldest first.
+    flashes: Vec<selection::Flash>,
+    /// The pending copy of the last reply came from Ctrl+X in fullscreen,
+    /// which Pi confirms with a flash.
+    copy_flash: bool,
+    /// The colors the terminal reported, which the system theme is solved from.
+    reports: palette::Reports,
+    /// Whether the terminal renders 24-bit color.
+    truecolor: bool,
+    /// Pi's keybinding actions and their keys. Key handling and the header's
+    /// `[Keybinding issues]` read these next; until then the app only holds them.
+    #[allow(dead_code)]
+    keymap: Keymap,
+    /// The keybinding file the keymap came from.
+    #[allow(dead_code)]
+    keybinding_file: Option<PathBuf>,
+    /// What is wrong with the keybinding file, without its path: `keybinding_file` heads the
+    /// list wherever it is shown.
+    #[allow(dead_code)]
+    keybinding_issues: Vec<String>,
 }
 
 impl Default for App {
@@ -498,11 +558,13 @@ impl Default for App {
                 transcript.set_collapse(appearance.collapse);
                 transcript
             },
+            nodes: Vec::new(),
             session: None,
             branch: None,
             run: None,
             goal: None,
             agent: None,
+            mailbox: None,
             preview: None,
             rows: Vec::new(),
             selected: 0,
@@ -546,6 +608,7 @@ impl Default for App {
             logo_frame: 0,
             logo_visible: false,
             fullscreen: false,
+            screen_size: None,
             search: None,
             view: render::TranscriptView::default(),
             tool_summaries: HashMap::new(),
@@ -553,28 +616,50 @@ impl Default for App {
             prefetch: None,
             focus: None,
             printed: Default::default(),
+            selection: selection::Selection::default(),
+            flashes: Vec::new(),
+            copy_flash: false,
+            reports: palette::Reports::default(),
+            truecolor: false,
+            // `run` replaces this with the detected platform's keymap before the first frame.
+            keymap: Keymap::defaults(Platform::default()),
+            keybinding_file: None,
+            keybinding_issues: Vec::new(),
         }
     }
 }
 
 impl App {
+    /// Use a freshly read keybinding file. A file that cannot be read keeps the current keymap
+    /// (the platform's defaults at startup) and becomes the last issue.
+    fn apply_keybindings(&mut self, loaded: presentation::Keybindings) {
+        let mut issues = loaded.issues;
+        match loaded.keymap {
+            Ok(keymap) => self.keymap = keymap,
+            Err(error) => issues.push(error),
+        }
+        self.keybinding_file = loaded.path;
+        self.keybinding_issues = issues;
+    }
+
+    /// Apply the terminal's color reports when they changed. Returns whether the styles did.
+    fn take_palette(&mut self, probe: &mut Probe) -> bool {
+        let Some(reports) = probe.take_changed() else {
+            return false;
+        };
+        self.reports = reports;
+        self.apply_palette();
+        true
+    }
+
+    /// Install Pi's system theme for the terminal's reports, and redraw the transcript with it.
+    fn apply_palette(&mut self) {
+        palette::install(palette::ActiveStyles::system(&self.reports, self.truecolor));
+        self.update_theme();
+    }
+
     fn update_theme(&mut self) {
-        self.transcript.set_theme(TranscriptTheme {
-            user: role("userMessageBg").patch(role("userMessageText")),
-            custom: role("customMessageBg").patch(role("customMessageText")),
-            tool_pending: role("toolPendingBg"),
-            tool_success: role("toolSuccessBg"),
-            tool_error: role("toolErrorBg"),
-            thinking: role("thinkingText").add_modifier(ratatui::style::Modifier::ITALIC),
-            tool_output: role("toolOutput"),
-            tool_title: role("toolTitle").add_modifier(ratatui::style::Modifier::BOLD),
-            accent: role("accent"),
-            error: role("error"),
-            warning: role("warning"),
-            diff_added: role("toolDiffAdded"),
-            diff_removed: role("toolDiffRemoved"),
-            diff_context: role("toolDiffContext"),
-        });
+        self.transcript.set_theme(TranscriptTheme::current());
     }
 
     fn apply_appearance(&mut self, appearance: quip_types::Appearance) {
@@ -773,22 +858,33 @@ impl App {
                     self.press = None;
                     return (false, true);
                 }
-                (false, self.mouse(mouse) || hover)
+                (false, self.mouse(mouse, actions) || hover)
             }
-            Event::Resize(_, _) => (false, true),
+            Event::Resize(width, height) => {
+                self.note_size(width, height);
+                (false, true)
+            }
+            Event::FocusLost => (false, self.focus_lost()),
             _ => (false, false),
         }
     }
 
-    /// Pi closes transcript search before the terminal leaves fullscreen for
-    /// a suspend or an external editor.
+    /// Pi closes transcript search and drops the mouse selection and flashes
+    /// before the terminal leaves fullscreen for a suspend or an external
+    /// editor.
     fn before_terminal_stop(&mut self) {
         self.search = None;
+        self.reset_pointer();
     }
 
-    /// Settings modal clicks and wheel, then the jump button and transcript
-    /// wheel scrolling. Returns whether the screen needs a redraw.
-    fn mouse(&mut self, mouse: crossterm::event::MouseEvent) -> bool {
+    /// Settings modal clicks and wheel, then the jump button, mouse selection
+    /// and transcript wheel scrolling. Returns whether the screen needs a
+    /// redraw.
+    fn mouse(
+        &mut self,
+        mouse: crossterm::event::MouseEvent,
+        actions: &mpsc::Sender<Action>,
+    ) -> bool {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton};
         if let Some(modal) = self
             .settings
@@ -820,6 +916,9 @@ impl App {
             self.press = None;
             self.scroll.scroll_to_end();
             return true;
+        }
+        if let Some(redraw) = self.select_mouse(mouse, actions) {
+            return redraw;
         }
         match mouse.kind {
             MouseEventKind::ScrollUp => self.scroll.scroll_by(-WHEEL_ROWS),
@@ -936,9 +1035,12 @@ impl App {
                 self.input_queue = None;
                 self.goal = None;
                 self.agent = None;
+                self.mailbox = None;
                 self.transcript.set_agent_names(&names);
                 self.transcript.replace(&nodes);
                 self.replace_tool_summaries(summaries);
+                self.reset_selection();
+                self.nodes = nodes;
                 self.preview = None;
                 self.screen = Screen::Chat;
                 self.scroll.scroll_to_end();
@@ -984,9 +1086,11 @@ impl App {
                 self.transcript.set_agent_names(&names);
                 self.transcript.replace(&nodes);
                 self.replace_tool_summaries(summaries);
+                self.nodes = nodes;
                 self.older = older;
                 if !live {
                     self.scroll.scroll_to_end();
+                    self.reset_selection();
                 }
                 if older {
                     self.status = "Older history page. /older continues backward; /latest returns to the live tail.".into();
@@ -1027,10 +1131,18 @@ impl App {
                 }
             }
             Update::Renamed(session) => {
-                self.transcript.add_notice(
-                    format!("Chat renamed to {}", safe_text(&session.name)),
-                    true,
-                );
+                // Pi's picker renames another chat without a word in the open one, which keeps
+                // an ephemeral chat's new name out of a persistent chat's debug log.
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|current| current.id == session.id)
+                {
+                    self.transcript.add_notice(
+                        format!("Chat renamed to {}", safe_text(&session.name)),
+                        true,
+                    );
+                }
                 self.update_session_metadata(session);
                 self.rename_dialog = None;
                 self.finish_picker_rename();
@@ -1207,9 +1319,15 @@ impl App {
             Update::TreeApplied { .. } => {}
             Update::Shell(record) => self.update_shell(*record),
             Update::ShellProblem { request, message } => self.shell_problem(request, message),
-            Update::Clipboard(message) => {
+            Update::Clipboard { message, copied } => {
                 self.pending = false;
-                self.notice(safe_text(&message));
+                // Pi confirms Ctrl+X in fullscreen with a flash; `/copy`, the
+                // tree and every failure keep the transcript notice.
+                if std::mem::take(&mut self.copy_flash) && copied {
+                    self.screen_flash("Copied!", selection::FLASH_DURATION);
+                } else {
+                    self.notice(safe_text(&message));
+                }
             }
             Update::TreeLabelSaved { node, branch } => self.tree_label_saved(*node, branch),
             Update::BranchSummary { id, state } => self.update_branch_summary(id, state),
@@ -1297,9 +1415,22 @@ impl App {
                     self.agent = agent;
                 }
             }
+            Update::MailboxSummary {
+                session_id,
+                summary,
+            } => {
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.id == session_id)
+                {
+                    self.mailbox = summary;
+                }
+            }
             Update::Error { message, draft } => {
                 self.compaction = None;
                 self.delete_dialog = None;
+                self.copy_flash = false;
                 if self.picker_delete.take().is_some() && self.screen == Screen::Picker {
                     // Pi shows a failed picker delete in red in the header.
                     self.pending = false;
@@ -1345,15 +1476,31 @@ impl App {
             Update::ImportDirectoryMissing { recorded, fallback } => {
                 self.ask_import_directory(recorded, fallback);
             }
+            Update::ImageDimensions(read) => self.transcript.set_image_dimensions(read),
+            Update::Copied(result) => self.copied(result),
         }
     }
 
-    fn copy_last_assistant(&mut self, actions: &mpsc::Sender<Action>) -> bool {
+    /// Ask the worker to read the dimensions of tool-result images that entered the
+    /// transcript, one batch at a time, when its queue has room.
+    fn read_image_dimensions(&mut self, actions: &mpsc::Sender<Action>) {
+        if let Ok(permit) = actions.try_reserve() {
+            let sources = self.transcript.image_reads(IMAGE_READS_PER_BATCH);
+            if !sources.is_empty() {
+                permit.send(Action::ImageDimensions(sources));
+            }
+        }
+    }
+
+    /// Copy the last assistant reply. With `flash`, a successful copy flashes
+    /// `Copied!` instead of adding a notice, as Pi's Ctrl+X does in fullscreen.
+    fn copy_last_assistant(&mut self, actions: &mpsc::Sender<Action>, flash: bool) -> bool {
         if self.pending {
             return false;
         }
         if let Some(session) = &self.session {
             self.pending = self.send(actions, Action::CopyLastAssistant(session.id));
+            self.copy_flash = self.pending && flash;
             self.pending
         } else {
             self.notice("No agent messages to copy yet.".into());
@@ -1370,6 +1517,10 @@ impl App {
     fn forget_deleted_chat(&mut self, session: &Session, notice: &str) {
         let family =
             |row: &PickerRow| row.session.id == session.id || row.session.root_id == session.id;
+        let ephemeral = self
+            .rows
+            .iter()
+            .any(|row| row.session.id == session.id && row.ephemeral);
         let removed: Vec<_> = self
             .rows
             .iter()
@@ -1404,6 +1555,7 @@ impl App {
             self.run = None;
             self.goal = None;
             self.agent = None;
+            self.mailbox = None;
             self.preview = None;
             self.input_queue = None;
             self.restoring_inputs = false;
@@ -1424,6 +1576,8 @@ impl App {
             self.input.menu.set_extension_commands(&[]);
             self.input.menu.close();
             self.transcript.replace(&[]);
+            self.reset_selection();
+            self.nodes.clear();
             self.transcript.clear_notices();
             self.editor = Editor::new();
             self.ephemeral = false;
@@ -1460,7 +1614,7 @@ impl App {
             self.status = notice.to_owned();
             self.picker_notice = Some(notice.to_owned());
         } else {
-            self.flash(notice, delete::FlashKind::Done);
+            self.flash_naming(notice, delete::FlashKind::Done, ephemeral);
         }
     }
 
@@ -1616,10 +1770,25 @@ impl App {
     }
 
     fn submit(&mut self, actions: &mpsc::Sender<Action>, kind: QueuedInputKind) -> bool {
-        if (!self.pending || self.compaction.is_some())
-            && !(kind == QueuedInputKind::FollowUp
-                && (self.is_working() || self.compaction.is_some()))
-            && self.submit_shell(actions)
+        // Alt+Enter during a turn or compaction is Pi's `handleFollowUp`, which passes the text
+        // on as a follow-up message, so neither `/debug` nor `!` runs there.
+        let follow_up =
+            kind == QueuedInputKind::FollowUp && (self.is_working() || self.compaction.is_some());
+        // Otherwise Pi handles `/debug` before every other command, template and prompt,
+        // whatever the chat is doing, and leaves it out of the input history.
+        if !follow_up && debug::is_command(self.editor.text()) {
+            // Pi always has a session here. Without a chat, the screen may still name one just
+            // deleted, which must not reach the file if it was ephemeral.
+            if self.session.is_none() {
+                self.status = debug::NO_CHAT.into();
+                return false;
+            }
+            self.input.menu.close();
+            self.editor.take();
+            self.write_debug_log();
+            return false;
+        }
+        if (!self.pending || self.compaction.is_some()) && !follow_up && self.submit_shell(actions)
         {
             return false;
         }
@@ -1651,7 +1820,8 @@ impl App {
                     .iter()
                     .any(|template| template.name == name)
             });
-            if !template {
+            // `/debug` is not one of Quip's commands, and Pi queues it as text.
+            if !template && !(follow_up && debug::is_command(input)) {
                 return self.command(input, actions);
             }
         }
@@ -1747,8 +1917,13 @@ impl App {
                 self.pending = true;
                 self.status = "Reloading resources...".into();
             }
-            "/agents" => {
-                let action = match agents::Action::parse(argument) {
+            "/agents" | "/reconcile" | "/jobs" => {
+                let parsed = match command {
+                    "/reconcile" => agents::parse_reconcile(argument),
+                    "/jobs" => agents::parse_jobs(argument),
+                    _ => agents::Action::parse(argument),
+                };
+                let action = match parsed {
                     Ok(action) => action,
                     Err(message) => {
                         self.status = message.into();
@@ -1756,7 +1931,7 @@ impl App {
                     }
                 };
                 let Some(session) = self.session.clone() else {
-                    self.status = "Open a chat before using /agents.".into();
+                    self.status = format!("Open a chat before using {command}.");
                     return false;
                 };
                 if !self.send(
@@ -1838,7 +2013,7 @@ impl App {
                 self.transcript.show_hotkeys(self.fullscreen);
             }
             "/copy" if argument.is_empty() => {
-                if !self.copy_last_assistant(actions) {
+                if !self.copy_last_assistant(actions, false) {
                     return false;
                 }
             }
@@ -2043,8 +2218,27 @@ fn path_argument(argument: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::palette::role;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use ratatui::{Terminal, backend::TestBackend, style::Modifier};
+    use ratatui::{
+        Terminal,
+        backend::TestBackend,
+        style::{Modifier, Style},
+    };
+
+    /// A chat opened with no daemon listening fails before it touches the
+    /// terminal, with the error the CLI exits 8 for.
+    #[tokio::test]
+    async fn opening_a_chat_without_a_daemon_is_unreachable() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let error = crate::run(paths, crate::LaunchMode::Resume { session: None })
+            .await
+            .expect_err("no daemon is running");
+        assert!(matches!(error, TuiError::Unreachable(_)), "{error}");
+        assert!(error.to_string().contains("quip daemon run"), "{error}");
+    }
 
     #[test]
     fn logo_holds_the_front_face_then_wraps_after_one_turn() {
@@ -2104,6 +2298,8 @@ mod tests {
             reason: None,
             pause_requested: false,
             pause_reason: None,
+            final_response: None,
+            model_retry: None,
         }
     }
     pub(super) fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
@@ -2125,18 +2321,21 @@ mod tests {
                     name: "Abliterated Qwen".into(),
                     provider: "local".into(),
                     thinking_levels: vec![Off, Low, High, Xhigh],
+                    ..Default::default()
                 },
                 ChatModel {
                     id: "qwen-standard".into(),
                     name: "Standard Qwen".into(),
                     provider: "local".into(),
                     thinking_levels: vec![Off, Low, High, Xhigh],
+                    ..Default::default()
                 },
                 ChatModel {
                     id: "non-reasoning".into(),
                     name: "Other model".into(),
                     provider: "external".into(),
                     thinking_levels: vec![Off],
+                    ..Default::default()
                 },
             ],
             display: DisplayProfile {
@@ -2957,6 +3156,66 @@ mod tests {
     }
 
     #[test]
+    fn tool_result_images_are_sized_through_the_worker_one_batch_at_a_time() {
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(16);
+        let branch = app.branch.clone().unwrap();
+        let source = BlobRef {
+            sha256: "a".repeat(64),
+            byte_length: 2_048,
+            media_type: "image/png".into(),
+        };
+        let mut call = Message::text(Role::Assistant, "");
+        call.content = vec![ContentBlock::ToolCall {
+            call_id: "call".into(),
+            name: "read".into(),
+            arguments: serde_json::json!({"path": "chart.png"}),
+        }];
+        let mut result = Message::text(Role::Tool, "");
+        result.content = vec![ContentBlock::Image {
+            source: source.clone(),
+        }];
+        result.tool_call_id = Some("call".into());
+        let nodes = [call, result]
+            .into_iter()
+            .map(|message| ConversationNode {
+                id: NodeId::new(),
+                session_id: branch.session_id,
+                branch_id: branch.id,
+                parent: None,
+                payload: NodePayload::Message(message),
+                created_at: 1,
+            })
+            .collect();
+        app.update(Update::History {
+            branch,
+            nodes,
+            older: false,
+        });
+        app.read_image_dimensions(&tx);
+        assert!(
+            matches!(rx.try_recv(), Ok(Action::ImageDimensions(sources)) if sources == [source.clone()])
+        );
+        app.read_image_dimensions(&tx);
+        assert!(rx.try_recv().is_err());
+        app.event(
+            Event::Key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL)),
+            &tx,
+        );
+        assert!(drawn_screen(&mut app, 80, 20).contains(" [Image: [image/png]] "));
+        app.update(Update::ImageDimensions(vec![(
+            source.sha256.clone(),
+            Some(quip_types::image::ImageDimensions {
+                width: 800,
+                height: 600,
+            }),
+        )]));
+        app.read_image_dimensions(&tx);
+        assert!(rx.try_recv().is_err());
+        assert!(drawn_screen(&mut app, 80, 20).contains(" [Image: [image/png] 800x600] "));
+    }
+
+    #[test]
     fn first_attach_preserves_a_draft_edited_while_connecting() {
         let existing = attached();
         let mut app = App::default();
@@ -3472,9 +3731,10 @@ mod tests {
         );
         app.key(key(KeyCode::Char('x'), KeyModifiers::CONTROL), &tx);
         assert!(rx.try_recv().is_err());
-        app.update(Update::Clipboard(
-            "Copied last agent message to clipboard".into(),
-        ));
+        app.update(Update::Clipboard {
+            message: "Copied last agent message to clipboard".into(),
+            copied: true,
+        });
         assert!(!app.pending);
         assert_eq!(app.editor.text(), "λ unfinished");
     }
@@ -3646,6 +3906,145 @@ mod tests {
             .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// The style of the first cell of `text` on the drawn screen.
+    fn cell_style(app: &mut App, width: u16, height: u16, text: &str) -> Style {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let rows = screen(&terminal);
+        let (y, x) = rows
+            .iter()
+            .enumerate()
+            .find_map(|(y, row)| {
+                let byte = row.find(text)?;
+                Some((y, row[..byte].chars().count()))
+            })
+            .unwrap_or_else(|| panic!("{text:?} is not on screen:\n{}", rows.join("\n")));
+        terminal.backend().buffer()[(x as u16, y as u16)].style()
+    }
+
+    #[test]
+    fn color_replies_repaint_the_transcript_with_the_solved_system_theme() {
+        use crate::palette::fixtures;
+        let mut app = attached();
+        let nodes = vec![message(&app, Role::User, "Prompt about opal")];
+        let branch = app.branch.clone().unwrap();
+        app.update(Update::History {
+            branch,
+            nodes,
+            older: false,
+        });
+        let mut probe = fixtures::probe(app.reports.clone());
+        app.truecolor = probe.truecolor();
+        app.apply_palette();
+        let fallback = cell_style(&mut app, 60, 20, "Prompt about opal");
+        assert_eq!(fallback.bg, Some(ratatui::style::Color::Reset));
+
+        // No reply: the fallback stays.
+        probe.tick(|event| panic!("no keys were pending, yet {event:?} arrived"));
+        assert!(!app.take_palette(&mut probe));
+        assert_eq!(cell_style(&mut app, 60, 20, "Prompt about opal"), fallback);
+
+        for event in fixtures::replies(&fixtures::dark()) {
+            probe.filter(event, |event| panic!("a color reply leaked as {event:?}"));
+        }
+        assert!(app.take_palette(&mut probe));
+        assert_eq!(app.reports, fixtures::dark());
+        let solved = role("userMessageBg").bg.unwrap();
+        assert!(matches!(solved, ratatui::style::Color::Rgb(..)));
+        assert_eq!(
+            cell_style(&mut app, 60, 20, "Prompt about opal").bg,
+            Some(solved)
+        );
+    }
+
+    #[test]
+    fn diagnostic_rows_draw_with_the_tokens_pi_uses() {
+        use crate::palette::{ActiveStyles, fixtures, with_styles};
+        use ratatui::style::Color;
+        // Rows Quip once drew in fixed colors use the token of each row's Pi counterpart, with
+        // the ANSI fallback and with colors solved from the terminal's reports.
+        let mut app = attached();
+        let branch = app.branch.clone().unwrap();
+        let node = |payload| ConversationNode {
+            id: NodeId::new(),
+            parent: None,
+            session_id: branch.session_id,
+            branch_id: branch.id,
+            created_at: 1,
+            payload,
+        };
+        let mut first = message(&app, Role::User, "Prompt about opal");
+        first.parent = Some(NodeId::new());
+        let nodes = vec![
+            first,
+            node(NodePayload::InterruptedAssistant {
+                run_id: RunId::new(),
+                content: vec![
+                    ContentBlock::text("partial answer"),
+                    ContentBlock::ToolCall {
+                        call_id: "incomplete".into(),
+                        name: "write".into(),
+                        arguments: serde_json::json!({"path": "not-executed"}),
+                    },
+                ],
+                model: None,
+                usage: None,
+                reason: "stream ended".into(),
+                partial_response: serde_json::json!({"raw": "fragment"}),
+                failure: None,
+            }),
+            node(NodePayload::CustomMessage {
+                kind: "note".into(),
+                content: vec![ContentBlock::text("## Custom heading\n\ncustom body")],
+                display: true,
+            }),
+            node(NodePayload::ImportedOpaque {
+                source_format: "pi-x".into(),
+                original: serde_json::json!({}),
+            }),
+        ];
+        app.update(Update::History {
+            branch: branch.clone(),
+            nodes,
+            older: false,
+        });
+        let check = |app: &mut App| {
+            let bold = |name| role(name).add_modifier(Modifier::BOLD);
+            for (text, token) in [
+                ("[Earlier saved history", role("dim")),
+                ("Interrupted assistant output", bold("error")),
+                ("stream ended", role("error")),
+                ("Unexecuted tool fragment: write", bold("warning")),
+                ("not-executed", role("warning")),
+                ("Incomplete provider details", role("dim")),
+                ("[note]", bold("customMessageLabel")),
+                ("Custom heading", bold("mdHeading")),
+                ("custom body", role("customMessageText")),
+                ("Imported entry", bold("dim")),
+                ("Unsupported pi-x payload", role("dim")),
+            ] {
+                let cell = cell_style(app, 100, 60, text);
+                assert_eq!(cell.fg, Some(token.fg.unwrap_or(Color::Reset)), "{text}");
+                assert_eq!(cell.add_modifier, token.add_modifier, "{text}: {cell:?}");
+            }
+        };
+        app.update_theme();
+        assert_eq!(role("dim").add_modifier, Modifier::DIM);
+        check(&mut app);
+        with_styles(ActiveStyles::system(&fixtures::dark(), true), || {
+            app.update_theme();
+            assert_eq!(role("dim").fg, Some(Color::Rgb(127, 127, 127)));
+            check(&mut app);
+        });
+        // Pi's themes share colors between some tokens; a theme with one color per token tells
+        // custom labels from the accent and dim text from muted text.
+        with_styles(fixtures::distinct(), || {
+            app.update_theme();
+            assert_ne!(role("customMessageLabel"), role("accent"));
+            check(&mut app);
+        });
     }
 
     #[test]
@@ -3907,7 +4306,11 @@ mod tests {
     }
 
     /// A fullscreen chat of `turns` prompts and three-line replies, drawn once.
-    fn fullscreen_chat(turns: usize, width: u16, height: u16) -> (App, Terminal<TestBackend>) {
+    pub(super) fn fullscreen_chat(
+        turns: usize,
+        width: u16,
+        height: u16,
+    ) -> (App, Terminal<TestBackend>) {
         let mut app = attached();
         app.fullscreen = true;
         let nodes = chat_nodes(&app, turns);
@@ -3939,7 +4342,7 @@ mod tests {
             .collect()
     }
 
-    fn screen(terminal: &Terminal<TestBackend>) -> Vec<String> {
+    pub(super) fn screen(terminal: &Terminal<TestBackend>) -> Vec<String> {
         let buffer = terminal.backend().buffer();
         (0..buffer.area.height)
             .map(|y| {
@@ -3950,7 +4353,7 @@ mod tests {
             .collect()
     }
 
-    fn redraw(app: &mut App, terminal: &mut Terminal<TestBackend>) {
+    pub(super) fn redraw(app: &mut App, terminal: &mut Terminal<TestBackend>) {
         terminal.draw(|frame| app.draw(frame)).unwrap();
     }
 
@@ -3960,7 +4363,7 @@ mod tests {
         }
     }
 
-    fn wheel(kind: MouseEventKind, column: u16, row: u16) -> Event {
+    pub(super) fn wheel(kind: MouseEventKind, column: u16, row: u16) -> Event {
         Event::Mouse(crossterm::event::MouseEvent {
             kind,
             column,
@@ -4113,12 +4516,14 @@ mod tests {
         app.event(wheel(left, next, 3), &tx);
         redraw(&mut app, &mut terminal);
         assert!(screen(&terminal)[2].contains(" 12/12 │"));
-        // Leaving a label clears its hover; other clicks fall through.
+        // Leaving a label clears its hover; other clicks fall through to the
+        // transcript selection.
         assert_eq!(
             app.event(wheel(MouseEventKind::Moved, 2, 10), &tx),
             (false, true)
         );
-        assert_eq!(app.event(wheel(left, 2, 10), &tx), (false, false));
+        assert_eq!(app.event(wheel(left, 2, 10), &tx), (false, true));
+        assert!(app.search.is_some());
     }
 
     #[test]
@@ -4236,7 +4641,8 @@ mod tests {
         assert_eq!(row[59], '│');
         assert_eq!(app.view.jump_button, Some((13, 11..48)));
         let left = MouseEventKind::Down(crossterm::event::MouseButton::Left);
-        assert_eq!(app.event(wheel(left, 10, 13), &tx), (false, false));
+        // Beside the button, a press starts a selection instead.
+        assert_eq!(app.event(wheel(left, 10, 13), &tx), (false, true));
         assert_eq!(app.scroll.top(), 80);
         assert_eq!(app.event(wheel(left, 11, 13), &tx), (false, true));
         assert!(app.scroll.following());
@@ -4300,6 +4706,8 @@ mod tests {
             tools: Vec::new(),
             usage: TokenUsage::default(),
             truncated: false,
+            text_offset: 0,
+            thinking_offset: 0,
         };
         app.preview = Some(preview.clone());
         redraw(&mut app, &mut terminal);
@@ -4315,6 +4723,7 @@ mod tests {
             call_id: "call-1".into(),
             name: "read".into(),
             arguments: "{\"path\":\"a.txt\"}".into(),
+            arguments_offset: 0,
         });
         app.preview = Some(preview);
         redraw(&mut app, &mut terminal);
@@ -4475,6 +4884,8 @@ mod tests {
             tools: Vec::new(),
             usage: TokenUsage::default(),
             truncated: false,
+            text_offset: 0,
+            thinking_offset: 0,
         }));
         assert!(app.preview.is_none());
     }
@@ -4650,5 +5061,43 @@ mod tests {
         app.preview = Some(preview);
         assert_eq!(count(&mut app, &mut terminal, "Next reply"), 1);
         assert_eq!(count(&mut app, &mut terminal, "$ make build"), 1);
+    }
+
+    #[test]
+    fn keybindings_load_and_a_broken_file_keeps_the_current_keymap() {
+        let raw = |app: &App, action: crate::keymap::Action| -> Vec<String> {
+            app.keymap
+                .keys(action)
+                .iter()
+                .map(|key| key.raw().to_owned())
+                .collect()
+        };
+        let config = tempfile::tempdir().unwrap();
+        let file = config.path().join("keybindings.json");
+        std::fs::write(&file, r#"{"app.exit": "ctrl+q", "app.clear": 5}"#).unwrap();
+        let mut app = App::default();
+        let platform = Platform::default();
+        app.apply_keybindings(presentation::keybindings(config.path(), None, platform));
+        assert_eq!(raw(&app, crate::keymap::Action::AppExit), ["ctrl+q"]);
+        assert_eq!(raw(&app, crate::keymap::Action::AppClear), ["ctrl+c"]);
+        assert_eq!(app.keybinding_file.as_deref(), Some(file.as_path()));
+        assert_eq!(
+            app.keybinding_issues,
+            [r#""app.clear": expected a key or a list of keys; using the default"#]
+        );
+
+        std::fs::write(&file, r#"{"app.exit": "ctrl+w",}"#).unwrap();
+        app.apply_keybindings(presentation::keybindings(config.path(), None, platform));
+        assert_eq!(raw(&app, crate::keymap::Action::AppExit), ["ctrl+q"]);
+        assert_eq!(
+            app.keybinding_issues,
+            ["trailing comma at line 1 column 23"]
+        );
+
+        std::fs::remove_file(&file).unwrap();
+        app.apply_keybindings(presentation::keybindings(config.path(), None, platform));
+        assert_eq!(raw(&app, crate::keymap::Action::AppExit), ["ctrl+d"]);
+        assert_eq!(app.keybinding_file, None);
+        assert!(app.keybinding_issues.is_empty());
     }
 }

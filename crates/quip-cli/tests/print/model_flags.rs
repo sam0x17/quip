@@ -1,0 +1,329 @@
+//! `--provider`, `--model` and `--thinking` against a scripted daemon: the
+//! flags resolve once before a chat opens, the selected chat gets one model
+//! change before its turn, and a bad flag stops with Pi's text and exit 1.
+
+use super::*;
+use crate::pty::{drain, terminal};
+
+const QWEN: [ReasoningLevel; 4] = [
+    ReasoningLevel::Off,
+    ReasoningLevel::Low,
+    ReasoningLevel::High,
+    ReasoningLevel::Xhigh,
+];
+
+fn model(provider: &str, id: &str, levels: &[ReasoningLevel]) -> ChatModel {
+    ChatModel {
+        id: id.into(),
+        name: id.into(),
+        provider: provider.into(),
+        thinking_levels: levels.to_vec(),
+        ..ChatModel::default()
+    }
+}
+
+fn catalog() -> Vec<ChatModel> {
+    vec![
+        model("oMLX", "qwen4-abliterated", &QWEN),
+        model("oMLX", "qwen4-standard", &QWEN),
+        model("OpenAI-compatible", "plain", &[]),
+    ]
+}
+
+fn chat_models(session_id: SessionId, preferences: ChatModelPreferences) -> ChatModelState {
+    ChatModelState {
+        session_id,
+        display: DisplayProfile {
+            model: preferences
+                .model
+                .clone()
+                .unwrap_or_else(|| "qwen4-abliterated".into()),
+            thinking: "high".into(),
+            context_tokens: 65_536,
+            automatic_compaction: true,
+        },
+        preferences,
+        models: catalog(),
+        context_limit: 65_536,
+        context_choices: vec![65_536],
+        context_reason: String::new(),
+        context_hint: String::new(),
+        default_thinking: Some(ReasoningLevel::High),
+    }
+}
+
+/// Answers the catalog request, which comes on its own connection before
+/// any chat is selected.
+fn serve_catalog(listener: &UnixListener) {
+    let mut stream = accept(listener);
+    let request = read(&mut stream);
+    assert!(matches!(request.action, ClientAction::ListChatModels));
+    reply(
+        &mut stream,
+        &request,
+        ServerResult::ChatModelCatalog(ChatModelCatalog {
+            models: catalog(),
+            default_model: Some("qwen4-abliterated".into()),
+        }),
+    );
+    let mut rest = String::new();
+    assert_eq!(stream.read_line(&mut rest).unwrap(), 0, "{rest}");
+}
+
+/// Reads the chat's models and expects one write of `expected`.
+fn expect_change(fixture: &Fixture, stream: &mut BufReader<UnixStream>, expected: ChatModelChange) {
+    let id = fixture.session.id;
+    let request = read(stream);
+    assert!(
+        matches!(request.action, ClientAction::GetChatModels { session_id } if session_id == id)
+    );
+    let saved = ChatModelPreferences {
+        revision: 3,
+        ..ChatModelPreferences::default()
+    };
+    reply(
+        stream,
+        &request,
+        ServerResult::ChatModels(chat_models(id, saved)),
+    );
+    let request = read(stream);
+    let ClientAction::SetChatModels(update) = &request.action else {
+        panic!("expected one chat model write, got {:?}", request.action);
+    };
+    assert_eq!(update.session_id, id);
+    assert_eq!(update.expected_revision, 3);
+    assert_eq!(update.change, expected);
+    let applied = ChatModelPreferences {
+        revision: 4,
+        ..ChatModelPreferences::default()
+    };
+    reply(
+        stream,
+        &request,
+        ServerResult::ChatModels(chat_models(id, applied)),
+    );
+}
+
+/// Starts the turn and completes it with `done`.
+fn complete_turn(fixture: &Fixture, mut stream: BufReader<UnixStream>) {
+    fixture.branch(&mut stream);
+    let (mut stream, run, request) = fixture.turn(stream, Message::text(Role::User, "test input"));
+    let ClientAction::StartTurn(command) = &request.action else {
+        unreachable!()
+    };
+    reply(&mut stream, &request, receipt(command.id, &run));
+    let request = read(&mut stream);
+    assert_events(&request);
+    reply(
+        &mut stream,
+        &request,
+        ServerResult::Events(vec![
+            node(
+                &run,
+                12,
+                NodePayload::Message(Message::text(Role::Assistant, "done")),
+            ),
+            ended(&run, 13, RunState::Completed),
+        ]),
+    );
+}
+
+#[test]
+fn model_flags_apply_to_the_selected_chat_as_one_revision_before_its_turn() {
+    let fixture = Fixture::new();
+    let mut command = fixture.base_command();
+    command.args([
+        "--print",
+        "--model",
+        "standard:low",
+        // An explicit level beats the suffix.
+        "--thinking",
+        "high",
+        "--session",
+        &fixture.session.id.to_string(),
+        "test input",
+    ]);
+    let server = std::thread::spawn(move || {
+        serve_catalog(&fixture.listener);
+        let mut stream = accept(&fixture.listener);
+        fixture.bind(&mut stream);
+        expect_change(
+            &fixture,
+            &mut stream,
+            ChatModelChange::Batch(vec![
+                ChatModelChange::Model("qwen4-standard".into()),
+                ChatModelChange::Thinking(ReasoningLevel::High),
+            ]),
+        );
+        complete_turn(&fixture, stream);
+    });
+    let output = command.output().unwrap();
+    server.join().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"done\n");
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn a_thinking_flag_alone_reads_no_catalog_and_clamps_to_the_chats_model() {
+    let fixture = Fixture::new();
+    let mut command = fixture.base_command();
+    command.args([
+        "--print",
+        "--session",
+        &fixture.session.id.to_string(),
+        "--thinking",
+        "minimal",
+        "test input",
+    ]);
+    let server = std::thread::spawn(move || {
+        // The first request is the chat binding, not a catalog read.
+        let mut stream = accept(&fixture.listener);
+        fixture.bind(&mut stream);
+        expect_change(
+            &fixture,
+            &mut stream,
+            ChatModelChange::Thinking(ReasoningLevel::Low),
+        );
+        complete_turn(&fixture, stream);
+    });
+    let output = command.output().unwrap();
+    server.join().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"done\n");
+}
+
+#[test]
+fn an_unknown_model_stops_with_pi_text_before_a_prompt_is_needed_or_a_chat_opens() {
+    let fixture = Fixture::new();
+    let mut command = fixture.base_command();
+    command.args(["--print", "--thinking", "bogus", "--model", "nosuch"]);
+    let server = std::thread::spawn(move || {
+        serve_catalog(&fixture.listener);
+        fixture
+    });
+    let output = command.output().unwrap();
+    let fixture = server.join().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "Warning: Invalid thinking level \"bogus\". Valid values: off, minimal, low, medium, high, xhigh, max\n\
+         Error: Model \"nosuch\" not found. Use --list-models to see available models.\n"
+    );
+    // No second connection: nothing was created or bound.
+    assert_eq!(
+        fixture.listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn a_provider_without_a_model_is_refused_without_a_daemon() {
+    let directory = tempfile::tempdir().unwrap();
+    let state = directory.path().join("missing-state");
+    let config = directory.path().join("missing-config");
+    for (flags, expected) in [
+        (
+            &["--provider", "oMLX"][..],
+            "Error: --provider requires --model (for example: --provider oMLX --model <pattern>)\n",
+        ),
+        (
+            &["--provider", "oMLX", "resume", "--provider", "llama.cpp"][..],
+            "Error: --provider requires --model (for example: --provider llama.cpp --model <pattern>)\n",
+        ),
+    ] {
+        let output = ProcessCommand::new(env!("CARGO_BIN_EXE_quip"))
+            .env_remove("HOME")
+            .stdin(Stdio::null())
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--config-dir")
+            .arg(&config)
+            .args(flags)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert_eq!(String::from_utf8(output.stderr).unwrap(), expected);
+    }
+    assert!(!state.exists() && !config.exists());
+}
+
+#[test]
+fn a_terminal_launch_with_an_unknown_model_exits_before_the_alternate_screen() {
+    let fixture = Fixture::new();
+    let (controller, terminal) = terminal();
+    let mut command = fixture.base_command();
+    command
+        .args(["--model", "nosuch"])
+        .stdin(Stdio::from(terminal.try_clone().unwrap()))
+        .stdout(Stdio::from(terminal.try_clone().unwrap()))
+        .stderr(Stdio::piped());
+    let server = std::thread::spawn(move || {
+        serve_catalog(&fixture.listener);
+        fixture
+    });
+    let mut child = ChildGuard(Some(command.spawn().unwrap()));
+    drop(command);
+    wait_exit(&mut child);
+    let output = child.wait_with_output().unwrap();
+    let fixture = server.join().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "Error: Model \"nosuch\" not found. Use --list-models to see available models.\n"
+    );
+    // Nothing reached the terminal: no alternate screen, no raw mode.
+    assert_eq!(String::from_utf8_lossy(&drain(&controller)), "");
+    drop(terminal);
+    assert_eq!(
+        fixture.listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+/// The control for the test above: the same terminal launch with a known
+/// model gets past the flags and enters the alternate screen.
+#[test]
+fn a_terminal_launch_with_a_known_model_enters_the_alternate_screen() {
+    use rustix::fs::{OFlags, fcntl_setfl};
+    let fixture = Fixture::new();
+    let (controller, terminal) = terminal();
+    let mut command = fixture.base_command();
+    command
+        .args(["--model", "standard"])
+        .stdin(Stdio::from(terminal.try_clone().unwrap()))
+        .stdout(Stdio::from(terminal.try_clone().unwrap()))
+        .stderr(Stdio::null());
+    // Later connections wait unanswered in the listener's backlog; the
+    // client times out its display profile request and starts anyway.
+    let server = std::thread::spawn(move || {
+        serve_catalog(&fixture.listener);
+        fixture
+    });
+    let child = ChildGuard(Some(command.spawn().unwrap()));
+    drop(command);
+    fcntl_setfl(&controller, OFlags::RDWR | OFlags::NONBLOCK).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut output = Vec::new();
+    let mut buffer = [0; 4096];
+    while !String::from_utf8_lossy(&output).contains("\u{1b}[?1049h") {
+        assert!(Instant::now() < deadline, "no alternate screen: {output:?}");
+        match rustix::io::read(&controller, &mut buffer) {
+            Ok(count) => output.extend_from_slice(&buffer[..count]),
+            Err(_) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+    drop(child);
+    drop(terminal);
+    let _fixture = server.join().unwrap();
+}

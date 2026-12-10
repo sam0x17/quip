@@ -1,18 +1,25 @@
 //! Persisted execution configuration. Changing this file
 //! changes desired configuration; activation is recorded separately at startup.
 
+pub mod apply;
 mod extensions;
 pub(crate) mod filesystem;
+mod live;
 mod mcp;
 mod store;
+pub use apply::{AppliedState, ApplyClass, SettingsChange, applied_state};
 pub use extensions::{ExtensionSettings, ExtensionsSettings};
+pub use live::{HotSettings, LiveSettings, SettingsBaseline};
 pub use mcp::{McpServerSettings, McpSettings};
 pub use quip_types::Appearance;
 pub use store::SettingsStore;
 pub(crate) use store::{SettingsActivation, SetupSettings};
 
-use crate::{AgentSettings, ExecutionConfig};
-use quip_models::EndpointConfig;
+use crate::{AgentSettings, ExecutionConfig, execution::BackendModels};
+use quip_models::{EndpointConfig, catalog::catalog_entry};
+pub use quip_types::{
+    ContextPreferences, GoalPreferences, ImagePreferences, ThinkingPreferences, UiPreferences,
+};
 use quip_types::{DaemonIdentity, TimestampMs};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -23,8 +30,15 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+/// New tables are added to schema 1. A build refuses a document with a table
+/// or key it does not know, without changing the file, so an older build fails
+/// clearly on settings from a newer one.
 pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
-pub const MAX_SETTINGS_BYTES: usize = 256 * 1024;
+/// The format of `applied-settings.json`, independent of the settings schema.
+pub const APPLIED_RECORD_VERSION: u32 = 1;
+/// qwen-pi's configuration limit: eight times its 1 MiB prompt limit, which
+/// leaves room for TOML escaping of a long prompt.
+pub const MAX_SETTINGS_BYTES: usize = 8 * 1024 * 1024;
 /// Interim preview ceiling; larger custom prompts are rejected before saving.
 // Interim preview limit. TODO: restore qwen-pi's 1 MiB prompt capacity with
 // blob-backed system sections that preserve compaction and replay before
@@ -89,6 +103,16 @@ pub struct Settings {
     pub mcp: McpSettings,
     #[serde(default, skip_serializing_if = "ExtensionsSettings::is_empty")]
     pub extensions: ExtensionsSettings,
+    #[serde(default, skip_serializing_if = "ContextPreferences::is_default")]
+    pub context: ContextPreferences,
+    #[serde(default, skip_serializing_if = "ThinkingPreferences::is_default")]
+    pub thinking: ThinkingPreferences,
+    #[serde(default, skip_serializing_if = "GoalPreferences::is_default")]
+    pub goals: GoalPreferences,
+    #[serde(default, skip_serializing_if = "UiPreferences::is_default")]
+    pub ui: UiPreferences,
+    #[serde(default, skip_serializing_if = "ImagePreferences::is_default")]
+    pub images: ImagePreferences,
     #[serde(default = "enabled_by_default", skip_serializing_if = "is_enabled")]
     pub lightpanda: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -116,6 +140,11 @@ impl Default for Settings {
             model_storage: ModelStorage::default(),
             mcp: McpSettings::default(),
             extensions: ExtensionsSettings::default(),
+            context: ContextPreferences::default(),
+            thinking: ThinkingPreferences::default(),
+            goals: GoalPreferences::default(),
+            ui: UiPreferences::default(),
+            images: ImagePreferences::default(),
             lightpanda: enabled_by_default(),
             lightpanda_executable: None,
             lightpanda_idle_timeout_seconds: lightpanda_idle_seconds(),
@@ -465,6 +494,10 @@ pub struct SkillPreferences {
     pub codex: bool,
     pub claude: bool,
     pub claude_plugins: bool,
+    /// The skills shipped with Quip (`conversation-transfer`). Written only
+    /// when turned off, so older releases still read the file.
+    #[serde(default = "enabled_by_default", skip_serializing_if = "is_enabled")]
+    pub builtin: bool,
     pub additional_dirs: Vec<PathBuf>,
     pub disabled_skills: Vec<String>,
 }
@@ -476,8 +509,24 @@ impl Default for SkillPreferences {
             codex: true,
             claude: true,
             claude_plugins: true,
+            builtin: true,
             additional_dirs: Vec::new(),
             disabled_skills: Vec::new(),
+        }
+    }
+}
+
+impl SkillPreferences {
+    /// These preferences as skill discovery reads them.
+    pub fn skill_settings(&self) -> quip_tools::skills::SkillSettings {
+        quip_tools::skills::SkillSettings {
+            enabled: self.enabled,
+            codex: self.codex,
+            claude: self.claude,
+            claude_plugins: self.claude_plugins,
+            builtin: self.builtin,
+            additional_dirs: self.additional_dirs.clone(),
+            disabled_skills: self.disabled_skills.clone(),
         }
     }
 }
@@ -502,6 +551,7 @@ pub struct SettingsSnapshot {
 #[serde(deny_unknown_fields)]
 pub struct AppliedSettings {
     pub application: String,
+    /// The record format, `APPLIED_RECORD_VERSION`; not the settings schema.
     pub schema_version: u32,
     pub state_dir: PathBuf,
     pub config_dir: PathBuf,
@@ -510,6 +560,21 @@ pub struct AppliedSettings {
     pub effective_digest: String,
     pub has_overrides: bool,
     pub applied_at_ms: TimestampMs,
+}
+
+impl AppliedSettings {
+    /// Whether the daemon runs with command-line overrides of the saved
+    /// settings. The record of a daemon started without a settings file always
+    /// sets `has_overrides`, so without a captured snapshot it counts only
+    /// when the daemon's effective settings differ from this build's
+    /// defaults.
+    pub fn ran_with_overrides(&self) -> bool {
+        self.has_overrides
+            && (self.captured.is_some()
+                || !Settings::default()
+                    .to_toml()
+                    .is_ok_and(|defaults| digest(defaults.as_bytes()) == self.effective_digest))
+    }
 }
 
 impl Settings {
@@ -588,6 +653,9 @@ impl Settings {
         self.model_storage.validate()?;
         self.mcp.validate()?;
         self.extensions.validate()?;
+        self.context.validate().map_err(SettingsError::Invalid)?;
+        self.thinking.validate().map_err(SettingsError::Invalid)?;
+        self.ui.validate().map_err(SettingsError::Invalid)?;
         if !self.agents.valid() {
             return Err(SettingsError::Invalid(
                 "agent limits or permissions are inconsistent",
@@ -726,20 +794,44 @@ impl Settings {
                 "execution helper must be an existing absolute file",
             ));
         }
-        let mut config = ExecutionConfig::qwen_with_endpoint(
-            endpoint,
-            &external.model,
-            exec_helper,
-            external.context_tokens,
-            external.output_tokens,
-        )
-        .map_err(|_| SettingsError::Invalid("execution configuration could not be constructed"))?;
-        config.configure_chat_models("OpenAI-compatible", external.models());
-        config.capacity_target = Some(crate::capacity::CapacityTarget::external(external));
+        let mut config =
+            ExecutionConfig::for_backend(endpoint, BackendModels::external(external), exec_helper)
+                .map_err(|_| {
+                    SettingsError::Invalid("execution configuration could not be constructed")
+                })?;
         config.inference_slots = external.inference_slots;
         config.max_active_runs = external.max_active_runs;
         self.apply_execution_preferences(&mut config, external.replay_thinking);
         Ok(Some(config))
+    }
+
+    /// The models a daemon started from these settings lists, for a client
+    /// that finds no daemon. Nothing starts and no credential is resolved. A
+    /// capacity receipt in `state_dir` lowers the ceilings as it does when
+    /// the daemon starts. A daemon started with endpoint options instead of
+    /// saved settings lists its own models.
+    pub fn chat_model_catalog(
+        &self,
+        state_dir: &Path,
+    ) -> SettingsResult<quip_types::ChatModelCatalog> {
+        self.validate()?;
+        let backend = match &self.execution {
+            ExecutionSettings::JournalOnly => return Ok(Default::default()),
+            ExecutionSettings::ExternalQwen(external) => BackendModels::external(external),
+            ExecutionSettings::ManagedOmlx(managed) => BackendModels::omlx(
+                managed,
+                catalog_entry(&managed.model)
+                    .ok_or(SettingsError::Invalid("unknown managed oMLX model"))?,
+            ),
+            ExecutionSettings::ManagedLlamaCpp(managed) => BackendModels::llama(
+                managed,
+                catalog_entry(&managed.model)
+                    .ok_or(SettingsError::Invalid("unknown Linux model"))?,
+            ),
+        };
+        backend
+            .catalog(state_dir)
+            .map_err(|_| SettingsError::Invalid("execution configuration could not be constructed"))
     }
 
     pub(crate) fn apply_execution_preferences(
@@ -752,14 +844,7 @@ impl Settings {
         config.agents_from_settings = true;
         config.request_options.replay_thinking = replay_thinking;
         config.policy.replay_thinking = replay_thinking;
-        config.skill_settings = quip_tools::skills::SkillSettings {
-            enabled: self.skills.enabled,
-            codex: self.skills.codex,
-            claude: self.skills.claude,
-            claude_plugins: self.skills.claude_plugins,
-            additional_dirs: self.skills.additional_dirs.clone(),
-            disabled_skills: self.skills.disabled_skills.clone(),
-        };
+        config.skill_settings = self.skills.skill_settings();
         config.lightpanda =
             self.lightpanda_executable
                 .clone()
@@ -773,7 +858,7 @@ impl Settings {
 }
 
 impl ExternalQwenSettings {
-    fn models(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn models(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.model.as_str())
             .chain(self.additional_models.iter().map(String::as_str))
     }

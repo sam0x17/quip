@@ -55,6 +55,11 @@ pub(super) struct TranscriptView {
     pub scrollbar: bool,
     /// The document rows of the item Alt+O focused.
     pub focus: Option<std::ops::Range<usize>>,
+    /// The screen cells of the transcript rows, the scrollbar column included. Mouse cells map
+    /// to document rows through it.
+    pub area: Rect,
+    /// Every document row of the frame, which mouse selections read.
+    pub document: Vec<Line<'static>>,
 }
 
 /// Where drawing reads the time: the spinner frame and the picker's ages.
@@ -93,6 +98,7 @@ impl Clock {
 impl App {
     pub(super) fn draw(&mut self, frame: &mut Frame) {
         let area = frame.area();
+        self.note_size(area.width, area.height);
         self.logo_visible = false;
         if area.width == 0 || area.height == 0 {
             return;
@@ -122,12 +128,14 @@ impl App {
         let document = if document_height == 0 {
             Vec::new()
         } else {
-            self.visible_document(&mut surface.document, area.width, height, top, scrollbar)
+            self.visible_document(&surface.document, area.width, height, top, scrollbar)
         };
         self.view.prompts = std::mem::take(&mut surface.prompts);
         self.view.jump_button = None;
         self.view.shown = top.min(rows)..(top + height).min(rows);
         (self.view.width, self.view.scrollbar) = (area.width, scrollbar);
+        self.view.area = Rect::new(area.x, area.y, area.width, document_height);
+        self.view.document = std::mem::take(&mut surface.document);
         render_rows(frame, area, 0, document);
         // Pi highlights the scroll view before compositing overlays, and
         // leaves the scrollbar column alone.
@@ -159,13 +167,15 @@ impl App {
         if let Some(search) = &mut self.search {
             search.draw(frame);
         }
+        self.draw_selection(frame.buffer_mut(), top);
+        self.draw_flashes(frame.buffer_mut(), area);
     }
 
     /// The `height` document rows from `top`, with a scrollbar in the last
     /// column when `scrollbar` is set.
     fn visible_document(
         &self,
-        document: &mut Vec<Line<'static>>,
+        document: &[Line<'static>],
         width: u16,
         height: usize,
         top: usize,
@@ -173,19 +183,19 @@ impl App {
     ) -> Vec<Line<'static>> {
         let end = (top + height).min(document.len());
         if !scrollbar {
-            return document.drain(top.min(end)..end).collect();
+            return document[top.min(end)..end].to_vec();
         }
         let thumb_height = (height * height)
             .div_ceil(document.len())
             .clamp(height.min(2), height);
         let thumb_top = top * (height - thumb_height) / (document.len() - height);
-        document
-            .drain(top..end)
+        document[top..end]
+            .iter()
             .enumerate()
             .map(|(index, line)| {
                 let width = usize::from(width);
                 let style = line.style;
-                let mut spans = clip_line(line, width.saturating_sub(1)).spans;
+                let mut spans = clip_line(line.clone(), width.saturating_sub(1)).spans;
                 let occupied: usize = spans.iter().map(Span::width).sum();
                 spans.push(Span::raw(" ".repeat(width.saturating_sub(occupied + 1))));
                 let thumb = (thumb_top..thumb_top + thumb_height).contains(&index);
@@ -496,6 +506,19 @@ impl App {
             }));
             lines.push(Line::styled("↳ Alt+Up to edit all queued messages", dim));
         }
+        if let Some(summary) = &self.mailbox {
+            let agent_lines = crate::agent_lines::pending(summary, self.clock.now_ms());
+            if !agent_lines.is_empty() {
+                let dim = role("dim");
+                lines.push(Line::raw(""));
+                lines.extend(agent_lines.iter().map(|line| {
+                    clip_line(
+                        Line::styled(safe_text(line).replace('\n', " "), dim),
+                        usize::from(width),
+                    )
+                }));
+            }
+        }
         self.live_drawn = drawn;
         self.draw_focus(&mut lines, offset);
         (lines, prompts)
@@ -525,6 +548,7 @@ impl App {
     /// [`App::inline_drawn`] says otherwise, it assumes the screen will show
     /// its last `height - 1` rows.
     pub(super) fn inline_document(&mut self, width: u16, height: u16) -> Vec<Line<'static>> {
+        self.note_size(width, height);
         let top_on_screen = self.inline_top_on_screen();
         let mut surface = self.surface(width, height);
         self.hold_highlight(&mut surface.document, (width, height));
@@ -549,16 +573,15 @@ impl App {
                 *line = row;
             }
         }
-        if let Some((column, row)) = surface.cursor
-            && let Some(line) = surface.dock.get_mut(usize::from(row))
-        {
-            paint_inline_cursor(line, usize::from(column));
-        }
-        if self.screen == Screen::Picker && self.session.is_none() {
-            return surface.dock;
-        }
-        surface.document.extend(surface.dock);
-        surface.document
+        compose(self.screen == Screen::Picker && self.session.is_none(), surface)
+    }
+
+    /// Every row at this size, as Pi's `render(width)` returns them: the document, then the
+    /// dock with the editor cursor drawn in. The standalone picker has only its dock. Regular
+    /// mode writes these rows, and `/debug` records them.
+    pub(super) fn composed_lines(&mut self, width: u16, height: u16) -> Vec<Line<'static>> {
+        let surface = self.surface(width, height);
+        compose(self.screen == Screen::Picker && self.session.is_none(), surface)
     }
 
     /// Record that the terminal shows the regular-mode document from row
@@ -575,6 +598,14 @@ impl App {
     /// rewrite it.
     fn inline_top_on_screen(&self) -> bool {
         self.view.shown.start == 0
+    }
+
+    /// Remember the terminal's size for `/debug`. A zero width, seen during a resize, keeps the
+    /// last known size.
+    pub(super) fn note_size(&mut self, width: u16, height: u16) {
+        if width > 0 {
+            self.screen_size = Some((width, height));
+        }
     }
 
     /// The document the terminal is left with on exit, with the logo on its
@@ -1080,6 +1111,17 @@ impl App {
             } else {
                 right
             };
+            let badges = row
+                .coordination
+                .mail
+                .as_ref()
+                .map(crate::agent_lines::resume_badges)
+                .unwrap_or_default();
+            let right = if badges.is_empty() {
+                right
+            } else {
+                format!("{badges} · {right}")
+            };
             let right = match row.coordination.child_count {
                 0 => right,
                 count => {
@@ -1138,6 +1180,21 @@ impl App {
         }
         (lines, (view.cursor.0 + 2, 7))
     }
+}
+
+/// The document, then the dock with the editor cursor drawn in, or only the dock for the
+/// standalone picker.
+fn compose(standalone_picker: bool, mut surface: Surface) -> Vec<Line<'static>> {
+    if let Some((column, row)) = surface.cursor
+        && let Some(line) = surface.dock.get_mut(usize::from(row))
+    {
+        paint_inline_cursor(line, usize::from(column));
+    }
+    if standalone_picker {
+        return surface.dock;
+    }
+    surface.document.extend(surface.dock);
+    surface.document
 }
 
 fn paint_inline_cursor(line: &mut Line<'static>, column: usize) {

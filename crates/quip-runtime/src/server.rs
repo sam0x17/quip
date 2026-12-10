@@ -1,5 +1,6 @@
 use crate::{
     ExecutionConfig,
+    context_page::read_context,
     engine::{
         EngineControl, EngineController, EnginePlan, ManagedLlamaPlan, omlx::ManagedOmlxPlan,
     },
@@ -7,7 +8,8 @@ use crate::{
     execution::{Control, Supervisor, goals, protocol, store_error},
     journal::{Job, JournalHandle},
     lifecycle::{Admission, Lifecycle, LifecycleControl},
-    live::LivePreviews,
+    live::{LivePreviews, WaitEvents, wait_events},
+    settings::{LiveSettings, SettingsBaseline},
     transfer::{Transfer, TransferServices},
 };
 use crate::{Result, RuntimeError, RuntimePaths, StateGuard, framing, now_ms};
@@ -95,6 +97,10 @@ pub struct ServeOptions {
     pub managed_llama: Option<ManagedLlamaPlan>,
     pub service_id: Option<String>,
     pub on_ready: Option<ReadyCallback>,
+    /// The saved settings the daemon started from. With a baseline, turns read
+    /// the custom prompt and skill settings from the saved file when they
+    /// start, and inspections report both applied revisions.
+    pub settings: Option<SettingsBaseline>,
 }
 
 pub type ReadyCallback = Box<dyn FnOnce(&DaemonIdentity) -> Result<()> + Send>;
@@ -197,10 +203,16 @@ async fn serve_inner(
         service_id: options.service_id.take(),
     };
     let mut lifecycle = Lifecycle::new(identity);
+    let live_settings = options
+        .settings
+        .take()
+        .map(|baseline| Arc::new(LiveSettings::new(baseline)));
+    lifecycle.settings = live_settings.clone();
     let database = guard.paths.database();
     let worker_guard = guard.clone();
     let (sender, mut receiver) = mpsc::channel::<Job>(64);
-    let journal = JournalHandle(sender, None);
+    let journal = JournalHandle::new(sender);
+    let commits = journal.2.clone();
     let (ready_tx, ready_rx) = oneshot::channel();
     let worker = std::thread::Builder::new()
         .name("quip-journal".into())
@@ -215,6 +227,7 @@ async fn serve_inner(
             });
             let mut store = match store {
                 Ok(store) => {
+                    commits.publish(&store);
                     let _ = ready_tx.send(Ok(()));
                     store
                 }
@@ -223,9 +236,7 @@ async fn serve_inner(
                     return;
                 }
             };
-            while let Some(work) = receiver.blocking_recv() {
-                work(&mut store);
-            }
+            crate::journal::run_jobs(&mut store, &mut receiver, &commits);
         })?;
 
     // Join on orderly shutdown and errors. Cancellation may detach the thread,
@@ -251,9 +262,14 @@ async fn serve_inner(
                 automatic_compaction: true,
             })
         });
-        let mut supervisor = execution.map(|config| Supervisor::new(config, &paths, journal.clone())).transpose()?;
+        let foreign_imports = crate::interchange::ForeignServices::new(
+            execution.as_ref().map(|config| config.import_destination(live_settings.clone())),
+            crate::EnvironmentStore::open(&paths.state).ok(),
+        );
+        let mut supervisor = execution.map(|config| Supervisor::new(config, &paths, journal.clone(), live_settings)).transpose()?;
         if let Some(supervisor) = &mut supervisor {
             supervisor.recover_agents().await?;
+            supervisor.recover_jobs().await?;
             supervisor.recover_goals().await?;
         }
         let agent_signal = supervisor.as_ref().map(Supervisor::agent_signal);
@@ -283,6 +299,11 @@ async fn serve_inner(
             lifecycle.advance(&journal, supervisor.as_ref()).await;
             let goal_deadline = if admission.is_open() {
                 supervisor.as_ref().and_then(Supervisor::goal_deadline)
+            } else {
+                None
+            };
+            let agent_deadline = if admission.is_open() {
+                supervisor.as_ref().and_then(Supervisor::agent_deadline)
             } else {
                 None
             };
@@ -352,6 +373,12 @@ async fn serve_inner(
                         break Err(error);
                     }
                 },
+                () = goals::wait_for_deadline(agent_deadline), if agent_deadline.is_some() => {
+                    if !admission.is_open() { continue; }
+                    if let Err(error) = supervisor.as_mut().expect("scheduled supervisor").schedule_agents().await {
+                        break Err(error);
+                    }
+                },
                 () = goals::wait_for_deadline(goal_deadline), if goal_deadline.is_some() => {
                     if !admission.is_open() { continue; }
                     if let Err(error) = supervisor.as_mut().expect("scheduled supervisor").schedule_goals().await {
@@ -359,7 +386,7 @@ async fn serve_inner(
                     }
                 },
                 Some(control) = controls.recv(), if supervisor.is_some() => {
-                    let may_drain = matches!(control.action, ClientAction::CancelTurn(_) | ClientAction::GetMcpStatus | ClientAction::GetExtensionStatus | ClientAction::GetChatModels { .. })
+                    let may_drain = matches!(control.action, ClientAction::CancelTurn(_) | ClientAction::GetMcpStatus | ClientAction::GetExtensionStatus | ClientAction::GetChatModels { .. } | ClientAction::ListChatModels)
                         || matches!(&control.action, ClientAction::BranchSummary(action)
                             if !matches!(action.as_ref(), BranchSummaryAction::Start(_)))
                         || matches!(&control.action, ClientAction::UserShell(action) if !matches!(action.as_ref(), UserShellAction::Start(_)))
@@ -386,6 +413,7 @@ async fn serve_inner(
                         display_profile: display_profile.clone(),
                         control: supervisor.as_ref().map(|_| control_sender.clone()),
                         previews: supervisor.as_ref().map(|supervisor| supervisor.previews.clone()),
+                        mail_views: supervisor.as_ref().map(Supervisor::mail_views),
                         blobs: blobs.clone(),
                         blob_admission: blob_admission.clone(),
                         admission: admission.clone(),
@@ -398,6 +426,7 @@ async fn serve_inner(
                             blobs: blobs.clone(),
                             ephemeral: ephemeral_chats.clone(),
                             permits: blob_admission.clone(),
+                            foreign: foreign_imports.clone(),
                         },
                     };
                     clients.spawn(async move { let _ = connection(stream, services).await; });
@@ -444,6 +473,7 @@ struct ConnectionServices {
     display_profile: Option<Arc<DisplayProfile>>,
     control: Option<mpsc::Sender<Control>>,
     previews: Option<LivePreviews>,
+    mail_views: Option<crate::execution::MailViews>,
     blobs: Arc<BlobStore>,
     blob_admission: Arc<tokio::sync::Semaphore>,
     admission: Admission,
@@ -469,6 +499,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         display_profile,
         control,
         previews: durable_previews,
+        mail_views,
         blobs: durable_blobs,
         blob_admission,
         admission,
@@ -521,6 +552,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 | ClientAction::ResumeTurn(_)
                 | ClientAction::GoalCommand(_)
                 | ClientAction::AgentCommand(_)
+                | ClientAction::KillJob { .. }
                 | ClientAction::StoreImageBlob { .. }
                 | ClientAction::StoreTextBlob { .. }
                 | ClientAction::SetChatModels(_)
@@ -531,8 +563,10 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             || matches!(&request.action, ClientAction::Compact(action)
                 if matches!(action.as_ref(), CompactionAction::Start(_)))
             || matches!(&request.action, ClientAction::SessionTransfer(action)
-                if matches!(action.as_ref(), SessionTransferAction::Commit { .. }))
-        {
+            if matches!(
+                action.as_ref(),
+                SessionTransferAction::Commit { .. } | SessionTransferAction::CommitForeign(_)
+            )) {
             admission.enter().map(Some)
         } else {
             Ok(None)
@@ -663,6 +697,43 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             Ok(ServerResult::TurnPreview(previews.as_ref().and_then(
                 |previews| previews.get(*run_id, after.as_ref()),
             )))
+        } else if let ClientAction::WaitEvents {
+            session_id,
+            after,
+            limit,
+            preview,
+            wait_ms,
+        } = request.action
+        {
+            // The long-poll waits here, off the journal worker, and a client
+            // that hangs up ends it.
+            let request = WaitEvents {
+                session_id,
+                after,
+                limit,
+                preview,
+                wait_ms,
+            };
+            tokio::select! {
+                result = wait_events(journal, previews, request) => {
+                    result.map(|wait| ServerResult::EventWait(Box::new(wait)))
+                }
+                () = hung_up(&mut stream) => return Ok(()),
+            }
+        } else if let ClientAction::ReadContext {
+            session_id,
+            offset,
+            limit,
+        } = request.action
+        {
+            // A projection reads the journal in several jobs, so it runs here,
+            // between other clients' jobs, and a client that hangs up ends it.
+            tokio::select! {
+                result = read_context(journal, session_id, offset, limit) => {
+                    result.map(|page| ServerResult::Context(Box::new(page)))
+                }
+                () = hung_up(&mut stream) => return Ok(()),
+            }
         } else if let ClientAction::ReadBlob {
             reference,
             offset,
@@ -818,7 +889,9 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     | ClientAction::RunExtensionCommand(_)
                     | ClientAction::GetChatModels { .. }
                     | ClientAction::SetChatModels(_)
+                    | ClientAction::ListChatModels
                     | ClientAction::AgentCommand(_)
+                    | ClientAction::KillJob { .. }
             ) || (control.is_some()
                 && (matches!(
                     &request.action,
@@ -853,6 +926,9 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     Ok(ServerResult::ExtensionCommands(
                         ExtensionCommandList::default(),
                     ))
+                } else if matches!(request.action, ClientAction::ListChatModels) {
+                    // A journal-only daemon routes no models.
+                    Ok(ServerResult::ChatModelCatalog(ChatModelCatalog::default()))
                 } else {
                     Err(protocol(
                         ErrorCode::InvalidRequest,
@@ -867,10 +943,17 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             } else {
                 let activity = activity.as_mut().expect("admitted journal job").take();
                 let blobs = blobs.clone();
+                let view = if reads_mail_state(&request.action) {
+                    mail_views
+                        .as_ref()
+                        .map_or(quip_store::MailView::STOPPED, |views| views.view())
+                } else {
+                    quip_store::MailView::STOPPED
+                };
                 match journal.0.try_send(Box::new(move |store| {
                     let _activity = activity;
-                    let _ =
-                        reply.send(dispatch(store, &blobs, request.action).map_err(store_error));
+                    let _ = reply
+                        .send(dispatch(store, &blobs, view, request.action).map_err(store_error));
                 })) {
                     Ok(()) => response.await.map_err(|_| RuntimeError::WorkerStopped)?,
                     Err(mpsc::error::TrySendError::Full(_)) => Err(protocol(
@@ -998,6 +1081,7 @@ fn unsupported_ephemeral(action: &ClientAction) -> bool {
     match action {
         ClientAction::GoalCommand(_)
         | ClientAction::AgentCommand(_)
+        | ClientAction::KillJob { .. }
         | ClientAction::ReconcileEphemeralEffect { .. }
         | ClientAction::ListUncertainEphemeralEffects { .. } => true,
         ClientAction::Execute(request) => matches!(
@@ -1021,6 +1105,7 @@ fn actor_command(action: &ClientAction) -> bool {
             | Command::RequestRunPause { .. }
             | Command::RequestRunStopPause { .. }
             | Command::SetRunState { .. }
+            | Command::RecordModelRetry { .. }
             | Command::PrepareTool { .. }
             | Command::StartTool { .. }
             | Command::BindToolProcess { .. }
@@ -1036,9 +1121,21 @@ fn actor_command(action: &ClientAction) -> bool {
 #[path = "server_tests.rs"]
 mod tests;
 
+/// Reads whose answer depends on whether the engine runs and on the agent
+/// mail settings.
+fn reads_mail_state(action: &ClientAction) -> bool {
+    matches!(
+        action,
+        ClientAction::ReadAgentInbox { .. }
+            | ClientAction::GetMailboxSummary { .. }
+            | ClientAction::GetSessionCard { .. }
+    )
+}
+
 fn dispatch(
     store: &mut Store,
     blobs: &BlobStore,
+    view: quip_store::MailView,
     action: ClientAction,
 ) -> std::result::Result<ServerResult, quip_store::StoreError> {
     Ok(match action {
@@ -1100,8 +1197,10 @@ fn dispatch(
         | ClientAction::RunExtensionCommand(_)
         | ClientAction::GetChatModels { .. }
         | ClientAction::SetChatModels(_)
+        | ClientAction::ListChatModels
         | ClientAction::GoalCommand(_)
-        | ClientAction::AgentCommand(_) => {
+        | ClientAction::AgentCommand(_)
+        | ClientAction::KillJob { .. } => {
             return Err(quip_store::StoreError::Invalid(
                 "execution control requires the supervisor".into(),
             ));
@@ -1175,16 +1274,38 @@ fn dispatch(
             session_id,
             after,
             limit,
-        } => ServerResult::AgentInbox(store.read_agent_inbox(session_id, after, limit)?),
+            unread_only,
+            newest_first,
+            before,
+        } => ServerResult::AgentInbox(store.agent_inbox_page(
+            session_id,
+            quip_store::InboxQuery {
+                after,
+                before,
+                limit,
+                unread_only,
+                newest_first,
+            },
+            view,
+            now_ms(),
+        )?),
+        ClientAction::GetMailboxSummary { session_id } => ServerResult::MailboxSummary(Box::new(
+            store.mailbox_summary(session_id, view, now_ms())?,
+        )),
+        ClientAction::ListJobs { session_id } => {
+            ServerResult::Jobs(store.running_jobs(session_id)?)
+        }
         ClientAction::GetActiveRun { session_id } => {
             ServerResult::ActiveRun(store.active_run(session_id)?)
         }
+        ClientAction::GetRunOrigin { run_id } => ServerResult::RunOrigin(store.run_origin(run_id)?),
         ClientAction::GetSessionStats { session_id } => {
             ServerResult::SessionStats(store.session_stats(session_id, blobs)?)
         }
         ClientAction::GetSessionCard { session_id } => {
             let mut card = store.session_card(session_id)?;
             card.goal = goals::session_card_goal(store, blobs, session_id)?;
+            card.mail = store.mail_badges(session_id, view, now_ms())?;
             ServerResult::SessionCard(card)
         }
         ClientAction::GetGoalCard { session_id } => {
@@ -1231,6 +1352,8 @@ fn dispatch(
             ServerResult::Sessions(store.list_archived_sessions_page(before, limit)?)
         }
         ClientAction::GetTurnPreview { .. }
+        | ClientAction::WaitEvents { .. }
+        | ClientAction::ReadContext { .. }
         | ClientAction::ReadBlob { .. }
         | ClientAction::GetToolPatch { .. }
         | ClientAction::StoreImageBlob { .. }
@@ -1270,5 +1393,10 @@ fn dispatch(
         ClientAction::GetMailbox { session_id } => {
             ServerResult::Mailbox(store.mailbox_cursor(session_id)?)
         }
+        ClientAction::ReadSessionNodes {
+            session_id,
+            after,
+            limit,
+        } => ServerResult::SessionNodes(store.read_session_nodes(session_id, after, limit)?),
     })
 }

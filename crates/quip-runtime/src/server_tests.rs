@@ -60,9 +60,10 @@ async fn disconnected_client_does_not_release_an_accepted_journal_jobs_admission
     let services = ConnectionServices {
         resources: crate::resources::SessionResources::new(&paths),
         ephemeral_chats: EphemeralChats::default(),
-        journal: JournalHandle(sender, None),
+        journal: JournalHandle::new(sender),
         display_profile: None,
         control: None,
+        mail_views: None,
         previews: None,
         blobs: Arc::new(BlobStore::open(guard.paths.state.join("blobs")).unwrap()),
         blob_admission: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -72,10 +73,11 @@ async fn disconnected_client_does_not_release_an_accepted_journal_jobs_admission
         transfer: TransferServices {
             database: guard.paths.database(),
             staging: guard.paths.state.clone(),
-            journal: JournalHandle(mpsc::channel(1).0, None),
+            journal: JournalHandle::new(mpsc::channel(1).0),
             blobs: Arc::new(BlobStore::open(guard.paths.state.join("blobs")).unwrap()),
             ephemeral: EphemeralChats::default(),
             permits: Arc::new(tokio::sync::Semaphore::new(1)),
+            foreign: crate::interchange::ForeignServices::new(None, None),
         },
     };
     let (mut client, server) = UnixStream::pair().unwrap();
@@ -130,9 +132,10 @@ async fn queued_turn_holds_admission_until_control_dispatch_or_rejection() {
     let services = ConnectionServices {
         resources: crate::resources::SessionResources::new(&paths),
         ephemeral_chats: EphemeralChats::default(),
-        journal: JournalHandle(sender, None),
+        journal: JournalHandle::new(sender),
         display_profile: None,
         control: Some(control),
+        mail_views: None,
         previews: None,
         blobs: Arc::new(BlobStore::open(guard.paths.state.join("blobs")).unwrap()),
         blob_admission: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -142,10 +145,11 @@ async fn queued_turn_holds_admission_until_control_dispatch_or_rejection() {
         transfer: TransferServices {
             database: guard.paths.database(),
             staging: guard.paths.state.clone(),
-            journal: JournalHandle(mpsc::channel(1).0, None),
+            journal: JournalHandle::new(mpsc::channel(1).0),
             blobs: Arc::new(BlobStore::open(guard.paths.state.join("blobs")).unwrap()),
             ephemeral: EphemeralChats::default(),
             permits: Arc::new(tokio::sync::Semaphore::new(1)),
+            foreign: crate::interchange::ForeignServices::new(None, None),
         },
     };
     let (mut client, server) = UnixStream::pair().unwrap();
@@ -227,4 +231,37 @@ fn request_pace_never_refuses_a_request_per_quarter_second_tick() {
         .filter(|&request| pace.admit(start + Duration::from_millis(request * 200), 4))
         .count();
     assert_eq!(admitted, 4 + 9800 / 250);
+}
+
+#[test]
+fn clients_cannot_send_executor_retry_records() {
+    let lease = RunLease {
+        run_id: RunId::new(),
+        epoch: 1,
+    };
+    for update in [
+        ModelRetryUpdate::Schedule {
+            attempt: 1,
+            max_attempts: 2,
+            delay_ms: 2_000,
+            cause: TransientCause::ServerError,
+            error: String::new(),
+        },
+        ModelRetryUpdate::Begin,
+        ModelRetryUpdate::Succeeded,
+        ModelRetryUpdate::Fail {
+            attempt: 0,
+            max_attempts: 0,
+            cause: None,
+            error: String::new(),
+            reason: String::new(),
+        },
+    ] {
+        let action =
+            ClientAction::Execute(Box::new(CommandRequest::new(Command::RecordModelRetry {
+                lease,
+                update,
+            })));
+        assert!(actor_command(&action));
+    }
 }

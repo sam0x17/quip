@@ -130,7 +130,7 @@ impl Goal {
                 receipt,
                 availability,
             } => self.reconcile_effect(item, invocation, receipt, availability)?,
-            GoalCommand::Claim { item, lease } => self.claim(item, lease, now)?,
+            GoalCommand::Claim { item, lease, mail } => self.claim(item, lease, mail, now)?,
             GoalCommand::Settle {
                 lease,
                 progress,
@@ -336,6 +336,7 @@ impl Goal {
         &mut self,
         id: WorkItemId,
         lease: RunLease,
+        mail: bool,
         now: TimestampMs,
     ) -> Result<GoalEvent, GoalError> {
         if self.attempt.is_some() {
@@ -356,6 +357,7 @@ impl Goal {
             started_at: now,
             fingerprint: item.progress.fingerprint(),
             progress: item.progress.clone(),
+            mail,
         };
         self.attempt = Some(attempt.clone());
         Ok(GoalEvent::AttemptStarted { attempt })
@@ -381,6 +383,7 @@ impl Goal {
         let now = now.max(attempt.started_at);
         let (verdict, availability) = self.verdict(attempt, directive, now)?;
         let start = self.attempt.take().expect("validated active attempt");
+        let mail = start.mail;
         let item = self
             .work
             .get_mut(&start.item)
@@ -397,7 +400,7 @@ impl Goal {
                     | AttemptVerdict::CompletionRejected { .. }
             )
         {
-            item.retry.unchanged(now);
+            item.retry.unchanged_attempt(mail, now);
         }
         if let Some(availability) = availability {
             item.availability = availability;

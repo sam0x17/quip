@@ -1,0 +1,90 @@
+{
+  "meta": {
+    "thread_id": "0199a0b1-7c2d-7e3f-8a4b-5c6d7e8f9a0b",
+    "cwd": "/work/demo",
+    "originator": "codex_cli_rs",
+    "cli_version": "0.175.0",
+    "model_provider": "openai",
+    "source": "cli",
+    "forked_from_id": null,
+    "git_branch": "main",
+    "model": null,
+    "subagent": false
+  },
+  "items": [
+    {
+      "line": 3,
+      "timestamp_ms": 1796202003000,
+      "turn": 0,
+      "kind": {
+        "prompt": "Fix the flaky test.",
+        "images": 0,
+        "confirmation": "ItemCompleted"
+      }
+    },
+    {
+      "line": 18,
+      "timestamp_ms": 1796202018000,
+      "turn": 0,
+      "kind": {
+        "assistant": "The test is fixed.",
+        "phase": null
+      }
+    },
+    {
+      "line": 21,
+      "timestamp_ms": 1796202021000,
+      "turn": 1,
+      "kind": {
+        "prompt": "<skill> tags confuse me; what are they?",
+        "images": 0,
+        "confirmation": "ItemCompleted"
+      }
+    },
+    {
+      "line": 23,
+      "timestamp_ms": 1796202023000,
+      "turn": 1,
+      "kind": {
+        "assistant": "They wrap skill instructions.",
+        "phase": null
+      }
+    }
+  ],
+  "turns": [
+    [
+      "turn-1",
+      true,
+      null
+    ],
+    [
+      "turn-2",
+      true,
+      null
+    ]
+  ],
+  "prior": null,
+  "compacted": [],
+  "unmaterialized": [],
+  "goals": [],
+  "stats": {
+    "lines": 24,
+    "blank_lines": 0,
+    "invalid_lines": 0,
+    "oversized_lines": 0,
+    "partial_last_line": false,
+    "unknown_types": 0,
+    "metadata_lines": 6,
+    "harness_items": 13,
+    "rollbacks": 0,
+    "rolled_back_items": 0,
+    "compacted_items": 0,
+    "encrypted_compactions": 0,
+    "encrypted_items": 0,
+    "empty_reasoning": 0,
+    "confirmed_prompts": 2,
+    "mismatched_prompts": 0,
+    "unmatched_confirmations": 0,
+    "thread_id_mismatch": false
+  }
+}

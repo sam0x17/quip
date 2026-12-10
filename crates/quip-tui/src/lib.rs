@@ -1,5 +1,6 @@
 //! Pi-inspired terminal client. Execution always belongs to the daemon.
 
+mod agent_lines;
 mod agents;
 mod app;
 mod clipboard;
@@ -9,14 +10,20 @@ pub use clipboard::macos::write_macos_clipboard;
 mod editor;
 pub mod external_editor;
 mod goal;
+mod keymap;
 mod markdown;
 mod network;
 mod palette;
+mod presentation;
 pub mod settings;
 mod terminal;
+mod theme;
 mod transcript;
+pub mod update_prompt;
 
-use quip_runtime::RuntimePaths;
+pub use agent_lines::resume_badges;
+
+use quip_runtime::{RuntimePaths, chat_setup::PreparedSetup};
 use quip_types::SessionId;
 use std::{path::PathBuf, sync::Arc};
 
@@ -35,6 +42,25 @@ pub enum LaunchMode {
     },
 }
 
+/// What a terminal client opens, and the launch flags it applies there.
+#[derive(Clone, Debug)]
+pub struct Launch {
+    pub mode: LaunchMode,
+    /// `--model` and `--thinking`, resolved before the terminal starts. The
+    /// first chat the client attaches to gets them: the new, resumed or
+    /// continued chat, or the one chosen in the picker.
+    pub setup: PreparedSetup,
+}
+
+impl From<LaunchMode> for Launch {
+    fn from(mode: LaunchMode) -> Self {
+        Self {
+            mode,
+            setup: PreparedSetup::default(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TerminalMode {
     #[default]
@@ -50,6 +76,9 @@ pub enum TuiError {
     Runtime(#[from] quip_runtime::RuntimeError),
     #[error("{0}")]
     Message(String),
+    /// No daemon answered when the chat opened.
+    #[error("{0}")]
+    Unreachable(String),
 }
 
 impl From<quip_types::ProtocolError> for TuiError {
@@ -61,17 +90,17 @@ impl From<quip_types::ProtocolError> for TuiError {
 /// Attach a terminal without moving model/tool ownership into the client.
 /// Returning or dropping this future detaches; an explicit pause is separate.
 pub async fn run(paths: RuntimePaths, mode: LaunchMode) -> Result<(), TuiError> {
-    app::run(paths, mode, TerminalMode::Fullscreen, None).await
+    app::run(paths, mode.into(), TerminalMode::Fullscreen, None).await
 }
 
 /// Run chat with the selected terminal layout and a provider for global settings.
 pub async fn run_with_settings(
     paths: RuntimePaths,
-    mode: LaunchMode,
+    launch: Launch,
     terminal: TerminalMode,
     source: Arc<dyn settings::Source>,
 ) -> Result<(), TuiError> {
-    app::run(paths, mode, terminal, Some(source)).await
+    app::run(paths, launch, terminal, Some(source)).await
 }
 
 /// Identify a slash command that a prompt template can provide.

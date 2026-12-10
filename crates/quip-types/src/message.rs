@@ -171,6 +171,20 @@ pub enum ImportedMetadata {
     EmptyBranchSummary,
 }
 
+/// What Quip adds to a compaction checkpoint beside the model's summary.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointNotes {
+    /// Facts the controller restates after the summary, such as the
+    /// questions the session owes and awaits. They are written anew at each
+    /// checkpoint and never summarized.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
+    /// A kept agent mail node too large to keep whole, which is shown as
+    /// excerpts. `agent_mail_read` returns its messages in full.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excerpted_mail: Option<NodeId>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum NodePayload {
@@ -186,6 +200,9 @@ pub enum NodePayload {
         /// Opaque incomplete tool arguments and provider diagnostics.
         #[serde(default, skip_serializing_if = "Value::is_null")]
         partial_response: Value,
+        /// The model failure that ended this attempt. Older history omits it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure: Option<crate::AttemptFailure>,
     },
     SystemPatch(SystemPatch),
     ContextEdit {
@@ -198,6 +215,10 @@ pub enum NodePayload {
         first_kept: Option<NodeId>,
         source_revision: Revision,
         system_checkpoint: SystemPatch,
+        /// What Quip adds beside the model's summary. Checkpoints written
+        /// before it existed have none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        controller_notes: Option<CheckpointNotes>,
     },
     BranchSummary {
         from: NodeId,
@@ -211,6 +232,12 @@ pub enum NodePayload {
     /// One delivered mailbox prefix captured by its recipient's turn.
     AgentMail {
         items: Vec<crate::AgentInboxItem>,
+        /// Text that opens the mail of a one-turn answer run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        framing: Option<String>,
+        /// Absent on format 1 nodes, which render as they always did.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        envelope: Option<Box<crate::MailEnvelope>>,
     },
     ImportedMetadata(ImportedMetadata),
     /// Unknown imported entries are preserved; the importer decides if execution is safe.
