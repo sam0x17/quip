@@ -56,7 +56,8 @@
 //! matching hit only, counting from 1; otherwise every matching hit fires.
 //! Each entry counts its own matches. `~scope` restricts an entry to call sites
 //! whose path lies under that absolute path, compared both as written and with
-//! symbolic links resolved.
+//! symbolic links resolved; a site path that climbs with `..` is compared only
+//! once resolved.
 
 use std::{
     ffi::{OsStr, OsString},
@@ -958,7 +959,7 @@ mod active {
         fs::{self, OpenOptions},
         future::Future,
         io,
-        path::{Path, PathBuf},
+        path::{Component, Path, PathBuf},
         sync::{
             Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
             atomic::{AtomicU32, AtomicU64, Ordering},
@@ -1012,27 +1013,39 @@ mod active {
                         .as_ref()
                         .is_some_and(|canonical| path.starts_with(canonical))
             };
-            // The site may reach the scope through a symbolic link, such as
-            // macOS's /tmp, or name a file that does not exist yet.
-            under(site) || resolve(site).is_some_and(|resolved| under(&resolved))
+            // A site path that climbs with `..` can leave the scope while it
+            // still starts with it as written, so only its resolved form
+            // counts. Otherwise the site may reach the scope through a symbolic
+            // link, such as macOS's /tmp, or name a file that does not exist
+            // yet.
+            let climbs = site
+                .components()
+                .any(|component| component == Component::ParentDir);
+            (!climbs && under(site)) || resolve(site).is_some_and(|resolved| under(&resolved))
         }
     }
 
     /// `path` with symbolic links resolved through its nearest existing
-    /// ancestor, followed by the components that do not exist yet.
+    /// ancestor, followed by the components that do not exist yet, with each
+    /// `..` among those removing the component before it. Nothing in that
+    /// tail exists, so none of it can be a link that `..` would leave.
     fn resolve(path: &Path) -> Option<PathBuf> {
         let mut existing = path;
         let mut missing = Vec::new();
         loop {
             if let Ok(canonical) = fs::canonicalize(existing) {
-                return Some(
-                    missing
-                        .iter()
-                        .rev()
-                        .fold(canonical, |path, part| path.join(part)),
-                );
+                let mut resolved = canonical;
+                for part in missing.into_iter().rev() {
+                    match part {
+                        Component::ParentDir => {
+                            resolved.pop();
+                        }
+                        part => resolved.push(part),
+                    }
+                }
+                return Some(resolved);
             }
-            missing.push(existing.file_name()?);
+            missing.push(existing.components().next_back()?);
             existing = existing.parent()?;
         }
     }

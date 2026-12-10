@@ -610,6 +610,32 @@ mod with_the_feature {
     }
 
     #[test]
+    fn a_site_path_that_climbs_out_of_the_scope_is_outside_it() {
+        let scratch = Scratch::new();
+        let inside = scratch.path().join("inside");
+        let outside = scratch.path().join("outside");
+        fs::create_dir_all(inside.join("sub")).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let _guard = FaultPlan::new()
+            .at("blob.write.data", Action::Error(Errno::Eio))
+            .scoped(&inside)
+            .install();
+        let fires = |site: PathBuf| fault::io("blob.write.data", None, Some(&site)).is_some();
+        // Each of these starts with the scope as written.
+        assert!(!fires(inside.join("../outside/blob")));
+        assert!(!fires(inside.join("../outside/missing/blob")));
+        assert!(!fires(inside.join("../not-yet/blob")));
+        assert!(!fires(inside.join("missing/../../outside/blob")));
+        assert!(!fires(inside.join("sub/../../outside")));
+        // These climb but stay inside, through existing and missing
+        // directories alike.
+        assert!(fires(inside.join("sub/../blob")));
+        assert!(fires(inside.join("missing/../blob")));
+        assert!(fires(inside.join("missing/deeper/../../sub/blob")));
+        assert!(fires(outside.join("../inside/blob")));
+    }
+
+    #[test]
     fn qualifiers_and_hit_numbers_select_calls() {
         let scratch = Scratch::new();
         let site = scratch.path();

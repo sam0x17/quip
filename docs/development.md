@@ -1236,7 +1236,8 @@ role:point[/qualifier]=action[@hit][~scope]
 - `@hit` fires on that matching call only, counting from 1; otherwise every
   matching call fires.
 - `~scope` limits the entry to call sites whose path lies under that absolute
-  path.
+  path, as written or with symbolic links and `..` resolved. A site path that
+  climbs with `..` counts only by where it resolves.
 
 Build plans with `FaultPlan` rather than by hand: `to_env()` gives the
 variables for a child process, and `quip_test_support::fault::wait_reached`
