@@ -595,6 +595,11 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             resources
                 .query(journal, bound.as_ref(), session_id, Some(input))
                 .await
+        } else if matches!(
+            request.action,
+            ClientAction::GetProjectTrust { .. } | ClientAction::SetProjectTrust(_)
+        ) {
+            Err(crate::trust::not_available())
         } else if matches!(request.action, ClientAction::GetDisplayProfile) {
             Ok(ServerResult::DisplayProfile(
                 display_profile.as_deref().cloned(),

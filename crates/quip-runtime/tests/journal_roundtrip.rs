@@ -832,6 +832,60 @@ async fn a_journal_only_daemon_lists_no_mcp_servers_and_says_why() {
     daemon.stop().await;
 }
 
+/// Until the daemon evaluates project trust, it refuses both trust requests,
+/// for a known chat or not, writes nothing and keeps serving the connection.
+#[tokio::test]
+async fn project_trust_requests_are_refused_until_the_daemon_evaluates_trust() {
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start().await;
+    let chat = session(&execute(&mut client, &fixture.create(None)).await);
+    let before = last_event(&mut client).await;
+    let choice = |session_id, choice| {
+        ClientAction::SetProjectTrust(Box::new(ProjectTrustUpdate {
+            session_id,
+            choice,
+            expected_manifest_digest: format!("sha256:{}", "0".repeat(64)),
+        }))
+    };
+    for action in [
+        ClientAction::GetProjectTrust {
+            session_id: chat.id,
+        },
+        choice(chat.id, ProjectTrustChoice::Trust),
+        choice(chat.id, ProjectTrustChoice::Untrust),
+        ClientAction::GetProjectTrust {
+            session_id: SessionId::new(),
+        },
+    ] {
+        let error = bounded(client.request(action)).await.unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                RuntimeError::Remote(ProtocolError {
+                    code: ErrorCode::InvalidRequest,
+                    message,
+                }) if message == "project trust is not available in this daemon yet"
+            ),
+            "{error:?}"
+        );
+    }
+    let ServerResult::BoundSession { session, .. } = ask(
+        &mut client,
+        ClientAction::BindSession {
+            session_id: chat.id,
+        },
+    )
+    .await
+    else {
+        panic!("expected the bound chat");
+    };
+    assert_eq!(session.id, chat.id);
+    assert_eq!(last_event(&mut client).await, before);
+    assert!(!fixture.paths.state.join("trust").exists());
+    drop(client);
+    daemon.stop().await;
+}
+
 #[tokio::test]
 async fn environment_values_survive_restart_without_entering_journal_or_ipc() {
     let fixture = Fixture::new();

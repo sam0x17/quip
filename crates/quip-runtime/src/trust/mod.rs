@@ -5,7 +5,8 @@
 //! `.quip/extensions/`. None of them may start until a trust decision admits
 //! that exact resource, so a decision binds to each definition as written and
 //! to the identity of every file the launch opens. This module records those
-//! identities; the daemon does not read project definitions yet.
+//! identities; the daemon does not read project definitions yet, and it
+//! refuses the protocol's trust requests.
 
 mod identity;
 mod mcp_config;
@@ -17,8 +18,18 @@ pub use scan::{
     discovery_root, project_base, scan_directory,
 };
 
+use quip_types::{ErrorCode, ProtocolError};
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path};
+
+/// The daemon's answer to `GetProjectTrust` and `SetProjectTrust` until it
+/// evaluates project trust. No project resource starts in the meantime.
+pub(crate) fn not_available() -> ProtocolError {
+    ProtocolError {
+        code: ErrorCode::InvalidRequest,
+        message: "project trust is not available in this daemon yet".into(),
+    }
+}
 
 /// What a project resource starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
