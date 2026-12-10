@@ -641,3 +641,118 @@ async fn a_child_spawned_on_claude_runs_on_claude() {
     assert_eq!(delegated["output_config"]["effort"], "low", "{delegated}");
     daemon.stop().await;
 }
+
+/// A tool that prints its environment on a Claude chat journals and sends
+/// the snapshot's credential only as its name (EP §11.4).
+#[tokio::test]
+async fn a_claude_chats_env_output_names_its_credential_without_the_value() {
+    let (_listener, endpoint) = listener().await;
+    let claude = FakeAnthropic::start().await;
+    let fixture = Fixture::new();
+    // This helper stands in for Quip's exec helper: it takes the start gate
+    // and then prints the environment the shell would run with, as `env`
+    // does.
+    let helper = fixture._directory.path().join("print-env-helper");
+    fs::write(&helper, "#!/bin/sh\ncat >/dev/null\nexec /usr/bin/env\n").unwrap();
+    fs::set_permissions(&helper, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let mut config =
+        ExecutionConfig::qwen(&endpoint, "fixture-qwen", helper, 65_536, 4096).unwrap();
+    config.max_active_runs = 4;
+    config.providers.claude.enabled = quip_runtime::settings::ProviderEnabled::On;
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let session = fixture
+        .session_with_environment(
+            &mut client,
+            environment(
+                &home(&fixture, "env home"),
+                &[
+                    ("ANTHROPIC_BASE_URL", &claude.base_url()),
+                    ("ANTHROPIC_AUTH_TOKEN", SNAPSHOT_TOKEN),
+                ],
+            ),
+        )
+        .await;
+    let initial = state(&mut client, session.id).await;
+    change(&mut client, &initial, ChatModelChange::Model(OPUS.into()))
+        .await
+        .unwrap();
+    claude.push(anthropic::tool_use(
+        "claude-opus-5-5",
+        "toolu_env",
+        "bash",
+        json!({"command": "env"}),
+    ));
+    claude.push(anthropic::text("claude-opus-5-5", "Printed."));
+    let run = turn(&mut client, &session, "print the environment").await;
+    let run = finished_run(&mut client, run.id).await;
+    assert_eq!(run.state, RunState::Completed, "{:?}", run.reason);
+    let journaled =
+        serde_json::to_string(&history(&mut client, session.active_branch).await).unwrap();
+    let requests = claude.requests();
+    assert_eq!(requests.len(), 2);
+    // The bearer header carries the token; the bodies never do.
+    let next = requests[1].json().to_string();
+    for (place, text) in [("journal", &journaled), ("next request", &next)] {
+        assert!(
+            !text.contains(SNAPSHOT_TOKEN),
+            "the token reached the {place}"
+        );
+        assert!(
+            text.contains("ANTHROPIC_AUTH_TOKEN=<redacted:ANTHROPIC_AUTH_TOKEN>"),
+            "{place}: {text}"
+        );
+    }
+    daemon.stop().await;
+}
+
+/// `max_concurrent_requests` bounds the requests in flight to Claude across
+/// chats, and a waiting request goes once a permit frees (EP §11.4).
+#[tokio::test]
+async fn the_claude_concurrency_cap_holds_across_chats() {
+    let (_listener, endpoint) = listener().await;
+    let claude = FakeAnthropic::start().await;
+    let fixture = Fixture::new();
+    let mut config = local_config(&endpoint);
+    config.providers.claude.enabled = quip_runtime::settings::ProviderEnabled::On;
+    config.providers.claude.max_concurrent_requests = 1;
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let mut sessions = Vec::new();
+    for name in ["first home", "second home"] {
+        let session = fixture
+            .session_with_environment(
+                &mut client,
+                environment(
+                    &home(&fixture, name),
+                    &[
+                        ("ANTHROPIC_BASE_URL", &claude.base_url()),
+                        ("ANTHROPIC_AUTH_TOKEN", SNAPSHOT_TOKEN),
+                    ],
+                ),
+            )
+            .await;
+        let initial = state(&mut client, session.id).await;
+        change(&mut client, &initial, ChatModelChange::Model(OPUS.into()))
+            .await
+            .unwrap();
+        sessions.push(session);
+    }
+    claude.push(anthropic::text("claude-opus-5-5", "First.").after(Duration::from_millis(1_500)));
+    claude.push(anthropic::text("claude-opus-5-5", "Second."));
+    let first = turn(&mut client, &sessions[0], "first").await;
+    bounded(async {
+        while claude.requests().is_empty() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    let second = turn(&mut client, &sessions[1], "second").await;
+    // The second chat's request waits for the first's permit.
+    sleep(Duration::from_millis(600)).await;
+    assert_eq!(claude.requests().len(), 1, "a second request went at once");
+    for run in [first, second] {
+        let run = finished_run(&mut client, run.id).await;
+        assert_eq!(run.state, RunState::Completed, "{:?}", run.reason);
+    }
+    assert_eq!(claude.requests().len(), 2);
+    daemon.stop().await;
+}
