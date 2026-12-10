@@ -570,13 +570,27 @@ impl App {
         self.probe.modal.is_some() && self.probe.running().is_some()
     }
 
-    /// Open the probe's progress, as `/probe` does, from /settings or
-    /// /model.
-    fn rerun_probe(&mut self, actions: &mpsc::Sender<Action>) {
-        self.settings = None;
-        self.models.modal = None;
-        self.probe.rerun();
+    /// Open the probe's plan, as `/probe` does, for the re-probe actions of
+    /// /settings and /model: it shows the disruption, and only Enter starts
+    /// the probe. /model stays open beneath it, so Escape returns to the
+    /// panel as it was.
+    fn open_probe_plan(&mut self, actions: &mpsc::Sender<Action>) {
+        self.probe.plan();
         self.send_probe_requests(actions);
+    }
+
+    /// The `/probe instances` decision `quip probe --instances-only` makes,
+    /// when the host can make it here.
+    fn probe_instances(&mut self) {
+        let check = match (self.paths.as_ref(), self.settings_source.as_deref()) {
+            (Some(paths), Some(source)) => source.instances_only(paths),
+            _ => None,
+        };
+        match self.probe.instances(check) {
+            Ok(Some(message)) => self.notice(safe_text(&message)),
+            Ok(None) => {}
+            Err(error) => self.status = safe_text(&error),
+        }
     }
 
     fn settings_pending(&self) -> bool {
@@ -765,7 +779,7 @@ impl App {
                     return (false, true);
                 }
                 let redraw = self.mouse(mouse) || hover;
-                // A click on the settings probe row queues its start.
+                // A click on the settings probe row opens the plan.
                 self.send_probe_requests(actions);
                 (false, redraw)
             }
@@ -805,7 +819,7 @@ impl App {
                 self.settings = None;
             } else if effect == settings::Effect::Probe {
                 self.settings = None;
-                self.probe.rerun();
+                self.probe.plan();
             }
             return true;
         }
@@ -1746,7 +1760,9 @@ impl App {
             "/probe" => {
                 self.settings = None;
                 self.models.modal = None;
-                if let Some(message) = self.probe.command(argument) {
+                if matches!(argument, "instances" | "--instances-only") {
+                    self.probe_instances();
+                } else if let Some(message) = self.probe.command(argument) {
                     self.status = message;
                 }
                 self.send_probe_requests(actions);

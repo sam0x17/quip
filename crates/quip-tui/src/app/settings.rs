@@ -42,7 +42,7 @@ const MEMORY_TITLE: &str = "Model memory";
 pub(super) enum Effect {
     Stay,
     Close,
-    /// Re-run the hardware probe, as `/probe` does, and show its progress.
+    /// Open the hardware probe's plan, as `/probe` does.
     Probe,
 }
 
@@ -373,6 +373,15 @@ impl Modal {
                 MainRow::Model => self.show(Mode::Model),
                 MainRow::Instances => self.open_instance_picker(),
                 MainRow::Memory => self.open_memory_picker(),
+                // The probe measures the saved settings, and opening its
+                // plan closes this panel, so unsaved changes come first.
+                MainRow::Probe if self.draft != self.original => {
+                    self.error = Some(
+                        "Save or discard the changes first: the probe measures the saved \
+                         settings."
+                            .into(),
+                    );
+                }
                 MainRow::Probe => return Effect::Probe,
                 MainRow::Idle if self.draft.managed_omlx.is_some() => self.edit(Field::IdleTimeout),
                 MainRow::Idle => self.show(Mode::Unavailable(
@@ -2394,12 +2403,22 @@ mod tests {
         assert!(modal.draft == host.initial);
     }
 
-    /// The hardware probe row asks the app to re-run the probe, as `/probe`
-    /// does; it changes no setting.
+    /// The hardware probe row asks the app for the probe's plan, as `/probe`
+    /// opens it; it changes no setting. With unsaved changes it asks for
+    /// them to be saved or discarded first, since the probe measures the
+    /// saved settings and the plan closes the panel.
     #[test]
-    fn the_hardware_probe_row_reruns_the_probe() {
+    fn the_hardware_probe_row_opens_the_plan_once_nothing_is_unsaved() {
         let mut modal = super::probe_row_modal();
         assert_eq!(modal.key(key(KeyCode::Enter)), Effect::Probe);
         assert!(modal.draft == modal.original);
+
+        modal.draft.system_prompt = "unsaved".into();
+        assert_eq!(modal.key(key(KeyCode::Enter)), Effect::Stay);
+        assert_eq!(
+            modal.error.as_deref(),
+            Some("Save or discard the changes first: the probe measures the saved settings.")
+        );
+        assert_eq!(modal.draft.system_prompt, "unsaved");
     }
 }

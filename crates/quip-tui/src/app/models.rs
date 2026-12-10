@@ -426,7 +426,7 @@ impl App {
         let panel = matches!(modal.mode, Mode::Panel(_));
         match modal.key(key, state, self.models.saving, self.models.probing) {
             Effect::Stay => {}
-            Effect::Probe => self.rerun_probe(actions),
+            Effect::Probe => self.open_probe_plan(actions),
             Effect::Close => {
                 self.models.modal = None;
                 if !self.models.saving {
@@ -907,8 +907,15 @@ impl Modal {
             // so the context row only shows that it is probing.
             KeyCode::Left | KeyCode::Right | KeyCode::Home
                 if probing && panel.focus == Focus::Context => {}
-            KeyCode::Char('p') if !ctrl && !alt && panel.focus == Focus::Context => {
-                return Effect::Probe;
+            // `p` asks for the probe's plan, which starts nothing before
+            // Enter, and does nothing while a probe runs. With a search
+            // typed, it types.
+            KeyCode::Char('p')
+                if !ctrl && !alt && panel.focus == Focus::Context && self.search.is_empty() =>
+            {
+                if !probing {
+                    return Effect::Probe;
+                }
             }
             KeyCode::Left | KeyCode::Right if !ctrl && !alt && panel.focus == Focus::Context => {
                 panel.step_context(state, key.code == KeyCode::Right);

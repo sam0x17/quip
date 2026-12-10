@@ -394,11 +394,22 @@ fn print_plan(paths: &RuntimePaths, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// `--instances-only` before any daemon: whether a probe must validate a
-/// new automatic count. Linux reports its bound of one instance, a pinned
-/// count reports the recommendation and how to unpin, and an unchanged
-/// automatic count needs nothing.
-fn instances_need_probe(paths: &RuntimePaths, json: bool) -> Result<bool> {
+/// What `--instances-only` decides before any daemon.
+pub(crate) struct InstancesDecision {
+    pub(crate) message: String,
+    /// A probe must validate a new automatic count.
+    pub(crate) probe: bool,
+    pub(crate) current: u32,
+    pub(crate) recommended: u32,
+    pub(crate) pinned: Option<u32>,
+}
+
+/// `--instances-only` before any daemon, here and in the TUI's `/probe
+/// instances`: whether a probe must validate a new automatic count. Linux
+/// reports its bound of one instance, a pinned count reports the
+/// recommendation and how to unpin, and an unchanged automatic count needs
+/// nothing.
+pub(crate) fn instances_decision(paths: &RuntimePaths) -> Result<InstancesDecision> {
     let settings = load_settings(paths)?;
     let plan = build_plan(paths, &settings);
     let Some(view) = CapacityView::read(&settings, &paths.state, &paths.config) else {
@@ -436,22 +447,34 @@ fn instances_need_probe(paths: &RuntimePaths, json: bool) -> Result<bool> {
             true,
         )
     };
+    Ok(InstancesDecision {
+        message,
+        probe,
+        current,
+        recommended,
+        pinned: view.pins.instances,
+    })
+}
+
+/// Print [`instances_decision`] and say whether a probe must run.
+fn instances_need_probe(paths: &RuntimePaths, json: bool) -> Result<bool> {
+    let decision = instances_decision(paths)?;
     if json {
-        if !probe {
+        if !decision.probe {
             println!(
                 "{}",
                 serde_json::json!({
-                    "instances": current,
-                    "recommended_instances": recommended,
-                    "pinned": view.pins.instances,
-                    "detail": message,
+                    "instances": decision.current,
+                    "recommended_instances": decision.recommended,
+                    "pinned": decision.pinned,
+                    "detail": decision.message,
                 })
             );
         }
     } else {
-        println!("{message}");
+        println!("{}", decision.message);
     }
-    Ok(probe)
+    Ok(decision.probe)
 }
 
 /// `--resume` is strict: the last run must have kept a load and calibration

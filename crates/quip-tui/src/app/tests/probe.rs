@@ -3,6 +3,7 @@
 //! backend as a terminal shows them.
 
 use super::*;
+use crate::settings::InstancesCheck;
 
 const GENERATION: &str = "0193a0b0-0000-7000-8000-00000000000a";
 
@@ -199,7 +200,7 @@ fn probe_progress_cancels_with_c_and_escape_keeps_the_footer_segment() {
 fn the_probe_result_shows_before_after_and_the_chats_that_compact() {
     let mut app = attached();
     let (actions, mut messages) = mpsc::channel(8);
-    app.command("/probe instances", &actions);
+    app.command("/probe context", &actions);
     sent(&mut messages);
     capacity(&mut app, status(Some(run(CapacityPhase::Measuring, 5))));
     let mut applied = run(CapacityPhase::Applied, 6);
@@ -310,7 +311,8 @@ fn probe_subcommands_map_to_the_cli_flags() {
     for (argument, expected, modal) in [
         ("", CapacityCommand::Status, true),
         ("context", start(CapacityScope::ContextOnly, false), true),
-        ("instances", start(CapacityScope::Full, false), true),
+        // Without the host's decision, the plan opens with a note.
+        ("instances", CapacityCommand::Status, true),
         ("dry-run", start(CapacityScope::Full, true), true),
         ("status", CapacityCommand::Status, true),
         ("cancel", CapacityCommand::Cancel, false),
@@ -442,14 +444,28 @@ fn the_context_row_names_an_unmeasured_ceiling_and_offers_a_re_probe() {
     let text = panel_text(&app, 120);
     assert!(text.contains(" (stale: host changed)"), "{text}");
 
+    // A step of the slider, then `p`: the plan opens over the panel and
+    // nothing starts before Enter.
+    press(&mut app, &actions, KeyCode::Left);
+    let stepped = panel_text(&app, 120);
     press(&mut app, &actions, KeyCode::Char('p'));
-    assert!(app.models.modal.is_none());
+    assert!(app.models.modal.is_some());
     assert!(app.probe.modal.is_some());
-    let commands = sent(&mut messages);
-    let [CapacityCommand::Start(request)] = &commands[..] else {
-        panic!("expected one start, got {commands:?}");
-    };
-    assert_eq!(request.scope, CapacityScope::Full);
+    assert_eq!(sent(&mut messages), [CapacityCommand::Status]);
+    let screen = drawn_screen(&mut app, 120, 40);
+    assert!(screen.contains(" ▸ Start probe"), "{screen}");
+    assert!(screen.contains(" Running turns finish first"), "{screen}");
+    // Escape returns to the panel as it was.
+    press(&mut app, &actions, KeyCode::Esc);
+    assert!(app.probe.modal.is_none());
+    assert_eq!(panel_text(&app, 120), stepped);
+    assert!(sent(&mut messages).is_empty());
+    // With a search typed, `p` types.
+    press(&mut app, &actions, KeyCode::Char('q'));
+    press(&mut app, &actions, KeyCode::Up);
+    press(&mut app, &actions, KeyCode::Char('p'));
+    assert!(app.probe.modal.is_none());
+    assert!(sent(&mut messages).is_empty());
 }
 
 /// While a probe runs, the context row reads `probing…` and cannot change;
@@ -462,7 +478,7 @@ fn the_context_row_is_read_only_while_probing_and_reread_after_applied() {
     state.display.context_tokens = 65_536;
     chat_model_update(&mut app, &state, None);
     let (actions, mut messages) = mpsc::channel(8);
-    app.command("/probe instances", &actions);
+    app.command("/probe context", &actions);
     sent(&mut messages);
     capacity(&mut app, status(Some(run(CapacityPhase::Measuring, 2))));
     press(&mut app, &actions, KeyCode::Esc);
@@ -471,9 +487,18 @@ fn the_context_row_is_read_only_while_probing_and_reread_after_applied() {
     let text = panel_text(&app, 120);
     assert!(text.contains("→ Context  probing…"), "{text}");
     assert!(text.contains(" probing… · ↑↓ navigate"), "{text}");
-    for code in [KeyCode::Left, KeyCode::Right, KeyCode::Home] {
+    // Neither the slider nor `p` does anything while a probe runs.
+    for code in [
+        KeyCode::Left,
+        KeyCode::Right,
+        KeyCode::Home,
+        KeyCode::Char('p'),
+    ] {
         press(&mut app, &actions, code);
     }
+    assert!(app.probe.modal.is_none());
+    assert_eq!(panel_text(&app, 120), text);
+    assert!(sent(&mut messages).is_empty());
     press(&mut app, &actions, KeyCode::Enter);
     assert!(app.models.modal.is_none());
     assert!(messages.try_recv().is_err(), "nothing changed");
@@ -497,23 +522,108 @@ fn the_context_row_is_read_only_while_probing_and_reread_after_applied() {
     );
 }
 
-/// The settings row re-runs the probe with the same request as `/probe
-/// instances` and shows its progress.
+/// The settings row opens the probe's plan, as `/probe` does: nothing
+/// starts before Enter.
 #[test]
-fn the_settings_probe_row_runs_the_probe_request_and_shows_progress() {
+fn the_settings_probe_row_opens_the_plan() {
     let mut app = attached();
+    capacity(&mut app, status(None));
     app.settings = Some(settings::probe_row_modal());
     let (actions, mut messages) = mpsc::channel(8);
     press(&mut app, &actions, KeyCode::Enter);
     assert!(app.settings.is_none());
-    let from_settings = sent(&mut messages);
-    let mut other = attached();
-    other.command("/probe instances", &actions);
-    assert_eq!(from_settings, sent(&mut messages));
-    assert!(matches!(from_settings[..], [CapacityCommand::Start(_)]));
-    let screen = drawn_screen(&mut app, 110, 30);
-    assert!(screen.contains(" Starting the probe"), "{screen}");
-    assert!(screen.contains(" c cancel probe  esc hide"), "{screen}");
+    assert_eq!(sent(&mut messages), [CapacityCommand::Status]);
+    let screen = drawn_screen(&mut app, 110, 40);
+    assert!(screen.contains(" ▸ Start probe"), "{screen}");
+    press(&mut app, &actions, KeyCode::Enter);
+    assert!(matches!(
+        sent(&mut messages)[..],
+        [CapacityCommand::Start(CapacityProbeRequest {
+            scope: CapacityScope::Full,
+            ..
+        })]
+    ));
+}
+
+/// A host that decides `/probe instances` as `quip probe --instances-only`
+/// does.
+struct Instances(InstancesCheck);
+
+impl crate::settings::Source for Instances {
+    fn open(&self, _paths: &RuntimePaths) -> Result<crate::settings::Snapshot, String> {
+        Err("not needed".into())
+    }
+
+    fn instances_only(&self, _paths: &RuntimePaths) -> Option<Result<InstancesCheck, String>> {
+        Some(Ok(self.0.clone()))
+    }
+}
+
+/// `/probe instances` starts nothing when `quip probe --instances-only`
+/// would not, and says why; when the automatic count would change it starts
+/// the full probe that measures it. Without the host's decision the plan
+/// says so before anything starts.
+#[test]
+fn probe_instances_decides_as_the_cli_does() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = RuntimePaths::new(
+        directory.path().join("state"),
+        directory.path().join("config"),
+    )
+    .unwrap();
+    for (message, probe) in [
+        (
+            "Recommended instances: 2; your saved setting pins 1. Run `quip probe --unpin` to let \
+             the probe choose.",
+            false,
+        ),
+        (
+            "Recommended instances: 2, production runs 1; measuring the context for the new \
+             count.",
+            true,
+        ),
+    ] {
+        let mut app = attached();
+        app.paths = Some(paths.clone());
+        app.settings_source = Some(Arc::new(Instances(InstancesCheck {
+            message: message.into(),
+            probe,
+        })));
+        let (actions, mut messages) = mpsc::channel(8);
+        // The banner's first read goes out on its own.
+        app.send_probe_requests(&actions);
+        sent(&mut messages);
+        app.command("/probe instances", &actions);
+        let commands = sent(&mut messages);
+        assert!(
+            app.transcript
+                .rows(2_000)
+                .iter()
+                .any(|row| row.to_string().contains(&message[..40])),
+        );
+        if probe {
+            let [CapacityCommand::Start(request)] = &commands[..] else {
+                panic!("expected one start, got {commands:?}");
+            };
+            assert_eq!(request.scope, CapacityScope::Full);
+            assert!(app.probe.modal.is_some());
+        } else {
+            assert!(commands.is_empty(), "{commands:?}");
+            assert!(app.probe.modal.is_none());
+        }
+    }
+
+    let mut app = attached();
+    capacity(&mut app, status(None));
+    let (actions, mut messages) = mpsc::channel(8);
+    app.command("/probe instances", &actions);
+    assert_eq!(sent(&mut messages), [CapacityCommand::Status]);
+    let screen = drawn_screen(&mut app, 110, 40);
+    assert!(
+        screen.contains(" This terminal cannot check the instance count by itself: Start probe"),
+        "{screen}"
+    );
+    assert!(screen.contains(" ▸ Start probe"), "{screen}");
 }
 
 /// Escape stops a running `!` command before it dismisses the banner, as

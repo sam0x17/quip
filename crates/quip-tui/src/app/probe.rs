@@ -14,7 +14,7 @@ use super::{
     settings::{CHECKED, UNCHECKED, checkbox, hint, push_choices, push_text},
     tree::summary::progress_row,
 };
-use crate::{palette::role, transcript::safe_text};
+use crate::{palette::role, settings::InstancesCheck, transcript::safe_text};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use quip_types::{
     CapacityCommand, CapacityPhase, CapacityProbeRequest, CapacityRun, CapacityScope,
@@ -28,6 +28,11 @@ use std::path::{Path, PathBuf};
 
 const TITLE: &str = "Hardware probe";
 const USAGE: &str = "Usage: /probe [context|instances|dry-run|status|cancel]";
+/// The plan's note when `/probe instances` cannot decide as `quip probe
+/// --instances-only` does.
+const INSTANCES_NOTE: &str = "This terminal cannot check the instance count by itself: Start \
+                              probe runs a full probe, which also measures the context. `quip \
+                              probe --instances-only` checks the count without a probe.";
 /// The file that remembers the daemon generation whose banner was
 /// dismissed, so a later terminal does not show it again.
 const BANNER_FILE: &str = "probe-banner-dismissed";
@@ -66,6 +71,8 @@ pub(super) struct Modal {
     dry_run: bool,
     request_boundary: bool,
     include_offload: bool,
+    /// Why the plan opened, shown above its choices.
+    note: Option<&'static str>,
 }
 
 /// The chat open in this terminal, for the chats a probe compacts.
@@ -160,9 +167,9 @@ impl Probe {
             "context" | "--context-only" => {
                 (start(CapacityScope::ContextOnly, false), View::Progress)
             }
-            // A full probe measures the count when it is automatic; the
-            // daemon has no scope that skips the context.
-            "instances" | "--instances-only" => (start(CapacityScope::Full, false), View::Progress),
+            // The app asks the host for `quip probe --instances-only`'s
+            // decision first; without one, the plan says what Start runs.
+            "instances" | "--instances-only" => return self.instances(None).err(),
             "dry-run" | "--dry-run" => (start(CapacityScope::Full, true), View::Progress),
             "status" | "--status" => (CapacityCommand::Status, View::Progress),
             "cancel" | "--cancel" => {
@@ -171,16 +178,56 @@ impl Probe {
             }
             _ => return Some(USAGE.into()),
         };
-        self.dismiss_banner();
-        self.modal = Some(Modal::new(view, self.status.as_ref()));
-        self.requests.push(command);
+        self.open(view, command, None);
         None
     }
 
-    /// Start the probe as the settings row does: the progress modal with
-    /// the same request as `/probe`.
-    pub(super) fn rerun(&mut self) {
-        self.command("instances");
+    fn open(&mut self, view: View, command: CapacityCommand, note: Option<&'static str>) {
+        self.dismiss_banner();
+        let mut modal = Modal::new(view, self.status.as_ref());
+        modal.note = note;
+        self.modal = Some(modal);
+        self.requests.push(command);
+    }
+
+    /// The plan, as `/probe` opens it, for the re-probe actions of
+    /// `/settings` and `/model`: nothing starts before Enter.
+    pub(super) fn plan(&mut self) {
+        self.command("");
+    }
+
+    /// `/probe instances` once `check`, `quip probe --instances-only`'s
+    /// decision, says whether a full probe must measure a new automatic
+    /// count. Without a decision the plan opens with a note, and Enter runs
+    /// a full probe. Returns what to tell the user, or why nothing can run.
+    pub(super) fn instances(
+        &mut self,
+        check: Option<Result<InstancesCheck, String>>,
+    ) -> Result<Option<String>, String> {
+        match check {
+            Some(Ok(check)) => {
+                if check.probe {
+                    self.open(
+                        View::Progress,
+                        CapacityCommand::Start(CapacityProbeRequest {
+                            scope: CapacityScope::Full,
+                            start: CapacityStart::TurnBoundary,
+                            dry_run: false,
+                            wait_seconds: None,
+                            include_offload: false,
+                            trigger: CapacityTrigger::Explicit,
+                        }),
+                        None,
+                    );
+                }
+                Ok(Some(check.message))
+            }
+            Some(Err(error)) => Err(error),
+            None => {
+                self.open(View::Plan, CapacityCommand::Status, Some(INSTANCES_NOTE));
+                Ok(None)
+            }
+        }
     }
 
     /// A capacity status or refusal from the daemon.
@@ -342,6 +389,7 @@ impl Modal {
             dry_run: false,
             request_boundary: false,
             include_offload: false,
+            note: None,
         }
     }
 
@@ -447,6 +495,9 @@ impl Modal {
         rows.push(Line::raw(""));
         match self.view {
             View::Plan => {
+                if let Some(note) = self.note {
+                    push_text(&mut rows, note, " ", width, muted);
+                }
                 let backend = backend.unwrap_or(EngineBackend::None);
                 if !matches!(backend, EngineBackend::Omlx | EngineBackend::LlamaCpp) {
                     push_text(

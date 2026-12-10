@@ -107,8 +107,26 @@ pub struct ModelSummary {
     pub name: &'static str,
 }
 
+/// What `quip probe --instances-only` decides for the saved settings
+/// before it asks the daemon for anything.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstancesCheck {
+    /// What to tell the user, such as `Instances: 2 (automatic), as
+    /// recommended; nothing to measure.`
+    pub message: String,
+    /// A full probe must measure a new automatic count. Otherwise nothing
+    /// runs: the count is pinned, would not change, or is one on Linux.
+    pub probe: bool,
+}
+
 pub trait Source: Send + Sync {
     fn open(&self, paths: &RuntimePaths) -> Result<Snapshot, String>;
+
+    /// `quip probe --instances-only`'s decision for the saved settings, or
+    /// `None` when this host cannot make it.
+    fn instances_only(&self, _paths: &RuntimePaths) -> Option<Result<InstancesCheck, String>> {
+        None
+    }
 
     fn external_editor(&self, _paths: &RuntimePaths) -> Result<Option<String>, String> {
         Ok(None)

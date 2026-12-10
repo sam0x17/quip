@@ -104,7 +104,10 @@ impl App {
             match modal.key(key) {
                 super::settings::Effect::Stay => {}
                 super::settings::Effect::Close => self.settings = None,
-                super::settings::Effect::Probe => self.rerun_probe(actions),
+                super::settings::Effect::Probe => {
+                    self.settings = None;
+                    self.open_probe_plan(actions);
+                }
             }
             return false;
         }

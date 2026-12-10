@@ -14,8 +14,8 @@ use quip_runtime::{
     service::{ServiceError, ServiceManager, ServiceSpec, SystemCommandRunner},
 };
 use quip_tui::settings::{
-    Applied, Draft, InstanceReport, InstanceRow, ManagedOmlxDraft, MemoryChoices, MemoryOption,
-    ModelSummary, SaveControl, SaveFuture, Session, Snapshot, Source,
+    Applied, Draft, InstanceReport, InstanceRow, InstancesCheck, ManagedOmlxDraft, MemoryChoices,
+    MemoryOption, ModelSummary, SaveControl, SaveFuture, Session, Snapshot, Source,
 };
 use quip_types::{
     CapacityApplyRequest, CapacityCommand, CapacityProbeRequest, CapacityScope, CapacityStart,
@@ -26,6 +26,17 @@ use std::{io, path::PathBuf, sync::Arc, time::Duration};
 pub(crate) struct SettingsSource;
 
 impl Source for SettingsSource {
+    fn instances_only(&self, paths: &RuntimePaths) -> Option<Result<InstancesCheck, String>> {
+        Some(
+            crate::probe_cli::instances_decision(paths)
+                .map(|decision| InstancesCheck {
+                    message: decision.message,
+                    probe: decision.probe,
+                })
+                .map_err(|error| error.to_string()),
+        )
+    }
+
     fn source_revision(&self, paths: &RuntimePaths) -> Option<String> {
         let home = std::env::var_os("HOME").map(std::path::PathBuf::from)?;
         let launcher = crate::update_cli::default_install_entry(&home).ok()?;
@@ -1851,6 +1862,27 @@ mod tests {
                 589_824
             ))
         );
+    }
+
+    /// The terminal's `/probe instances` decides as `quip probe
+    /// --instances-only` does: a pinned count starts nothing and says how to
+    /// let the probe choose.
+    #[test]
+    fn the_terminal_decides_instances_only_as_quip_probe_does() {
+        let (_root, session, _) = saved_session(omlx_settings(Some(1)));
+        let check = SettingsSource
+            .instances_only(&session.paths)
+            .unwrap()
+            .unwrap();
+        assert!(!check.probe, "{check:?}");
+        assert!(
+            check.message.ends_with(
+                "your saved setting pins 1. Run `quip probe --unpin` to let the probe choose."
+            ),
+            "{check:?}"
+        );
+        let (_root, paths) = crate::fake_daemon::paths();
+        assert!(SettingsSource.instances_only(&paths).unwrap().is_err());
     }
 
     /// Managed llama.cpp's row is read-only: it always maps the embeddings
