@@ -16,6 +16,7 @@
 mod fingerprint;
 pub mod gguf;
 pub mod host;
+pub mod plan;
 mod records;
 mod stale;
 

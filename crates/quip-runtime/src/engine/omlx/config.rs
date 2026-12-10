@@ -296,7 +296,9 @@ pub(super) fn check_capacity(
     Ok(())
 }
 
-pub(super) fn maximum_instances_for_memory(host_memory_bytes: u64) -> u32 {
+/// The most instances `host_memory_bytes` of unified memory allow: a 16 GiB
+/// OS reserve and 64 GiB per instance, at most 16, and none below 96 GiB.
+pub fn maximum_instances_for_memory(host_memory_bytes: u64) -> u32 {
     let gib = host_memory_bytes / GIB;
     if gib < MINIMUM_MEMORY_GIB {
         return 0;
