@@ -2022,6 +2022,7 @@ mod tests {
             context_hint: "Raising it requires a larger context_tokens in the backend settings and a daemon restart."
                 .into(),
             default_thinking: Some(ReasoningLevel::High),
+            providers: Vec::new(),
         }
     }
 

@@ -74,6 +74,16 @@ impl EnvSource {
             Self::ManagedSettings => "the env block of managed settings",
         }
     }
+
+    /// The short form provider surfaces show next to a variable name, as in
+    /// `ANTHROPIC_AUTH_TOKEN, user settings env` (EP §6.5, §6.8).
+    pub fn layer_label(self) -> &'static str {
+        match self {
+            Self::Shell => "environment",
+            Self::UserSettings => "user settings env",
+            Self::ManagedSettings => "managed settings env",
+        }
+    }
 }
 
 impl From<ClaudeLayerKind> for EnvSource {

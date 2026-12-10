@@ -814,6 +814,7 @@ async fn initial_template_with_files_survives_reconnect_and_rejected_expansion()
                         context_reason: "configured backend limit".into(),
                         context_hint: String::new(),
                         default_thinking: None,
+                        providers: Vec::new(),
                     }),
                     (ClientAction::GetSessionResources { .. }, 5) => ServerResult::SessionResources(Default::default()),
                     (ClientAction::GetQueuedInputs { .. }, 6) => ServerResult::QueuedInputs(Vec::new()),
@@ -2021,6 +2022,7 @@ fn launch_chat_models(session_id: SessionId, revision: u64) -> ChatModelState {
         context_reason: String::new(),
         context_hint: String::new(),
         default_thinking: Some(ReasoningLevel::High),
+        providers: Vec::new(),
     }
 }
 

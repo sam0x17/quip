@@ -364,6 +364,7 @@ mod tests {
             context_reason: String::new(),
             context_hint: String::new(),
             default_thinking: Some(ReasoningLevel::High),
+            providers: Vec::new(),
         }
     }
 

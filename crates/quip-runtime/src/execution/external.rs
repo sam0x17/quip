@@ -41,8 +41,8 @@ use quip_models::{
     },
 };
 use quip_types::{
-    Billing, CapacitySource, EffortOption, ExternalModelInfo, ExternalProviderId, ModelContext,
-    TargetCapacity, TokenCounter,
+    Billing, CapacitySource, CredentialSlot, EffortOption, ExternalModelInfo, ExternalProviderId,
+    ModelContext, ProviderState, ProviderStatus, TargetCapacity, TokenCounter,
 };
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -221,6 +221,10 @@ impl ClaudeModel {
 pub(crate) struct ReadyClaude {
     provider: AnthropicProvider,
     pub(crate) models: Vec<ClaudeModel>,
+    /// The headers it fills and where their values come from, as labels.
+    credentials: Vec<CredentialSlot>,
+    /// The endpoint's host.
+    host: String,
 }
 
 /// Whether a chat's Claude configuration is usable.
@@ -279,6 +283,32 @@ impl ClaudeResolution {
     /// The credential values a chat's redactor removes.
     pub(crate) fn credentials(&self) -> &Arc<Credentials> {
         &self.credentials
+    }
+
+    /// What `/login` and the model panel show for this chat: labels only.
+    pub(crate) fn status(&self) -> ProviderStatus {
+        let mut status = ProviderStatus {
+            provider_id: ExternalProviderId::Claude,
+            state: ProviderState::Disabled,
+            code: String::new(),
+            guidance: String::new(),
+            credentials: Vec::new(),
+            endpoint: String::new(),
+        };
+        match &self.state {
+            ClaudeState::Disabled => {}
+            ClaudeState::Unavailable { code, text } => {
+                status.state = ProviderState::Unavailable;
+                status.code = (*code).to_owned();
+                status.guidance = text.clone();
+            }
+            ClaudeState::Ready(ready) => {
+                status.state = ProviderState::Ready;
+                status.credentials = ready.credentials.clone();
+                status.endpoint = ready.host.clone();
+            }
+        }
+        status
     }
 
     /// Why a chat whose model is `id` cannot route, when it names a Claude
@@ -443,6 +473,7 @@ impl ExternalProviders {
             ClaudeBilling::Unknown => Billing::Unknown,
         };
         let host = endpoint.base_url.host.clone();
+        let slots = credential_slots(&endpoint);
         let models: Vec<ClaudeModel> =
             models::fallback_listing(&config.env, &config.settings, &settings.models)
                 .into_iter()
@@ -479,6 +510,8 @@ impl ExternalProviders {
         ClaudeState::Ready(Box::new(ReadyClaude {
             provider: provider.with_memory(memory),
             models,
+            credentials: slots,
+            host,
         }))
     }
 
@@ -607,6 +640,24 @@ impl ExternalProviders {
 /// they hold.
 fn retain_fresh(cache: &mut HashMap<ChatEnvironmentKey, Cached>) {
     cache.retain(|_, cached| cached.at.elapsed() < RESOLUTION_TTL);
+}
+
+/// The headers an endpoint fills, as labels (EP §6.8).
+pub(crate) fn credential_slots(endpoint: &credentials::ClaudeEndpoint) -> Vec<CredentialSlot> {
+    [
+        ("authorization", &endpoint.auth.bearer),
+        ("x-api-key", &endpoint.auth.api_key),
+    ]
+    .into_iter()
+    .filter_map(|(header, slot)| {
+        let origin = slot.as_ref()?.origin;
+        Some(CredentialSlot {
+            header: header.into(),
+            source: origin.variable.into(),
+            layer: origin.source.layer_label().into(),
+        })
+    })
+    .collect()
 }
 
 fn not_configured(

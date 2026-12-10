@@ -144,6 +144,38 @@ async fn claude_models_are_listed_per_chat_and_route_outside_local_admission() {
             .iter()
             .all(|model| model.external.is_none())
     );
+    // Each chat's state says, in labels, why Claude is or isn't there
+    // (EP §6.2, §6.5), and local rows carry the daemon's own choices.
+    assert_eq!(
+        initial.providers,
+        [ProviderStatus {
+            provider_id: ExternalProviderId::Claude,
+            state: ProviderState::Ready,
+            code: String::new(),
+            guidance: String::new(),
+            credentials: vec![CredentialSlot {
+                header: "authorization".into(),
+                source: "ANTHROPIC_AUTH_TOKEN".into(),
+                layer: "environment".into(),
+            }],
+            endpoint: "127.0.0.1".into(),
+        }]
+    );
+    let [status] = &unconfigured.providers[..] else {
+        panic!("one provider status: {:?}", unconfigured.providers);
+    };
+    assert_eq!(status.state, ProviderState::Unavailable);
+    assert_eq!(status.code, "claude.no_usable_credential");
+    assert!(status.guidance.contains("ANTHROPIC_API_KEY"), "{status:?}");
+    let local = initial
+        .models
+        .iter()
+        .find(|model| model.id == "fixture-qwen")
+        .unwrap();
+    let local_context = local.context.as_ref().expect("local rows carry context");
+    assert_eq!(local_context.choices, initial.context_choices);
+    assert_eq!(local_context.default, initial.context_limit);
+    assert_eq!(local.context_tokens, initial.context_limit);
 
     // Model, effort and context change together as one revision.
     let selected = change(
@@ -323,6 +355,9 @@ async fn provider_settings_apply_at_the_next_turn_and_unusable_claude_blocks_the
     let hidden = state(&mut client, session.id).await;
     assert!(hidden.models.iter().all(|model| model.external.is_none()));
     assert_eq!(hidden.display.model, OPUS);
+    assert_eq!(hidden.providers.len(), 1);
+    assert_eq!(hidden.providers[0].state, ProviderState::Disabled);
+    assert!(hidden.providers[0].credentials.is_empty());
     let refused = turn(&mut client, &session, "still there?").await;
     let refused = finished_run(&mut client, refused.id).await;
     assert_eq!(refused.state, RunState::Blocked);
@@ -331,6 +366,9 @@ async fn provider_settings_apply_at_the_next_turn_and_unusable_claude_blocks_the
         reason.starts_with("provider_unavailable: claude.disabled"),
         "{reason}"
     );
+    let typed = ProviderUnavailable::parse(&reason).expect("a typed reason");
+    assert_eq!(typed.code, "claude.disabled");
+    assert!(typed.guidance.contains("/model"), "{reason}");
 
     // On again, without a usable credential: the chat is refused with the
     // resolver's reason code.

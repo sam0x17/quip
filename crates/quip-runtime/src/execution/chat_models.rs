@@ -367,12 +367,22 @@ impl ChatInference {
         let claude_enabled = claude
             .as_deref()
             .is_some_and(|claude| !claude.is_disabled());
-        // `claude/` is reserved while Claude is enabled (EP §6.1).
+        // `claude/` is reserved while Claude is enabled (EP §6.1). Local
+        // rows carry the daemon's choices as their own context, so a panel
+        // that highlights one while a Claude model is current shows them.
+        let local = (!self.context.choices.is_empty()).then(|| ModelContext {
+            choices: self.context.choices.to_vec(),
+            default: self.context.limit,
+            reason: self.context.reason.to_string(),
+        });
         let mut models: Vec<ChatModel> = self
             .models
             .iter()
             .filter(|model| !(claude_enabled && model.id.starts_with(CLAUDE_PREFIX)))
-            .cloned()
+            .map(|model| ChatModel {
+                context: model.context.clone().or_else(|| local.clone()),
+                ..model.clone()
+            })
             .collect();
         if let Some(claude) = &claude {
             models.extend(claude.models().iter().map(|model| model.row.clone()));
@@ -444,6 +454,12 @@ impl ChatInference {
             context_reason,
             context_hint,
             default_thinking: self.default_reasoning,
+            providers: view
+                .claude
+                .as_deref()
+                .map(|claude| claude.status())
+                .into_iter()
+                .collect(),
         }
     }
 

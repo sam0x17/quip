@@ -267,6 +267,7 @@ mod notice_tests {
             context_reason: String::new(),
             context_hint: String::new(),
             default_thinking: None,
+            providers: Vec::new(),
         };
         let claude = |billing| ChatModel {
             id: "claude/claude-opus-5-5".into(),

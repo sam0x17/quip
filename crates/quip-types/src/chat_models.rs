@@ -360,6 +360,114 @@ impl ExternalModelInfo {
     }
 }
 
+/// Whether an external provider serves a chat (EP §6.2, §6.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderState {
+    /// Its models are listed and route.
+    Ready,
+    /// Enabled but unusable; the status's code and guidance say why.
+    Unavailable,
+    /// Off in settings, or `auto` with nothing configured.
+    Disabled,
+    /// A state a newer daemon reports.
+    #[serde(other)]
+    Unknown,
+}
+
+/// One credential header a provider fills, as labels: never a value.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CredentialSlot {
+    /// `authorization` (a Bearer token) or `x-api-key`.
+    pub header: String,
+    /// The variable it comes from, such as `ANTHROPIC_AUTH_TOKEN`.
+    pub source: String,
+    /// Where that variable is set, such as `user settings env`.
+    pub layer: String,
+}
+
+impl CredentialSlot {
+    /// `Bearer token` or `API key`.
+    pub fn kind(&self) -> &'static str {
+        if self.header == "x-api-key" {
+            "API key"
+        } else {
+            "Bearer token"
+        }
+    }
+
+    /// `Bearer token (ANTHROPIC_AUTH_TOKEN, user settings env)`.
+    pub fn label(&self) -> String {
+        format!("{} ({}, {})", self.kind(), self.source, self.layer)
+    }
+}
+
+/// One external provider's status for a chat, as labels only (EP §6.2,
+/// §6.5): what `/login` and the model panel's status line show.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderStatus {
+    pub provider_id: ExternalProviderId,
+    pub state: ProviderState,
+    /// The reason code when unavailable, such as
+    /// `claude.no_usable_credential`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub code: String,
+    /// The guidance for `code` (EP §4.5).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub guidance: String,
+    /// The credential headers a ready provider fills.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credentials: Vec<CredentialSlot>,
+    /// A ready endpoint's host, never its path or query.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub endpoint: String,
+}
+
+impl ProviderStatus {
+    /// The provider's credential, such as `Bearer token
+    /// (ANTHROPIC_AUTH_TOKEN, user settings env)`; slots join with `and`.
+    pub fn credential_label(&self) -> String {
+        self.credentials
+            .iter()
+            .map(CredentialSlot::label)
+            .collect::<Vec<_>>()
+            .join(" and ")
+    }
+}
+
+/// Why a run stopped before its first model request: the provider of the
+/// chat's model is unusable (EP §6.11, §9.4). A blocked run's reason holds
+/// it as `provider_unavailable: <code>. <guidance>`, which print, JSON and
+/// RPC clients read back with [`ProviderUnavailable::parse`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProviderUnavailable<'a> {
+    /// The reason code, such as `claude.disabled`.
+    pub code: &'a str,
+    /// The guidance, which names labels only.
+    pub guidance: &'a str,
+}
+
+impl<'a> ProviderUnavailable<'a> {
+    /// The prefix of a blocked run's reason.
+    pub const PREFIX: &'static str = "provider_unavailable: ";
+
+    /// The code and guidance of a `provider_unavailable` reason, or `None`
+    /// for any other reason. A code is lowercase ASCII words joined by `.`
+    /// or `_`.
+    pub fn parse(reason: &'a str) -> Option<Self> {
+        let rest = reason.strip_prefix(Self::PREFIX)?;
+        let (code, guidance) = match rest.split_once(". ") {
+            Some((code, guidance)) => (code, guidance),
+            None => (rest.strip_suffix('.').unwrap_or(rest), ""),
+        };
+        let valid = !code.is_empty()
+            && code
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || b"._0123456789".contains(&byte));
+        valid.then_some(Self { code, guidance })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatModelState {
     pub session_id: SessionId,
@@ -389,6 +497,11 @@ pub struct ChatModelState {
     /// `None` when the daemon has no default or is older than this field.
     #[serde(default)]
     pub default_thinking: Option<ReasoningLevel>,
+    /// The external providers this chat's configuration resolves, ready or
+    /// not, as labels. Empty from older daemons and for a chat without an
+    /// environment snapshot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub providers: Vec<ProviderStatus>,
 }
 
 /// The models a daemon routes, independent of any chat.
@@ -758,5 +871,78 @@ mod tests {
             reason: String::new(),
         };
         assert_eq!(capped.effective(Some(1_000_000)), 200_000);
+    }
+
+    #[test]
+    fn provider_statuses_are_optional_labels_and_tolerate_newer_states() {
+        let status = ProviderStatus {
+            provider_id: ExternalProviderId::Claude,
+            state: ProviderState::Ready,
+            code: String::new(),
+            guidance: String::new(),
+            credentials: vec![CredentialSlot {
+                header: "authorization".into(),
+                source: "ANTHROPIC_AUTH_TOKEN".into(),
+                layer: "user settings env".into(),
+            }],
+            endpoint: "gateway.example".into(),
+        };
+        let wire = serde_json::to_value(&status).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "provider_id": "claude",
+                "state": "ready",
+                "credentials": [{
+                    "header": "authorization",
+                    "source": "ANTHROPIC_AUTH_TOKEN",
+                    "layer": "user settings env",
+                }],
+                "endpoint": "gateway.example",
+            })
+        );
+        assert_eq!(
+            status.credential_label(),
+            "Bearer token (ANTHROPIC_AUTH_TOKEN, user settings env)"
+        );
+        let newer: ProviderStatus = serde_json::from_value(serde_json::json!({
+            "provider_id": "claude", "state": "warming", "extra": true,
+        }))
+        .unwrap();
+        assert_eq!(newer.state, ProviderState::Unknown);
+        assert!(newer.credentials.is_empty());
+        let key = CredentialSlot {
+            header: "x-api-key".into(),
+            source: "ANTHROPIC_API_KEY".into(),
+            layer: "environment".into(),
+        };
+        assert_eq!(key.label(), "API key (ANTHROPIC_API_KEY, environment)");
+    }
+
+    #[test]
+    fn a_provider_unavailable_reason_parses_into_its_code_and_guidance() {
+        assert_eq!(
+            ProviderUnavailable::parse(
+                "provider_unavailable: claude.disabled. Claude models are off; choose another."
+            ),
+            Some(ProviderUnavailable {
+                code: "claude.disabled",
+                guidance: "Claude models are off; choose another.",
+            })
+        );
+        assert_eq!(
+            ProviderUnavailable::parse("provider_unavailable: claude.no_home."),
+            Some(ProviderUnavailable {
+                code: "claude.no_home",
+                guidance: "",
+            })
+        );
+        for other in [
+            "the 40000-token context ceiling cannot hold a Claude request",
+            "provider_unavailable: Not A Code. text",
+            "provider_unavailable: ",
+        ] {
+            assert_eq!(ProviderUnavailable::parse(other), None, "{other}");
+        }
     }
 }
