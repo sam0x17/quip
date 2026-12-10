@@ -1348,3 +1348,130 @@ fn positional_files_and_piped_data_survive_template_expansion() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+/// The fixture's state directory, canonical as the client names it.
+fn state(fixture: &Fixture) -> std::path::PathBuf {
+    std::fs::canonicalize(fixture.directory.path()).unwrap()
+}
+
+fn override_binding(cwd_override: &std::path::Path) -> SessionBinding {
+    SessionBinding {
+        environment_revision: 1,
+        environment_bound_at: 0,
+        environment_source: EnvironmentSource::Created,
+        cwd_override: Some(cwd_override.to_str().unwrap().into()),
+    }
+}
+
+#[test]
+fn a_missing_stored_directory_stops_print_mode_with_pis_error() {
+    for with_override in [false, true] {
+        let mut fixture = Fixture::new();
+        let state = state(&fixture);
+        let work = state.join("work");
+        std::fs::create_dir(&work).unwrap();
+        fixture.session.cwd = state.join("gone").to_str().unwrap().into();
+        // An override that is gone too does not help.
+        if with_override {
+            fixture.session.binding = Some(override_binding(&state.join("also-gone")));
+        }
+        let expected = format!(
+            "Stored session working directory does not exist: {}\nSession file: {}\nCurrent working directory: {}\n",
+            fixture.session.cwd,
+            state.join("journal.sqlite3").display(),
+            work.display()
+        );
+        let mut command = fixture.command(false);
+        command.current_dir(&work);
+        let server = std::thread::spawn(move || {
+            let mut stream = accept(&fixture.listener);
+            fixture.bind(&mut stream);
+            // Neither a model choice nor a turn follows.
+            let mut line = String::new();
+            assert_eq!(stream.read_line(&mut line).unwrap(), 0, "{line}");
+        });
+        let output = command.output().unwrap();
+        server.join().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty());
+        assert_eq!(String::from_utf8(output.stderr).unwrap(), expected);
+    }
+}
+
+#[test]
+fn print_mode_runs_in_an_existing_override_and_says_so_on_stderr() {
+    let mut fixture = Fixture::new();
+    let state = state(&fixture);
+    let elsewhere = state.join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    fixture.session.cwd = state.join("gone").to_str().unwrap().into();
+    fixture.session.binding = Some(override_binding(&elsewhere));
+    let mut command = fixture.command(false);
+    let server = std::thread::spawn(move || {
+        let (mut stream, run, _) = fixture.handshake();
+        let request = read(&mut stream);
+        assert_events(&request);
+        reply(
+            &mut stream,
+            &request,
+            ServerResult::Events(vec![
+                node(
+                    &run,
+                    12,
+                    NodePayload::Message(Message::text(Role::Assistant, "done")),
+                ),
+                ended(&run, 13, RunState::Completed),
+            ]),
+        );
+    });
+    let output = command.output().unwrap();
+    server.join().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"done\n");
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        format!(
+            "Using working directory {} (stored directory is missing)\n",
+            elsewhere.display()
+        )
+    );
+}
+
+#[test]
+fn a_removed_process_directory_stops_a_chat_before_it_starts() {
+    let fixture = Fixture::new();
+    let gone = state(&fixture).join("gone");
+    for arguments in [
+        vec!["--print".to_owned(), "hello".into()],
+        vec!["resume".to_owned(), fixture.session.id.to_string()],
+        vec!["--model".to_owned(), "unknown".into(), "hello".into()],
+    ] {
+        std::fs::create_dir(&gone).unwrap();
+        // The shell enters the directory and removes it before quip starts there.
+        let output = ProcessCommand::new("/bin/sh")
+            .arg("-c")
+            .arg(r#"cd "$1" && rmdir "$1" && shift && exec "$@""#)
+            .arg("sh")
+            .arg(&gone)
+            .arg(env!("CARGO_BIN_EXE_quip"))
+            .arg("--state-dir")
+            .arg(fixture.directory.path())
+            .arg("--config-dir")
+            .arg(fixture.directory.path().join("config"))
+            .args(&arguments)
+            .env_remove("HOME")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{arguments:?}: {output:?}");
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap(),
+            "Error: The current working directory no longer exists. Change to an existing directory and try again.\n",
+            "{arguments:?}"
+        );
+        assert!(!gone.exists());
+    }
+    // No client connected.
+    assert!(fixture.listener.accept().is_err());
+}

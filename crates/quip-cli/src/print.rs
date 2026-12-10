@@ -1,5 +1,6 @@
 //! One-shot clients attach to daemon-owned turns. Dropping this client detaches.
 
+use crate::diagnostics::Failure;
 use crate::exit::ExitCode;
 use quip_runtime::chat_setup::{self, PreparedSetup};
 use quip_runtime::prompt::UserPrompt;
@@ -9,7 +10,7 @@ use std::{
     error::Error,
     fmt,
     io::{self, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::Duration,
 };
 use tokio::sync::{mpsc, oneshot};
@@ -106,6 +107,10 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
         result = select_session(&mut client, &paths, options.selection) => result?,
         _ = interrupts.recv() => return Err(before_turn_interrupt()),
     };
+    // Pi has no stored directory for an in-memory chat.
+    if !ephemeral {
+        check_directory(&paths, &session)?;
+    }
     tokio::select! {
         result = apply_setup(&mut client, session.id, &options.setup) => result?,
         _ = interrupts.recv() => return Err(before_turn_interrupt()),
@@ -210,6 +215,34 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
             false,
         )))
     }
+}
+
+/// Pi stops print mode when a chat's stored directory no longer exists. A
+/// chat that the terminal client continued in another directory runs in
+/// that override while it exists, which Pi cannot record, so this says so
+/// on stderr.
+fn check_directory(paths: &RuntimePaths, session: &Session) -> Result<()> {
+    if Path::new(&session.cwd).exists() {
+        return Ok(());
+    }
+    if let Some(cwd_override) = session
+        .binding
+        .as_ref()
+        .and_then(|binding| binding.cwd_override.as_deref())
+        .filter(|cwd_override| Path::new(cwd_override).exists())
+    {
+        eprintln!(
+            "Using working directory {} (stored directory is missing)",
+            crate::terminal_safe(cwd_override)
+        );
+        return Ok(());
+    }
+    Err(Box::new(Failure::new(format!(
+        "Stored session working directory does not exist: {}\nSession file: {}\nCurrent working directory: {}",
+        session.cwd,
+        paths.database().display(),
+        crate::process_cwd()?.display()
+    ))))
 }
 
 fn before_turn_interrupt() -> Box<dyn Error> {
