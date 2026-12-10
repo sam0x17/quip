@@ -219,6 +219,12 @@ impl App {
     /// the same chat after Continue, the fork after Fork, where a prompt's
     /// files move with it. A fork has no run for `/run-resume`. A choice
     /// that failed leaves the command in the editor.
+    ///
+    /// The command keeps the meaning it had when it was refused. Showing a
+    /// chat clears its extension commands and prompt templates until their
+    /// lists arrive, so the text is not looked up among them again: a prompt
+    /// is sent as a prompt, whose template the worker expands, and an
+    /// extension command goes to the extension that was to run it.
     pub(super) fn resend_after_directory(&mut self, actions: &mpsc::Sender<Action>) {
         let Some(resend) = &self.directory_resend else {
             return;
@@ -251,7 +257,76 @@ impl App {
             }
         }
         let _ = self.editor.set_text(&draft);
-        self.submit(actions, QueuedInputKind::Steering);
+        match refused {
+            Refused::Turn(_) => self.resend_prompt(actions),
+            Refused::Extension(request) => {
+                self.run_extension_command(
+                    request.extension,
+                    &request.command,
+                    &request.arguments,
+                    actions,
+                );
+            }
+            Refused::RunResume | Refused::Shell(_) => {
+                self.submit(actions, QueuedInputKind::Steering);
+            }
+        }
+    }
+
+    /// Sends the editor's text as the prompt it was before the refusal,
+    /// queued if the chat shown has a turn running by now, as `submit` does
+    /// once it knows the text is a prompt.
+    fn resend_prompt(&mut self, actions: &mpsc::Sender<Action>) {
+        let (Some(session), Some(branch)) = (self.session.clone(), self.branch.clone()) else {
+            return;
+        };
+        if self.pending {
+            self.submit(actions, QueuedInputKind::Steering);
+            return;
+        }
+        let text = self.editor.text().to_owned();
+        let files = self.attachments.selected(session.id, &text);
+        let submitted = (!files.is_empty()).then(|| (session.id, files.clone()));
+        let action = match &self.run {
+            Some(run) if self.agent.is_none() && !run.state.is_terminal() => {
+                if !self.is_working() || run.pause_requested {
+                    self.status =
+                        "Use /run-resume to continue the unfinished turn. Your draft is preserved."
+                            .into();
+                    return;
+                }
+                Action::QueueInput {
+                    session_id: session.id,
+                    branch_id: branch.id,
+                    lease: run.lease(),
+                    kind: QueuedInputKind::Steering,
+                    text: text.clone(),
+                    attachments: files,
+                }
+            }
+            _ => Action::Submit {
+                session,
+                branch,
+                text: text.clone(),
+                attachments: files,
+            },
+        };
+        let queueing = matches!(action, Action::QueueInput { .. });
+        if self.send(actions, action) {
+            self.attachments.submitted = submitted;
+            self.editor.record_history(&text);
+            self.editor.take();
+            self.pending = true;
+            self.scroll.scroll_to_end();
+            self.status = if queueing {
+                "Queueing prompt..."
+            } else if self.agent.is_some() {
+                "Sending agent guidance..."
+            } else {
+                "Submitting prompt..."
+            }
+            .into();
+        }
     }
 
     /// Pi's status after the chosen chat is shown.
@@ -583,45 +658,97 @@ mod tests {
         assert!(app.directory_prompt.is_none());
     }
 
+    /// The chat's `/hello` extension command and `/review` template, which
+    /// showing a chat clears until its lists arrive again.
+    fn with_commands(app: &mut App) {
+        app.extension_commands = vec![ExtensionCommandInfo {
+            extension: "greeter".into(),
+            name: "hello".into(),
+            description: "Say hello".into(),
+            argument_hint: None,
+        }];
+        app.resources.templates = vec![PromptTemplateInfo {
+            name: "review".into(),
+            description: "Review changes".into(),
+            argument_hint: None,
+            path: "/project/.pi/prompts/review.md".into(),
+        }];
+    }
+
+    fn hello(session_id: SessionId) -> Refused {
+        Refused::Extension(ExtensionCommandRequest {
+            session_id,
+            extension: "greeter".into(),
+            command: "hello".into(),
+            arguments: "Ada".into(),
+        })
+    }
+
+    /// What a resent command sent, as `kind`, `session` and its text.
+    fn resent(action: Action) -> (&'static str, SessionId, String) {
+        match action {
+            Action::Submit { session, text, .. } => ("prompt", session.id, text),
+            Action::RunShell(request) => ("shell", request.session_id, request.command),
+            Action::RunExtensionCommand(request) => (
+                "extension",
+                request.session_id,
+                format!(
+                    "{} {} {}",
+                    request.extension, request.command, request.arguments
+                ),
+            ),
+            _ => panic!("unexpected action"),
+        }
+    }
+
     #[test]
     fn after_continue_the_refused_prompt_is_sent_again_in_the_same_chat() {
-        let mut app = attached();
-        let session = app.session.clone().unwrap();
-        let (tx, mut rx) = mpsc::channel(8);
-        app.update(Update::DirectoryMissing(refused(
-            &app,
-            Refused::Turn("my prompt".into()),
-        )));
-        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
-        assert!(matches!(
-            rx.try_recv().unwrap(),
-            Action::AnswerDirectory {
-                choice: DirectoryChoice::Continue,
-                ..
-            }
-        ));
-        assert!(app.switching);
-        app.resend_after_directory(&tx);
-        assert!(
-            rx.try_recv().is_err(),
-            "nothing is sent before the chat is shown"
-        );
-        show(&mut app, session.clone(), None);
-        app.resend_after_directory(&tx);
-        assert!(matches!(
-            rx.try_recv().unwrap(),
-            Action::Submit { session: target, text, .. }
-                if target.id == session.id && text == "my prompt"
-        ));
-        assert!(app.directory_resend.is_none());
-        app.resend_after_directory(&tx);
-        assert!(rx.try_recv().is_err());
+        for (refusal, expected) in [
+            (Refused::Turn("my prompt".into()), ("prompt", "my prompt")),
+            (
+                Refused::Turn("/review src".into()),
+                ("prompt", "/review src"),
+            ),
+            (hello(SessionId::new()), ("extension", "greeter hello Ada")),
+        ] {
+            let mut app = attached();
+            with_commands(&mut app);
+            let session = app.session.clone().unwrap();
+            let (tx, mut rx) = mpsc::channel(8);
+            app.update(Update::DirectoryMissing(refused(&app, refusal)));
+            app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+            assert!(matches!(
+                rx.try_recv().unwrap(),
+                Action::AnswerDirectory {
+                    choice: DirectoryChoice::Continue,
+                    ..
+                }
+            ));
+            assert!(app.switching);
+            app.resend_after_directory(&tx);
+            assert!(
+                rx.try_recv().is_err(),
+                "nothing is sent before the chat is shown"
+            );
+            // Showing the chat clears its commands and templates until
+            // their lists arrive again; the command keeps its meaning.
+            show(&mut app, session.clone(), None);
+            app.resend_after_directory(&tx);
+            let (kind, target, text) = resent(rx.try_recv().unwrap());
+            assert_eq!((kind, text.as_str()), expected, "{}", app.status);
+            assert_eq!(target, session.id);
+            assert!(app.editor.is_empty());
+            assert!(app.directory_resend.is_none());
+            app.resend_after_directory(&tx);
+            assert!(rx.try_recv().is_err());
+        }
     }
 
     #[test]
     fn after_fork_the_refused_command_runs_in_the_fork() {
         for (refusal, expected) in [
             (Refused::Turn("my prompt".into()), "prompt"),
+            (Refused::Turn("/review src".into()), "template"),
             (Refused::RunResume, "nothing"),
             (
                 Refused::Shell(UserShellRequest {
@@ -633,8 +760,10 @@ mod tests {
                 }),
                 "shell",
             ),
+            (hello(SessionId::new()), "extension"),
         ] {
             let mut app = attached();
+            with_commands(&mut app);
             let source = app.session.as_ref().unwrap().id;
             let (tx, mut rx) = mpsc::channel(8);
             app.update(Update::DirectoryMissing(refused(&app, refusal)));
@@ -659,13 +788,25 @@ mod tests {
                     assert_eq!(session.id, fork.id);
                     assert_eq!(text, "my prompt");
                 }
+                ("template", Ok(Action::Submit { session, text, .. })) => {
+                    assert_eq!(session.id, fork.id);
+                    assert_eq!(text, "/review src");
+                }
                 ("nothing", Err(_)) => assert!(app.editor.is_empty()),
                 ("shell", Ok(Action::RunShell(request))) => {
                     assert_eq!(request.session_id, fork.id);
                     assert_eq!(request.command, "ls");
                 }
-                (expected, _) => panic!("expected {expected}"),
+                ("extension", Ok(Action::RunExtensionCommand(request))) => {
+                    assert_eq!(request.session_id, fork.id);
+                    assert_eq!(request.extension, "greeter");
+                    assert_eq!(request.command, "hello");
+                    assert_eq!(request.arguments, "Ada");
+                    assert_eq!(app.extension_running.as_deref(), Some("hello"));
+                }
+                (expected, _) => panic!("expected {expected}; status {:?}", app.status),
             }
+            assert!(app.editor.is_empty(), "{expected}: {}", app.editor.text());
         }
     }
 

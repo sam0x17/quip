@@ -2057,8 +2057,11 @@ If a prompt, `/run-resume`, a `!` command or an extension command is refused
 because the chat's directory disappeared meanwhile, the same question opens
 with the terminal's directory, and the command goes back to the editor. After
 Continue it is sent again in the same chat, after Fork in the fork, except
-`/run-resume`, since a fork has no run to resume. Cancel leaves it in the
-editor with `Session cwd does not exist: DIR` as the status. A command refused
+`/run-resume`, since a fork has no run to resume. It keeps the meaning it had:
+a prompt that names a prompt template is sent as that prompt, and an extension
+command goes to the same extension, without waiting for the chat's lists of
+templates and commands to load again. Cancel leaves it in the editor with
+`Session cwd does not exist: DIR` as the status. A command refused
 because the chat's snapshot cannot be used shows the daemon's message, which
 names the recovery, and also stays in the editor. Opening a chat that has no
 environment, such as an imported chat never bound, shows `This chat has no
