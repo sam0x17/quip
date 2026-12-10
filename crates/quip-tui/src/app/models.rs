@@ -30,6 +30,10 @@ pub(super) struct Controls {
     saving: bool,
     /// The pending thinking change came from `/effort`, so report it as effort.
     effort_alias: bool,
+    /// A hardware probe runs, so the context row is read-only.
+    pub(super) probing: bool,
+    /// The memory mode production runs, from the daemon's capacity status.
+    pub(super) memory: Option<quip_types::MemoryMode>,
 }
 
 pub(super) enum Request {
@@ -79,6 +83,8 @@ enum Effect {
     Stay,
     Close,
     Change(ChatModelChange),
+    /// Re-run the hardware probe from the context row.
+    Probe,
 }
 
 struct Item {
@@ -418,8 +424,9 @@ impl App {
         };
         let previous = modal.scope_draft().map(<[String]>::to_vec);
         let panel = matches!(modal.mode, Mode::Panel(_));
-        match modal.key(key, state, self.models.saving) {
+        match modal.key(key, state, self.models.saving, self.models.probing) {
             Effect::Stay => {}
+            Effect::Probe => self.rerun_probe(actions),
             Effect::Close => {
                 self.models.modal = None;
                 if !self.models.saving {
@@ -450,7 +457,13 @@ impl App {
     ) -> Option<(Vec<Line<'static>>, (u16, u16))> {
         let modal = self.models.modal.as_ref()?;
         let state = self.models.state.as_ref()?;
-        Some(modal.rows(state, width, height))
+        Some(modal.rows(
+            state,
+            width,
+            height,
+            self.models.probing,
+            self.models.memory,
+        ))
     }
 
     pub(super) fn paste_model_search(&mut self, text: &str) {
@@ -748,7 +761,13 @@ impl Modal {
         items
     }
 
-    fn key(&mut self, key: KeyEvent, state: &ChatModelState, saving: bool) -> Effect {
+    fn key(
+        &mut self,
+        key: KeyEvent,
+        state: &ChatModelState,
+        saving: bool,
+        probing: bool,
+    ) -> Effect {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         if key.code == KeyCode::Esc || (ctrl && key.code == KeyCode::Char('c')) {
@@ -763,7 +782,7 @@ impl Modal {
             return Effect::Stay;
         }
         if matches!(self.mode, Mode::Panel(_)) {
-            return self.panel_key(key, state);
+            return self.panel_key(key, state, probing);
         }
         let items = self.items(state);
         let count = items.len();
@@ -809,16 +828,16 @@ impl Modal {
         Effect::Stay
     }
 
-    fn panel_key(&mut self, key: KeyEvent, state: &ChatModelState) -> Effect {
+    fn panel_key(&mut self, key: KeyEvent, state: &ChatModelState, probing: bool) -> Effect {
         let before = self.highlighted_id(state);
-        let effect = self.panel_action(key, state);
+        let effect = self.panel_action(key, state, probing);
         if self.highlighted_id(state) != before {
             self.choose_highlighted(state);
         }
         effect
     }
 
-    fn panel_action(&mut self, key: KeyEvent, state: &ChatModelState) -> Effect {
+    fn panel_action(&mut self, key: KeyEvent, state: &ChatModelState, probing: bool) -> Effect {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let count = self.items(state).len();
@@ -884,12 +903,22 @@ impl Modal {
             KeyCode::Left | KeyCode::Right if !ctrl && !alt && panel.focus == Focus::Effort => {
                 panel.step_effort(state, target.as_ref(), key.code == KeyCode::Right);
             }
+            // While a probe measures, the ceiling it will set is unknown,
+            // so the context row only shows that it is probing.
+            KeyCode::Left | KeyCode::Right | KeyCode::Home
+                if probing && panel.focus == Focus::Context => {}
+            KeyCode::Char('p') if !ctrl && !alt && panel.focus == Focus::Context => {
+                return Effect::Probe;
+            }
             KeyCode::Left | KeyCode::Right if !ctrl && !alt && panel.focus == Focus::Context => {
                 panel.step_context(state, key.code == KeyCode::Right);
             }
             KeyCode::Home if panel.focus == Focus::Context => panel.automatic_context(state),
             KeyCode::Home | KeyCode::End if panel.focus == Focus::Effort => {}
             KeyCode::Enter => {
+                if probing {
+                    panel.context_changed = false;
+                }
                 let mut changes = panel.changes(state);
                 return match changes.len() {
                     0 => Effect::Close,
@@ -923,6 +952,8 @@ impl Modal {
         state: &ChatModelState,
         width: u16,
         height: u16,
+        probing: bool,
+        memory: Option<quip_types::MemoryMode>,
     ) -> (Vec<Line<'static>>, (u16, u16)) {
         let panel = match &self.mode {
             Mode::Panel(panel) => Some(panel),
@@ -938,10 +969,13 @@ impl Modal {
                 } else {
                     "Models available from this daemon"
                 },
-                if panel.focus == Focus::List {
-                    "↑↓ navigate · enter apply · escape cancel"
-                } else {
-                    "←→ adjust · ↑↓ navigate · enter apply · escape cancel"
+                match panel.focus {
+                    Focus::List => "↑↓ navigate · enter apply · escape cancel",
+                    Focus::Context if probing => {
+                        "probing… · ↑↓ navigate · enter apply · escape cancel"
+                    }
+                    Focus::Context => "←/→ ceiling · Home automatic · p re-probe hardware",
+                    Focus::Effort => "←→ adjust · ↑↓ navigate · enter apply · escape cancel",
                 },
             ),
             Mode::Thinking => (
@@ -1031,7 +1065,7 @@ impl Modal {
         }
         if let Some(panel) = panel {
             rows.push(Line::raw(""));
-            self.panel_rows(panel, state, width, &mut rows);
+            self.panel_rows(panel, state, width, probing, memory, &mut rows);
         }
         rows.push(Line::raw(""));
         rows.push(Line::styled(format!(" {hint}"), muted));
@@ -1043,6 +1077,8 @@ impl Modal {
         panel: &Panel,
         state: &ChatModelState,
         width: u16,
+        probing: bool,
+        memory: Option<quip_types::MemoryMode>,
         rows: &mut Vec<Line<'static>>,
     ) {
         let muted = role("muted");
@@ -1081,11 +1117,20 @@ impl Modal {
         rows.push(Line::from(effort));
         if Panel::has_context(state) {
             let mut slider = vec![cursor(Focus::Context), label("Context", Focus::Context)];
-            slider.extend(context_slider(
-                state,
-                panel.context,
-                width.saturating_sub(11),
-            ));
+            if probing {
+                slider.push(Span::styled("probing…", muted));
+            } else {
+                let tag = measurement_tag(&state.context_reason);
+                let tag_width = tag.as_ref().map_or(0, |tag| tag.width() + 1);
+                slider.extend(context_slider(
+                    state,
+                    panel.context,
+                    width.saturating_sub(11 + tag_width),
+                ));
+                if let Some(tag) = tag {
+                    slider.push(Span::styled(format!(" {tag}"), muted));
+                }
+            }
             rows.push(Line::from(slider));
         }
         rows.push(Line::raw(""));
@@ -1119,6 +1164,12 @@ impl Modal {
                 note.push_str(&state.context_hint);
             }
             notes.push(note);
+            if let Some(memory) = memory {
+                notes.push(format!(
+                    "Model memory: {}. Change it in /settings.",
+                    memory.label()
+                ));
+            }
         }
         for note in notes {
             for line in wrap(&safe_text(&note), width.saturating_sub(4).max(16)) {
@@ -1195,6 +1246,20 @@ fn context_slider(state: &ChatModelState, chosen: usize, width: usize) -> Vec<Sp
         spans.push(Span::styled(" ─ …", muted));
     }
     spans
+}
+
+/// `(not measured)` or `(stale: host changed)`, from the reason the
+/// effective ceiling has its value, when no measurement sets it.
+fn measurement_tag(reason: &str) -> Option<String> {
+    if reason.contains("not measured on this host") {
+        return Some("(not measured)".into());
+    }
+    let (_, stale) = reason.split_once("the saved measurement is for another host or profile")?;
+    let changed = stale
+        .strip_prefix(" (")
+        .and_then(|rest| rest.split_once(')'))
+        .map_or("another host or profile", |(changed, _)| changed);
+    Some(format!("(stale: {changed})"))
 }
 
 /// `262,144`.

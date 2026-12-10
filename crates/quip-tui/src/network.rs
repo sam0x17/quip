@@ -38,6 +38,10 @@ pub(crate) enum Action {
     CancelExtensionCommand(SessionId),
     ReadChatModels(SessionId),
     SetChatModels(ChatModelUpdate),
+    /// A capacity request: `/probe`, its subcommands, the settings re-run
+    /// row and status reads. A status naming an unfinished run is followed
+    /// until it ends.
+    Capacity(CapacityCommand),
     ReadTree {
         session_id: SessionId,
         after: Option<NodeId>,
@@ -240,6 +244,12 @@ pub(crate) enum Update {
     /// Why the run's model dispatch waits for the GPU, or `None` once it
     /// does not.
     GpuWait(Option<String>),
+    /// The daemon's capacity and probe run, or why it refused the request,
+    /// with the daemon generation that answered.
+    Capacity {
+        status: Result<Box<CapacityStatus>, String>,
+        generation: Option<String>,
+    },
     SubmittingAttachments(SessionId, Vec<Attachment>),
     InputQueue {
         branch_id: BranchId,
@@ -414,6 +424,7 @@ pub(crate) async fn work(
         viewing_older: false,
         staged_import: None,
         gpu_wait: GpuWaitPoll::default(),
+        capacity: CapacityPoll::default(),
     };
     let initial = match mode {
         LaunchMode::New {
@@ -449,7 +460,7 @@ pub(crate) async fn work(
                 } else {
                     worker.refresh().await
                 };
-                if result.is_ok() { worker.poll_shell().await } else { result }
+                if result.is_ok() { worker.poll_capacity().await; worker.poll_shell().await } else { result }
             },
         };
         if let Err(error) = result {
@@ -488,6 +499,19 @@ struct Worker {
     viewing_older: bool,
     staged_import: Option<StagedImport>,
     gpu_wait: GpuWaitPoll,
+    capacity: CapacityPoll,
+}
+
+/// How often a running capacity probe is asked for its progress.
+const CAPACITY_POLL: Duration = Duration::from_secs(1);
+
+/// The capacity probe this terminal follows, and the daemon generation of
+/// this connection.
+#[derive(Default)]
+struct CapacityPoll {
+    follow: bool,
+    checked: Option<Instant>,
+    generation: Option<String>,
 }
 
 /// How often the engine is asked why a run waiting for its model is held.
@@ -558,6 +582,7 @@ impl Worker {
         if self.client.is_none() {
             // A new connection may reach a daemon with another engine.
             self.gpu_wait.backend = None;
+            self.capacity.generation = None;
             let mut client = connect(&self.paths).await?;
             if let Some(session_id) = self.private_scope
                 && !scope_change
@@ -577,6 +602,49 @@ impl Worker {
             self.client = None;
         }
         result
+    }
+
+    /// Send a capacity request and report the answer. A refusal is the
+    /// daemon's sentence; the daemon generation is read once per connection
+    /// for the banner.
+    async fn capacity(&mut self, command: CapacityCommand) {
+        let answer = self.ask(ClientAction::Capacity(Box::new(command))).await;
+        let status = match answer {
+            Ok(ServerResult::Capacity(status)) => Ok(status),
+            Ok(_) => Err("The daemon answered the probe request with something else.".into()),
+            Err(TuiError::Runtime(RuntimeError::Remote(error))) => Err(refusal(&error)),
+            Err(error) => Err(error.to_string()),
+        };
+        if let Ok(status) = &status {
+            self.capacity.follow = status
+                .run
+                .as_ref()
+                .is_some_and(|run| !run.phase.is_finished());
+            self.capacity.checked = Some(Instant::now());
+            if self.capacity.generation.is_none() {
+                let inspected = self
+                    .ask(ClientAction::Lifecycle(LifecycleCommand::Inspect))
+                    .await;
+                if let Ok(ServerResult::Lifecycle(lifecycle)) = inspected {
+                    self.capacity.generation = Some(lifecycle.identity.instance_id.to_string());
+                }
+            }
+        }
+        let generation = self.capacity.generation.clone();
+        self.emit(Update::Capacity { status, generation }).await;
+    }
+
+    /// Ask a followed probe for its progress, at most once a second.
+    async fn poll_capacity(&mut self) {
+        if !self.capacity.follow
+            || self
+                .capacity
+                .checked
+                .is_some_and(|at| at.elapsed() < CAPACITY_POLL)
+        {
+            return;
+        }
+        self.capacity(CapacityCommand::Status).await;
     }
 
     async fn chat_models(
@@ -791,6 +859,10 @@ impl Worker {
         if let Action::CancelSummary(id) = action {
             return self.cancel_summary(id).await;
         }
+        if let Action::Capacity(command) = action {
+            self.capacity(command).await;
+            return Ok(());
+        }
         if let Action::CancelImport = action {
             // Closing the transfer connection discards the staged file.
             self.staged_import = None;
@@ -960,6 +1032,7 @@ impl Worker {
             Action::Picker => self.picker().await?,
             Action::ReadChatModels(_)
             | Action::SetChatModels(_)
+            | Action::Capacity(_)
             | Action::RunExtensionCommand(_)
             | Action::CancelExtensionCommand(_) => {
                 unreachable!("handled before action admission")

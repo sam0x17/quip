@@ -6,6 +6,7 @@ mod extensions;
 mod input;
 mod models;
 mod picker;
+mod probe;
 pub(crate) mod render;
 mod scroll;
 mod search;
@@ -103,6 +104,7 @@ pub(crate) async fn run(
     let mut app = App {
         ephemeral,
         profile,
+        probe: probe::Probe::new(Some(&paths.state)),
         paths: Some(paths),
         settings_source,
         screen: if standalone_picker {
@@ -198,11 +200,12 @@ pub(crate) async fn run(
                     }
                     app.update(update);
                     app.apply_requested_chat_model(&actions);
+                    app.send_probe_requests(&actions);
                     dirty = true;
                 },
                 None => return Err(TuiError::Message("terminal client worker stopped".into())),
             },
-            _ = draw.tick(), if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() || palette.needs_tick() || app.settings_pending() || app.picker_flash.is_some() => {
+            _ = draw.tick(), if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() || palette.needs_tick() || app.settings_pending() || app.picker_flash.is_some() || app.probe_animating() => {
                 let mut exit = false;
                 let changed = palette.tick(|event| {
                     let (quit, redraw) = app.event(event, &actions);
@@ -391,6 +394,8 @@ struct App {
     /// The conservative context ceiling and reason this process last
     /// announced, so each is said once.
     conservative_context: Option<(u64, String)>,
+    /// Capacity, the `/probe` modal, its footer segment and the banner.
+    probe: probe::Probe,
     rows: Vec<PickerRow>,
     selected: usize,
     screen: Screen,
@@ -467,6 +472,7 @@ impl Default for App {
             preview: None,
             gpu_wait: None,
             conservative_context: None,
+            probe: probe::Probe::default(),
             rows: Vec::new(),
             selected: 0,
             screen: Screen::Chat,
@@ -533,6 +539,44 @@ impl App {
         self.thinking = !appearance.hide_thinking;
         self.tools = appearance.expand_tool_output;
         self.transcript.set_visibility(self.thinking, self.tools);
+    }
+
+    /// Send the capacity requests the probe state queued, read the open
+    /// chat's limits again after a probe applied a new ceiling, and ask for
+    /// the daemon's capacity once a chat is open, for the banner.
+    fn send_probe_requests(&mut self, actions: &mpsc::Sender<Action>) {
+        if self.probe.status.is_none()
+            && !self.probe.asked
+            && self.session.is_some()
+            && self.paths.is_some()
+        {
+            self.probe.asked = true;
+            self.probe
+                .requests
+                .push(quip_types::CapacityCommand::Status);
+        }
+        for command in std::mem::take(&mut self.probe.requests) {
+            let _ = actions.try_send(Action::Capacity(command));
+        }
+        if std::mem::take(&mut self.probe.refetch)
+            && let Some(session) = &self.session
+        {
+            let _ = actions.try_send(Action::ReadChatModels(session.id));
+        }
+    }
+
+    /// The probe modal's loader turns while a probe runs.
+    fn probe_animating(&self) -> bool {
+        self.probe.modal.is_some() && self.probe.running().is_some()
+    }
+
+    /// Open the probe's progress, as `/probe` does, from /settings or
+    /// /model.
+    fn rerun_probe(&mut self, actions: &mpsc::Sender<Action>) {
+        self.settings = None;
+        self.models.modal = None;
+        self.probe.rerun();
+        self.send_probe_requests(actions);
     }
 
     fn settings_pending(&self) -> bool {
@@ -720,7 +764,10 @@ impl App {
                 if consumed {
                     return (false, true);
                 }
-                (false, self.mouse(mouse) || hover)
+                let redraw = self.mouse(mouse) || hover;
+                // A click on the settings probe row queues its start.
+                self.send_probe_requests(actions);
+                (false, redraw)
             }
             Event::Resize(_, _) => (false, true),
             _ => (false, false),
@@ -756,6 +803,9 @@ impl App {
             };
             if effect == settings::Effect::Close {
                 self.settings = None;
+            } else if effect == settings::Effect::Probe {
+                self.settings = None;
+                self.probe.rerun();
             }
             return true;
         }
@@ -956,6 +1006,17 @@ impl App {
                 self.run = run;
             }
             Update::GpuWait(message) => self.gpu_wait = message,
+            Update::Capacity { status, generation } => {
+                if let Some(message) = self.probe.update(status, generation) {
+                    if self.probe.modal.is_some() || self.models.modal.is_some() {
+                        self.status = safe_text(&message);
+                    } else {
+                        self.notice(safe_text(&message));
+                    }
+                }
+                self.models.probing = self.probe.running().is_some();
+                self.models.memory = self.probe.memory();
+            }
             Update::Preview(preview) => {
                 if self.run.as_ref().is_some_and(|run| {
                     run.lease() == preview.lease
@@ -1682,6 +1743,14 @@ impl App {
                 }
             }
             "/settings" | "/qwen-settings" => self.open_settings(),
+            "/probe" => {
+                self.settings = None;
+                self.models.modal = None;
+                if let Some(message) = self.probe.command(argument) {
+                    self.status = message;
+                }
+                self.send_probe_requests(actions);
+            }
             "/model" => self.request_chat_model(actions, models::Request::Model(argument.into())),
             "/effort" => self.request_chat_model(actions, models::Request::Effort(argument.into())),
             "/thinking" => {
@@ -1923,6 +1992,8 @@ mod tests {
     use super::*;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::{Terminal, backend::TestBackend, style::Modifier};
+
+    mod probe;
 
     #[test]
     fn logo_holds_the_front_face_then_wraps_after_one_turn() {

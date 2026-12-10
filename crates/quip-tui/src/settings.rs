@@ -4,7 +4,7 @@
 //! complete configuration and the revision used to detect concurrent edits.
 
 use quip_runtime::RuntimePaths;
-use quip_types::{AgentSettings, DisplayProfile};
+use quip_types::{AgentSettings, DisplayProfile, MemoryMode};
 use std::{future::Future, num::NonZeroU32, path::PathBuf, pin::Pin, sync::Arc};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -32,6 +32,41 @@ pub struct ManagedOmlxDraft {
     /// full probe measures the count it recommends.
     pub automatic: bool,
     pub idle_timeout_seconds: u32,
+    /// How every instance holds the model's per-layer embeddings. One
+    /// mode for the engine today; the capacity status reports one per
+    /// instance so a later plan can mix them.
+    pub memory: MemoryMode,
+}
+
+/// The Model memory row's choices for managed oMLX, annotated from the
+/// capacity report that applies or, without one, from the benchmark. The
+/// row and the instance editor are views over the same resolved
+/// configuration: the draft's mode and count.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemoryChoices {
+    /// Why the mode cannot change, which makes the row read-only, such as
+    /// managed llama.cpp, which always maps the embeddings from the GGUF
+    /// file.
+    pub fixed: Option<String>,
+    /// Resident first, then SSD-backed embeddings.
+    pub options: Vec<MemoryOption>,
+    /// The context a mode without a measurement runs at, such as 262,144.
+    pub fallback_tokens: u64,
+    /// How long measuring takes, such as `about 10 minutes`.
+    pub probe_duration: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemoryOption {
+    pub mode: MemoryMode,
+    /// Such as `58.4 GiB, 589,824 tokens measured` or `36.9 GiB, ~10%
+    /// slower (benchmark)`.
+    pub detail: String,
+    /// The instance counts a validated measurement in this mode covers.
+    /// Switching to the mode at one of them applies its ceiling without a
+    /// probe; at any other count the mode runs at the fallback until it is
+    /// measured.
+    pub measured_counts: Vec<u32>,
 }
 
 /// What the capacity measurement that applies says about each instance
@@ -46,7 +81,10 @@ pub struct InstanceReport {
     /// probe measures another. Any other saved count runs at the
     /// conservative fallback until it is measured.
     pub measured: u32,
-    /// Each count up to the RAM limit, in order.
+    /// The memory mode the measurement ran with.
+    pub memory: MemoryMode,
+    /// Each count up to the RAM limit, in order, for each memory mode the
+    /// report covers: the measured mode's first.
     pub rows: Vec<InstanceRow>,
     /// The context a count without a measurement runs at, such as 262,144.
     pub fallback_tokens: u64,
@@ -56,6 +94,7 @@ pub struct InstanceReport {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstanceRow {
+    pub memory: MemoryMode,
     pub count: u32,
     /// Such as `589,824 measured`, `403,456 predicted` or `unavailable, 2
     /// resident copies need 117.0 GiB of the 96.0 GiB budget`.
@@ -88,6 +127,11 @@ pub struct Snapshot {
     pub max_instances: Option<u32>,
     /// The instance rows of the measurement that applies, if any.
     pub instance_report: Option<InstanceReport>,
+    /// The Model memory row, for a managed engine.
+    pub memory: Option<MemoryChoices>,
+    /// What the hardware probe row says of the measurement, such as
+    /// `measured 2026-12-09`, for a managed engine a probe can measure.
+    pub hardware_probe: Option<String>,
     pub session: Arc<dyn Session>,
 }
 

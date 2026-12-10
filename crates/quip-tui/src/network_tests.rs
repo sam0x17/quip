@@ -62,6 +62,7 @@ fn worker(paths: RuntimePaths) -> Worker {
         viewing_older: false,
         staged_import: None,
         gpu_wait: GpuWaitPoll::default(),
+        capacity: CapacityPoll::default(),
     }
 }
 
@@ -511,7 +512,8 @@ async fn reply_result(
     result: Result<ServerResult, ProtocolError>,
 ) {
     let response = ServerResponse {
-        version: PROTOCOL_VERSION,
+        // Lifecycle requests have their own protocol version.
+        version: request.version,
         request_id: request.request_id,
         result,
     };
@@ -2222,6 +2224,144 @@ async fn an_engine_status_that_does_not_answer_is_dropped_after_two_seconds() {
             Update::GpuWait(Some(wait)) if wait == message
         ));
         server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+fn capacity_status(phase: Option<CapacityPhase>) -> ServerResult {
+    ServerResult::Capacity(Box::new(CapacityStatus {
+        backend: EngineBackend::Omlx,
+        current: None,
+        run: phase.map(|phase| CapacityRun {
+            run_id: "r1".into(),
+            phase,
+            started_at: 1,
+            updated_at: 2,
+            detail: None,
+            deferred: None,
+            progress: None,
+            before: None,
+            after: None,
+            proposal: None,
+            applies_at_next_start: false,
+        }),
+        work: None,
+    }))
+}
+
+/// `/probe` and its subcommands are capacity requests over the runtime
+/// client. A started run is followed with status requests until it ends,
+/// each update naming the daemon generation for the banner; a refusal is
+/// the daemon's sentence.
+#[tokio::test]
+async fn capacity_requests_go_to_the_daemon_and_a_started_run_is_followed() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        let identity = DaemonIdentity {
+            instance_id: CommandId::new(),
+            pid: 1,
+            state_dir: paths.state.clone(),
+            config_dir: paths.config.clone(),
+            executable: "/quip".into(),
+            service_id: None,
+        };
+        let generation = identity.instance_id.to_string();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let mut asked = Vec::new();
+            for answer in [
+                Ok(capacity_status(Some(CapacityPhase::Pending))),
+                Ok(ServerResult::Lifecycle(LifecycleStatus {
+                    identity,
+                    generation: 1,
+                    admission_open: true,
+                    operation: None,
+                })),
+                Ok(capacity_status(Some(CapacityPhase::Applied))),
+                Err(ProtocolError {
+                    code: ErrorCode::Busy,
+                    message: "busy: a capacity probe (run r2) is running; wait for it to \
+                              finish or cancel it"
+                        .into(),
+                }),
+            ] {
+                let request = read_request(&mut stream).await;
+                asked.push(request.action.clone());
+                reply_result(&mut stream, &request, answer).await;
+            }
+            asked
+        });
+        let (updates, mut received) = mpsc::channel(8);
+        let mut worker = worker(paths);
+        worker.updates = updates;
+        let start = CapacityCommand::Start(CapacityProbeRequest {
+            scope: CapacityScope::ContextOnly,
+            ..CapacityProbeRequest::default()
+        });
+        worker
+            .handle(Action::Capacity(start.clone()))
+            .await
+            .unwrap();
+        let Update::Capacity {
+            status: Ok(status),
+            generation: Some(answered),
+        } = received.try_recv().unwrap()
+        else {
+            panic!("expected a capacity update");
+        };
+        assert_eq!(status.run.unwrap().phase, CapacityPhase::Pending);
+        assert_eq!(answered, generation);
+        assert!(worker.capacity.follow);
+        // Followed at most once a second, until the run ends.
+        worker.poll_capacity().await;
+        assert!(received.try_recv().is_err());
+        worker.capacity.checked = Some(Instant::now() - CAPACITY_POLL);
+        worker.poll_capacity().await;
+        let Update::Capacity {
+            status: Ok(status), ..
+        } = received.try_recv().unwrap()
+        else {
+            panic!("expected the followed status");
+        };
+        assert_eq!(status.run.unwrap().phase, CapacityPhase::Applied);
+        assert!(!worker.capacity.follow);
+        worker.capacity.checked = Some(Instant::now() - CAPACITY_POLL);
+        worker.poll_capacity().await;
+        assert!(received.try_recv().is_err());
+
+        worker
+            .handle(Action::Capacity(CapacityCommand::Cancel))
+            .await
+            .unwrap();
+        let Update::Capacity {
+            status: Err(refused),
+            ..
+        } = received.try_recv().unwrap()
+        else {
+            panic!("expected the refusal");
+        };
+        assert_eq!(
+            refused,
+            "a capacity probe (run r2) is running; wait for it to finish or cancel it"
+        );
+        let asked: Vec<String> = server
+            .await
+            .unwrap()
+            .iter()
+            .map(|action| serde_json::to_string(action).unwrap())
+            .collect();
+        let expected: Vec<String> = [
+            ClientAction::Capacity(Box::new(start)),
+            ClientAction::Lifecycle(LifecycleCommand::Inspect),
+            ClientAction::Capacity(Box::new(CapacityCommand::Status)),
+            ClientAction::Capacity(Box::new(CapacityCommand::Cancel)),
+        ]
+        .iter()
+        .map(|action| serde_json::to_string(action).unwrap())
+        .collect();
+        assert_eq!(asked, expected);
     })
     .await
     .unwrap();

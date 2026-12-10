@@ -24,6 +24,59 @@ pub enum SettingsAction {
     Edit(Edit),
     /// Replace a TOML document or update the custom system prompt.
     Update(Update),
+    /// Set one setting, preserving the others. Supported:
+    /// execution.qwen4_ple_ssd_offload (true or false), the Model memory row
+    /// of /settings.
+    Set(Set),
+}
+
+#[derive(Args)]
+pub struct Set {
+    /// The setting's dotted name, such as execution.qwen4_ple_ssd_offload.
+    key: String,
+    /// Its new value.
+    value: String,
+    #[command(flatten)]
+    expected: Expected,
+}
+
+/// The settings `quip settings set` changes.
+const SETTABLE: &[&str] = &["execution.qwen4_ple_ssd_offload"];
+
+/// `settings` with `key` set to `value`.
+fn set(mut settings: Settings, key: &str, value: &str) -> Result<Settings> {
+    match key {
+        "execution.qwen4_ple_ssd_offload" => {
+            let enabled = match value {
+                "true" => true,
+                "false" => false,
+                _ => return Err(format!("{key} is true or false, not {value:?}").into()),
+            };
+            match &mut settings.execution {
+                quip_runtime::ExecutionSettings::ManagedOmlx(managed) => {
+                    managed.qwen4_ple_ssd_offload = enabled;
+                }
+                quip_runtime::ExecutionSettings::ManagedLlamaCpp(_) => {
+                    return Err(format!(
+                        "{key} applies to managed oMLX; managed llama.cpp always maps the \
+                         embeddings from the GGUF file (SSD-backed embeddings are always on)"
+                    )
+                    .into());
+                }
+                _ => return Err(format!("{key} applies to managed oMLX only").into()),
+            }
+        }
+        _ => {
+            return Err(format!(
+                "quip settings set does not change {key}; it changes {}. Use quip settings \
+                 edit for other settings",
+                SETTABLE.join(", ")
+            )
+            .into());
+        }
+    }
+    settings.validate()?;
+    Ok(settings)
 }
 
 #[derive(Args)]
@@ -130,6 +183,28 @@ pub async fn run(paths: RuntimePaths, action: SettingsAction) -> Result<()> {
             };
             receipt(updated)?;
         }
+        SettingsAction::Set(options) => {
+            let current = store.load()?;
+            let expected = options.expected.check(&current.stamp)?;
+            let settings = set(current.settings, &options.key, &options.value)?;
+            let snapshot = store.update(&expected, settings)?;
+            // A memory mode the last probe validated applies its ceiling
+            // once the daemon runs the new settings, without a new probe.
+            let measured = crate::settings_tui::measured_alternative(&paths, &snapshot.settings);
+            let mut value = serde_json::json!({
+                "desired_stamp": snapshot.stamp,
+                "activation": "next_daemon_start",
+            });
+            if let Some((run_id, mode, tokens)) = measured {
+                value["measured_candidate"] = serde_json::json!({
+                    "run_id": run_id,
+                    "memory": mode,
+                    "context_tokens": tokens,
+                    "apply": format!("quip probe --apply {run_id}"),
+                });
+            }
+            write_json(value)?;
+        }
         SettingsAction::Edit(options) => {
             if !options.stdin
                 && (!std::io::stdin().is_terminal() || !std::io::stdout().is_terminal())
@@ -209,6 +284,86 @@ async fn edit_document(document: &str, editor: Option<String>) -> Result<String>
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    /// `quip settings set execution.qwen4_ple_ssd_offload` is the CLI
+    /// equivalent of the Model memory row: it changes only that value, for
+    /// managed oMLX, and refuses anything else by name.
+    #[tokio::test]
+    async fn settings_set_switches_the_memory_mode_and_keeps_the_rest() {
+        let (_root, paths) = crate::fake_daemon::paths();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let mut managed = quip_runtime::ManagedOmlxSettings::new("/fixture/python".into());
+        managed.idle_timeout_seconds = 123;
+        let original = Settings {
+            execution: quip_runtime::ExecutionSettings::ManagedOmlx(managed),
+            system_prompt: "keep me".into(),
+            ..Settings::default()
+        };
+        store.initialize(original).unwrap();
+        let set_offload = |value: &str| {
+            SettingsAction::Set(Set {
+                key: "execution.qwen4_ple_ssd_offload".into(),
+                value: value.into(),
+                expected: Expected::default(),
+            })
+        };
+        run(paths.clone(), set_offload("true")).await.unwrap();
+        let saved = store.load().unwrap();
+        let quip_runtime::ExecutionSettings::ManagedOmlx(managed) = &saved.settings.execution
+        else {
+            panic!("managed oMLX");
+        };
+        assert!(managed.qwen4_ple_ssd_offload);
+        assert_eq!(managed.idle_timeout_seconds, 123);
+        assert_eq!(saved.settings.system_prompt, "keep me");
+        assert!(
+            saved.toml.contains("qwen4_ple_ssd_offload = true"),
+            "{}",
+            saved.toml
+        );
+        run(paths.clone(), set_offload("false")).await.unwrap();
+        let saved = store.load().unwrap();
+        // The default is not written, so older builds read the file too.
+        assert!(
+            !saved.toml.contains("qwen4_ple_ssd_offload"),
+            "{}",
+            saved.toml
+        );
+
+        let refused = run(paths.clone(), set_offload("yes")).await.unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "execution.qwen4_ple_ssd_offload is true or false, not \"yes\""
+        );
+        let unknown = run(
+            paths.clone(),
+            SettingsAction::Set(Set {
+                key: "execution.instances".into(),
+                value: "2".into(),
+                expected: Expected::default(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            unknown.to_string().starts_with(
+                "quip settings set does not change execution.instances; it changes \
+                     execution.qwen4_ple_ssd_offload."
+            ),
+            "{unknown}"
+        );
+        let linux = Settings {
+            execution: quip_runtime::ExecutionSettings::ManagedLlamaCpp(Default::default()),
+            ..Settings::default()
+        };
+        let refused = set(linux, "execution.qwen4_ple_ssd_offload", "true").unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("SSD-backed embeddings are always on"),
+            "{refused}"
+        );
+    }
 
     #[tokio::test]
     async fn editor_arguments_keep_spaced_paths_and_failed_exit_rejects_edits() {

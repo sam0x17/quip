@@ -85,6 +85,17 @@ impl App {
         }
         // The picker draws over both modals, so it also takes their keys.
         let picker = self.screen == Screen::Picker;
+        if self.probe.modal.is_some() && !picker {
+            match self.probe.key(key) {
+                super::probe::Effect::Send(command) => {
+                    self.probe.requests.push(command);
+                    self.send_probe_requests(actions);
+                }
+                super::probe::Effect::Close | super::probe::Effect::Hide => self.status.clear(),
+                super::probe::Effect::Stay => {}
+            }
+            return false;
+        }
         if self.models.modal.is_some() && !picker {
             self.model_key(key, actions);
             return false;
@@ -93,6 +104,7 @@ impl App {
             match modal.key(key) {
                 super::settings::Effect::Stay => {}
                 super::settings::Effect::Close => self.settings = None,
+                super::settings::Effect::Probe => self.rerun_probe(actions),
             }
             return false;
         }
@@ -223,6 +235,9 @@ impl App {
         let menu_was_active = self.input.menu.active();
         match key.code {
             KeyCode::Esc if self.is_working() => self.pause(actions),
+            KeyCode::Esc if self.probe.banner.is_some() && self.editor.text().is_empty() => {
+                self.probe.dismiss_banner();
+            }
             KeyCode::Esc if self.running_shell().is_some() => self.cancel_shell(actions),
             KeyCode::Esc if self.extension_running.is_some() => {
                 self.cancel_extension_command(actions);

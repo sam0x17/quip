@@ -4,13 +4,14 @@ use super::models::grouped;
 use crate::{
     editor::Editor,
     settings::{
-        Draft, InstanceReport, ModelSummary, SaveControl, SaveStatus, Session, Snapshot, Source,
+        Draft, InstanceReport, InstanceRow, MemoryChoices, ModelSummary, SaveControl, SaveStatus,
+        Session, Snapshot, Source,
     },
     transcript::safe_text,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use quip_runtime::RuntimePaths;
-use quip_types::DisplayProfile;
+use quip_types::{DisplayProfile, MemoryMode};
 use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
@@ -35,10 +36,35 @@ const MODEL_TITLE: &str = "Model for all Quip agents";
 const INSTANCE_TITLE: &str = "Separate model copies in RAM";
 const INSTANCE_CHANGE_CHOICES: [&str; 3] = ["Apply and probe", "Apply", "Cancel"];
 const IDLE_TITLE: &str = "Idle seconds before unloading (0 keeps models loaded)";
+const MEMORY_TITLE: &str = "Model memory";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Effect {
     Stay,
+    Close,
+    /// Re-run the hardware probe, as `/probe` does, and show its progress.
+    Probe,
+}
+
+/// The main page's rows. A managed engine adds the model memory and
+/// hardware probe rows after the instance count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MainRow {
+    Model,
+    Instances,
+    Memory,
+    Probe,
+    Idle,
+    Lightpanda,
+    Prompt,
+    Skills,
+    CodexSkills,
+    ClaudeSkills,
+    Directories,
+    Appearance,
+    Agents,
+    AutoUpdate,
+    Save,
     Close,
 }
 
@@ -54,6 +80,8 @@ pub(super) struct Modal {
     models: Vec<ModelSummary>,
     max_instances: Option<u32>,
     instance_report: Option<InstanceReport>,
+    memory: Option<MemoryChoices>,
+    hardware_probe: Option<String>,
     original: Draft,
     draft: Draft,
     selected: usize,
@@ -86,7 +114,12 @@ enum Mode {
     /// Confirm a count that differs from the one measured, or automatic
     /// while it runs another count than the measurement recommends.
     InstanceChange(Box<Draft>),
+    Memory,
+    /// Confirm a memory mode without a measurement at the draft's count.
+    MemoryChange(Box<Draft>),
     Unavailable(&'static str, &'static str),
+    /// A read-only explanation the host wrote.
+    Note(&'static str, String),
     Appearance,
     Agents(agents::Page),
     Edit(Box<Edit>),
@@ -140,6 +173,8 @@ impl Modal {
             models,
             max_instances,
             instance_report,
+            memory,
+            hardware_probe,
             session,
         } = source.open(paths)?;
         Ok(Self {
@@ -149,6 +184,8 @@ impl Modal {
             models,
             max_instances,
             instance_report,
+            memory,
+            hardware_probe,
             session,
             selected: 0,
             main_selection: 0,
@@ -163,8 +200,45 @@ impl Modal {
     }
 
     pub(super) fn open_appearance(&mut self) {
-        self.selected = 9;
+        self.selected = self.main_index(MainRow::Appearance);
         self.show(Mode::Appearance);
+    }
+
+    /// The main page's rows in order.
+    fn main_rows(&self) -> Vec<MainRow> {
+        let managed = self.draft.managed_omlx.is_some();
+        [
+            MainRow::Model,
+            MainRow::Instances,
+            MainRow::Memory,
+            MainRow::Probe,
+            MainRow::Idle,
+            MainRow::Lightpanda,
+            MainRow::Prompt,
+            MainRow::Skills,
+            MainRow::CodexSkills,
+            MainRow::ClaudeSkills,
+            MainRow::Directories,
+            MainRow::Appearance,
+            MainRow::Agents,
+            MainRow::AutoUpdate,
+            MainRow::Save,
+            MainRow::Close,
+        ]
+        .into_iter()
+        .filter(|row| match row {
+            MainRow::Memory => managed && self.memory.is_some(),
+            MainRow::Probe => managed && self.hardware_probe.is_some(),
+            _ => true,
+        })
+        .collect()
+    }
+
+    fn main_index(&self, row: MainRow) -> usize {
+        self.main_rows()
+            .iter()
+            .position(|candidate| *candidate == row)
+            .unwrap_or(0)
     }
 
     pub(super) fn changed_appearance(&self) -> Option<quip_types::Appearance> {
@@ -248,13 +322,17 @@ impl Modal {
             _ => 0,
         };
         let size = match self.mode {
-            Mode::Main => 14,
+            Mode::Main => self.main_rows().len(),
             Mode::Agents(page) => page.len(),
             Mode::Model => self.model_choice_count(),
             Mode::Instances => self.instance_options().len(),
-            Mode::InstanceChange(_) => INSTANCE_CHANGE_CHOICES.len(),
+            Mode::InstanceChange(_) | Mode::MemoryChange(_) => INSTANCE_CHANGE_CHOICES.len(),
+            Mode::Memory => self
+                .memory
+                .as_ref()
+                .map_or(0, |memory| memory.options.len()),
             Mode::Appearance => 3,
-            Mode::Unavailable(..) => 1,
+            Mode::Unavailable(..) | Mode::Note(..) => 1,
             Mode::Edit(_) => unreachable!(),
         };
         self.selected = self
@@ -266,14 +344,15 @@ impl Modal {
             if matches!(self.mode, Mode::Agents(agents::Page::Permissions)) && self.agent_toggle() {
                 return Effect::Stay;
             }
-            let toggle = match (&self.mode, self.selected) {
-                (Mode::Main, 3) => self.draft.lightpanda.as_mut(),
-                (Mode::Main, 5) => Some(&mut self.draft.skills_enabled),
-                (Mode::Main, 6) => Some(&mut self.draft.codex_skills),
-                (Mode::Main, 7) => Some(&mut self.draft.claude_skills),
-                (Mode::Main, 11) => Some(&mut self.draft.auto_update),
-                (Mode::Appearance, 0) => Some(&mut self.draft.appearance.hide_thinking),
-                (Mode::Appearance, 1) => Some(&mut self.draft.appearance.expand_tool_output),
+            let row = self.main_rows().get(self.selected).copied();
+            let toggle = match (&self.mode, row, self.selected) {
+                (Mode::Main, Some(MainRow::Lightpanda), _) => self.draft.lightpanda.as_mut(),
+                (Mode::Main, Some(MainRow::Skills), _) => Some(&mut self.draft.skills_enabled),
+                (Mode::Main, Some(MainRow::CodexSkills), _) => Some(&mut self.draft.codex_skills),
+                (Mode::Main, Some(MainRow::ClaudeSkills), _) => Some(&mut self.draft.claude_skills),
+                (Mode::Main, Some(MainRow::AutoUpdate), _) => Some(&mut self.draft.auto_update),
+                (Mode::Appearance, _, 0) => Some(&mut self.draft.appearance.hide_thinking),
+                (Mode::Appearance, _, 1) => Some(&mut self.draft.appearance.expand_tool_output),
                 _ => None,
             };
             if let Some(value) = toggle {
@@ -286,31 +365,36 @@ impl Modal {
         }
 
         match self.mode {
-            Mode::Main => match self.selected {
-                0 if self.model_choice_count() == 0 => self.show(Mode::Unavailable(
+            Mode::Main => match self.main_rows()[self.selected] {
+                MainRow::Model if self.model_choice_count() == 0 => self.show(Mode::Unavailable(
                     MODEL_TITLE,
                     "No inference model is available.",
                 )),
-                0 => self.show(Mode::Model),
-                1 => self.open_instance_picker(),
-                2 if self.draft.managed_omlx.is_some() => self.edit(Field::IdleTimeout),
-                2 => self.show(Mode::Unavailable(
+                MainRow::Model => self.show(Mode::Model),
+                MainRow::Instances => self.open_instance_picker(),
+                MainRow::Memory => self.open_memory_picker(),
+                MainRow::Probe => return Effect::Probe,
+                MainRow::Idle if self.draft.managed_omlx.is_some() => self.edit(Field::IdleTimeout),
+                MainRow::Idle => self.show(Mode::Unavailable(
                     IDLE_TITLE,
                     self.unmanaged_hint(
                         "Idle unloading is controlled by the external inference backend.",
                     ),
                 )),
-                3 => self.show(Mode::Unavailable(
+                MainRow::Lightpanda => self.show(Mode::Unavailable(
                     "Enable Lightpanda web search and browsing",
                     "Configure the Lightpanda executable in settings.toml.",
                 )),
-                4 => self.edit(Field::Prompt),
-                8 => self.edit(Field::Directories),
-                9 => self.open_appearance(),
-                10 => self.show(Mode::Agents(agents::Page::Permissions)),
-                12 => self.save(),
-                13 => return Effect::Close,
-                _ => unreachable!(),
+                MainRow::Prompt => self.edit(Field::Prompt),
+                MainRow::Directories => self.edit(Field::Directories),
+                MainRow::Appearance => self.open_appearance(),
+                MainRow::Agents => self.show(Mode::Agents(agents::Page::Permissions)),
+                MainRow::Save => self.save(),
+                MainRow::Close => return Effect::Close,
+                MainRow::Skills
+                | MainRow::CodexSkills
+                | MainRow::ClaudeSkills
+                | MainRow::AutoUpdate => unreachable!("toggled above"),
             },
             Mode::Model if self.draft.managed_omlx.is_some() => {
                 let mut candidate = self.draft.clone();
@@ -328,9 +412,11 @@ impl Modal {
             }
             Mode::Instances => self.select_instances(),
             Mode::InstanceChange(_) => self.confirm_instances(),
+            Mode::Memory => self.select_memory(),
+            Mode::MemoryChange(_) => self.confirm_memory(),
             Mode::Appearance => self.show(Mode::Main),
             Mode::Agents(page) => self.select_agent_option(page),
-            Mode::Unavailable(..) => self.show(Mode::Main),
+            Mode::Unavailable(..) | Mode::Note(..) => self.show(Mode::Main),
             Mode::Edit(_) => unreachable!(),
         }
         Effect::Stay
@@ -362,6 +448,7 @@ impl Modal {
                 Mode::Agents(agents::Page::Permissions)
             }
             Mode::InstanceChange(_) => Mode::Instances,
+            Mode::MemoryChange(_) => Mode::Memory,
             _ => Mode::Main,
         };
         self.show(parent);
@@ -383,6 +470,7 @@ impl Modal {
                 .position(|model| Some(model.id) == self.model_alias())
                 .unwrap_or(0),
             Mode::Instances => self.saved_instance_choice(),
+            Mode::Memory => self.saved_memory_choice(),
             _ => 0,
         };
         self.mode = mode;
@@ -415,13 +503,17 @@ impl Modal {
     /// RAM limit allows.
     fn instance_options(&self) -> Vec<String> {
         match &self.instance_report {
-            Some(report) => std::iter::once(automatic_label(report))
-                .chain(
-                    report
-                        .rows
-                        .iter()
-                        .map(|row| format!("{}: {}", row.count, row.detail)),
-                )
+            Some(report) if !self.instance_rows().is_empty() => {
+                std::iter::once(automatic_label(report))
+                    .chain(
+                        self.instance_rows()
+                            .iter()
+                            .map(|row| format!("{}: {}", row.count, row.detail)),
+                    )
+                    .collect()
+            }
+            Some(_) => (1..=self.max_instances.unwrap_or_default())
+                .map(|count| count.to_string())
                 .collect(),
             None => (1..=self.max_instances.unwrap_or_default())
                 .map(|count| count.to_string())
@@ -435,9 +527,11 @@ impl Modal {
             return 0;
         };
         match &self.instance_report {
+            Some(_) if self.instance_rows().is_empty() => (managed.instances.get() as usize - 1)
+                .min(self.max_instances.unwrap_or(1).saturating_sub(1) as usize),
             Some(_) if managed.automatic => 0,
-            Some(report) => report
-                .rows
+            Some(_) => self
+                .instance_rows()
                 .iter()
                 .position(|row| row.count == managed.instances.get())
                 .map_or(0, |index| index + 1),
@@ -446,10 +540,29 @@ impl Modal {
         }
     }
 
+    /// The instance editor's rows for the draft's memory mode: the same
+    /// resolved configuration the Model memory row shows.
+    fn instance_rows(&self) -> Vec<&InstanceRow> {
+        let memory = self
+            .draft
+            .managed_omlx
+            .map_or(MemoryMode::Resident, |managed| managed.memory);
+        self.instance_report
+            .as_ref()
+            .map_or_else(Vec::new, |report| {
+                report
+                    .rows
+                    .iter()
+                    .filter(|row| row.memory == memory)
+                    .collect()
+            })
+    }
+
     fn select_instances(&mut self) {
         let mut candidate = self.draft.clone();
         let managed = candidate.managed_omlx.as_mut().unwrap();
-        let Some(report) = &self.instance_report else {
+        let rows: Vec<InstanceRow> = self.instance_rows().into_iter().cloned().collect();
+        let Some(report) = self.instance_report.as_ref().filter(|_| !rows.is_empty()) else {
             // An unchanged count keeps an automatic count automatic.
             let count = NonZeroU32::new(self.selected as u32 + 1).unwrap();
             if count != managed.instances {
@@ -474,12 +587,19 @@ impl Modal {
             }
             return;
         }
-        let row = &report.rows[self.selected - 1];
+        let row = &rows[self.selected - 1];
         if !row.available {
             self.error = Some(format!("{} instances: {}.", row.count, row.detail));
             return;
         }
-        let measured = report.measured;
+        let measured = if row.memory == report.memory {
+            report.measured
+        } else {
+            self.memory_measured_counts(row.memory)
+                .first()
+                .copied()
+                .unwrap_or_default()
+        };
         let count = NonZeroU32::new(row.count).unwrap_or(NonZeroU32::MIN);
         let changed = managed.automatic || managed.instances != count;
         managed.automatic = false;
@@ -506,6 +626,119 @@ impl Modal {
                 self.start_save(choice == 0);
             }
             _ => self.show(Mode::Instances),
+        }
+    }
+
+    fn open_memory_picker(&mut self) {
+        let Some(memory) = &self.memory else {
+            return;
+        };
+        match &memory.fixed {
+            Some(reason) => {
+                let reason = reason.clone();
+                self.show(Mode::Note(MEMORY_TITLE, reason));
+            }
+            None => self.show(Mode::Memory),
+        }
+    }
+
+    /// `Resident: 58.4 GiB, 589,824 tokens measured` and `SSD-backed: …`.
+    fn memory_options(&self) -> Vec<String> {
+        let Some(memory) = &self.memory else {
+            return Vec::new();
+        };
+        let saved = self.original.managed_omlx.map(|managed| managed.memory);
+        memory
+            .options
+            .iter()
+            .map(|option| {
+                let name = match option.mode {
+                    MemoryMode::SsdPle => "SSD-backed",
+                    mode => mode.label(),
+                };
+                let suffix = if saved == Some(option.mode) {
+                    " (saved)"
+                } else {
+                    ""
+                };
+                format!("{name}{suffix}: {}", option.detail)
+            })
+            .collect()
+    }
+
+    fn saved_memory_choice(&self) -> usize {
+        let mode = self.draft.managed_omlx.map(|managed| managed.memory);
+        self.memory
+            .as_ref()
+            .and_then(|memory| {
+                memory
+                    .options
+                    .iter()
+                    .position(|option| Some(option.mode) == mode)
+            })
+            .unwrap_or(0)
+    }
+
+    fn memory_measured_counts(&self, mode: MemoryMode) -> Vec<u32> {
+        self.memory
+            .as_ref()
+            .and_then(|memory| memory.options.iter().find(|option| option.mode == mode))
+            .map_or_else(Vec::new, |option| option.measured_counts.clone())
+    }
+
+    /// A mode measured at the draft's count applies with the save, its
+    /// measured ceiling switched in without a probe; any other mode asks
+    /// to apply and probe, or apply at the fallback.
+    fn select_memory(&mut self) {
+        let Some(option) = self
+            .memory
+            .as_ref()
+            .and_then(|memory| memory.options.get(self.selected))
+            .cloned()
+        else {
+            return;
+        };
+        let mut candidate = self.draft.clone();
+        let Some(managed) = candidate.managed_omlx.as_mut() else {
+            return;
+        };
+        if managed.memory == option.mode {
+            self.back();
+            return;
+        }
+        managed.memory = option.mode;
+        let measured = if managed.automatic {
+            !option.measured_counts.is_empty()
+        } else {
+            option.measured_counts.contains(&managed.instances.get())
+        };
+        if measured {
+            if managed.automatic
+                && let Some(count) = option.measured_counts.first().copied()
+            {
+                managed.instances = NonZeroU32::new(count).unwrap_or(NonZeroU32::MIN);
+            }
+            self.accept_edit(candidate);
+        } else if let Err(error) = self.session.validate(&candidate) {
+            self.error = Some(error);
+        } else {
+            self.show(Mode::MemoryChange(Box::new(candidate)));
+        }
+    }
+
+    /// Apply and probe, apply, or go back to the modes.
+    fn confirm_memory(&mut self) {
+        let Mode::MemoryChange(candidate) = &self.mode else {
+            return;
+        };
+        let candidate = (**candidate).clone();
+        match self.selected {
+            choice @ (0 | 1) => {
+                self.draft = candidate;
+                self.show(Mode::Main);
+                self.start_save(choice == 0);
+            }
+            _ => self.show(Mode::Memory),
         }
     }
 
@@ -696,38 +929,53 @@ impl Modal {
                 (value.into(), value.into())
             }
         };
-        vec![
-            model_label,
-            format!("Separate model instances: {instances}"),
-            format!("Unload after idle: {idle}"),
-            self.draft.lightpanda.map_or_else(
-                || "Lightpanda: not configured".into(),
-                |enabled| checkbox("Lightpanda browsing", enabled),
-            ),
-            format!("System prompt additions: {prompt}"),
-            checkbox("Skill discovery", self.draft.skills_enabled),
-            checkbox("Codex skills", self.draft.codex_skills),
-            checkbox("Claude skills", self.draft.claude_skills),
-            format!(
-                "Additional skill directories: {}",
-                self.draft.additional_skill_dirs.len()
-            ),
-            "Appearance".into(),
-            agents::Page::Permissions.title().into(),
-            checkbox("Automatic Quip updates", self.draft.auto_update),
-            if dirty {
-                "Save and apply changes"
-            } else {
-                "Apply saved settings / reload resources"
+        let memory = match (&self.memory, self.draft.managed_omlx) {
+            (Some(MemoryChoices { fixed: Some(_), .. }), _) => {
+                "SSD-backed embeddings (always on with llama.cpp)".to_owned()
             }
-            .into(),
-            if dirty {
-                "Discard changes and close"
-            } else {
-                "Close"
-            }
-            .into(),
-        ]
+            (_, Some(managed)) => managed.memory.label().to_owned(),
+            _ => String::new(),
+        };
+        self.main_rows()
+            .into_iter()
+            .map(|row| match row {
+                MainRow::Model => model_label.clone(),
+                MainRow::Instances => format!("Separate model instances: {instances}"),
+                MainRow::Memory => format!("Model memory: {memory}"),
+                MainRow::Probe => format!(
+                    "Hardware probe: {} · Re-run",
+                    self.hardware_probe.as_deref().unwrap_or("not measured")
+                ),
+                MainRow::Idle => format!("Unload after idle: {idle}"),
+                MainRow::Lightpanda => self.draft.lightpanda.map_or_else(
+                    || "Lightpanda: not configured".into(),
+                    |enabled| checkbox("Lightpanda browsing", enabled),
+                ),
+                MainRow::Prompt => format!("System prompt additions: {prompt}"),
+                MainRow::Skills => checkbox("Skill discovery", self.draft.skills_enabled),
+                MainRow::CodexSkills => checkbox("Codex skills", self.draft.codex_skills),
+                MainRow::ClaudeSkills => checkbox("Claude skills", self.draft.claude_skills),
+                MainRow::Directories => format!(
+                    "Additional skill directories: {}",
+                    self.draft.additional_skill_dirs.len()
+                ),
+                MainRow::Appearance => "Appearance".into(),
+                MainRow::Agents => agents::Page::Permissions.title().into(),
+                MainRow::AutoUpdate => checkbox("Automatic Quip updates", self.draft.auto_update),
+                MainRow::Save => if dirty {
+                    "Save and apply changes"
+                } else {
+                    "Apply saved settings / reload resources"
+                }
+                .into(),
+                MainRow::Close => if dirty {
+                    "Discard changes and close"
+                } else {
+                    "Close"
+                }
+                .into(),
+            })
+            .collect()
     }
 
     pub(super) fn rows(
@@ -781,6 +1029,8 @@ impl Modal {
                 | Mode::Model
                 | Mode::Instances
                 | Mode::InstanceChange(_)
+                | Mode::Memory
+                | Mode::MemoryChange(_)
                 | Mode::Appearance
                 | Mode::Agents(_) => {
                     let options = match &self.mode {
@@ -868,6 +1118,48 @@ impl Modal {
                                 .map(|choice| (*choice).to_owned())
                                 .collect()
                         }
+                        Mode::Memory => {
+                            push_text(
+                                &mut rows,
+                                MEMORY_TITLE,
+                                " ",
+                                width,
+                                accent.add_modifier(Modifier::BOLD),
+                            );
+                            self.memory_options()
+                        }
+                        Mode::MemoryChange(candidate) => {
+                            push_text(
+                                &mut rows,
+                                MEMORY_TITLE,
+                                " ",
+                                width,
+                                accent.add_modifier(Modifier::BOLD),
+                            );
+                            if let Some(memory) = &self.memory {
+                                rows.push(Line::raw(""));
+                                let mode = candidate
+                                    .managed_omlx
+                                    .map_or(MemoryMode::Resident, |managed| managed.memory);
+                                push_text(
+                                    &mut rows,
+                                    &format!(
+                                        "{} has no measurement at this instance count. Quip \
+                                         uses {} until it is measured ({}).",
+                                        mode.label(),
+                                        grouped(memory.fallback_tokens),
+                                        memory.probe_duration
+                                    ),
+                                    " ",
+                                    width,
+                                    muted,
+                                );
+                            }
+                            INSTANCE_CHANGE_CHOICES
+                                .iter()
+                                .map(|choice| (*choice).to_owned())
+                                .collect()
+                        }
                         Mode::Agents(page) => {
                             push_text(
                                 &mut rows,
@@ -936,6 +1228,13 @@ impl Modal {
                     rows.push(footer);
                 }
                 Mode::Unavailable(title, explanation) => {
+                    push_text(&mut rows, title, " ", width, accent);
+                    rows.push(Line::raw(""));
+                    push_text(&mut rows, explanation, " ", width, muted);
+                    rows.push(Line::raw(""));
+                    rows.push(hint(&[("escape/ctrl+c", "cancel")], muted));
+                }
+                Mode::Note(title, explanation) => {
                     push_text(&mut rows, title, " ", width, accent);
                     rows.push(Line::raw(""));
                     push_text(&mut rows, explanation, " ", width, muted);
@@ -1039,7 +1338,7 @@ pub(super) fn input_hint(muted: Style) -> Line<'static> {
     hint(INPUT_HINT, muted)
 }
 
-fn hint(entries: &[(&'static str, &'static str)], muted: Style) -> Line<'static> {
+pub(super) fn hint(entries: &[(&'static str, &'static str)], muted: Style) -> Line<'static> {
     let mut spans = vec![Span::raw(" ")];
     for (index, &(key, action)) in entries.iter().enumerate() {
         if index > 0 {
@@ -1051,7 +1350,13 @@ fn hint(entries: &[(&'static str, &'static str)], muted: Style) -> Line<'static>
     Line::from(spans)
 }
 
-fn push_text(rows: &mut Vec<Line<'static>>, text: &str, prefix: &str, width: u16, style: Style) {
+pub(super) fn push_text(
+    rows: &mut Vec<Line<'static>>,
+    text: &str,
+    prefix: &str,
+    width: u16,
+    style: Style,
+) {
     let body_width = usize::from(width).saturating_sub(prefix.width() + 1).max(1);
     let text = safe_text(text);
     for line in text.lines() {
@@ -1071,15 +1376,15 @@ fn push_text(rows: &mut Vec<Line<'static>>, text: &str, prefix: &str, width: u16
     }
 }
 
-const CHECKED: &str = "[✔]";
-const UNCHECKED: &str = "[ ]";
+pub(super) const CHECKED: &str = "[✔]";
+pub(super) const UNCHECKED: &str = "[ ]";
 
-fn checkbox(label: &str, checked: bool) -> String {
+pub(super) fn checkbox(label: &str, checked: bool) -> String {
     let marker = if checked { CHECKED } else { UNCHECKED };
     format!("{marker}  {label}")
 }
 
-fn push_choices(
+pub(super) fn push_choices(
     rows: &mut Vec<Line<'static>>,
     options: &[String],
     selected: usize,
@@ -1184,6 +1489,14 @@ pub(super) fn test_modal() -> Modal {
     tests::fixture(false).1
 }
 
+/// A managed oMLX modal with its hardware probe row focused.
+#[cfg(test)]
+pub(super) fn probe_row_modal() -> Modal {
+    let (_, mut modal) = tests::memory_modal(&[2], &[2]);
+    modal.selected = modal.main_index(MainRow::Probe);
+    modal
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1194,6 +1507,8 @@ mod tests {
         initial: Draft,
         max_instances: Option<u32>,
         instance_report: Option<InstanceReport>,
+        memory: Option<MemoryChoices>,
+        hardware_probe: Option<String>,
         session: Arc<HostSession>,
     }
 
@@ -1220,6 +1535,8 @@ mod tests {
                 ],
                 max_instances: self.max_instances,
                 instance_report: self.instance_report.clone(),
+                memory: self.memory.clone(),
+                hardware_probe: self.hardware_probe.clone(),
                 session: self.session.clone(),
             })
         }
@@ -1274,6 +1591,8 @@ mod tests {
             },
             max_instances: None,
             instance_report: None,
+            memory: None,
+            hardware_probe: None,
             session: Arc::new(HostSession {
                 saved: Mutex::new(Vec::new()),
                 probed: Mutex::new(Vec::new()),
@@ -1338,6 +1657,7 @@ mod tests {
             instances: NonZeroU32::MIN,
             automatic: true,
             idle_timeout_seconds: 900,
+            memory: MemoryMode::Resident,
         });
         host.max_instances = Some(3);
         let paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
@@ -1590,12 +1910,14 @@ mod tests {
             instances: NonZeroU32::new(2).unwrap(),
             automatic: true,
             idle_timeout_seconds: 900,
+            memory: MemoryMode::Resident,
         });
         host.max_instances = Some(3);
         let row = |count, detail: &str, available| InstanceRow {
             count,
             detail: detail.into(),
             available,
+            memory: MemoryMode::Resident,
         };
         host.instance_report = Some(InstanceReport {
             recommended: 2,
@@ -1611,6 +1933,7 @@ mod tests {
             ],
             fallback_tokens: 262_144,
             probe_duration: "about 10 minutes".into(),
+            memory: MemoryMode::Resident,
         });
         let paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
         let modal = Modal::open(&host, &paths, None).unwrap();
@@ -1750,6 +2073,7 @@ mod tests {
             instances: NonZeroU32::MIN,
             automatic: true,
             idle_timeout_seconds: 900,
+            memory: MemoryMode::Resident,
         });
         let modal = Modal::open(&host, &paths, None).unwrap();
         assert_eq!(
@@ -1762,6 +2086,7 @@ mod tests {
             instances: NonZeroU32::MIN,
             automatic: false,
             idle_timeout_seconds: 900,
+            memory: MemoryMode::Resident,
         });
         for choice in INSTANCE_CHANGE_CHOICES {
             host.session.saved.lock().unwrap().clear();
@@ -1888,5 +2213,193 @@ mod tests {
             assert_eq!(saved.len(), 1);
             assert!(saved[0].as_ref() == Some(&modal.draft));
         }
+    }
+
+    /// A managed oMLX host whose Model memory row annotates both modes;
+    /// each mode is measured at the counts given.
+    pub(super) fn memory_modal(resident: &[u32], ssd: &[u32]) -> (Host, Modal) {
+        let (mut host, _) = measured_modal();
+        host.initial.managed_omlx.as_mut().unwrap().automatic = false;
+        host.memory = Some(MemoryChoices {
+            fixed: None,
+            options: vec![
+                crate::settings::MemoryOption {
+                    mode: MemoryMode::Resident,
+                    detail: "58.4 GiB, 589,824 tokens measured".into(),
+                    measured_counts: resident.to_vec(),
+                },
+                crate::settings::MemoryOption {
+                    mode: MemoryMode::SsdPle,
+                    detail: "36.9 GiB, 1,048,576 measured, ~10% slower".into(),
+                    measured_counts: ssd.to_vec(),
+                },
+            ],
+            fallback_tokens: 262_144,
+            probe_duration: "about 10 minutes".into(),
+        });
+        host.hardware_probe = Some("measured 2026-12-09, 589,824 tokens".into());
+        let paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
+        let modal = Modal::open(&host, &paths, None).unwrap();
+        (host, modal)
+    }
+
+    /// The Model memory row lists both modes with what the report says of
+    /// each, in the select list every settings page uses; a mode measured
+    /// at the saved count applies with the save, its ceiling switched in by
+    /// the host without a probe.
+    #[tokio::test]
+    async fn the_model_memory_row_annotates_each_mode_and_applies_a_measured_one() {
+        let (host, mut modal) = memory_modal(&[2], &[2]);
+        let main = modal.main_options();
+        assert_eq!(
+            main[1],
+            "Separate model instances: 2 (saved; recommended 2)"
+        );
+        assert_eq!(main[2], "Model memory: Resident");
+        assert_eq!(
+            main[3],
+            "Hardware probe: measured 2026-12-09, 589,824 tokens · Re-run"
+        );
+        assert_eq!(main[4], "Unload after idle: 900 seconds");
+        select(&mut modal, 2);
+        assert!(matches!(modal.mode, Mode::Memory));
+        let rows = text(&mut modal);
+        let rows: Vec<&str> = rows.iter().map(|row| row.trim_end()).collect();
+        assert!(rows.contains(&" Model memory"), "{rows:?}");
+        assert!(
+            rows.contains(&" ▸ Resident (saved)   58.4 GiB, 589,824 tokens measured"),
+            "{rows:?}"
+        );
+        assert!(
+            rows.contains(&"   SSD-backed         36.9 GiB, 1,048,576 measured, ~10% slower"),
+            "{rows:?}"
+        );
+        assert!(
+            rows.contains(&" ↑↓ navigate  enter select  escape/ctrl+c cancel"),
+            "{rows:?}"
+        );
+        select(&mut modal, 1);
+        assert!(matches!(modal.mode, Mode::Main));
+        assert_eq!(
+            modal.main_options()[2],
+            "Model memory: SSD-backed embeddings"
+        );
+        assert_eq!(modal.draft.managed_omlx.unwrap().memory, MemoryMode::SsdPle);
+        // The instance editor is a view over the same configuration.
+        assert_eq!(modal.draft.managed_omlx.unwrap().instances.get(), 2);
+        modal.save();
+        let outcome = loop {
+            if let Some(outcome) = modal.take_outcome() {
+                break outcome;
+            }
+            tokio::task::yield_now().await;
+        };
+        assert!(outcome.close);
+        let saved = host.session.saved.lock().unwrap();
+        assert_eq!(
+            saved[0].as_ref().unwrap().managed_omlx.unwrap().memory,
+            MemoryMode::SsdPle
+        );
+        assert!(host.session.probed.lock().unwrap().is_empty());
+    }
+
+    /// A mode with no measurement at the saved count asks, as the instance
+    /// editor does, to apply and probe, apply at the stated fallback, or
+    /// cancel.
+    #[tokio::test]
+    async fn an_unmeasured_memory_mode_asks_to_apply_and_probe() {
+        for choice in INSTANCE_CHANGE_CHOICES {
+            let (host, mut modal) = memory_modal(&[2], &[]);
+            select(&mut modal, 2);
+            select(&mut modal, 1);
+            assert!(matches!(modal.mode, Mode::MemoryChange(_)));
+            assert!(modal.draft == host.initial);
+            let shown = text(&mut modal).join("\n");
+            assert!(
+                shown.contains(
+                    "SSD-backed embeddings has no measurement at this instance count. Quip uses \
+                     262,144 until it is measured (about 10 minutes)."
+                ),
+                "{shown}"
+            );
+            for option in INSTANCE_CHANGE_CHOICES {
+                assert!(shown.contains(option), "{shown}");
+            }
+            let index = INSTANCE_CHANGE_CHOICES
+                .iter()
+                .position(|option| *option == choice)
+                .unwrap();
+            select(&mut modal, index);
+            if choice == "Cancel" {
+                assert!(matches!(modal.mode, Mode::Memory));
+                assert!(modal.draft == host.initial);
+                continue;
+            }
+            let outcome = loop {
+                if let Some(outcome) = modal.take_outcome() {
+                    break outcome;
+                }
+                tokio::task::yield_now().await;
+            };
+            assert!(outcome.close);
+            let (probed, saved) = (
+                host.session.probed.lock().unwrap(),
+                host.session.saved.lock().unwrap(),
+            );
+            let sent = if choice == "Apply and probe" {
+                assert!(saved.is_empty());
+                &probed[0]
+            } else {
+                assert!(probed.is_empty());
+                &saved[0]
+            };
+            assert_eq!(
+                sent.as_ref().unwrap().managed_omlx.unwrap().memory,
+                MemoryMode::SsdPle
+            );
+        }
+    }
+
+    /// Managed llama.cpp always maps the embeddings from the GGUF file: the
+    /// row is read-only and says why.
+    #[test]
+    fn the_linux_memory_row_is_read_only() {
+        let (mut host, _) = memory_modal(&[], &[]);
+        host.initial.managed_omlx.as_mut().unwrap().memory = MemoryMode::SsdPle;
+        host.memory = Some(MemoryChoices {
+            fixed: Some(
+                "SSD-backed embeddings (always on with llama.cpp): llama.cpp maps the \
+                 embeddings from the GGUF file."
+                    .into(),
+            ),
+            options: Vec::new(),
+            fallback_tokens: 0,
+            probe_duration: "about 2 minutes".into(),
+        });
+        let paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
+        let mut modal = Modal::open(&host, &paths, None).unwrap();
+        assert_eq!(
+            modal.main_options()[2],
+            "Model memory: SSD-backed embeddings (always on with llama.cpp)"
+        );
+        select(&mut modal, 2);
+        assert!(matches!(modal.mode, Mode::Note(..)));
+        let shown = text(&mut modal).join("\n");
+        assert!(
+            shown.contains("llama.cpp maps the embeddings from the GGUF file."),
+            "{shown}"
+        );
+        assert_eq!(modal.key(key(KeyCode::Enter)), Effect::Stay);
+        assert!(matches!(modal.mode, Mode::Main));
+        assert!(modal.draft == host.initial);
+    }
+
+    /// The hardware probe row asks the app to re-run the probe, as `/probe`
+    /// does; it changes no setting.
+    #[test]
+    fn the_hardware_probe_row_reruns_the_probe() {
+        let mut modal = super::probe_row_modal();
+        assert_eq!(modal.key(key(KeyCode::Enter)), Effect::Probe);
+        assert!(modal.draft == modal.original);
     }
 }

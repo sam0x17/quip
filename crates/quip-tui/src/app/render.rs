@@ -231,6 +231,36 @@ impl App {
                 cursor: None,
             };
         }
+        let open_chat = self.session.as_ref().map(|session| {
+            let used = self
+                .usage
+                .as_ref()
+                .map_or(0, |usage| prompt_tokens(usage) + usage.output);
+            (session.name.clone(), used)
+        });
+        if let Some(body) = self.probe.rows(
+            width,
+            height.saturating_sub(5),
+            self.spinner(),
+            open_chat
+                .as_ref()
+                .map(|(name, used)| (name.as_str(), *used)),
+        ) {
+            let border = role("border");
+            let mut dock = vec![Line::raw(""), rule(width, border)];
+            dock.extend(
+                body.into_iter()
+                    .map(|line| clip_line(line, usize::from(width))),
+            );
+            dock.push(rule(width, border));
+            dock.extend(self.footer(width));
+            return Surface {
+                document,
+                prompts,
+                dock,
+                cursor: None,
+            };
+        }
         if let Some((body, cursor)) = self.model_rows(width, height) {
             let border = role("border");
             let mut dock = vec![Line::raw(""), rule(width, border)];
@@ -306,6 +336,10 @@ impl App {
                 super::tree::summary::progress_row(self.spinner(), message),
                 usize::from(width),
             ));
+            dock.push(Line::raw(""));
+        }
+        if let Some(banner) = &self.probe.banner {
+            dock.extend(super::probe::banner_rows(banner, width));
             dock.push(Line::raw(""));
         }
         dock.push(rule(width, self.border_style()));
@@ -398,6 +432,7 @@ impl App {
         self.screen == Screen::Chat
             && self.settings.is_none()
             && self.models.modal.is_none()
+            && self.probe.modal.is_none()
             && self.tree.is_none()
             && self.rename_dialog.is_none()
             && self.import_prompt.is_none()
@@ -462,6 +497,9 @@ impl App {
             && self.is_working()
         {
             cwd.push_str(&format!(" • waiting for GPU: {wait}"));
+        }
+        if let Some(probe) = self.probe.footer() {
+            cwd.push_str(&format!(" • {probe}"));
         }
 
         let mut parts = Vec::new();
