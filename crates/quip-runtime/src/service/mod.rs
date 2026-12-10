@@ -9,6 +9,7 @@ mod linger;
 mod manager;
 mod ownership;
 mod qwen_pi;
+mod registration;
 mod runner;
 mod setup;
 #[cfg(test)]
@@ -28,10 +29,9 @@ use crate::RuntimePaths;
 pub(crate) use format::fixture as registration_fixture;
 pub(crate) use manager::remove_stale_registration;
 use ownership::{Layout, Manifest, Registration, RegistrationFile};
-pub(crate) use ownership::{
-    manifest_binding, registered_service, registration_name, service_id, unit_directory,
-};
+pub(crate) use ownership::{manifest_binding, registration_name, service_id, unit_directory};
 use quip_types::*;
+pub(crate) use registration::registered_service;
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},

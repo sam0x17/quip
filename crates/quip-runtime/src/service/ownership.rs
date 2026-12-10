@@ -13,7 +13,6 @@ use std::{
 };
 
 const MAX_MANIFEST_BYTES: usize = 512 * 1024;
-const MAX_REGISTRATION_BYTES: usize = 128 * 1024;
 pub(super) const CHAT_IMPORT_RECORD: &str = "chat-import.json";
 const MAX_EXECUTABLE_BYTES: u64 = 512 * 1024 * 1024;
 const LOCK_MARKER: &[u8] = b"strapon service operation lock v1\n";
@@ -200,41 +199,6 @@ pub(crate) fn manifest_binding(config: &Path) -> ServiceResult<Option<(PathBuf, 
     };
     let recorded: Recorded = serde_json::from_slice(&bytes)?;
     Ok(Some((recorded.identity.state, recorded.identity.config)))
-}
-
-/// A user service registration file read as Quip renders one.
-pub(crate) struct RegisteredService {
-    pub label: String,
-    pub program: PathBuf,
-    pub contents: Vec<u8>,
-}
-
-/// Read the registration at `file` as Quip renders one for `platform`, or
-/// `None` when there is none. Anything that is not a private regular file of
-/// this user, or not in the form Quip writes, is an error.
-pub(crate) fn registered_service(
-    platform: ServicePlatform,
-    file: &Path,
-) -> ServiceResult<Option<RegisteredService>> {
-    let contents = match read_private(file, MAX_REGISTRATION_BYTES) {
-        Ok(contents) => contents,
-        Err(ServiceError::Io(error)) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    let text = std::str::from_utf8(&contents).ok();
-    let (label, program) = text
-        .and_then(|text| match platform {
-            ServicePlatform::Launchd => format::launchd_identity(text),
-            ServicePlatform::Systemd => format::systemd_identity(text),
-        })
-        .ok_or_else(|| {
-            ServiceError::Ownership("the registration is not in the form Quip writes".into())
-        })?;
-    Ok(Some(RegisteredService {
-        label,
-        program: program.into(),
-        contents,
-    }))
 }
 
 fn canonical_future(path: &Path) -> ServiceResult<PathBuf> {
@@ -507,7 +471,7 @@ pub(super) fn registration_file(
     current: &Registration,
     previous: Option<&Registration>,
 ) -> ServiceResult<RegistrationFile> {
-    let actual = match read_private(&layout.identity.registration, MAX_REGISTRATION_BYTES) {
+    let actual = match read_private(&layout.identity.registration, 128 * 1024) {
         Ok(actual) => actual,
         Err(ServiceError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
             return Ok(RegistrationFile::Missing);
@@ -867,7 +831,7 @@ fn open_private(path: &Path) -> ServiceResult<File> {
     Ok(file)
 }
 
-fn read_private(path: &Path, limit: usize) -> ServiceResult<Vec<u8>> {
+pub(super) fn read_private(path: &Path, limit: usize) -> ServiceResult<Vec<u8>> {
     let file = open_private(path)?;
     if file.metadata()?.len() > limit as u64 {
         return Err(ServiceError::Ownership(
