@@ -354,9 +354,11 @@ impl ProbeAlternative {
     }
 }
 
-/// The candidate ID of a run's validated alternative in the other memory
-/// mode: `<run>-ssd-ple` for PLE SSD offload, `<run>-resident` otherwise.
-/// A run ID leaves room for either suffix.
+/// The candidate ID of a run's validated profile in one memory mode:
+/// `<run>-ssd-ple` for PLE SSD offload, `<run>-resident` otherwise. A run
+/// that validated both modes keeps both, so a settings change in either
+/// direction applies the measurement without probing again. A run ID
+/// leaves room for either suffix.
 pub fn alternative_candidate_id(run_id: &str, ple_ssd_offload: bool) -> String {
     let suffix = if ple_ssd_offload {
         "ssd-ple"

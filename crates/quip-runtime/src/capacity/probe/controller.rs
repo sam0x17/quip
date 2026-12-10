@@ -404,14 +404,19 @@ impl<H: ProbeHost> ProbeController<H> {
                 .await;
         }
         // A validated alternative, such as PLE SSD offload, stays a
-        // candidate a settings change applies without measuring again. One
-        // that cannot be written is only measured again.
-        for alternative in &decision.alternatives {
-            let id = alternative_candidate_id(&request.run_id, alternative.profile.ple_ssd_offload);
-            let _ = write_candidate(
-                &self.state_dir,
-                &CapacityCandidate::new(id, alternative.clone(), crate::now_ms()),
-            );
+        // candidate a settings change applies without measuring again, and
+        // so does the run's own profile: there is one receipt per backend
+        // and model, so applying the alternative replaces it, and switching
+        // back applies this one. One that cannot be written is only
+        // measured again.
+        if !decision.alternatives.is_empty() {
+            for receipt in decision.alternatives.iter().chain([&decision.receipt]) {
+                let id = alternative_candidate_id(&request.run_id, receipt.profile.ple_ssd_offload);
+                let _ = write_candidate(
+                    &self.state_dir,
+                    &CapacityCandidate::new(id, receipt.clone(), crate::now_ms()),
+                );
+            }
         }
         let receipt = decision.receipt;
         run.candidate = Some(receipt.clone());

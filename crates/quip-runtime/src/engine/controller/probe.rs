@@ -439,7 +439,12 @@ impl EngineController {
                 #[cfg(test)]
                 let measurement = match self.probe_script.clone() {
                     Some(script) => Ok(engines::DaemonMeasurement::Scripted(
-                        script::ScriptedMeasurement::new(plan, paths, script),
+                        script::ScriptedMeasurement::new(
+                            plan,
+                            paths,
+                            script,
+                            request.include_offload,
+                        ),
                     )),
                     None => {
                         engines::DaemonMeasurement::new(plan, paths, &run_id, &target, &request)

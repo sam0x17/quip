@@ -1249,6 +1249,14 @@ async fn a_mac_offload_alternative_is_validated_only_when_asked() {
     offloaded.profile.ple_ssd_offload = true;
     assert!(candidate.is_applicable(&offloaded, crate::now_ms()));
     assert!(!candidate.is_applicable(&target, crate::now_ms()));
+    // The run's own resident profile is kept too, so a switch back from
+    // offload, whose receipt replaces this one, applies it again.
+    let resident = crate::capacity::read_candidate(&state, "mac-offload-resident")
+        .unwrap()
+        .expect("resident candidate");
+    assert_eq!(resident.receipt, applied_receipt(&state, &target, 1));
+    assert!(resident.is_applicable(&target, crate::now_ms()));
+    assert!(!resident.is_applicable(&offloaded, crate::now_ms()));
 }
 
 /// A pinned PLE SSD offload is the profile the probe measures: every

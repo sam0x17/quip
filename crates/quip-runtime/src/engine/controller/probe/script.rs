@@ -10,7 +10,7 @@ use super::{
 use crate::{
     RuntimePaths,
     capacity::{
-        ProbeConditions, ProbeStep, ProbeStepKind, ProbeStepOutcome,
+        ProbeAlternative, ProbeConditions, ProbeStep, ProbeStepKind, ProbeStepOutcome,
         probe::{MeasureContext, Measured, Measurement, ProbeResult, StepProgress},
     },
 };
@@ -30,6 +30,9 @@ pub(crate) struct ScriptedResult {
 /// A test's control of the daemon's probe measurements.
 pub(crate) struct ScriptedProbe {
     result: Mutex<Option<ScriptedResult>>,
+    /// The ceiling a run that includes PLE SSD offload validates for it at
+    /// the run's count, as a Mac probe with `--include-offload` does.
+    offload: Mutex<Option<u64>>,
     release: watch::Sender<bool>,
     engine: watch::Sender<Option<u32>>,
     /// Hold production's relaunch while set, so a test can stop the daemon
@@ -53,6 +56,7 @@ impl ScriptedProbe {
     pub fn new(result: Option<ScriptedResult>) -> Arc<Self> {
         Arc::new(Self {
             result: Mutex::new(result),
+            offload: Mutex::new(None),
             release: watch::channel(false).0,
             engine: watch::channel(None).0,
             hold_launch: watch::channel(false).0,
@@ -63,6 +67,12 @@ impl ScriptedProbe {
 
     pub fn set_result(&self, result: Option<ScriptedResult>) {
         *self.result.lock().unwrap() = result;
+    }
+
+    /// Validate PLE SSD offload at `tokens` beside the result in runs that
+    /// include it.
+    pub fn validate_offload(&self, tokens: u64) {
+        *self.offload.lock().unwrap() = Some(tokens);
     }
 
     /// Let measurements finish, now and from now on.
@@ -121,14 +131,21 @@ pub(in crate::engine) struct ScriptedMeasurement {
     plan: Arc<EnginePlan>,
     paths: RuntimePaths,
     script: Arc<ProbeScript>,
+    include_offload: bool,
 }
 
 impl ScriptedMeasurement {
-    pub fn new(plan: Arc<EnginePlan>, paths: &RuntimePaths, script: Arc<ProbeScript>) -> Self {
+    pub fn new(
+        plan: Arc<EnginePlan>,
+        paths: &RuntimePaths,
+        script: Arc<ProbeScript>,
+        include_offload: bool,
+    ) -> Self {
         Self {
             plan,
             paths: paths.clone(),
             script,
+            include_offload,
         }
     }
 }
@@ -206,14 +223,32 @@ impl Measurement for ScriptedMeasurement {
             return Measured::Cancelled;
         }
         let result = *self.script.result.lock().unwrap();
+        let offload = self
+            .include_offload
+            .then(|| *self.script.offload.lock().unwrap())
+            .flatten();
         match result {
-            Some(result) => Measured::Result(Box::new(probe_result(result))),
+            Some(result) => Measured::Result(Box::new(probe_result(result, offload))),
             None => Measured::Failed("the scripted measurement failed".into()),
         }
     }
 }
 
-fn probe_result(result: ScriptedResult) -> ProbeResult {
+fn probe_result(result: ScriptedResult, offload: Option<u64>) -> ProbeResult {
+    // Offload validated at the run's count, as a Mac probe records it.
+    let alternatives = offload
+        .map(|tokens| ProbeAlternative {
+            instances: Some(result.instances),
+            ple_ssd_offload: Some(true),
+            quantization: None,
+            available: true,
+            measured: true,
+            context_tokens: Some(tokens),
+            reason: None,
+            resident_bytes: Some(39_664_628_204),
+        })
+        .into_iter()
+        .collect();
     ProbeResult {
         context_tokens: result.context_tokens,
         output_tokens: 32_768,
@@ -224,7 +259,7 @@ fn probe_result(result: ScriptedResult) -> ProbeResult {
         validated: true,
         limited_by: "the memory budget B".into(),
         reasons: Vec::new(),
-        alternatives: Vec::new(),
+        alternatives,
         quantizations: Vec::new(),
         steps: vec![ProbeStep::new(
             ProbeStepKind::Validate,

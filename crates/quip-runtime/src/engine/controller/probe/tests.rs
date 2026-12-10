@@ -771,6 +771,68 @@ async fn a_measured_offload_alternative_applies_after_the_memory_mode_switch() {
     harness.stop().await;
 }
 
+/// The candidates a probe that included PLE SSD offload wrote, not ones a
+/// test built: the daemon that restarts with offload applies the run's
+/// `-ssd-ple` candidate, and the one that restarts resident again applies
+/// its `-resident` candidate, each without measuring.
+#[tokio::test]
+async fn a_probe_written_offload_candidate_applies_after_each_memory_mode_switch() {
+    let mut harness = Harness::new(Some(ScriptedResult {
+        context_tokens: 524_288,
+        instances: 1,
+    }));
+    harness.script.validate_offload(917_504);
+    harness.script.release();
+    let mut client = harness.start().await;
+    capacity(
+        &mut client,
+        CapacityCommand::Start(CapacityProbeRequest {
+            start: CapacityStart::Idle,
+            include_offload: true,
+            ..CapacityProbeRequest::default()
+        }),
+    )
+    .await;
+    let probed = finished(&mut client).await;
+    assert_eq!(probed.phase, CapacityPhase::Applied, "{probed:?}");
+    assert_eq!(probed.after.unwrap().context_tokens, 524_288);
+    harness.stop().await;
+    // Nothing measures from here on.
+    harness.script.set_result(None);
+    let apply = |offload: bool| {
+        ClientAction::Capacity(Box::new(CapacityCommand::Apply(CapacityApplyRequest {
+            run_id: crate::capacity::alternative_candidate_id(&probed.run_id, offload),
+            start: CapacityStart::Idle,
+            wait_seconds: None,
+        })))
+    };
+
+    for (offload, tokens, mode) in [
+        (true, 917_504, MemoryMode::SsdPle),
+        (false, 524_288, MemoryMode::Resident),
+    ] {
+        harness.offload = offload;
+        let mut client = harness.start().await;
+        let session = harness.session(&mut client).await;
+        // The receipt is the other mode's, so this one runs at the fallback.
+        assert_eq!(chat_limit(&mut client, &session).await, FALLBACK);
+        let refused = ask(&mut client, apply(!offload)).await.unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Conflict, "{refused:?}");
+        let Ok(ServerResult::Capacity(_)) = ask(&mut client, apply(offload)).await else {
+            panic!("expected the probe's {mode:?} candidate to apply");
+        };
+        let run = finished(&mut client).await;
+        assert_eq!(run.phase, CapacityPhase::Applied, "{run:?}");
+        let after = run.after.unwrap();
+        assert_eq!(
+            (after.context_tokens, &after.memory[..]),
+            (tokens, &[mode][..])
+        );
+        assert_eq!(chat_limit(&mut client, &session).await, tokens);
+        harness.stop().await;
+    }
+}
+
 /// `TurnBoundary` lets a running turn finish, tool call and later request
 /// included, while new turns wait behind the barrier; the probe then runs
 /// and the waiting turn is accepted afterward.
