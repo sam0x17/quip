@@ -26,6 +26,8 @@ use tokio::{
 mod agents;
 #[path = "turn_execution/browser.rs"]
 mod browser;
+#[path = "turn_execution/builtin_skills.rs"]
+mod builtin_skills;
 #[path = "turn_execution/chat_models.rs"]
 mod chat_models;
 #[path = "turn_execution/extensions.rs"]

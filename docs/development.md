@@ -1531,8 +1531,23 @@ descriptions, and paths. That index uses some context; full bodies are read only
 when the model calls `load_skill` for a relevant skill. Loaded instructions are
 stored with source provenance and enter the active context without duplicating
 an already loaded body. Configure discovery in the `[skills]` table using
-`enabled`, `codex`, `claude`, `claude_plugins`, `additional_dirs`, and
-`disabled_skills`. Changes apply at the next daemon start.
+`enabled`, `codex`, `claude`, `claude_plugins`, `builtin`, `additional_dirs`,
+and `disabled_skills`. Changes apply at the next daemon start.
+
+Quip ships one skill, `conversation-transfer`, which drives `quip session
+external list`, `quip session import --from` and `quip session export --to`
+([Claude Code and Codex sessions](#claude-code-and-codex-sessions)). Its text
+is embedded in the binary (`crates/quip-tools/src/skills/builtin/`). When the
+daemon starts it writes the file to
+`<state>/skills/builtin/<version>/conversation-transfer/SKILL.md`: the folders
+owner-only (0700), the file 0644, through a temporary file and a rename, and
+only when the bytes on disk differ. Discovery searches that root after every
+other one, so a skill of your own named `conversation-transfer` replaces it
+without a warning, and the frontmatter keeps to the Agent Skills fields Pi
+accepts (`name`, `description`, `license`, `compatibility`, string
+`metadata`). `builtin = false` stops both the writing and the offering, and
+`disabled_skills = ["conversation-transfer"]` hides it alone. Like the other
+roots, it is searched only for chats whose captured environment has `HOME`.
 
 ### Project instructions and prompt templates
 
