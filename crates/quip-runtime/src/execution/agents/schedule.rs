@@ -23,10 +23,16 @@ impl Supervisor {
     }
 
     /// When deferred agent mail may start its turn, while the scheduler
-    /// could start it.
+    /// could start it, or when the next agent notice is due. Notices are
+    /// sent whether or not a turn could start.
     pub fn agent_deadline(&self) -> Option<TimestampMs> {
-        self.agent_wake_at
-            .filter(|_| self.engine_available() && !self.at_active_work_limit())
+        let deferred = self
+            .agent_wake_at
+            .filter(|_| self.engine_available() && !self.at_active_work_limit());
+        match (deferred, self.agent_notice_at) {
+            (Some(deferred), Some(notice)) => Some(deferred.min(notice)),
+            (deferred, notice) => deferred.or(notice),
+        }
     }
 
     pub(crate) async fn recover_agents(&mut self) -> Result<()> {
@@ -60,6 +66,14 @@ impl Supervisor {
     pub(crate) async fn schedule_agents(&mut self) -> Result<()> {
         // Every pass recomputes the earliest deferral it meets.
         self.agent_wake_at = None;
+        // Due notices go out first, so the turns they start are claimed in
+        // this pass.
+        let now = crate::now_ms();
+        self.agent_notice_at = self
+            .journal
+            .call(move |store| store.send_due_agent_notices(now))
+            .await
+            .map_err(runtime_error)?;
         self.stop_ineligible_children().await?;
         if !self.engine_available() {
             return Ok(());

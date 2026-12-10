@@ -200,8 +200,9 @@ impl ModelTool {
                 &["kind", "body"],
             ),
             Self::Wait => schema(
-                "Wait for a child to reach a terminal state, or for the answer to a question you sent. The turn closes and Quip wakes it when the dependency settles. Answers arrive automatically: ending your turn with an unanswered question already waits for it.",
-                json!({"kind": {"enum": ["child", "answer"]}, "agent_id": id(), "correlation_id": id()}),
+                "Wait for a child to reach a terminal state, or for the answer to a question you sent. The turn closes and Quip wakes it when the dependency settles, or after timeout_seconds if you set it. Answers arrive automatically: ending your turn with an unanswered question already waits for it.",
+                json!({"kind": {"enum": ["child", "answer"]}, "agent_id": id(), "correlation_id": id(),
+                    "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": AgentWait::MAX_TIMEOUT_SECONDS}}),
                 &["kind"],
             ),
             Self::Interrupt => schema(

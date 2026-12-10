@@ -17,6 +17,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("transfer/schema.sql"),
     include_str!("archive.sql"),
     include_str!("agents/comms.sql"),
+    include_str!("agents/waits.sql"),
 ];
 pub const SCHEMA_VERSION: u32 = BASE_SCHEMA_VERSION + MIGRATIONS.len() as u32;
 pub(super) const PI_IMPORT_SCHEMA_VERSION: u32 = 2;
@@ -30,6 +31,9 @@ pub(super) const PI_RECONVERSION_SCHEMA_VERSION: u32 = 9;
 pub(super) const SESSION_TRANSFER_SCHEMA_VERSION: u32 = 10;
 pub(super) const ARCHIVE_SCHEMA_VERSION: u32 = 11;
 pub(super) const AGENT_COMMS_SCHEMA_VERSION: u32 = 12;
+/// Wait timeouts. Every journal with agents takes this step with the
+/// waking-mail step, so agent code may rely on both.
+pub(super) const AGENT_WAIT_TIMEOUT_SCHEMA_VERSION: u32 = 13;
 const APPLICATION_ID: u32 = 0x5354_5250;
 const FORMAT: &str = "strapon-sqlite-journal";
 
@@ -77,17 +81,24 @@ pub(super) fn version(connection: &Connection) -> Result<u32> {
 }
 
 /// Initialize an empty journal or open a supported one without advancing it,
-/// except that a journal whose agents predate waking mail takes that step now:
-/// the scheduler and every agent command read its tables.
+/// except that a journal whose agents predate waking mail or wait timeouts
+/// takes those steps now: the scheduler and every agent command read their
+/// tables.
 pub(super) fn initialize(connection: &mut Connection, path: Option<&Path>) -> Result<()> {
     let (tx, existing) = open_base(connection, SCHEMA_VERSION)?;
     if let Some(version) = existing
-        && (AGENT_SCHEMA_VERSION..AGENT_COMMS_SCHEMA_VERSION).contains(&version)
+        && (AGENT_SCHEMA_VERSION..AGENT_WAIT_TIMEOUT_SCHEMA_VERSION).contains(&version)
         && tx.query_row("SELECT EXISTS(SELECT 1 FROM agents)", [], |row| {
             row.get::<_, bool>(0)
         })?
     {
-        apply_steps(&tx, path, version, AGENT_COMMS_SCHEMA_VERSION, MIGRATIONS)?;
+        apply_steps(
+            &tx,
+            path,
+            version,
+            AGENT_WAIT_TIMEOUT_SCHEMA_VERSION,
+            MIGRATIONS,
+        )?;
     }
     tx.commit()?;
     Ok(())
@@ -162,14 +173,14 @@ pub(super) fn activate_goals(tx: &Transaction<'_>, path: Option<&Path>) -> Resul
     )
 }
 
-/// The first agent takes the journal through waking mail as well, which every
-/// agent command and the scheduler need.
+/// The first agent takes the journal through waking mail and wait timeouts
+/// as well, which every agent command and the scheduler need.
 pub(super) fn activate_agents(tx: &Transaction<'_>, path: Option<&Path>) -> Result<()> {
     apply_steps(
         tx,
         path,
         validate(tx, SCHEMA_VERSION)?,
-        AGENT_COMMS_SCHEMA_VERSION,
+        AGENT_WAIT_TIMEOUT_SCHEMA_VERSION,
         MIGRATIONS,
     )
 }
@@ -715,7 +726,7 @@ mod tests {
         let store = Store::open(&path).unwrap();
         assert_eq!(
             version(&store.connection).unwrap(),
-            AGENT_COMMS_SCHEMA_VERSION
+            AGENT_WAIT_TIMEOUT_SCHEMA_VERSION
         );
         let saved = backups("agents.sqlite3");
         assert_eq!(saved.len(), 1, "{saved:?}");
@@ -733,6 +744,155 @@ mod tests {
         assert_eq!(version(&store.connection).unwrap(), ARCHIVE_SCHEMA_VERSION);
         assert!(backups("plain.sqlite3").is_empty());
         assert_eq!(store.mailbox_cursor(child).unwrap().read, 1);
+    }
+
+    /// A journal whose agents predate wait timeouts takes that step when it
+    /// is opened. Its live wait keeps going and never times out.
+    #[test]
+    fn opening_a_journal_with_agents_takes_the_wait_timeout_step() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = directory.path().join("journal.sqlite3");
+        let mut connection = Connection::open(&path).unwrap();
+        let released = (AGENT_COMMS_SCHEMA_VERSION - BASE_SCHEMA_VERSION) as usize;
+        initialize_with_migrations(&mut connection, Some(&path), &MIGRATIONS[..released]).unwrap();
+        let mut store = Store {
+            connection,
+            path: Some(path.clone()),
+            limits: Default::default(),
+        };
+        let mut create = |parent_id| {
+            let CommandResult::Session(session) = store
+                .execute(
+                    &CommandRequest::new(Command::CreateSession {
+                        id: SessionId::new(),
+                        branch_id: BranchId::new(),
+                        parent_id,
+                        cwd: "/project".into(),
+                        name: "Chat".into(),
+                        environment: None,
+                    }),
+                    1,
+                )
+                .unwrap()
+                .result
+            else {
+                panic!("expected a session");
+            };
+            session
+        };
+        let root = create(None);
+        let child = create(Some(root.id));
+        let agent = AgentRecord {
+            id: child.id,
+            parent_id: root.id,
+            root_id: root.id,
+            branch_id: child.active_branch,
+            parent_goal: None,
+            depth: 1,
+            objective: "Keep working.".into(),
+            model: "fixture".into(),
+            permissions: AgentPermissions::FULL,
+            workspace: AgentWorkspace::Shared,
+            state: AgentState::Running,
+            reason: None,
+            result: None,
+            revision: 1,
+            created_at: 1,
+            updated_at: 1,
+            assignment_event: 1,
+            pause_cause: None,
+        };
+        store
+            .connection
+            .execute(
+                "INSERT INTO agents(id, parent_id, root_id, branch_id, depth, state, revision, record)
+                 VALUES (?1, ?2, ?2, ?3, 1, 'running', 1, ?4)",
+                rusqlite::params![
+                    child.id.to_string(),
+                    root.id.to_string(),
+                    child.active_branch.to_string(),
+                    serde_json::to_string(&agent).unwrap()
+                ],
+            )
+            .unwrap();
+        let CommandResult::Run(run) = store
+            .execute(
+                &CommandRequest::new(Command::BeginRun {
+                    id: RunId::new(),
+                    session_id: root.id,
+                    branch_id: root.active_branch,
+                }),
+                2,
+            )
+            .unwrap()
+            .result
+        else {
+            panic!("expected a run");
+        };
+        let wait = AgentWait::Child {
+            agent_id: child.id,
+            timeout_seconds: None,
+        };
+        let invocation = ToolInvocationId::new();
+        store
+            .execute(
+                &CommandRequest::new(Command::PrepareTool {
+                    lease: run.lease(),
+                    id: invocation,
+                    call_id: "wait".into(),
+                    name: "agent_wait".into(),
+                    arguments: serde_json::to_value(wait).unwrap(),
+                    effect: EffectKind::ReadOnly,
+                }),
+                2,
+            )
+            .unwrap();
+        store
+            .connection
+            .execute(
+                "INSERT INTO agent_waits(session_id, run_id, epoch, invocation_id, dependency_id, wait, retired)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
+                rusqlite::params![
+                    root.id.to_string(),
+                    run.id.to_string(),
+                    run.epoch as i64,
+                    invocation.to_string(),
+                    child.id.to_string(),
+                    serde_json::to_string(&wait).unwrap()
+                ],
+            )
+            .unwrap();
+        drop(store);
+
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(
+            version(&store.connection).unwrap(),
+            AGENT_WAIT_TIMEOUT_SCHEMA_VERSION
+        );
+        let backups = std::fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|file| file.starts_with("journal.sqlite3.pre-v"))
+            .collect::<Vec<_>>();
+        assert_eq!(backups.len(), 1, "{backups:?}");
+        assert!(
+            backups[0].starts_with("journal.sqlite3.pre-v12-"),
+            "{backups:?}"
+        );
+        assert_eq!(store.agent_wait(root.id).unwrap(), Some(wait));
+        let (registered, timeout): (Option<i64>, Option<i64>) = store
+            .connection
+            .query_row(
+                "SELECT registered_at, timeout_at FROM agent_waits WHERE session_id = ?1",
+                [root.id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((registered, timeout), (None, None));
+        assert_eq!(store.send_due_agent_notices(u64::MAX >> 2).unwrap(), None);
+        assert_eq!(store.agent_wait(root.id).unwrap(), Some(wait));
     }
 
     /// Mail left unread across the waking-mail upgrade keeps the rule it was
@@ -877,7 +1037,7 @@ mod tests {
         let store = Store::open(&path).unwrap();
         assert_eq!(
             version(&store.connection).unwrap(),
-            AGENT_COMMS_SCHEMA_VERSION
+            AGENT_WAIT_TIMEOUT_SCHEMA_VERSION
         );
         let mut woken = store.agent_candidates(None, 10).unwrap();
         woken.sort();

@@ -27,7 +27,7 @@ impl CoordinatedTools for RecordingWait {
         Box::pin(async move {
             assert_eq!(lease, self.lease);
             assert!(
-                matches!(call, CoordinatedCall::Wait(AgentWait::Child { agent_id }) if agent_id == self.child)
+                matches!(call, CoordinatedCall::Wait(AgentWait::Child { agent_id, .. }) if agent_id == self.child)
             );
             self.calls.lock().unwrap().push(invocation);
             let mut result = ToolResult::text("Recorded a dependency on the child.");

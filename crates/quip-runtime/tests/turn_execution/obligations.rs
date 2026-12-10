@@ -5,7 +5,7 @@ use super::*;
 
 /// Concurrent turns and inference, with mail turns unspaced, so each
 /// session's turns arrive as soon as they start.
-fn concurrent_config(endpoint: &str) -> ExecutionConfig {
+fn wide_config(endpoint: &str) -> ExecutionConfig {
     let mut config = s6_config(endpoint, (64, 4));
     config.mail_limits.spacing_ms = 0;
     config
@@ -95,9 +95,7 @@ async fn three_levels(
 async fn user_answer_as_middle_agent_is_copied_to_it_quietly() {
     let fixture = Fixture::new();
     let (listener, endpoint) = listener().await;
-    let (daemon, mut client) = fixture
-        .start_config(Some(concurrent_config(&endpoint)))
-        .await;
+    let (daemon, mut client) = fixture.start_config(Some(wide_config(&endpoint))).await;
     let root = fixture.session(&mut client).await;
     let (middle, grandchild, mut call) = three_levels(&mut client, &listener, root.id).await;
 
@@ -169,5 +167,79 @@ async fn user_answer_as_middle_agent_is_copied_to_it_quietly() {
     );
     say(&mut call, RESULT).await;
     child_at(&mut client, middle.id, AgentState::Complete).await;
+    daemon.stop().await;
+}
+
+/// A wait with a timeout ends when it passes: the waiter wakes for the wait
+/// and reads why it ended, while the child it waited for keeps working.
+#[tokio::test]
+async fn wait_timeout_resolves_and_wakes() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start_config(Some(wide_config(&endpoint))).await;
+    let root = fixture.session(&mut client).await;
+    let root_run = start_turn(&mut client, &root).await;
+    let (mut call, _) = request(&listener).await;
+    let spawn =
+        json!({"objective": "Inspect the fixture.", "workspace": "research", "name": "Inspector"});
+    reply(&mut call, &tool("spawn", "agent_spawn", spawn)).await;
+    let child = bounded(async {
+        loop {
+            if let Some(child) = list(&mut client, root.id).await.pop() {
+                break child;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    let mut turns = turns_of(&listener, &[child.id, root.id]).await.into_iter();
+    // The child's first request stays open: it is still working.
+    let (mut child_call, _) = turns.next().unwrap();
+    let (mut call, _) = turns.next().unwrap();
+    let wait = AgentWait::Child {
+        agent_id: child.id,
+        timeout_seconds: Some(1),
+    };
+    reply(
+        &mut call,
+        &tool("wait", "agent_wait", serde_json::to_value(wait).unwrap()),
+    )
+    .await;
+    assert_eq!(
+        finished_run(&mut client, root_run.id).await.state,
+        RunState::Completed
+    );
+
+    let (mut call, body) = request(&listener).await;
+    assert!(!from_child(&body));
+    let text = texts(&body);
+    assert!(
+        text.contains("Your wait for Inspector timed out after 1 second; it has not finished."),
+        "{text}"
+    );
+    let run = active_run(&mut client, root.id).await;
+    assert_eq!(
+        run_origin(&mut client, run.id).await.unwrap().trigger,
+        AgentTurnTrigger::WaitResolved { wait }
+    );
+    let notice = newest_mail(&mut client, root.id).await;
+    assert_eq!(
+        notice.context.unwrap().event,
+        Some(MailEvent::WaitTimedOut { wait })
+    );
+    say(&mut call, "Carrying on without the inspection.").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+
+    // The child still finishes, and the root hears about it once.
+    say(&mut child_call, RESULT).await;
+    child_at(&mut client, child.id, AgentState::Complete).await;
+    let (call, body) = request(&listener).await;
+    assert!(texts(&body).contains("completed its assignment"));
+    let run = active_run(&mut client, root.id).await;
+    acknowledge(&mut client, call, &run).await;
+    root_is_idle(&mut client, &listener, root.id).await;
     daemon.stop().await;
 }

@@ -170,6 +170,7 @@ fn chatter_kind(mail: &AgentMail, origin: AgentMailOrigin, event: Option<&MailEv
                 | MailEvent::Paused {
                     cause: PauseCause::System
                 }
+                | MailEvent::WaitTimedOut { .. }
         )
     );
     match mail.kind {
@@ -643,6 +644,17 @@ mod tests {
                 name: "bash".into(),
                 succeeded: true,
             }),
+            Some(MailEvent::UserActed {
+                mail: id,
+                mail_kind: MailKind::Answer,
+                peer: session,
+            }),
+            Some(MailEvent::WaitTimedOut {
+                wait: AgentWait::Child {
+                    agent_id: session,
+                    timeout_seconds: Some(60),
+                },
+            }),
         ]
         .into_iter()
         .chain(
@@ -703,6 +715,6 @@ mod tests {
                 }
             }
         }
-        assert_eq!(checked, 12 * 6 * 3);
+        assert_eq!(checked, 14 * 6 * 3);
     }
 }

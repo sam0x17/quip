@@ -28,6 +28,20 @@ pub(in crate::agents) fn send_status(
 
 /// Like `send_status`, with `body` in place of the event's usual text.
 #[allow(clippy::too_many_arguments)]
+pub(in crate::agents) fn send_notice(
+    c: &Connection,
+    limits: &MailLimits,
+    cap: u16,
+    parties: (SessionId, SessionId),
+    event: MailEvent,
+    key: &str,
+    body: String,
+    now: TimestampMs,
+) -> Result<Option<MailId>> {
+    send_with_body(c, limits, cap, parties, event, key, Some(body), now)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn send_with_body(
     c: &Connection,
     limits: &MailLimits,
@@ -71,8 +85,8 @@ fn send_with_body(
     };
     let mut context = AgentMailContext::new(id, id, AgentMailOrigin::System);
     // A session's notes to itself are read at its next turn for another
-    // reason, such as the resume they report.
-    context.quiet = event.quiet() || from == to;
+    // reason, such as the resume they report, unless they are that reason.
+    context.quiet = event.quiet() || (from == to && !event.wakes_its_subject());
     // A report that needs attention ends update-only exchanges on its edge,
     // as any other kind of message does.
     if delivery::ends_chatter(&mail, context.origin, Some(&event)) {
@@ -84,7 +98,7 @@ fn send_with_body(
 }
 
 /// A notice ID that the same report always takes.
-fn derived_id(from: SessionId, to: SessionId, key: &str) -> MailId {
+pub(in crate::agents) fn derived_id(from: SessionId, to: SessionId, key: &str) -> MailId {
     let digest = Sha256::new()
         .chain_update(b"quip-status-mail\0")
         .chain_update(from.0.as_bytes())
@@ -193,9 +207,9 @@ fn body(c: &Connection, from: SessionId, to: SessionId, event: &MailEvent) -> Re
             "The user settled the outcome of {tool}: it {}.",
             if *succeeded { "succeeded" } else { "failed" }
         ),
-        MailEvent::UserActed { .. } => {
+        MailEvent::UserActed { .. } | MailEvent::WaitTimedOut { .. } => {
             return Err(StoreError::Invalid(
-                "a user-acted notice carries its own text".into(),
+                "this notice carries its own text".into(),
             ));
         }
         MailEvent::Unknown => "Quip reported a change you cannot read in this version.".into(),

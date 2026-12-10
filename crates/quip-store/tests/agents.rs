@@ -227,7 +227,7 @@ fn managed_registration_is_atomic_lazy_and_replays_the_pinned_child() {
     let actor = AgentActor::Session { id: root, lease };
     let created = fixture.operation(actor, &request).unwrap();
     assert_eq!(created.disposition, CommandDisposition::Applied);
-    assert_eq!(version(&fixture), 12);
+    assert_eq!(version(&fixture), 13);
     let child = fixture.store.get_agent(spec.id).unwrap();
     assert_eq!(child.parent_id, root);
     assert_eq!(child.root_id, root);
@@ -984,7 +984,10 @@ fn parent_question_and_correlated_answer_resume_the_correct_session_after_restar
     let root = fixture.root;
     let child = fixture.spawn(root);
     let parent_lease = fixture.run(root, fixture.branch);
-    let wait = AgentWait::Child { agent_id: child.id };
+    let wait = AgentWait::Child {
+        agent_id: child.id,
+        timeout_seconds: None,
+    };
     let invocation = tool_call(
         &mut fixture,
         parent_lease,
@@ -1025,6 +1028,7 @@ fn parent_question_and_correlated_answer_resume_the_correct_session_after_restar
     );
     let wait = AgentWait::Answer {
         correlation_id: envelope.context.correlation_id,
+        timeout_seconds: None,
     };
     let invocation = tool_call(
         &mut fixture,
@@ -1151,7 +1155,10 @@ fn answer_wait_is_always_admitted() {
             .unwrap(),
     );
     consume_question(&mut fixture, root_lease, envelope.item.sequence);
-    let root_wait = AgentWait::Child { agent_id: child.id };
+    let root_wait = AgentWait::Child {
+        agent_id: child.id,
+        timeout_seconds: None,
+    };
     let root_invocation = tool_call(
         &mut fixture,
         root_lease,
@@ -1167,6 +1174,7 @@ fn answer_wait_is_always_admitted() {
     );
     let child_wait = AgentWait::Answer {
         correlation_id: envelope.context.correlation_id,
+        timeout_seconds: None,
     };
     let child_invocation = tool_call(
         &mut fixture,
@@ -1203,7 +1211,10 @@ fn a_paused_ancestor_fences_a_child_and_terminal_status_wakes_a_wait_only_once()
     let root = fixture.root;
     let child = fixture.spawn(root);
     let lease = fixture.run(root, fixture.branch);
-    let wait = AgentWait::Child { agent_id: child.id };
+    let wait = AgentWait::Child {
+        agent_id: child.id,
+        timeout_seconds: None,
+    };
     let invocation = tool_call(
         &mut fixture,
         lease,
@@ -1371,7 +1382,10 @@ fn restart_recovers_committed_coordinated_calls_without_redispatch() {
             },
         )
         .unwrap();
-    let dependency = AgentWait::Child { agent_id: child };
+    let dependency = AgentWait::Child {
+        agent_id: child,
+        timeout_seconds: None,
+    };
     let wait = tool_call(
         &mut fixture,
         lease,
@@ -1683,7 +1697,11 @@ fn coordination_call_without_receipt_is_settled_not_applied() {
         ("agent_interrupt", serde_json::json!({"agent_id": child.id})),
         (
             "agent_wait",
-            serde_json::to_value(AgentWait::Child { agent_id: child.id }).unwrap(),
+            serde_json::to_value(AgentWait::Child {
+                agent_id: child.id,
+                timeout_seconds: None,
+            })
+            .unwrap(),
         ),
         (
             "agent_spawn",
@@ -1974,7 +1992,10 @@ fn child_wait_is_admitted_while_the_question_is_unread() {
             .unwrap(),
     );
     await_answer(&mut fixture, child.id, &run);
-    let wait = AgentWait::Child { agent_id: child.id };
+    let wait = AgentWait::Child {
+        agent_id: child.id,
+        timeout_seconds: None,
+    };
     // The unread question wakes the parent, so its wait cannot deadlock.
     let unread = tool_call(
         &mut fixture,
@@ -2449,7 +2470,10 @@ fn a_parent_waiting_on_a_child_whose_question_it_read_is_woken_once_to_answer() 
     let child = fixture.spawn(root);
     // The parent waits on the child before the child asks anything.
     let root_lease = fixture.run(root, fixture.branch);
-    let wait = AgentWait::Child { agent_id: child.id };
+    let wait = AgentWait::Child {
+        agent_id: child.id,
+        timeout_seconds: None,
+    };
     let invocation = tool_call(
         &mut fixture,
         root_lease,
@@ -2645,6 +2669,7 @@ fn agents_waiting_for_each_others_answers_are_each_woken_once() {
     );
     let wait = AgentWait::Answer {
         correlation_id: question.context.id,
+        timeout_seconds: None,
     };
     let invocation = tool_call(
         &mut fixture,
@@ -2818,6 +2843,7 @@ fn a_wait_that_resolved_at_once_recovers_as_not_waiting() {
         .unwrap();
     let wait = AgentWait::Answer {
         correlation_id: question.context.id,
+        timeout_seconds: None,
     };
     let invocation = tool_call(
         &mut fixture,
@@ -2882,6 +2908,7 @@ fn an_answer_wait_ends_when_its_run_reads_the_answer() {
     );
     let wait = AgentWait::Answer {
         correlation_id: question.context.id,
+        timeout_seconds: None,
     };
     let invocation = tool_call(
         &mut fixture,
@@ -2993,6 +3020,7 @@ fn an_answer_wait_on_a_question_that_replies_to_earlier_mail_is_admitted() {
     assert_eq!(question.context.correlation_id, update.context.id);
     let wrong = AgentWait::Answer {
         correlation_id: update.context.id,
+        timeout_seconds: None,
     };
     let refused = tool_call(
         &mut fixture,
@@ -3031,6 +3059,7 @@ fn an_answer_wait_on_a_question_that_replies_to_earlier_mail_is_admitted() {
 
     let wait = AgentWait::Answer {
         correlation_id: question.context.id,
+        timeout_seconds: None,
     };
     let invocation = tool_call(
         &mut fixture,

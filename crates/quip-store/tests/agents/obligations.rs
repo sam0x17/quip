@@ -319,3 +319,100 @@ fn the_side_the_user_acted_as_gets_one_quiet_copy() {
         before
     );
 }
+
+#[test]
+fn wait_timeout_is_due_at_its_deadline() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let child = fixture.spawn(root);
+    let lease = fixture.run(root, fixture.branch);
+    // A timeout outside one second to one day is refused.
+    for seconds in [0, AgentWait::MAX_TIMEOUT_SECONDS + 1] {
+        let wait = AgentWait::Child {
+            agent_id: child.id,
+            timeout_seconds: Some(seconds),
+        };
+        let invocation = tool_call(
+            &mut fixture,
+            lease,
+            "agent_wait",
+            serde_json::to_value(wait).unwrap(),
+            EffectKind::ReadOnly,
+        );
+        let text = refusal(
+            fixture
+                .store
+                .register_agent_wait(lease, invocation, &wait, 1_000)
+                .unwrap_err(),
+        );
+        assert_eq!(
+            text,
+            "Not waiting: timeout_seconds must be between 1 and 86400."
+        );
+        settle_wait_call(&mut fixture, lease, invocation);
+    }
+    let wait = AgentWait::Child {
+        agent_id: child.id,
+        timeout_seconds: Some(60),
+    };
+    let invocation = tool_call(
+        &mut fixture,
+        lease,
+        "agent_wait",
+        serde_json::to_value(wait).unwrap(),
+        EffectKind::ReadOnly,
+    );
+    assert!(
+        fixture
+            .store
+            .register_agent_wait(lease, invocation, &wait, 1_000)
+            .unwrap()
+    );
+    settle_wait(&mut fixture, lease, invocation);
+
+    // Before the deadline the notice pass says when it is due.
+    assert_eq!(
+        fixture.store.send_due_agent_notices(60_999).unwrap(),
+        Some(61_000)
+    );
+    assert!(!candidates(&fixture).contains(&root));
+    assert_eq!(fixture.store.mailbox_cursor(root).unwrap().accepted, 0);
+
+    // At the deadline the wait ends with a notice that wakes the waiter; a
+    // retry, or a restart, sends nothing more.
+    assert_eq!(fixture.store.send_due_agent_notices(61_000).unwrap(), None);
+    fixture.reopen();
+    assert_eq!(fixture.store.send_due_agent_notices(61_500).unwrap(), None);
+    let inbox = fixture.store.read_agent_inbox(root, 0, 8).unwrap();
+    assert_eq!(inbox.len(), 1, "{inbox:?}");
+    let notice = &inbox[0];
+    let context = notice.context.as_ref().unwrap();
+    assert_eq!(context.event, Some(MailEvent::WaitTimedOut { wait }));
+    assert!(!context.quiet);
+    assert_eq!(
+        notice.item.mail.body,
+        "Your wait for Research child timed out after 60 seconds; it has not finished. Wait again with agent_wait, or carry on without it."
+    );
+    assert!(fixture.store.agent_wait_is_ready(root).unwrap());
+    assert!(candidates(&fixture).contains(&root));
+    let woken = fixture
+        .store
+        .claim_agent_turn(root, "fixture-qwen", 61_500)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        woken.trigger,
+        quip_store::AgentTurnTrigger::WaitResolved { wait }
+    );
+    assert_eq!(fixture.store.agent_wait(root).unwrap(), None);
+    // The child finishing later does not wake it again for the wait.
+    let branch = fixture.branch;
+    consume(&mut fixture, root, branch, woken.run.lease(), 1);
+    run_state(&mut fixture, woken.run.lease(), RunState::Completed);
+    fixture
+        .store
+        .settle_agent_turn(woken.run.id, 61_600)
+        .unwrap();
+    assert_eq!(fixture.store.send_due_agent_notices(200_000).unwrap(), None);
+    assert!(!candidates(&fixture).contains(&root));
+}

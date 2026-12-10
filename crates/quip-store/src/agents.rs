@@ -101,15 +101,17 @@ macro_rules! replies_to_awaited {
 /// Mail `m` (with context `a`) counts toward update-only exchanges on its
 /// edge: an update, or a status that reports neither an outcome nor a stop,
 /// that the user did not write. A child's completion, failure or
-/// cancellation, a pause by Quip and mail that will not be read need their
-/// recipient's attention. See `delivery::chatter_kind`, which must agree.
+/// cancellation, a pause by Quip, mail that will not be read and a wait that
+/// timed out need their recipient's attention. See `delivery::chatter_kind`,
+/// which must agree.
 macro_rules! chatter_mail {
     () => {
         "json_extract(a.record, '$.origin') != 'user'
          AND (json_extract(m.record, '$.mail.kind') = 'update'
               OR (json_extract(m.record, '$.mail.kind') = 'status'
                   AND coalesce(json_extract(a.record, '$.event.kind'), '')
-                      NOT IN ('completed','failed','cancelled','undelivered','held')
+                      NOT IN ('completed','failed','cancelled','undelivered','held',
+                              'wait_timed_out')
                   AND NOT (coalesce(json_extract(a.record, '$.event.kind'), '') = 'paused'
                            AND coalesce(json_extract(a.record, '$.event.cause'), '') = 'system')))"
     };
@@ -486,6 +488,23 @@ impl Store {
         now: TimestampMs,
     ) -> Result<Option<MailEnvelope>> {
         obligations::envelope(&self.connection, id, items, now)
+    }
+
+    /// Send the notices due at `now`: each live wait whose timeout passed
+    /// ends with a notice that wakes its waiter. Returns when the next notice
+    /// is due, for the scheduler's timer. A retry sends nothing twice.
+    pub fn send_due_agent_notices(&mut self, now: TimestampMs) -> Result<Option<TimestampMs>> {
+        sql_integer(now)?;
+        if !schema_available(&self.connection)? {
+            return Ok(None);
+        }
+        let limits = self.limits;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let next = obligations::send_due(&tx, &limits, now)?;
+        tx.commit()?;
+        Ok(next)
     }
 
     pub fn implicit_answer(&self, sender: SessionId, mail: MailId) -> Result<(SessionId, MailId)> {
@@ -1462,11 +1481,12 @@ pub(super) fn find_agent(c: &Connection, id: AgentId) -> Result<Option<AgentReco
     .transpose()
 }
 
-/// Agents exist only in journals that have taken the waking-mail step. A
-/// journal at an earlier version that had agents takes it when it is opened;
-/// one that has agent tables but no agents yet takes it with its first spawn.
+/// Agents exist only in journals that have taken the waking-mail and wait
+/// timeout steps. A journal at an earlier version that had agents takes them
+/// when it is opened; one that has agent tables but no agents yet takes them
+/// with its first spawn.
 fn schema_available(c: &Connection) -> Result<bool> {
-    Ok(schema::version(c)? >= schema::AGENT_COMMS_SCHEMA_VERSION)
+    Ok(schema::version(c)? >= schema::AGENT_WAIT_TIMEOUT_SCHEMA_VERSION)
 }
 
 fn receipt(c: &Connection, id: CommandId, hash: &str) -> Result<Option<AgentOutcome>> {

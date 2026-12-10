@@ -101,6 +101,7 @@ fn update_from_another_child_wakes_a_waiting_root_and_keeps_its_wait() {
     let lease = fixture.run(root, fixture.branch);
     let wait = AgentWait::Child {
         agent_id: awaited.id,
+        timeout_seconds: None,
     };
     let invocation = tool_call(
         &mut fixture,
@@ -1026,6 +1027,7 @@ fn an_answer_to_a_registered_wait_is_not_reported_as_deferred() {
     );
     let wait = AgentWait::Answer {
         correlation_id: question.context.id,
+        timeout_seconds: None,
     };
     let invocation = tool_call(
         &mut fixture,

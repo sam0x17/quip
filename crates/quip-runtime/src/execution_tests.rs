@@ -670,9 +670,13 @@ async fn refused_coordination_calls_are_refusals_not_unknown_outcomes() {
             .supervisor
             .agent_tools(run.session_id, &prepared.tool_context);
         let stranger = SessionId::new();
-        let unknown_child = AgentWait::Child { agent_id: stranger };
+        let unknown_child = AgentWait::Child {
+            agent_id: stranger,
+            timeout_seconds: None,
+        };
         let unknown_question = AgentWait::Answer {
             correlation_id: MailId::new(),
+            timeout_seconds: None,
         };
         let calls = vec![
             (

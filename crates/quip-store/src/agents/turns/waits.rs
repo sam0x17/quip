@@ -3,12 +3,15 @@
 use super::*;
 
 pub(super) struct StoredWait {
+    session: SessionId,
     lease: RunLease,
     invocation: ToolInvocationId,
     pub(super) dependency: SessionId,
     pub(super) condition: AgentWait,
     goal: Option<GoalId>,
     retired: bool,
+    /// When the wait times out; absent when the call set no timeout.
+    timeout_at: Option<TimestampMs>,
 }
 
 impl Store {
@@ -25,7 +28,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let waiting = register(&tx, lease, invocation, wait)?;
+        let waiting = register(&tx, lease, invocation, wait, now)?;
         tx.commit()?;
         Ok(waiting)
     }
@@ -72,6 +75,7 @@ fn register(
     lease: RunLease,
     invocation: ToolInvocationId,
     condition: &AgentWait,
+    now: TimestampMs,
 ) -> Result<bool> {
     let run = commands::executing_run(c, lease, false)?;
     require_admission(c, run.session_id)?;
@@ -91,6 +95,13 @@ fn register(
             "no coordinated agents are registered".into(),
         ));
     }
+    let timeout = condition.timeout_seconds();
+    if timeout.is_some_and(|seconds| !(1..=AgentWait::MAX_TIMEOUT_SECONDS).contains(&seconds)) {
+        return Err(StoreError::Invalid(format!(
+            "Not waiting: timeout_seconds must be between 1 and {}.",
+            AgentWait::MAX_TIMEOUT_SECONDS
+        )));
+    }
     if let Some(previous) = last_registration(c, run.session_id)?
         && previous.lease == lease
     {
@@ -102,7 +113,7 @@ fn register(
         ));
     }
     let dependency = match condition {
-        AgentWait::Child { agent_id } => {
+        AgentWait::Child { agent_id, .. } => {
             let agent = find_agent(c, *agent_id)?.ok_or_else(|| missing_agent(*agent_id))?;
             if agent.parent_id != run.session_id {
                 return Err(StoreError::Invalid(
@@ -111,7 +122,7 @@ fn register(
             }
             agent.id
         }
-        AgentWait::Answer { correlation_id } => match typed_question(c, *correlation_id) {
+        AgentWait::Answer { correlation_id, .. } => match typed_question(c, *correlation_id) {
             Ok(question) if question.from == run.session_id => question.to,
             Ok(_) | Err(StoreError::NotFound { .. }) => {
                 return Err(StoreError::Invalid(format!(
@@ -123,13 +134,16 @@ fn register(
             Err(error) => return Err(error),
         },
     };
+    let timeout_at = timeout.map(|seconds| now.saturating_add(u64::from(seconds) * 1000));
     let next = StoredWait {
+        session: run.session_id,
         lease,
         invocation,
         dependency,
         condition: *condition,
         goal: goals::goal_for_executor(c, run.session_id, lease)?,
         retired: false,
+        timeout_at,
     };
     if resolved(c, &next)? {
         retire(c, run.session_id)?;
@@ -137,11 +151,13 @@ fn register(
     }
     admit_wait(c, run.session_id, condition, dependency)?;
     c.execute(
-        "INSERT INTO agent_waits(session_id, run_id, epoch, invocation_id, dependency_id, wait, goal_id, retired)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)
+        "INSERT INTO agent_waits(session_id, run_id, epoch, invocation_id, dependency_id, wait, goal_id,
+                                 retired, registered_at, timeout_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9)
          ON CONFLICT(session_id) DO UPDATE SET run_id = excluded.run_id, epoch = excluded.epoch,
              invocation_id = excluded.invocation_id, dependency_id = excluded.dependency_id,
-             wait = excluded.wait, goal_id = excluded.goal_id, retired = 0",
+             wait = excluded.wait, goal_id = excluded.goal_id, retired = 0,
+             registered_at = excluded.registered_at, timeout_at = excluded.timeout_at",
         params![
             run.session_id.to_string(),
             lease.run_id.to_string(),
@@ -150,6 +166,8 @@ fn register(
             dependency.to_string(),
             json(condition)?,
             next.goal.map(|goal| goal.to_string()),
+            sql_integer(now)?,
+            timeout_at.map(sql_integer).transpose()?,
         ],
     )?;
     Ok(true)
@@ -286,7 +304,7 @@ pub(in crate::agents) fn retire_read_answer(c: &Connection, id: SessionId) -> Re
 
 /// Whether `condition` is an answer wait whose answer `id` has consumed.
 fn answer_read(c: &Connection, id: SessionId, condition: &AgentWait) -> Result<bool> {
-    let AgentWait::Answer { correlation_id } = condition else {
+    let AgentWait::Answer { correlation_id, .. } = condition else {
         return Ok(false);
     };
     Ok(c.query_row(
@@ -311,18 +329,32 @@ fn last_registration(c: &Connection, id: SessionId) -> Result<Option<StoredWait>
     if !schema_available(c)? {
         return Ok(None);
     }
-    let record = c.query_row(
-        "SELECT run_id, epoch, invocation_id, dependency_id, wait, goal_id, retired FROM agent_waits WHERE session_id = ?1",
-        [id.to_string()],
-        |row| Ok((row.get::<_, String>(0)?, read_u64(row, 1)?, row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, Option<String>>(5)?,
-            row.get::<_, bool>(6)?)),
-    ).optional()?;
+    let record = c
+        .query_row(
+            "SELECT run_id, epoch, invocation_id, dependency_id, wait, goal_id, retired, timeout_at
+         FROM agent_waits WHERE session_id = ?1",
+            [id.to_string()],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    read_u64(row, 1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, bool>(6)?,
+                    row.get::<_, Option<i64>>(7)?,
+                ))
+            },
+        )
+        .optional()?;
     record
         .map(
-            |(run_id, epoch, tool_id, session_id, record, goal, retired)| {
+            |(run_id, epoch, tool_id, session_id, record, goal, retired, timeout_at)| {
                 check_record(&record)?;
                 Ok(StoredWait {
+                    session: id,
+                    timeout_at: timeout_at.map(|at| at.max(0) as u64),
                     lease: RunLease {
                         run_id: parse_run_id(&run_id)?,
                         epoch,
@@ -356,11 +388,11 @@ pub(in crate::agents) fn already_resolved(
     condition: &AgentWait,
 ) -> Result<bool> {
     let dependency = match *condition {
-        AgentWait::Child { agent_id } => match find_agent(c, agent_id)? {
+        AgentWait::Child { agent_id, .. } => match find_agent(c, agent_id)? {
             Some(agent) if agent.parent_id == session => agent.id,
             _ => return Ok(false),
         },
-        AgentWait::Answer { correlation_id } => match typed_question(c, correlation_id) {
+        AgentWait::Answer { correlation_id, .. } => match typed_question(c, correlation_id) {
             Ok(question) if question.from == session => question.to,
             Ok(_) | Err(StoreError::NotFound { .. }) => return Ok(false),
             Err(error) => return Err(error),
@@ -369,8 +401,88 @@ pub(in crate::agents) fn already_resolved(
     resolved_on(c, dependency, condition)
 }
 
+/// Whether the wait is over: its dependency settled, or it timed out, which
+/// the notice that says so records.
 pub(super) fn resolved(c: &Connection, wait: &StoredWait) -> Result<bool> {
-    resolved_on(c, wait.dependency, &wait.condition)
+    Ok(resolved_on(c, wait.dependency, &wait.condition)? || timed_out(c, wait)?)
+}
+
+fn timeout_key(wait: &StoredWait) -> String {
+    format!("timeout:{}", wait.invocation)
+}
+
+fn timed_out(c: &Connection, wait: &StoredWait) -> Result<bool> {
+    if wait.timeout_at.is_none() {
+        return Ok(false);
+    }
+    let notice = notices::derived_id(wait.session, wait.session, &timeout_key(wait));
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM mail WHERE id = ?1)",
+        [notice.to_string()],
+        |row| row.get(0),
+    )?)
+}
+
+/// End each live wait whose timeout has passed at `now` with a notice to its
+/// waiter, which wakes it. Returns when the next live wait times out.
+pub(in crate::agents) fn time_out_waits(
+    c: &Connection,
+    limits: &MailLimits,
+    now: TimestampMs,
+) -> Result<Option<TimestampMs>> {
+    let sessions: Vec<String> = c
+        .prepare(
+            "SELECT session_id FROM agent_waits
+             WHERE retired = 0 AND timeout_at IS NOT NULL ORDER BY session_id",
+        )?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut next: Option<TimestampMs> = None;
+    for session in sessions {
+        let session: SessionId = session
+            .parse()
+            .map_err(|_| StoreError::Corrupt("invalid wait session ID".into()))?;
+        let Some(wait) = stored(c, session)? else {
+            continue;
+        };
+        let Some(at) = wait.timeout_at else {
+            continue;
+        };
+        if resolved(c, &wait)? {
+            continue;
+        }
+        if at > now {
+            next = Some(next.map_or(at, |next| next.min(at)));
+            continue;
+        }
+        let seconds = match wait.condition.timeout_seconds().unwrap_or_default() {
+            1 => "1 second".to_owned(),
+            seconds => format!("{seconds} seconds"),
+        };
+        let name = session_label(c, wait.dependency)?;
+        let text = match wait.condition {
+            AgentWait::Child { .. } => format!(
+                "Your wait for {name} timed out after {seconds}; it has not finished. Wait again with agent_wait, or carry on without it."
+            ),
+            AgentWait::Answer { correlation_id, .. } => format!(
+                "Your wait for the answer to question {} from {name} timed out after {seconds}. The question stays open, and an answer still reaches you.",
+                short_id(correlation_id)
+            ),
+        };
+        notices::send_notice(
+            c,
+            limits,
+            DEFAULT_PENDING_MAIL,
+            (session, session),
+            MailEvent::WaitTimedOut {
+                wait: wait.condition,
+            },
+            &timeout_key(&wait),
+            text,
+            now,
+        )?;
+    }
+    Ok(next)
 }
 
 /// Whether the live wait of `mail`'s recipient is resolved once `mail` is
@@ -380,7 +492,7 @@ pub(in crate::agents) fn resolved_by(c: &Connection, mail: &AgentMail) -> Result
     let Some(wait) = stored(c, mail.to)? else {
         return Ok(false);
     };
-    if let AgentWait::Answer { correlation_id } = wait.condition
+    if let AgentWait::Answer { correlation_id, .. } = wait.condition
         && mail.kind == MailKind::Answer
         && mail.reply_to == Some(correlation_id)
     {
@@ -398,7 +510,7 @@ fn resolved_on(c: &Connection, dependency: SessionId, condition: &AgentWait) -> 
     match *condition {
         AgentWait::Child { .. } => Ok(false),
         // An answer names the question it answers in reply_to.
-        AgentWait::Answer { correlation_id } => Ok(c.query_row(
+        AgentWait::Answer { correlation_id, .. } => Ok(c.query_row(
             "SELECT EXISTS(SELECT 1 FROM mail m WHERE m.reply_to = ?1
                AND json_extract(m.record, '$.mail.kind') = 'answer')",
             [correlation_id.to_string()],

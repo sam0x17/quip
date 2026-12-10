@@ -325,6 +325,10 @@ pub enum MailEvent {
         mail_kind: MailKind,
         peer: SessionId,
     },
+    /// The recipient's own wait timed out before it resolved.
+    WaitTimedOut {
+        wait: AgentWait,
+    },
     /// An event this build does not know.
     #[serde(other)]
     Unknown,
@@ -334,6 +338,12 @@ impl MailEvent {
     /// Notices that never start or continue a turn by themselves.
     pub fn quiet(&self) -> bool {
         matches!(self, Self::Reconciled { .. } | Self::UserActed { .. })
+    }
+
+    /// Notes a session gets about itself that start its turn, where its other
+    /// notes to itself wait for a turn that starts for another reason.
+    pub fn wakes_its_subject(&self) -> bool {
+        matches!(self, Self::WaitTimedOut { .. })
     }
 }
 
@@ -735,11 +745,37 @@ pub struct AgentSendArgs {
     pub attachments: Vec<BlobRef>,
 }
 
+/// What an `agent_wait` call waits for. With `timeout_seconds`, the wait
+/// also ends that long after it was registered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AgentWait {
-    Child { agent_id: AgentId },
-    Answer { correlation_id: MailId },
+    Child {
+        agent_id: AgentId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_seconds: Option<u32>,
+    },
+    Answer {
+        correlation_id: MailId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_seconds: Option<u32>,
+    },
+}
+
+impl AgentWait {
+    /// The longest timeout a wait accepts: one day.
+    pub const MAX_TIMEOUT_SECONDS: u32 = 86_400;
+
+    pub fn timeout_seconds(&self) -> Option<u32> {
+        match self {
+            Self::Child {
+                timeout_seconds, ..
+            }
+            | Self::Answer {
+                timeout_seconds, ..
+            } => *timeout_seconds,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

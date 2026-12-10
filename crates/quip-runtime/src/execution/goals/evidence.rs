@@ -111,8 +111,8 @@ pub(super) fn settle(
     }
     if let Some(wait) = tx.agent_wait(run.session_id)? {
         let reason = match wait {
-            AgentWait::Child { agent_id } => WaitReason::Child { session: agent_id },
-            AgentWait::Answer { correlation_id } => WaitReason::AgentAnswer { correlation_id },
+            AgentWait::Child { agent_id, .. } => WaitReason::Child { session: agent_id },
+            AgentWait::Answer { correlation_id, .. } => WaitReason::AgentAnswer { correlation_id },
         };
         return Ok((progress, AttemptDirective::Wait(reason), None));
     }

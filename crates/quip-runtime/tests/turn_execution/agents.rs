@@ -2959,7 +2959,10 @@ async fn status_mail_replaces_children_settled_prose() {
     assert_eq!(
         started.trigger,
         AgentTurnTrigger::WaitResolved {
-            wait: AgentWait::Child { agent_id: child.id }
+            wait: AgentWait::Child {
+                agent_id: child.id,
+                timeout_seconds: None
+            }
         }
     );
     acknowledge(&mut client, call, &run).await;

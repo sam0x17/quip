@@ -263,6 +263,9 @@ pub(crate) struct Supervisor {
     goal_wake_at: Option<TimestampMs>,
     /// When rate limits let deferred agent mail start its turn.
     agent_wake_at: Option<TimestampMs>,
+    /// When the next agent notice is due: a wait timeout, a cycle notice or
+    /// a reminder.
+    agent_notice_at: Option<TimestampMs>,
     tasks: JoinSet<(RunLease, std::result::Result<(), String>)>,
     branch_summaries: branch_summary::BranchSummaries,
     user_shells: user_shell::UserShells,
@@ -316,6 +319,7 @@ impl Supervisor {
             active: HashMap::new(),
             goal_wake_at: None,
             agent_wake_at: None,
+            agent_notice_at: None,
             tasks: JoinSet::new(),
             branch_summaries: branch_summary::BranchSummaries::default(),
             user_shells: Default::default(),

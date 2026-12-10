@@ -169,3 +169,12 @@ pub(super) fn envelope(
         awaited: awaited.iter().map(|q| obligation(q, q.owner)).collect(),
     }))
 }
+
+/// Send every notice due at `now`, and return when the next one is due.
+pub(super) fn send_due(
+    c: &Connection,
+    limits: &MailLimits,
+    now: TimestampMs,
+) -> Result<Option<TimestampMs>> {
+    turns::time_out_waits(c, limits, now)
+}
