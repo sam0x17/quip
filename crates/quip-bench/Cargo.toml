@@ -30,10 +30,11 @@ quip-runtime = { workspace = true, features = ["client"] }
 # The OpenAI stream builders the provider fakes share. A harness may depend on
 # the other harness by path of any kind; neither is ever packaged.
 quip-test-support = { path = "../quip-test-support" }
+# The per-key fixture lock.
+fs2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-uuid.workspace = true
-
-[dev-dependencies]
+# Fixtures build in a temporary directory beside their final one.
 tempfile.workspace = true
+uuid.workspace = true

@@ -1799,6 +1799,7 @@ dependencies = [
 name = "quip-bench"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "fs2",
  "quip-agent",
  "quip-models",
  "quip-runtime",

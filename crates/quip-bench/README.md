@@ -93,6 +93,50 @@ user shell commands, custom messages and tree labels appear at per-mille
 rates of nodes; 5% of user turns leave an abandoned side branch. The tail and
 small sessions use a lighter mix.
 
+## Fixture stores (`fixtures`)
+
+`FixtureCache::open(root, guard)` opens a cache root the guard accepts;
+`FixtureCache::default_root()` is `<checkout>/.local/perf/fixtures` (ignored by
+Git) for a harness built from a checkout and `~/.cache/quip-perf` otherwise.
+`cache.fixture(profile, seed)` returns the cached fixture or builds it:
+
+```text
+<root>/<key>.lock                  per-key lock
+<root>/<key>/manifest.json         format quip-perf-fixture/1
+<root>/<key>/journal.sqlite3       closed, so its write-ahead log is checkpointed
+<root>/<key>/blobs/
+<root>/<key>/environments/
+<root>/<key>/cwd-template/         the project, a Git checkout on main
+<root>/cwd/<key>/project dir/      the cwd every fixture session records
+<root>/cwd/<key>/home/             HOME in the environment snapshots
+```
+
+The key is `<profile>-s<seed>-d<digest12>-j<SCHEMA_VERSION>`. Its digest
+covers the generated content, the cache root (which fixes the cwd and home
+paths), the project template and the snapshot's search path, so a generator,
+serialization, template, location or schema change builds a new fixture. A
+manifest that does not match, a journal without a SQLite header or a missing
+part also rebuilds it, and `cache.rebuild(profile, seed)` forces a build.
+
+A builder holds the key's lock exclusively, builds into
+`<key>.tmp-<random>` through `StoreSink`, checks that the stored history has
+the generated digest and that closing the journal left no write-ahead log,
+removes the copies that lazily activated schema steps save, writes the
+manifest and renames the directory into place. Concurrent builders in threads
+or processes produce one fixture. The returned `Fixture` holds the lock
+shared until it is dropped; `reset_cwd` takes it exclusively while it
+recreates the project directory from the template, so a run starts from the
+same files and Git state. `copy_state(destination)` copies the journal, blobs
+and snapshots into an empty state directory for one run and marks it as the
+harness's. A fixture never contains `binding.json`; the run's daemon writes
+its own.
+
+Fixtures keep the journal at the schema step their commands needed (the base
+step for every profile but `host-heavy`, whose archives activate the last
+one); `manifest.journal_user_version` records it. In a release build on an M-series Mac,
+`long` builds in about a second (14 MB of journal), `xl` in about 3 s
+(130 MB) and `host-heavy` in about 45 s (490 MB).
+
 ## Guard (`guard`)
 
 Before the harness creates, writes or copies into a directory it asks a

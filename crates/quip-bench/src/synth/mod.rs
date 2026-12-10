@@ -23,6 +23,7 @@ mod store_sink;
 mod system;
 
 pub use clock::{EPOCH_MS, IdClock, NEWER_EPOCH_MS, NODE_STEP_MS, TAIL_EPOCH_MS};
+pub use corpus::PROJECT_FILES;
 pub use mix::{Bytes, Mix};
 pub use png::{IMAGE_SIDE, minimum_bytes as minimum_png_bytes, png};
 pub use rng::SplitMix64;

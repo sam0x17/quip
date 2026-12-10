@@ -1,11 +1,13 @@
 //! Quip's performance harness.
 //!
 //! [`synth`] generates deterministic synthetic histories from a profile and a
-//! seed. The rest of the harness (fixture caches, the fake backend, the
-//! scenario runner and its reports) builds on it. This crate is a workspace
-//! harness: it is never published, and product crates may use it only as a
-//! path-only development dependency.
+//! seed, [`fixtures`] builds them into cached journals through the real
+//! command path, and [`guard`] keeps every path the harness touches away from
+//! live installations. The fake backend, scenario runner and reports build on
+//! them. This crate is a workspace harness: it is never published, and
+//! product crates may use it only as a path-only development dependency.
 
+pub mod fixtures;
 pub mod guard;
 pub mod synth;
 
@@ -22,6 +24,8 @@ pub enum Error {
     Generation(String),
     /// A path the guard keeps the harness away from.
     Refused(String),
+    /// A fixture that cannot be built or used.
+    Fixture(String),
 }
 
 impl fmt::Display for Error {
@@ -33,6 +37,7 @@ impl fmt::Display for Error {
             Error::Json(error) => write!(f, "JSON: {error}"),
             Error::Generation(message) => write!(f, "generation: {message}"),
             Error::Refused(message) => write!(f, "refused: {message}"),
+            Error::Fixture(message) => write!(f, "fixture: {message}"),
         }
     }
 }
@@ -44,7 +49,7 @@ impl std::error::Error for Error {
             Error::Runtime(error) => Some(error),
             Error::Io(error) => Some(error),
             Error::Json(error) => Some(error),
-            Error::Generation(_) | Error::Refused(_) => None,
+            Error::Generation(_) | Error::Refused(_) | Error::Fixture(_) => None,
         }
     }
 }

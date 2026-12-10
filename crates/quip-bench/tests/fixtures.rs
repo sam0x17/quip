@@ -1,0 +1,325 @@
+//! Fixture stores: keys, concurrent builders, the guard, and what a run sees
+//! when it opens a copy.
+
+use quip_bench::{
+    Error,
+    fixtures::{Fixture, FixtureCache, MANIFEST_FORMAT},
+    guard::{Guard, HARNESS_MARKER},
+    synth::{self, MemorySink, Profile, TAIL_NODES, tail_marker},
+};
+use quip_runtime::EnvironmentStore;
+use quip_store::{BlobStore, SCHEMA_VERSION, Store};
+use quip_test_support::process::ChildGuard;
+use quip_types::{ContentBlock, NodePayload};
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{Arc, Barrier},
+    time::Duration,
+};
+
+/// A temporary home whose live directories the guard protects, and a cache
+/// beside it.
+struct Cache {
+    _root: tempfile::TempDir,
+    home: PathBuf,
+    base: PathBuf,
+    cache: FixtureCache,
+}
+
+fn guard(home: &Path) -> Guard {
+    Guard::with_home(home, []).unwrap()
+}
+
+fn cache() -> Cache {
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().canonicalize().unwrap();
+    let home = base.join("home");
+    std::fs::create_dir(&home).unwrap();
+    let cache = FixtureCache::open(base.join("fixtures"), guard(&home)).unwrap();
+    Cache {
+        _root: root,
+        home,
+        base,
+        cache,
+    }
+}
+
+#[test]
+fn keys_follow_content_location_and_schema() {
+    let cache = cache();
+    let tail = cache.cache.key(Profile::Tail, 1).unwrap();
+    assert!(tail.starts_with("tail-s1-d"), "{tail}");
+    assert!(tail.ends_with(&format!("-j{SCHEMA_VERSION}")), "{tail}");
+    assert_eq!(
+        tail.len(),
+        "tail-s1-d".len() + 12 + 2 + SCHEMA_VERSION.to_string().len()
+    );
+    assert_eq!(cache.cache.key(Profile::Tail, 1).unwrap(), tail);
+    // The tail profile's session depends on the seed even though its tail
+    // does not.
+    assert_ne!(cache.cache.key(Profile::Tail, 2).unwrap(), tail);
+    let small = cache.cache.key(Profile::Small, 1).unwrap();
+    assert!(small.starts_with("small-s1-d"));
+    let digest = |key: &str| key.split("-d").nth(1).unwrap()[..12].to_owned();
+    assert_ne!(digest(&small), digest(&tail));
+    // The cwd every session records lives under the cache, so another cache
+    // has other keys for the same content.
+    let elsewhere =
+        FixtureCache::open(cache.base.join("other fixtures"), guard(&cache.home)).unwrap();
+    assert_ne!(elsewhere.key(Profile::Tail, 1).unwrap(), tail);
+    assert!(
+        cache
+            .cache
+            .key(Profile::Active(64_000), 1)
+            .unwrap()
+            .starts_with("active@64000-s1-d")
+    );
+}
+
+#[test]
+fn a_tail_fixture_opens_from_a_copy_with_its_tail_and_snapshot() {
+    let cache = cache();
+    let mut fixture = cache.cache.fixture(Profile::Tail, 1).unwrap();
+    assert!(fixture.built);
+    let manifest = fixture.manifest.clone();
+    assert_eq!(manifest.format, MANIFEST_FORMAT);
+    assert_eq!(manifest.journal_schema, SCHEMA_VERSION);
+    assert_eq!(manifest.target.nodes, TAIL_NODES + 1);
+    assert_eq!(
+        manifest.digest,
+        synth::summarize(Profile::Tail, 1).unwrap().digest
+    );
+    assert!(manifest.commands as usize > manifest.stats.nodes);
+    assert_eq!(
+        manifest.project,
+        cache
+            .cache
+            .root()
+            .join("cwd")
+            .join(fixture.key())
+            .join("project dir")
+    );
+
+    // The cache holds no binding, write-ahead log or migration backup.
+    let names: Vec<_> = std::fs::read_dir(&fixture.directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    let mut sorted = names.clone();
+    sorted.sort();
+    assert_eq!(
+        sorted,
+        [
+            "blobs",
+            "cwd-template",
+            "environments",
+            "journal.sqlite3",
+            "manifest.json"
+        ],
+        "{names:?}"
+    );
+
+    let state = cache.base.join("run 1/state");
+    let copied = fixture.copy_state(&state).unwrap();
+    assert!(copied.join(HARNESS_MARKER).is_file());
+    let store = Store::open(copied.join("journal.sqlite3")).unwrap();
+    let session = store.get_session(manifest.target.session_id).unwrap();
+    assert_eq!(session.cwd, manifest.project.to_str().unwrap());
+    let page = store
+        .read_branch(manifest.target.branch_id, None, 100)
+        .unwrap();
+    assert_eq!(page.len(), 100);
+    assert_eq!(page[0].id, manifest.target.head);
+    let NodePayload::Message(last) = &page[0].payload else {
+        panic!("the tail ends with an answer");
+    };
+    let ContentBlock::Text { text } = last.content.last().unwrap() else {
+        panic!("the answer ends with text");
+    };
+    assert!(text.ends_with(&tail_marker()));
+    let mut memory = MemorySink::new();
+    synth::generate(Profile::Tail, 1, &mut memory).unwrap();
+    let path = memory.path(manifest.target.session_id);
+    let newest: Vec<_> = path
+        .iter()
+        .rev()
+        .take(100)
+        .map(|node| (*node).clone())
+        .collect();
+    assert_eq!(page, newest);
+
+    let blobs = BlobStore::open(copied.join("blobs")).unwrap();
+    for blob in memory.blobs.values() {
+        blobs.open_reader(&blob.reference).unwrap();
+    }
+    let environments = EnvironmentStore::open(&copied).unwrap();
+    let variables = environments
+        .load(session.environment.expect("the target has a snapshot"))
+        .unwrap();
+    let home = manifest.home.clone().into_os_string();
+    assert_eq!(
+        variables,
+        [
+            ("PATH".into(), synth::SNAPSHOT_PATH.into()),
+            ("HOME".into(), home)
+        ]
+    );
+    drop(store);
+
+    // A second copy needs an empty directory.
+    assert!(fixture.copy_state(&state).is_err());
+
+    // The project is a Git checkout on main, and a reset undoes a run's
+    // changes.
+    let project = fixture.project().to_owned();
+    assert_eq!(
+        std::fs::read_to_string(project.join(".git/HEAD")).unwrap(),
+        "ref: refs/heads/main\n"
+    );
+    assert!(project.join(".git/refs/heads/main").is_file());
+    std::fs::write(project.join("src/lib.rs"), "changed").unwrap();
+    std::fs::write(project.join("new file"), "added").unwrap();
+    fixture.reset_cwd().unwrap();
+    assert!(
+        std::fs::read_to_string(project.join("src/lib.rs"))
+            .unwrap()
+            .starts_with("pub mod parser;")
+    );
+    assert!(!project.join("new file").exists());
+    assert!(manifest.home.is_dir());
+
+    // A second request finds the fixture.
+    let again = cache.cache.fixture(Profile::Tail, 1).unwrap();
+    assert!(!again.built);
+    assert_eq!(again.manifest, manifest);
+}
+
+#[test]
+fn a_small_fixture_shares_the_tail() {
+    let cache = cache();
+    let small = cache.cache.fixture(Profile::Small, 1).unwrap();
+    let state = small.copy_state(&cache.base.join("small state")).unwrap();
+    let store = Store::open(state.join("journal.sqlite3")).unwrap();
+    let page = store
+        .read_branch(small.manifest.target.branch_id, None, 100)
+        .unwrap();
+    let mut memory = MemorySink::new();
+    synth::generate(Profile::Tail, 1, &mut memory).unwrap();
+    let tail = memory.path(memory.sessions[0].id);
+    for (stored, generated) in page.iter().zip(tail.iter().rev()) {
+        assert_eq!(stored.id, generated.id);
+        assert_eq!(stored.payload, generated.payload);
+    }
+    assert!(small.manifest.target.nominal_tokens > 120_000);
+}
+
+#[test]
+fn a_damaged_fixture_is_rebuilt() {
+    let cache = cache();
+    let first = cache.cache.fixture(Profile::Tail, 1).unwrap();
+    let directory = first.directory.clone();
+    let manifest = first.manifest.clone();
+    drop(first);
+    std::fs::write(directory.join("manifest.json"), "{").unwrap();
+    let rebuilt = cache.cache.fixture(Profile::Tail, 1).unwrap();
+    assert!(rebuilt.built);
+    assert_eq!(rebuilt.manifest.digest, manifest.digest);
+    drop(rebuilt);
+    std::fs::write(directory.join("journal.sqlite3"), "not a journal").unwrap();
+    assert!(cache.cache.fixture(Profile::Tail, 1).unwrap().built);
+    let forced = cache.cache.rebuild(Profile::Tail, 1).unwrap();
+    assert!(forced.built);
+    assert!(!cache.cache.fixture(Profile::Tail, 1).unwrap().built);
+}
+
+#[test]
+fn concurrent_threads_build_one_fixture() {
+    let cache = cache();
+    let barrier = Arc::new(Barrier::new(2));
+    let builders: Vec<_> = (0..2)
+        .map(|_| {
+            let cache = cache.cache.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                let fixture: Fixture = cache.fixture(Profile::Tail, 1).unwrap();
+                (fixture.built, fixture.manifest)
+            })
+        })
+        .collect();
+    let results: Vec<_> = builders
+        .into_iter()
+        .map(|builder| builder.join().unwrap())
+        .collect();
+    assert_eq!(results.iter().filter(|(built, _)| *built).count(), 1);
+    assert_eq!(results[0].1, results[1].1);
+}
+
+const BUILDER_ROOT: &str = "QUIP_BENCH_TEST_FIXTURE_ROOT";
+const BUILDER_HOME: &str = "QUIP_BENCH_TEST_FIXTURE_HOME";
+
+quip_test_support::helper!(fixture_builder_process, {
+    let root = std::env::var_os(BUILDER_ROOT).unwrap();
+    let home = PathBuf::from(std::env::var_os(BUILDER_HOME).unwrap());
+    let cache = FixtureCache::open(root, guard(&home)).unwrap();
+    let fixture = cache.fixture(Profile::Tail, 1).unwrap();
+    println!("built={}", fixture.built);
+});
+
+#[test]
+fn concurrent_processes_build_one_fixture() {
+    let cache = cache();
+    let builders: Vec<_> = (0..2)
+        .map(|_| {
+            ChildGuard::spawn(
+                quip_test_support::reexec!(fixture_builder_process)
+                    .env(BUILDER_ROOT, cache.cache.root())
+                    .env(BUILDER_HOME, &cache.home)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null()),
+            )
+            .unwrap()
+        })
+        .collect();
+    let mut built = 0;
+    for mut builder in builders {
+        let mut output = String::new();
+        std::io::Read::read_to_string(&mut builder.stdout().unwrap(), &mut output).unwrap();
+        let status = builder.wait_within(Duration::from_secs(120));
+        assert!(status.success(), "builder failed: {status}");
+        assert!(output.contains("built="), "the helper ran: {output}");
+        built += usize::from(output.contains("built=true"));
+    }
+    assert_eq!(built, 1);
+    let entries = std::fs::read_dir(cache.cache.root()).unwrap().count();
+    // The fixture, its lock and the cwd directory; no staging directory.
+    assert_eq!(entries, 3);
+}
+
+#[test]
+fn the_guard_keeps_caches_and_copies_out_of_live_installations() {
+    let cache = cache();
+    let live = cache.home.join(".local/share/quip");
+    let refused = |result: Result<_, Error>| {
+        assert!(matches!(result, Err(Error::Refused(_))), "{result:?}");
+    };
+    refused(FixtureCache::open(live.join("fixtures"), guard(&cache.home)).map(|_| ()));
+    refused(FixtureCache::open(cache.home.join(".quip"), guard(&cache.home)).map(|_| ()));
+    assert!(!live.exists(), "nothing was created");
+    let fixture = cache.cache.fixture(Profile::Tail, 1).unwrap();
+    refused(fixture.copy_state(&live).map(|_| ()));
+    refused(
+        fixture
+            .copy_state(&cache.home.join(".strapon/state"))
+            .map(|_| ()),
+    );
+    let foreign = cache.base.join("foreign");
+    std::fs::create_dir(&foreign).unwrap();
+    std::fs::write(foreign.join("binding.json"), "{}").unwrap();
+    refused(fixture.copy_state(&foreign).map(|_| ()));
+    let managed = cache.base.join("managed");
+    std::fs::create_dir_all(managed.join("service")).unwrap();
+    std::fs::write(managed.join("service/owner.json"), "{}").unwrap();
+    refused(fixture.copy_state(&managed.join("state")).map(|_| ()));
+}
