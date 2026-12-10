@@ -101,29 +101,36 @@ pub(crate) struct SelectItem {
     pub(crate) value: String,
     pub(crate) label: String,
     pub(crate) description: String,
+    /// The label, or the value when the label is empty, on one safe line.
+    shown: String,
 }
 
 impl SelectItem {
-    /// Label and description may be untrusted, such as names and tool
-    /// descriptions from an MCP server: both become terminal-safe single lines.
+    /// Value, label and description may be untrusted, such as names and tool
+    /// descriptions from an MCP server: what the list shows of them becomes
+    /// terminal-safe single lines. The value itself is kept as given.
     pub(crate) fn new(
         value: impl Into<String>,
         label: impl AsRef<str>,
         description: impl AsRef<str>,
     ) -> Self {
+        let value = value.into();
+        let label = single_line(label.as_ref());
+        let shown = if label.is_empty() {
+            single_line(&value)
+        } else {
+            label.clone()
+        };
         Self {
-            value: value.into(),
-            label: single_line(label.as_ref()),
+            value,
+            label,
             description: single_line(description.as_ref()),
+            shown,
         }
     }
 
     pub(crate) fn display(&self) -> &str {
-        if self.label.is_empty() {
-            &self.value
-        } else {
-            &self.label
-        }
+        &self.shown
     }
 }
 

@@ -264,6 +264,16 @@ fn items_keep_untrusted_text_on_one_safe_line() {
     assert_eq!(item.label, "evil name");
     assert_eq!(item.description, "line one line two");
     assert_eq!(SelectItem::new("raw", "", "").display(), "raw");
+    // A value shown for an empty label is made safe too, and kept as given.
+    let raw = "srv\u{202e}\u{1b}[2J\nname\u{7}";
+    let item = SelectItem::new(raw, "", "");
+    assert_eq!(item.value, raw);
+    assert_eq!(item.label, "");
+    assert_eq!(item.display(), "srv name");
+    assert_eq!(
+        list_rows(&SelectList::new(vec![item], 5), 30),
+        ["<→ srv name>"]
+    );
 }
 
 #[test]
