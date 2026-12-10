@@ -39,8 +39,11 @@ pub enum DaemonAction {
     Status,
     /// Restore the prior owned registration, or remove the first installation; stop it first.
     Rollback,
-    /// Bind the state directory to these state and config paths after moving it or
-    /// choosing another config home. No daemon may run; prints a JSON report.
+    /// Bind a moved state directory or another config home; no daemon may run.
+    ///
+    /// Records --state-dir and --config-dir as the state directory's binding, refusing
+    /// while the change would strand settings, a service or agent worktrees, and prints
+    /// a JSON report.
     Rebind(Rebind),
     /// Internal entry used by a verified per-user service registration.
     #[command(hide = true)]

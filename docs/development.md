@@ -240,6 +240,47 @@ interrupt the wait, run `quip update --wait` to continue the queued update.
 Quip finds the installed `quip` command on PATH, including Cargo installations.
 Use `--install-path` to choose a different entry. Queued updates remember that path.
 
+### Move a state or config directory
+
+The first daemon on a state directory records the canonical state and config
+directories in its `binding.json`. A daemon started on other directories
+refuses and prints the command that changes the binding:
+
+```sh
+quip --state-dir NEW_STATE --config-dir CONFIG daemon rebind --offline
+```
+
+`quip doctor`, print mode, a terminal chat that finds no daemon, and the
+service commands print the same command. Rebind runs only while no daemon owns
+the state directory, so stop it first. On a terminal it asks for
+confirmation; elsewhere pass `--yes`. It prints a JSON report of the previous
+and new directories, or `{"rebound": false}` when the binding already names
+them. The binding file stays at version 1 and records the previous pair in
+`rebound_from`, which older builds ignore.
+
+Rebind refuses when the change would strand something, and says what to do:
+
+- The new config directory has no `settings.toml`, but the previous one has.
+  Move or copy the config directory, or pass `--allow-empty-config`. Rebind
+  never copies config content.
+- The user service registered for the previous binding is still installed.
+  Quip's service commands cannot reach it once the binding changes, so the
+  refusal prints the `launchctl` or `systemctl` commands that remove it. Run
+  `quip daemon install` after rebinding.
+- The new config's `service` directory was installed for another binding.
+  Rename it aside, then run `quip daemon install` after rebinding.
+- Chats work under the previous state directory, such as agents in its
+  worktrees. Finish or cancel running ones from the old location. Finished and
+  deleted ones would keep pointing there, so move the state directory back to
+  keep using them.
+- The previous state directory still exists and is bound to itself, so the new
+  one is a copy. `--independent-copy` makes the copy a separate installation.
+  It shares the repositories' agent worktree registrations and branch names
+  with the original, which keeps its service.
+
+A rebind interrupted before its final rename leaves the previous binding in
+place, and the next rebind removes its temporary file.
+
 ### Lightpanda browser tools
 
 Set `lightpanda_executable` at the top level of `~/.quip/settings.toml` to the
