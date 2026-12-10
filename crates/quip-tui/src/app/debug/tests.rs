@@ -549,6 +549,52 @@ fn debug_works_while_a_command_is_pending_or_a_turn_runs() {
 }
 
 #[test]
+fn alt_enter_queues_debug_as_a_follow_up_during_a_turn_as_pi_does() {
+    let (mut app, state) = chat_with_state();
+    app.run = Some(running(&app));
+    let (tx, mut rx) = mpsc::channel(4);
+    app.editor.set_text("/debug").unwrap();
+    app.key(key(KeyCode::Enter, KeyModifiers::ALT), &tx);
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        Action::QueueInput { kind: QueuedInputKind::FollowUp, text, .. } if text == "/debug"
+    ));
+    assert!(!log_path(&state).exists());
+    assert!(app.editor.is_empty());
+    // Pi's `handleFollowUp` keeps it in the input history.
+    app.update(Update::Accepted);
+    app.editor.history_previous();
+    assert_eq!(app.editor.text(), "/debug");
+    // Enter during the turn still writes the log.
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert!(log_path(&state).exists());
+    assert!(rx.try_recv().is_err());
+    fs::remove_file(log_path(&state)).unwrap();
+
+    // With no turn running, Alt+Enter is Enter.
+    app.run = None;
+    app.editor.set_text("/debug").unwrap();
+    app.key(key(KeyCode::Enter, KeyModifiers::ALT), &tx);
+    assert!(log_path(&state).exists());
+    assert!(rx.try_recv().is_err());
+    fs::remove_file(log_path(&state)).unwrap();
+
+    // During compaction Pi queues the follow-up. Quip queues nothing then, so the draft waits.
+    app.editor.set_text("/compact").unwrap();
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert!(matches!(rx.try_recv().unwrap(), Action::Compact(_)));
+    assert!(app.compaction.is_some());
+    app.editor.set_text("/debug").unwrap();
+    app.key(key(KeyCode::Enter, KeyModifiers::ALT), &tx);
+    assert_eq!(app.editor.text(), "/debug");
+    assert!(!log_path(&state).exists());
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert!(log_path(&state).exists());
+    assert!(app.editor.is_empty());
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
 fn shift_ctrl_d_writes_the_log_over_the_tree_settings_and_search() {
     let (mut app, state) = chat_with_state();
     let (tx, mut rx) = mpsc::channel(4);

@@ -1566,9 +1566,13 @@ impl App {
     }
 
     fn submit(&mut self, actions: &mpsc::Sender<Action>, kind: QueuedInputKind) -> bool {
-        // Pi handles `/debug` before every other command, template and prompt, whatever the
-        // chat is doing, and leaves it out of the input history.
-        if debug::is_command(self.editor.text()) {
+        // Alt+Enter during a turn or compaction is Pi's `handleFollowUp`, which passes the text
+        // on as a follow-up message, so neither `/debug` nor `!` runs there.
+        let follow_up =
+            kind == QueuedInputKind::FollowUp && (self.is_working() || self.compaction.is_some());
+        // Otherwise Pi handles `/debug` before every other command, template and prompt,
+        // whatever the chat is doing, and leaves it out of the input history.
+        if !follow_up && debug::is_command(self.editor.text()) {
             // Pi always has a session here. Without a chat, the screen may still name one just
             // deleted, which must not reach the file if it was ephemeral.
             if self.session.is_none() {
@@ -1580,10 +1584,7 @@ impl App {
             self.write_debug_log();
             return false;
         }
-        if (!self.pending || self.compaction.is_some())
-            && !(kind == QueuedInputKind::FollowUp
-                && (self.is_working() || self.compaction.is_some()))
-            && self.submit_shell(actions)
+        if (!self.pending || self.compaction.is_some()) && !follow_up && self.submit_shell(actions)
         {
             return false;
         }
@@ -1615,7 +1616,8 @@ impl App {
                     .iter()
                     .any(|template| template.name == name)
             });
-            if !template {
+            // `/debug` is not one of Quip's commands, and Pi queues it as text.
+            if !template && !(follow_up && debug::is_command(input)) {
                 return self.command(input, actions);
             }
         }

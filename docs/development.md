@@ -887,10 +887,11 @@ chat, every row and the messages read `<omitted: ephemeral chat>`, and only
 the row widths remain. The rows are left out the same way while the resume
 picker names an ephemeral chat, in a row, a row's rename or delete prompt, or
 the note that it was deleted; a persistent chat's messages are still written.
-As in Pi, `/debug` works while a turn runs, is not in
-the slash menu or the input history, and only the exact text counts:
-`/debug` with arguments is ordinary input, so a prompt template named `debug`
-still runs. A write that fails shows `Debug log failed:` and the error in the
+As in Pi, `/debug` works while a turn runs, is not in the slash menu or the
+input history, and only the exact text counts: `/debug` with arguments is
+ordinary input, so a prompt template named `debug` still runs. Alt+Enter
+during a turn queues `/debug` as a follow-up message instead, as Pi does. A
+write that fails shows `Debug log failed:` and the error in the
 status line. Pi always has a session open; Quip writes the log only while a
 chat is attached, and without one `/debug` asks you to open a chat.
 
