@@ -42,6 +42,7 @@ refresh would add, remove or change, never their values.";
 
 #[derive(Args, Debug)]
 pub struct RefreshEnvArgs {
+    /// The chat to bind.
     pub id: SessionId,
     /// Move the chat to this existing directory for good.
     #[arg(long)]

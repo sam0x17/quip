@@ -677,7 +677,8 @@ from its blob store, so the original file can be gone. A successful
 reconversion writes a new import revision under the same session ID and
 advances the journal to schema 9. Both revisions can export the original
 bytes. If the chat has no environment yet, run `bind-session` as shown above
-with the current session metadata revision before restarting the daemon.
+with the current session metadata revision before restarting the daemon, or
+run `quip session refresh-env SESSION_ID --cwd DIR` once it runs.
 
 ### Chat history
 
@@ -858,8 +859,8 @@ Current limits:
   terminal still open from an older build gets a mismatch from an updated
   daemon; open it again. Run `quip restart` after updating.
 - A Pi file is committed before its environment is bound. If binding fails,
-  the chat stays unbound; run `quip migration bind-session` while the daemon is
-  stopped.
+  the chat stays unbound; run `quip session refresh-env SESSION_ID --cwd DIR`
+  while the daemon runs, or `quip migration bind-session` while it is stopped.
 - The HTML page has no syntax highlighting and no search, which need
   scripts. Its tree filters hide entries but keep the full tree's indentation,
   and its sidebar opens with a toggle on narrow screens.
@@ -1763,6 +1764,29 @@ Pi. Combined input is limited to 4 MiB; larger inline messages are uploaded as
 text blobs before the turn is submitted. Input above the limit is rejected. Plain
 output retrieves the full final text from stored blobs when needed.
 
+Print mode attached to a chat whose stored directory no longer exists stops
+before it applies model flags or starts a turn, prints Pi's error in red on
+stderr and exits 1. The session file line names the journal, as `/session`
+does:
+
+```text
+Stored session working directory does not exist: /old/project
+Session file: /state/directory/journal.sqlite3
+Current working directory: /current/directory
+```
+
+A chat with a directory override, as after Pi's "Continue in", runs in that
+directory while it exists instead, and print mode writes `Using working
+directory DIR (stored directory is missing)` on stderr. Pi cannot record such
+a choice, so it has no such case. Ephemeral chats are not checked, as Pi does
+not check in-memory sessions. `--continue` still matches the stored
+directory, so an override does not move a chat to another project. A chat,
+in print mode or in the terminal, started from a directory that was removed
+prints Pi's `Error: The current working directory no longer exists. Change to
+an existing directory and try again.` in red and exits 1 before any flag is
+read. `.local/verification/env-print-missing-cwd.py` compares both cases with
+Pi 1.8.0, with temporary directories and a journal-only daemon.
+
 `--json` emits versioned JSONL records for session start, durable journal events,
 preview snapshots, and run end. Preview cursors and journal cursors are separate;
 each preview replaces the previous display snapshot for its lease. Partial tool
@@ -1934,9 +1958,43 @@ so a directory that comes back (a volume mounted again) or a change committed
 while no daemon with a model ran lets the goal run too. Once a refresh or
 override has committed, its reply is the receipt: a goal the daemon cannot
 re-evaluate is reported on the daemon's standard error by its chat ID and the
-error kind only. The terminal client's `/env refresh` and
-`quip session refresh-env`, which the messages name, are still to come; until
-then, a client of the protocol sends the session environment request itself.
+error kind only. The messages name the terminal client's `/env refresh`,
+which is still to come, and `quip session refresh-env`.
+
+```sh
+quip session refresh-env CHAT_ID --dry-run       # names that would change
+quip session refresh-env CHAT_ID                 # bind this terminal's environment
+quip session refresh-env CHAT_ID --cwd /new/dir  # and move the chat for good
+```
+
+`quip session refresh-env` captures the environment of the terminal that runs
+it and binds the chat to it from the chat's next turn, `!` command or goal
+step. It prints the receipt as JSON; `live_run` says that a running turn keeps
+the previous snapshot until it ends. `--cwd` also moves the chat's stored
+directory and clears its directory override. Agent chats that still share the
+chat's previous snapshot are rebound with it, and with `--cwd` those working in
+the chat's previous directory move with it; `--no-descendants` leaves them as
+they are. `--revision N` names the metadata revision to expect, which is
+otherwise read from the daemon. The command also gives an imported chat
+without an environment its first one, with `--cwd` for its directory.
+`--dry-run` captures and sends nothing. It prints the revision, the number of
+variables in the snapshot and in this terminal, and the names a refresh would
+add, remove or change, never a value; names that are not UTF-8 are shown
+lossily and control characters escaped. When the chat's snapshot cannot be
+read, the snapshot count is `null`, `problem` says why (`not_bound`, `missing`,
+`unreadable` or `invalid`), and every name of this terminal is listed as added.
+
+A refusal from the daemon (a failed snapshot or directory check, a revision
+conflict, which names the current revision, or an archived chat) deletes the
+snapshot the command captured and exits 3; an unknown chat exits 7, and a
+`--cwd` that does not exist exits 7 before anything is captured. After a lost
+reply, a timeout, a busy daemon or an internal error, the command sends the
+same request again, up to three times in all, so a refresh that committed
+returns its receipt. If none answers, it keeps the snapshot, since the chat
+may now be bound to it, and exits 1, or 8 when no daemon runs; check
+`quip session show CHAT_ID` before refreshing again. The command refuses to run
+where `QUIP_TOOL_PROCESS` is set; nothing sets that variable yet, and it will
+mark the processes a chat's tools start.
 
 The first refresh or override takes the environment-binding schema step and
 saves a verified backup of the previous schema; a refused change takes no step
