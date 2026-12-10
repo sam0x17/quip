@@ -2609,7 +2609,10 @@ measured client is not mixed with its daemon. `quip-perf __daemon --state-dir
 endpoint, as `quip_runtime::serve` does; a daemon binds only an empty state
 directory, so it binds the copy first (`daemon::adopt`: the copy moves aside,
 a daemon binds the empty directory, and the copy moves back beside its
-`binding.json`). It refuses live directories, prints `ready` once it accepts
+`binding.json`). It creates a missing config directory with mode 0700 and
+checks that both directories are private, as the daemon requires, before the
+copy moves; if binding fails anyway, what the daemon wrote goes and the copy
+moves back unbound. It refuses live directories, prints `ready` once it accepts
 clients, and with `--until-stdin-closes` stops when its standard input closes.
 `daemon::DaemonProcess` starts it on a copy under `/tmp`, without the
 environment's `QUIP_*`, `STRAPON_*` and `QWEN*` variables

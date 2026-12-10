@@ -17,8 +17,9 @@ use quip_runtime::{Client, RuntimeError, RuntimePaths};
 use quip_test_support::dirs::RuntimeDirs;
 use std::{
     ffi::OsString,
-    fs,
+    fs::{self, DirBuilder},
     io::{BufRead, BufReader, ErrorKind},
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::Path,
     process::{Child, ChildStdin, Command, Stdio},
     sync::mpsc,
@@ -137,6 +138,12 @@ pub fn needs_adoption(state: &Path) -> bool {
 /// servable: moves it aside, lets a daemon bind the empty directory, clears
 /// what that daemon created there apart from its binding and lock, and moves
 /// the copy back. The copy must not be bound yet.
+///
+/// The state and config directories must be private ([`check_private`]), as
+/// the daemon requires, before anything moves. When binding fails, whatever
+/// the daemon created goes and the copy moves back, so it can be adopted
+/// again; if even that fails, the copy stays in its staging directory, which
+/// the error names.
 pub fn adopt(paths: &RuntimePaths) -> Result<(), Error> {
     let state = &paths.state;
     if !needs_adoption(state) {
@@ -145,18 +152,85 @@ pub fn adopt(paths: &RuntimePaths) -> Result<(), Error> {
             state.display()
         )));
     }
+    check_private(state)?;
+    check_private(&paths.config)?;
     let parent = state
         .parent()
         .ok_or_else(|| Error::Fixture(format!("{} has no parent", state.display())))?;
     let staging = tempfile::Builder::new()
         .prefix(".quip-perf-adopt-")
         .tempdir_in(parent)?;
-    move_entries(state, staging.path())?;
-    drop(JournalDaemon::start(paths.clone())?);
-    for entry in fs::read_dir(state)? {
+    let mut bound = false;
+    let result = (|| {
+        move_entries(state, staging.path())?;
+        bound = true;
+        drop(JournalDaemon::start(paths.clone())?);
+        clear(state, &["binding.json", "daemon.lock"])
+    })();
+    let restored = match &result {
+        Ok(()) => move_entries(staging.path(), state),
+        // Only the daemon wrote into the emptied directory.
+        Err(_) if bound => clear(state, &[]).and_then(|()| move_entries(staging.path(), state)),
+        Err(_) => move_entries(staging.path(), state),
+    };
+    match (result, restored) {
+        (result, Ok(())) => result,
+        (result, Err(error)) => {
+            let kept = staging.keep();
+            let failure = match result {
+                Ok(()) => String::new(),
+                Err(failure) => format!("{failure}; then "),
+            };
+            Err(Error::Fixture(format!(
+                "{failure}moving the copy back into {} failed ({error}); what did not move \
+                 is kept in {}",
+                state.display(),
+                kept.display()
+            )))
+        }
+    }
+}
+
+/// Checks that `path`, when it exists, is a directory that the current
+/// user owns and only that user can use, as a daemon requires of its state
+/// and config directories.
+pub fn check_private(path: &Path) -> Result<(), Error> {
+    let metadata = match fs::metadata(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        metadata => metadata?,
+    };
+    if !metadata.is_dir()
+        || metadata.uid() != rustix::process::geteuid().as_raw()
+        || metadata.permissions().mode() & 0o077 != 0
+    {
+        return Err(Error::Fixture(format!(
+            "{} must be a directory owned by the current user with mode 0700",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Creates `path` and any missing parents with mode 0700, and checks it
+/// with [`check_private`].
+pub fn private_directory(path: &Path) -> Result<(), Error> {
+    DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+    check_private(path)
+}
+
+fn move_entries(from: &Path, to: &Path) -> Result<(), Error> {
+    for entry in fs::read_dir(from)? {
         let entry = entry?;
-        let name = entry.file_name();
-        if name == "binding.json" || name == "daemon.lock" {
+        fs::rename(entry.path(), to.join(entry.file_name()))?;
+    }
+    Ok(())
+}
+
+/// Removes everything in `directory` but the entries named in `keep`.
+fn clear(directory: &Path, keep: &[&str]) -> Result<(), Error> {
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        if keep.iter().any(|name| entry.file_name() == *name) {
             continue;
         }
         if entry.file_type()?.is_dir() {
@@ -164,15 +238,6 @@ pub fn adopt(paths: &RuntimePaths) -> Result<(), Error> {
         } else {
             fs::remove_file(entry.path())?;
         }
-    }
-    move_entries(staging.path(), state)?;
-    Ok(())
-}
-
-fn move_entries(from: &Path, to: &Path) -> Result<(), Error> {
-    for entry in fs::read_dir(from)? {
-        let entry = entry?;
-        fs::rename(entry.path(), to.join(entry.file_name()))?;
     }
     Ok(())
 }
@@ -315,7 +380,97 @@ impl Drop for DaemonProcess {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::guard::mark_state;
     use std::{collections::HashMap, ffi::OsStr};
+
+    /// The names in `directory`, sorted.
+    fn names(directory: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// An unbound copy with a file and a directory beside the marker, in a
+    /// state directory named `name` under a new private root.
+    fn copy(name: &str) -> (tempfile::TempDir, RuntimePaths) {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().canonicalize().unwrap();
+        let (state, config) = (base.join(name), base.join("config"));
+        private_directory(&state).unwrap();
+        private_directory(&config).unwrap();
+        mark_state(&state).unwrap();
+        fs::write(state.join("journal.sqlite3"), "the copy's journal").unwrap();
+        fs::create_dir(state.join("blobs")).unwrap();
+        fs::write(state.join("blobs/one"), "a blob").unwrap();
+        (root, RuntimePaths::new(&state, &config).unwrap())
+    }
+
+    fn assert_unbound_copy(paths: &RuntimePaths) {
+        assert_eq!(
+            names(&paths.state),
+            ["blobs", "journal.sqlite3", HARNESS_MARKER]
+        );
+        assert_eq!(
+            fs::read_to_string(paths.state.join("journal.sqlite3")).unwrap(),
+            "the copy's journal"
+        );
+        assert_eq!(
+            fs::read_to_string(paths.state.join("blobs/one")).unwrap(),
+            "a blob"
+        );
+        assert!(needs_adoption(&paths.state));
+        // No staging directory is left beside it.
+        let parent = paths.state.parent().unwrap();
+        let state = paths.state.file_name().unwrap().to_string_lossy();
+        assert_eq!(names(parent), ["config", &*state]);
+    }
+
+    #[test]
+    fn directories_a_daemon_would_refuse_are_refused_before_the_copy_moves() {
+        let (_root, paths) = copy("state");
+        fs::set_permissions(&paths.config, fs::Permissions::from_mode(0o755)).unwrap();
+        let message = adopt(&paths).unwrap_err().to_string();
+        assert!(message.contains("mode 0700"), "{message}");
+        assert_unbound_copy(&paths);
+        fs::set_permissions(&paths.config, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&paths.state, fs::Permissions::from_mode(0o750)).unwrap();
+        let message = adopt(&paths).unwrap_err().to_string();
+        assert!(message.contains("mode 0700"), "{message}");
+        fs::set_permissions(&paths.state, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_unbound_copy(&paths);
+        // A missing directory is the daemon's to create.
+        check_private(&paths.config.join("missing")).unwrap();
+        let file = paths.config.join("file");
+        fs::write(&file, "").unwrap();
+        assert!(check_private(&file).is_err());
+    }
+
+    #[test]
+    fn a_copy_whose_daemon_fails_moves_back_unbound() {
+        // No platform takes a socket path this long, so the daemon fails
+        // after the copy has moved aside and the directory is empty.
+        let (_root, paths) = copy(&"s".repeat(120));
+        let error = adopt(&paths).unwrap_err();
+        assert!(
+            matches!(error, Error::Fixture(_) | Error::Io(_) | Error::Runtime(_)),
+            "{error}"
+        );
+        assert_unbound_copy(&paths);
+    }
+
+    #[test]
+    fn private_directories_are_created_with_mode_0700() {
+        let root = tempfile::tempdir().unwrap();
+        let nested = root.path().join("a/b");
+        private_directory(&nested).unwrap();
+        for directory in [root.path().join("a"), nested] {
+            let mode = fs::metadata(&directory).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "{}", directory.display());
+        }
+    }
 
     #[test]
     fn a_harness_child_loses_the_overrides_but_keeps_their_protection() {

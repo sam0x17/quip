@@ -654,7 +654,8 @@ fn daemon_command(args: &[OsString]) -> Result<ExitCode, Failure> {
     let guard = Guard::from_environment()?;
     let state = guard.check_state(&state)?;
     let config = guard.check_directory(&config)?;
-    fs::create_dir_all(&config)?;
+    // As private as the daemon requires, or it fails after binding starts.
+    daemon::private_directory(&config)?;
     let paths = quip_runtime::RuntimePaths::new(&state, &config)?;
     if daemon::needs_adoption(&paths.state) {
         daemon::adopt(&paths)?;

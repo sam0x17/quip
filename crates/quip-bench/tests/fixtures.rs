@@ -3,7 +3,7 @@
 
 use quip_bench::{
     Error,
-    daemon::DaemonProcess,
+    daemon::{DaemonProcess, harness_command},
     fixtures::{
         Fixture, FixtureCache, MANIFEST_FORMAT,
         admission::{self, Admission},
@@ -18,7 +18,8 @@ use quip_types::{
     ClientAction, Command, CommandId, CommandRequest, ContentBlock, NodePayload, ServerResult,
 };
 use std::{
-    io::{Read, Seek, SeekFrom, Write},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Barrier},
@@ -635,6 +636,50 @@ fn the_daemon_command_serves_a_copied_fixture_bound_to_its_new_location() {
     let status = daemon.stop().unwrap();
     assert!(status.success(), "{status}");
     assert!(runtime.block_on(Client::connect(&paths)).is_err());
+}
+
+#[test]
+fn the_daemon_command_creates_a_private_config_directory_for_a_copy() {
+    let cache = cache();
+    let fixture = cache.cache.fixture(Profile::Tail, 1).unwrap();
+    let dirs = quip_test_support::dirs::RuntimeDirs::new("perf");
+    fixture.copy_state(&dirs.state).unwrap();
+    let config = dirs.path().join("new/config");
+    let quip_perf = Path::new(env!("CARGO_BIN_EXE_quip-perf"));
+    let mut child = harness_command(quip_perf)
+        .arg("__daemon")
+        .arg("--state-dir")
+        .arg(&dirs.state)
+        .arg("--config-dir")
+        .arg(&config)
+        .arg("--until-stdin-closes")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut first = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    drop(child.stdin.take());
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(first.trim_end(), "ready", "{stderr}");
+    assert!(output.status.success(), "{stderr}");
+    for directory in [dirs.path().join("new"), config] {
+        let mode = std::fs::metadata(&directory).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "{}", directory.display());
+    }
+    // The copy was adopted, not replaced by an empty journal.
+    assert!(dirs.state.join("binding.json").is_file());
+    assert!(dirs.state.join(HARNESS_MARKER).is_file());
+    let store = Store::open(dirs.state.join("journal.sqlite3")).unwrap();
+    let target = &fixture.manifest.target;
+    assert_eq!(
+        store.get_branch(target.branch_id).unwrap().head,
+        Some(target.head)
+    );
 }
 
 #[test]
