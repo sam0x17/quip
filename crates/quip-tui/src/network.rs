@@ -1,6 +1,7 @@
 //! The UI owns this client worker; accepted inference remains in the daemon.
 
 mod agents;
+pub(crate) mod binding;
 mod extensions;
 mod goals;
 mod picker;
@@ -507,23 +508,6 @@ fn refusal(error: &ProtocolError) -> String {
         .find_map(|prefix| message.strip_prefix(prefix))
         .unwrap_or(message)
         .to_owned()
-}
-
-/// Why a chat could not reach its daemon. A daemon would refuse a state
-/// directory bound to other paths, so that case names the rebind command
-/// instead of suggesting a start.
-pub(crate) fn daemon_unavailable(
-    paths: &RuntimePaths,
-    problem: impl std::fmt::Display,
-) -> TuiError {
-    match quip_runtime::binding::check(paths) {
-        quip_runtime::binding::BindingCheck::Mismatch(mismatch) => {
-            TuiError::Message(mismatch.to_string())
-        }
-        _ => TuiError::Message(format!(
-            "{problem}; start quip daemon run --endpoint URL in another terminal"
-        )),
-    }
 }
 
 async fn connect(paths: &RuntimePaths) -> Result<Client, TuiError> {

@@ -8,7 +8,7 @@
 //! Clients read the binding without locking it, so a client that finds no
 //! daemon can show the rebind command instead of a generic start failure.
 
-use crate::RuntimePaths;
+use crate::{RuntimeError, RuntimePaths};
 use quip_types::TimestampMs;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -184,6 +184,25 @@ pub fn check(paths: &RuntimePaths) -> BindingCheck {
     match binding.mismatch(&state, &canonical_future(&paths.config)) {
         Some(mismatch) => BindingCheck::Mismatch(Box::new(mismatch)),
         None => BindingCheck::Bound,
+    }
+}
+
+/// The binding a daemon would refuse at `paths`, when `error` says that no
+/// daemon listens there. A client shows its rebind command instead of
+/// suggesting a start.
+pub fn unreachable_mismatch(paths: &RuntimePaths, error: &RuntimeError) -> Option<BindingMismatch> {
+    let RuntimeError::Io(error) = error else {
+        return None;
+    };
+    if !matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+    ) {
+        return None;
+    }
+    match check(paths) {
+        BindingCheck::Mismatch(mismatch) => Some(*mismatch),
+        _ => None,
     }
 }
 
@@ -374,6 +393,33 @@ mod tests {
         newer.version = 2;
         write(&paths, &newer);
         assert_eq!(check(&paths), BindingCheck::Unusable(NEWER_BINDING.into()));
+    }
+
+    #[test]
+    fn only_a_missing_daemon_on_a_mismatched_binding_names_the_rebind_command() {
+        let (_root, root, paths) = directories();
+        let missing = || RuntimeError::Io(io::ErrorKind::NotFound.into());
+        let refused = || RuntimeError::Io(io::ErrorKind::ConnectionRefused.into());
+        assert_eq!(unreachable_mismatch(&paths, &missing()), None);
+
+        write(
+            &paths,
+            &Binding::new(
+                InstallationName::Quip,
+                root.join("old-state"),
+                paths.config.clone(),
+            ),
+        );
+        let mismatch = unreachable_mismatch(&paths, &missing()).unwrap();
+        assert_eq!(mismatch.bound_state, root.join("old-state"));
+        assert_eq!(unreachable_mismatch(&paths, &refused()), Some(mismatch));
+        // A daemon that answers, or one this user cannot reach, is not missing.
+        for error in [
+            RuntimeError::Io(io::ErrorKind::PermissionDenied.into()),
+            RuntimeError::ForeignPeer,
+        ] {
+            assert_eq!(unreachable_mismatch(&paths, &error), None);
+        }
     }
 
     #[test]

@@ -53,8 +53,13 @@ pub(crate) async fn run(
         quip_runtime::Client::connect(&paths),
     )
     .await
-    .map_err(|_| network::daemon_unavailable(&paths, "daemon connection timed out"))?
-    .map_err(|error| network::daemon_unavailable(&paths, error))?;
+    .map_err(|_| {
+        TuiError::Message(
+            "daemon connection timed out; start quip daemon run --endpoint URL in another terminal"
+                .into(),
+        )
+    })?
+    .map_err(|error| network::binding::daemon_unavailable(&paths, error))?;
     let profile = match tokio::time::timeout(
         Duration::from_millis(250),
         client.request(ClientAction::GetDisplayProfile),

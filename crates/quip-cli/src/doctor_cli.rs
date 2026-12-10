@@ -1,7 +1,6 @@
 use quip_runtime::{
     AppliedSettings, Client, CredentialMode, ExecutionSettings, RuntimeError, RuntimePaths,
     Settings, SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore,
-    binding::{self, BindingCheck},
     capacity::{CapacityTarget, grouped},
     engine::omlx::{OmlxError, provision},
     lifecycle_status,
@@ -13,7 +12,6 @@ use quip_runtime::{
 use quip_types::{ClientAction, DaemonIdentity, ErrorCode, LifecycleStatus, ServerResult};
 use serde::Serialize;
 use std::{
-    borrow::Cow,
     env,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -323,7 +321,8 @@ fn report_daemon(
 async fn inspect_service(
     paths: &RuntimePaths,
     executable: PathBuf,
-) -> Result<ServiceStatus, (Status, Cow<'static, str>)> {
+) -> Result<ServiceStatus, (Status, String)> {
+    use quip_runtime::binding::{self, BindingCheck};
     match binding::check(paths) {
         BindingCheck::Bound => {}
         BindingCheck::Absent => {
@@ -334,39 +333,18 @@ async fn inspect_service(
         }
         // A daemon would refuse these directories; say how to rebind them.
         BindingCheck::Mismatch(mismatch) => {
-            return Err((Status::Failed, sentence(&mismatch.to_string()).into()));
+            return Err((Status::Failed, sentence(&mismatch.to_string())));
         }
         BindingCheck::Unusable(problem) => {
             return Err((
                 Status::Failed,
-                format!("Could not use the daemon state binding: {problem}.").into(),
+                format!("Could not use the daemon state binding: {problem}."),
             ));
         }
     }
-    let home = env::var_os("HOME").map(PathBuf::from).ok_or((
-        Status::Notice,
-        "HOME is unset. The user service could not be inspected.".into(),
-    ))?;
-    let manager = ServiceSpec::for_current_user(paths.clone(), executable, home)
-        .and_then(|spec| ServiceManager::new(spec, Arc::new(SystemCommandRunner)))
-        .map_err(|_| {
-            (
-                Status::Failed,
-                "Invalid service paths or executable.".into(),
-            )
-        })?;
-    tokio::time::timeout(Duration::from_secs(8), manager.status())
+    inspect_bound_service(paths, executable)
         .await
-        .map_err(|_| {
-            (
-                Status::Failed,
-                "The service manager status request timed out.".into(),
-            )
-        })?
-        .map_err(|error| {
-            let (status, detail) = service_error(error);
-            (status, detail.into())
-        })
+        .map_err(|(status, detail)| (status, detail.into()))
 }
 
 /// Capitalize the first letter of a lower-case error for a report line.
@@ -377,35 +355,50 @@ fn sentence(text: &str) -> String {
     })
 }
 
-fn service_error(error: ServiceError) -> (Status, &'static str) {
-    match error {
-        ServiceError::Ownership(_) => (
-            Status::Failed,
-            "Service ownership differs from its registration. See quip daemon status.",
-        ),
-        ServiceError::ManagerTransition(_) => (
-            Status::Notice,
-            "The service manager is changing the daemon process.",
-        ),
-        ServiceError::Degraded(_) => (
-            Status::Failed,
-            "The service requires recovery. See quip daemon status.",
-        ),
-        ServiceError::ManagerTimeout => (
-            Status::Failed,
-            "The service manager status request timed out.",
-        ),
-        _ => (
-            Status::Failed,
-            "The user service status could not be read. See quip daemon status.",
-        ),
-    }
+async fn inspect_bound_service(
+    paths: &RuntimePaths,
+    executable: PathBuf,
+) -> Result<ServiceStatus, (Status, &'static str)> {
+    let home = env::var_os("HOME").map(PathBuf::from).ok_or((
+        Status::Notice,
+        "HOME is unset. The user service could not be inspected.",
+    ))?;
+    let manager = ServiceSpec::for_current_user(paths.clone(), executable, home)
+        .and_then(|spec| ServiceManager::new(spec, Arc::new(SystemCommandRunner)))
+        .map_err(|_| (Status::Failed, "Invalid service paths or executable."))?;
+    tokio::time::timeout(Duration::from_secs(8), manager.status())
+        .await
+        .map_err(|_| {
+            (
+                Status::Failed,
+                "The service manager status request timed out.",
+            )
+        })?
+        .map_err(|error| match error {
+            ServiceError::Ownership(_) => (
+                Status::Failed,
+                "Service ownership differs from its registration. See quip daemon status.",
+            ),
+            ServiceError::ManagerTransition(_) => (
+                Status::Notice,
+                "The service manager is changing the daemon process.",
+            ),
+            ServiceError::Degraded(_) => (
+                Status::Failed,
+                "The service requires recovery. See quip daemon status.",
+            ),
+            ServiceError::ManagerTimeout => (
+                Status::Failed,
+                "The service manager status request timed out.",
+            ),
+            _ => (
+                Status::Failed,
+                "The user service status could not be read. See quip daemon status.",
+            ),
+        })
 }
 
-fn report_service(
-    report: &mut Report,
-    service: Result<ServiceStatus, (Status, Cow<'static, str>)>,
-) -> bool {
+fn report_service(report: &mut Report, service: Result<ServiceStatus, (Status, String)>) -> bool {
     let service = match service {
         Ok(service) => service,
         Err((status, detail)) => {
