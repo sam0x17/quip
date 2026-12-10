@@ -1,0 +1,242 @@
+use super::*;
+use crate::capacity::host::command::tests::script;
+use std::fs;
+
+/// The residency, asked again while another test's fork still holds the
+/// freshly written script open for writing, which fails the run.
+fn settled(fincore: &Fincore, file: &Path) -> Residency {
+    for _ in 0..50 {
+        match fincore.residency(file) {
+            Residency::Unknown(ResidencyUnknown::Failed) => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            residency => return residency,
+        }
+    }
+    fincore.residency(file)
+}
+
+#[test]
+fn meminfo_reads_memory_and_swap_in_kibibytes() {
+    let text = "MemTotal:       65520244 kB\nMemFree:         1048576 kB\n\
+                MemAvailable:   41234567 kB\nBuffers:          123 kB\n\
+                SwapCached:          0 kB\nSwapTotal:       8388604 kB\n\
+                SwapFree:        3355440 kB\n";
+    assert_eq!(
+        MemInfo::parse(text),
+        MemInfo {
+            total_kib: Some(65_520_244),
+            available_kib: Some(41_234_567),
+            swap_total_kib: Some(8_388_604),
+            swap_free_kib: Some(3_355_440),
+        }
+    );
+    // Another unit, a missing field, a prefix of another field's name and
+    // trailing text are not read.
+    let odd = MemInfo::parse("MemTotal: 64 GB\nMemAvailableX: 5 kB\nSwapTotal: 1 kB extra\n");
+    assert_eq!(odd, MemInfo::default());
+}
+
+#[test]
+fn pressure_lines_give_stall_averages_and_totals() {
+    let memory = "some avg10=1.25 avg60=0.40 avg300=0.08 total=1234567\n\
+                  full avg10=0.50 avg60=0.10 avg300=0.00 total=7654\n";
+    assert_eq!(
+        Pressure::parse(memory),
+        Some(Pressure {
+            some: PressureLine {
+                avg10: 1.25,
+                avg60: 0.40,
+                avg300: 0.08,
+                total_us: 1_234_567,
+            },
+            full: Some(PressureLine {
+                avg10: 0.50,
+                avg60: 0.10,
+                avg300: 0.0,
+                total_us: 7_654,
+            }),
+        })
+    );
+    // Older kernels omit `full` for some resources, and later ones may add
+    // fields.
+    let some_only =
+        Pressure::parse("some avg10=0.00 avg60=0.00 avg300=0.00 total=0 new=1\n").unwrap();
+    assert_eq!(some_only.full, None);
+    for invalid in [
+        "",
+        "full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        "some avg10=0.00 avg60=0.00 total=0\n",
+        "some avg10=101.00 avg60=0.00 avg300=0.00 total=0\n",
+        "some avg10=-1 avg60=0.00 avg300=0.00 total=0\n",
+        "some avg10 avg60=0.00 avg300=0.00 total=0\n",
+    ] {
+        assert_eq!(Pressure::parse(invalid), None, "{invalid:?}");
+    }
+    // A `full` line that does not parse is unknown, not a failure.
+    let broken_full =
+        Pressure::parse("some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=x\n").unwrap();
+    assert_eq!(broken_full.full, None);
+}
+
+#[test]
+fn cgroup_files_read_max_and_numeric_limits() {
+    assert_eq!(CgroupLimit::parse("max\n"), Some(CgroupLimit::Unlimited));
+    assert_eq!(
+        CgroupLimit::parse("68719476736\n"),
+        Some(CgroupLimit::Bytes(68_719_476_736))
+    );
+    assert_eq!(CgroupLimit::parse("0"), Some(CgroupLimit::Bytes(0)));
+    assert_eq!(CgroupLimit::parse("-1"), None);
+    assert_eq!(CgroupLimit::parse(""), None);
+    assert_eq!(
+        CgroupLimit::Bytes(5).min(CgroupLimit::Unlimited),
+        CgroupLimit::Bytes(5)
+    );
+    assert_eq!(
+        cgroup_path("0::/user.slice/user-1000.slice/user@1000.service/app.slice/quip.service\n")
+            .as_deref(),
+        Some("/user.slice/user-1000.slice/user@1000.service/app.slice/quip.service")
+    );
+    assert_eq!(cgroup_path("0::/\n").as_deref(), Some("/"));
+    for invalid in ["", "1:name=systemd:/x\n", "0::relative\n", "0::/a/../etc\n"] {
+        assert_eq!(cgroup_path(invalid), None, "{invalid:?}");
+    }
+    // The root cgroup has no limit files.
+    let root = tempfile::tempdir().unwrap();
+    let memory = CgroupMemory::read(root.path(), "/");
+    assert_eq!(
+        (
+            memory.max,
+            memory.high,
+            memory.swap_max,
+            memory.current_bytes
+        ),
+        (None, None, None, None)
+    );
+}
+
+#[test]
+fn vmstat_reads_swap_in_and_out_pages() {
+    let text = "nr_free_pages 123\npswpin 4567\npswpout 891011\npswpin_extra 1\n";
+    assert_eq!(
+        VmStat::parse(text),
+        Some(VmStat {
+            pswpin: 4_567,
+            pswpout: 891_011,
+        })
+    );
+    assert_eq!(VmStat::parse("pswpin 1\n"), None);
+    assert_eq!(VmStat::parse("pswpin x\npswpout 1\n"), None);
+}
+
+#[test]
+fn process_io_reads_storage_bytes() {
+    let text = "rchar: 18535829504\nwchar: 1024\nsyscr: 90210\nsyscw: 12\n\
+                read_bytes: 18534510592\nwrite_bytes: 4096\ncancelled_write_bytes: 0\n";
+    assert_eq!(
+        ProcessIo::parse(text),
+        Some(ProcessIo {
+            read_bytes: 18_534_510_592,
+            rchar: Some(18_535_829_504),
+            write_bytes: Some(4_096),
+        })
+    );
+    assert_eq!(
+        ProcessIo::parse("read_bytes: 0\n"),
+        Some(ProcessIo {
+            read_bytes: 0,
+            rchar: None,
+            write_bytes: None,
+        })
+    );
+    assert_eq!(ProcessIo::parse("rchar: 1\n"), None);
+    assert_eq!(ProcessIo::parse("read_bytes: lots\n"), None);
+}
+
+#[test]
+fn proc_readers_follow_the_root() {
+    let root = tempfile::tempdir().unwrap();
+    let proc = root.path().join("proc");
+    fs::create_dir_all(proc.join("pressure")).unwrap();
+    fs::create_dir_all(proc.join("4242")).unwrap();
+    fs::write(proc.join("meminfo"), "MemAvailable: 2097152 kB\n").unwrap();
+    fs::write(
+        proc.join("pressure/io"),
+        "some avg10=2.00 avg60=1.00 avg300=0.50 total=99\n",
+    )
+    .unwrap();
+    fs::write(proc.join("vmstat"), "pswpin 1\npswpout 2\n").unwrap();
+    fs::write(proc.join("4242/io"), "read_bytes: 7\n").unwrap();
+    let linux = LinuxRoot::at(root.path());
+    assert_eq!(linux.meminfo().unwrap().available_kib, Some(2_097_152));
+    assert_eq!(
+        linux.pressure(PressureResource::Io).unwrap().some.total_us,
+        99
+    );
+    // A kernel without pressure stall information has no file.
+    assert_eq!(
+        linux.pressure(PressureResource::Memory).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    assert_eq!(linux.vmstat().unwrap().pswpout, 2);
+    assert_eq!(linux.process_io(4242).unwrap().read_bytes, 7);
+    fs::write(proc.join("vmstat"), "pswpin 1\n").unwrap();
+    assert_eq!(
+        linux.vmstat().unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_eq!(LinuxRoot::system(), LinuxRoot::at(Path::new("/")));
+}
+
+#[test]
+fn fincore_output_is_one_byte_count() {
+    assert_eq!(parse_fincore("18534510592\n"), Some(18_534_510_592));
+    assert_eq!(parse_fincore("0"), Some(0));
+    for unparsable in ["", "\n", "17.3G\n", "1\n2\n", "-1\n", "RES\n42\n"] {
+        assert_eq!(parse_fincore(unparsable), None, "{unparsable:?}");
+    }
+}
+
+#[test]
+fn fincore_residency_is_present_absent_or_unparsable() {
+    let root = tempfile::tempdir().unwrap();
+    let weights = root.path().join("model with spaces.gguf");
+    fs::write(&weights, b"GGUF").unwrap();
+    let log = root.path().join("arguments");
+    let present = Fincore::new(script(
+        root.path(),
+        "fincore",
+        &format!(
+            "printf '%s|' \"$@\" > '{}'\necho 18534510592\n",
+            log.display()
+        ),
+    ));
+    assert_eq!(
+        settled(&present, &weights),
+        Residency::Resident(18_534_510_592)
+    );
+    assert_eq!(
+        fs::read_to_string(&log).unwrap(),
+        format!(
+            "--bytes|--noheadings|--raw|--output|RES|--|{}|",
+            weights.display()
+        )
+    );
+    let absent = Fincore::new(root.path().join("no-fincore"));
+    assert_eq!(
+        absent.residency(&weights),
+        Residency::Unknown(ResidencyUnknown::NoTool)
+    );
+    let unparsable = Fincore::new(script(root.path(), "human", "echo 17.3G\n"));
+    assert_eq!(
+        settled(&unparsable, &weights),
+        Residency::Unknown(ResidencyUnknown::Unparsable)
+    );
+    let failing = Fincore::new(script(root.path(), "failing", "exit 1\n"));
+    assert_eq!(
+        failing.residency(&weights),
+        Residency::Unknown(ResidencyUnknown::Failed)
+    );
+    assert_eq!(Fincore::system(), Fincore::new(FINCORE));
+}

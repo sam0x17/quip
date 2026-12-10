@@ -163,25 +163,18 @@ pub fn maximum_instances() -> Result<u32, OmlxError> {
     Ok(maximum_instances_for_memory(host_memory()?))
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+/// This Mac's unified memory, from the host facts.
 fn host_memory() -> Result<u64, OmlxError> {
-    use sysctl::Sysctl;
-    let memory = sysctl::Ctl::new("hw.memsize")
-        .and_then(|ctl| ctl.value())
-        .map_err(|_| OmlxError::Invalid("could not determine Apple Silicon unified memory"))?;
-    let bytes = match memory {
-        sysctl::CtlValue::U64(bytes) | sysctl::CtlValue::Ulong(bytes) => Some(bytes),
-        sysctl::CtlValue::S64(bytes) | sysctl::CtlValue::Long(bytes) => u64::try_from(bytes).ok(),
-        _ => None,
-    };
-    bytes
+    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        return Err(OmlxError::UnsupportedPlatform);
+    }
+    crate::capacity::host::HostFacts::current()
+        .mac()
+        .and_then(|mac| mac.memory_bytes)
         .filter(|bytes| *bytes > 0)
-        .ok_or(OmlxError::Invalid("unexpected Apple Silicon memory report"))
-}
-
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-fn host_memory() -> Result<u64, OmlxError> {
-    Err(OmlxError::UnsupportedPlatform)
+        .ok_or(OmlxError::Invalid(
+            "could not determine Apple Silicon unified memory",
+        ))
 }
 
 fn available_port() -> Result<NonZeroU16, OmlxError> {

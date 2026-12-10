@@ -10,9 +10,11 @@
 //! reads them at startup.
 //!
 //! The probe's private records, its report, run, candidate and applied
-//! records, live beside the receipts under `<state>/capacity/`.
+//! records, live beside the receipts under `<state>/capacity/`. The host's
+//! facts and the managed backends' requirements are in [`host`].
 
 mod fingerprint;
+pub mod host;
 mod records;
 mod stale;
 
