@@ -65,6 +65,15 @@ pub struct LifecycleStatus {
     /// omit it and older clients ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings: Option<LiveSettingsStatus>,
+    /// Goals this daemon paused when it started, because the settings it
+    /// started from set `goals.resume_after_restart = false`. Older daemons
+    /// omit it and older clients ignore it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub goals_paused_at_startup: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 /// The two settings revisions a running daemon has applied.

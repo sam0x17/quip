@@ -56,10 +56,7 @@ impl Supervisor {
             self.pause_goals_after_restart().await?
         };
         if paused > 0 {
-            eprintln!(
-                "quip: {}",
-                crate::lifecycle::goals_paused_at_startup(paused)
-            );
+            eprintln!("quip: {}", crate::lifecycle::goals_paused_notice(paused));
         }
         self.wake_engine_goals().await?;
         Ok(paused)

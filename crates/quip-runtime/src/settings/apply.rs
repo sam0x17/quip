@@ -622,6 +622,7 @@ command = "/bin/true"
             admission_open: true,
             operation: None,
             settings,
+            goals_paused_at_startup: 0,
         }
     }
 

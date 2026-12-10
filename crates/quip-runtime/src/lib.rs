@@ -73,9 +73,9 @@ pub use client::{Client, proxy_rpc};
 pub use environment::{EnvironmentStore, SessionCreation};
 #[cfg(feature = "server")]
 pub use execution::ExecutionConfig;
-pub use lifecycle::read_shutdown_receipt;
 #[cfg(feature = "client")]
 pub use lifecycle::{abort_shutdown, commit_shutdown, lifecycle_status, prepare_shutdown};
+pub use lifecycle::{goals_paused_notice, read_shutdown_receipt};
 pub use paths::RuntimePaths;
 pub use quip_types::AgentSettings;
 #[cfg(feature = "server")]

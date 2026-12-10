@@ -1045,8 +1045,8 @@ async fn stop_with_goals_in_flight(
 
 /// With `resume_after_restart = false`, the next start pauses the goal whose
 /// request was in flight and the one waiting for a timed retry before it
-/// claims either. A goal the user paused keeps its reason, and a paused goal
-/// runs again when the user resumes it.
+/// claims either, and reports how many it paused. A goal the user paused
+/// keeps its reason, and a paused goal runs again when the user resumes it.
 #[tokio::test]
 async fn goals_stay_paused_after_a_restart_when_saved_settings_say_so() {
     let (listener, endpoint) = listener().await;
@@ -1062,6 +1062,8 @@ async fn goals_stay_paused_after_a_restart_when_saved_settings_say_so() {
     settings.goals.resume_after_restart = false;
     store.update(&current.stamp, settings).unwrap();
     let (daemon, mut client) = goal_daemon(&fixture, &endpoint, &store).await;
+    let status = lifecycle_status(&mut client).await.unwrap();
+    assert_eq!(status.goals_paused_at_startup, 2);
 
     let (session, held) = &stopped.held;
     assert_eq!(
@@ -1129,6 +1131,8 @@ async fn goals_continue_after_a_restart_by_default() {
 
     let (daemon, mut client) = goal_daemon(&fixture, &endpoint, &store).await;
     let (call, _) = request(&listener).await;
+    let status = lifecycle_status(&mut client).await.unwrap();
+    assert_eq!(status.goals_paused_at_startup, 0);
     let (session, held) = &stopped.held;
     assert_eq!(
         &goals::view(&mut client, *session, held.record.id).await,

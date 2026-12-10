@@ -18,9 +18,9 @@ mod server;
 #[cfg(feature = "server")]
 pub(crate) use server::*;
 
-/// What the daemon logs when its startup recovery paused `count` goals.
-#[cfg(feature = "server")]
-pub(crate) fn goals_paused_at_startup(count: u64) -> String {
+/// What the daemon logs, and `quip doctor` reports, when startup recovery
+/// paused `count` goals.
+pub fn goals_paused_notice(count: u64) -> String {
     let goals = if count == 1 { "goal" } else { "goals" };
     format!("{count} {goals} paused at startup because goals.resume_after_restart is false")
 }

@@ -43,7 +43,10 @@ A lifecycle inspection reply carries `LiveSettingsStatus` in the optional
 (`structural`), the newest saved revision whose turn and per-use settings are
 in effect (`hot`), the saved paths that wait for a restart and any error
 reading the file. The field is omitted when absent, so older clients ignore it
-and replies from older daemons decode with `None`.
+and replies from older daemons decode with `None`. `goals_paused_at_startup`
+counts the goals the daemon paused when it started because
+`goals.resume_after_restart` is false. It is omitted at zero, so older clients
+ignore it and replies from older daemons decode with 0.
 
 A `ChatModel` also carries its context ceiling, output limit and image support.
 These fields are optional on the wire: older clients ignore them, and models

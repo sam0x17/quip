@@ -90,6 +90,7 @@ impl Lifecycle {
                 admission_open: true,
                 operation: None,
                 settings: None,
+                goals_paused_at_startup: 0,
             },
             settings: None,
             admission: Admission::new(),
@@ -99,6 +100,11 @@ impl Lifecycle {
             #[cfg(test)]
             receipt_writer: persist_receipt,
         }
+    }
+
+    /// Inspections report how many goals startup recovery paused.
+    pub fn record_goals_paused_at_startup(&mut self, count: u64) {
+        self.status.goals_paused_at_startup = count;
     }
 
     pub fn status(&self) -> LifecycleStatus {
