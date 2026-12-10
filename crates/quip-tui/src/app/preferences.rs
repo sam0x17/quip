@@ -131,21 +131,29 @@ mod tests {
         app.apply_startup_settings(Err("invalid settings: \u{1b}[31mbad".into()));
         assert_eq!(app.preferences.ui, UiPreferences::default());
         assert!(app.thinking);
-        // Attaching replaces the status, so the error waits for it.
-        let mut app = {
-            let mut attached = super::super::tests::attached();
-            attached.preferences = std::mem::take(&mut app.preferences);
-            attached
+        // Attaching replaces the status, so the error waits for the first
+        // chat to open, and only that chat shows it.
+        let template = super::super::tests::attached();
+        let attach = |app: &mut App| {
+            app.update(super::super::Update::Attached {
+                ephemeral: false,
+                session: Box::new(template.session.clone().unwrap()),
+                branch: template.branch.clone().unwrap(),
+                nodes: Vec::new(),
+                run: None,
+            });
         };
-        app.show_startup_error();
+        attach(&mut app);
         assert_eq!(
             app.status,
             "Could not read settings: invalid settings: bad. Terminal preferences use their \
              defaults."
         );
-        app.status.clear();
-        app.show_startup_error();
-        assert!(app.status.is_empty());
+        attach(&mut app);
+        assert_eq!(
+            app.status,
+            "Attached. /quit detaches; Esc pauses active work."
+        );
     }
 
     #[test]
