@@ -93,6 +93,11 @@ pub fn children(pid: u32) -> Vec<u32> {
     platform::children(pid)
 }
 
+/// Every process this one can see, by ID.
+pub fn processes() -> Vec<u32> {
+    platform::processes()
+}
+
 /// Every process below `pid`, parents before their children.
 pub fn descendants(pid: u32) -> Vec<u32> {
     let mut found = Vec::new();
@@ -156,6 +161,13 @@ mod platform {
     pub(super) fn children(pid: u32) -> Vec<u32> {
         procfs_children(Path::new(PROC), pid)
     }
+
+    pub(super) fn processes() -> Vec<u32> {
+        procfs_processes(Path::new(PROC))
+            .into_iter()
+            .map(|(pid, _)| pid)
+            .collect()
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -204,6 +216,17 @@ mod platform {
         children.dedup();
         children
     }
+
+    pub(super) fn processes() -> Vec<u32> {
+        let mut processes: Vec<u32> = pids_by_type(ProcFilter::All)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|pid| *pid != 0)
+            .collect();
+        processes.sort_unstable();
+        processes.dedup();
+        processes
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -219,6 +242,10 @@ mod platform {
     }
 
     pub(super) fn children(_: u32) -> Vec<u32> {
+        Vec::new()
+    }
+
+    pub(super) fn processes() -> Vec<u32> {
         Vec::new()
     }
 }
@@ -606,6 +633,7 @@ Threads:\t9
         std::hint::black_box(spin);
         let after = sample(pid).unwrap();
         let found = children(pid);
+        let listed = processes();
         let name = command_name(child.id());
         let excluded = excluded(pid);
         let _ = child.kill();
@@ -617,6 +645,7 @@ Threads:\t9
         let share = cpu_percent(&before, &after, started.elapsed()).unwrap();
         assert!(share > 10.0, "{share}");
         assert!(found.contains(&child.id()), "{found:?}");
+        assert!(listed.contains(&pid) && listed.contains(&child.id()));
         assert_eq!(name.as_deref(), Some("sleep"));
         assert!(
             excluded

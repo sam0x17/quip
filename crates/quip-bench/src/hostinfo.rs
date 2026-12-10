@@ -9,7 +9,13 @@
 //! The preconditions here are the ones a single sample can check: AC power,
 //! Low Power Mode off, a nominal thermal state (macOS), at least 4 GiB of
 //! free disk, and normal memory and CPU pressure. A run also samples CPU use
-//! outside its process tree and memory pressure during each gated scenario.
+//! outside its process tree and memory pressure during each gated scenario
+//! ([`ScenarioSampler`]), and records the engines and other Quip processes
+//! beside it ([`neighbor_processes`]).
+
+mod scenario;
+
+pub use scenario::*;
 
 use crate::report::{Hardware, valid_profile_id};
 use std::{
