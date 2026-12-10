@@ -325,20 +325,33 @@ no command runs them yet:
 - Probe engines. A probe takes the managed engine's lease, so it can run only
   while the production engine is stopped, and stages each engine generation
   in `managed-omlx/probe-<run>/generation-*` or
-  `managed-llama/probe-<run>/generation-*` under the state directory. The
-  production start ignores and never prunes those directories, and the probe
-  removes its directory when it ends; the next probe removes one an
-  interrupted probe left. A probe oMLX generation runs with no idle timeout
-  and no SSD cache, keeps production's prefill memory guard at the
-  `aggressive` tier, and listens on its own ephemeral port with its own key,
-  even when the settings pin a port. A probe llama.cpp router runs the
-  production preset and placement keys at the candidate context, adds
-  `--models-memory-margin 1024` so `GET /v1/models` reports llama.cpp's own
-  memory estimate (`memory.min`) and the loaded worker's allocation
-  (`memory.effective`), has no idle release, and discards its output like
-  production. Its process group runs at nice 19, so under the BFQ and CFQ I/O
-  schedulers a cold load's reads also drop to the lowest best-effort level.
-  Nothing routes chats to a probe engine.
+  `managed-llama/probe-<run>/generation-*` under the state directory. A
+  probe runs one engine at a time: a second probe engine is refused until
+  the first has exited. Pruning production generations never enters a probe
+  directory. The probe removes its directory when it ends, and the next
+  probe or production start removes one an interrupted probe left.
+- A probe oMLX generation has no idle timeout and stages the instance count
+  it measures, as production does with that count; a count the Mac's memory
+  does not allow is refused before anything is staged. It keeps production's
+  SSD cache settings, so it allocates the prefix cache and recurrent-state
+  snapshots production does, but caches in `ssd-cache` inside the probe
+  generation. It keeps production's prefill memory guard at the `aggressive`
+  tier, and listens on its own ephemeral port with its own key, even when the
+  settings pin a port.
+- A probe llama.cpp router runs the production preset and placement keys at
+  the candidate context, adds `--models-memory-margin 1024` so
+  `GET /v1/models` reports llama.cpp's own memory estimate (`memory.min`) and
+  the loaded worker's allocation (`memory.effective`), has no idle release,
+  and discards its output like production. The margin is the router's own
+  option, so a probe worker's VRAM record has production's key. Its process
+  group runs at nice 19, so under the BFQ and CFQ I/O schedulers a cold
+  load's reads also drop to the lowest best-effort level. The router does not
+  start, and a load is refused, when another process computes on the GPU,
+  available system memory is under 16 GiB, or free VRAM is under the weights
+  and projector it places on the GPU plus 1,536 MiB. Stopping it kills its whole process group, so
+  a worker a crashed router left dies too, and returns once no process of
+  the group runs.
+- Nothing routes chats to a probe engine.
 - The fill-and-recall request, a port of the qualification's
   `context_probe.py`. It sends Quip's system prompt and tool schemas, then
   seeded filler words with four random `XXXX-XXXX` markers at the start, a
@@ -357,7 +370,8 @@ no command runs them yet:
   response is stored or logged; a probe keeps only numbers.
 - Oracles that load a probe engine and send it the request. The oMLX oracle
   loads the model with a short request and reads oMLX's accounting of the
-  model's memory and the guard's dynamic ceiling. A guard refusal becomes the
+  model's memory and the guard's dynamic ceiling, recording no ceiling when
+  `/health` reports one in another shape. A guard refusal becomes the
   guard's estimate and limit in bytes, with the current, KV, ceiling and
   margin figures of its message, and a model unloaded by the end of a
   response fails the step as an eviction. The llama.cpp oracle loads the
