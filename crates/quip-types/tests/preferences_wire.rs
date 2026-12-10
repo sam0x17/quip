@@ -91,7 +91,7 @@ fn non_default_values_round_trip_with_pi_spellings() {
     assert_eq!(decode::<ContextPreferences>(value).unwrap(), context);
 
     let thinking = ThinkingPreferences {
-        default: Some(ReasoningLevel::Xhigh),
+        default: Some(PiThinkingLevel::Xhigh),
         models: [("local-qwen4".to_owned(), "low".to_owned())].into(),
     };
     let value = serde_json::to_value(&thinking).unwrap();
@@ -100,6 +100,37 @@ fn non_default_values_round_trip_with_pi_spellings() {
         json!({"default": "xhigh", "models": {"local-qwen4": "low"}})
     );
     assert_eq!(decode::<ThinkingPreferences>(value).unwrap(), thinking);
+}
+
+/// The saved default takes any of Pi's seven levels. Quip's four levels are
+/// written exactly as `ReasoningLevel` writes them, so files saved before
+/// the default took Pi's levels load unchanged and an older build reads a
+/// file that uses only those four.
+#[test]
+fn the_default_level_takes_pi_spellings_and_keeps_quip_spellings() {
+    for level in PiThinkingLevel::ALL {
+        let value = json!({"default": level.as_str()});
+        let thinking: ThinkingPreferences = decode(value.clone()).unwrap();
+        assert_eq!(thinking.default, Some(level));
+        assert_eq!(serde_json::to_value(&thinking).unwrap(), value);
+    }
+    for level in [
+        ReasoningLevel::Off,
+        ReasoningLevel::Low,
+        ReasoningLevel::High,
+        ReasoningLevel::Xhigh,
+    ] {
+        assert_eq!(
+            serde_json::to_string(&PiThinkingLevel::from(level)).unwrap(),
+            serde_json::to_string(&level).unwrap()
+        );
+    }
+    for invalid in ["High", "MEDIUM", "none", "extra-high", ""] {
+        assert!(
+            decode::<ThinkingPreferences>(json!({ "default": invalid })).is_err(),
+            "{invalid}"
+        );
+    }
 }
 
 #[test]
@@ -127,7 +158,8 @@ fn each_table_rejects_unknown_keys() {
     assert!(decode::<UiPreferences>(unknown.clone()).is_err());
     assert!(decode::<ImagePreferences>(unknown).is_err());
     assert!(decode::<UiPreferences>(json!({"tui_mode": "Regular"})).is_err());
-    assert!(decode::<ThinkingPreferences>(json!({"default": "medium"})).is_err());
+    assert!(decode::<ThinkingPreferences>(json!({"default": "medium"})).is_ok());
+    assert!(decode::<ThinkingPreferences>(json!({"default": "private-level"})).is_err());
 }
 
 #[test]

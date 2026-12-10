@@ -31,9 +31,12 @@ The global settings file's preference tables are shared with clients:
 `kebab-case` values and `quiet_startup` as `false`, `"header"` or `true`) and
 `ImagePreferences` (`[images]`). Each table rejects unknown keys, fills missing
 keys with defaults and omits defaults when written. Validation returns static
-messages that never quote a value. `[thinking.models]` values are strings, so
-external providers' effort names fit. `SettingsRevision` carries a saved
-revision and its document digest across the protocol.
+messages that never quote a value. `[thinking].default` is a `PiThinkingLevel`,
+any of Pi's seven levels, stored as requested; Quip's four levels have the
+same spelling as `ReasoningLevel`, so older files load unchanged.
+`[thinking.models]` values are strings, so external providers' effort names
+fit. `SettingsRevision` carries a saved revision and its document digest
+across the protocol.
 
 A lifecycle inspection reply carries `LiveSettingsStatus` in the optional
 `settings` field of `LifecycleStatus`: the revision the daemon started from

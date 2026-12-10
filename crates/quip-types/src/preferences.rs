@@ -5,7 +5,7 @@
 //! empty. Validation returns static messages: a value can be a private path
 //! or prompt, so it is never quoted.
 
-use crate::ReasoningLevel;
+use crate::PiThinkingLevel;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use std::{collections::BTreeMap, fmt};
 
@@ -72,14 +72,17 @@ impl ContextPreferences {
 }
 
 /// `[thinking]`: the default reasoning level for new chats and per-model
-/// levels. `models` maps a model ID to a level or provider effort name, kept
-/// as a string so external providers' efforts fit; a value a model does not
+/// levels. `default` is any of Pi's seven levels, stored as requested and
+/// clamped to each model's levels where it applies, as Pi stores
+/// `defaultThinkingLevel`. Quip's own four levels have the same spelling.
+/// `models` maps a model ID to a level or provider effort name, kept as a
+/// string so external providers' efforts fit; a value a model does not
 /// offer is ignored for that model.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ThinkingPreferences {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub default: Option<ReasoningLevel>,
+    pub default: Option<PiThinkingLevel>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub models: BTreeMap<String, String>,
 }
