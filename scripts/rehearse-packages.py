@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build Quip's .crate archives and install the CLI from an offline registry."""
+"""Build Quip's .crate archives, run their tests and install the CLI from an offline registry."""
 
 import graphlib
 import hashlib
@@ -82,41 +82,42 @@ def check_lock(archive, checksums, package_name):
 
 
 def package_order_dependencies(name, package):
-    """Local crates that must be packaged before this one.
+    """Local crates that must be staged before this one is packaged.
 
-    Only normal and build dependencies order the packages: development
-    dependencies may form cycles through the test harnesses.
+    Versioned development dependencies stay in the packaged manifest, so Cargo
+    resolves them while packaging. A crate may use a test harness only as a
+    path-only development dependency, which Cargo strips; harnesses are never
+    packaged.
     """
     order = []
     for dep in package["dependencies"]:
         if not dep.get("path"):
             continue
-        kind = dep.get("kind") or "normal"
         if dep["name"] in HARNESSES:
+            kind = dep.get("kind") or "normal"
             if kind != "dev" or dep["req"] != "*":
                 raise ValueError(
                     f"{name} may use the unpublished {dep['name']} only as a path-only "
                     f"development dependency, not {kind} {dep['req']}"
                 )
             continue
-        if kind != "dev":
-            order.append(dep["name"])
+        order.append(dep["name"])
     return order
 
 
-def check_dev_order(local, order):
-    """Versioned local development dependencies stay in the packaged manifest,
-    so Cargo resolves them while packaging: they must be staged first."""
-    position = {name: index for index, name in enumerate(order)}
-    for name in order:
-        for dep in local[name]["dependencies"]:
-            if (
-                dep.get("path")
-                and dep.get("kind") == "dev"
-                and dep["name"] in local
-                and position[dep["name"]] > position[name]
-            ):
-                raise ValueError(f"{name} needs {dep['name']} staged before it is packaged")
+def test_archive(archive, unpacked, cargo, env):
+    """Runs the package's own tests from its archive, against the staged registry."""
+    with tarfile.open(archive, mode="r:gz") as bundle:
+        # The data filter exists from Python 3.12 and in later 3.11 releases.
+        safe = {"filter": "data"} if hasattr(tarfile, "data_filter") else {}
+        bundle.extractall(unpacked, **safe)
+    manifest = unpacked / archive.name.removesuffix(".crate") / "Cargo.toml"
+    subprocess.run(
+        [*cargo, "test", "--manifest-path", str(manifest), "--locked", "--offline",
+         "--all-features", "--no-fail-fast"],
+        cwd=unpacked, env=env, check=True,
+    )
+    print(f"Tested {archive.name}", flush=True)
 
 
 def rehearse(tmp):
@@ -158,7 +159,6 @@ def rehearse(tmp):
     ]
     deps = {name: package_order_dependencies(name, p) for name, p in local.items()}
     order = list(graphlib.TopologicalSorter(deps).static_order())
-    check_dev_order(local, order)
     for name in order:
         p = local[name]
         subprocess.run(
@@ -171,6 +171,16 @@ def rehearse(tmp):
         stage(registry, p, archive, checksum)
         checksums[(name, p["version"])] = checksum
         print(f"Verified {archive.name} sha256 {checksum}", flush=True)
+
+    # Test the published packages once every archive is staged, so that a
+    # packaging failure shows up before the long test runs.
+    unpacked = tmp / "unpacked"
+    unpacked.mkdir()
+    for name in order:
+        if local[name]["publish"] == []:
+            continue
+        archive = tmp / "target" / "package" / f"{name}-{local[name]['version']}.crate"
+        test_archive(archive, unpacked, cargo, env)
 
     cli = local["quip-cli"]
     subprocess.run(

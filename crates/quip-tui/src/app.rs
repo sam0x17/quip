@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod agent_mail_tests;
 mod attachments;
 mod compaction;
 pub(crate) mod completion;
@@ -16,7 +18,7 @@ mod transfer;
 mod tree;
 
 use crate::{
-    LaunchMode, TerminalMode, TuiError, agents,
+    Launch, LaunchMode, TerminalMode, TuiError, agents,
     editor::{Editor, MAX_INPUT_BYTES},
     external_editor, goal,
     network::{self, Action, PickerRow, Update},
@@ -44,7 +46,7 @@ const WHEEL_ROWS: isize = 3;
 
 pub(crate) async fn run(
     paths: RuntimePaths,
-    mode: LaunchMode,
+    launch: Launch,
     terminal_mode: TerminalMode,
     settings_source: Option<Arc<dyn crate::settings::Source>>,
 ) -> Result<(), TuiError> {
@@ -54,15 +56,24 @@ pub(crate) async fn run(
     )
     .await
     .map_err(|_| {
-        TuiError::Message(
+        TuiError::Unreachable(
             "daemon connection timed out; start quip daemon run --endpoint URL in another terminal"
                 .into(),
         )
     })?
     .map_err(|error| {
-        TuiError::Message(format!(
-            "{error}; start quip daemon run --endpoint URL in another terminal"
-        ))
+        let message = format!("{error}; start quip daemon run --endpoint URL in another terminal");
+        match &error {
+            quip_runtime::RuntimeError::Io(io)
+                if matches!(
+                    io.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                TuiError::Unreachable(message)
+            }
+            _ => TuiError::Message(message),
+        }
     })?;
     let profile = match tokio::time::timeout(
         Duration::from_millis(250),
@@ -75,13 +86,13 @@ pub(crate) async fn run(
     };
     drop(client);
     let ephemeral = matches!(
-        mode,
+        launch.mode,
         LaunchMode::New {
             ephemeral: true,
             ..
         }
     );
-    let standalone_picker = matches!(mode, LaunchMode::Resume { session: None });
+    let standalone_picker = matches!(launch.mode, LaunchMode::Resume { session: None });
     let mut layout = if standalone_picker {
         TerminalMode::Regular
     } else {
@@ -92,7 +103,7 @@ pub(crate) async fn run(
     let mut terminal = TerminalGuard::enter(layout)?;
     let (actions, action_rx) = mpsc::channel(16);
     let (updates, mut update_rx) = mpsc::channel(8);
-    let worker = tokio::spawn(network::work(paths.clone(), mode, action_rx, updates));
+    let worker = tokio::spawn(network::work(paths.clone(), launch, action_rx, updates));
     struct Worker(tokio::task::JoinHandle<()>);
     impl Drop for Worker {
         fn drop(&mut self) {
@@ -385,6 +396,8 @@ struct App {
     run: Option<Run>,
     goal: Option<GoalCard>,
     agent: Option<AgentCard>,
+    /// The attached chat's agent mail, for the pending area.
+    mailbox: Option<Box<MailboxSummary>>,
     preview: Option<TurnPreview>,
     rows: Vec<PickerRow>,
     selected: usize,
@@ -459,6 +472,7 @@ impl Default for App {
             run: None,
             goal: None,
             agent: None,
+            mailbox: None,
             preview: None,
             rows: Vec::new(),
             selected: 0,
@@ -840,6 +854,7 @@ impl App {
                 self.input_queue = None;
                 self.goal = None;
                 self.agent = None;
+                self.mailbox = None;
                 self.transcript.replace(&nodes);
                 self.preview = None;
                 self.screen = Screen::Chat;
@@ -1176,6 +1191,18 @@ impl App {
                     self.agent = agent;
                 }
             }
+            Update::MailboxSummary {
+                session_id,
+                summary,
+            } => {
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.id == session_id)
+                {
+                    self.mailbox = summary;
+                }
+            }
             Update::Error { message, draft } => {
                 self.compaction = None;
                 self.delete_dialog = None;
@@ -1283,6 +1310,7 @@ impl App {
             self.run = None;
             self.goal = None;
             self.agent = None;
+            self.mailbox = None;
             self.preview = None;
             self.input_queue = None;
             self.restoring_inputs = false;
@@ -1616,8 +1644,13 @@ impl App {
                 self.pending = true;
                 self.status = "Reloading resources...".into();
             }
-            "/agents" => {
-                let action = match agents::Action::parse(argument) {
+            "/agents" | "/reconcile" | "/jobs" => {
+                let parsed = match command {
+                    "/reconcile" => agents::parse_reconcile(argument),
+                    "/jobs" => agents::parse_jobs(argument),
+                    _ => agents::Action::parse(argument),
+                };
+                let action = match parsed {
                     Ok(action) => action,
                     Err(message) => {
                         self.status = message.into();
@@ -1625,7 +1658,7 @@ impl App {
                     }
                 };
                 let Some(session) = self.session.clone() else {
-                    self.status = "Open a chat before using /agents.".into();
+                    self.status = format!("Open a chat before using {command}.");
                     return false;
                 };
                 if !self.send(
@@ -1915,6 +1948,20 @@ mod tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::{Terminal, backend::TestBackend, style::Modifier};
 
+    /// A chat opened with no daemon listening fails before it touches the
+    /// terminal, with the error the CLI exits 8 for.
+    #[tokio::test]
+    async fn opening_a_chat_without_a_daemon_is_unreachable() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let error = crate::run(paths, crate::LaunchMode::Resume { session: None })
+            .await
+            .expect_err("no daemon is running");
+        assert!(matches!(error, TuiError::Unreachable(_)), "{error}");
+        assert!(error.to_string().contains("quip daemon run"), "{error}");
+    }
+
     #[test]
     fn logo_holds_the_front_face_then_wraps_after_one_turn() {
         let (front, hold) = logo_timing(Duration::ZERO);
@@ -1971,6 +2018,8 @@ mod tests {
             reason: None,
             pause_requested: false,
             pause_reason: None,
+            final_response: None,
+            model_retry: None,
         }
     }
     pub(super) fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
@@ -1992,18 +2041,21 @@ mod tests {
                     name: "Abliterated Qwen".into(),
                     provider: "local".into(),
                     thinking_levels: vec![Off, Low, High, Xhigh],
+                    ..Default::default()
                 },
                 ChatModel {
                     id: "qwen-standard".into(),
                     name: "Standard Qwen".into(),
                     provider: "local".into(),
                     thinking_levels: vec![Off, Low, High, Xhigh],
+                    ..Default::default()
                 },
                 ChatModel {
                     id: "non-reasoning".into(),
                     name: "Other model".into(),
                     provider: "external".into(),
                     thinking_levels: vec![Off],
+                    ..Default::default()
                 },
             ],
             display: DisplayProfile {

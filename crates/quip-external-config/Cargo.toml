@@ -1,0 +1,45 @@
+[package]
+name = "quip-external-config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Resolves what the user's Claude Code and Codex configuration selects, without reading credentials"
+documentation = "https://docs.rs/quip-external-config"
+keywords = ["claude-code", "codex", "config", "llm", "quip"]
+categories = ["config", "development-tools", "artificial-intelligence"]
+readme = "README.md"
+include = [
+    "src/**",
+    "tests/**",
+    # Tests that read the repository's shared fixtures/ need the workspace;
+    # they run in CI, not from the package.
+    "!tests/spawn.rs",
+    "Cargo.toml",
+    "README.md",
+    "LICENSE",
+]
+
+[lints]
+workspace = true
+
+[dependencies]
+quip-types = { path = "../quip-types", version = "0.1.0" }
+serde.workspace = true
+serde_json.workspace = true
+toml_edit.workspace = true
+zeroize = { workspace = true, optional = true }
+
+[features]
+default = []
+# Credential selection for the external providers. It adds no code yet; the
+# non-credential views never deserialize credential keys either way.
+credentials = ["dep:zeroize"]
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true

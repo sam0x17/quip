@@ -1,0 +1,308 @@
+#![cfg(feature = "server")]
+//! Settings schema 1 grows by adding tables. Documents written before the
+//! preference tables load unchanged, unknown tables are still refused, and
+//! typed updates change leaves without disturbing the user's comments.
+
+use quip_runtime::{
+    APPLIED_RECORD_VERSION, MAX_SETTINGS_BYTES, SETTINGS_SCHEMA_VERSION, Settings, SettingsError,
+    SettingsSnapshot, SettingsStore,
+};
+use quip_types::{
+    CommandId, ContextPreferences, DaemonIdentity, DoubleEscapeAction, QuietStartup,
+    ReasoningLevel, TreeFilterMode, TuiMode,
+};
+use std::{fs, os::unix::fs::DirBuilderExt, path::Path};
+
+const COMMENTED: &str = include_str!("fixtures/settings/v1-commented.toml");
+const PREFERENCES: &str = include_str!("fixtures/settings/v1-preferences.toml");
+
+/// A store whose settings file holds `document` exactly, at revision 1.
+fn store_with(root: &Path, document: &str) -> (SettingsStore, SettingsSnapshot) {
+    let store = SettingsStore::open(root.join("config")).unwrap();
+    let initial = store.initialize(Settings::default()).unwrap();
+    let saved = store.update_document(&initial.stamp, document).unwrap();
+    (store, saved)
+}
+
+fn settings_file(root: &Path) -> std::path::PathBuf {
+    root.join("config/settings.toml")
+}
+
+#[test]
+fn schema_one_documents_load_with_and_without_the_preference_tables() {
+    assert_eq!(SETTINGS_SCHEMA_VERSION, 1);
+    let plain = Settings::from_toml(COMMENTED).unwrap();
+    assert_eq!(plain.context, ContextPreferences::default());
+    assert!(plain.thinking.is_default() && plain.goals.is_default());
+    assert!(plain.ui.is_default() && plain.images.is_default());
+    // Default tables are never written.
+    for table in ["[context]", "[thinking]", "[goals]", "[ui]", "[images]"] {
+        assert!(!plain.to_toml().unwrap().contains(table), "{table}");
+    }
+
+    let settings = Settings::from_toml(PREFERENCES).unwrap();
+    assert!(!settings.context.auto_compaction);
+    assert_eq!(settings.context.reserve_tokens, Some(32_768));
+    assert_eq!(settings.context.keep_recent_tokens, None);
+    assert_eq!(settings.thinking.default, Some(ReasoningLevel::Xhigh));
+    assert_eq!(
+        settings.thinking.models.get("qwen3.5").map(String::as_str),
+        Some("medium")
+    );
+    assert!(!settings.goals.resume_after_restart);
+    assert_eq!(settings.ui.tui_mode, TuiMode::Regular);
+    assert_eq!(settings.ui.double_escape_action, DoubleEscapeAction::Fork);
+    assert_eq!(settings.ui.tree_filter_mode, TreeFilterMode::NoTools);
+    assert_eq!(settings.ui.quiet_startup, QuietStartup::Header);
+    assert_eq!(settings.ui.editor_padding_x, 2);
+    assert_eq!(settings.ui.autocomplete_max_visible, 10);
+    assert!(!settings.images.auto_resize && settings.images.block_images);
+    assert_eq!(
+        Settings::from_toml(&settings.to_toml().unwrap()).unwrap(),
+        settings
+    );
+    for (text, expected) in [
+        ("true", QuietStartup::On),
+        ("false", QuietStartup::Off),
+        ("\"header\"", QuietStartup::Header),
+    ] {
+        let document = format!("{COMMENTED}\n[ui]\nquiet_startup = {text}\n");
+        assert_eq!(
+            Settings::from_toml(&document).unwrap().ui.quiet_startup,
+            expected
+        );
+    }
+
+    // Loading never rewrites the file.
+    let root = tempfile::tempdir().unwrap();
+    let (store, saved) = store_with(root.path(), PREFERENCES);
+    let bytes = fs::read(settings_file(root.path())).unwrap();
+    assert_eq!(store.load().unwrap().toml, saved.toml);
+    assert_eq!(fs::read(settings_file(root.path())).unwrap(), bytes);
+}
+
+#[test]
+fn unknown_tables_and_keys_are_still_refused_by_name() {
+    let root = tempfile::tempdir().unwrap();
+    let (store, saved) = store_with(root.path(), COMMENTED);
+    let before = fs::read(settings_file(root.path())).unwrap();
+    for (addition, name) in [
+        // A table another build may add later.
+        ("[retry]\nenabled = true\n", "retry"),
+        // The theme belongs to [appearance].
+        ("[ui]\ntheme = \"dark\"\n", "theme"),
+        ("[context]\nauto_compact = false\n", "auto_compact"),
+        ("[images]\nresize = true\n", "resize"),
+    ] {
+        let document = format!("{COMMENTED}\n{addition}");
+        let error = store.update_document(&saved.stamp, &document).unwrap_err();
+        assert!(
+            matches!(&error, SettingsError::UnknownSetting(key) if key == name),
+            "{error}"
+        );
+        assert_eq!(fs::read(settings_file(root.path())).unwrap(), before);
+    }
+}
+
+#[test]
+fn invalid_preference_values_are_refused_without_quoting_them() {
+    for addition in [
+        "[ui]\neditor_padding_x = 9\n",
+        "[ui]\nautocomplete_max_visible = 2\n",
+        "[ui]\nquiet_startup = \"on\"\n",
+        "[ui]\ntui_mode = \"private-mode\"\n",
+        "[context]\nreserve_tokens = 0\n",
+        "[context]\nkeep_recent_tokens = 16777217\n",
+        "[thinking]\ndefault = \"private-level\"\n",
+        "[thinking.models]\n\"private model\" = \"Private Level\"\n",
+    ] {
+        let error = Settings::from_toml(&format!("{COMMENTED}\n{addition}")).unwrap_err();
+        assert!(matches!(error, SettingsError::Invalid(_)), "{error}");
+        assert!(!error.to_string().contains("private"), "{error}");
+        assert!(!error.to_string().to_lowercase().contains("private"));
+    }
+}
+
+#[test]
+fn typed_updates_write_only_changed_preference_leaves_and_keep_comments() {
+    let root = tempfile::tempdir().unwrap();
+    let (store, saved) = store_with(root.path(), COMMENTED);
+    let mut settings = saved.settings.clone();
+    settings.ui.tui_mode = TuiMode::Regular;
+    settings.context.keep_recent_tokens = Some(4_096);
+    let changed = store.update(&saved.stamp, settings).unwrap();
+    for comment in [
+        "# Quip settings for this machine",
+        "# Appended to the base prompt.",
+        "# The model backend.",
+        "# End of local settings.",
+    ] {
+        assert!(changed.toml.contains(comment), "lost {comment}");
+    }
+    assert!(changed.toml.contains("schema_version = 1\n"));
+    assert!(changed.toml.contains("[ui]\ntui_mode = \"regular\"\n"));
+    assert!(
+        changed
+            .toml
+            .contains("[context]\nkeep_recent_tokens = 4096\n")
+    );
+    for default in ["auto_compaction", "double_escape_action", "[thinking]"] {
+        assert!(!changed.toml.contains(default), "{default}");
+    }
+
+    // A commented value returned to its default loses only its key.
+    let commented = changed.toml.replace(
+        "tui_mode = \"regular\"",
+        "# Regular scrollback for this terminal.\ntui_mode = \"regular\" # Pi's name",
+    );
+    let commented = store.update_document(&changed.stamp, &commented).unwrap();
+    let mut settings = commented.settings.clone();
+    settings.ui.tui_mode = TuiMode::Fullscreen;
+    let restored = store.update(&commented.stamp, settings).unwrap();
+    assert!(!restored.toml.contains("tui_mode"));
+    assert!(
+        restored
+            .toml
+            .contains("# Regular scrollback for this terminal.")
+    );
+    assert!(restored.toml.contains("# Pi's name"));
+    assert!(restored.toml.contains("keep_recent_tokens = 4096"));
+    assert!(restored.settings.ui.is_default());
+}
+
+#[test]
+fn nested_preference_maps_merge_by_leaf_and_keep_their_comments() {
+    let root = tempfile::tempdir().unwrap();
+    let (store, saved) = store_with(root.path(), PREFERENCES);
+
+    let mut settings = saved.settings.clone();
+    settings
+        .thinking
+        .models
+        .insert("claude-opus-5-5".into(), "max".into());
+    settings.thinking.models.remove("local-qwen4");
+    let changed = store.update(&saved.stamp, settings).unwrap();
+    assert!(
+        changed
+            .toml
+            .contains("# Per-model levels.\n[thinking.models]\n")
+    );
+    assert!(changed.toml.contains("# A dotted model ID needs quotes."));
+    assert!(changed.toml.contains("\"qwen3.5\" = \"medium\""));
+    assert!(changed.toml.contains("claude-opus-5-5 = \"max\""));
+    assert!(!changed.toml.contains("local-qwen4"));
+    assert!(changed.toml.contains("# Compact by hand."));
+
+    // Emptying a map keeps its commented header, and the rest of its table.
+    let mut settings = changed.settings.clone();
+    settings.thinking.models.clear();
+    settings.context = ContextPreferences::default();
+    let emptied = store.update(&changed.stamp, settings).unwrap();
+    assert!(
+        emptied
+            .toml
+            .contains("# Per-model levels.\n[thinking.models]\n")
+    );
+    assert!(emptied.toml.contains("default = \"xhigh\""));
+    assert!(emptied.toml.contains("# Context policy.\n[context]\n"));
+    assert!(emptied.toml.contains("# Compact by hand."));
+    assert!(!emptied.toml.contains("auto_compaction"));
+    assert!(!emptied.toml.contains("reserve_tokens"));
+    assert!(emptied.settings.thinking.models.is_empty());
+
+    // Filling the empty map again adds the key under that header.
+    let mut settings = emptied.settings.clone();
+    settings
+        .thinking
+        .models
+        .insert("local-qwen4".into(), "off".into());
+    let refilled = store.update(&emptied.stamp, settings).unwrap();
+    assert!(
+        refilled
+            .toml
+            .contains("# Per-model levels.\n[thinking.models]\nlocal-qwen4 = \"off\"\n")
+    );
+
+    // The same holds for a map written before these tables existed.
+    let locations = format!(
+        "{COMMENTED}\n[model_storage]\n# Model directories on this machine.\n[model_storage.locations] # kept\n"
+    );
+    let saved = store.update_document(&refilled.stamp, &locations).unwrap();
+    let mut settings = saved.settings.clone();
+    let model = quip_models::catalog::DEFAULT_MODEL_ID.to_owned();
+    settings
+        .model_storage
+        .locations
+        .insert(model.clone(), "/fixture/models".into());
+    let added = store.update(&saved.stamp, settings).unwrap();
+    assert!(added.toml.contains("[model_storage.locations] # kept\n"));
+    assert!(added.toml.contains("# Model directories on this machine."));
+    let mut settings = added.settings.clone();
+    settings.model_storage.locations.remove(&model);
+    let removed = store.update(&added.stamp, settings).unwrap();
+    assert!(removed.toml.contains("[model_storage.locations] # kept\n"));
+    assert!(!removed.toml.contains("/fixture/models"));
+}
+
+#[test]
+fn documents_up_to_eight_mebibytes_are_accepted() {
+    assert_eq!(MAX_SETTINGS_BYTES, 8 * 1024 * 1024);
+    let root = tempfile::tempdir().unwrap();
+    let (store, saved) = store_with(root.path(), COMMENTED);
+    let padding = MAX_SETTINGS_BYTES - COMMENTED.len() - "#\n".len();
+    let largest = format!("{COMMENTED}#{}\n", "x".repeat(padding));
+    assert_eq!(largest.len(), MAX_SETTINGS_BYTES);
+    assert!(Settings::from_toml(&largest).is_ok());
+    let stored = store.update_document(&saved.stamp, &largest).unwrap();
+    assert_eq!(stored.toml.len(), MAX_SETTINGS_BYTES);
+    assert_eq!(store.load().unwrap().stamp, stored.stamp);
+
+    let oversized = format!("{largest}#");
+    assert!(matches!(
+        Settings::from_toml(&oversized),
+        Err(SettingsError::Invalid(_))
+    ));
+    assert!(matches!(
+        store.update_document(&stored.stamp, &oversized),
+        Err(SettingsError::Invalid(_))
+    ));
+    assert_eq!(
+        fs::read_to_string(settings_file(root.path())).unwrap(),
+        stored.toml
+    );
+}
+
+#[test]
+fn applied_records_keep_their_own_format_version() {
+    assert_eq!(APPLIED_RECORD_VERSION, 1);
+    let root = tempfile::tempdir().unwrap();
+    let (store, saved) = store_with(root.path(), PREFERENCES);
+    let state = root.path().join("state");
+    fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
+    let state = fs::canonicalize(state).unwrap();
+    let config = fs::canonicalize(root.path().join("config")).unwrap();
+    let daemon = DaemonIdentity {
+        instance_id: CommandId::new(),
+        pid: std::process::id(),
+        state_dir: state.clone(),
+        config_dir: config,
+        executable: std::env::current_exe().unwrap(),
+        service_id: None,
+    };
+    let applied = store
+        .record_applied(&state, Some(&saved), &saved.settings, &daemon, 9)
+        .unwrap();
+    assert_eq!(applied.schema_version, APPLIED_RECORD_VERSION);
+    let path = state.join("applied-settings.json");
+    let written: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(written["schema_version"], 1);
+    assert_eq!(store.load_applied(&state).unwrap(), Some(applied.clone()));
+
+    // A record format this build does not know is refused and preserved.
+    let mut newer = written.clone();
+    newer["schema_version"] = 2.into();
+    let bytes = serde_json::to_vec(&newer).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    assert!(store.load_applied(&state).is_err());
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+}

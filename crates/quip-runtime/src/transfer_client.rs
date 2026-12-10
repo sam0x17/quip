@@ -402,6 +402,7 @@ mod tests {
             branches: 1,
             nodes: 1,
             existing: None,
+            foreign: None,
         };
         assert_eq!(
             missing_import_directory(&preview),

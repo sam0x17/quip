@@ -1,0 +1,617 @@
+//! What the terminal and the CLI show about a chat's agent mail: where each
+//! message stands, the bounded summary a chat's pending area polls, and the
+//! badges `quip resume` shows. Nothing here writes to the journal.
+
+use super::*;
+use std::collections::HashSet;
+
+/// Mail `m` (with context `a`, if any) is not a quiet note its recipient
+/// wrote to itself. A session's notes to itself wait for its next turn and
+/// are not shown as unread or held, but those that wake it, such as a
+/// background job's end or a wait's timeout, are: they need its attention
+/// as mail from others does.
+macro_rules! not_a_quiet_note {
+    () => {
+        "(m.sender != m.recipient
+          OR (a.id IS NOT NULL AND coalesce(json_extract(a.record, '$.quiet'), 0) = 0))"
+    };
+}
+
+/// What reads of agent mail need from the daemon: whether the engine admits
+/// turns, and what child mail does to a root chat the user paused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MailView {
+    pub engine_available: bool,
+    pub paused_root: PausedRootMail,
+}
+
+impl MailView {
+    /// A daemon with no executor starts no turns, so idle mail waits.
+    pub const STOPPED: Self = Self {
+        engine_available: false,
+        paused_root: PausedRootMail::Hold,
+    };
+}
+
+/// A page of one mailbox: mail after `after` and before `before`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InboxQuery {
+    pub after: MailSequence,
+    pub before: Option<MailSequence>,
+    pub limit: u32,
+    /// Only mail its recipient's model has not answered after reading, and
+    /// the questions it still owes answers to, read or not.
+    pub unread_only: bool,
+    pub newest_first: bool,
+}
+
+/// How long the user's own messages stay in a summary after they were read.
+const SENT_WINDOW_MS: u64 = 5 * 60 * 1_000;
+/// The most unread messages whose state one read classifies by waking rule.
+const UNREAD_SCAN: u32 = 512;
+
+impl Store {
+    /// A page of the mailbox with each message's acceptance time and state.
+    pub fn agent_inbox_page(
+        &self,
+        id: SessionId,
+        query: InboxQuery,
+        view: MailView,
+        now: TimestampMs,
+    ) -> Result<Vec<AgentInboxItem>> {
+        query_limit(query.limit)?;
+        let snapshot = self.connection.unchecked_transaction()?;
+        session(&snapshot, id)?;
+        if !schema_available(&snapshot)? {
+            return self.read_agent_inbox(id, query.after, query.limit);
+        }
+        let cursor = mailbox(&snapshot, id)?;
+        // Unread mail, and the questions the chat owes answers to however
+        // long ago it read them. A chat that ended owes none.
+        let (read, owed) = if query.unread_only {
+            (cursor.read, ended(&snapshot, id)?.is_none())
+        } else {
+            (0, false)
+        };
+        let before = query.before.unwrap_or(i64::MAX as u64).min(i64::MAX as u64);
+        let mut items: Vec<AgentInboxItem> = page_records(
+            &snapshot,
+            if query.newest_first {
+                INBOX_NEWEST
+            } else {
+                INBOX_OLDEST
+            },
+            params![
+                id.to_string(),
+                sql_integer(query.after)?,
+                sql_integer(before)?,
+                query.limit,
+                sql_integer(read)?,
+                owed
+            ],
+        )?;
+        let unread = Unread::new(&snapshot, id, view, &self.limits, now)?;
+        for item in &mut items {
+            item.state = Some(unread.state(&snapshot, &cursor, item)?);
+        }
+        Ok(items)
+    }
+
+    /// The summary of `id`'s agent mail that its pending area shows.
+    pub fn mailbox_summary(
+        &self,
+        id: SessionId,
+        view: MailView,
+        now: TimestampMs,
+    ) -> Result<MailboxSummary> {
+        let snapshot = self.connection.unchecked_transaction()?;
+        session(&snapshot, id)?;
+        let cursor = mailbox(&snapshot, id)?;
+        if !schema_available(&snapshot)? {
+            return Ok(MailboxSummary {
+                cursor,
+                ..MailboxSummary::default()
+            });
+        }
+        let c = &snapshot;
+        let owed = owed(c, id)?;
+        let mut questions = Vec::new();
+        for question in owed.iter().take(MailboxSummary::LINES) {
+            if let Some(mut line) = line(c, question.id)? {
+                line.waiting = question.waiting;
+                questions.push(line);
+            }
+        }
+        let mut unread = Vec::new();
+        let lines = MailboxSummary::LINES as u32;
+        for mail in ids(
+            c,
+            UNREAD_LINES,
+            params![id.to_string(), sql_integer(cursor.read)?, lines],
+        )? {
+            unread.extend(line(c, mail)?);
+        }
+        let unread_count: u32 = c.query_row(
+            concat!(
+                "SELECT count(*) FROM mail m LEFT JOIN agent_mail a ON a.id = m.id
+                 WHERE m.recipient = ?1 AND m.sequence > ?2 AND ",
+                not_a_quiet_note!()
+            ),
+            params![id.to_string(), sql_integer(cursor.read)?],
+            |row| row.get(0),
+        )?;
+        let state = Unread::new(c, id, view, &self.limits, now)?;
+        let mut sent = Vec::new();
+        for mail in ids(
+            c,
+            SENT_LINES,
+            params![
+                id.to_string(),
+                sql_integer(now.saturating_sub(SENT_WINDOW_MS))?,
+                lines
+            ],
+        )? {
+            sent.extend(line(c, mail)?);
+        }
+        Ok(MailboxSummary {
+            cursor,
+            questions,
+            open_questions: u32::try_from(owed.len()).unwrap_or(u32::MAX),
+            unread,
+            unread_count,
+            held: state.hold(c, id)?,
+            deferred: state.deferral(c, id)?,
+            sent,
+            jobs: jobs::running_jobs(c, Some(id))?
+                .into_iter()
+                .take(MailboxSummary::LINES)
+                .map(|job| BackgroundJob {
+                    id: job.id,
+                    label: preview(&job.command, 48),
+                    started_at: job.started_at,
+                })
+                .collect(),
+        })
+    }
+
+    /// What `quip resume` shows beside `id` about its agent mail, if
+    /// anything.
+    pub fn mail_badges(
+        &self,
+        id: SessionId,
+        view: MailView,
+        now: TimestampMs,
+    ) -> Result<Option<MailBadges>> {
+        let snapshot = self.connection.unchecked_transaction()?;
+        if !schema_available(&snapshot)? {
+            return Ok(None);
+        }
+        let c = &snapshot;
+        let state = Unread::new(c, id, view, &self.limits, now)?;
+        let since: Option<i64> = c.query_row(
+            "SELECT max(json_extract(record, '$.created_at')) FROM nodes
+             WHERE session_id = ?1 AND json_extract(record, '$.payload.type') = 'message'
+               AND json_extract(record, '$.payload.data.role') = 'user'",
+            [id.to_string()],
+            |row| row.get(0),
+        )?;
+        let mail_turns: u32 = c.query_row(
+            "SELECT count(*) FROM agent_turns
+             WHERE session_id = ?1 AND mail_started = 1 AND started_at > ?2",
+            params![id.to_string(), since.unwrap_or(-1)],
+            |row| row.get(0),
+        )?;
+        let badges = MailBadges {
+            held: state.hold(c, id)?.map_or(0, |hold| hold.messages),
+            open_questions: u32::try_from(owed(c, id)?.len()).unwrap_or(u32::MAX),
+            deferred: if state.deferred.is_some() {
+                u32::try_from(state.waking_from_agents().len()).unwrap_or(u32::MAX)
+            } else {
+                0
+            },
+            mail_turns,
+        };
+        Ok((!badges.is_empty()).then_some(badges))
+    }
+}
+
+/// Mail to `?1` after `?2` and before `?3`, at most `?4` messages: those
+/// after `?5`, and with `?6` also the questions it owes answers to whose
+/// asker can still read one.
+macro_rules! inbox_page {
+    ($order:literal) => {
+        concat!(
+            "SELECT json_object('item', json(m.record), 'context', json(a.record),
+                                'accepted_at', a.accepted_at)
+             FROM mail m LEFT JOIN agent_mail a ON a.id = m.id
+             WHERE m.recipient = ?1 AND m.sequence > ?2 AND m.sequence < ?3
+               AND (m.sequence > ?5
+                    OR (?6 AND a.id IS NOT NULL AND EXISTS(
+                        SELECT 1 FROM mail q WHERE q.id = m.id
+                          AND json_extract(q.record, '$.mail.kind') = 'question' AND ",
+            unanswered!(),
+            " AND NOT EXISTS(SELECT 1 FROM sessions qs WHERE qs.id = q.sender AND qs.archived = 1)
+              AND NOT EXISTS(SELECT 1 FROM agents qr WHERE qr.id = q.sender
+                                                      AND qr.state = 'cancelled'))))
+             ORDER BY m.sequence ",
+            $order,
+            " LIMIT ?4"
+        )
+    };
+}
+
+const INBOX_OLDEST: &str = inbox_page!("ASC");
+
+pub(super) const INBOX_NEWEST: &str = inbox_page!("DESC");
+
+/// Unread mail to `?1` after `?2`, other than questions, what the user
+/// wrote and quiet notes to itself, newest first.
+const UNREAD_LINES: &str = concat!(
+    "SELECT m.id FROM mail m JOIN agent_mail a ON a.id = m.id
+     WHERE m.recipient = ?1 AND m.sequence > ?2 AND ",
+    not_a_quiet_note!(),
+    " AND json_extract(m.record, '$.mail.kind') != 'question'
+       AND json_extract(a.record, '$.origin') != 'user'
+     ORDER BY m.sequence DESC LIMIT ?3"
+);
+
+/// What the user wrote on `?1`'s edges since `?2`, or that is still unread,
+/// newest first. Unread mail whose recipient was cancelled or deleted is
+/// never read, so it stays only until `?2` passes the end of its recipient.
+const SENT_LINES: &str = "SELECT m.id FROM mail m JOIN agent_mail a ON a.id = m.id
+         LEFT JOIN mailbox_cursors b ON b.session_id = m.recipient
+         JOIN sessions s ON s.id = m.recipient
+         LEFT JOIN agents g ON g.id = m.recipient
+     WHERE (m.sender = ?1 OR m.recipient = ?1) AND m.sender != m.recipient
+       AND json_extract(a.record, '$.origin') = 'user'
+       AND (coalesce(a.accepted_at, 0) >= ?2
+            OR (m.sequence > coalesce(b.read, 0)
+                AND CASE WHEN s.archived = 1 OR g.state = 'cancelled'
+                         THEN max(s.updated_at,
+                                  coalesce(json_extract(g.record, '$.updated_at'), 0)) >= ?2
+                         ELSE 1 END))
+     ORDER BY a.first_event DESC LIMIT ?3";
+
+/// Unconsumed mail to `?1` that starts a turn by itself, with whether a
+/// user wrote it, in mailbox order.
+const WAKING_MAIL: &str = concat!(
+    "SELECT m.id, m.sender, json_extract(a.record, '$.origin') = 'user'
+     FROM mail m JOIN agent_mail a ON a.id = m.id
+         JOIN mailbox_cursors b ON b.session_id = m.recipient
+     WHERE m.recipient = ?1 AND m.sequence > b.consumed AND ",
+    wakes!("?2"),
+    " ORDER BY m.sequence LIMIT ?3"
+);
+
+fn ids(c: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<Vec<MailId>> {
+    let mut statement = c.prepare(sql)?;
+    let rows = statement.query_map(params, |row| row.get::<_, String>(0))?;
+    rows.map(|row| {
+        row?.parse()
+            .map_err(|_| StoreError::Corrupt("invalid mail ID".into()))
+    })
+    .collect()
+}
+
+/// One message as a summary line, with its parties named.
+fn line(c: &Connection, id: MailId) -> Result<Option<MailLine>> {
+    type Row = (String, Option<String>, Option<i64>, bool, Option<String>);
+    let row: Option<Row> = c
+        .query_row(
+            "SELECT m.record, json_extract(a.record, '$.origin'), a.accepted_at,
+                    m.sequence <= coalesce(b.read, 0), json_extract(a.record, '$.event')
+             FROM mail m LEFT JOIN agent_mail a ON a.id = m.id
+                 LEFT JOIN mailbox_cursors b ON b.session_id = m.recipient
+             WHERE m.id = ?1",
+            [id.to_string()],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((record, origin, accepted_at, read, event)) = row else {
+        return Ok(None);
+    };
+    check_record(&record)?;
+    let mail = serde_json::from_str::<MailItem>(&record)?.mail;
+    // A job's end leads with its command; its line leads with the outcome.
+    let job_line = match event {
+        Some(event) if mail.from == mail.to => {
+            let event = serde_json::from_str::<MailEvent>(&event)?;
+            jobs::notice_preview(c, &event, MailboxSummary::PREVIEW)?
+        }
+        _ => None,
+    };
+    let origin = origin
+        .map(|origin| serde_json::from_value(serde_json::Value::String(origin)))
+        .transpose()?
+        .unwrap_or(AgentMailOrigin::Unknown);
+    Ok(Some(MailLine {
+        id: mail.id,
+        kind: mail.kind,
+        origin,
+        from: mail.from,
+        from_name: session_label(c, mail.from)?,
+        to: mail.to,
+        to_name: session_label(c, mail.to)?,
+        preview: job_line.unwrap_or_else(|| preview(&mail.body, MailboxSummary::PREVIEW)),
+        accepted_at: accepted_at.map(|at| at.max(0) as u64),
+        read,
+        undelivered: if read { None } else { ended(c, mail.to)? },
+        waiting: false,
+    }))
+}
+
+/// Why mail to `id` that it has not read never will be: it is a cancelled
+/// agent, or its chat was deleted.
+fn ended(c: &Connection, id: SessionId) -> Result<Option<UndeliveredCause>> {
+    if session(c, id)?.archived {
+        return Ok(Some(UndeliveredCause::Deleted));
+    }
+    Ok(find_agent(c, id)?
+        .filter(|agent| agent.state == AgentState::Cancelled)
+        .map(|_| UndeliveredCause::Cancelled))
+}
+
+/// The questions `id` owes answers to. A cancelled or deleted chat can no
+/// longer answer any.
+fn owed(c: &Connection, id: SessionId) -> Result<Vec<obligations::OpenQuestion>> {
+    if ended(c, id)?.is_some() {
+        return Ok(Vec::new());
+    }
+    obligations::owed_questions(c, id, MAX_QUERY_ITEMS)
+}
+
+/// Why unread mail to one session waits, as of one read.
+struct Unread {
+    /// The session was cancelled or deleted, so it reads nothing more.
+    ended: Option<UndeliveredCause>,
+    /// A live turn reads it before its next model request.
+    live: bool,
+    hold: Option<HoldReason>,
+    /// When a rate limit lets mail that wakes the session start its turn.
+    deferred: Option<TimestampMs>,
+    /// Unconsumed mail that starts a turn by itself, with its sender and
+    /// whether the user wrote it.
+    waking: Vec<(MailId, SessionId, bool)>,
+}
+
+impl Unread {
+    fn new(
+        c: &Connection,
+        id: SessionId,
+        view: MailView,
+        limits: &MailLimits,
+        now: TimestampMs,
+    ) -> Result<Self> {
+        let ended = ended(c, id)?;
+        if ended.is_some() {
+            return Ok(Self {
+                ended,
+                live: false,
+                hold: None,
+                deferred: None,
+                waking: Vec::new(),
+            });
+        }
+        let live = commands::live_run(c, id)?.is_some_and(|run| {
+            matches!(run.state, RunState::Running | RunState::Waiting) && !run.pause_requested
+        });
+        let hold = if live {
+            None
+        } else {
+            answers::hold_reason(c, id, view.engine_available, view.paused_root)?
+        };
+        let waking = {
+            let mut statement = c.prepare(WAKING_MAIL)?;
+            let rows = statement.query_map(
+                params![id.to_string(), limits.chatter_limit, UNREAD_SCAN],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, bool>(2)?,
+                    ))
+                },
+            )?;
+            let mut waking = Vec::new();
+            for row in rows {
+                let (mail, sender, user) = row?;
+                waking.push((
+                    mail.parse()
+                        .map_err(|_| StoreError::Corrupt("invalid mail ID".into()))?,
+                    sender
+                        .parse()
+                        .map_err(|_| StoreError::Corrupt("invalid mail sender".into()))?,
+                    user,
+                ));
+            }
+            waking
+        };
+        let deferred = if live || hold.is_some() || waking.iter().all(|(_, _, user)| *user) {
+            None
+        } else {
+            delivery::deferral(c, limits, id, now)?
+        };
+        Ok(Self {
+            ended,
+            live,
+            hold,
+            deferred,
+            waking,
+        })
+    }
+
+    fn state(
+        &self,
+        c: &Connection,
+        cursor: &MailboxCursor,
+        item: &AgentInboxItem,
+    ) -> Result<MailState> {
+        let mail = &item.item.mail;
+        if mail.kind == MailKind::Question {
+            let answer: Option<String> = c
+                .query_row(
+                    "SELECT id FROM mail WHERE reply_to = ?1
+                       AND json_extract(record, '$.mail.kind') = 'answer'
+                     ORDER BY rowid LIMIT 1",
+                    [mail.id.to_string()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(answer) = answer {
+                return Ok(MailState::Answered {
+                    answer: answer
+                        .parse()
+                        .map_err(|_| StoreError::Corrupt("invalid mail ID".into()))?,
+                });
+            }
+        }
+        let sequence = item.item.sequence;
+        if sequence <= cursor.read {
+            return Ok(MailState::Read);
+        }
+        if let Some(cause) = self.ended {
+            return Ok(MailState::Undelivered { cause });
+        }
+        if sequence <= cursor.consumed {
+            return Ok(MailState::Staged);
+        }
+        if self.live {
+            return Ok(MailState::Pending);
+        }
+        if let Some(reason) = &self.hold {
+            return Ok(MailState::Held {
+                reason: reason.clone(),
+            });
+        }
+        if chain_limited(c, mail.id)? {
+            return Ok(MailState::Held {
+                reason: HoldReason::ChainLimit,
+            });
+        }
+        let Some((_, _, user)) = self.waking.iter().find(|(id, _, _)| *id == mail.id) else {
+            return Ok(MailState::Queued);
+        };
+        Ok(match self.deferred {
+            Some(until) if !user => MailState::Deferred { until },
+            _ => MailState::Pending,
+        })
+    }
+
+    /// The hold on `id`'s unconsumed mail, other than quiet notes to itself,
+    /// with what would release it.
+    fn hold(&self, c: &Connection, id: SessionId) -> Result<Option<MailHold>> {
+        if self.live || self.ended.is_some() {
+            return Ok(None);
+        }
+        let (reason, messages): (HoldReason, u32) = match &self.hold {
+            Some(reason) => (
+                reason.clone(),
+                c.query_row(
+                    concat!(
+                        "SELECT count(*) FROM mail m LEFT JOIN agent_mail a ON a.id = m.id
+                             JOIN mailbox_cursors b ON b.session_id = m.recipient
+                         WHERE m.recipient = ?1 AND m.sequence > b.consumed AND ",
+                        not_a_quiet_note!()
+                    ),
+                    [id.to_string()],
+                    |row| row.get(0),
+                )?,
+            ),
+            None => (
+                HoldReason::ChainLimit,
+                c.query_row(
+                    "SELECT count(*) FROM mail m JOIN agent_mail a ON a.id = m.id
+                         JOIN mailbox_cursors b ON b.session_id = m.recipient
+                     WHERE m.recipient = ?1 AND m.sequence > b.consumed
+                       AND json_extract(a.delivery, '$.decision.reason.kind') = 'chain_limit'",
+                    [id.to_string()],
+                    |row| row.get(0),
+                )?,
+            ),
+        };
+        if messages == 0 {
+            return Ok(None);
+        }
+        let detail = if reason == HoldReason::UnknownEffect {
+            unknown_call(c, id)?
+        } else {
+            None
+        };
+        Ok(Some(MailHold {
+            reason,
+            messages,
+            detail,
+        }))
+    }
+
+    /// The rate limit on `id`'s waking mail from agents and Quip, with who
+    /// sent it.
+    fn deferral(&self, c: &Connection, id: SessionId) -> Result<Option<MailDeferral>> {
+        let Some(until) = self.deferred else {
+            return Ok(None);
+        };
+        let mut senders = Vec::new();
+        for sender in self.waking_from_agents() {
+            if sender == id {
+                continue;
+            }
+            let name = session_label(c, sender)?;
+            if !senders.contains(&name) && senders.len() < MailboxSummary::LINES {
+                senders.push(name);
+            }
+        }
+        Ok(Some(MailDeferral { until, senders }))
+    }
+
+    /// The senders of waking mail the user did not write, one entry per
+    /// message.
+    fn waking_from_agents(&self) -> Vec<SessionId> {
+        let mut seen = HashSet::new();
+        self.waking
+            .iter()
+            .filter(|(mail, _, user)| !user && seen.insert(*mail))
+            .map(|(_, sender, _)| *sender)
+            .collect()
+    }
+}
+
+/// Whether acceptance held `mail` because the chain of answer runs that
+/// sent it reached its limit.
+fn chain_limited(c: &Connection, mail: MailId) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT json_extract(delivery, '$.decision.reason.kind') = 'chain_limit'
+             FROM agent_mail WHERE id = ?1",
+        [mail.to_string()],
+        |row| row.get::<_, Option<bool>>(0),
+    )
+    .optional()?
+    .flatten()
+    .unwrap_or(false))
+}
+
+/// The oldest tool call of `id` whose outcome is unknown: its tool and the
+/// start of its command.
+fn unknown_call(c: &Connection, id: SessionId) -> Result<Option<String>> {
+    let row: Option<(String, Option<String>)> = c
+        .query_row(
+            "SELECT json_extract(record, '$.name'),
+                    json_extract(record, '$.arguments.command')
+             FROM tools WHERE session_id = ?1 AND state = 'outcome_unknown'
+             ORDER BY rowid LIMIT 1",
+            [id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    Ok(row.map(|(name, command)| match command {
+        Some(command) => format!("{name} `{}`", preview(&command, 48)),
+        None => name,
+    }))
+}

@@ -6,8 +6,10 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-publish.workspace = true
-description = "Terminal interface for Quip"
+description = "Terminal interface for the Quip coding agent"
+documentation = "https://docs.rs/quip-tui"
+keywords = ["tui", "terminal", "agent", "llm", "quip"]
+categories = ["command-line-interface", "development-tools", "artificial-intelligence"]
 readme = "README.md"
 include = ["src/**", "tests/**", "Cargo.toml", "README.md", "LICENSE"]
 

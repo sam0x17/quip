@@ -27,10 +27,88 @@ impl Client {
             request_id: CommandId::new(),
             action,
         };
-        self.exchange(request)
-            .await?
+        let sent = request.version;
+        let response = self.exchange(request).await?;
+        let daemon = response.version;
+        response
             .result
-            .map_err(RuntimeError::Remote)
+            .map_err(|error| RuntimeError::Remote(with_restart_hint(error, sent, daemon)))
+    }
+
+    /// The tool calls in the chat's runs whose outcome is unknown, oldest
+    /// run first: the calls the user must reconcile.
+    pub async fn unknown_tools(&mut self, session_id: SessionId) -> Result<Vec<ToolInvocation>> {
+        const PAGE: u32 = 100;
+        let unexpected =
+            |what: &str| RuntimeError::State(format!("expected {what} from the daemon"));
+        let mut unknown = Vec::new();
+        let mut after = None;
+        loop {
+            let ServerResult::Runs(runs) = self
+                .request(ClientAction::ListRuns {
+                    session_id: Some(session_id),
+                    after,
+                    limit: PAGE,
+                })
+                .await?
+            else {
+                return Err(unexpected("runs"));
+            };
+            for run in &runs {
+                let mut tool_after = None;
+                loop {
+                    let ServerResult::Tools(tools) = self
+                        .request(ClientAction::ListRunTools {
+                            run_id: run.id,
+                            after: tool_after,
+                            limit: PAGE,
+                        })
+                        .await?
+                    else {
+                        return Err(unexpected("tool calls"));
+                    };
+                    unknown.extend(
+                        tools
+                            .iter()
+                            .filter(|tool| tool.state == ToolState::OutcomeUnknown)
+                            .cloned(),
+                    );
+                    if tools.len() < PAGE as usize {
+                        break;
+                    }
+                    tool_after = tools.last().map(|tool| tool.id);
+                }
+            }
+            if runs.len() < PAGE as usize {
+                break;
+            }
+            after = runs.last().map(|run| run.id);
+        }
+        Ok(unknown)
+    }
+
+    /// Record the user's verified outcome for a chat's tool call whose
+    /// outcome is unknown. The chat reads a quiet notice; nothing resumes.
+    pub async fn reconcile_tool(
+        &mut self,
+        tool_id: ToolInvocationId,
+        succeeded: bool,
+    ) -> Result<CommandOutcome> {
+        let outcome = reconciliation(succeeded);
+        match self
+            .request(ClientAction::Execute(Box::new(CommandRequest::new(
+                Command::ReconcileTool {
+                    id: tool_id,
+                    outcome,
+                },
+            ))))
+            .await?
+        {
+            ServerResult::Command(outcome) => Ok(*outcome),
+            _ => Err(RuntimeError::State(
+                "expected a command receipt from the daemon".into(),
+            )),
+        }
     }
 
     pub async fn exchange(&mut self, request: ClientRequest) -> Result<ServerResponse> {
@@ -67,6 +145,22 @@ impl Client {
     }
 }
 
+/// The result the user's reconciliation records for a tool call whose
+/// outcome was unknown.
+pub fn reconciliation(succeeded: bool) -> ToolOutcome {
+    ToolOutcome {
+        content: vec![ContentBlock::Text {
+            text: if succeeded {
+                "The user checked this call and recorded that it succeeded.".into()
+            } else {
+                "The user checked this call and recorded that it failed.".into()
+            },
+        }],
+        is_error: !succeeded,
+        structured_content: serde_json::Value::Null,
+    }
+}
+
 /// Proxies bounded newline-framed requests without mixing diagnostics into stdout.
 pub async fn proxy_rpc(
     client: &mut Client,
@@ -79,4 +173,71 @@ pub async fn proxy_rpc(
         framing::write_frame(writer, &response).await?;
     }
     Ok(())
+}
+
+/// A daemon older than this client answers its requests with a version
+/// mismatch that does not say what to do; the usual cause is a daemon still
+/// running from before an update, which `quip restart` replaces.
+fn with_restart_hint(mut error: ProtocolError, sent: u32, daemon: u32) -> ProtocolError {
+    if error.code == ErrorCode::VersionMismatch && daemon < sent {
+        error.message.push_str(
+            "; the daemon is older than this client: if Quip was updated, run `quip restart`",
+        );
+    }
+    error
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::UnixListener;
+
+    /// A daemon on `daemon_version` that answers one request with the
+    /// mismatch its build would send.
+    async fn mismatch(daemon_version: u32) -> RuntimeError {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        std::fs::create_dir_all(&paths.state).unwrap();
+        let listener = UnixListener::bind(paths.socket()).unwrap();
+        let daemon = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let frame = framing::read_frame(&mut stream).await.unwrap().unwrap();
+            let request: ClientRequest = serde_json::from_slice(&frame).unwrap();
+            let response = ServerResponse {
+                version: daemon_version,
+                request_id: request.request_id,
+                result: Err(ProtocolError {
+                    code: ErrorCode::VersionMismatch,
+                    message: format!(
+                        "protocol {} is unsupported; daemon uses {daemon_version}; upgrade client/daemon together",
+                        request.version
+                    ),
+                }),
+            };
+            framing::write_frame(stream.get_mut(), &response)
+                .await
+                .unwrap();
+        });
+        let mut client = Client::connect(&paths).await.unwrap();
+        let error = client.request(ClientAction::Status).await.unwrap_err();
+        daemon.await.unwrap();
+        error
+    }
+
+    #[tokio::test]
+    async fn an_older_daemon_mismatch_says_to_restart_it() {
+        let older = mismatch(PROTOCOL_VERSION - 1).await;
+        assert_eq!(
+            older.to_string(),
+            format!(
+                "VersionMismatch: protocol {PROTOCOL_VERSION} is unsupported; daemon uses {}; upgrade client/daemon together; the daemon is older than this client: if Quip was updated, run `quip restart`",
+                PROTOCOL_VERSION - 1
+            )
+        );
+        // A newer daemon cannot be fixed by restarting it.
+        let newer = mismatch(PROTOCOL_VERSION + 1).await;
+        assert!(!newer.to_string().contains("quip restart"), "{newer}");
+    }
 }

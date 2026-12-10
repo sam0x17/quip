@@ -80,7 +80,7 @@ impl Fixture {
             1024,
         )
         .unwrap();
-        let supervisor = Supervisor::new(config, &paths, journal.clone()).unwrap();
+        let supervisor = Supervisor::new(config, &paths, journal.clone(), None).unwrap();
         let model_admission = supervisor.admission.clone().acquire_owned().await.unwrap();
         Self {
             supervisor,
@@ -171,11 +171,12 @@ impl Fixture {
                 ephemeral: None,
                 goal: None,
                 session_id: run.session_id,
-                branch_id: run.branch_id,
                 directory: PathBuf::new(),
                 shared_writer: false,
+                answering: false,
                 coordinated_turn: false,
                 lease,
+                generation_stop: cancellation.child_token(),
                 cancellation,
                 task: task.id(),
             },
@@ -223,12 +224,13 @@ async fn resume_waits_for_the_previous_actor_to_return_and_be_reaped() {
                 ephemeral: None,
                 goal: None,
                 session_id: run.session_id,
-                branch_id: run.branch_id,
                 directory: PathBuf::new(),
                 shared_writer: false,
+                answering: false,
                 coordinated_turn: false,
                 lease,
                 cancellation: Cancellation::new(),
+                generation_stop: Cancellation::new(),
                 task: task.id(),
             },
         );
@@ -342,12 +344,13 @@ async fn failed_fallback_write_retains_ownership_until_a_fence_is_persisted() {
                 ephemeral: None,
                 goal: None,
                 session_id: run.session_id,
-                branch_id: run.branch_id,
                 directory: PathBuf::new(),
                 shared_writer: false,
+                answering: false,
                 coordinated_turn: false,
                 lease,
                 cancellation: Cancellation::new(),
+                generation_stop: Cancellation::new(),
                 task: task.id(),
             },
         );
@@ -422,11 +425,12 @@ async fn forced_stop_persists_every_pause_before_signalling_any_executor() {
                 ephemeral: None,
                 goal: None,
                 session_id: run.session_id,
-                branch_id: run.branch_id,
                 directory: PathBuf::new(),
                 shared_writer: false,
+                answering: false,
                 coordinated_turn: false,
                 lease,
+                generation_stop: cancellation.child_token(),
                 cancellation,
                 task: task.id(),
             },
@@ -593,4 +597,395 @@ fn image_token_estimates_follow_the_backend_quip_manages() {
         ),
         ImageTokenProfile::Qwen4LlamaCpp
     );
+}
+
+/// A child the user spawned for `run`'s session, for coordination tests.
+async fn coordinated_child(fixture: &Fixture, run: &Run) -> AgentId {
+    let parent = run.session_id;
+    let blobs = fixture.supervisor.blobs.clone();
+    let execution = fixture
+        .journal
+        .call(move |store| {
+            store.execute_agent(
+                &AgentRequest {
+                    id: CommandId::new(),
+                    command: AgentCommand::Spawn(Box::new(SpawnAgent {
+                        id: SessionId::new(),
+                        parent_id: parent,
+                        branch_id: BranchId::new(),
+                        parent_goal: None,
+                        name: "Reader".into(),
+                        objective: "Read the fixture.".into(),
+                        model: None,
+                        permissions: AgentPermissions {
+                            files: AgentFileAccess::Read,
+                            shell: false,
+                            browser: false,
+                            spawn: false,
+                        },
+                        workspace: AgentWorkspace::Research,
+                    })),
+                },
+                quip_store::AgentActor::User,
+                &quip_store::AgentPolicy::new("supervisor-test".into()),
+                &blobs,
+                crate::now_ms(),
+            )
+        })
+        .await
+        .unwrap();
+    let AgentCommandResult::Agent(child) = execution.outcome.result else {
+        panic!("expected an agent receipt");
+    };
+    child.id
+}
+
+/// Start an `agent_wait` invocation as the executor journals it.
+async fn started_wait(fixture: &Fixture, lease: RunLease, wait: AgentWait) -> ToolInvocationId {
+    let id = ToolInvocationId::new();
+    fixture
+        .command(Command::PrepareTool {
+            lease,
+            id,
+            call_id: id.to_string(),
+            name: "agent_wait".into(),
+            arguments: serde_json::to_value(wait).unwrap(),
+            effect: EffectKind::Mutating,
+        })
+        .await;
+    fixture.command(Command::StartTool { lease, id }).await;
+    id
+}
+
+/// Every coordination call the store refuses reaches the model as a refusal.
+/// Only a worktree spawn and Git workspace changes may report an unknown
+/// outcome, and those are not exercised here. agent_list reads only its own
+/// children, which model input cannot make the store refuse.
+#[tokio::test]
+async fn refused_coordination_calls_are_refusals_not_unknown_outcomes() {
+    use quip_agent::executor::{
+        AgentFollowUpArgs, AgentInterruptArgs, AgentTargetArgs, CoordinatedCall,
+    };
+    timeout(Duration::from_secs(10), async {
+        let mut fixture = Fixture::new().await;
+        let run = fixture.begin().await;
+        let lease = run.lease();
+        let session = fixture.journal.get_session(run.session_id).await.unwrap();
+        let prepared = fixture.supervisor.prepare_execution(session).unwrap();
+        let tools = fixture
+            .supervisor
+            .agent_tools(run.session_id, &prepared.tool_context);
+        let stranger = SessionId::new();
+        let unknown_child = AgentWait::Child {
+            agent_id: stranger,
+            timeout_seconds: None,
+        };
+        let unknown_question = AgentWait::Answer {
+            correlation_id: MailId::new(),
+            timeout_seconds: None,
+        };
+        let calls = vec![
+            (
+                "send",
+                ToolInvocationId::new(),
+                CoordinatedCall::Send(AgentSendArgs {
+                    recipient: Some(stranger),
+                    kind: MailKind::Update,
+                    body: "Hello.".into(),
+                    reply_to: None,
+                    attachments: Vec::new(),
+                }),
+            ),
+            (
+                "follow-up",
+                ToolInvocationId::new(),
+                CoordinatedCall::FollowUp(AgentFollowUpArgs {
+                    agent_id: stranger,
+                    objective: Some("Read it again.".into()),
+                }),
+            ),
+            (
+                "interrupt",
+                ToolInvocationId::new(),
+                CoordinatedCall::Interrupt(AgentInterruptArgs {
+                    agent_id: stranger,
+                    reason: Some("Wait for the schema.".into()),
+                }),
+            ),
+            (
+                "result",
+                ToolInvocationId::new(),
+                CoordinatedCall::Result(AgentTargetArgs { agent_id: stranger }),
+            ),
+            (
+                "child wait",
+                started_wait(&fixture, lease, unknown_child).await,
+                CoordinatedCall::Wait(unknown_child),
+            ),
+            (
+                "answer wait",
+                started_wait(&fixture, lease, unknown_question).await,
+                CoordinatedCall::Wait(unknown_question),
+            ),
+            (
+                "research spawn",
+                ToolInvocationId::new(),
+                CoordinatedCall::Spawn(AgentSpawnArgs {
+                    name: None,
+                    objective: String::new(),
+                    model: None,
+                    workspace: Some(AgentWorkspaceChoice::Research),
+                    permissions: None,
+                }),
+            ),
+        ];
+        let live = Cancellation::new();
+        for (name, invocation, call) in calls {
+            match tools.call(lease, invocation, call, &live).await {
+                Err(ToolError::Refused(text)) => {
+                    assert!(text.starts_with("Not "), "{name}: {text}");
+                }
+                Err(error) => panic!("{name} was not refused: {error:?}"),
+                Ok(_) => panic!("{name} succeeded"),
+            }
+        }
+        fixture.stop().await;
+    })
+    .await
+    .expect("coordination refusals must not hang");
+}
+
+/// Reading and pausing share one check that the target is a direct child, so
+/// its refusal must suit both.
+#[tokio::test]
+async fn reading_or_pausing_an_agent_that_is_not_a_direct_child_is_refused() {
+    use quip_agent::executor::{AgentInterruptArgs, AgentTargetArgs, CoordinatedCall};
+    timeout(Duration::from_secs(10), async {
+        let mut fixture = Fixture::new().await;
+        let run = fixture.begin().await;
+        let child = coordinated_child(&fixture, &run).await;
+        let session = fixture.journal.get_session(run.session_id).await.unwrap();
+        let prepared = fixture.supervisor.prepare_execution(session).unwrap();
+        // The child asks about itself: its parent is the root, not the child.
+        let tools = fixture
+            .supervisor
+            .agent_tools(child, &prepared.tool_context);
+        let live = Cancellation::new();
+        for (verb, call) in [
+            (
+                "Not read",
+                CoordinatedCall::Result(AgentTargetArgs { agent_id: child }),
+            ),
+            (
+                "Not paused",
+                CoordinatedCall::Interrupt(AgentInterruptArgs {
+                    agent_id: child,
+                    reason: None,
+                }),
+            ),
+        ] {
+            let Err(ToolError::Refused(text)) = tools
+                .call(run.lease(), ToolInvocationId::new(), call, &live)
+                .await
+            else {
+                panic!("{verb}: expected a refusal");
+            };
+            assert_eq!(
+                text,
+                format!(
+                    "{verb}: agent {child} is not your direct child; \
+                     you can only act on agents you started. Nothing was changed."
+                )
+            );
+        }
+        let record = fixture
+            .journal
+            .call(move |store| store.get_agent(child))
+            .await
+            .unwrap();
+        assert_ne!(record.state, AgentState::Paused);
+        fixture.stop().await;
+    })
+    .await
+    .expect("direct-child refusals must not hang");
+}
+
+/// A child learns that mail arrives by itself and how to report.
+#[tokio::test]
+async fn child_instruction_says_mail_arrives_by_itself() {
+    timeout(Duration::from_secs(10), async {
+        let mut fixture = Fixture::new().await;
+        let run = fixture.begin().await;
+        let child = coordinated_child(&fixture, &run).await;
+        let record = fixture
+            .journal
+            .call(move |store| store.get_agent(child))
+            .await
+            .unwrap();
+        assert!(agents::child_instruction(&record).contains(
+            "Messages from your parent arrive automatically; do not poll. When you need an answer, send a question; you do not need agent_wait. If you end your turn with an unanswered question, Quip keeps you waiting and wakes you with the answer. Do not send acknowledgement-only messages. Report your result with agent_send kind result, or in your final message."
+        ));
+        fixture.stop().await;
+    })
+    .await
+    .expect("the instruction must not hang");
+}
+
+/// agent_mail_read returns whole messages the session sent or received and
+/// refuses any other, through the daemon's own handler.
+#[tokio::test]
+async fn agent_mail_read_returns_whole_messages_the_session_may_read() {
+    use quip_agent::executor::{AgentMailReadArgs, CoordinatedCall};
+    timeout(Duration::from_secs(10), async {
+        let mut fixture = Fixture::new().await;
+        let run = fixture.begin().await;
+        let lease = run.lease();
+        let child = coordinated_child(&fixture, &run).await;
+        let session = fixture.journal.get_session(run.session_id).await.unwrap();
+        let prepared = fixture.supervisor.prepare_execution(session).unwrap();
+        let tools = fixture
+            .supervisor
+            .agent_tools(run.session_id, &prepared.tool_context);
+        let live = Cancellation::new();
+        let body = format!("{}The end of the objective.", "Use fixture A. ".repeat(300));
+        let invocation = ToolInvocationId::new();
+        tools
+            .call(
+                lease,
+                invocation,
+                CoordinatedCall::Send(AgentSendArgs {
+                    recipient: Some(child),
+                    kind: MailKind::Update,
+                    body: body.clone(),
+                    reply_to: None,
+                    attachments: Vec::new(),
+                }),
+                &live,
+            )
+            .await
+            .unwrap();
+        let sent = MailId(invocation.0);
+        let read = tools
+            .call(
+                lease,
+                ToolInvocationId::new(),
+                CoordinatedCall::MailRead(AgentMailReadArgs { mail: vec![sent] }),
+                &live,
+            )
+            .await
+            .unwrap();
+        let text = read
+            .result
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert!(text.contains(&format!(
+            "update {sent} from you to {child}, sent by an agent"
+        )));
+        assert!(text.contains("The end of the objective."));
+        assert_eq!(read.result.structured_content["mail"][0], sent.to_string());
+        let stranger = MailId::new();
+        match tools
+            .call(
+                lease,
+                ToolInvocationId::new(),
+                CoordinatedCall::MailRead(AgentMailReadArgs {
+                    mail: vec![sent, stranger],
+                }),
+                &live,
+            )
+            .await
+        {
+            Err(ToolError::Refused(text)) => assert_eq!(
+                text,
+                format!(
+                    "Not read: {} is not a message you sent or received. Nothing was read.",
+                    &stranger.to_string()[..8]
+                )
+            ),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        fixture.stop().await;
+    })
+    .await
+    .expect("reading mail must not hang");
+}
+
+/// A call that a stopped turn has not run yet is refused as not run, whether
+/// the turn stopped before dispatch or while a spawn waited for its turn.
+#[tokio::test]
+async fn coordination_calls_stopped_before_they_run_are_not_run() {
+    use quip_agent::executor::{CoordinatedCall, NOT_RUN};
+    timeout(Duration::from_secs(10), async {
+        let mut fixture = Fixture::new().await;
+        let run = fixture.begin().await;
+        let lease = run.lease();
+        let child = coordinated_child(&fixture, &run).await;
+        let session = fixture.journal.get_session(run.session_id).await.unwrap();
+        let prepared = fixture.supervisor.prepare_execution(session).unwrap();
+        let tools = fixture
+            .supervisor
+            .agent_tools(run.session_id, &prepared.tool_context);
+
+        let stopped = Cancellation::new();
+        stopped.cancel();
+        let send = CoordinatedCall::Send(AgentSendArgs {
+            recipient: Some(child),
+            kind: MailKind::Update,
+            body: "Use fixture A.".into(),
+            reply_to: None,
+            attachments: Vec::new(),
+        });
+        match tools
+            .call(lease, ToolInvocationId::new(), send, &stopped)
+            .await
+        {
+            Err(ToolError::Refused(text)) => assert_eq!(text, NOT_RUN),
+            other => panic!("expected a not-run refusal, got {other:?}"),
+        }
+        let accepted = fixture
+            .journal
+            .call(move |store| store.mailbox_cursor(child))
+            .await
+            .unwrap()
+            .accepted;
+        assert_eq!(accepted, 0);
+
+        // Another spawn holds the lock; this one stops while it waits.
+        let held = fixture.supervisor.coordination.hold_spawn_lock().await;
+        let stopping = Cancellation::new();
+        let spawn = CoordinatedCall::Spawn(AgentSpawnArgs {
+            name: None,
+            objective: "Read the other fixture.".into(),
+            model: None,
+            workspace: Some(AgentWorkspaceChoice::Research),
+            permissions: None,
+        });
+        let call = tools.call(lease, ToolInvocationId::new(), spawn, &stopping);
+        tokio::pin!(call);
+        assert!(
+            timeout(Duration::from_millis(50), &mut call).await.is_err(),
+            "the spawn must wait for the lock"
+        );
+        stopping.cancel();
+        match call.await {
+            Err(ToolError::Refused(text)) => assert_eq!(text, NOT_RUN),
+            other => panic!("expected a not-run refusal, got {other:?}"),
+        }
+        drop(held);
+        let parent = run.session_id;
+        let children = fixture
+            .journal
+            .call(move |store| store.list_agents(parent, None, 10))
+            .await
+            .unwrap();
+        assert_eq!(children.len(), 1);
+        fixture.stop().await;
+    })
+    .await
+    .expect("stopped coordination calls must not hang");
 }

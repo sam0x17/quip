@@ -1,6 +1,6 @@
 use crate::{
     AssistantResponse, ErrorKind, FinishReason, ModelError, ModelEvent, PartialResponse,
-    PartialToolCall, Result, StreamLimits, ToolCall,
+    PartialToolCall, Result, StreamLimits, ToolCall, TransientCause,
     types::{valid_tool_call_id, valid_tool_name},
 };
 use serde_json::{Map, Value};
@@ -269,6 +269,15 @@ impl Assembler {
                     "model output reached its length limit",
                 ));
             }
+            // Pi retries these, as OpenRouter and similar gateways send them
+            // when an upstream fails mid-stream.
+            Some(FinishReason::Other(reason)) if reason == "error" || reason == "network_error" => {
+                return Err(ModelError::transient(
+                    ErrorKind::UncertainResponse,
+                    format!("Provider finish_reason: {reason}"),
+                    TransientCause::ProviderFinishError,
+                ));
+            }
             Some(FinishReason::ContentFilter | FinishReason::Other(_)) | None => {
                 return Err(ModelError::new(
                     ErrorKind::UncertainResponse,
@@ -435,6 +444,37 @@ mod tests {
                 arguments: json!({"path": "λ"})
             }]
         );
+    }
+
+    #[test]
+    fn only_provider_error_finish_reasons_are_transient() {
+        for reason in ["error", "network_error"] {
+            let mut assembler = Assembler::new(StreamLimits::default());
+            assembler
+                .push(delta(json!({"content": "partial"})))
+                .unwrap();
+            assembler.push(finish(reason)).unwrap();
+            let error = assembler.finish().unwrap_err();
+            assert_eq!(error.kind, ErrorKind::UncertainResponse);
+            assert_eq!(error.transient, Some(TransientCause::ProviderFinishError));
+            assert_eq!(error.message, format!("Provider finish_reason: {reason}"));
+            assert_eq!(assembler.partial().text, "partial");
+        }
+        for reason in ["content_filter", "end_turn", "errors"] {
+            let mut assembler = Assembler::new(StreamLimits::default());
+            assembler.push(finish(reason)).unwrap();
+            let error = assembler.finish().unwrap_err();
+            assert_eq!(error.kind, ErrorKind::UncertainResponse, "{reason}");
+            assert_eq!(error.transient, None, "{reason}");
+        }
+        let mut assembler = Assembler::new(StreamLimits::default());
+        assembler.push(finish("length")).unwrap();
+        let error = assembler.finish().unwrap_err();
+        assert_eq!((error.kind, error.transient), (ErrorKind::Truncated, None));
+        let unfinished = Assembler::new(StreamLimits::default())
+            .finish()
+            .unwrap_err();
+        assert_eq!(unfinished.transient, None);
     }
 
     #[test]

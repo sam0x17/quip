@@ -504,6 +504,7 @@ async fn an_existing_checkpoint_is_carried_once_and_system_state_is_preserved() 
             first_kept: None,
             source_revision: 9,
             system_checkpoint: patch.clone(),
+            controller_notes: None,
         },
         NodePayload::Message(Message::text(Role::User, "New work 🦊".repeat(1_000))),
     ]);
@@ -534,6 +535,7 @@ fn checkpoint_projection(summary: &str, tail: Vec<Message>) -> NativeProjection 
         first_kept: None,
         source_revision: 9,
         system_checkpoint: SystemPatch::default(),
+        controller_notes: None,
     }];
     payloads.extend(tail.into_iter().map(NodePayload::Message));
     project_native(&nodes(payloads)).unwrap()
@@ -1378,4 +1380,268 @@ fn image_costs_must_cover_every_message() {
         ),
         Err(CompactionError::InvalidProjection(_))
     ));
+}
+
+/// A format 2 mail batch from a child, one message per body.
+fn mail_batch(bodies: &[String]) -> (NodePayload, Vec<MailId>) {
+    let (child, parent) = (SessionId::new(), SessionId::new());
+    let items = bodies
+        .iter()
+        .enumerate()
+        .map(|(index, body)| {
+            let id = MailId::new();
+            AgentInboxItem {
+                item: MailItem {
+                    sequence: index as u64 + 1,
+                    mail: AgentMail {
+                        id,
+                        from: child,
+                        to: parent,
+                        reply_to: None,
+                        kind: MailKind::Result,
+                        body: body.clone(),
+                        attachments: Vec::new(),
+                    },
+                },
+                context: Some(AgentMailContext::new(id, id, AgentMailOrigin::Agent)),
+                accepted_at: None,
+                state: None,
+            }
+        })
+        .collect::<Vec<_>>();
+    let ids = items.iter().map(|item| item.item.mail.id).collect();
+    let envelope = MailEnvelope {
+        format: MailEnvelope::FORMAT,
+        staged_at: 1,
+        ..MailEnvelope::default()
+    };
+    (
+        NodePayload::AgentMail {
+            items,
+            framing: None,
+            envelope: Some(Box::new(envelope)),
+        },
+        ids,
+    )
+}
+
+/// Append `payload` to the end of `history`'s path.
+fn append(history: &mut Vec<ConversationNode>, payload: NodePayload) {
+    let last = history.last().unwrap();
+    let node = ConversationNode {
+        id: NodeId::new(),
+        session_id: last.session_id,
+        branch_id: last.branch_id,
+        parent: Some(last.id),
+        payload,
+        created_at: 1,
+    };
+    history.push(node);
+}
+
+async fn checkpoint(plan: CompactionPlan<'_>) -> NodePayload {
+    let mut provider = Scripted::new([Ok(SummaryResponse::text(
+        "The user set a goal and the older work is done.",
+    ))]);
+    prepare_checkpoint(plan, &mut provider, &Cancellation::default())
+        .await
+        .unwrap()
+        .into_payload()
+}
+
+#[tokio::test]
+async fn compaction_keeps_the_newest_unread_mail() {
+    let (read, _) = mail_batch(&["An older result the model already read.".into()]);
+    let (unread, _) = mail_batch(&["The newest result: the build passed on λ.".into()]);
+    let mut history = nodes(vec![
+        NodePayload::Message(Message::text(
+            Role::User,
+            "Earlier goal and work".repeat(200),
+        )),
+        read,
+        NodePayload::Message(Message::text(Role::Assistant, "I read it.".repeat(100))),
+        unread,
+    ]);
+    let mail = history[3].id;
+    let projection = project_native(&history).unwrap();
+    let newest = projection.unread_mail.clone().unwrap();
+    assert_eq!((newest.node_id, newest.start), (mail, 4));
+    assert_eq!(newest.excerpt, None, "a short message is its own excerpt");
+    let plan = plan_compaction(
+        &projection,
+        41,
+        CompactionPolicy::mac_qwen(),
+        FixedContextCosts::default(),
+        CompactionReason::CapacityRecovery,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(plan.first_kept, Some(mail));
+    assert_eq!(plan.excerpted_mail, None);
+    let summarized = transcript(plan.messages_to_summarize());
+    assert!(summarized.contains("An older result"));
+    assert!(!summarized.contains("The newest result"));
+    append(&mut history, checkpoint(plan).await);
+    let after = project_native(&history).unwrap();
+    assert_eq!(after.messages.len(), 3);
+    assert_eq!(after.messages[1..], projection.messages[4..]);
+    assert_eq!(after.unread_mail.map(|unread| unread.node_id), Some(mail));
+
+    // A model response reads the mail; capacity recovery then summarizes
+    // it like everything else.
+    append(
+        &mut history,
+        NodePayload::Message(Message::text(Role::Assistant, "Noted.")),
+    );
+    let replied = project_native(&history).unwrap();
+    assert_eq!(replied.unread_mail, None);
+    let plan = plan_compaction(
+        &replied,
+        42,
+        CompactionPolicy::mac_qwen(),
+        FixedContextCosts::default(),
+        CompactionReason::CapacityRecovery,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(plan.first_kept, None);
+}
+
+/// A second recovery right after the first, when the retried request still
+/// does not fit, keeps the mail the first one kept: the earlier summary is
+/// summarized again in its place.
+#[tokio::test]
+async fn a_second_capacity_recovery_keeps_the_unread_mail() {
+    let (read, _) = mail_batch(&["An older result the model already read.".into()]);
+    let (unread, _) = mail_batch(&["The newest result: the build passed on λ.".into()]);
+    let mut history = nodes(vec![
+        NodePayload::Message(Message::text(
+            Role::User,
+            "Earlier goal and work".repeat(200),
+        )),
+        read,
+        NodePayload::Message(Message::text(Role::Assistant, "I read it.".repeat(100))),
+        unread,
+    ]);
+    let mail = history[3].id;
+    let recover = |projection| {
+        plan_compaction(
+            projection,
+            41,
+            CompactionPolicy::mac_qwen(),
+            FixedContextCosts::default(),
+            CompactionReason::CapacityRecovery,
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let first = project_native(&history).unwrap();
+    append(&mut history, checkpoint(recover(&first)).await);
+    let after = project_native(&history).unwrap();
+    assert_eq!(after.unread_mail.as_ref().unwrap().start, 1);
+
+    let plan = recover(&after);
+    assert_eq!(plan.first_kept, Some(mail));
+    assert_eq!(plan.previous_summary(), "");
+    let summarized = transcript(plan.messages_to_summarize());
+    assert!(
+        summarized.contains("The user set a goal and the older work is done."),
+        "{summarized}"
+    );
+    assert!(!summarized.contains("The newest result"), "{summarized}");
+    append(&mut history, checkpoint(plan).await);
+    let again = project_native(&history).unwrap();
+    assert_eq!(again.messages[1..], first.messages[4..]);
+    assert_eq!(again.unread_mail.map(|unread| unread.node_id), Some(mail));
+}
+
+#[test]
+fn request_limit_compaction_keeps_the_newest_unread_mail() {
+    let (unread, _) = mail_batch(&["The child found the failing test.".into()]);
+    let history = nodes(vec![
+        NodePayload::Message(Message::text(
+            Role::User,
+            "Earlier goal and work".repeat(200),
+        )),
+        NodePayload::Message(Message::text(Role::Assistant, "Working on it.".repeat(100))),
+        unread,
+        NodePayload::Message(Message::text(Role::User, "And check the logs.")),
+    ]);
+    let projection = project_native(&history).unwrap();
+    assert_eq!(
+        projection.unread_mail.as_ref().map(|unread| unread.node_id),
+        Some(history[2].id),
+        "a user message does not read mail"
+    );
+    let plan = plan_compaction(
+        &projection,
+        41,
+        CompactionPolicy::mac_qwen(),
+        FixedContextCosts::default(),
+        CompactionReason::RequestLimit,
+    )
+    .unwrap()
+    .unwrap();
+    // Without the mail, only the newest unit, the user's message, would stay.
+    assert_eq!(plan.first_kept, Some(history[2].id));
+    assert_eq!(plan.messages_to_summarize().len(), 2);
+    assert_eq!(
+        plan.estimated_retained_tokens.tokens,
+        estimate_messages(&projection.messages[2..]).tokens
+    );
+}
+
+#[tokio::test]
+async fn capacity_recovery_projects_an_oversized_batch_as_excerpts() {
+    let bodies = ["first", "second"].map(|name| {
+        format!("The {name} report begins here. ") + &"Measured detail line. ".repeat(6_000)
+    });
+    let (batch, ids) = mail_batch(&bodies);
+    let mut history = nodes(vec![
+        NodePayload::Message(Message::text(
+            Role::User,
+            "Earlier goal and work".repeat(200),
+        )),
+        batch,
+    ]);
+    let mail = history[1].id;
+    let policy = CompactionPolicy::for_capacity(32_768, 32_768).unwrap();
+    let projection = project_native(&history).unwrap();
+    assert!(projection.unread_mail.as_ref().unwrap().excerpt.is_some());
+    let plan = plan_compaction(
+        &projection,
+        41,
+        policy,
+        FixedContextCosts::default(),
+        CompactionReason::CapacityRecovery,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(plan.first_kept, Some(mail));
+    assert_eq!(plan.excerpted_mail, Some(mail));
+    assert!(plan.estimated_retained_tokens.tokens < 8_192);
+    append(&mut history, checkpoint(plan).await);
+    let after = project_native(&history).unwrap();
+    assert_eq!(after.excerpted_mail, Some(mail));
+    let text = after.messages[2]
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<String>();
+    for (id, body) in ids.iter().zip(&bodies) {
+        let shown = &body[..2048];
+        assert!(text.contains(shown.trim_end()));
+        assert!(text.contains(&format!(
+            "[Excerpt: the first 2048 of {} bytes. Read the whole message with agent_mail_read {{\"mail\": [\"{id}\"]}}.]",
+            body.len()
+        )));
+    }
+    assert!(text.len() < 8 * 1024, "{} bytes", text.len());
+    assert!(
+        estimate_messages(&after.messages).tokens <= policy.trigger_tokens(),
+        "the retried request fits"
+    );
 }

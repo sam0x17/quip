@@ -507,6 +507,7 @@ impl Segment {
                 first_kept: Some(first_kept),
                 source_revision: self.position as u64,
                 system_checkpoint: initial_patch(),
+                controller_notes: None,
             },
         );
         let summary_tokens = turn.context;
@@ -981,6 +982,7 @@ impl Segment {
                 usage: Some(usage),
                 reason: "interrupted by the user".into(),
                 partial_response: Value::Null,
+                failure: None,
             },
         );
     }

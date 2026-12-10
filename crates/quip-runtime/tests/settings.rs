@@ -688,6 +688,7 @@ fn persisted_execution_and_skill_preferences_reach_the_executor() {
     settings.skills.codex = false;
     settings.skills.claude = false;
     settings.skills.claude_plugins = false;
+    settings.skills.builtin = false;
     settings.skills.additional_dirs = vec![PathBuf::from("~/custom skills")];
     settings.skills.disabled_skills = vec!["disabled-skill".into()];
     let roundtrip = Settings::from_toml(&settings.to_toml().unwrap()).unwrap();
@@ -714,6 +715,7 @@ fn persisted_execution_and_skill_preferences_reach_the_executor() {
     assert!(!execution.skill_settings.codex);
     assert!(!execution.skill_settings.claude);
     assert!(!execution.skill_settings.claude_plugins);
+    assert!(!execution.skill_settings.builtin);
     assert_eq!(
         execution.skill_settings.additional_dirs,
         settings.skills.additional_dirs
@@ -722,6 +724,18 @@ fn persisted_execution_and_skill_preferences_reach_the_executor() {
         execution.skill_settings.disabled_skills,
         settings.skills.disabled_skills
     );
+}
+
+#[test]
+fn built_in_skills_are_on_by_default_and_written_only_when_turned_off() {
+    let defaults = Settings::default().to_toml().unwrap();
+    assert!(!defaults.contains("builtin"), "{defaults}");
+    assert!(Settings::from_toml(&defaults).unwrap().skills.builtin);
+    let mut settings = Settings::default();
+    settings.skills.builtin = false;
+    let text = settings.to_toml().unwrap();
+    assert!(text.contains("builtin = false"), "{text}");
+    assert!(!Settings::from_toml(&text).unwrap().skills.builtin);
 }
 
 #[test]

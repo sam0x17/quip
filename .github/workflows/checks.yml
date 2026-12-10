@@ -66,12 +66,21 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --no-deps --all-features --locked
+      - name: Session file writes on a full file system
+        if: runner.os == 'Linux'
+        run: |
+          sudo mkdir -p /mnt/quip-tiny
+          sudo mount -t tmpfs -o size=64k,mode=1777 tmpfs /mnt/quip-tiny
+          QUIP_TEST_TINY_FS=/mnt/quip-tiny cargo test -p quip-external-session --lib --locked \
+            fs::tests::a_full_file_system_reports_the_error_and_leaves_nothing_behind
       - name: Runtime client-only check
         run: cargo check -p quip-runtime --no-default-features --features client --all-targets --locked
       - name: Tools SDK-only check
         run: cargo check -p quip-tools --no-default-features --features sdk --all-targets --locked
       - name: Tools check without the SDK
         run: cargo check -p quip-tools --no-default-features --all-targets --locked
+      - name: External config tests without credentials
+        run: cargo test -p quip-external-config --no-default-features --locked
       - name: Example extension SDK-only build and dependency boundary
         run: |
           cargo build -p quip-hello-extension --locked
@@ -120,6 +129,7 @@ jobs:
               raise SystemExit("TUI dependency tree is missing its root")
           forbidden = {"quip-agent", "quip-store", "quip-models", "quip-tools"}
           runtime_found = False
+          config_found = False
           for row in rows:
               package, separator, features = row.removesuffix(" (*)").rpartition(" features=[")
               if not separator or not features.endswith("]") or not package.split():
@@ -131,8 +141,14 @@ jobs:
                   runtime_found = True
                   if features != "client]":
                       raise SystemExit(f"TUI runtime must enable only client: {row}")
+              if name == "quip-external-config":
+                  config_found = True
+                  if "credentials" in features.removesuffix("]").split(","):
+                      raise SystemExit(f"TUI must not enable quip-external-config/credentials: {row}")
           if not runtime_found:
               raise SystemExit("TUI dependency tree is missing quip-runtime")
+          if not config_found:
+              raise SystemExit("TUI dependency tree is missing quip-external-config")
           print("quip-tui: client-only dependency boundary passed")
           PY
       - name: Check dependency boundaries
@@ -140,7 +156,7 @@ jobs:
           python3 - <<'PY'
           import subprocess
 
-          def check_tree(package, feature, forbidden):
+          def check_tree(package, feature, forbidden, without=None):
               output = subprocess.check_output([
                   "cargo", "tree", "-p", package, "--no-default-features",
                   "--features", feature, "--edges", "normal", "--prefix", "none",
@@ -151,10 +167,18 @@ jobs:
               names = {row.split()[0] for row in rows}
               unexpected = names & forbidden
               assert not unexpected, f"{package}: unexpected dependencies: {sorted(unexpected)}"
+              # Dependencies that must be present without the named feature.
+              for name, banned in (without or {}).items():
+                  matching = [row for row in rows if row.split()[0] == name]
+                  assert matching, f"{package}: missing dependency {name}"
+                  for row in matching:
+                      features = row.removesuffix(" (*)").rpartition(" features=[")[2]
+                      enabled = features.removesuffix("]").split(",")
+                      assert banned not in enabled, f"{package}: {name} enables {banned}: {row}"
               print(f"{package} ({feature}): dependency boundary passed")
 
           server = {"quip-store", "quip-agent", "quip-models"}
-          check_tree("quip-runtime", "client", server)
+          check_tree("quip-runtime", "client", server, {"quip-external-config": "credentials"})
           native = {"ignore", "globset", "regex", "libproc", "sysctl", "yaml-rust2"}
           check_tree("quip-tools", "sdk", server | native | {"quip-runtime", "rmcp"})
           PY
@@ -188,6 +212,8 @@ jobs:
           python3 - <<'PY'
           import json
           from pathlib import Path, PurePosixPath
+          import posixpath
+          import re
           import subprocess
 
           metadata = json.loads(subprocess.check_output([
@@ -199,19 +225,32 @@ jobs:
           root = Path(metadata["workspace_root"])
           assert (root / "Cargo.lock").is_file(), "workspace lockfile is missing"
           generated = {".cargo_vcs_info.json", "Cargo.lock", "Cargo.toml", "Cargo.toml.orig"}
+          include = re.compile(r'include_(?:str|bytes)!\(\s*"([^"]*)"\s*\)')
           # Workspace-only test harnesses. Product crates may use them only as
           # path-only development dependencies, which Cargo strips when packaging.
           harnesses = {"quip-test-support", "quip-bench"}
 
+          # Every crate is published to crates.io except the example extension
+          # and the test harnesses.
+          unpublished = {"quip-hello-extension"} | harnesses
+          assert unpublished <= set(local), "an unpublished package is missing"
+          # quip-cli's crates.io page is the repository README.
+          readmes = {"quip-cli": "../../README.md"}
           for package in packages:
               name = package["name"]
+              published = name not in unpublished
               for key, expected in {
-                  "publish": [], "edition": "2024", "rust_version": "1.89",
-                  "authors": ["sam0x17"], "license": "MIT", "readme": "README.md",
+                  "publish": None if published else [], "edition": "2024",
+                  "rust_version": "1.89", "authors": ["sam0x17"], "license": "MIT",
+                  "readme": readmes.get(name, "README.md"),
                   "repository": "https://github.com/sam0x17/quip",
               }.items():
                   assert package[key] == expected, f"{name}: unexpected {key}: {package[key]!r}"
               assert package["description"], f"{name}: missing description"
+              if published:
+                  assert package["documentation"], f"{name}: missing documentation"
+                  assert 1 <= len(package["keywords"]) <= 5, f"{name}: keywords"
+                  assert 1 <= len(package["categories"]) <= 5, f"{name}: categories"
               directory = Path(package["manifest_path"]).parent
               assert (directory / "LICENSE").read_bytes() == (root / "LICENSE").read_bytes(), name
               for dependency in package["dependencies"]:
@@ -238,17 +277,38 @@ jobs:
                   if dependency.get("path"):
                       target = local[dependency["name"]]
                       assert dependency["req"] == "^" + target["version"], (name, dependency)
+                      # crates.io needs every dependency, including dev ones, to exist.
+                      assert not published or dependency["name"] not in unpublished, (name, dependency)
               files = set(subprocess.check_output([
                   "cargo", "package", "-p", name, "--list", "--locked", "--allow-dirty",
               ], text=True).splitlines())
+              # Tests that need the workspace are left out of the package and
+              # Cargo drops their targets, so only the shipped code is required.
               required = {"Cargo.toml", "README.md", "LICENSE"}
               required.update(Path(t["src_path"]).relative_to(directory).as_posix()
-                              for t in package["targets"])
+                              for t in package["targets"]
+                              if not {"test", "bench", "example"} & set(t["kind"]))
               assert required <= files, f"{name}: missing package files: {sorted(required - files)}"
               for filename in files:
                   path = PurePosixPath(filename)
                   assert not path.is_absolute() and ".." not in path.parts, (name, filename)
                   allowed = filename in generated | {"README.md", "LICENSE"}
                   assert allowed or path.parts[0] in {"src", "tests"}, (name, filename)
+                  if path.suffix != ".rs":
+                      continue
+                  # A packaged file may embed only files in the same package.
+                  for literal in include.findall((directory / filename).read_text()):
+                      embedded = posixpath.normpath(path.parent / literal)
+                      assert embedded in files, f"{name}: {filename} embeds unpackaged {literal}"
               print(f"{name}: metadata and {len(files)} package paths checked")
+
+          # Dependency snippets in the documentation name the workspace version.
+          version = local["quip-cli"]["version"]
+          snippet = re.compile(r'^(quip-[a-z-]+) = (?:"([^"]*)"|\{.*\bversion = "([^"]*)")', re.M)
+          for pattern in ("*.md", "docs/**/*.md", "crates/*/*.md", "examples/*/*.md"):
+              for document in sorted(root.glob(pattern)):
+                  for match in snippet.finditer(document.read_text()):
+                      found = match[2] or match[3]
+                      assert found == version, f"{document}: {match[1]} {found}, expected {version}"
+          print(f"documentation dependency snippets name {version}")
           PY

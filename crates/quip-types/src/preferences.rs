@@ -1,0 +1,320 @@
+//! Preference tables of the global settings file that clients can read.
+//!
+//! Every table rejects unknown keys and fills missing keys with its default.
+//! Defaults are never written, so a table equal to its default serializes as
+//! empty. Validation returns static messages: a value can be a private path
+//! or prompt, so it is never quoted.
+
+use crate::ReasoningLevel;
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use std::{collections::BTreeMap, fmt};
+
+/// The largest `[context]` token override. Larger values are refused rather
+/// than clamped, so a typo cannot silently mean "everything".
+pub const MAX_CONTEXT_OVERRIDE_TOKENS: u64 = 1 << 24;
+/// `[thinking.models]` holds at most this many per-model levels.
+pub const MAX_THINKING_MODEL_OVERRIDES: usize = 64;
+/// A `[thinking.models]` key names a model ID of at most this many bytes.
+pub const MAX_THINKING_MODEL_ID_BYTES: usize = 256;
+/// A `[thinking.models]` value is a level or provider effort of at most this
+/// many bytes.
+pub const MAX_THINKING_LEVEL_BYTES: usize = 32;
+
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+fn enabled() -> bool {
+    true
+}
+
+/// `[context]`: automatic compaction and the token budgets it keeps. `None`
+/// sizes a budget from the backend's capacity, as Quip does without settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ContextPreferences {
+    #[serde(skip_serializing_if = "is_true")]
+    pub auto_compaction: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reserve_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep_recent_tokens: Option<u64>,
+}
+
+impl Default for ContextPreferences {
+    fn default() -> Self {
+        Self {
+            auto_compaction: true,
+            reserve_tokens: None,
+            keep_recent_tokens: None,
+        }
+    }
+}
+
+impl ContextPreferences {
+    pub fn is_default(&self) -> bool {
+        is_default(self)
+    }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let in_range = |tokens: Option<u64>| {
+            tokens.is_none_or(|tokens| (1..=MAX_CONTEXT_OVERRIDE_TOKENS).contains(&tokens))
+        };
+        if !in_range(self.reserve_tokens) || !in_range(self.keep_recent_tokens) {
+            return Err("context token overrides must be between 1 and 16,777,216");
+        }
+        Ok(())
+    }
+}
+
+/// `[thinking]`: the default reasoning level for new chats and per-model
+/// levels. `models` maps a model ID to a level or provider effort name, kept
+/// as a string so external providers' efforts fit; a value a model does not
+/// offer is ignored for that model.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ThinkingPreferences {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default: Option<ReasoningLevel>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub models: BTreeMap<String, String>,
+}
+
+impl ThinkingPreferences {
+    pub fn is_default(&self) -> bool {
+        is_default(self)
+    }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.models.len() > MAX_THINKING_MODEL_OVERRIDES {
+            return Err("thinking.models holds at most 64 models");
+        }
+        for (model, level) in &self.models {
+            if model.is_empty()
+                || model.len() > MAX_THINKING_MODEL_ID_BYTES
+                || model.trim() != model
+                || model.chars().any(char::is_control)
+            {
+                return Err(
+                    "thinking.models keys must be nonempty model IDs of at most 256 bytes without surrounding spaces or control characters",
+                );
+            }
+            if level.is_empty()
+                || level.len() > MAX_THINKING_LEVEL_BYTES
+                || !level.bytes().all(|byte| {
+                    byte.is_ascii_lowercase()
+                        || byte.is_ascii_digit()
+                        || matches!(byte, b'-' | b'_')
+                })
+            {
+                return Err(
+                    "thinking.models values must be level names of lowercase letters, digits, hyphens or underscores",
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `[goals]`: goal behavior across daemon restarts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GoalPreferences {
+    #[serde(skip_serializing_if = "is_true")]
+    pub resume_after_restart: bool,
+}
+
+impl Default for GoalPreferences {
+    fn default() -> Self {
+        Self {
+            resume_after_restart: enabled(),
+        }
+    }
+}
+
+impl GoalPreferences {
+    pub fn is_default(&self) -> bool {
+        is_default(self)
+    }
+}
+
+/// The terminal layout. Pi's `tuiMode`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TuiMode {
+    #[default]
+    Fullscreen,
+    Regular,
+}
+
+/// What two Escapes on an idle, empty editor open. Pi's `doubleEscapeAction`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DoubleEscapeAction {
+    #[default]
+    Tree,
+    Fork,
+    None,
+}
+
+/// The filter `/tree` opens with. Pi's `treeFilterMode`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TreeFilterMode {
+    #[default]
+    Default,
+    NoTools,
+    UserOnly,
+    LabeledOnly,
+    All,
+}
+
+/// Pi's `quietStartup`: `false`, `"header"` or `true` in TOML.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum QuietStartup {
+    /// The full startup header and resource listing.
+    #[default]
+    Off,
+    /// The header only, without the resource listing.
+    Header,
+    /// No startup header.
+    On,
+}
+
+impl Serialize for QuietStartup {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Off => serializer.serialize_bool(false),
+            Self::Header => serializer.serialize_str("header"),
+            Self::On => serializer.serialize_bool(true),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for QuietStartup {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl de::Visitor<'_> for Visitor {
+            type Value = QuietStartup;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("true, false or \"header\"")
+            }
+
+            fn visit_bool<E: de::Error>(self, value: bool) -> Result<QuietStartup, E> {
+                Ok(if value {
+                    QuietStartup::On
+                } else {
+                    QuietStartup::Off
+                })
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<QuietStartup, E> {
+                if value == "header" {
+                    Ok(QuietStartup::Header)
+                } else {
+                    Err(E::custom("quiet_startup must be true, false or \"header\""))
+                }
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+/// `[ui]`: terminal preferences. The theme belongs to `[appearance]`, owned
+/// by the theme settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UiPreferences {
+    #[serde(skip_serializing_if = "is_default")]
+    pub tui_mode: TuiMode,
+    #[serde(skip_serializing_if = "is_default")]
+    pub double_escape_action: DoubleEscapeAction,
+    #[serde(skip_serializing_if = "is_default")]
+    pub tree_filter_mode: TreeFilterMode,
+    #[serde(skip_serializing_if = "is_default")]
+    pub quiet_startup: QuietStartup,
+    /// Horizontal padding inside the editor, 0 to 3 cells.
+    #[serde(skip_serializing_if = "is_default")]
+    pub editor_padding_x: u8,
+    /// Rows shown in the autocomplete menu, 3 to 20.
+    #[serde(skip_serializing_if = "UiPreferences::is_default_autocomplete")]
+    pub autocomplete_max_visible: u8,
+}
+
+impl Default for UiPreferences {
+    fn default() -> Self {
+        Self {
+            tui_mode: TuiMode::default(),
+            double_escape_action: DoubleEscapeAction::default(),
+            tree_filter_mode: TreeFilterMode::default(),
+            quiet_startup: QuietStartup::default(),
+            editor_padding_x: 0,
+            autocomplete_max_visible: Self::DEFAULT_AUTOCOMPLETE_MAX_VISIBLE,
+        }
+    }
+}
+
+impl UiPreferences {
+    pub const MAX_EDITOR_PADDING_X: u8 = 3;
+    pub const DEFAULT_AUTOCOMPLETE_MAX_VISIBLE: u8 = 5;
+    pub const MIN_AUTOCOMPLETE_MAX_VISIBLE: u8 = 3;
+    pub const MAX_AUTOCOMPLETE_MAX_VISIBLE: u8 = 20;
+
+    fn is_default_autocomplete(rows: &u8) -> bool {
+        *rows == Self::DEFAULT_AUTOCOMPLETE_MAX_VISIBLE
+    }
+
+    pub fn is_default(&self) -> bool {
+        is_default(self)
+    }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.editor_padding_x > Self::MAX_EDITOR_PADDING_X {
+            return Err("ui.editor_padding_x must be between 0 and 3");
+        }
+        if !(Self::MIN_AUTOCOMPLETE_MAX_VISIBLE..=Self::MAX_AUTOCOMPLETE_MAX_VISIBLE)
+            .contains(&self.autocomplete_max_visible)
+        {
+            return Err("ui.autocomplete_max_visible must be between 3 and 20");
+        }
+        Ok(())
+    }
+}
+
+/// `[images]`: how images reach the model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ImagePreferences {
+    #[serde(skip_serializing_if = "is_true")]
+    pub auto_resize: bool,
+    #[serde(skip_serializing_if = "is_default")]
+    pub block_images: bool,
+}
+
+impl Default for ImagePreferences {
+    fn default() -> Self {
+        Self {
+            auto_resize: enabled(),
+            block_images: false,
+        }
+    }
+}
+
+impl ImagePreferences {
+    pub fn is_default(&self) -> bool {
+        is_default(self)
+    }
+}
+
+/// A saved settings revision and the SHA-256 digest of its exact document, as
+/// it crosses the client protocol.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SettingsRevision {
+    pub revision: u64,
+    pub digest: String,
+}

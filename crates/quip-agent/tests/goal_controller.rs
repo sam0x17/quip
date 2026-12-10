@@ -67,7 +67,15 @@ fn lease() -> RunLease {
 
 fn claim(goal: &mut Goal, item: WorkItemId, now: u64) -> RunLease {
     let lease = lease();
-    controller(goal, GoalCommand::Claim { item, lease }, now);
+    controller(
+        goal,
+        GoalCommand::Claim {
+            item,
+            lease,
+            mail: false,
+        },
+        now,
+    );
     lease
 }
 
@@ -94,9 +102,55 @@ fn settle(
     (result.status, *settlement)
 }
 
+fn mail_attempt(goal: &mut Goal, item: WorkItemId, now: u64) -> (GoalStatus, AttemptSettlement) {
+    let lease = lease();
+    controller(
+        goal,
+        GoalCommand::Claim {
+            item,
+            lease,
+            mail: true,
+        },
+        now,
+    );
+    settle(goal, lease, AttemptDirective::Continue, now)
+}
+
 fn no_effect(goal: &mut Goal, item: WorkItemId, now: u64) -> (GoalStatus, AttemptSettlement) {
     let lease = claim(goal, item, now);
     settle(goal, lease, AttemptDirective::Continue, now)
+}
+
+/// Mail-started attempts without progress are not charged until the fourth
+/// in a row; an attempt that mail did not start ends the run of them.
+#[test]
+fn mail_attempts_are_not_charged_until_the_fourth() {
+    let mut goal = goal();
+    for now in [10, 20, 30] {
+        let (status, settled) = mail_attempt(&mut goal, ROOT, now);
+        assert!(settled.start.mail);
+        assert_eq!(settled.retry.consecutive_unchanged(), 0);
+        assert_eq!(status, GoalStatus::Running);
+        goal = restart(&goal);
+        assert_eq!(goal.next_runnable(now), Some(ROOT));
+    }
+    assert_eq!(goal.work()[&ROOT].retry.mail_unchanged(), 3);
+    let (status, fourth) = mail_attempt(&mut goal, ROOT, 40);
+    assert_eq!(fourth.retry.consecutive_unchanged(), 1);
+    assert_eq!(
+        status,
+        GoalStatus::Waiting {
+            item: ROOT,
+            reason: WaitReason::Backoff { until: 1_040 }
+        }
+    );
+    // A work attempt is charged and starts the count of mail attempts again.
+    let (_, work) = no_effect(&mut goal, ROOT, 1_040);
+    assert_eq!(work.retry.consecutive_unchanged(), 2);
+    assert_eq!(work.retry.mail_unchanged(), 0);
+    let (_, mail) = mail_attempt(&mut goal, ROOT, 6_040);
+    assert_eq!(mail.retry.consecutive_unchanged(), 2);
+    assert_eq!(mail.retry.mail_unchanged(), 1);
 }
 
 #[test]
@@ -171,7 +225,8 @@ fn no_effect_continuations_back_off_and_exhaust_across_restarts() {
             goal.revision(),
             GoalCommand::Claim {
                 item: ROOT,
-                lease: lease()
+                lease: lease(),
+                mail: false,
             },
             99_000
         ),

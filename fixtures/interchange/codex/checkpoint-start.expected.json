@@ -1,0 +1,81 @@
+{
+  "meta": {
+    "thread_id": "0199a0b1-7c2d-7e3f-8a4b-5c6d7e8f9a0b",
+    "cwd": "/work/demo",
+    "originator": "codex_cli_rs",
+    "cli_version": "0.175.0",
+    "model_provider": "openai",
+    "source": "cli",
+    "forked_from_id": "0199a0b1-1111-7000-8000-000000000001",
+    "git_branch": "main",
+    "model": null,
+    "subagent": false
+  },
+  "items": [
+    {
+      "line": 4,
+      "timestamp_ms": 1796202004000,
+      "turn": 0,
+      "kind": {
+        "prompt": "Fix the last two.",
+        "images": 0,
+        "confirmation": "ItemCompleted"
+      }
+    },
+    {
+      "line": 6,
+      "timestamp_ms": 1796202006000,
+      "turn": 0,
+      "kind": {
+        "assistant": "Both fixed.",
+        "phase": null
+      }
+    }
+  ],
+  "turns": [
+    [
+      "turn-9",
+      true,
+      null
+    ]
+  ],
+  "prior": {
+    "text": "The parser was rewritten; two tests remain.",
+    "timestamp_ms": 1796202002000,
+    "line": 2
+  },
+  "compacted": [
+    [
+      null,
+      "Rewrite the parser.",
+      0
+    ],
+    [
+      null,
+      "Now fix the tests.",
+      0
+    ]
+  ],
+  "unmaterialized": [],
+  "goals": [],
+  "stats": {
+    "lines": 7,
+    "blank_lines": 0,
+    "invalid_lines": 0,
+    "oversized_lines": 0,
+    "partial_last_line": false,
+    "unknown_types": 0,
+    "metadata_lines": 3,
+    "harness_items": 0,
+    "rollbacks": 0,
+    "rolled_back_items": 0,
+    "compacted_items": 0,
+    "encrypted_compactions": 0,
+    "encrypted_items": 0,
+    "empty_reasoning": 0,
+    "confirmed_prompts": 1,
+    "mismatched_prompts": 0,
+    "unmatched_confirmations": 0,
+    "thread_id_mismatch": false
+  }
+}

@@ -542,6 +542,46 @@ async fn unsupported_protocol_is_correlated_and_does_not_execute_the_command() {
     daemon.stop().await;
 }
 
+/// Protocol 4 added the chat model catalog and protocol 5 agent comms. A
+/// protocol 3 or 4 client is refused with a mismatch, even for a request
+/// every version knows, and a current client reads the catalog, which is
+/// empty without an inference backend.
+#[tokio::test]
+async fn protocol_5_serves_the_catalog_and_refuses_protocol_3_and_4_clients() {
+    assert_eq!(PROTOCOL_VERSION, 5);
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start().await;
+    for version in [3, 4] {
+        for action in [ClientAction::Status, ClientAction::ListChatModels] {
+            let request_id = CommandId::new();
+            let response = bounded(client.exchange(ClientRequest {
+                version,
+                request_id,
+                action,
+            }))
+            .await
+            .unwrap();
+            assert_eq!(response.request_id, request_id);
+            assert_eq!(response.version, PROTOCOL_VERSION);
+            let error = response.result.unwrap_err();
+            assert_eq!(error.code, ErrorCode::VersionMismatch);
+            assert_eq!(
+                error.message,
+                format!(
+                    "protocol {version} is unsupported; daemon uses 5; upgrade client/daemon together"
+                )
+            );
+        }
+    }
+    let catalog = ask(&mut client, ClientAction::ListChatModels).await;
+    assert!(
+        matches!(&catalog, ServerResult::ChatModelCatalog(catalog) if *catalog == ChatModelCatalog::default()),
+        "{catalog:?}"
+    );
+    drop(client);
+    daemon.stop().await;
+}
+
 #[tokio::test]
 async fn previous_clients_can_manage_lifecycle_but_cannot_read_new_journal_events() {
     let fixture = Fixture::new();
