@@ -11,7 +11,10 @@ use quip_runtime::{
         SystemCommandRunner,
     },
 };
-use quip_runtime::{providers::ProcessSpawner, settings::ProviderEnabled};
+use quip_runtime::{
+    providers::ProcessSpawner,
+    settings::{ProviderEnabled, ProvidersSettings},
+};
 use quip_types::{ClientAction, ErrorCode, LifecycleStatus, ProviderState, ServerResult};
 use serde::Serialize;
 use std::{
@@ -441,25 +444,12 @@ async fn check_providers(report: &mut Report, paths: &RuntimePaths) {
     let Ok(settings) = provider_cli::saved_providers(paths) else {
         return;
     };
-    if settings.claude.enabled == ProviderEnabled::Off {
-        report.record(
-            "providers.claude",
-            Status::Notice,
-            "Claude models are disabled in settings ([providers.claude] enabled = \"off\").",
-        );
-        return;
-    }
-    let mut claude = match provider_cli::resolve(&settings, None) {
-        Ok(claude) => claude,
-        Err(error) => {
-            report.record("providers.claude", Status::Notice, error.to_string());
-            return;
-        }
-    };
     let spawner = ProcessSpawner::new(env::temp_dir()).allow_explicit_queries();
-    let (checks, _) =
-        provider_cli::claude_checks(&mut claude, &spawner, provider_cli::Mode::Doctor).await;
-    let on = settings.claude.enabled == ProviderEnabled::On;
+    check_claude(report, paths, &settings, &spawner).await;
+    check_codex(report, paths, &settings, &spawner).await;
+}
+
+fn record_checks(report: &mut Report, checks: Vec<provider_cli::ProviderCheck>, on: bool) {
     for check in checks {
         let status = match check.level {
             provider_cli::Level::Ok => Status::Ok,
@@ -468,26 +458,102 @@ async fn check_providers(report: &mut Report, paths: &RuntimePaths) {
         };
         report.record(check.name, status, check.detail);
     }
-    // `claude/` ids are reserved while Claude is enabled (EP §6.1, §15 Q11).
-    if claude.state() != ProviderState::Disabled
-        && let Ok(catalog) = SettingsStore::open(&paths.config)
-            .and_then(|store| store.load())
-            .and_then(|snapshot| snapshot.settings.chat_model_catalog(&paths.state))
+}
+
+/// Local ids under a provider's reserved prefix are hidden while it is
+/// enabled (EP §6.1, §15 Q11).
+fn reserved_ids(
+    report: &mut Report,
+    paths: &RuntimePaths,
+    check: &'static str,
+    prefix: &str,
+    name: &str,
+) {
+    let Ok(catalog) = SettingsStore::open(&paths.config)
+        .and_then(|store| store.load())
+        .and_then(|snapshot| snapshot.settings.chat_model_catalog(&paths.state))
+    else {
+        return;
+    };
+    for model in catalog
+        .models
+        .iter()
+        .filter(|model| model.id.starts_with(prefix))
     {
-        for model in catalog
-            .models
-            .iter()
-            .filter(|model| model.id.starts_with("claude/"))
-        {
-            report.record(
-                "providers.claude.ids",
-                Status::Notice,
-                format!(
-                    "The local model {} is hidden while Claude models are enabled: claude/ ids are reserved for them.",
-                    model.id
-                ),
-            );
+        report.record(
+            check,
+            Status::Notice,
+            format!(
+                "The local model {} is hidden while {name} models are enabled: {prefix} ids are reserved for them.",
+                model.id
+            ),
+        );
+    }
+}
+
+async fn check_claude(
+    report: &mut Report,
+    paths: &RuntimePaths,
+    settings: &ProvidersSettings,
+    spawner: &ProcessSpawner,
+) {
+    if settings.claude.enabled == ProviderEnabled::Off {
+        report.record(
+            "providers.claude",
+            Status::Notice,
+            "Claude models are disabled in settings ([providers.claude] enabled = \"off\").",
+        );
+        return;
+    }
+    let mut claude = match provider_cli::resolve(settings, None) {
+        Ok(claude) => claude,
+        Err(error) => {
+            report.record("providers.claude", Status::Notice, error.to_string());
+            return;
         }
+    };
+    let (checks, _) =
+        provider_cli::claude_checks(&mut claude, spawner, provider_cli::Mode::Doctor).await;
+    record_checks(
+        report,
+        checks,
+        settings.claude.enabled == ProviderEnabled::On,
+    );
+    if claude.state() != ProviderState::Disabled {
+        reserved_ids(report, paths, "providers.claude.ids", "claude/", "Claude");
+    }
+}
+
+async fn check_codex(
+    report: &mut Report,
+    paths: &RuntimePaths,
+    settings: &ProvidersSettings,
+    spawner: &ProcessSpawner,
+) {
+    if settings.codex.enabled == ProviderEnabled::Off {
+        report.record(
+            "providers.codex",
+            Status::Notice,
+            "Codex models are disabled in settings ([providers.codex] enabled = \"off\").",
+        );
+        return;
+    }
+    let mut codex = match provider_cli::resolve_codex(settings, None, spawner) {
+        Ok(codex) => codex,
+        Err(error) => {
+            report.record("providers.codex", Status::Notice, error.to_string());
+            return;
+        }
+    };
+    let (checks, _) =
+        provider_cli::codex_checks(&mut codex, spawner, provider_cli::Mode::Doctor).await;
+    record_checks(
+        report,
+        checks,
+        settings.codex.enabled == ProviderEnabled::On,
+    );
+    if codex.state() != ProviderState::Disabled {
+        reserved_ids(report, paths, "providers.codex.ids", "codex/", "Codex");
     }
 }
 

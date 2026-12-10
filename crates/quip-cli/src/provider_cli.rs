@@ -1,9 +1,9 @@
 //! `quip provider list|show|check` (EP §6.8) and the provider lines of
 //! `quip doctor` (EP §8.2).
 //!
-//! Without `--session`, Claude resolves in this process with the invoking
-//! shell's environment and working directory, which is what a chat started
-//! there sees. With `--session`, the daemon reports what that chat
+//! Without `--session`, Claude and Codex resolve in this process with the
+//! invoking shell's environment and working directory, which is what a chat
+//! started there sees. With `--session`, the daemon reports what that chat
 //! resolved. Output holds labels only: variable and header names, settings
 //! layers, paths and hosts, never a value. Text output escapes control
 //! characters, since a path or a settings error can carry them.
@@ -14,7 +14,8 @@ use quip_runtime::{
     RuntimeError, RuntimePaths,
     chat_setup::ModelRequest,
     providers::{
-        ClaudeReport, ClaudeVerdict, EnvView, LoginCheck, ProcessSpawner, Reachability, Spawner,
+        ClaudeReport, ClaudeVerdict, CodexLoginCheck, CodexReport, CodexVerdict, EnvView,
+        LoginCheck, ProcessSpawner, Reachability, Spawner,
     },
     settings::{ProviderEnabled, ProvidersSettings, SettingsError, SettingsStore},
 };
@@ -33,6 +34,8 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 /// The reserved id prefix of Claude models.
 const CLAUDE_PREFIX: &str = "claude/";
+/// The reserved id prefix of Codex models.
+const CODEX_PREFIX: &str = "codex/";
 
 #[derive(Subcommand)]
 pub enum ProviderAction {
@@ -72,29 +75,37 @@ pub enum ProviderName {
     Codex,
 }
 
-/// The `/login` and `quip provider` line for a provider this version does
-/// not serve.
-const CODEX_NOT_ENABLED: &str = "Codex: not enabled";
+impl ProviderName {
+    fn id(self) -> ExternalProviderId {
+        match self {
+            Self::Claude => ExternalProviderId::Claude,
+            Self::Codex => ExternalProviderId::Codex,
+        }
+    }
+}
 
 pub async fn run(paths: &RuntimePaths, action: ProviderAction) -> Result<()> {
     match action {
         ProviderAction::List { json } => list(paths, json),
         ProviderAction::Show {
-            provider: ProviderName::Codex,
-            json,
-            ..
-        } => codex(json),
-        ProviderAction::Show {
+            provider,
             session: Some(session),
             json,
             ..
-        } => show_session(paths, session, json).await,
-        ProviderAction::Show { cwd, json, .. } => show(paths, cwd, json),
-        ProviderAction::Check {
-            provider: Some(ProviderName::Codex),
+        } => show_session(paths, provider.id(), session, json).await,
+        ProviderAction::Show {
+            provider: ProviderName::Claude,
+            cwd,
+            json,
             ..
-        } => codex(false),
-        ProviderAction::Check { provider, cwd } => check(paths, cwd, provider.is_some()).await,
+        } => show(paths, cwd, json),
+        ProviderAction::Show {
+            provider: ProviderName::Codex,
+            cwd,
+            json,
+            ..
+        } => show_codex(paths, cwd, json),
+        ProviderAction::Check { provider, cwd } => check(paths, cwd, provider).await,
     }
 }
 
@@ -111,12 +122,9 @@ pub fn saved_providers(paths: &RuntimePaths) -> std::result::Result<ProvidersSet
     }
 }
 
-/// Claude for this process's environment, in `cwd` or the current
-/// directory.
-pub fn resolve(
-    settings: &ProvidersSettings,
-    cwd: Option<PathBuf>,
-) -> std::result::Result<ClaudeReport, Box<dyn Error>> {
+/// `cwd` under the current directory, or the current directory; exit 7
+/// when it is not a directory.
+fn directory(cwd: Option<PathBuf>) -> std::result::Result<PathBuf, Box<dyn Error>> {
     let current = std::env::current_dir()?;
     let cwd = cwd.map_or_else(|| current.clone(), |dir| current.join(dir));
     if !cwd.is_dir() {
@@ -126,10 +134,37 @@ pub fn resolve(
         )
         .into());
     }
+    Ok(cwd)
+}
+
+/// Claude for this process's environment, in `cwd` or the current
+/// directory.
+pub fn resolve(
+    settings: &ProvidersSettings,
+    cwd: Option<PathBuf>,
+) -> std::result::Result<ClaudeReport, Box<dyn Error>> {
+    let cwd = directory(cwd)?;
     Ok(ClaudeReport::resolve(
         EnvView::from_vars(std::env::vars_os()),
         &cwd,
         settings,
+    ))
+}
+
+/// Codex for this process's environment, in `cwd` or the current
+/// directory. `spawner` runs `codex --version` and `codex debug models
+/// --bundled` for the catalog, with fresh, empty homes.
+pub fn resolve_codex(
+    settings: &ProvidersSettings,
+    cwd: Option<PathBuf>,
+    spawner: &dyn Spawner,
+) -> std::result::Result<CodexReport, Box<dyn Error>> {
+    let cwd = directory(cwd)?;
+    Ok(CodexReport::resolve(
+        EnvView::from_vars(std::env::vars_os()),
+        &cwd,
+        settings,
+        spawner,
     ))
 }
 
@@ -153,6 +188,28 @@ pub fn with_claude(mut models: Vec<ChatModel>, claude: Option<&ClaudeReport>) ->
     };
     models.retain(|model| !model.id.starts_with(CLAUDE_PREFIX));
     models.extend(claude.listed_rows());
+    models
+}
+
+/// Codex as the model flags and `--list-models` see it: what a chat started
+/// here would list. `None` when Codex is off or the settings can't be read.
+pub fn flags_codex(paths: &RuntimePaths) -> Option<CodexReport> {
+    let settings = saved_providers(paths).ok()?;
+    if settings.codex.enabled == ProviderEnabled::Off {
+        return None;
+    }
+    resolve_codex(&settings, None, &ProcessSpawner::new(std::env::temp_dir())).ok()
+}
+
+/// `models` with the Codex rows a chat started here lists. While Codex is
+/// enabled, local ids under the reserved `codex/` prefix are hidden (EP
+/// §6.1).
+pub fn with_codex(mut models: Vec<ChatModel>, codex: Option<&CodexReport>) -> Vec<ChatModel> {
+    let Some(codex) = codex.filter(|codex| codex.state() != ProviderState::Disabled) else {
+        return models;
+    };
+    models.retain(|model| !model.id.starts_with(CODEX_PREFIX));
+    models.extend(codex.listed_rows());
     models
 }
 
@@ -188,23 +245,10 @@ pub fn resolve_aliases(request: &ModelRequest, claude: Option<&ClaudeReport>) ->
     request
 }
 
-/// A spawner for `claude --version` and the explicit `claude auth status`
-/// cross-check.
+/// A spawner for the static queries and the explicit `claude auth status`
+/// and `codex login status` cross-checks.
 fn spawner() -> ProcessSpawner {
     ProcessSpawner::new(std::env::temp_dir()).allow_explicit_queries()
-}
-
-fn codex(json: bool) -> Result<()> {
-    if json {
-        print_json(&json!({"provider": "codex", "status": "disabled", "reason": null}))?;
-    } else {
-        println!("{CODEX_NOT_ENABLED}");
-    }
-    Err(CliExit::new(
-        ExitCode::Blocked,
-        "Codex models are not available in this version of Quip",
-    )
-    .into())
 }
 
 fn enabled_label(enabled: ProviderEnabled) -> &'static str {
@@ -233,6 +277,15 @@ fn verdict_label(verdict: ClaudeVerdict) -> &'static str {
     }
 }
 
+fn codex_verdict_label(verdict: CodexVerdict) -> &'static str {
+    match verdict {
+        CodexVerdict::Ready => "ready",
+        CodexVerdict::NotConfigured => "not_configured",
+        CodexVerdict::Unsupported => "unsupported",
+        CodexVerdict::Refused => "refused",
+    }
+}
+
 /// `api_key`, `auth_token` or `both`, from the slots a request fills.
 fn credential_kind(slots: &[CredentialSlot]) -> Option<&'static str> {
     let bearer = slots.iter().any(|slot| slot.header == "authorization");
@@ -255,21 +308,44 @@ fn credential_label(slots: &[CredentialSlot]) -> String {
 
 /// What a chat started here shows, in one phrase.
 fn status_phrase(report: &ClaudeReport) -> String {
-    let code = report.code.unwrap_or("claude");
-    match report.state() {
+    phrase("claude", report.state(), report.enabled, report.code)
+}
+
+fn codex_phrase(report: &CodexReport) -> String {
+    phrase("codex", report.state(), report.enabled, report.code)
+}
+
+fn phrase(key: &str, state: ProviderState, enabled: ProviderEnabled, code: Option<&str>) -> String {
+    let code = code.unwrap_or(key);
+    match state {
         ProviderState::Ready => "ready".into(),
-        ProviderState::Disabled if report.enabled == ProviderEnabled::Off => {
-            "off in settings ([providers.claude] enabled)".into()
+        ProviderState::Disabled if enabled == ProviderEnabled::Off => {
+            format!("off in settings ([providers.{key}] enabled)")
         }
         ProviderState::Disabled => format!("not configured ({code})"),
         ProviderState::Unavailable | ProviderState::Unknown => format!("unavailable ({code})"),
     }
 }
 
+/// `Bearer token (experimental_bearer_token, ~/.codex/config.toml)`, or
+/// `no credential` for a provider that needs none.
+fn codex_credential(report: &CodexReport) -> String {
+    if report.credentials.is_empty() {
+        "no credential".into()
+    } else {
+        credential_label(&report.credentials)
+    }
+}
+
 fn list(paths: &RuntimePaths, json: bool) -> Result<()> {
     let settings = saved_providers(paths)?;
     let report = resolve(&settings, None)?;
+    let codex = resolve_codex(&settings, None, &ProcessSpawner::new(std::env::temp_dir()))?;
     let host = report
+        .endpoint
+        .as_ref()
+        .map(|endpoint| endpoint.host.clone());
+    let codex_host = codex
         .endpoint
         .as_ref()
         .map(|endpoint| endpoint.host.clone());
@@ -286,15 +362,20 @@ fn list(paths: &RuntimePaths, json: bool) -> Result<()> {
             },
             {
                 "provider": "codex",
-                "enabled": "off",
-                "status": "disabled",
-                "verdict": null,
-                "code": null,
-                "credential": null,
-                "endpoint": null,
+                "enabled": enabled_label(codex.enabled),
+                "status": state_label(codex.state()),
+                "verdict": codex_verdict_label(codex.verdict),
+                "code": codex.code,
+                "credential": (codex.verdict == CodexVerdict::Ready)
+                    .then_some(if codex.credentials.is_empty() { "none" } else { "bearer" }),
+                "endpoint": codex_host,
             },
         ]}));
     }
+    let codex_detail = match (&codex_host, codex.verdict) {
+        (Some(host), CodexVerdict::Ready) => format!("{} via {host}", codex_credential(&codex)),
+        _ => codex_phrase(&codex),
+    };
     let claude_detail = match (&host, report.verdict) {
         (Some(host), ClaudeVerdict::Ready) => {
             format!("{} via {host}", credential_label(&report.credentials))
@@ -311,9 +392,9 @@ fn list(paths: &RuntimePaths, json: bool) -> Result<()> {
         ],
         [
             "codex".into(),
-            "off".into(),
-            "disabled".into(),
-            "not enabled".into(),
+            enabled_label(codex.enabled).into(),
+            state_label(codex.state()).into(),
+            codex_detail,
         ],
     ];
     write_text(&table(&rows))
@@ -360,7 +441,9 @@ fn short(tokens: u64) -> String {
 }
 
 fn wire_label(id: &str) -> &str {
-    id.strip_prefix(CLAUDE_PREFIX).unwrap_or(id)
+    id.strip_prefix(CLAUDE_PREFIX)
+        .or_else(|| id.strip_prefix(CODEX_PREFIX))
+        .unwrap_or(id)
 }
 
 /// One model in `quip provider show` and its `--json`.
@@ -431,12 +514,21 @@ impl ModelLine<'_> {
                 )
             ),
             efforts,
-            if self.row.images {
-                "images"
-            } else {
-                "no images"
-            }
-            .into(),
+            // An untested Codex model says so after its images cell (EP
+            // §6.1, D3).
+            format!(
+                "{}{}",
+                if self.row.images {
+                    "images"
+                } else {
+                    "no images"
+                },
+                if external.is_some_and(|external| external.untested) {
+                    "  untested"
+                } else {
+                    ""
+                }
+            ),
         ]
     }
 }
@@ -597,7 +689,12 @@ fn billing_label(billing: Billing) -> &'static str {
     }
 }
 
-async fn show_session(paths: &RuntimePaths, session_id: SessionId, json: bool) -> Result<()> {
+async fn show_session(
+    paths: &RuntimePaths,
+    provider: ExternalProviderId,
+    session_id: SessionId,
+    json: bool,
+) -> Result<()> {
     let mut client = crate::print::connect(paths).await?;
     let state = match client
         .request(ClientAction::GetChatModels { session_id })
@@ -613,10 +710,10 @@ async fn show_session(paths: &RuntimePaths, session_id: SessionId, json: bool) -
     let status = state
         .providers
         .iter()
-        .find(|status| status.provider_id == ExternalProviderId::Claude)
+        .find(|status| status.provider_id == provider)
         .cloned()
         .unwrap_or(ProviderStatus {
-            provider_id: ExternalProviderId::Claude,
+            provider_id: provider,
             state: ProviderState::Disabled,
             code: String::new(),
             guidance: String::new(),
@@ -630,7 +727,7 @@ async fn show_session(paths: &RuntimePaths, session_id: SessionId, json: bool) -
             model
                 .external
                 .as_ref()
-                .is_some_and(|external| external.provider_id == ExternalProviderId::Claude)
+                .is_some_and(|external| external.provider_id == provider)
         })
         .collect();
     let models: Vec<ModelLine<'_>> = rows
@@ -641,14 +738,15 @@ async fn show_session(paths: &RuntimePaths, session_id: SessionId, json: bool) -
             compaction_trigger: None,
         })
         .collect();
+    let prefix = format!("{}/", provider.key());
     let current = state
         .preferences
         .model
         .as_deref()
-        .filter(|id| id.starts_with("claude/"));
+        .filter(|id| id.starts_with(&prefix));
     if json {
         print_json(&json!({
-            "provider": "claude",
+            "provider": provider.key(),
             "session": session_id,
             "status": state_label(status.state),
             "reason": (!status.code.is_empty()).then(|| json!({
@@ -662,7 +760,7 @@ async fn show_session(paths: &RuntimePaths, session_id: SessionId, json: bool) -
             "models": models.iter().map(ModelLine::json).collect::<Vec<_>>(),
         }))?;
     } else {
-        let mut text = format!("Claude in chat {session_id}\n");
+        let mut text = format!("{} in chat {session_id}\n", provider.label());
         let phrase = match status.state {
             ProviderState::Unavailable | ProviderState::Disabled if !status.code.is_empty() => {
                 format!("{} ({})", state_label(status.state), status.code)
@@ -696,9 +794,156 @@ async fn show_session(paths: &RuntimePaths, session_id: SessionId, json: bool) -
     } else {
         Err(CliExit::new(
             ExitCode::Blocked,
-            format!("Claude is {}", state_label(status.state)),
+            format!("{} is {}", provider.label(), state_label(status.state)),
         )
         .into())
+    }
+}
+
+fn codex_heading(cli: Option<&quip_runtime::providers::CodexCli>) -> String {
+    match cli {
+        Some(cli) => match &cli.version {
+            Some(version) => format!("Codex (Codex {version})\n"),
+            None => "Codex (Codex, version unknown)\n".into(),
+        },
+        None => "Codex (Codex not on PATH)\n".into(),
+    }
+}
+
+fn catalog_label(source: quip_runtime::providers::CatalogSource) -> &'static str {
+    use quip_runtime::providers::CatalogSource;
+    match source {
+        CatalogSource::ModelCatalogJson => "model_catalog_json",
+        CatalogSource::ModelsCache => "models_cache.json",
+        CatalogSource::Bundled => "codex debug models --bundled",
+        CatalogSource::Unavailable => "none (no catalog file and no codex on PATH)",
+    }
+}
+
+fn codex_billing_label(billing: Billing) -> &'static str {
+    match billing {
+        Billing::Metered => "metered (OpenAI API)",
+        Billing::Unknown => "unknown (custom endpoint)",
+        Billing::Free => "free (local provider)",
+    }
+}
+
+/// `quip provider show codex`: provenance, models and guidance (EP §6.8).
+fn show_codex(paths: &RuntimePaths, cwd: Option<PathBuf>, json: bool) -> Result<()> {
+    let settings = saved_providers(paths)?;
+    let spawner = spawner();
+    let report = resolve_codex(&settings, cwd, &spawner)?;
+    let cli = report.cli(&spawner);
+    let models: Vec<ModelLine<'_>> = report
+        .models
+        .iter()
+        .map(|model| ModelLine {
+            row: &model.row,
+            max_output_tokens: Some(model.max_output_tokens),
+            compaction_trigger: model.compaction_trigger,
+        })
+        .collect();
+    if json {
+        print_json(&json!({
+            "provider": "codex",
+            "enabled": enabled_label(report.enabled),
+            "status": state_label(report.state()),
+            "verdict": codex_verdict_label(report.verdict),
+            "reason": report.code.map(|code| json!({
+                "code": code,
+                "guidance": report.guidance,
+            })),
+            "cli_version": cli.as_ref().and_then(|cli| cli.version.as_deref()),
+            "codex_home": report.codex_home,
+            "profile": report.profile,
+            "model_provider": report.provider.as_ref().map(|provider| json!({
+                "id": provider.id,
+                "source": provider.source,
+            })),
+            "endpoint": report.endpoint.as_ref().map(|endpoint| &endpoint.host),
+            "base_url": report.endpoint.as_ref().map(|endpoint| &endpoint.url),
+            "base_url_source": report.endpoint.as_ref().map(|endpoint| &endpoint.source),
+            "credential": {"slots": report.credentials, "source": report.credential},
+            "headers": report.headers,
+            "query": report.query,
+            "billing": report.billing,
+            "catalog": report.catalog,
+            "default_model": report.default_model.as_ref().map(|(id, _)| id),
+            "default_model_source": report.default_model.as_ref().map(|(_, source)| source),
+            "models": models.iter().map(ModelLine::json).collect::<Vec<_>>(),
+            "not_drivable": report.not_drivable,
+            "notices": report.notices.iter().map(|notice| &notice.text).collect::<Vec<_>>(),
+        }))?;
+    } else {
+        let mut text = codex_heading(cli.as_ref());
+        text.push_str(&field("status", codex_phrase(&report)));
+        if let Some(guidance) = &report.guidance {
+            text.push_str(&field("reason", guidance));
+        }
+        if report.enabled != ProviderEnabled::Off {
+            text.push_str(&field("enabled", enabled_label(report.enabled)));
+        }
+        if let Some(home) = &report.codex_home {
+            text.push_str(&field("home", home));
+        }
+        if let Some(profile) = &report.profile {
+            text.push_str(&field("profile", profile));
+        }
+        if let Some(provider) = &report.provider {
+            text.push_str(&field(
+                "provider",
+                format!("{}  ({})", provider.id, provider.source),
+            ));
+        }
+        if let Some(endpoint) = &report.endpoint {
+            text.push_str(&field(
+                "endpoint",
+                format!("{}  ({})", endpoint.url, endpoint.source),
+            ));
+        }
+        if report.verdict == CodexVerdict::Ready {
+            let credential = match &report.credential {
+                Some(source) => format!("Bearer token  ({source})"),
+                None => "none  (requires_openai_auth = false)".into(),
+            };
+            text.push_str(&field("credential", credential));
+        }
+        if !report.headers.is_empty() {
+            text.push_str(&field("headers", report.headers.join(", ")));
+        }
+        if !report.query.is_empty() {
+            text.push_str(&field("query", report.query.join(", ")));
+        }
+        if let Some((id, source)) = &report.default_model {
+            text.push_str(&field("default", format!("{}  ({source})", wire_label(id))));
+        }
+        if let Some(billing) = report.billing {
+            text.push_str(&field("billing", codex_billing_label(billing)));
+        }
+        if let Some(catalog) = report.catalog {
+            text.push_str(&field("catalog", catalog_label(catalog)));
+        }
+        if report.verdict == CodexVerdict::Ready {
+            text.push_str(&model_lines(&models));
+        }
+        for slug in &report.not_drivable {
+            text.push_str(&field(
+                "not yet",
+                format!(
+                    "{slug}  (codex.model_not_drivable: a Codex tool format Quip doesn't support \
+                     yet; [providers.codex] untested_models = true lists it)"
+                ),
+            ));
+        }
+        for notice in &report.notices {
+            text.push_str(&field("notice", &notice.text));
+        }
+        write_text(&text)?;
+    }
+    if report.state() == ProviderState::Ready {
+        Ok(())
+    } else {
+        Err(CliExit::new(ExitCode::Blocked, codex_phrase(&report)).into())
     }
 }
 
@@ -887,55 +1132,305 @@ pub async fn claude_checks(
     (checks, outcome)
 }
 
-/// `named` is `quip provider check claude`. A Claude that is off in settings
-/// is checked only when named: `quip provider check` alone runs no
-/// `claude` and sends nothing for it, as doctor does. Either way it exits 3
-/// unless a chat started here would list Claude, or with 8 or 9 when the
-/// named check found the endpoint unreachable or the credential rejected.
-async fn check(paths: &RuntimePaths, cwd: Option<PathBuf>, named: bool) -> Result<()> {
-    let settings = saved_providers(paths)?;
-    let mut report = resolve(&settings, cwd)?;
-    let off = report.enabled == ProviderEnabled::Off;
+/// The Codex checks of EP §8.2, in order: `cli`, `version`, `credential`
+/// (or `guard` for a refused destination), `login`, `reachable` (only with
+/// a usable provider), then the notices: `project`, `managed`, `tls`,
+/// `guard` for a gateway that answered with subscription headers, and
+/// `config`.
+pub async fn codex_checks(
+    report: &mut CodexReport,
+    spawner: &dyn Spawner,
+    mode: Mode,
+) -> (Vec<ProviderCheck>, Outcome) {
     let mut checks = Vec::new();
-    if off {
+    let mut push = |name, level, detail: String| {
         checks.push(ProviderCheck {
-            name: "providers.claude",
-            level: Level::Notice,
-            detail: if named {
-                "disabled in settings ([providers.claude] enabled = \"off\")".into()
-            } else {
-                "disabled in settings ([providers.claude] enabled = \"off\"); \
-                 `quip provider check claude` checks it anyway"
-                    .into()
-            },
+            name,
+            level,
+            detail,
         });
-    }
-    let outcome = if off && !named {
-        Outcome::Unusable
-    } else {
-        let (more, outcome) = claude_checks(&mut report, &spawner(), Mode::Check).await;
-        checks.extend(more);
-        outcome
     };
+    let cli = report.cli(spawner);
+    match &cli {
+        Some(cli) => match &cli.version {
+            Some(version) => push(
+                "providers.codex.cli",
+                Level::Ok,
+                format!("Codex {version} on PATH"),
+            ),
+            None => push(
+                "providers.codex.cli",
+                Level::Notice,
+                "codex is on PATH, but `codex --version` failed".into(),
+            ),
+        },
+        None => push(
+            "providers.codex.cli",
+            Level::Notice,
+            "Codex is not on PATH; Quip reads its configuration without it".into(),
+        ),
+    }
+    if let Some(drift) = cli.as_ref().and_then(|cli| cli.drift()) {
+        push("providers.codex.version", Level::Notice, drift);
+    }
+    // The cross-check runs first: it can refine the credential verdict.
+    let login = report.check_login(spawner);
+    let credential_name = if report.verdict == CodexVerdict::Refused {
+        "providers.codex.guard"
+    } else {
+        "providers.codex.credential"
+    };
+    let ready = report.verdict == CodexVerdict::Ready;
+    match (&report.endpoint, ready) {
+        (Some(endpoint), true) => push(
+            credential_name,
+            Level::Ok,
+            format!(
+                "{} -> {}",
+                report
+                    .credential
+                    .clone()
+                    .unwrap_or_else(|| "no credential (requires_openai_auth = false)".into()),
+                endpoint.host
+            ),
+        ),
+        _ => push(
+            credential_name,
+            Level::Failed,
+            report.guidance.clone().unwrap_or_default(),
+        ),
+    }
+    let login_line = match login {
+        CodexLoginCheck::Refined(code) => Some((
+            Level::Notice,
+            format!("codex login status narrows the reason to {code}"),
+        )),
+        CodexLoginCheck::Reported(phrase) => (mode == Mode::Check).then(|| {
+            let said = if phrase.is_empty() {
+                "names no login Quip knows".to_owned()
+            } else {
+                format!("reports {phrase}")
+            };
+            (Level::Ok, format!("codex login status {said}"))
+        }),
+        CodexLoginCheck::NoCli => None,
+        CodexLoginCheck::Failed(text) => Some((Level::Notice, text)),
+    };
+    if let Some((level, detail)) = login_line {
+        push("providers.codex.login", level, detail);
+    }
+    let mut outcome = if ready {
+        Outcome::Ok
+    } else {
+        Outcome::Unusable
+    };
+    if let Some(probe) = report.probe().await {
+        let host = report
+            .endpoint
+            .as_ref()
+            .map_or("the endpoint", |endpoint| endpoint.host.as_str());
+        match probe {
+            Ok(Reachability::Listed(status)) => push(
+                "providers.codex.reachable",
+                Level::Ok,
+                format!("GET /models {status}"),
+            ),
+            Ok(Reachability::NoModelsApi) => push(
+                "providers.codex.reachable",
+                Level::Ok,
+                "GET /models 404 (reachable, without a models list)".into(),
+            ),
+            Ok(Reachability::Rejected(status)) => {
+                outcome = Outcome::Rejected;
+                push(
+                    "providers.codex.reachable",
+                    Level::Failed,
+                    format!(
+                        "GET /models {status}: {host} rejected the {}",
+                        codex_credential(report)
+                    ),
+                );
+            }
+            Ok(Reachability::Status(status)) => push(
+                "providers.codex.reachable",
+                Level::Notice,
+                format!("GET /models {status}"),
+            ),
+            Err(message) => {
+                outcome = Outcome::Unreachable;
+                push(
+                    "providers.codex.reachable",
+                    Level::Failed,
+                    format!("{host} did not answer GET /models: {message}"),
+                );
+            }
+        }
+    }
+    for notice in &report.notices {
+        let name = match notice.code {
+            "codex.project_untrusted" => "providers.codex.project",
+            "codex.managed_may_apply" => "providers.codex.managed",
+            "codex.plain_http" => "providers.codex.tls",
+            "codex.subscription_gateway" => "providers.codex.guard",
+            _ => "providers.codex.config",
+        };
+        push(name, Level::Notice, notice.text.clone());
+    }
+    (checks, outcome)
+}
+
+/// One provider's lines and what it makes `quip provider check` exit with.
+struct Checked {
+    lines: Vec<ProviderCheck>,
+    /// `None` when the provider was off and not named, so not checked.
+    exit: Option<std::result::Result<(), (ExitCode, String)>>,
+}
+
+/// `quip provider check [claude|codex]`. A provider that is off in settings
+/// is checked only when named: `quip provider check` alone runs no CLI and
+/// sends nothing for it, as doctor does. A named provider exits 3 unless a
+/// chat started here would list it, or 8 or 9 when its endpoint was
+/// unreachable or rejected the credential. Unnamed, the first provider
+/// that fails decides, and 3 when every provider is off.
+async fn check(
+    paths: &RuntimePaths,
+    cwd: Option<PathBuf>,
+    named: Option<ProviderName>,
+) -> Result<()> {
+    let settings = saved_providers(paths)?;
+    let names = match named {
+        Some(name) => vec![name],
+        None => vec![ProviderName::Claude, ProviderName::Codex],
+    };
+    let spawner = spawner();
     let mut text = String::new();
-    for check in &checks {
-        text.push_str(&check_line(check));
+    let mut failure = None;
+    let mut checked = false;
+    for name in names {
+        let result = match name {
+            ProviderName::Claude => {
+                check_claude(&settings, cwd.clone(), named.is_some(), &spawner).await?
+            }
+            ProviderName::Codex => {
+                check_codex(&settings, cwd.clone(), named.is_some(), &spawner).await?
+            }
+        };
+        for line in &result.lines {
+            text.push_str(&check_line(line));
+        }
+        if let Some(exit) = result.exit {
+            checked = true;
+            if let (Err(error), None) = (exit, &failure) {
+                failure = Some(error);
+            }
+        }
     }
     write_text(&text)?;
-    let (code, message) = match outcome {
-        Outcome::Ok | Outcome::Unusable if off => (
+    if !checked {
+        failure = Some((
             ExitCode::Blocked,
-            "Claude is off in settings ([providers.claude] enabled = \"off\")",
-        ),
-        Outcome::Ok if report.state() == ProviderState::Ready => return Ok(()),
-        Outcome::Ok | Outcome::Unusable => (ExitCode::Blocked, "Claude is not usable"),
-        Outcome::Unreachable => (ExitCode::Unreachable, "the Claude endpoint did not answer"),
-        Outcome::Rejected => (
+            "Claude and Codex are off in settings ([providers] enabled = \"off\")".into(),
+        ));
+    }
+    match failure {
+        None => Ok(()),
+        Some((code, message)) => Err(CliExit::new(code, message).into()),
+    }
+}
+
+/// The off-in-settings notice, and whether to check anyway.
+fn off_notice(key: &str, named: bool) -> ProviderCheck {
+    ProviderCheck {
+        name: if key == "claude" {
+            "providers.claude"
+        } else {
+            "providers.codex"
+        },
+        level: Level::Notice,
+        detail: if named {
+            format!("disabled in settings ([providers.{key}] enabled = \"off\")")
+        } else {
+            format!(
+                "disabled in settings ([providers.{key}] enabled = \"off\"); \
+                 `quip provider check {key}` checks it anyway"
+            )
+        },
+    }
+}
+
+fn exit_for(
+    outcome: Outcome,
+    off: bool,
+    ready: bool,
+    name: &str,
+    key: &str,
+) -> std::result::Result<(), (ExitCode, String)> {
+    match outcome {
+        Outcome::Ok | Outcome::Unusable if off => Err((
+            ExitCode::Blocked,
+            format!("{name} is off in settings ([providers.{key}] enabled = \"off\")"),
+        )),
+        Outcome::Ok if ready => Ok(()),
+        Outcome::Ok | Outcome::Unusable => {
+            Err((ExitCode::Blocked, format!("{name} is not usable")))
+        }
+        Outcome::Unreachable => Err((
+            ExitCode::Unreachable,
+            format!("the {name} endpoint did not answer"),
+        )),
+        Outcome::Rejected => Err((
             ExitCode::AuthRejected,
-            "the Claude endpoint rejected the credential",
-        ),
-    };
-    Err(CliExit::new(code, message).into())
+            format!("the {name} endpoint rejected the credential"),
+        )),
+    }
+}
+
+async fn check_claude(
+    settings: &ProvidersSettings,
+    cwd: Option<PathBuf>,
+    named: bool,
+    spawner: &dyn Spawner,
+) -> Result<Checked> {
+    let mut report = resolve(settings, cwd)?;
+    let off = report.enabled == ProviderEnabled::Off;
+    let mut lines = Vec::new();
+    if off {
+        lines.push(off_notice("claude", named));
+        if !named {
+            return Ok(Checked { lines, exit: None });
+        }
+    }
+    let (more, outcome) = claude_checks(&mut report, spawner, Mode::Check).await;
+    lines.extend(more);
+    let ready = report.state() == ProviderState::Ready;
+    Ok(Checked {
+        lines,
+        exit: Some(exit_for(outcome, off, ready, "Claude", "claude")),
+    })
+}
+
+async fn check_codex(
+    settings: &ProvidersSettings,
+    cwd: Option<PathBuf>,
+    named: bool,
+    spawner: &dyn Spawner,
+) -> Result<Checked> {
+    let off = settings.codex.enabled == ProviderEnabled::Off;
+    let mut lines = Vec::new();
+    if off {
+        lines.push(off_notice("codex", named));
+        if !named {
+            return Ok(Checked { lines, exit: None });
+        }
+    }
+    let mut report = resolve_codex(settings, cwd, spawner)?;
+    let (more, outcome) = codex_checks(&mut report, spawner, Mode::Check).await;
+    lines.extend(more);
+    let ready = report.state() == ProviderState::Ready;
+    Ok(Checked {
+        lines,
+        exit: Some(exit_for(outcome, off, ready, "Codex", "codex")),
+    })
 }
 
 /// Doctor's line format.

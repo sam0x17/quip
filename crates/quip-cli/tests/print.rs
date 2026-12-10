@@ -1253,6 +1253,9 @@ mod list_models;
 #[path = "print/providers.rs"]
 mod providers;
 
+#[path = "print/codex.rs"]
+mod codex;
+
 #[path = "../../quip-models/tests/support/fake_providers.rs"]
 #[allow(dead_code)]
 mod fake_providers;

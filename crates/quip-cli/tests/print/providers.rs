@@ -15,7 +15,7 @@ use std::{path::PathBuf, process::Output};
 
 const TOKEN: &str = "quip-sentinel-provider-token-0001";
 const KEY: &str = "quip-sentinel-provider-key-0002";
-const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures");
+pub(super) const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures");
 
 /// A temporary HOME with `~/.claude`, the fake `claude` on `PATH`, and Quip
 /// state and config directories.
@@ -57,15 +57,20 @@ impl Providers {
     }
 
     pub(super) fn enable(&self, enabled: ProviderEnabled) {
+        self.set_providers(ProvidersSettings {
+            claude: ClaudeProviderSettings {
+                enabled,
+                ..ClaudeProviderSettings::default()
+            },
+            ..ProvidersSettings::default()
+        });
+    }
+
+    /// Saves `providers` as the whole `[providers]` table.
+    pub(super) fn set_providers(&self, providers: ProvidersSettings) {
         let store = SettingsStore::open(&self.paths.config).unwrap();
         let settings = Settings {
-            providers: ProvidersSettings {
-                claude: ClaudeProviderSettings {
-                    enabled,
-                    ..ClaudeProviderSettings::default()
-                },
-                ..ProvidersSettings::default()
-            },
+            providers,
             ..Settings::default()
         };
         match store.load() {
@@ -85,6 +90,13 @@ impl Providers {
                 store.initialize(settings).unwrap();
             }
         }
+    }
+
+    /// Puts the fake CLI `name` from `fixtures/fake-cli` on `PATH`.
+    pub(super) fn install(&self, name: &str) {
+        let path = self.bin.join(name);
+        std::fs::copy(format!("{FIXTURES}/fake-cli/{name}"), &path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     /// `~/.claude/settings.json` with this `env` block.
@@ -224,7 +236,7 @@ fn provider_show_and_list_name_a_gateway_by_labels_without_sending_anything() {
         stdout(&list),
         "provider  enabled  status    detail\n\
          claude    auto     ready     Bearer token (ANTHROPIC_AUTH_TOKEN, user settings env) via 127.0.0.1\n\
-         codex     off      disabled  not enabled\n"
+         codex     off      disabled  off in settings ([providers.codex] enabled)\n"
     );
     let list = fixture.run(&["provider", "list", "--json"], &env);
     let value: Value = serde_json::from_slice(&list.stdout).unwrap();
@@ -291,9 +303,14 @@ fn provider_show_exits_3_when_unusable_and_7_for_a_missing_directory() {
     let missing = fixture.run(&["provider", "show", "claude", "--cwd", "no-such-dir"], &[]);
     assert_eq!(missing.status.code(), Some(7), "{missing:?}");
 
+    // Codex is off by default: show still says what it would use.
     let codex = fixture.run(&["provider", "show", "codex"], &[]);
     assert_eq!(codex.status.code(), Some(3), "{codex:?}");
-    assert_eq!(stdout(&codex), "Codex: not enabled\n");
+    assert!(
+        stdout(&codex).contains("  status      off in settings ([providers.codex] enabled)\n"),
+        "{}",
+        stdout(&codex)
+    );
 }
 
 #[test]
@@ -558,10 +575,12 @@ fn provider_show_and_check_exit_3_while_claude_is_off() {
     assert_eq!(
         stdout(&unnamed),
         "[notice] providers.claude  disabled in settings ([providers.claude] enabled = \"off\"); \
-         `quip provider check claude` checks it anyway\n"
+         `quip provider check claude` checks it anyway\n\
+         [notice] providers.codex  disabled in settings ([providers.codex] enabled = \"off\"); \
+         `quip provider check codex` checks it anyway\n"
     );
     assert!(
-        String::from_utf8_lossy(&unnamed.stderr).contains("Claude is off in settings"),
+        String::from_utf8_lossy(&unnamed.stderr).contains("Claude and Codex are off in settings"),
         "{unnamed:?}"
     );
     assert_eq!(invocations(), "", "no claude runs for an off provider");
@@ -624,18 +643,32 @@ fn doctor_reports_claude_as_notices_unless_it_is_on() {
     let off = checks(&fixture.run(&["doctor", "--json"], &env));
     assert_eq!(
         off,
-        [(
-            "providers.claude".to_owned(),
-            "notice".to_owned(),
-            "Claude models are disabled in settings ([providers.claude] enabled = \"off\")."
-                .to_owned()
-        )]
+        [
+            (
+                "providers.claude".to_owned(),
+                "notice".to_owned(),
+                "Claude models are disabled in settings ([providers.claude] enabled = \"off\")."
+                    .to_owned()
+            ),
+            (
+                "providers.codex".to_owned(),
+                "notice".to_owned(),
+                "Codex models are disabled in settings ([providers.codex] enabled = \"off\")."
+                    .to_owned()
+            )
+        ]
     );
     assert!(fake.requests().is_empty());
 
     fixture.enable(ProviderEnabled::Auto);
     fake.push(Scripted::json(200, json!({ "data": [] })));
-    let auto = checks(&fixture.run(&["doctor", "--json"], &env));
+    // Codex stays off; its notice follows Claude's lines.
+    let claude = |output: &Output| {
+        let mut lines = checks(output);
+        assert_eq!(lines.pop().unwrap().0, "providers.codex");
+        lines
+    };
+    let auto = claude(&fixture.run(&["doctor", "--json"], &env));
     let names: Vec<&str> = auto.iter().map(|(name, ..)| name.as_str()).collect();
     // The agreeing cross-check is not shown.
     assert_eq!(
@@ -654,14 +687,14 @@ fn doctor_reports_claude_as_notices_unless_it_is_on() {
     );
 
     fake.push(anthropic::error(403, "permission_error", "no"));
-    let rejected = checks(&fixture.run(&["doctor", "--json"], &env));
+    let rejected = claude(&fixture.run(&["doctor", "--json"], &env));
     assert_eq!(rejected[2].1, "notice", "{rejected:?}");
 
     fixture.enable(ProviderEnabled::On);
     fake.push(anthropic::error(403, "permission_error", "no"));
     let output = fixture.run(&["doctor", "--json"], &env);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
-    let on = checks(&output);
+    let on = claude(&output);
     assert_eq!(on[2].0, "providers.claude.reachable");
     assert_eq!(on[2].1, "failed", "{on:?}");
 }

@@ -833,10 +833,12 @@ async fn prepare_chat_setup(
         let catalog = tokio::time::timeout(CATALOG_TIMEOUT, chat_setup::catalog(&mut client))
             .await
             .map_err(|_| "the daemon did not list its models in time")??;
-        // A new chat here resolves Claude with this environment, so the
-        // flags see the rows it will list (EP §6.1).
+        // A new chat here resolves Claude and Codex with this environment,
+        // so the flags see the rows it will list (EP §6.1).
         let claude = provider_cli::flags_claude(paths);
         let models = provider_cli::with_claude(catalog, claude.as_ref());
+        let codex = provider_cli::flags_codex(paths);
+        let models = provider_cli::with_codex(models, codex.as_ref());
         let setup = ChatSetup {
             models: provider_cli::resolve_aliases(&setup.models, claude.as_ref()),
             ..setup.clone()
