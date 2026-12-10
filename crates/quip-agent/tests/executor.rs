@@ -1,7 +1,9 @@
 use quip_agent::{
     bridge::{RequestOptions, StoredArtifacts},
-    compaction::CompactionPolicy,
-    context::project_native,
+    compaction::{
+        CompactionPolicy, ContextCosts, EstimateMethod, FixedContextCosts, TokenEstimate,
+    },
+    context::{ContextEstimator, LocalEstimator, NativeProjection, SystemState, project_native},
     executor::{
         Executor, InferenceFuture, InferenceGate, InferenceRoute, InferenceRouter, Journal,
         JournalFuture, MAX_PREVIEW_TOOLS, PREVIEW_ARGUMENT_BYTES, PREVIEW_TEXT_BYTES,
@@ -1465,12 +1467,14 @@ async fn capacity_failure_compacts_once_and_retries_with_a_changed_projection() 
 struct CeilingRouter {
     provider: ModelProvider,
     ceiling: Option<u64>,
+    estimator: Option<Arc<dyn ContextEstimator>>,
 }
 
 impl InferenceRouter for CeilingRouter {
     fn route(&self, _: SessionId, _: Option<RunId>, _: bool) -> InferenceFuture<'_> {
         Box::pin(async move {
             Ok(Some(InferenceRoute {
+                estimator: self.estimator.clone(),
                 provider: self.provider.clone(),
                 permit: Arc::new(Semaphore::new(1)),
                 gate: None,
@@ -1509,6 +1513,7 @@ async fn per_chat_context_ceiling_compacts_at_its_lower_trigger() {
         fixture.executor.inference_router = Some(Arc::new(CeilingRouter {
             provider: fixture.executor.provider.clone(),
             ceiling,
+            estimator: None,
         }));
         let outcome = tokio::time::timeout(
             Duration::from_secs(10),
@@ -1545,6 +1550,106 @@ async fn per_chat_context_ceiling_compacts_at_its_lower_trigger() {
     }
 }
 
+/// Charges each message `factor` times the local estimate, as a model with a
+/// denser tokenizer would, and the fixed prompt as the local estimate does.
+struct Denser {
+    factor: u64,
+    requests: AtomicUsize,
+}
+
+impl ContextEstimator for Denser {
+    fn request_tokens(&self, projection: &NativeProjection, costs: &ContextCosts) -> TokenEstimate {
+        self.requests.fetch_add(1, Ordering::SeqCst);
+        TokenEstimate {
+            tokens: self
+                .messages_tokens(&projection.messages)
+                .saturating_add(costs.total()),
+            method: EstimateMethod::ConservativeUtf8BytesPlusOneEighth,
+        }
+    }
+
+    fn message_tokens(&self, message: &Message) -> u64 {
+        LocalEstimator::REPLAY.message_tokens(message) * self.factor
+    }
+
+    fn fixed_costs(&self, system: &SystemState) -> FixedContextCosts {
+        LocalEstimator::REPLAY.fixed_costs(system)
+    }
+}
+
+#[tokio::test]
+async fn the_route_estimator_decides_when_a_chat_compacts() {
+    // About 54K tokens by the local estimate, far below the 1M profile's
+    // trigger. A route whose model counts thirty times as many compacts
+    // first; the local estimate alone does not.
+    let history = "ceiling-padding|".repeat(3_000);
+    for factor in [None, Some(30)] {
+        let mut replies = vec![answer("Estimator fixture complete.")];
+        if factor.is_some() {
+            replies.insert(
+                0,
+                answer("The user asked for a report after a long padded exchange."),
+            );
+        }
+        let server = FakeServer::start(replies).await;
+        let mut fixture = Fixture::new(server.endpoint.clone());
+        fixture.append(NodePayload::Message(Message::text(
+            Role::Assistant,
+            history.clone(),
+        )));
+        fixture.append(NodePayload::Message(Message::text(
+            Role::User,
+            "Continue the report.",
+        )));
+        let denser = factor.map(|factor| {
+            Arc::new(Denser {
+                factor,
+                requests: AtomicUsize::new(0),
+            })
+        });
+        fixture.executor.inference_router = Some(Arc::new(CeilingRouter {
+            provider: fixture.executor.provider.clone(),
+            ceiling: None,
+            estimator: denser
+                .clone()
+                .map(|denser| denser as Arc<dyn ContextEstimator>),
+        }));
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            fixture
+                .executor
+                .execute(fixture.run.lease(), Cancellation::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+        let checkpoints = fixture
+            .history()
+            .iter()
+            .filter(|node| matches!(node.payload, NodePayload::Compaction { .. }))
+            .count();
+        let requests = server.finish().await;
+        let generation = requests.last().unwrap();
+        // The output limit comes from the policy, not the estimate.
+        assert_eq!(generation["max_tokens"], 32_768);
+        if let Some(denser) = denser {
+            assert_eq!(checkpoints, 1, "the denser estimate must compact once");
+            assert_eq!(requests.len(), 2);
+            assert!(requests[0].get("tools").is_none(), "summary request");
+            assert!(
+                !generation["messages"]
+                    .to_string()
+                    .contains(&"ceiling-padding|".repeat(10))
+            );
+            assert!(denser.requests.load(Ordering::SeqCst) >= 2);
+        } else {
+            assert_eq!(checkpoints, 0, "the local estimate needs no compaction");
+            assert_eq!(requests.len(), 1);
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_chat_ceiling_too_small_for_the_fixed_prompt_blocks_with_a_larger_choice() {
     let server = FakeServer::start(Vec::new()).await;
@@ -1555,6 +1660,7 @@ async fn a_chat_ceiling_too_small_for_the_fixed_prompt_blocks_with_a_larger_choi
     fixture.executor.inference_router = Some(Arc::new(CeilingRouter {
         provider: fixture.executor.provider.clone(),
         ceiling: Some(16_384),
+        estimator: None,
     }));
     let outcome = tokio::time::timeout(
         Duration::from_secs(10),

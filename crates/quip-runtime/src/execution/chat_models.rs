@@ -442,6 +442,7 @@ impl InferenceRouter for ChatInference {
                 None => {
                     let provider = self.provider.clone().for_model(&model.id);
                     InferenceRoute {
+                        estimator: None,
                         provider: if private {
                             provider.without_cache_store()
                         } else {

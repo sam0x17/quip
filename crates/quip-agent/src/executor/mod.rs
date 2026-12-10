@@ -34,10 +34,8 @@ use tools::pending_calls;
 
 use crate::{
     bridge::{self, InTurnSummarizer, RequestOptions, StoredArtifacts},
-    compaction::{
-        self, CompactionError, CompactionPolicy, CompactionReason, ContextCosts, FixedContextCosts,
-    },
-    context::{NativeProjection, ProjectionBuilder},
+    compaction::{self, CompactionError, CompactionPolicy, CompactionReason, ContextCosts},
+    context::{ContextEstimator, LocalEstimator, NativeProjection, ProjectionBuilder},
 };
 use quip_models::{
     AssistantResponse, CompletionRequest, ErrorKind, ModelError, ModelProvider, PartialResponse,
@@ -113,6 +111,9 @@ pub struct InferenceRoute {
     /// The provider this chat's selected model uses for every request,
     /// summaries included.
     pub provider: ModelProvider,
+    /// How this model's requests are sized for compaction. `None` uses
+    /// [`LocalEstimator`] with the executor's thinking replay.
+    pub estimator: Option<Arc<dyn ContextEstimator>>,
     pub permit: Arc<Semaphore>,
     pub gate: Option<Arc<dyn InferenceGate>>,
     pub reasoning: Option<ReasoningLevel>,
@@ -446,6 +447,11 @@ impl Executor {
             let provider = route
                 .as_ref()
                 .map_or(&self.provider, |route| &route.provider);
+            let local_estimator = LocalEstimator::new(self.request_options.replay_thinking);
+            let estimator = route
+                .as_ref()
+                .and_then(|route| route.estimator.as_deref())
+                .unwrap_or(&local_estimator);
             let admission = route
                 .as_ref()
                 .map_or(&self.admission, |route| &route.permit);
@@ -514,6 +520,7 @@ impl Executor {
                     &loaded.projection,
                     &self.blobs,
                     provider.image_tokens(),
+                    estimator,
                     &mut image_sizes,
                 );
                 if let Some(reason) = policy.ceiling_shortfall(self.policy, costs.fixed) {
@@ -525,7 +532,7 @@ impl Executor {
                     progress.phase(TurnPhase::Compacting);
                     match self
                         .compact(
-                            (lease, provider),
+                            (lease, provider, estimator),
                             &loaded,
                             policy,
                             &costs,
@@ -568,7 +575,7 @@ impl Executor {
                                 progress.phase(TurnPhase::Compacting);
                                 match self
                                     .compact(
-                                        (lease, provider),
+                                        (lease, provider, estimator),
                                         &loaded,
                                         policy,
                                         &costs,
@@ -599,12 +606,7 @@ impl Executor {
                             return self.block(lease, error.to_string()).await;
                         }
                     };
-                let fallback = compaction::estimate_messages_for_context(
-                    &loaded.projection.messages,
-                    policy.replay_thinking,
-                )
-                .tokens
-                .saturating_add(costs.total());
+                let fallback = estimator.request_tokens(&loaded.projection, &costs).tokens;
                 let mut input_tokens = fallback;
                 if provider.supports_token_counting() {
                     progress.phase(TurnPhase::CountingTokens);
@@ -639,7 +641,7 @@ impl Executor {
                             progress.phase(TurnPhase::Compacting);
                             match self
                                 .compact(
-                                    (lease, provider),
+                                    (lease, provider, estimator),
                                     &loaded,
                                     policy,
                                     &costs,
@@ -686,7 +688,14 @@ impl Executor {
                     };
                     progress.phase(TurnPhase::Compacting);
                     match self
-                        .compact((lease, provider), &loaded, policy, &costs, reason, signals)
+                        .compact(
+                            (lease, provider, estimator),
+                            &loaded,
+                            policy,
+                            &costs,
+                            reason,
+                            signals,
+                        )
                         .await
                     {
                         Ok(Compacted::Committed) => {
@@ -735,7 +744,7 @@ impl Executor {
                     progress.phase(TurnPhase::Compacting);
                     match self
                         .compact(
-                            (lease, provider),
+                            (lease, provider, estimator),
                             &loaded,
                             policy,
                             &costs,

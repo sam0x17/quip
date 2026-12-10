@@ -1,6 +1,7 @@
 use super::*;
 use quip_agent::{
     compaction::{self, CompactionReason},
+    context::LocalEstimator,
     executor::{ImageSizes, context_costs},
 };
 use quip_models::vision::ImageTokenProfile;
@@ -335,7 +336,13 @@ fn context_costs_charge_vision_tokens_to_prompt_tool_and_queued_image_messages()
             images_at(&[(1, 2_042), (3, 11_752 + 16_386), (5, 2_042), (6, 16_386)]),
         ),
     ] {
-        let costs = context_costs(&projection, blobs, images, &mut sizes);
+        let costs = context_costs(
+            &projection,
+            blobs,
+            images,
+            &LocalEstimator::REPLAY,
+            &mut sizes,
+        );
         assert_eq!(costs.message_images, expected, "{images:?}");
         assert_eq!(costs.fixed.images, 0, "images belong to their messages");
         assert_eq!(
@@ -346,18 +353,32 @@ fn context_costs_charge_vision_tokens_to_prompt_tool_and_queued_image_messages()
     // Each size is read once per run: later requests reuse it even if the
     // blob became unreadable, while a fresh run falls back to the bound.
     std::fs::remove_file(fixture.root.path().join("blobs").join(&screen.sha256)).unwrap();
-    let cached = context_costs(&projection, blobs, ImageTokenProfile::Qwen4Omlx, &mut sizes);
+    let cached = context_costs(
+        &projection,
+        blobs,
+        ImageTokenProfile::Qwen4Omlx,
+        &LocalEstimator::REPLAY,
+        &mut sizes,
+    );
     assert_eq!(cached.message_images[1], 2_042);
     let fresh = context_costs(
         &projection,
         blobs,
         ImageTokenProfile::Qwen4Omlx,
+        &LocalEstimator::REPLAY,
         &mut ImageSizes::default(),
     );
     assert_eq!(fresh.message_images[1], 4_098);
     let text = project_native(&fixture.history()[..2]).unwrap();
     assert_eq!(
-        context_costs(&text, blobs, ImageTokenProfile::Qwen4Omlx, &mut sizes).message_images,
+        context_costs(
+            &text,
+            blobs,
+            ImageTokenProfile::Qwen4Omlx,
+            &LocalEstimator::REPLAY,
+            &mut sizes
+        )
+        .message_images,
         [0]
     );
 }
@@ -396,6 +417,7 @@ fn a_multi_mebibyte_image_fits_both_one_million_and_32k_token_contexts() {
                 &projection,
                 &fixture.executor.blobs,
                 images,
+                &LocalEstimator::REPLAY,
                 &mut ImageSizes::default(),
             );
             let image_tokens = costs.message_images.iter().sum::<u64>();
@@ -419,6 +441,7 @@ fn a_multi_mebibyte_image_fits_both_one_million_and_32k_token_contexts() {
                         revision,
                         policy,
                         costs.clone(),
+                        LocalEstimator::for_policy(policy),
                         CompactionReason::Threshold,
                     )
                     .unwrap()

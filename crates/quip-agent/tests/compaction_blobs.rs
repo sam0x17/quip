@@ -1,6 +1,6 @@
 use quip_agent::{
     compaction::*,
-    context::{NativeProjection, project_native},
+    context::{LocalEstimator, NativeProjection, project_native},
 };
 use quip_store::BlobStore;
 use quip_types::*;
@@ -99,6 +99,7 @@ fn plan<'a>(history: &'a NativeProjection, policy: CompactionPolicy) -> Compacti
         71,
         policy,
         FixedContextCosts::default(),
+        LocalEstimator::for_policy(policy),
         CompactionReason::CapacityRecovery,
     )
     .unwrap()
@@ -295,6 +296,7 @@ async fn invalid_missing_corrupt_and_oversized_deferred_bodies_never_create_chec
                     71,
                     CompactionPolicy::mac_qwen(),
                     FixedContextCosts::default(),
+                    &LocalEstimator::REPLAY,
                     CompactionReason::CapacityRecovery
                 ),
                 Err(CompactionError::InvalidProjection(_))
@@ -371,6 +373,7 @@ async fn retained_deferred_body_is_counted_without_opening_it() {
         71,
         CompactionPolicy::mac_qwen(),
         FixedContextCosts::default(),
+        &LocalEstimator::REPLAY,
         CompactionReason::Manual,
     )
     .unwrap()

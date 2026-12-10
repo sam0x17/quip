@@ -155,6 +155,7 @@ impl EngineRoutes {
             route.provider
         };
         Some(InferenceRoute {
+            estimator: None,
             provider: provider.into(),
             permit: route.permit,
             gate: Some(route.gate),

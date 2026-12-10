@@ -54,7 +54,7 @@ impl Executor {
 
     pub(super) async fn compact(
         &self,
-        (lease, provider): (RunLease, &ModelProvider),
+        (lease, provider, estimator): (RunLease, &ModelProvider, &dyn ContextEstimator),
         loaded: &LoadedContext,
         policy: CompactionPolicy,
         costs: &ContextCosts,
@@ -66,6 +66,7 @@ impl Executor {
             loaded.branch.context_revision,
             policy,
             costs.clone(),
+            estimator,
             reason,
         )
         .map_err(|error| match error {
@@ -155,7 +156,7 @@ impl ImageSizes {
 }
 
 /// Prompt costs outside the serialized conversation text. The system prompt
-/// and tool schemas are fixed. Each image in a user message, tool result, or
+/// and tool schemas are fixed, sized by the route's estimator. Each image in a user message, tool result, or
 /// delivered queued input is charged to its message as its Qwen4 vision
 /// expansion for the provider's preprocessing, using the size in the stored
 /// header, so compaction frees it with the message. An unreadable header is
@@ -164,6 +165,7 @@ pub fn context_costs(
     projection: &NativeProjection,
     blobs: &BlobStore,
     images: ImageTokenProfile,
+    estimator: &dyn ContextEstimator,
     sizes: &mut ImageSizes,
 ) -> ContextCosts {
     let message_images = projection
@@ -183,7 +185,7 @@ pub fn context_costs(
         })
         .collect();
     ContextCosts {
-        fixed: FixedContextCosts::from_system(&projection.system, 0, 0),
+        fixed: estimator.fixed_costs(&projection.system),
         message_images,
     }
 }

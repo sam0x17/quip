@@ -1,4 +1,7 @@
-use quip_agent::{bridge::*, context::project_native};
+use quip_agent::{
+    bridge::*,
+    context::{LocalEstimator, project_native},
+};
 use quip_models::{
     AssistantPart, AssistantResponse, FinishReason, ImageSource, RequestMessage, ToolCall,
     UserContent,
@@ -608,6 +611,7 @@ async fn real_summary_transport_retries_truncation_with_reasoning_off_and_no_too
         7,
         CompactionPolicy::mac_qwen(),
         FixedContextCosts::default(),
+        &LocalEstimator::REPLAY,
         CompactionReason::Manual,
     )
     .unwrap()
@@ -698,6 +702,7 @@ async fn manual_summary_failures_keep_their_text_when_the_error_is_transient() {
         3,
         CompactionPolicy::mac_qwen(),
         FixedContextCosts::default(),
+        &LocalEstimator::REPLAY,
         CompactionReason::Manual,
     )
     .unwrap()

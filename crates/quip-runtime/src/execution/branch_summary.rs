@@ -1,7 +1,8 @@
 use super::*;
 use quip_agent::{
     bridge::ProviderSummarizer,
-    compaction::{self, CompactionReason, FixedContextCosts},
+    compaction::{self, CompactionReason},
+    context::{ContextEstimator, LocalEstimator},
     executor::{ImageSizes, InferenceRouter, LoadedContext, context_costs, load_context},
 };
 use quip_store::Store;
@@ -358,7 +359,8 @@ impl Supervisor {
                 SummarySource::Compaction(loaded) => {
                     // The shortfall compares only the system prompt and tool
                     // schemas; images belong to messages that compaction frees.
-                    let fixed = FixedContextCosts::from_system(&loaded.projection.system, 0, 0);
+                    let fixed = LocalEstimator::for_policy(policy)
+                        .fixed_costs(&loaded.projection.system);
                     if let Some(reason) = policy.ceiling_shortfall(maximum, fixed) {
                         return Err(protocol(ErrorCode::InvalidRequest, reason));
                     }
@@ -371,8 +373,14 @@ impl Supervisor {
                 _ = token.cancelled() => return Err(summary_cancelled()),
                 route = inference.route(session, None, private) => route.map_err(store_error)?.ok_or_else(engine_disabled)?,
             };
-            let (provider, permit, gate, revoked, _assignment) =
-                (route.provider, route.permit, route.gate, route.revoked, route.assignment);
+            let (provider, estimator, permit, gate, revoked, _assignment) = (
+                route.provider,
+                route.estimator,
+                route.permit,
+                route.gate,
+                route.revoked,
+                route.assignment,
+            );
             let _engine = gate.as_ref().map(|gate| gate.acquire()).transpose().map_err(|message| {
                 if revoked.is_cancelled() { engine_disabled() } else { protocol(ErrorCode::Busy, message) }
             })?;
@@ -392,10 +400,13 @@ impl Supervisor {
             }
             let summarization_cancel = compaction::Cancellation::default();
             let mut summarizer = ProviderSummarizer(&provider);
+            let estimator = estimator
+                .as_deref()
+                .unwrap_or(LocalEstimator::for_policy(policy));
             let summary = summarize_source(
                 source,
                 &blobs,
-                policy,
+                (policy, estimator),
                 candidate.instructions().0,
                 &mut summarizer,
                 &summarization_cancel,
@@ -490,12 +501,10 @@ async fn load_source(
                     "branch changed before compaction",
                 ));
             }
+            // Checked before routing, so with the local estimate, which is
+            // higher than the external counters; planning uses the route's.
             if loaded.projection.issues.is_empty()
-                && compaction::estimate_messages_for_context(
-                    &loaded.projection.messages,
-                    policy.replay_thinking,
-                )
-                .tokens
+                && LocalEstimator::for_policy(policy).messages_tokens(&loaded.projection.messages)
                     <= policy.keep_recent_tokens
             {
                 SummarySource::Unchanged(PreparedSummary::Compaction(None))
@@ -509,7 +518,7 @@ async fn load_source(
 async fn summarize_source(
     source: SummarySource,
     blobs: &BlobStore,
-    policy: CompactionPolicy,
+    (policy, estimator): (CompactionPolicy, &dyn ContextEstimator),
     instructions: Option<&str>,
     provider: &mut ProviderSummarizer<'_>,
     cancellation: &compaction::Cancellation,
@@ -541,8 +550,10 @@ async fn summarize_source(
                     &loaded.projection,
                     blobs,
                     provider.0.image_tokens(),
+                    estimator,
                     &mut ImageSizes::default(),
                 ),
+                estimator,
                 CompactionReason::Manual,
             )?
             else {

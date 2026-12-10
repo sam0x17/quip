@@ -4,7 +4,9 @@
 //! checkpoint with a compare-and-swap against `source_revision`. Dropping the
 //! preparation future cancels its in-flight summary future and creates no result.
 
-use crate::context::{NativeProjection, SystemState, compaction_message, user_shell_message};
+use crate::context::{
+    ContextEstimator, NativeProjection, SystemState, compaction_message, user_shell_message,
+};
 use quip_store::BlobStore;
 use quip_types::{
     BlobRef, ContentBlock, ConversationNode, MAX_SKILL_BODY_BYTES, Message, NodeId, NodePayload,
@@ -40,7 +42,7 @@ pub struct TokenEstimate {
 }
 
 impl TokenEstimate {
-    fn new(tokens: u64) -> Self {
+    pub(crate) fn new(tokens: u64) -> Self {
         Self {
             tokens,
             method: EstimateMethod::ConservativeUtf8BytesPlusOneEighth,
@@ -477,6 +479,7 @@ pub struct CompactionPlan<'a> {
     pub fixed_costs: FixedContextCosts,
     pub policy: CompactionPolicy,
     pub maximum_summary_tokens: u64,
+    estimator: &'a dyn ContextEstimator,
     messages: &'a [Message],
     previous_summary: &'a str,
     system_checkpoint: SystemPatch,
@@ -564,11 +567,16 @@ fn summary_fixed_tokens() -> u64 {
 /// user message that has images: the summary budget shrinks to make room for
 /// it, and planning fails when even a minimal summary cannot fit beside it.
 /// Only manual compaction, which the user asks for, may summarize it.
+///
+/// `estimator` sizes the threshold test, the retained messages and the
+/// summary; it should be the one the route's model uses, so the plan matches
+/// the request it makes room for.
 pub fn plan_compaction<'a>(
     projection: &'a NativeProjection,
     source_revision: Revision,
     policy: CompactionPolicy,
     costs: impl Into<ContextCosts>,
+    estimator: &'a dyn ContextEstimator,
     reason: CompactionReason,
 ) -> Result<Option<CompactionPlan<'a>>, CompactionError> {
     let costs = costs.into();
@@ -592,12 +600,9 @@ pub fn plan_compaction<'a>(
         ));
     }
     let estimate = |messages: std::ops::Range<usize>| {
-        estimate_messages_for_context(
-            &projection.messages[messages.clone()],
-            policy.replay_thinking,
-        )
-        .tokens
-        .saturating_add(costs.images(messages))
+        estimator
+            .messages_tokens(&projection.messages[messages.clone()])
+            .saturating_add(costs.images(messages))
     };
     let mut end = 0;
     let mut boundaries = vec![0];
@@ -617,7 +622,7 @@ pub fn plan_compaction<'a>(
             "tool groups omit messages",
         ));
     }
-    let estimated = TokenEstimate::new(estimate(0..count).saturating_add(fixed.total()));
+    let estimated = estimator.request_tokens(projection, &costs);
     if reason == CompactionReason::Threshold && estimated.tokens <= policy.trigger_tokens() {
         return Ok(None);
     }
@@ -627,7 +632,7 @@ pub fn plan_compaction<'a>(
     let available = policy
         .trigger_tokens()
         .checked_sub(fixed.total())
-        .and_then(|value| value.checked_sub(estimate_messages(&[compaction_message("")]).tokens))
+        .and_then(|value| value.checked_sub(estimator.message_tokens(&compaction_message(""))))
         .ok_or(CompactionError::FixedContextTooLarge)?;
     let summary_room = policy
         .context_window
@@ -722,6 +727,7 @@ pub fn plan_compaction<'a>(
         fixed_costs: fixed,
         policy,
         maximum_summary_tokens: summary_limit,
+        estimator,
         messages: &projection.messages[start..keep],
         previous_summary,
         system_checkpoint: projection.system.checkpoint(),
@@ -855,7 +861,9 @@ pub async fn prepare_checkpoint_with_progress<P: SummaryProvider>(
         progress,
     )
     .await?;
-    let checkpoint_tokens = estimate_messages(&[compaction_message(&result.text)]).tokens;
+    let checkpoint_tokens = plan
+        .estimator
+        .message_tokens(&compaction_message(&result.text));
     let checkpoint_limit = plan
         .policy
         .trigger_tokens()

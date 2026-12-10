@@ -202,6 +202,7 @@ impl InferenceRouter for ScriptedRouter {
             };
             self.assignments.fetch_add(1, Ordering::SeqCst);
             Ok(Some(InferenceRoute {
+                estimator: None,
                 provider: self.provider.clone(),
                 permit: self.permit.clone(),
                 gate: self.gate.clone().map(|gate| gate as Arc<dyn InferenceGate>),
@@ -937,6 +938,7 @@ async fn a_transient_summary_failure_at_the_threshold_compacts_once_after_the_re
     fixture.executor.inference_router = Some(Arc::new(CeilingRouter {
         provider: fixture.executor.provider.clone(),
         ceiling: Some(65_536),
+        estimator: None,
     }));
     assert_eq!(
         run(&fixture, Cancellation::new()).await,
