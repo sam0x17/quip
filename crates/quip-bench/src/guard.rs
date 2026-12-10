@@ -312,6 +312,12 @@ mod tests {
         refused(guard.check_state(&state));
         drop(listener);
         assert!(socket.exists(), "the stale socket file stays");
+        // A process another test spawns holds a copy of the listener until it
+        // execs, and the socket answers until then.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while UnixStream::connect(&socket).is_ok() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         guard.check_socket(&socket).unwrap();
         guard.check_state(&state).unwrap();
     }
