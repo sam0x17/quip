@@ -340,6 +340,7 @@ mod tests {
                 thinking: "high".into(),
                 context_tokens: 65_536,
                 automatic_compaction: true,
+                context_policy: None,
             },
             preferences,
             models: catalog(),

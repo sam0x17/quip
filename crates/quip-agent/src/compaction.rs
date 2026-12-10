@@ -11,8 +11,9 @@ use crate::context::{
 };
 use quip_store::BlobStore;
 use quip_types::{
-    BlobRef, ContentBlock, ConversationNode, MAX_SKILL_BODY_BYTES, Message, NodeId, NodePayload,
-    Revision, Role, SystemPatch, TextBlobKind, ToolDefinition,
+    BlobRef, ContentBlock, ContextBudget, ContextPolicyView, ContextPreferences, ConversationNode,
+    MAX_SKILL_BODY_BYTES, Message, NodeId, NodePayload, Revision, Role, SystemPatch, TextBlobKind,
+    ToolDefinition,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -173,17 +174,18 @@ impl Default for ContextOverrides {
     }
 }
 
-/// Why an effective budget differs from its configured value.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ContextClamp {
-    /// The context window bounds it: a reserve stays between the output
-    /// limit and a quarter of the window, a recent tail between one token
-    /// and a sixteenth of the window.
-    Backend,
-    /// The configured reserve leaves no room for the system prompt and tool
-    /// schemas, so the request uses the automatic reserve.
-    SystemPrompt,
+impl From<ContextPreferences> for ContextOverrides {
+    fn from(context: ContextPreferences) -> Self {
+        Self {
+            automatic: context.auto_compaction,
+            reserve: context.reserve_tokens,
+            keep_recent: context.keep_recent_tokens,
+        }
+    }
 }
+
+/// Clients show why a budget was clamped, so the reason is a wire type.
+pub use quip_types::ContextClamp;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CompactionPolicy {
@@ -314,6 +316,45 @@ impl CompactionPolicy {
         self.overrides.automatic
     }
 
+    /// This policy's window with other `[context]` settings, as the daemon
+    /// builds each turn's policy when the turn starts. The same settings
+    /// leave the policy unchanged, and so does a policy whose window or
+    /// output limit cannot hold a request.
+    pub fn with_overrides(self, overrides: ContextOverrides) -> Self {
+        if overrides == self.overrides {
+            return self;
+        }
+        match Self::for_capacity_with(
+            self.context_window,
+            self.provider_max_output_tokens,
+            overrides,
+        ) {
+            Ok(policy) => Self {
+                replay_thinking: self.replay_thinking,
+                ..policy
+            },
+            Err(_) => self,
+        }
+    }
+
+    /// The budgets in effect and the configured values, as clients show them.
+    pub fn view(self) -> ContextPolicyView {
+        ContextPolicyView {
+            automatic: self.automatic(),
+            trigger_tokens: self.trigger_tokens(),
+            reserve: ContextBudget {
+                tokens: self.reserve_tokens,
+                configured: self.overrides.reserve,
+                clamp: self.reserve_clamp,
+            },
+            keep_recent: ContextBudget {
+                tokens: self.keep_recent_tokens,
+                configured: self.overrides.keep_recent,
+                clamp: self.keep_recent_clamp,
+            },
+        }
+    }
+
     /// Rebuild the policy for a smaller per-chat context ceiling or backend
     /// window, keeping its overrides. A ceiling at or above this policy's
     /// window leaves it unchanged; the configured window is never raised.
@@ -366,14 +407,13 @@ impl CompactionPolicy {
     /// [`with_fixed_costs`](Self::with_fixed_costs), so the suggestion is
     /// always larger than this ceiling.
     pub fn ceiling_shortfall(self, maximum: Self, fixed: FixedContextCosts) -> Option<String> {
-        let needed = fixed.system_prompt.saturating_add(fixed.tool_schemas);
-        let holds = |policy: Self| needed <= policy.with_fixed_costs(fixed).trigger_tokens();
-        if self.context_window >= maximum.context_window || holds(self) {
+        if self.context_window >= maximum.context_window || self.holds_fixed_costs(fixed) {
             return None;
         }
+        let needed = fixed.system_prompt.saturating_add(fixed.tool_schemas);
         let suggested = smallest_ceiling_where(maximum.context_window, |tokens| {
             Self::for_capacity_with(tokens, maximum.provider_max_output_tokens, self.overrides)
-                .is_ok_and(holds)
+                .is_ok_and(|policy| policy.holds_fixed_costs(fixed))
         });
         Some(format!(
             "the chat's {}-token context ceiling cannot hold its system prompt and tool schemas \
@@ -381,6 +421,15 @@ impl CompactionPolicy {
              more in /model",
             self.context_window
         ))
+    }
+
+    /// Whether the system prompt and tool schemas fit below this policy's
+    /// trigger, with the policy fitted to `fixed` as a request fits it by
+    /// [`with_fixed_costs`](Self::with_fixed_costs). Compaction never removes
+    /// them, so a chat whose ceiling fails this cannot run.
+    pub fn holds_fixed_costs(self, fixed: FixedContextCosts) -> bool {
+        let needed = fixed.system_prompt.saturating_add(fixed.tool_schemas);
+        needed <= self.with_fixed_costs(fixed).trigger_tokens()
     }
 
     pub fn trigger_tokens(self) -> u64 {

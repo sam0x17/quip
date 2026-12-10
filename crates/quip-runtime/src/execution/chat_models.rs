@@ -331,6 +331,7 @@ impl ChatInference {
             thinking: reasoning.map_or("off", ReasoningLevel::as_str).into(),
             context_tokens: self.context.effective(preferences.context_tokens),
             automatic_compaction: true,
+            context_policy: None,
         };
         ChatModelState {
             session_id,

@@ -78,6 +78,7 @@ fn state(session_id: SessionId, revision: Revision) -> ChatModelState {
             thinking: "high".into(),
             context_tokens: 65_536,
             automatic_compaction: true,
+            context_policy: None,
         },
         context_limit: 65_536,
         context_choices: vec![65_536],

@@ -808,6 +808,7 @@ async fn initial_template_with_files_survives_reconnect_and_rejected_expansion()
                         display: DisplayProfile {
                             model: "fixture".into(), thinking: "off".into(), context_tokens: 4_096,
                             automatic_compaction: false,
+                            context_policy: None,
                         },
                         context_limit: 4_096,
                         context_choices: vec![4_096],
@@ -2016,6 +2017,7 @@ fn launch_chat_models(session_id: SessionId, revision: u64) -> ChatModelState {
             thinking: "high".into(),
             context_tokens: 4_096,
             automatic_compaction: false,
+            context_policy: None,
         },
         context_limit: 4_096,
         context_choices: vec![4_096],

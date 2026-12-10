@@ -536,6 +536,98 @@ fn manual_compaction_plans_with_automatic_compaction_off() {
 }
 
 #[test]
+fn a_turn_policy_takes_the_saved_context_settings_and_shows_them() {
+    let saved = ContextPreferences {
+        auto_compaction: false,
+        reserve_tokens: Some(1 << 24),
+        keep_recent_tokens: Some(8_000),
+    };
+    let configured = ContextOverrides::from(saved);
+    assert_eq!(
+        configured,
+        ContextOverrides {
+            automatic: false,
+            reserve: Some(1 << 24),
+            keep_recent: Some(8_000),
+        }
+    );
+    assert_eq!(
+        ContextOverrides::from(ContextPreferences::default()),
+        ContextOverrides::default()
+    );
+
+    // A daemon policy lowered by a capacity receipt keeps its window and
+    // thinking replay when a turn applies the settings.
+    let mut daemon = CompactionPolicy::mac_qwen()
+        .with_ceiling(Some(262_144))
+        .unwrap();
+    daemon.replay_thinking = false;
+    let turn = daemon.with_overrides(configured);
+    assert_eq!(
+        turn,
+        CompactionPolicy {
+            replay_thinking: false,
+            ..CompactionPolicy::for_capacity_with(262_144, 32_768, configured).unwrap()
+        }
+    );
+    assert!(!turn.automatic());
+    assert_eq!(turn.with_overrides(configured), turn);
+    assert_eq!(turn.with_overrides(ContextOverrides::default()), daemon);
+
+    assert_eq!(
+        turn.view(),
+        ContextPolicyView {
+            automatic: false,
+            trigger_tokens: 196_608,
+            reserve: ContextBudget {
+                tokens: 65_536,
+                configured: Some(1 << 24),
+                clamp: Some(ContextClamp::Backend),
+            },
+            keep_recent: ContextBudget {
+                tokens: 8_000,
+                configured: Some(8_000),
+                clamp: None,
+            },
+        }
+    );
+    let automatic = ContextBudget {
+        tokens: 65_536,
+        configured: None,
+        clamp: None,
+    };
+    assert_eq!(
+        CompactionPolicy::mac_qwen().view(),
+        ContextPolicyView {
+            automatic: true,
+            trigger_tokens: 983_040,
+            reserve: automatic,
+            keep_recent: ContextBudget {
+                tokens: 16_384,
+                ..automatic
+            },
+        }
+    );
+    // A request that falls back to the automatic reserve shows why.
+    let crowded = CompactionPolicy::mac_qwen()
+        .with_overrides(overrides(Some(262_144), None))
+        .with_fixed_costs(FixedContextCosts {
+            system_prompt: 800_000,
+            tool_schemas: 10_000,
+            images: 0,
+            other: 0,
+        });
+    assert_eq!(
+        crowded.view().reserve,
+        ContextBudget {
+            configured: Some(262_144),
+            clamp: Some(ContextClamp::SystemPrompt),
+            ..automatic
+        }
+    );
+}
+
+#[test]
 fn ceiling_shortfalls_name_the_smallest_ceiling_that_holds_fixed_costs() {
     use quip_agent::compaction::{FixedContextCosts, MINIMUM_CONTEXT_CEILING, smallest_ceiling};
     assert_eq!(MINIMUM_CONTEXT_CEILING, 16_384);

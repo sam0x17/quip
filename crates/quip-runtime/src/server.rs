@@ -230,6 +230,7 @@ async fn serve_inner(
                 thinking: config.request_options.reasoning.map_or("off", |level| level.as_str()).to_owned(),
                 context_tokens: config.policy.context_window,
                 automatic_compaction: true,
+                context_policy: None,
             })
         });
         let foreign_imports = crate::interchange::ForeignServices::new(
