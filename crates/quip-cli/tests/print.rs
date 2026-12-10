@@ -1175,6 +1175,9 @@ mod ephemeral;
 #[path = "print/model_flags.rs"]
 mod model_flags;
 
+#[path = "print/list_models.rs"]
+mod list_models;
+
 #[test]
 fn cli_prompts_expand_templates_once_and_preserve_unknown_and_builtin_commands() {
     for (input, query, expansion) in [

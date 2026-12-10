@@ -1004,6 +1004,18 @@ terminal changes or piped input is read. An invalid level prints Pi's warning
 and is ignored. Other subcommands refuse the flags. `quip daemon run --model`
 is a different option, which names the endpoint's model.
 
+`--list-models [SEARCH]` prints Pi's table of the daemon's models, sorted by
+provider and ID: the context ceiling, the request output limit, and whether
+each model offers thinking levels and images. The next argument is the search
+unless it starts with `-` or `@`, and Pi's fuzzy filter matches it against the
+provider and ID. The model flags' diagnostics print first. The command exits 0,
+even after a model error, before piped input is read. With `--print` or
+`--json` the table goes to stderr, as Pi's does in print mode, where stdout
+belongs to the answer. When no daemon is running, it lists the models the saved settings
+give a daemon, after any capacity receipt, without resolving a credential. If
+the daemon refuses the request, a warning says so and the settings' models are
+listed instead.
+
 Each chat uses the daemon's effective context ceiling unless you choose a
 smaller one. The slider offers powers of two up to the ceiling, labeled in the
 footer's token format (66k for 65,536). It starts at 16,384 tokens or at the

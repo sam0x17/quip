@@ -11,7 +11,8 @@ a client leaves work running. In print mode, Ctrl-C requests a durable pause.
 
 `--model PATTERN`, `--provider NAME` and `--thinking LEVEL` choose the chat's
 model and thinking level before its first turn, with Pi's matching rules and
-messages.
+messages. `--list-models [SEARCH]` prints Pi's model table, from the daemon or,
+when none is running, from the saved settings.
 
 On Apple Silicon with macOS 15 or later and at least 96 GiB of unified memory,
 run `quip setup` to prepare the default Qwen model, oMLX and Lightpanda, and

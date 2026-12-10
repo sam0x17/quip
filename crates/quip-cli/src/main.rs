@@ -1,10 +1,11 @@
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use quip_runtime::chat_setup::{self, ChatSetup, PreparedSetup};
 use quip_runtime::{Client, EnvironmentStore, RuntimePaths};
 use quip_types::*;
 use std::{io::IsTerminal, path::PathBuf, sync::Arc};
 
 mod agent_cli;
+mod argv;
 mod asset_download;
 mod chat_flags;
 mod daemon_cli;
@@ -15,6 +16,7 @@ mod exit;
 mod extension_cli;
 mod external_cli;
 mod goal_cli;
+mod list_models;
 mod mcp_cli;
 mod migration_cli;
 mod model_cli;
@@ -458,7 +460,8 @@ fn main() {
 }
 
 fn launch() -> Result<(), Box<dyn std::error::Error>> {
-    let arguments = Arguments::parse();
+    let arguments =
+        Arguments::parse_from(argv::normalize(std::env::args_os(), Arguments::command()));
     #[cfg(target_os = "macos")]
     if let Some(Action::ClipboardRead { name }) = &arguments.command {
         quip_tui::write_macos_clipboard(name.as_deref())?;
@@ -483,7 +486,8 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
 async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
     // Argument diagnostics come first, as in Pi: an invalid --thinking level
     // is a warning and is ignored.
-    let (setup, flag_diagnostics) = arguments.chat_flags().setup();
+    let chat_flags = arguments.chat_flags();
+    let (setup, flag_diagnostics) = chat_flags.setup();
     diagnostics::report(flag_diagnostics)?;
     if let Some(export) = &arguments.export {
         if arguments.command.is_some() || !arguments.prompt.is_empty() {
@@ -544,6 +548,13 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             )?
         }
     };
+    // Pi lists the models before it reads piped input or opens a chat, and
+    // exits 0 even when a model flag is wrong.
+    if let (Some(_), Some(search)) = (&chat, &chat_flags.list_models) {
+        let print_mode = arguments.print || arguments.json;
+        list_models::run(&paths, &setup, search.as_deref(), print_mode).await;
+        return Ok(());
+    }
     if let Some(chat) = chat {
         return run_chat(
             paths,

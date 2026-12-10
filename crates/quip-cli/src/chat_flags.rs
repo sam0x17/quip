@@ -36,6 +36,17 @@ pub struct ChatFlags {
         action = ArgAction::Append
     )]
     pub thinking: Vec<String>,
+    /// List available models (with optional fuzzy search)
+    // Pi takes the next argument as the search unless it starts with `-` or
+    // `@`; the argument normalizer attaches it with `=` before clap parses.
+    #[arg(
+        long = "list-models",
+        value_name = "SEARCH",
+        num_args = 0..=1,
+        require_equals = true,
+        overrides_with = "list_models"
+    )]
+    pub list_models: Option<Option<String>>,
 }
 
 impl ChatFlags {
@@ -50,6 +61,7 @@ impl ChatFlags {
             provider: later.provider.or(self.provider),
             model: later.model.or(self.model),
             thinking: self.thinking.into_iter().chain(later.thinking).collect(),
+            list_models: later.list_models.or(self.list_models),
         }
     }
 
