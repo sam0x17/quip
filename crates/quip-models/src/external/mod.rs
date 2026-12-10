@@ -1,5 +1,6 @@
 //! The external providers' HTTP plumbing (Claude and Codex over their public
-//! APIs). This module starts with the test egress guard; the shared HTTP
-//! layer and the wire providers build on it.
+//! APIs): the test egress guard and the shared HTTP layer the wire providers
+//! send through.
 
 pub mod egress;
+pub mod http;

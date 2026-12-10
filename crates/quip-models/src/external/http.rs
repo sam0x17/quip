@@ -1,0 +1,937 @@
+//! The shared HTTP layer of the external providers (EP §5.1).
+//!
+//! An [`HttpPlan`] holds everything one endpoint needs: the destination, the
+//! credential and custom headers as [`Secret`]s, the transport variables and
+//! the destination guards. [`HttpClient`] builds one `reqwest::Client` from
+//! it and sends every request through [`HttpClient::send`], which runs the
+//! guards first, so no request path can skip them and a refused request
+//! sends no byte.
+//!
+//! - **Transport.** Proxies (`https_proxy`, `http_proxy`, `all_proxy` and
+//!   `no_proxy`, lower case winning over upper case as in curl and Node's
+//!   undici) and extra roots (`SSL_CERT_FILE`, `SSL_CERT_DIR`,
+//!   `NODE_EXTRA_CA_CERTS`) and the client certificate
+//!   (`CLAUDE_CODE_CLIENT_CERT` with `CLAUDE_CODE_CLIENT_KEY`) come only from
+//!   the plan's transport variables, never from the daemon's environment.
+//!   The built-in roots are the Mozilla set (`webpki-roots`), the store
+//!   Node's bundled roots also come from. The connection speaks HTTP/1.1.
+//! - **Timeouts.** Connect 30 s; each read of a streamed body 300 s; no
+//!   total limit. Dropping a response closes its connection.
+//! - **Credentials.** Credential headers are marked sensitive. A credential
+//!   leaves its `Secret` only here, in one private function, on its way into
+//!   a header or a [`Scrubber`].
+//! - **Error bodies** are read up to 64 KiB. Messages built from them are
+//!   scrubbed and cut to 500 characters, and provider codes to 64.
+//! - **Response headers** are read only for `retry-after`, `x-should-retry`,
+//!   the request id and the subscription signals of EP §4.1.7.
+
+use super::egress;
+use crate::{ErrorKind, ModelError, TransientCause, classify::retry_after_ms};
+use bytes::Bytes;
+use quip_external_config::{
+    Secret,
+    claude::{
+        credentials::{AuthPlan, BaseUrl, CustomHeader, OAUTH_TOKEN_PREFIX, Origin, TransportEnv},
+        env::EnvSource,
+    },
+    guidance,
+    scrub::Scrubber,
+};
+use reqwest::{
+    Certificate, Client, Identity, Method, NoProxy, Proxy, Response, StatusCode, Url,
+    header::{HeaderMap, HeaderName, HeaderValue},
+    redirect::Policy,
+};
+use sha2::{Digest, Sha256};
+use std::{fmt, path::Path, sync::Arc, time::Duration};
+
+/// How long a connection may take to open.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// The longest wait for response headers or for the next read of a body.
+pub const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(300);
+/// The most of an error body that is read.
+pub const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+/// The longest provider message an error shows.
+pub const MAX_ERROR_MESSAGE_CHARS: usize = 500;
+/// The longest provider code an error shows.
+pub const MAX_PROVIDER_CODE_CHARS: usize = 64;
+/// The largest CA bundle, certificate or key file read.
+const MAX_PEM_BYTES: u64 = 4 * 1024 * 1024;
+/// The most files read from `SSL_CERT_DIR`.
+const MAX_CERT_DIR_FILES: usize = 1_024;
+
+/// `quip/<version>`; Claude Code and Codex identity headers are never sent.
+pub const USER_AGENT: &str = concat!("quip/", env!("CARGO_PKG_VERSION"));
+
+/// The one place a credential value leaves its [`Secret`] (EP §10.2).
+#[allow(clippy::disallowed_methods)]
+fn reveal(secret: &Secret) -> &str {
+    secret.expose()
+}
+
+/// The wire family an endpoint speaks, which also keys its seals.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Family {
+    Anthropic,
+    OpenAiResponses,
+}
+
+impl Family {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Anthropic => "anthropic",
+            Self::OpenAiResponses => "openai_responses",
+        }
+    }
+}
+
+/// An endpoint's key (EP §5.4.1): the first 16 hex characters of
+/// `sha256("quip-endpoint-v1\n" + family + "\n" + scheme://host:port/path)`,
+/// with the port always written and no credential or query. It binds seals
+/// and keys the per-endpoint memory.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct EndpointKey(String);
+
+impl EndpointKey {
+    pub fn new(family: Family, base: &BaseUrl) -> Self {
+        let port = base
+            .port
+            .unwrap_or(if base.scheme == "https" { 443 } else { 80 });
+        let mut hasher = Sha256::new();
+        hasher.update(b"quip-endpoint-v1\n");
+        hasher.update(family.as_str().as_bytes());
+        hasher.update(b"\n");
+        hasher.update(format!("{}://{}:{port}{}", base.scheme, base.host, base.path).as_bytes());
+        let digest = hasher.finalize();
+        let mut key = String::with_capacity(16);
+        for byte in &digest[..8] {
+            key.push_str(&format!("{byte:02x}"));
+        }
+        Self(key)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for EndpointKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "EndpointKey({})", self.0)
+    }
+}
+
+impl fmt::Display for EndpointKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// A destination guard (EP §4.1.7), run on every request before any byte is
+/// sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Guard {
+    /// Refuse any credential or custom header value holding `sk-ant-oat`.
+    ClaudeOauthShape,
+}
+
+/// One secret header: a credential slot or a custom header.
+struct SecretHeader {
+    name: HeaderName,
+    /// The header value without any scheme word.
+    value: Secret,
+    /// Written before the value, such as `Bearer `.
+    prefix: &'static str,
+    /// Where the value came from, for a refusal.
+    source: String,
+    credential: bool,
+}
+
+/// Everything one endpoint's requests need.
+pub struct HttpPlan {
+    family: Family,
+    base: BaseUrl,
+    key: EndpointKey,
+    headers: Vec<SecretHeader>,
+    transport: TransportEnv,
+    guards: Vec<Guard>,
+    known_secrets: Vec<Secret>,
+    idle_timeout: Duration,
+}
+
+impl fmt::Debug for HttpPlan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpPlan")
+            .field("family", &self.family)
+            .field("base", &self.base.as_string())
+            .field("key", &self.key)
+            .field(
+                "headers",
+                &self
+                    .headers
+                    .iter()
+                    .map(|header| header.name.as_str())
+                    .collect::<Vec<_>>(),
+            )
+            .field(
+                "transport",
+                &self
+                    .transport
+                    .values
+                    .iter()
+                    .map(|(name, _, _)| *name)
+                    .collect::<Vec<_>>(),
+            )
+            .field("guards", &self.guards)
+            .finish()
+    }
+}
+
+impl HttpPlan {
+    /// A Claude endpoint's plan: the resolved credential slots, then the
+    /// custom headers, with the OAuth-shape guard.
+    pub fn claude(
+        base: BaseUrl,
+        auth: AuthPlan,
+        headers: Vec<CustomHeader>,
+        transport: TransportEnv,
+    ) -> Self {
+        let mut secret_headers = Vec::new();
+        let credential = |name: &'static str, value: Secret, prefix, origin: Origin| SecretHeader {
+            name: HeaderName::from_static(name),
+            value,
+            prefix,
+            source: origin.label(),
+            credential: true,
+        };
+        if let Some(bearer) = auth.bearer {
+            secret_headers.push(credential(
+                "authorization",
+                bearer.secret,
+                "Bearer ",
+                bearer.origin,
+            ));
+        }
+        if let Some(key) = auth.api_key {
+            secret_headers.push(credential("x-api-key", key.secret, "", key.origin));
+        }
+        let mut invalid = Vec::new();
+        for header in headers {
+            match HeaderName::from_bytes(header.name.as_bytes()) {
+                Ok(name) => secret_headers.push(SecretHeader {
+                    name,
+                    value: header.value,
+                    prefix: "",
+                    source: "ANTHROPIC_CUSTOM_HEADERS".to_owned(),
+                    credential: false,
+                }),
+                Err(_) => invalid.push(header.value),
+            }
+        }
+        let key = EndpointKey::new(Family::Anthropic, &base);
+        Self {
+            family: Family::Anthropic,
+            base,
+            key,
+            headers: secret_headers,
+            transport,
+            guards: vec![Guard::ClaudeOauthShape],
+            // A header the resolver accepted but HTTP can't name is dropped,
+            // and its value still scrubbed.
+            known_secrets: invalid,
+            idle_timeout: IDLE_READ_TIMEOUT,
+        }
+    }
+
+    /// Adds values to scrub from error text, such as the snapshot's other
+    /// credentials and the settings layers' (EP §10.4).
+    pub fn with_known_secrets(mut self, secrets: impl IntoIterator<Item = Secret>) -> Self {
+        self.known_secrets.extend(secrets);
+        self
+    }
+
+    /// Replaces the 300 s wait for headers and for each body read.
+    pub fn with_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.idle_timeout = timeout;
+        self
+    }
+
+    pub fn family(&self) -> Family {
+        self.family
+    }
+
+    pub fn base(&self) -> &BaseUrl {
+        &self.base
+    }
+
+    pub fn key(&self) -> &EndpointKey {
+        &self.key
+    }
+
+    /// The idle read timeout of responses.
+    pub fn idle_timeout(&self) -> Duration {
+        self.idle_timeout
+    }
+
+    /// The plan's known secrets plus the credential-shape patterns. It
+    /// borrows the plan, so it lives no longer than a request.
+    pub fn scrubber(&self) -> Scrubber<'_> {
+        let mut scrubber = Scrubber::default();
+        for header in &self.headers {
+            scrubber.add(reveal(&header.value));
+        }
+        for (name, value, _) in &self.transport.values {
+            scrubber.add_env(name, reveal(value));
+        }
+        for secret in &self.known_secrets {
+            scrubber.add(reveal(secret));
+        }
+        scrubber
+    }
+
+    /// Runs the destination guards over every secret header value.
+    fn check_guards(&self) -> Result<(), ModelError> {
+        for guard in &self.guards {
+            match guard {
+                Guard::ClaudeOauthShape => {
+                    if let Some(header) = self
+                        .headers
+                        .iter()
+                        .find(|header| reveal(&header.value).contains(OAUTH_TOKEN_PREFIX))
+                    {
+                        let source = if header.credential {
+                            header.source.clone()
+                        } else {
+                            format!("{} ({})", header.source, header.name)
+                        };
+                        return Err(refusal(
+                            guidance::CLAUDE_OAUTH_SHAPED_TOKEN.code,
+                            guidance::CLAUDE_OAUTH_SHAPED_TOKEN.render(&[("source", &source)]),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `base + path`, with an optional query.
+    fn url(&self, path: &str, query: Option<&str>) -> Result<Url, ModelError> {
+        let mut url = format!("{}{path}", self.base.as_string());
+        if let Some(query) = query {
+            url.push('?');
+            url.push_str(query);
+        }
+        Url::parse(&url).map_err(|_| {
+            ModelError::new(
+                ErrorKind::InvalidRequest,
+                format!("{} is not a usable endpoint URL", self.base.as_string()),
+            )
+        })
+    }
+}
+
+/// A refusal by a destination guard. Never retried.
+fn refusal(code: &str, message: String) -> ModelError {
+    ModelError {
+        provider_code: Some(code.to_owned()),
+        ..ModelError::new(ErrorKind::Refused, message)
+    }
+}
+
+/// One request through the layer.
+#[derive(Debug)]
+pub struct HttpRequest {
+    pub method: Method,
+    /// Appended to the base URL's path, such as `/v1/messages`.
+    pub path: &'static str,
+    pub query: Option<String>,
+    /// Non-secret headers, sent before the credential and custom headers.
+    pub headers: Vec<(HeaderName, HeaderValue)>,
+    pub body: Option<Vec<u8>>,
+    /// The wait for response headers; the plan's idle timeout when `None`.
+    pub timeout: Option<Duration>,
+}
+
+impl HttpRequest {
+    pub fn get(path: &'static str) -> Self {
+        Self {
+            method: Method::GET,
+            path,
+            query: None,
+            headers: Vec::new(),
+            body: None,
+            timeout: None,
+        }
+    }
+
+    pub fn post_json(path: &'static str, body: Vec<u8>) -> Self {
+        Self {
+            method: Method::POST,
+            headers: vec![(
+                reqwest::header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            )],
+            body: Some(body),
+            ..Self::get(path)
+        }
+    }
+}
+
+/// What the layer reads from response headers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResponseSignals {
+    /// A delta-seconds `retry-after`, at most ten minutes.
+    pub retry_after_ms: Option<u64>,
+    /// `x-should-retry: true` or `false`.
+    pub should_retry: Option<bool>,
+    /// `request-id`, or `x-request-id`.
+    pub request_id: Option<String>,
+    /// A non-first-party host sent subscription rate-limit headers
+    /// (`anthropic-ratelimit-unified-*`), so it may route a subscription.
+    pub subscription: bool,
+}
+
+impl ResponseSignals {
+    fn read(headers: &HeaderMap, first_party: bool) -> Self {
+        let text = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+        Self {
+            retry_after_ms: text("retry-after").and_then(retry_after_ms),
+            should_retry: text("x-should-retry").and_then(|value| {
+                match value.trim().to_ascii_lowercase().as_str() {
+                    "true" => Some(true),
+                    "false" => Some(false),
+                    _ => None,
+                }
+            }),
+            request_id: text("request-id")
+                .or_else(|| text("x-request-id"))
+                .filter(|id| {
+                    id.len() <= 128
+                        && id
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                })
+                .map(str::to_owned),
+            subscription: !first_party
+                && headers
+                    .keys()
+                    .any(|name| name.as_str().starts_with("anthropic-ratelimit-unified-")),
+        }
+    }
+}
+
+/// A response with a success status. Its body is read with
+/// [`HttpBody::chunk`].
+pub struct HttpResponse {
+    pub status: StatusCode,
+    pub signals: ResponseSignals,
+    content_type: Option<String>,
+    body: HttpBody,
+}
+
+impl fmt::Debug for HttpResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpResponse")
+            .field("status", &self.status)
+            .field("signals", &self.signals)
+            .finish()
+    }
+}
+
+impl HttpResponse {
+    /// The media type, without parameters, in lower case.
+    pub fn media_type(&self) -> Option<&str> {
+        self.content_type.as_deref()
+    }
+
+    pub fn into_body(self) -> HttpBody {
+        self.body
+    }
+
+    /// Reads the whole body, at most `limit` bytes.
+    pub async fn bytes(self, limit: usize) -> Result<Vec<u8>, ModelError> {
+        let mut body = self.body;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = body
+            .chunk()
+            .await
+            .map_err(|error| error.into_error(false))?
+        {
+            if bytes.len() + chunk.len() > limit {
+                return Err(ModelError::new(
+                    ErrorKind::LimitExceeded,
+                    "the provider's response exceeded its size limit",
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    }
+}
+
+/// A response body read one chunk at a time, each read bounded by the idle
+/// timeout. Dropping it closes the connection.
+pub struct HttpBody {
+    response: Response,
+    idle_timeout: Duration,
+    read: usize,
+}
+
+/// Why a body read failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyError {
+    /// No bytes within the idle timeout.
+    Idle,
+    /// The connection failed.
+    Reset,
+}
+
+impl BodyError {
+    /// The model error for a stream that failed this way, after output began
+    /// (`started`) or before.
+    pub fn into_error(self, started: bool) -> ModelError {
+        let kind = if started {
+            ErrorKind::UncertainResponse
+        } else {
+            ErrorKind::Transport
+        };
+        match self {
+            Self::Idle => ModelError::transient(
+                kind,
+                "the provider sent nothing within the idle timeout",
+                TransientCause::Timeout,
+            ),
+            Self::Reset => ModelError::transient(
+                kind,
+                "the provider's connection failed",
+                if started {
+                    TransientCause::StreamReset
+                } else {
+                    TransientCause::Connect
+                },
+            ),
+        }
+    }
+}
+
+impl HttpBody {
+    /// The next chunk, `None` at the end of the body.
+    pub async fn chunk(&mut self) -> Result<Option<Bytes>, BodyError> {
+        match tokio::time::timeout(self.idle_timeout, self.response.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
+                self.read = self.read.saturating_add(chunk.len());
+                Ok(Some(chunk))
+            }
+            Ok(Ok(None)) => Ok(None),
+            Ok(Err(_)) => Err(BodyError::Reset),
+            Err(_) => Err(BodyError::Idle),
+        }
+    }
+
+    /// Bytes read so far.
+    pub fn read(&self) -> usize {
+        self.read
+    }
+}
+
+/// A response with an error status: at most 64 KiB of its body and the
+/// signals from its headers.
+#[derive(Clone, Debug)]
+pub struct ErrorResponse {
+    pub status: u16,
+    pub signals: ResponseSignals,
+    pub body: Vec<u8>,
+}
+
+/// What [`HttpClient::send`] returns.
+#[derive(Debug)]
+pub enum Sent {
+    Success(HttpResponse),
+    Failure(ErrorResponse),
+}
+
+/// The client of one plan. Cloning shares the connection pool.
+#[derive(Clone)]
+pub struct HttpClient {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    plan: HttpPlan,
+    client: Client,
+}
+
+impl fmt::Debug for HttpClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpClient")
+            .field("plan", &self.inner.plan)
+            .finish()
+    }
+}
+
+impl HttpClient {
+    /// Builds the plan's client: proxies, roots and the client certificate
+    /// from its transport variables, then the test egress guard.
+    pub fn new(plan: HttpPlan) -> Result<Self, ModelError> {
+        let mut builder = Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .user_agent(USER_AGENT)
+            .redirect(Policy::none())
+            .no_proxy();
+        for proxy in proxies(&plan.transport)? {
+            builder = builder.proxy(proxy);
+        }
+        for certificate in extra_roots(&plan.transport)? {
+            builder = builder.add_root_certificate(certificate);
+        }
+        if let Some(identity) = client_identity(&plan.transport)? {
+            builder = builder.identity(identity);
+        }
+        let client = egress::guard(builder).build().map_err(|_| {
+            ModelError::new(
+                ErrorKind::Transport,
+                "Quip couldn't set up the HTTP client for this provider",
+            )
+        })?;
+        Ok(Self {
+            inner: Arc::new(Inner { plan, client }),
+        })
+    }
+
+    pub fn plan(&self) -> &HttpPlan {
+        &self.inner.plan
+    }
+
+    /// Scrubs provider text with the plan's secrets and the patterns.
+    pub fn scrub(&self, text: &str) -> String {
+        self.inner.plan.scrubber().scrub(text)
+    }
+
+    /// Sends a request. The destination guards and the test egress guard run
+    /// first, so a refusal sends nothing. An error status reads at most
+    /// 64 KiB of the body.
+    pub async fn send(&self, request: HttpRequest) -> Result<Sent, ModelError> {
+        let plan = &self.inner.plan;
+        plan.check_guards()?;
+        let url = plan.url(request.path, request.query.as_deref())?;
+        egress::check_url(&url)
+            .map_err(|denied| ModelError::new(ErrorKind::Transport, denied.to_string()))?;
+        let mut headers = HeaderMap::new();
+        for (name, value) in request.headers {
+            headers.insert(name, value);
+        }
+        for header in &plan.headers {
+            let value = if header.prefix.is_empty() {
+                HeaderValue::from_str(reveal(&header.value))
+            } else {
+                let joined =
+                    Secret::from_string(format!("{}{}", header.prefix, reveal(&header.value)));
+                HeaderValue::from_str(reveal(&joined))
+            };
+            let Ok(mut value) = value else {
+                return Err(ModelError::new(
+                    ErrorKind::InvalidRequest,
+                    format!(
+                        "the {} header from {} is not a valid HTTP header value",
+                        header.name, header.source
+                    ),
+                ));
+            };
+            value.set_sensitive(true);
+            if header.credential {
+                headers.append(header.name.clone(), value);
+            } else {
+                headers.insert(header.name.clone(), value);
+            }
+        }
+        let mut builder = self
+            .inner
+            .client
+            .request(request.method, url)
+            .headers(headers);
+        if let Some(body) = request.body {
+            builder = builder.body(body);
+        }
+        let wait = request.timeout.unwrap_or(plan.idle_timeout);
+        let host = plan.base.host.clone();
+        let response = tokio::time::timeout(wait, builder.send())
+            .await
+            .map_err(|_| {
+                ModelError::transient(
+                    ErrorKind::Transport,
+                    format!("{host} didn't answer within the timeout"),
+                    TransientCause::Timeout,
+                )
+            })?
+            .map_err(|error| {
+                let cause = if error.is_timeout() {
+                    TransientCause::Timeout
+                } else {
+                    TransientCause::Connect
+                };
+                let detail = if error.is_connect() {
+                    "couldn't connect to"
+                } else {
+                    "failed to reach"
+                };
+                ModelError::transient(ErrorKind::Transport, format!("Quip {detail} {host}"), cause)
+            })?;
+        let status = response.status();
+        let signals = ResponseSignals::read(response.headers(), plan.base.is_first_party());
+        if status.is_success() {
+            let content_type = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .map(|value| {
+                    value
+                        .split(';')
+                        .next()
+                        .unwrap_or_default()
+                        .trim()
+                        .to_ascii_lowercase()
+                });
+            return Ok(Sent::Success(HttpResponse {
+                status,
+                signals,
+                content_type,
+                body: HttpBody {
+                    response,
+                    idle_timeout: plan.idle_timeout,
+                    read: 0,
+                },
+            }));
+        }
+        let mut body = HttpBody {
+            response,
+            idle_timeout: plan.idle_timeout.min(wait.max(Duration::from_secs(1))),
+            read: 0,
+        };
+        let mut bytes = Vec::new();
+        // An error server may drip bytes: the read stops at the size limit,
+        // at the first failed or idle read, or after the request's wait.
+        let _ = tokio::time::timeout(wait, async {
+            while let Ok(Some(chunk)) = body.chunk().await {
+                let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(bytes.len());
+                bytes.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+                if chunk.len() >= remaining {
+                    break;
+                }
+            }
+        })
+        .await;
+        Ok(Sent::Failure(ErrorResponse {
+            status: status.as_u16(),
+            signals,
+            body: bytes,
+        }))
+    }
+}
+
+/// Cuts scrubbed provider text to `limit` characters, marking the cut.
+pub fn bound_chars(text: &str, limit: usize) -> String {
+    let text = text.trim();
+    match text.char_indices().nth(limit) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
+    }
+}
+
+/// A provider code fit for display: printable ASCII without spaces, at most
+/// 64 characters.
+pub fn provider_code(code: &str) -> Option<String> {
+    let code = code.trim();
+    (!code.is_empty()
+        && code.len() <= MAX_PROVIDER_CODE_CHARS
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\\')))
+    .then(|| code.to_owned())
+}
+
+/// Whether a proxy applies to `https`, `http` or both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProxyScope {
+    Https,
+    Http,
+    All,
+}
+
+/// The proxy variables in force, most specific first: lower case wins.
+fn proxy_variables(transport: &TransportEnv) -> Vec<(ProxyScope, &'static str, &Secret)> {
+    let set = |name: &'static str| {
+        transport
+            .get(name)
+            .filter(|value| !value.is_empty())
+            .map(|value| (name, value))
+    };
+    let pick = |lower: &'static str, upper: &'static str| set(lower).or_else(|| set(upper));
+    [
+        (ProxyScope::Https, "https_proxy", "HTTPS_PROXY"),
+        (ProxyScope::Http, "http_proxy", "HTTP_PROXY"),
+        (ProxyScope::All, "all_proxy", "ALL_PROXY"),
+    ]
+    .into_iter()
+    .filter_map(|(scope, lower, upper)| {
+        pick(lower, upper).map(|(name, value)| (scope, name, value))
+    })
+    .collect()
+}
+
+fn proxies(transport: &TransportEnv) -> Result<Vec<Proxy>, ModelError> {
+    let no_proxy = ["no_proxy", "NO_PROXY"]
+        .into_iter()
+        .find_map(|name| transport.get(name).filter(|value| !value.is_empty()))
+        .and_then(|value| NoProxy::from_string(reveal(value)));
+    proxy_variables(transport)
+        .into_iter()
+        .map(|(scope, name, value)| {
+            let url = reveal(value);
+            let proxy = match scope {
+                ProxyScope::Https => Proxy::https(url),
+                ProxyScope::Http => Proxy::http(url),
+                ProxyScope::All => Proxy::all(url),
+            };
+            proxy
+                .map(|proxy| proxy.no_proxy(no_proxy.clone()))
+                .map_err(|_| {
+                    ModelError::new(
+                        ErrorKind::InvalidRequest,
+                        format!("{name} is not a usable proxy URL"),
+                    )
+                })
+        })
+        .collect()
+}
+
+/// Reads a PEM file named by a transport variable, at most 4 MiB.
+fn read_pem(name: &str, source: EnvSource, path: &str) -> Result<Vec<u8>, ModelError> {
+    let failure = || {
+        ModelError::new(
+            ErrorKind::InvalidRequest,
+            format!(
+                "Quip couldn't read the file {name} names (from {})",
+                source.label()
+            ),
+        )
+    };
+    let path = Path::new(path);
+    let metadata = std::fs::metadata(path).map_err(|_| failure())?;
+    if !metadata.is_file() || metadata.len() > MAX_PEM_BYTES {
+        return Err(failure());
+    }
+    std::fs::read(path).map_err(|_| failure())
+}
+
+fn source_of(transport: &TransportEnv, name: &str) -> EnvSource {
+    transport
+        .values
+        .iter()
+        .find(|(variable, _, _)| *variable == name)
+        .map_or(EnvSource::Shell, |(_, _, source)| *source)
+}
+
+fn extra_roots(transport: &TransportEnv) -> Result<Vec<Certificate>, ModelError> {
+    let mut roots = Vec::new();
+    for name in ["SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"] {
+        let Some(path) = transport.get(name).filter(|value| !value.is_empty()) else {
+            continue;
+        };
+        let source = source_of(transport, name);
+        let bytes = read_pem(name, source, reveal(path))?;
+        let certificates = Certificate::from_pem_bundle(&bytes)
+            .ok()
+            .filter(|certificates| !certificates.is_empty())
+            .ok_or_else(|| {
+                ModelError::new(
+                    ErrorKind::InvalidRequest,
+                    format!(
+                        "the file {name} names (from {}) holds no PEM certificate",
+                        source.label()
+                    ),
+                )
+            })?;
+        roots.extend(certificates);
+    }
+    if let Some(dir) = transport
+        .get("SSL_CERT_DIR")
+        .filter(|value| !value.is_empty())
+    {
+        // OpenSSL's hashed directory: every readable PEM file counts, and
+        // others are skipped, as OpenSSL skips them.
+        if let Ok(entries) = std::fs::read_dir(reveal(dir)) {
+            for entry in entries.flatten().take(MAX_CERT_DIR_FILES) {
+                let path = entry.path();
+                let small = entry
+                    .metadata()
+                    .is_ok_and(|metadata| metadata.is_file() && metadata.len() <= MAX_PEM_BYTES);
+                if !small {
+                    continue;
+                }
+                if let Ok(bytes) = std::fs::read(&path)
+                    && let Ok(certificates) = Certificate::from_pem_bundle(&bytes)
+                {
+                    roots.extend(certificates);
+                }
+            }
+        }
+    }
+    Ok(roots)
+}
+
+fn client_identity(transport: &TransportEnv) -> Result<Option<Identity>, ModelError> {
+    let certificate = transport
+        .get("CLAUDE_CODE_CLIENT_CERT")
+        .filter(|value| !value.is_empty());
+    let key = transport
+        .get("CLAUDE_CODE_CLIENT_KEY")
+        .filter(|value| !value.is_empty());
+    let (certificate, key) = match (certificate, key) {
+        (None, None) => return Ok(None),
+        (Some(certificate), Some(key)) => (certificate, key),
+        _ => {
+            return Err(ModelError::new(
+                ErrorKind::InvalidRequest,
+                "CLAUDE_CODE_CLIENT_CERT and CLAUDE_CODE_CLIENT_KEY must be set together",
+            ));
+        }
+    };
+    if transport
+        .get("CLAUDE_CODE_CLIENT_KEY_PASSPHRASE")
+        .is_some_and(|value| !value.is_empty())
+    {
+        return Err(ModelError::new(
+            ErrorKind::Unsupported,
+            "Quip can't use a client key with a passphrase yet; decrypt the key file \
+             CLAUDE_CODE_CLIENT_KEY names",
+        ));
+    }
+    let mut pem = read_pem(
+        "CLAUDE_CODE_CLIENT_CERT",
+        source_of(transport, "CLAUDE_CODE_CLIENT_CERT"),
+        reveal(certificate),
+    )?;
+    pem.push(b'\n');
+    let mut key_pem = read_pem(
+        "CLAUDE_CODE_CLIENT_KEY",
+        source_of(transport, "CLAUDE_CODE_CLIENT_KEY"),
+        reveal(key),
+    )?;
+    pem.extend_from_slice(&key_pem);
+    // Both copies of the key are zeroed once rustls holds its own.
+    key_pem.fill(0);
+    let identity = Identity::from_pem(&pem);
+    pem.fill(0);
+    let identity = identity.map_err(|_| {
+        ModelError::new(
+            ErrorKind::InvalidRequest,
+            "CLAUDE_CODE_CLIENT_CERT and CLAUDE_CODE_CLIENT_KEY don't hold a PEM certificate \
+             and its unencrypted key",
+        )
+    })?;
+    Ok(Some(identity))
+}
+
+#[cfg(test)]
+mod tests;
