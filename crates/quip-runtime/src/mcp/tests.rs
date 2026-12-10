@@ -1164,10 +1164,12 @@ async fn a_connect_still_running_at_a_reload_closes_what_it_opens() {
 
 /// The notes server. Its first start waits for `go`, then answers if
 /// `answer` exists and exits otherwise. Later starts exit at once while
-/// `broken` exists. Each start appends its process ID to `starts`.
+/// `broken` exists. Each start appends its process ID to `starts` once it
+/// knows whether it is the first.
 const FIRST_WAITS: &str = r#"
+if mkdir first 2>/dev/null; then role=first; else role=later; fi
 printf '%s\n' "$$" >> starts
-if mkdir first 2>/dev/null; then
+if test "$role" = first; then
     while ! test -f go; do /bin/sleep 0.02; done
     test -f answer || exit 3
 elif test -f broken; then
