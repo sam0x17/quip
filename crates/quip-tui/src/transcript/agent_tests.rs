@@ -1115,6 +1115,12 @@ fn plan_rows_state_the_outcome_and_open_into_the_grant() {
             " ⏺ Plan not approved: keep planning",
         ),
         ("The user declined the plan.", false, " ⏺ Plan declined"),
+        // A text this build does not know is quoted, not read as an answer.
+        (
+            "Something the TUI does not know.\nSecond line.",
+            false,
+            " ⏺ Plan: Something the TUI does not know.",
+        ),
         (
             "Not shown: no client was attached to approve it.",
             true,

@@ -920,7 +920,9 @@ Paused Tester`, and `⏺ Reopened Tester: <objective>` or `⏺ Resumed Tester`.
 switch, as `Checked agents` and `Read Tester's result`. A plan from
 `propose_plan` is one row that names its outcome: `⏺ Plan approved 14:03: 3
 steps · 2 sub-agents on other models (plan 7f3a91c2)`, `⏺ Plan not approved:
-keep planning`, `⏺ Plan declined`, or `⏺ Plan not shown: <reason>`. A refused
+keep planning`, `⏺ Plan declined`, or `⏺ Plan not shown: <reason>`; a result
+it does not recognise is quoted, `⏺ Plan: <its first line>`, rather than read
+as an answer. A refused
 or failed agent call stays Pi's error box. A row too wide for the terminal
 cuts the objective or message with `…`, then drops the model, then `/agents to
 manage`. Ctrl-O or a click opens an agent row into Pi's box, which says in

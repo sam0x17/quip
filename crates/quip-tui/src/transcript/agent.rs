@@ -986,7 +986,14 @@ fn single(rows: &mut Rows, width: u16, call: &CallView<'_>) {
                     lead.push(styles.text("Plan not shown"));
                     tail = said(&mut lead, &text);
                 }
-                Some(PlanOutcome::Declined) | None => lead.push(styles.text("Plan declined")),
+                Some(PlanOutcome::Declined) => lead.push(styles.text("Plan declined")),
+                // A result this build does not know states no outcome of
+                // its own, so the row quotes it.
+                Some(PlanOutcome::Other(text)) => {
+                    lead.push(styles.text("Plan"));
+                    tail = said(&mut lead, &text);
+                }
+                None => lead.push(styles.text("Proposed a plan")),
             }
         }
         _ => lead.push(styles.text(format!("Called {}", call.name))),
@@ -1009,6 +1016,8 @@ enum PlanOutcome {
     KeepPlanning,
     Declined,
     NotShown(String),
+    /// A text this build does not recognise.
+    Other(String),
 }
 
 fn plan_outcome(result: &Entry) -> PlanOutcome {
@@ -1037,7 +1046,10 @@ fn plan_outcome(result: &Entry) -> PlanOutcome {
     if text.starts_with("The user did not approve") || text.contains("eep planning") {
         return PlanOutcome::KeepPlanning;
     }
-    PlanOutcome::Declined
+    if text.starts_with("The user declined") || text.starts_with("Declined") {
+        return PlanOutcome::Declined;
+    }
+    PlanOutcome::Other(text.to_owned())
 }
 
 /// The sub-agents a plan starts on models other than its caller's: the
