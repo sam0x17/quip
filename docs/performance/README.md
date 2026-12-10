@@ -239,13 +239,19 @@ default cache. Case IDs are the same at both scales.
 | `projection` | `load_context/{medium,long-active}` through the daemon's journal worker (`quip_runtime::bench::journal`); `load_context_repeat/10_steps`; `project_native/long-active` from memory; `context_costs/images_12` with cold image sizes; `request_body/long-active` (`quip_models::bench`); `read_branch_walk/long`, every page to the root | `medium`, `long-active`, `long` |
 | `stream` | `sse_decode/{text,reasoning,tool_args_1mib}/{1,64,1024,16384}` (64 KiB of text or reasoning, one delta per token; 1 MiB of tool arguments in 64-byte fragments; fed in chunks of that many bytes); `assemble/tool_fragments`; `provider_e2e` (8 KiB of text from the fake backend at its maximum rate, through `OpenAiProvider::stream`) | none |
 | `mail` | `store_send/1kib` (`Command::SendMail`); `store_read_consume` (1,000 messages, pages of 100); `daemon_send_rtt` (`SendMail` over the socket) | `long` |
-| `ipc` | `rtt/{display_profile,get_session}/{1,4,16}` clients at once; `read_branch_page_2mib` (the newest page of 100 nodes); `poll_load/{1,4,16}_tuis` (each TUI's idle poll: the chat, its active run, its queued input); `attach_sequence` (connect, bind, read the chat and fill a 200-node, 2 MiB window); `transfer_chunk_1mib` (`SessionTransfer` reads of a staged export) | `long` |
+| `ipc` | `rtt/{display_profile,get_session}/{1,4,16}` clients at once; `read_branch_page_2mib` (the newest page of 100 nodes); `poll_load/{1,4,16}_tuis` (one 250 ms tick of each idle TUI, as `quip-tui`'s `Worker::refresh` sends it: the chat, its branch, its active run and its mail summary); `poll_load/{1,4,16}_tuis_working` (the same tick while a turn runs, which adds the queued input and the turn preview); `attach_sequence` (`Worker::attach` on a new connection: bind, the branch, one 100-node page, the active run, chat models, resources and queued input, with the extension commands listed on a second connection); `transfer_chunk_1mib` (`SessionTransfer` reads of a staged export) | `long` |
 | `store` | `session_card/{small,long}`; `session_stats/long`; `read_session_tree/long_deep_page` (the last page); `append_node` (one user message committed) | `small`, `long` |
 
 The `ipc` and `mail` daemons are `quip_runtime::serve` in the benchmark
 process, on a copy of the fixture's state in a short `/tmp` root, with no model
 endpoint. Each run opens its own connections, since the daemon closes one
-that is idle for a minute and serves at most 64. Not yet measured:
+that is idle for a minute and serves at most 64. With no model endpoint the
+daemon refuses `GetChatModels`, lists no extension commands without asking an
+executor and holds no turn preview, so those round trips cost less than on a
+daemon that runs turns, and the working poll's run and preview come back
+empty. Neither poll includes the goal, agent and chat model cards that a TUI
+refreshes every 2 s, and a test checks each case's requests against the
+TUI's. Not yet measured:
 `poll_load`'s daemon CPU and `GetSession` p95, which need the out-of-process
 daemon of the `tui` group; `poll_load` while a turn streams;
 `preview_append_tail`, whose code is private to the executor;

@@ -5,14 +5,21 @@
 //! Its CPU time is therefore not separable here: `poll_load` reports the
 //! clients' rounds, and daemon CPU waits for the out-of-process daemon of
 //! the `tui` group.
+//!
+//! `poll_load` and `attach_sequence` send the requests `quip-tui`'s network
+//! worker sends (`Worker::refresh` and `Worker::attach`), in its order. With
+//! no inference endpoint this daemon refuses `GetChatModels`, answers
+//! `ListExtensionCommands` with an empty list without an executor, and has
+//! no turn preview, so those round trips cost less than on a daemon with an
+//! executor.
 
 use super::{Case, Context, Throughput, current_thread};
 use crate::{Error, fixtures::Fixture, synth::Profile};
 use quip_runtime::{Client, RuntimeError, RuntimePaths};
 use quip_test_support::dirs::RuntimeDirs;
 use quip_types::{
-    BranchId, ClientAction, ConversationNode, SESSION_TRANSFER_CHUNK_BYTES, ServerResult,
-    SessionExportFormat, SessionId, SessionTransferAction, SessionTransferResult,
+    BranchId, ClientAction, ConversationNode, ErrorCode, RunId, SESSION_TRANSFER_CHUNK_BYTES,
+    ServerResult, SessionExportFormat, SessionId, SessionTransferAction, SessionTransferResult,
 };
 use std::{
     fs,
@@ -27,9 +34,6 @@ use tokio::{runtime::Runtime, sync::oneshot, task::JoinSet};
 
 /// Clients that run at once.
 const CONCURRENCY: [usize; 3] = [1, 4, 16];
-/// How many nodes and bytes of history a TUI keeps in its window.
-const WINDOW_NODES: usize = 200;
-const WINDOW_BYTES: usize = 2 * 1024 * 1024;
 /// The page size the TUI reads history in.
 const PAGE: u32 = 100;
 
@@ -201,32 +205,30 @@ pub(super) fn cases(context: &Context) -> Result<Vec<Case>, Error> {
         },
     ));
 
-    // Idle TUIs refreshing their chat at once: each round is one poll of
-    // every TUI.
-    for tuis in CONCURRENCY {
-        let (runtime, daemon) = (runtime.clone(), daemon.clone());
-        cases.push(Case::new(
-            format!("poll_load/{tuis}_tuis"),
-            Some(Throughput::Elements(tuis as u64)),
-            move |iterations| {
-                let mut clients = daemon.clients(&runtime, tuis);
-                polls(&runtime, &mut clients, iterations, session, branch)
-            },
-        ));
+    // TUIs refreshing their chat at once: each round is one 250 ms tick of
+    // every TUI, idle or while a turn or queued input is open.
+    for (suffix, poll) in [("", Poll::Idle), ("_working", Poll::Working)] {
+        for tuis in CONCURRENCY {
+            let (runtime, daemon) = (runtime.clone(), daemon.clone());
+            cases.push(Case::new(
+                format!("poll_load/{tuis}_tuis{suffix}"),
+                Some(Throughput::Elements(tuis as u64)),
+                move |iterations| {
+                    let mut clients = daemon.clients(&runtime, tuis);
+                    polls(&runtime, &mut clients, iterations, poll, session, branch)
+                },
+            ));
+        }
     }
 
-    // A TUI attaching on a new connection: bind, read the chat and fill its
-    // window with history.
+    // A TUI attaching to the chat on a new connection.
     let (attach_runtime, attach_daemon) = (runtime.clone(), daemon.clone());
     cases.push(Case::new(
         "attach_sequence",
         Some(Throughput::Elements(1)),
         move |iterations| {
             super::timed_async(&attach_runtime, iterations, async || {
-                let mut client = Client::connect(&attach_daemon.paths)
-                    .await
-                    .expect("connect");
-                attach(&mut client, session, branch).await;
+                attach(&attach_daemon.paths, session).await;
             })
         },
     ));
@@ -299,36 +301,62 @@ async fn read_page(
     }
 }
 
-/// What a TUI asks while it attaches to a chat.
-pub(super) async fn attach(client: &mut Client, session_id: SessionId, branch_id: BranchId) {
-    black_box(ask(client, ClientAction::BindSession { session_id }).await);
-    black_box(ask(client, ClientAction::GetSession { session_id }).await);
-    black_box(ask(client, ClientAction::GetBranch { branch_id }).await);
-    let (mut nodes, mut bytes, mut before) = (0, 0, None);
-    while nodes < WINDOW_NODES && bytes < WINDOW_BYTES {
-        let page = read_page(client, branch_id, before).await;
-        let Some(last) = page.last() else {
-            break;
+/// What `quip-tui`'s `Worker::attach` asks, in its order, on a new
+/// connection: the bound chat's branch and newest page of history, its
+/// active run, chat models and resources, then its queued input while the
+/// extension commands are listed on a second connection, and a child chat's
+/// own agent.
+pub(super) async fn attach(paths: &RuntimePaths, session_id: SessionId) {
+    let mut client = Client::connect(paths).await.expect("connect");
+    let session = match ask(&mut client, ClientAction::BindSession { session_id }).await {
+        ServerResult::BoundSession { session, .. } => session,
+        other => panic!("BindSession answered {other:?}"),
+    };
+    let branch_id = session.active_branch;
+    black_box(ask(&mut client, ClientAction::GetBranch { branch_id }).await);
+    black_box(read_page(&mut client, branch_id, None).await);
+    black_box(ask(&mut client, ClientAction::GetActiveRun { session_id }).await);
+    chat_models(&mut client, session_id).await;
+    let resources = ClientAction::GetSessionResources { session_id };
+    black_box(ask(&mut client, resources).await);
+    // The worker spawns the listing on a connection of its own and goes on.
+    let listing = async {
+        let mut client = Client::connect(paths).await.expect("connect");
+        let action = ClientAction::ListExtensionCommands {
+            session_id,
+            reload: false,
         };
-        before = Some(last.id);
-        nodes += page.len();
-        bytes += page
-            .iter()
-            .map(|node| serde_json::to_vec(node).map_or(0, |bytes| bytes.len()))
-            .sum::<usize>();
-        black_box(page);
+        black_box(ask(&mut client, action).await);
+    };
+    let rest = async {
+        let queued = ClientAction::GetQueuedInputs {
+            session_id,
+            branch_id,
+        };
+        black_box(ask(&mut client, queued).await);
+        if session.parent_id.is_some() {
+            let agent_id = session.id;
+            black_box(ask(&mut client, ClientAction::GetAgent { agent_id }).await);
+        }
+    };
+    tokio::join!(listing, rest);
+}
+
+/// `GetChatModels`, which a daemon with no inference endpoint, as here,
+/// refuses after the same round trip.
+async fn chat_models(client: &mut Client, session_id: SessionId) {
+    match client
+        .request(ClientAction::GetChatModels { session_id })
+        .await
+    {
+        Ok(ServerResult::ChatModels(state)) => {
+            black_box(state);
+        }
+        Err(RuntimeError::Remote(error)) if error.code == ErrorCode::InvalidRequest => {
+            black_box(error);
+        }
+        other => panic!("GetChatModels answered {other:?}"),
     }
-    black_box(ask(client, ClientAction::GetActiveRun { session_id }).await);
-    black_box(
-        ask(
-            client,
-            ClientAction::GetQueuedInputs {
-                session_id,
-                branch_id,
-            },
-        )
-        .await,
-    );
 }
 
 /// `iterations` requests shared among `clients`, which run at once.
@@ -360,33 +388,53 @@ fn shared(
     })
 }
 
-/// `iterations` idle refresh rounds by every client at once: the chat, its
-/// active run and its queued input, as an idle TUI polls them.
+/// Which of `Worker::refresh`'s rounds a TUI makes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Poll {
+    /// No turn and no queued input: the chat, its branch, its active run and
+    /// its mail.
+    Idle,
+    /// With a turn running, also the queued input and the turn's preview.
+    /// No turn runs here, so the run and the preview come back empty.
+    Working,
+}
+
+/// `iterations` refresh rounds by every client at once, each the requests
+/// one tick of `Worker::refresh` sends, in its order. The goal, agent and
+/// chat model cards, refreshed every eighth tick, are left out.
 fn polls(
     runtime: &Runtime,
     clients: &mut Vec<Client>,
     iterations: u64,
+    poll: Poll,
     session_id: SessionId,
     branch_id: BranchId,
 ) -> Duration {
+    // A run the daemon has no preview of.
+    let run_id = RunId::new();
     runtime.block_on(async {
         let start = Instant::now();
         let mut tasks = JoinSet::new();
         for mut client in clients.drain(..) {
             tasks.spawn(async move {
                 for _ in 0..iterations {
-                    black_box(ask(&mut client, ClientAction::GetSession { session_id }).await);
-                    black_box(ask(&mut client, ClientAction::GetActiveRun { session_id }).await);
-                    black_box(
-                        ask(
-                            &mut client,
-                            ClientAction::GetQueuedInputs {
-                                session_id,
-                                branch_id,
-                            },
-                        )
-                        .await,
-                    );
+                    let client = &mut client;
+                    black_box(ask(client, ClientAction::GetSession { session_id }).await);
+                    black_box(ask(client, ClientAction::GetBranch { branch_id }).await);
+                    black_box(ask(client, ClientAction::GetActiveRun { session_id }).await);
+                    if poll == Poll::Working {
+                        let queued = ClientAction::GetQueuedInputs {
+                            session_id,
+                            branch_id,
+                        };
+                        black_box(ask(client, queued).await);
+                        let preview = ClientAction::GetTurnPreview {
+                            run_id,
+                            after: None,
+                        };
+                        black_box(ask(client, preview).await);
+                    }
+                    black_box(ask(client, ClientAction::GetMailboxSummary { session_id }).await);
                 }
                 client
             });
@@ -397,3 +445,6 @@ fn polls(
         start.elapsed()
     })
 }
+
+#[cfg(test)]
+mod tests;
