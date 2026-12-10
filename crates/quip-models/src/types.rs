@@ -296,6 +296,12 @@ pub struct AssistantResponse {
     /// Completions, whose message is its thinking, its text and then its tool
     /// calls.
     pub parts: Vec<AssistantPart>,
+    /// Set when the provider declined to continue and ended the turn
+    /// normally (Anthropic's `stop_reason: refusal`, finish
+    /// `ContentFilter`): the notice to show, such as "Claude declined to
+    /// continue (cyber)". A terminal turn, not an error (EP §9.1). Chat
+    /// Completions never sets it.
+    pub refusal: Option<String>,
 }
 
 /// Accuracy of the configured matching tokenizer endpoint's prompt contract.

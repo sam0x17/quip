@@ -312,6 +312,7 @@ impl Assembler {
             usage: self.partial.usage.clone(),
             finish_reason: reason,
             parts: Vec::new(),
+            refusal: None,
         })
     }
 }

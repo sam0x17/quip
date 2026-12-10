@@ -61,6 +61,7 @@ fn response() -> AssistantResponse {
         },
         finish_reason: FinishReason::ToolCalls,
         parts: Vec::new(),
+        refusal: None,
     }
 }
 
@@ -543,6 +544,7 @@ fn sealed_response() -> AssistantResponse {
             AssistantPart::Text("parse.".into()),
             AssistantPart::ToolCall(read_call("toolu_1")),
         ],
+        refusal: None,
     }
 }
 
