@@ -84,9 +84,51 @@ fn requirements_pin_the_provider_over_every_layer() {
         override_provider(&config, "mine"),
         Err(ProviderOverrideError::Pinned {
             id: "mine".into(),
-            pinned: "pinned".into()
+            pinned: "pinned".into(),
+            by: ProviderSource::Requirements,
         })
     );
+}
+
+#[test]
+fn managed_config_pins_the_provider_against_an_override() {
+    let tree = Tree::new();
+    tree.file(
+        "/etc/codex/managed_config.toml",
+        "model_provider = \"corp\"\n[model_providers.corp]\n",
+    )
+    .file(USER, "model_provider = \"gw\"\n[model_providers.gw]\n");
+    let (_, config) = view_in(&tree, "/work");
+    let provider = effective_provider(&config);
+    assert_eq!(
+        (provider.id.as_str(), provider.source, provider.configured),
+        ("corp", ProviderSource::ManagedConfig, true)
+    );
+    let refused = override_provider(&config, "gw").unwrap_err();
+    assert_eq!(
+        refused,
+        ProviderOverrideError::Pinned {
+            id: "gw".into(),
+            pinned: "corp".into(),
+            by: ProviderSource::ManagedConfig,
+        }
+    );
+    assert_eq!(
+        refused.to_string(),
+        "Codex managed configuration forces provider \"corp\", so \"gw\" cannot be used."
+    );
+    // Naming the forced provider is allowed.
+    assert_eq!(
+        override_provider(&config, "corp").unwrap().source,
+        ProviderSource::Override
+    );
+
+    // A managed layer without model_provider pins nothing.
+    let tree = Tree::new();
+    tree.file("/etc/codex/managed_config.toml", "model = \"m\"\n")
+        .file(USER, "model_provider = \"gw\"\n[model_providers.gw]\n");
+    let (_, config) = view_in(&tree, "/work");
+    assert_eq!(override_provider(&config, "openai").unwrap().id, "openai");
 }
 
 #[test]

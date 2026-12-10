@@ -3,7 +3,8 @@
 //! Layers, lowest precedence first: `/etc/codex/config.toml`,
 //! `$CODEX_HOME/config.toml`, the trusted `.codex/config.toml` project layers
 //! from the project root down to the cwd, and `/etc/codex/managed_config.toml`.
-//! `/etc/codex/requirements.toml` can pin the provider. Only the keys in
+//! `/etc/codex/requirements.toml` can pin the provider, and so can the managed
+//! layer, which nothing overrides. Only the keys in
 //! [`LayerValues`] are read; provider tables contribute their ids and never
 //! their contents, which hold base URLs, headers and tokens.
 

@@ -28,6 +28,8 @@ pub const DEFAULT_PROVIDER: &str = "openai";
 pub enum ProviderSource {
     /// Pinned by `requirements.toml`.
     Requirements,
+    /// `managed_config.toml`, which overrides every other layer and Codex's
+    /// command-line overrides, so it pins the provider too.
     ManagedConfig,
     UserConfig,
     SystemConfig,
@@ -89,8 +91,13 @@ pub fn is_configured(view: &CodexConfigView, id: &str) -> bool {
 pub enum ProviderOverrideError {
     /// No readable configuration defines the id.
     NotConfigured { id: String },
-    /// `requirements.toml` pins another provider.
-    Pinned { id: String, pinned: String },
+    /// `requirements.toml` or `managed_config.toml` pins another provider.
+    Pinned {
+        id: String,
+        pinned: String,
+        /// [`ProviderSource::Requirements`] or [`ProviderSource::ManagedConfig`].
+        by: ProviderSource,
+    },
 }
 
 impl fmt::Display for ProviderOverrideError {
@@ -101,9 +108,13 @@ impl fmt::Display for ProviderOverrideError {
                 "Codex has no configuration for provider \"{}\"; Codex would refuse to resume a thread stamped with it.",
                 printable(id)
             ),
-            Self::Pinned { id, pinned } => write!(
+            Self::Pinned { id, pinned, by } => write!(
                 f,
-                "Codex requirements pin provider \"{}\", so \"{}\" cannot be used.",
+                "{} provider \"{}\", so \"{}\" cannot be used.",
+                match by {
+                    ProviderSource::ManagedConfig => "Codex managed configuration forces",
+                    _ => "Codex requirements pin",
+                },
                 printable(pinned),
                 printable(id)
             ),
@@ -114,17 +125,22 @@ impl fmt::Display for ProviderOverrideError {
 impl std::error::Error for ProviderOverrideError {}
 
 /// Validates an explicit provider: it must be configured and must not
-/// contradict a requirements pin.
+/// contradict a provider that requirements or managed configuration force,
+/// because Codex would run with the forced one and hide the thread.
 pub fn override_provider(
     view: &CodexConfigView,
     id: &str,
 ) -> Result<ProviderChoice, ProviderOverrideError> {
-    if let Some(pin) = &view.pin
-        && pin.id != id
+    let effective = effective_provider(view);
+    if matches!(
+        effective.source,
+        ProviderSource::Requirements | ProviderSource::ManagedConfig
+    ) && effective.id != id
     {
         return Err(ProviderOverrideError::Pinned {
             id: id.to_owned(),
-            pinned: pin.id.clone(),
+            pinned: effective.id,
+            by: effective.source,
         });
     }
     if !is_configured(view, id) {
