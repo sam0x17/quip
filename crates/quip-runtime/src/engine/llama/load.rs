@@ -12,11 +12,18 @@
 //! has the free memory the load needs: the worker VRAM of the last full load
 //! of this preset and context plus a reserve, or without one the weights,
 //! the projector and a fixed overhead. Until then the dispatch waits, polling
-//! the GPU, with a message in the engine status. A load that spills or cannot
-//! be verified is unloaded and waits the same way, and so does a failed load
-//! that is known to fit or failed beside another compute process. While
-//! waiting, Quip loads again at most once per retry interval, because each
-//! attempt may read the weights from disk. A model that was already loaded
+//! the GPU, with a message in the engine status.
+//!
+//! A load that spills, or that fails, is unloaded and waits the same way when
+//! the same load fit before or another compute process was on the GPU around
+//! it; otherwise the load does not fit this GPU and the run is blocked. A load
+//! whose placement cannot be verified also blocks the run, since no GPU
+//! change helps. A waiting dispatch loads again only after free GPU memory
+//! rose above the lowest level seen around the failure or the compute
+//! processes changed, and at most once per retry interval, because each
+//! attempt may read the weights from disk. The last failure outlives the
+//! dispatch, so a cancelled and resent turn or the next queued run follows
+//! the same limit; a full load clears it. A model that was already loaded
 //! when another compute job appeared stays loaded while the dispatch waits,
 //! but the wait counts as idle time, so the idle release frees its VRAM after
 //! the usual period.
@@ -129,23 +136,39 @@ impl Drop for Waiting<'_> {
     }
 }
 
-/// A load attempt that ended without a full load while the dispatch waits.
+/// A load attempt that ended without a full load, and waits for the GPU.
 struct Failure {
     /// When the load was requested, on the wait clock.
     at: Instant,
-    /// Free GPU memory and the foreign compute processes after it failed.
+    /// The lowest free GPU memory seen when the load was admitted and after
+    /// it failed.
     free_mib: u64,
+    /// The foreign compute processes after it failed.
     compute: BTreeSet<u32>,
-    /// A placement failure is retried without either changing.
-    placement: bool,
     message: String,
 }
 
 impl Failure {
     fn may_retry(&self, now: Instant, gpu: &GpuState, interval: Duration) -> bool {
-        now >= self.at + interval
-            && (self.placement || gpu.free_mib > self.free_mib || compute(gpu) != self.compute)
+        now >= self.at + interval && (gpu.free_mib > self.free_mib || compute(gpu) != self.compute)
     }
+}
+
+/// What the loader keeps between dispatches. Holding its lock also
+/// serializes dispatch checks.
+#[derive(Default)]
+struct LoadState {
+    /// The worker last classified as fully offloaded.
+    worker: Option<Worker>,
+    /// The last load attempt that failed, until a load is full.
+    failure: Option<Failure>,
+}
+
+/// How the GPU answered one admission check.
+enum Admit {
+    /// Go ahead; with GPU offload, the reading that admitted the dispatch.
+    Go(Option<GpuState>),
+    Wait(String),
 }
 
 fn compute(gpu: &GpuState) -> BTreeSet<u32> {
@@ -217,9 +240,7 @@ pub(super) struct Loader {
     timing: LoadTiming,
     clock: Arc<dyn WaitClock>,
     waiting: WaitStatus,
-    /// The worker last classified as fully offloaded. Holding the lock also
-    /// serializes dispatch checks.
-    verified: Mutex<Option<Worker>>,
+    state: Mutex<LoadState>,
 }
 
 impl Loader {
@@ -238,7 +259,7 @@ impl Loader {
             timing,
             clock: Arc::new(TokioClock),
             waiting: WaitStatus::default(),
-            verified: Mutex::new(None),
+            state: Mutex::default(),
         }
     }
 
@@ -284,23 +305,25 @@ impl Loader {
     /// While the dispatch waits, `activity` lets the idle release unload the
     /// model between readings.
     pub async fn ensure_loaded(&self, activity: &Activity) -> Result<(), LoadError> {
-        let mut verified = self.verified.lock().await;
+        let mut state = self.state.lock().await;
         let _waiting = Waiting(&self.waiting);
-        let mut failure = None;
         let mut wait: Option<GpuWait<'_>> = None;
         loop {
             let reading = match &wait {
                 Some(wait) => Some(wait.reading().await),
                 None => None,
             };
-            let message = match self.pass(&mut verified, failure.as_ref()).await {
+            let message = match self.pass(&mut state).await {
                 Ok(Pass::Wait(message)) => message,
                 Ok(Pass::Failed(failed)) => {
                     let message = failed.message.clone();
-                    failure = Some(failed);
+                    state.failure = Some(failed);
                     message
                 }
                 done => {
+                    if matches!(done, Ok(Pass::Ready)) {
+                        state.failure = None;
+                    }
                     // The lease holds the model again before idle release
                     // can start another unload.
                     drop(wait.take());
@@ -318,22 +341,19 @@ impl Loader {
     }
 
     /// Admit, load and verify once.
-    async fn pass(
-        &self,
-        verified: &mut Option<Worker>,
-        failure: Option<&Failure>,
-    ) -> Result<Pass, LoadError> {
+    async fn pass(&self, state: &mut LoadState) -> Result<Pass, LoadError> {
         let started = Instant::now();
         let (mut progress, mut progressed) = (self.progress(), started);
         let mut requests = 0;
         let mut requested = None;
+        let mut admitted = None;
         let mut mark = None;
         let mut unreachable = 0;
         loop {
-            let state = match self.router.state().await {
-                Ok(state) => {
+            let model = match self.router.state().await {
+                Ok(model) => {
                     unreachable = 0;
-                    Some(state)
+                    Some(model)
                 }
                 Err(LlamaError::ListenerUnverified) => return Err(LoadError::ListenerUnavailable),
                 Err(LlamaError::Starting | LlamaError::Unreachable) => {
@@ -351,45 +371,43 @@ impl Loader {
                     });
                 }
             };
-            match state {
+            match model {
                 Some(ModelState::Loaded | ModelState::Sleeping) => {
-                    let at = requested.unwrap_or_else(|| self.clock.now());
-                    match self.check_placement(verified, mark).await {
+                    match self.check_placement(&mut state.worker, mark).await {
                         Ok(()) => {}
-                        Err(LoadError::Placement { message, .. }) => {
-                            return Ok(Pass::Failed(self.placement_failure(at, message).await));
+                        // A spill may be waited out; an unverifiable load
+                        // stays unverifiable however the GPU changes.
+                        Err(LoadError::Placement {
+                            verdict: verdict @ Verdict::Spilled(_),
+                            message,
+                        }) => {
+                            let at = requested.unwrap_or_else(|| self.clock.now());
+                            let after = self.gpu_state().await;
+                            return match self.failure(at, admitted.as_ref(), after, &message) {
+                                Some(failure) => Ok(Pass::Failed(failure)),
+                                None => Err(LoadError::Placement { verdict, message }),
+                            };
                         }
                         Err(error) => return Err(error),
                     }
                     // Even a loaded model never competes with another
                     // compute job.
                     return Ok(match self.admit(None, None).await? {
-                        Some(message) => Pass::Wait(message),
-                        None => Pass::Ready,
+                        Admit::Wait(message) => Pass::Wait(message),
+                        Admit::Go(_) => Pass::Ready,
                     });
                 }
                 Some(ModelState::Failed { exit_code }) if requested.is_some() => {
-                    let gpu = self.gpu_state().await;
+                    let after = self.gpu_state().await;
                     let error = LoadError::Failed {
                         model: self.model(),
                         exit_code,
-                        detail: format!("{}{}", gpu_facts(gpu.as_ref()), self.hint()),
+                        detail: format!("{}{}", gpu_facts(after.as_ref()), self.hint()),
                     };
-                    return match (requested, gpu) {
-                        (Some(at), Some(gpu)) if self.may_wait_after_failure(&gpu) => {
-                            Ok(Pass::Failed(Failure {
-                                at,
-                                free_mib: gpu.free_mib,
-                                compute: compute(&gpu),
-                                placement: false,
-                                message: format!(
-                                    "{error}. Waiting for more free GPU memory or a change in \
-                                     the GPU's compute processes; {}",
-                                    self.retry_note()
-                                ),
-                            }))
-                        }
-                        _ => Err(error),
+                    let at = requested.unwrap_or_else(|| self.clock.now());
+                    return match self.failure(at, admitted.as_ref(), after, &error.to_string()) {
+                        Some(failure) => Ok(Pass::Failed(failure)),
+                        None => Err(error),
                     };
                 }
                 Some(ModelState::Unloaded) if requested.is_some() => {
@@ -406,11 +424,12 @@ impl Loader {
                             status: 400,
                         });
                     }
-                    if let Some(message) = self.admit(self.need(), failure).await? {
-                        return Ok(Pass::Wait(message));
+                    match self.admit(self.need(), state.failure.as_ref()).await? {
+                        Admit::Wait(message) => return Ok(Pass::Wait(message)),
+                        Admit::Go(gpu) => admitted = gpu,
                     }
                     requests += 1;
-                    *verified = None;
+                    state.worker = None;
                     if let Some(placement) = self.placement() {
                         mark = Some(placement.mark().await);
                     }
@@ -465,15 +484,15 @@ impl Loader {
         })
     }
 
-    /// `None` admits the dispatch; a message makes it wait. Without GPU
-    /// offload everything is admitted.
+    /// Check the dispatch against the GPU. Without GPU offload everything is
+    /// admitted.
     async fn admit(
         &self,
         need: Option<LoadNeed>,
         failure: Option<&Failure>,
-    ) -> Result<Option<String>, LoadError> {
+    ) -> Result<Admit, LoadError> {
         if self.offload.is_none() {
-            return Ok(None);
+            return Ok(Admit::Go(None));
         }
         let gpu = self
             .gpu_state()
@@ -481,33 +500,46 @@ impl Loader {
             .ok_or_else(|| LoadError::Host("could not verify NVIDIA GPU admission".into()))?;
         match admission(&gpu, need) {
             Admission::Refuse(message) => Err(LoadError::Host(message)),
-            Admission::Wait(message) => Ok(Some(message)),
-            Admission::Admit => Ok(failure
-                .filter(|failure| {
+            Admission::Wait(message) => Ok(Admit::Wait(message)),
+            Admission::Admit => Ok(
+                match failure.filter(|failure| {
                     !failure.may_retry(self.clock.now(), &gpu, self.timing.retry_interval)
-                })
-                .map(|failure| failure.message.clone())),
+                }) {
+                    Some(failure) => Admit::Wait(failure.message.clone()),
+                    None => Admit::Go(Some(gpu)),
+                },
+            ),
         }
     }
 
-    /// A failed load waits when the same load fit before, or when another
-    /// compute job may have taken its memory. Otherwise the load does not
-    /// fit this GPU, and waiting would hide that.
-    fn may_wait_after_failure(&self, gpu: &GpuState) -> bool {
-        self.offload
-            .as_ref()
-            .is_some_and(|offload| offload.expected.last().is_some() || !gpu.foreign.is_empty())
-    }
-
-    async fn placement_failure(&self, at: Instant, message: String) -> Failure {
-        let gpu = self.gpu_state().await.unwrap_or_default();
-        Failure {
+    /// A load that failed or spilled waits when the same load fit before, or
+    /// when another compute process was on the GPU around it and may have
+    /// taken its memory. Otherwise the load does not fit this GPU and waiting
+    /// would hide that, so it returns nothing. `admitted` is the reading that
+    /// admitted the load and `after` one taken after it failed.
+    fn failure(
+        &self,
+        at: Instant,
+        admitted: Option<&GpuState>,
+        after: Option<GpuState>,
+        error: &str,
+    ) -> Option<Failure> {
+        let offload = self.offload.as_ref()?;
+        let readings: Vec<&GpuState> = admitted.into_iter().chain(after.as_ref()).collect();
+        let beside = readings.iter().any(|gpu| !gpu.foreign.is_empty());
+        if offload.expected.last().is_none() && !beside {
+            return None;
+        }
+        Some(Failure {
             at,
-            free_mib: gpu.free_mib,
-            compute: compute(&gpu),
-            placement: true,
-            message: format!("{message}. Waiting for GPU memory; {}", self.retry_note()),
-        }
+            free_mib: readings.iter().map(|gpu| gpu.free_mib).min()?,
+            compute: compute(after.as_ref().or(admitted)?),
+            message: format!(
+                "{error}. Waiting for more free GPU memory or a change in the GPU's compute \
+                 processes; {}",
+                self.retry_note()
+            ),
+        })
     }
 
     fn retry_note(&self) -> String {
