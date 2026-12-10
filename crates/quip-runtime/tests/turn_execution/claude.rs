@@ -736,7 +736,9 @@ async fn the_claude_concurrency_cap_holds_across_chats() {
             .unwrap();
         sessions.push(session);
     }
-    claude.push(anthropic::text("claude-opus-5-5", "First.").after(Duration::from_millis(1_500)));
+    // The first reply waits long enough that a loaded machine still starts
+    // the second turn and checks it while the first holds the permit.
+    claude.push(anthropic::text("claude-opus-5-5", "First.").after(Duration::from_secs(3)));
     claude.push(anthropic::text("claude-opus-5-5", "Second."));
     let first = turn(&mut client, &sessions[0], "first").await;
     bounded(async {
