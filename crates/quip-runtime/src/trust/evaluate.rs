@@ -2,8 +2,8 @@
 //! decisions, and applying a user's choice.
 //!
 //! Evaluation is a pure function of the scan, a store snapshot, the chat's
-//! grant and `default_project_trust`. It writes nothing. Only a choice
-//! writes, under the store lock.
+//! grant and `default_project_trust`. It writes nothing. Only a choice and a
+//! new chat's baseline write, under the store lock.
 
 use super::{
     ProjectScan, ResolvedEntry, ResourceKind, ScanError, ScanInput,
@@ -676,6 +676,86 @@ pub fn apply_choice(
             revision: change.revision(),
         })
     })
+}
+
+/// A new chat a baseline may be recorded for.
+#[derive(Clone, Copy, Debug)]
+pub struct BaselineChat<'a> {
+    pub session_id: SessionId,
+    pub root_id: SessionId,
+    /// A scan of the chat's working directory.
+    pub scan: &'a ProjectScan,
+    /// An ephemeral chat's grant, which lives in memory.
+    pub ephemeral_grant: Option<&'a Grant>,
+}
+
+/// What a baseline did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BaselineOutcome {
+    /// The folder's record now follows the trusted parent folder `parent`,
+    /// with the folder's current resources.
+    Written { parent: String },
+    /// Nothing applied, so nothing was written.
+    Skipped,
+}
+
+/// Records the resources of a new chat's folder as approved when an
+/// explicitly trusted parent folder governs it, so that resources an agent
+/// writes later stay pending. It writes only for a root chat with no runs,
+/// no grant for the folder and no applicable record of the folder's own,
+/// whose nearest explicit record above is trusted, and whose manifest is
+/// neither empty nor truncated. The conditions are checked again under the
+/// store lock, `has_runs` included. It never runs for a fork, clone,
+/// transfer, import, attach, reload or model request.
+pub fn baseline_new_chat(
+    store: &TrustStore,
+    chat: &BaselineChat<'_>,
+    has_runs: &dyn Fn() -> bool,
+    chats: &dyn Fn(SessionId) -> ChatPresence,
+) -> Result<BaselineOutcome, TrustError> {
+    let root = root_text(chat.scan);
+    let applies = |grant: &Grant| grant.root == root;
+    if chat.session_id != chat.root_id
+        || chat.ephemeral_grant.is_some_and(applies)
+        || chat.scan.truncated
+        || chat.scan.manifest().next().is_none()
+        || has_runs()
+    {
+        return Ok(BaselineOutcome::Skipped);
+    }
+    let eligible = |file: &StoreFile| -> Option<String> {
+        if file.sessions.get(&chat.session_id).is_some_and(applies) {
+            return None;
+        }
+        match saved_record(&root, file)? {
+            Saved::Ancestor(path, record) if record.trusted => Some(path.to_owned()),
+            _ => None,
+        }
+    };
+    if eligible(&store.snapshot().file).is_none() {
+        return Ok(BaselineOutcome::Skipped);
+    }
+    store.update(chats, |change| {
+        let Some(parent) = eligible(change.file()) else {
+            return Ok(BaselineOutcome::Skipped);
+        };
+        if has_runs() {
+            return Ok(BaselineOutcome::Skipped);
+        }
+        change.set_record(
+            &root,
+            true,
+            DecidedBy::Parent(parent.clone()),
+            Some(ApprovedManifest::of(chat.scan)),
+        );
+        Ok(BaselineOutcome::Written { parent })
+    })
+}
+
+/// The diagnostic a chat's view shows when its baseline failed. The
+/// resources stay pending.
+pub fn baseline_diagnostic(error: &TrustError) -> String {
+    format!("could not record the parent folder baseline: {error}")
 }
 
 #[cfg(test)]

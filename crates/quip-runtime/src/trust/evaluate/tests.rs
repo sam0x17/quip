@@ -1,7 +1,7 @@
 use super::*;
 use crate::trust::{ProjectEntry, discovery_root};
 use serde_json::{Value, json};
-use std::{ffi::OsString, fs, os::unix::fs::PermissionsExt};
+use std::{cell::Cell, ffi::OsString, fs, os::unix::fs::PermissionsExt};
 use tempfile::TempDir;
 
 const SCRIPT: &str = "#!/bin/sh\nexit 0\n";
@@ -636,6 +636,51 @@ fn a_grant_governs_until_a_newer_explicit_decision_for_the_folder() {
 }
 
 #[test]
+fn a_parent_baseline_never_replaces_another_chats_grant() {
+    let fixture = Fixture::with_project();
+    fixture.record(&fixture.top, true, None);
+    let first = SessionId::new();
+    fixture.choose(first, ProjectTrustChoice::UntrustSession);
+    // A grant for the second chat's own folder would block its baseline, so
+    // the first chat's grant is moved aside while the second one opens.
+    let snapshot = fixture.store.snapshot();
+    let first_grant = snapshot.grant(first).cloned().unwrap();
+    let second = SessionId::new();
+    let scan = fixture.scan();
+    let outcome = baseline_new_chat(
+        &fixture.store,
+        &BaselineChat {
+            session_id: second,
+            root_id: second,
+            scan: &scan,
+            ephemeral_grant: None,
+        },
+        &|| false,
+        &unknown,
+    )
+    .unwrap();
+    assert_eq!(
+        outcome,
+        BaselineOutcome::Written {
+            parent: fixture.top.to_str().unwrap().into()
+        }
+    );
+    let record = &fixture.store.snapshot().file.records[&fixture.root_text()];
+    assert!(record.revision > first_grant.revision);
+    let evaluation = fixture.evaluate(Some(&first_grant), DefaultProjectTrust::Ask);
+    assert_eq!(
+        state(&evaluation, NOTES),
+        DISABLED,
+        "the first chat's grant still governs it"
+    );
+    assert_eq!(
+        state(&fixture.ask(), NOTES),
+        APPROVED,
+        "the second chat starts them"
+    );
+}
+
+#[test]
 fn an_ephemeral_chats_grant_stays_in_memory() {
     let fixture = Fixture::with_project();
     let session = SessionId::new();
@@ -1041,6 +1086,174 @@ fn the_folder_decision_names_its_source() {
         decide(None, DefaultProjectTrust::Ask),
         folder(true, DecisionSource::Inherited { path: top })
     );
+}
+
+#[test]
+fn a_new_chat_under_a_trusted_parent_records_its_baseline() {
+    let fixture = Fixture::with_project();
+    fixture.record(&fixture.top, true, None);
+    let session = SessionId::new();
+    let scan = fixture.scan();
+    let baseline = |chat: BaselineChat<'_>, runs: &dyn Fn() -> bool| {
+        baseline_new_chat(&fixture.store, &chat, runs, &unknown).unwrap()
+    };
+    let chat = BaselineChat {
+        session_id: session,
+        root_id: session,
+        scan: &scan,
+        ephemeral_grant: None,
+    };
+    assert_eq!(
+        baseline(chat, &|| false),
+        BaselineOutcome::Written {
+            parent: fixture.top.to_str().unwrap().into()
+        }
+    );
+    let evaluation = fixture.ask();
+    assert_eq!(state(&evaluation, NOTES), APPROVED);
+    assert_eq!(state(&evaluation, LINT), APPROVED);
+    assert_eq!(evaluation.prompt, None);
+    // A resource written later stays pending.
+    executable(&fixture.root.join(".quip/extensions/fmt"), SCRIPT);
+    let evaluation = fixture.ask();
+    assert_eq!(state(&evaluation, "extension/fmt"), NEW);
+    assert_eq!(evaluation.prompt, Some(TrustPromptReason::Changed));
+    // The folder now has a record of its own, so another chat writes none.
+    let revision = fixture.store.snapshot().file.revision;
+    let other = SessionId::new();
+    let scan = fixture.scan();
+    assert_eq!(
+        baseline(
+            BaselineChat {
+                session_id: other,
+                root_id: other,
+                scan: &scan,
+                ephemeral_grant: None
+            },
+            &|| false
+        ),
+        BaselineOutcome::Skipped
+    );
+    assert_eq!(fixture.store.snapshot().file.revision, revision);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Skip {
+    Child,
+    Runs,
+    RunStartedBeforeTheLock,
+    TooMany,
+    OwnRecord,
+    UntrustedParent,
+    NoParentRecord,
+    EphemeralGrant,
+    PersistentGrant,
+    NoResources,
+}
+
+#[test]
+fn a_baseline_is_skipped_unless_every_condition_holds() {
+    for case in [
+        Skip::Child,
+        Skip::Runs,
+        Skip::RunStartedBeforeTheLock,
+        Skip::TooMany,
+        Skip::OwnRecord,
+        Skip::UntrustedParent,
+        Skip::NoParentRecord,
+        Skip::EphemeralGrant,
+        Skip::PersistentGrant,
+        Skip::NoResources,
+    ] {
+        let fixture = if case == Skip::NoResources {
+            Fixture::new()
+        } else {
+            Fixture::with_project()
+        };
+        if case != Skip::NoParentRecord {
+            fixture.record(&fixture.top, true, None);
+        }
+        let session = SessionId::new();
+        match case {
+            Skip::OwnRecord => fixture.record(&fixture.root, false, None),
+            Skip::UntrustedParent => fixture.record(&fixture.top, false, None),
+            Skip::PersistentGrant => {
+                fixture.choose(session, ProjectTrustChoice::UntrustSession);
+            }
+            _ => {}
+        }
+        let mut scan = fixture.scan();
+        if case == Skip::TooMany {
+            scan = crowded(&scan);
+        }
+        let ephemeral = grant(&fixture.root_text(), false, None, 0, 0);
+        let chat = BaselineChat {
+            session_id: session,
+            root_id: if case == Skip::Child {
+                SessionId::new()
+            } else {
+                session
+            },
+            scan: &scan,
+            ephemeral_grant: (case == Skip::EphemeralGrant).then_some(&ephemeral),
+        };
+        // The second check, under the lock, sees a run that started after
+        // the first.
+        let checks = Cell::new(0);
+        let has_runs = || {
+            checks.set(checks.get() + 1);
+            match case {
+                Skip::Runs => true,
+                Skip::RunStartedBeforeTheLock => checks.get() > 1,
+                _ => false,
+            }
+        };
+        let before = fixture.store_bytes();
+        assert_eq!(
+            baseline_new_chat(&fixture.store, &chat, &has_runs, &unknown).unwrap(),
+            BaselineOutcome::Skipped,
+            "{case:?}"
+        );
+        assert_eq!(fixture.store_bytes(), before, "{case:?}");
+        if case == Skip::RunStartedBeforeTheLock {
+            assert_eq!(checks.get(), 2);
+        }
+    }
+}
+
+#[test]
+fn a_baseline_that_cannot_be_written_leaves_the_resources_pending() {
+    let fixture = Fixture::with_project();
+    fixture.record(&fixture.top, true, None);
+    assert!(fixture.store.snapshot().problem.is_none());
+    // The file turns invalid after this process read it.
+    fs::write(fixture.store.path(), "{").unwrap();
+    let snapshot = fixture.store.snapshot();
+    assert!(snapshot.problem.is_some() && !snapshot.unreadable);
+    let session = SessionId::new();
+    let scan = fixture.scan();
+    let error = baseline_new_chat(
+        &fixture.store,
+        &BaselineChat {
+            session_id: session,
+            root_id: session,
+            scan: &scan,
+            ephemeral_grant: None,
+        },
+        &|| false,
+        &unknown,
+    )
+    .unwrap_err();
+    assert_eq!(
+        baseline_diagnostic(&error),
+        format!(
+            "could not record the parent folder baseline: trust store is invalid; move it aside: {}",
+            fixture.store.path().display()
+        )
+    );
+    let evaluation = fixture.ask();
+    assert_eq!(state(&evaluation, NOTES), NEW);
+    assert_eq!(evaluation.prompt, Some(TrustPromptReason::Changed));
 }
 
 #[test]

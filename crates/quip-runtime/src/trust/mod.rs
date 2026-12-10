@@ -16,7 +16,8 @@ mod scan;
 mod store;
 
 pub use evaluate::{
-    ChoiceChat, ChoiceOutcome, EvaluatedEntry, Evaluation, apply_choice, child_directory, evaluate,
+    BaselineChat, BaselineOutcome, ChoiceChat, ChoiceOutcome, EvaluatedEntry, Evaluation,
+    apply_choice, baseline_diagnostic, baseline_new_chat, child_directory, evaluate,
     evaluate_child, evaluate_directory, folder_decision,
 };
 pub use identity::{FileRef, IdentityCache};
