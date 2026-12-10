@@ -99,6 +99,7 @@ fn an_edit_shows_that_its_diff_is_loading_until_the_patch_arrives() {
     app.update(Update::ToolPatch {
         tool_id,
         view: Some(Arc::new(DiffView::new(PATCH, false, None))),
+        serial: 1,
     });
     app.sync_patches(&actions);
     let screen = draw(&mut app, 80, 24);
@@ -107,6 +108,126 @@ fn an_edit_shows_that_its_diff_is_loading_until_the_patch_arrives() {
     assert!(screen.contains(" +1 new line"), "{screen}");
     assert!(screen.contains("  2 same"), "{screen}");
     assert_eq!(sent(&mut received), [Vec::<ToolInvocationId>::new()]);
+}
+
+/// The worker's patch task, one request at a time: it takes the latest list
+/// and answers the first patch it has not answered since the terminal last
+/// took one in. The terminal syncs after each answer, as after every update,
+/// and draws after every fourth. Returns how often each patch was fetched.
+fn serve(
+    app: &mut App,
+    actions: &mpsc::Sender<Action>,
+    received: &mut mpsc::Receiver<Action>,
+    answer: impl Fn(ToolInvocationId) -> Arc<DiffView>,
+) -> HashMap<ToolInvocationId, usize> {
+    let (mut list, mut answered, mut serial) = (Vec::new(), HashMap::new(), 0);
+    let mut fetched = HashMap::new();
+    for _ in 0..200 {
+        while let Ok(action) = received.try_recv() {
+            if let Action::ToolPatches { tool_ids, seen, .. } = action {
+                answered.retain(|id, answer| *answer > seen && tool_ids.contains(id));
+                list = tool_ids;
+            }
+        }
+        let Some(&tool_id) = list.iter().find(|id| !answered.contains_key(*id)) else {
+            return fetched;
+        };
+        serial += 1;
+        answered.insert(tool_id, serial);
+        *fetched.entry(tool_id).or_default() += 1;
+        app.update(Update::ToolPatch {
+            tool_id,
+            view: Some(answer(tool_id)),
+            serial,
+        });
+        app.sync_patches(actions);
+        if serial % 4 == 0 {
+            draw(app, 80, 24);
+            app.sync_patches(actions);
+        }
+    }
+    panic!("the patches were never all fetched: {fetched:?}");
+}
+
+/// Large diffs fill the cache before the window is fetched. The newest
+/// edits, on screen, are never dropped and never fetched again, and the
+/// rest of the window is asked for only while the cache has room, so each
+/// patch is fetched at most once.
+#[test]
+fn a_window_of_large_diffs_is_fetched_once_and_keeps_the_edits_on_screen() {
+    let mut app = attached();
+    app.fullscreen = true;
+    let (actions, mut received) = mpsc::channel(64);
+    let summaries = edits(&mut app, 30);
+    let line = format!("-{}\n", "x".repeat(600));
+    let large = Arc::new(DiffView::new(
+        &format!("@@ -1,1000 +1,0 @@\n{}", line.repeat(1000)),
+        false,
+        None,
+    ));
+    let small = Arc::new(DiffView::new(PATCH, false, None));
+    let newest = [summaries[28].tool_id, summaries[29].tool_id];
+    draw(&mut app, 80, 24);
+    app.sync_patches(&actions);
+    let fetched = serve(&mut app, &actions, &mut received, |tool_id| {
+        if newest.contains(&tool_id) {
+            small.clone()
+        } else {
+            large.clone()
+        }
+    });
+    assert!(fetched.values().all(|count| *count == 1), "{fetched:?}");
+    let fits = MAX_PATCH_CACHE_BYTES / large.bytes();
+    assert!(fetched.len() <= 2 + fits + 2, "{} fetched", fetched.len());
+    for tool_id in newest {
+        assert!(matches!(app.patches.get(tool_id), Some(Some(_))));
+    }
+    // The cache keeps the newest edits of the window.
+    let kept = summaries
+        .iter()
+        .rev()
+        .take_while(|summary| app.patches.get(summary.tool_id).is_some())
+        .count();
+    assert!(kept >= fits, "{kept} of the newest kept, {fits} fit");
+    assert!(app.patches.bytes() <= MAX_PATCH_CACHE_BYTES);
+    let screen = draw(&mut app, 80, 24);
+    assert!(!screen.contains("Loading diff"), "{screen}");
+    assert!(screen.contains("edit file_29.txt"), "{screen}");
+}
+
+/// A patch the terminal took in, dropped from its cache and listed again is
+/// sent with the serial of that answer, so the patch task asks for it again
+/// even if it never saw a list without it.
+#[test]
+fn a_list_carries_the_serial_of_the_last_patch_taken_in() {
+    let mut app = attached();
+    app.fullscreen = true;
+    let (actions, mut received) = mpsc::channel(16);
+    let summaries = edits(&mut app, 1);
+    let tool_id = summaries[0].tool_id;
+    draw(&mut app, 80, 24);
+    app.sync_patches(&actions);
+    let seen = |received: &mut mpsc::Receiver<Action>| {
+        std::iter::from_fn(|| received.try_recv().ok())
+            .filter_map(|action| match action {
+                Action::ToolPatches { tool_ids, seen, .. } => Some((tool_ids, seen)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(seen(&mut received), [(vec![tool_id], 0)]);
+    app.update(Update::ToolPatch {
+        tool_id,
+        view: Some(Arc::new(DiffView::new(PATCH, false, None))),
+        serial: 7,
+    });
+    app.sync_patches(&actions);
+    assert_eq!(seen(&mut received), [(Vec::new(), 7)]);
+    // Dropped and on screen: asked for again, after answer 7.
+    app.patches.cache.clear();
+    app.patches.bytes = 0;
+    app.sync_patches(&actions);
+    assert_eq!(seen(&mut received), [(vec![tool_id], 7)]);
 }
 
 #[test]
@@ -164,6 +285,7 @@ fn the_cache_stays_under_its_bound_and_asks_again_only_for_evicted_edits_on_scre
         app.update(Update::ToolPatch {
             tool_id: summary.tool_id,
             view: Some(large.clone()),
+            serial: 0,
         });
         assert!(app.patches.bytes() <= MAX_PATCH_CACHE_BYTES);
     }
@@ -182,6 +304,7 @@ fn the_cache_stays_under_its_bound_and_asks_again_only_for_evicted_edits_on_scre
         app.update(Update::ToolPatch {
             tool_id: summary.tool_id,
             view: Some(small.clone()),
+            serial: 0,
         });
     }
     // Off screen, evicted patches are not asked for.

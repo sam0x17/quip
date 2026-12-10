@@ -10,7 +10,7 @@ use crate::{TuiError, transcript::DiffView};
 use quip_runtime::{Client, RuntimeError, RuntimePaths};
 use quip_types::{ClientAction, ErrorCode, ServerResult, SessionId, ToolInvocationId};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
     time::Duration,
 };
@@ -36,6 +36,8 @@ type Scope = (SessionId, bool);
 struct Wanted {
     scope: Option<Scope>,
     tool_ids: Vec<ToolInvocationId>,
+    /// The serial of the last answer the terminal took in.
+    seen: u64,
     /// Bumped when the worker reconnects: the daemon may have changed.
     epoch: u64,
 }
@@ -75,8 +77,14 @@ impl Patches {
 }
 
 impl Worker {
-    /// Replace the list of patches to fetch for the attached chat.
-    pub(super) fn want_patches(&mut self, session_id: SessionId, tool_ids: Vec<ToolInvocationId>) {
+    /// Replace the list of patches to fetch for the attached chat. `seen` is
+    /// the serial of the last answer the terminal took in.
+    pub(super) fn want_patches(
+        &mut self,
+        session_id: SessionId,
+        tool_ids: Vec<ToolInvocationId>,
+        seen: u64,
+    ) {
         if self
             .attached
             .as_ref()
@@ -99,6 +107,7 @@ impl Worker {
         wanted.send_modify(|wanted| {
             wanted.scope = Some(scope);
             wanted.tool_ids = tool_ids;
+            wanted.seen = seen;
         });
     }
 }
@@ -118,8 +127,13 @@ async fn fetch(
     let mut current = Wanted::default();
     let mut queue = VecDeque::new();
     let mut in_flight = HashSet::new();
-    // Answered patches the terminal has not yet taken off its list.
-    let mut answered = HashSet::new();
+    // Patches answered, by serial, that the terminal has not yet taken in.
+    // The watch channel keeps only the latest list, so a patch the terminal
+    // took in and then dropped from its cache may be listed again before
+    // this task sees a list without it. The serial the terminal has seen
+    // tells the two apart.
+    let mut answered = HashMap::new();
+    let mut serial = 0_u64;
     let mut requests: JoinSet<Done> = JoinSet::new();
     let mut idle: Vec<Client> = Vec::new();
     let mut unsupported = false;
@@ -155,11 +169,15 @@ async fn fetch(
                     idle.clear();
                     answered.clear();
                 }
-                answered.retain(|tool_id| next.tool_ids.contains(tool_id));
+                answered.retain(|tool_id, answer| {
+                    *answer > next.seen && next.tool_ids.contains(tool_id)
+                });
                 queue = next
                     .tool_ids
                     .iter()
-                    .filter(|tool_id| !in_flight.contains(*tool_id) && !answered.contains(*tool_id))
+                    .filter(|tool_id| {
+                        !in_flight.contains(*tool_id) && !answered.contains_key(*tool_id)
+                    })
                     .copied()
                     .collect();
                 current = next;
@@ -201,10 +219,17 @@ async fn fetch(
                         continue;
                     }
                 };
+                serial += 1;
                 if Some(scope) == current.scope {
-                    answered.insert(tool_id);
+                    answered.insert(tool_id, serial);
                 }
-                let _ = updates.send(Update::ToolPatch { tool_id, view }).await;
+                let _ = updates
+                    .send(Update::ToolPatch {
+                        tool_id,
+                        view,
+                        serial,
+                    })
+                    .await;
             }
             _ = tokio::time::sleep_until(paused_until.unwrap_or_else(Instant::now)), if paused_until.is_some() => {}
         }

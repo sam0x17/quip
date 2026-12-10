@@ -119,7 +119,7 @@ async fn patches(rx: &mut mpsc::Receiver<Update>, count: usize) -> Vec<(ToolInvo
     let mut received = Vec::new();
     while received.len() < count {
         match rx.recv().await.expect("updates") {
-            Update::ToolPatch { tool_id, view } => {
+            Update::ToolPatch { tool_id, view, .. } => {
                 received.push((tool_id, view.is_some_and(|view| !view.lines.is_empty())));
             }
             Update::Error { message, .. } => panic!("patch failures are quiet: {message}"),
@@ -145,7 +145,7 @@ async fn patches_are_fetched_two_at_a_time_in_order_while_the_refresh_keeps_its_
             Arc::new(patch),
         );
         let (mut worker, mut rx) = attached(paths, &session, &branch);
-        worker.want_patches(session.id, ids.clone());
+        worker.want_patches(session.id, ids.clone(), 0);
 
         // The first patch is slow. The refresh does not wait for it.
         for _ in 0..4 {
@@ -199,10 +199,10 @@ async fn a_new_list_replaces_the_queue_and_answered_patches_are_not_asked_again(
             Arc::new(patch),
         );
         let (mut worker, mut rx) = attached(paths, &session, &branch);
-        worker.want_patches(session.id, ids[..3].to_vec());
+        worker.want_patches(session.id, ids[..3].to_vec(), 0);
         assert_eq!(patches(&mut rx, 2).await.len(), 2);
         // The terminal has not yet taken the answered patches off its list.
-        worker.want_patches(session.id, [&ids[..3], &ids[4..]].concat());
+        worker.want_patches(session.id, [&ids[..3], &ids[4..]].concat(), 0);
         assert_eq!(
             patches(&mut rx, 2)
                 .await
@@ -222,9 +222,64 @@ async fn a_new_list_replaces_the_queue_and_answered_patches_are_not_asked_again(
             .collect::<Vec<_>>();
         assert_eq!(asked, [&ids[..3], &ids[4..]].concat());
         // A list for another chat is ignored.
-        worker.want_patches(SessionId::new(), vec![ids[3]]);
+        worker.want_patches(SessionId::new(), vec![ids[3]], 0);
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(seen.patches.lock().unwrap().len(), 5);
+        drop(worker);
+        server.abort();
+    })
+    .await
+    .unwrap();
+}
+
+/// The watch channel keeps only the latest list. A patch the terminal took
+/// in and then dropped from its cache can be listed again before the task
+/// sees a list without it; the serial the terminal has seen says it is
+/// wanted again, while a list sent before the terminal took it in does not.
+#[tokio::test]
+async fn a_patch_listed_again_after_the_terminal_took_it_in_is_fetched_again() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let ids = (0..2).map(|_| ToolInvocationId::new()).collect::<Vec<_>>();
+        let (seen, server) = daemon(
+            listener,
+            session.clone(),
+            branch.clone(),
+            None,
+            Arc::new(Notify::new()),
+            Arc::new(patch),
+        );
+        let (mut worker, mut rx) = attached(paths, &session, &branch);
+        worker.want_patches(session.id, ids.clone(), 0);
+        let mut serials = Vec::new();
+        while serials.len() < 2 {
+            if let Update::ToolPatch {
+                tool_id, serial, ..
+            } = rx.recv().await.unwrap()
+            {
+                serials.push((tool_id, serial));
+            }
+        }
+        serials.sort_by_key(|(_, serial)| *serial);
+        let (first, last) = (serials[0], serials[1]);
+        assert_eq!(last.1, first.1 + 1);
+        // Sent before the terminal took the last answer in: not asked again.
+        worker.want_patches(session.id, vec![last.0], first.1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(seen.patches.lock().unwrap().len(), 2);
+        // Took both in and dropped the first again.
+        worker.want_patches(session.id, vec![first.0], last.1);
+        assert_eq!(patches(&mut rx, 1).await, [(first.0, true)]);
+        let asked = seen
+            .patches
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, id)| *id)
+            .collect::<Vec<_>>();
+        assert_eq!(asked.len(), 3);
+        assert_eq!(asked[2], first.0);
         drop(worker);
         server.abort();
     })
@@ -261,7 +316,7 @@ async fn a_daemon_too_old_for_patches_is_asked_once_until_the_worker_reconnects(
             answer,
         );
         let (mut worker, mut rx) = attached(paths, &session, &branch);
-        worker.want_patches(session.id, ids.clone());
+        worker.want_patches(session.id, ids.clone(), 0);
         loop {
             match rx.recv().await.unwrap() {
                 Update::ToolPatchSupport(false) => break,
@@ -269,7 +324,7 @@ async fn a_daemon_too_old_for_patches_is_asked_once_until_the_worker_reconnects(
                 _ => {}
             }
         }
-        worker.want_patches(session.id, ids[1..].to_vec());
+        worker.want_patches(session.id, ids[1..].to_vec(), 0);
         tokio::time::sleep(Duration::from_millis(50)).await;
         // At most the two requests already in flight.
         assert!(seen.patches.lock().unwrap().len() <= 2);
@@ -282,7 +337,7 @@ async fn a_daemon_too_old_for_patches_is_asked_once_until_the_worker_reconnects(
                 break;
             }
         }
-        worker.want_patches(session.id, ids.clone());
+        worker.want_patches(session.id, ids.clone(), 0);
         assert_eq!(patches(&mut rx, 4).await.len(), 4);
         drop(worker);
         server.abort();
@@ -307,7 +362,7 @@ async fn an_ephemeral_chats_patch_connections_bind_to_it_first() {
         );
         let (mut worker, mut rx) = attached(paths, &session, &branch);
         worker.private_scope = Some(session.id);
-        worker.want_patches(session.id, ids.clone());
+        worker.want_patches(session.id, ids.clone(), 0);
         assert_eq!(patches(&mut rx, 3).await.len(), 3);
         let binds = seen.binds.lock().unwrap().clone();
         assert!(!binds.is_empty() && binds.len() <= 2, "{binds:?}");

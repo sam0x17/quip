@@ -136,6 +136,10 @@ pub(crate) enum Action {
     ToolPatches {
         session_id: SessionId,
         tool_ids: Vec<ToolInvocationId>,
+        /// The serial of the last patch the terminal took in. A listed
+        /// patch answered at or before it was dropped from the cache and is
+        /// wanted again.
+        seen: u64,
     },
 }
 
@@ -179,6 +183,8 @@ pub(crate) enum Update {
     ToolPatch {
         tool_id: ToolInvocationId,
         view: Option<std::sync::Arc<crate::transcript::DiffView>>,
+        /// Counts the patch task's answers, this one included.
+        serial: u64,
     },
     /// Whether the daemon can send patches; it is too old when it cannot.
     ToolPatchSupport(bool),
@@ -796,9 +802,10 @@ impl Worker {
         if let Action::ToolPatches {
             session_id,
             tool_ids,
+            seen,
         } = action
         {
-            self.want_patches(session_id, tool_ids);
+            self.want_patches(session_id, tool_ids, seen);
             return Ok(());
         }
         if let Action::CancelImport = action {

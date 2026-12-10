@@ -195,6 +195,8 @@ struct Walk<F> {
     actions: mpsc::Sender<Action>,
     received: mpsc::Receiver<Action>,
     visit: F,
+    /// Patches the walk's patch task answered.
+    served: u64,
     _palette: InstalledPalette,
 }
 
@@ -222,9 +224,11 @@ impl<F: FnMut(Visit<'_>, &mut App)> Walk<F> {
             if let Action::ToolPatches { tool_ids, .. } = action {
                 for tool_id in tool_ids {
                     assert_eq!(tool_id.to_string(), EDIT_TOOL);
+                    self.served += 1;
                     self.app.update(Update::ToolPatch {
                         tool_id,
                         view: Some(Arc::new(DiffView::new(EDIT_PATCH, false, None))),
+                        serial: self.served,
                     });
                     answered = true;
                 }
@@ -305,6 +309,7 @@ fn start<F: FnMut(Visit<'_>, &mut App)>(
         actions,
         received,
         visit,
+        served: 0,
         _palette: installed,
     };
     apply_theme(&mut walk.app, palette);

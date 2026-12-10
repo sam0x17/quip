@@ -1007,7 +1007,11 @@ impl App {
                     self.tool_summaries.insert(summary.call_id.clone(), summary);
                 }
             }
-            Update::ToolPatch { tool_id, view } => self.patches.insert(tool_id, view),
+            Update::ToolPatch {
+                tool_id,
+                view,
+                serial,
+            } => self.patches.insert(tool_id, view, serial),
             Update::ToolPatchSupport(supported) => {
                 self.patches.unsupported = !supported;
                 self.patches.resend();

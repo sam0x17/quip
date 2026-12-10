@@ -1,7 +1,11 @@
 //! Patches of the window's edits, so each edit's box shows its diff as Pi's
 //! does. The worker's patch task fetches them, edits on screen first, and
 //! they are kept by tool ID in a cache bounded at 8 MiB: a settled call's
-//! patch never changes.
+//! patch never changes. The cache drops the least recently used patch
+//! first: those of edits that left the window, then the window's oldest.
+//! It never drops one on screen. Once it has dropped one of the window's,
+//! it stops asking for the rest of the window, so a window of large diffs
+//! is fetched at most once.
 
 use super::App;
 use crate::{
@@ -28,54 +32,75 @@ pub(super) struct Patches {
     /// Patches dropped from the cache are asked for again only while their
     /// edit is on screen, so a window of large diffs cannot fetch forever.
     evicted: HashSet<ToolInvocationId>,
+    /// Edits on screen at the last sync, whose patches are never dropped.
+    on_screen: HashSet<ToolInvocationId>,
     /// The daemon cannot send patches.
     pub(super) unsupported: bool,
-    /// The last list sent to the worker.
-    sent: Option<(SessionId, Vec<ToolInvocationId>)>,
+    /// The serial of the last patch taken in.
+    seen: u64,
+    /// The last list sent to the worker, with the serial it was sent at.
+    sent: Option<(SessionId, Vec<ToolInvocationId>, u64)>,
 }
 
 struct Cached {
     view: Option<Arc<DiffView>>,
+    bytes: usize,
     used: u64,
 }
 
 impl Patches {
-    pub(super) fn insert(&mut self, tool_id: ToolInvocationId, view: Option<Arc<DiffView>>) {
+    /// Take in the patch task's answer number `serial` for `tool_id`.
+    pub(super) fn insert(
+        &mut self,
+        tool_id: ToolInvocationId,
+        view: Option<Arc<DiffView>>,
+        serial: u64,
+    ) {
         self.uses += 1;
+        self.seen = self.seen.max(serial);
         self.evicted.remove(&tool_id);
         let bytes = view.as_ref().map_or(0, |view| view.bytes());
         if let Some(old) = self.cache.insert(
             tool_id,
             Cached {
                 view,
+                bytes,
                 used: self.uses,
             },
         ) {
-            self.bytes -= old.view.map_or(0, |view| view.bytes());
+            self.bytes -= old.bytes;
         }
         self.bytes += bytes;
         while self.bytes > MAX_PATCH_CACHE_BYTES && self.cache.len() > 1 {
+            // Patches on screen stay, even over the bound.
             let Some(oldest) = self
                 .cache
                 .iter()
-                .filter(|(id, _)| **id != tool_id)
+                .filter(|(id, _)| **id != tool_id && !self.on_screen.contains(*id))
                 .min_by_key(|(_, cached)| cached.used)
                 .map(|(id, _)| *id)
             else {
                 break;
             };
             let cached = self.cache.remove(&oldest).expect("a cached patch");
-            self.bytes -= cached.view.map_or(0, |view| view.bytes());
+            self.bytes -= cached.bytes;
             self.evicted.insert(oldest);
         }
     }
 
-    /// A cached patch, marked as just used.
-    fn get(&mut self, tool_id: ToolInvocationId) -> Option<Option<Arc<DiffView>>> {
-        self.uses += 1;
-        let cached = self.cache.get_mut(&tool_id)?;
-        cached.used = self.uses;
-        Some(cached.view.clone())
+    /// A cached patch.
+    fn get(&self, tool_id: ToolInvocationId) -> Option<Option<Arc<DiffView>>> {
+        Some(self.cache.get(&tool_id)?.view.clone())
+    }
+
+    /// Mark the cached patches of `tool_ids` as used, in that order.
+    fn touch(&mut self, tool_ids: impl Iterator<Item = ToolInvocationId>) {
+        for tool_id in tool_ids {
+            if let Some(cached) = self.cache.get_mut(&tool_id) {
+                self.uses += 1;
+                cached.used = self.uses;
+            }
+        }
     }
 
     #[cfg(test)]
@@ -99,8 +124,9 @@ impl App {
     }
 
     /// Give each edit of the window what its box shows, and ask the worker
-    /// for the patches it lacks: edits on screen first, then the rest of
-    /// the window, newest first.
+    /// for the patches it lacks: edits on screen first, then, while the
+    /// window's patches fit in the cache, the rest of the window, newest
+    /// first.
     pub(super) fn sync_patches(&mut self, actions: &mpsc::Sender<Action>) {
         let Some(session_id) = self.session.as_ref().map(|session| session.id) else {
             return;
@@ -118,6 +144,9 @@ impl App {
             .collect();
         let (mut first, mut rest) = (Vec::new(), Vec::new());
         let mut diffs = HashMap::new();
+        // The window's fetchable edits, newest first, and those on screen.
+        let mut window = Vec::new();
+        let mut on_screen = HashSet::new();
         for call_id in self.transcript.edits() {
             let summary = self.tool_summaries.get(&call_id);
             let diff = match summary {
@@ -126,12 +155,17 @@ impl App {
                         && summary.state == ToolState::Settled
                         && summary.is_error != Some(true) =>
                 {
+                    let shown = visible.contains(call_id.as_str());
+                    window.push(summary.tool_id);
+                    if shown {
+                        on_screen.insert(summary.tool_id);
+                    }
                     match self.patches.get(summary.tool_id) {
                         Some(Some(view)) => EditDiff::Ready(view),
                         Some(None) => continue,
                         None if self.patches.unsupported => EditDiff::Unavailable,
                         None => {
-                            if visible.contains(call_id.as_str()) {
+                            if shown {
                                 first.push(summary.tool_id);
                             } else if !self.patches.evicted.contains(&summary.tool_id) {
                                 rest.push(summary.tool_id);
@@ -149,14 +183,23 @@ impl App {
             diffs.insert(call_id, diff);
         }
         self.transcript.set_diffs(diffs);
-        first.extend(rest);
-        let wanted = Some((session_id, first));
+        // Once a patch of the window was dropped, the window's patches do
+        // not fit, and each patch fetched off screen would only drop another.
+        let fits = !window.iter().any(|id| self.patches.evicted.contains(id));
+        // Oldest first, so the newest edits are the most recently used.
+        self.patches.touch(window.into_iter().rev());
+        self.patches.on_screen = on_screen;
+        if fits {
+            first.extend(rest);
+        }
+        let wanted = Some((session_id, first, self.patches.seen));
         if self.patches.sent != wanted {
-            let (session_id, tool_ids) = wanted.clone().expect("a wanted list");
+            let (session_id, tool_ids, seen) = wanted.clone().expect("a wanted list");
             if actions
                 .try_send(Action::ToolPatches {
                     session_id,
                     tool_ids,
+                    seen,
                 })
                 .is_ok()
             {

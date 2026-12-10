@@ -802,8 +802,11 @@ your files, so a pending edit shows only its title.
 Patches are fetched by a task of their own, on separate connections, so the
 250 ms refresh never waits for them. At most two are fetched at a time: edits
 on screen first, then the rest of the history window, newest first. Converted
-diffs are cached by tool ID, up to 8 MiB; a diff dropped from the cache is
-fetched again only when its edit is on screen.
+diffs are cached by tool ID, up to 8 MiB. The cache drops the diffs of edits
+that left the window first, then the window's oldest, and never one on screen.
+A diff dropped from the cache is fetched again only when its edit is on
+screen, and once the window's diffs do not all fit, the rest of the window is
+no longer fetched ahead.
 
 `/rename` opens a blank chat-name field. Enter saves the name and Esc cancels.
 You can also supply the name inline with `/rename NAME`. Use `/copy` to copy
