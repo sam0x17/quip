@@ -110,11 +110,13 @@ impl WorkerSample {
     }
 }
 
-/// A worker the sampler reads, identified by its start time so a reused PID
-/// is never read as the worker.
+/// A process the sampler was told about, known by the start time it had
+/// then, so a later process with the same PID is never taken for it.
 #[derive(Clone, Copy, Debug)]
-struct Watched {
+struct Known {
     pid: u32,
+    /// `None` when the start time could not be read then: the process had
+    /// already exited, so nothing with its PID is ever taken for it.
     start_time: Option<u64>,
 }
 
@@ -125,8 +127,9 @@ pub struct LinuxSampler {
     root: LinuxRoot,
     clock: Arc<dyn Clock>,
     gpu_uuid: String,
-    group: Option<u32>,
-    worker: Option<Watched>,
+    /// The probe router's process group, known by its leader.
+    group: Option<Known>,
+    worker: Option<Known>,
 }
 
 impl LinuxSampler {
@@ -163,19 +166,42 @@ impl LinuxSampler {
 
     /// Count compute processes in process group `group` as the probe's own:
     /// the probe router leads its group, which its measure child and worker
-    /// join. With no group, every compute process is foreign.
+    /// join. The leader's start time is noted now, and the group stops
+    /// being the probe's once a process with another start time holds the
+    /// leader's PID, or at once if the leader had already exited. With no
+    /// group, every compute process is foreign.
     pub fn own_group(&mut self, group: Option<u32>) {
-        self.group = group;
+        self.group = group.map(|pid| self.known(pid));
     }
 
     /// Read worker `pid`'s resident memory and storage reads in each
     /// sample, or no worker's. The worker's start time is noted now, and a
-    /// later process with the same PID is not read.
+    /// later process with the same PID is not read. A worker that had
+    /// already exited is never read.
     pub fn watch_worker(&mut self, pid: Option<u32>) {
-        self.worker = pid.map(|pid| Watched {
+        self.worker = pid.map(|pid| self.known(pid));
+    }
+
+    fn known(&self, pid: u32) -> Known {
+        Known {
             pid,
             start_time: self.root.process_stat(pid).ok().map(|stat| stat.start_time),
-        });
+        }
+    }
+
+    /// The probe router's process group, while it is still the one the
+    /// sampler was told about: its leader runs with the start time it had
+    /// then, or has exited and been reaped. A process group's ID is not
+    /// given to a new process while any member of the group runs, so the
+    /// members a reaped leader left are still the probe's.
+    fn own_group_now(&self) -> Option<u32> {
+        let group = self.group?;
+        let start_time = group.start_time?;
+        match self.root.process_stat(group.pid) {
+            Ok(stat) => (stat.start_time == start_time).then_some(group.pid),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(group.pid),
+            Err(_) => None,
+        }
     }
 
     fn gpu(&self) -> Option<GpuSample> {
@@ -187,9 +213,10 @@ impl LinuxSampler {
             utilization_percent: usage.and_then(|row| row.utilization_percent),
             ..GpuSample::default()
         };
+        let group = self.own_group_now();
         for app in apps.into_iter().filter(|app| app.gpu_uuid == self.gpu_uuid) {
             // A process whose group cannot be read counts as foreign.
-            let owned = self.group.is_some_and(|group| {
+            let owned = group.is_some_and(|group| {
                 self.root
                     .process_stat(app.pid)
                     .is_ok_and(|stat| stat.process_group == group)
@@ -214,11 +241,7 @@ impl LinuxSampler {
     fn worker(&self) -> Option<WorkerSample> {
         let watched = self.worker?;
         let stat = self.root.process_stat(watched.pid).ok()?;
-        if watched
-            .start_time
-            .is_some_and(|start| start != stat.start_time)
-            || stat.is_zombie()
-        {
+        if watched.start_time != Some(stat.start_time) || stat.is_zombie() {
             return None;
         }
         let memory = self.root.process_memory(watched.pid).ok();

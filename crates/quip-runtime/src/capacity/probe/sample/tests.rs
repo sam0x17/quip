@@ -104,6 +104,7 @@ impl MacFrame {
         self.rusage = Some(FootprintCounters {
             phys_footprint: current,
             lifetime_max_phys_footprint: lifetime_max,
+            proc_start_abstime: ENGINE_START,
         });
         self
     }
@@ -125,6 +126,8 @@ pub(crate) fn xsw_usage(total: u64, used: u64) -> Vec<u8> {
 pub(crate) struct FakeMac(pub Script<MacFrame>);
 
 pub(crate) const ENGINE: u32 = 31_337;
+/// When `ENGINE` started, in Mach absolute time.
+pub(crate) const ENGINE_START: u64 = 4_000_000;
 
 impl MacReader for FakeMac {
     fn rusage(&self, pid: u32) -> io::Result<FootprintCounters> {
@@ -405,6 +408,26 @@ fn a_mac_sample_reads_the_free_level_swap_and_engine_footprint_through_the_reade
     );
     assert_eq!(sample.engine, Some(ENGINE));
 
+    // Another process with the engine's PID is never read as the engine.
+    mac.0.change(|frame| {
+        *frame = MacFrame::new(81, 2 * GIB).with_footprint(9 * GIB, 9 * GIB);
+    });
+    assert!(sampler.sample().footprint.is_some());
+    mac.0.change(|frame| {
+        frame.rusage.as_mut().unwrap().proc_start_abstime = ENGINE_START + 1;
+    });
+    let sample = sampler.sample();
+    assert_eq!((sample.engine, sample.footprint), (Some(ENGINE), None));
+    // Nor is any process when the engine's start time could not be read
+    // when the sampler was told: it had already exited.
+    mac.0.change(|frame| frame.rusage = None);
+    sampler.watch_engine(Some(ENGINE));
+    mac.0.change(|frame| {
+        *frame = MacFrame::new(81, 2 * GIB).with_footprint(9 * GIB, 9 * GIB);
+    });
+    let sample = sampler.sample();
+    assert_eq!((sample.engine, sample.footprint), (Some(ENGINE), None));
+
     // Without an engine, no footprint is read.
     sampler.watch_engine(None);
     assert_eq!(sampler.sample().engine, None);
@@ -514,6 +537,7 @@ fn a_linux_sample_reads_the_selected_gpu_host_memory_pressure_swap_and_worker() 
         // Another GPU's process is not the probe's concern.
         .with_app(OTHER_GPU, 70_000, Some(4_000)),
     );
+    proc.process(ROUTER, ROUTER, 98_765_000, "llama-server");
     proc.process(WORKER, ROUTER, 98_765_432, "llama-server");
     proc.process(FOREIGN, FOREIGN, 5, "python3");
     proc.worker(WORKER, 576_716, 390_484, 18_534_510_592);
@@ -652,6 +676,12 @@ fn a_linux_sample_leaves_unreadable_values_out_and_never_reads_a_reused_worker_p
     assert_eq!(sampler.sample().worker, None);
     proc.remove(WORKER);
     assert_eq!(sampler.sample().worker, None);
+    // A worker told to the sampler after it exited, such as after a failed
+    // load, is never read, even once a new process has its PID.
+    sampler.watch_worker(Some(WORKER));
+    proc.process(WORKER, 1, 2_000, "bash");
+    proc.worker(WORKER, 5_000, 6_000, 777);
+    assert_eq!(sampler.sample().worker, None);
 
     // Without a readable /proc, the host values are absent.
     let empty = tempfile::tempdir().unwrap();
@@ -661,6 +691,49 @@ fn a_linux_sample_leaves_unreadable_values_out_and_never_reads_a_reused_worker_p
         (sample.memory, sample.pressure, sample.vmstat),
         (None, None, None)
     );
+}
+
+#[test]
+fn a_process_group_stays_the_probes_only_while_its_leader_is_the_router() {
+    let clock = Arc::new(ManualClock::default());
+    let (mut sampler, gpus, proc) = linux_sampler(
+        &clock,
+        GpuFrame::idle().with_app(SELECTED, WORKER, Some(22_944)),
+    );
+    proc.process(ROUTER, ROUTER, 900, "llama-server");
+    proc.process(WORKER, ROUTER, 1_000, "llama-server");
+    sampler.own_group(Some(ROUTER));
+    let owned = |sampler: &mut LinuxSampler| {
+        let gpu = sampler.sample().gpu.unwrap();
+        (
+            gpu.owned.iter().map(|app| app.pid).collect::<Vec<_>>(),
+            gpu.foreign.iter().map(|app| app.pid).collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(owned(&mut sampler), (vec![WORKER], vec![]));
+
+    // The router exited and was reaped, leaving its worker: the group's ID
+    // cannot go to a new process while the worker runs, so it is still the
+    // probe's.
+    proc.remove(ROUTER);
+    assert_eq!(owned(&mut sampler), (vec![WORKER], vec![]));
+
+    // The group emptied and another job's leader now has its ID: the job's
+    // compute process is foreign, though it is in a group with that ID.
+    proc.remove(WORKER);
+    proc.process(ROUTER, ROUTER, 5_000, "bash");
+    proc.process(FOREIGN, ROUTER, 5_100, "python3");
+    gpus.script.change(|frame| {
+        *frame = GpuFrame::idle().with_app(SELECTED, FOREIGN, Some(9_216));
+    });
+    assert_eq!(owned(&mut sampler), (vec![], vec![FOREIGN]));
+
+    // A group whose leader had exited before the sampler was told owns
+    // nothing.
+    proc.remove(ROUTER);
+    sampler.own_group(Some(ROUTER));
+    proc.process(ROUTER, ROUTER, 5_000, "bash");
+    assert_eq!(owned(&mut sampler), (vec![], vec![FOREIGN]));
 }
 
 /// An executable `/bin/sh` script, as the host tool fixtures write them.

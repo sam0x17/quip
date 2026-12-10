@@ -17,8 +17,9 @@ pub const SWAP_USAGE_SYSCTL: &str = "vm.swapusage";
 /// Raw memory readings of a Mac: `proc_pid_rusage` counters and sysctl
 /// values. [`SystemMac`] reads the running Mac; tests substitute fakes.
 pub trait MacReader: Send + Sync {
-    /// `ri_phys_footprint` and `ri_lifetime_max_phys_footprint` of process
-    /// `pid`, readable for the user's own processes.
+    /// `ri_phys_footprint`, `ri_lifetime_max_phys_footprint` and
+    /// `ri_proc_start_abstime` of process `pid`, readable for the user's own
+    /// processes.
     fn rusage(&self, pid: u32) -> io::Result<FootprintCounters>;
     /// A sysctl value as text, such as `kern.memorystatus_level`.
     fn sysctl_text(&self, name: &str) -> Option<String>;
@@ -46,12 +47,16 @@ pub trait MacReader: Send + Sync {
     }
 }
 
-/// The two `rusage_info_v4` footprint counters, in bytes.
+/// The two `rusage_info_v4` footprint counters, in bytes, and the process's
+/// start time.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FootprintCounters {
     pub phys_footprint: u64,
     /// 0 when the kernel keeps no lifetime maximum.
     pub lifetime_max_phys_footprint: u64,
+    /// When the process started, in Mach absolute time, which tells a
+    /// reused PID from the process that had it.
+    pub proc_start_abstime: u64,
 }
 
 /// `kern.memorystatus_level`: a whole percentage from 0 to 100.
@@ -93,6 +98,7 @@ impl From<&libproc::pid_rusage::RUsageInfoV4> for FootprintCounters {
         Self {
             phys_footprint: usage.ri_phys_footprint,
             lifetime_max_phys_footprint: usage.ri_lifetime_max_phys_footprint,
+            proc_start_abstime: usage.ri_proc_start_abstime,
         }
     }
 }
@@ -387,6 +393,7 @@ mod tests {
         let usage = libproc::pid_rusage::RUsageInfoV4 {
             ri_phys_footprint: 7,
             ri_lifetime_max_phys_footprint: 9,
+            ri_proc_start_abstime: 11,
             ..Default::default()
         };
         assert_eq!(
@@ -394,6 +401,7 @@ mod tests {
             FootprintCounters {
                 phys_footprint: 7,
                 lifetime_max_phys_footprint: 9,
+                proc_start_abstime: 11,
             }
         );
         let mac = SystemMac;

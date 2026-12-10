@@ -397,6 +397,7 @@ fn a_foreign_pid_appearing_mid_step_aborts_within_one_sample() {
     }
     .with_app(SELECTED, WORKER, Some(22_944));
     let (mut sampler, gpus, proc) = linux_sampler(&clock, loaded.clone());
+    proc.process(ROUTER, ROUTER, 900, "llama-server");
     proc.process(WORKER, ROUTER, 1_000, "llama-server");
     proc.process(FOREIGN, FOREIGN, 5, "python3");
     sampler.own_group(Some(ROUTER));
@@ -970,6 +971,7 @@ fn step_summaries_keep_minima_maxima_and_swap_for_the_report() {
 
     let clock = Arc::new(ManualClock::default());
     let (mut sampler, gpus, proc) = linux_sampler(&clock, GpuFrame::idle());
+    proc.process(ROUTER, ROUTER, 900, "llama-server");
     proc.process(WORKER, ROUTER, 1_000, "llama-server");
     sampler.own_group(Some(ROUTER));
     let mut watch = LinuxWatch::new(LinuxContract::V1, sampler.sample());

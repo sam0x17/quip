@@ -111,7 +111,8 @@ pub struct MacSample {
     pub swap_used_bytes: Option<u64>,
     /// The probe engine the sampler watched, if any.
     pub engine: Option<u32>,
-    /// Its footprint: `None` without an engine or when it was unreadable.
+    /// Its footprint: `None` without an engine, when it was unreadable, or
+    /// when another process now has the engine's PID.
     pub footprint: Option<ProcessFootprint>,
     pub neighbor: Neighbor,
 }
@@ -127,7 +128,15 @@ pub struct MacSampler {
     reader: Arc<dyn MacReader>,
     neighbor: Arc<dyn NeighborStatus>,
     clock: Arc<dyn Clock>,
-    engine: Option<u32>,
+    engine: Option<Engine>,
+}
+
+/// The engine the sampler watches, known by the start time it had when the
+/// sampler was told, or `None` when that could not be read.
+#[derive(Clone, Copy, Debug)]
+struct Engine {
+    pid: u32,
+    start: Option<u64>,
 }
 
 impl MacSampler {
@@ -154,9 +163,29 @@ impl MacSampler {
     }
 
     /// Read the footprint of process `engine` in each sample, or of no
-    /// process.
+    /// process. The engine's start time is noted now, and a later process
+    /// with the same PID is not read, nor is any when the start time cannot
+    /// be read now; the footprint is then missing from each sample.
     pub fn watch_engine(&mut self, engine: Option<u32>) {
-        self.engine = engine;
+        self.engine = engine.map(|pid| Engine {
+            pid,
+            start: self
+                .reader
+                .rusage(pid)
+                .ok()
+                .map(|counters| counters.proc_start_abstime),
+        });
+    }
+
+    fn footprint(&self) -> Option<ProcessFootprint> {
+        let engine = self.engine?;
+        let counters = self.reader.rusage(engine.pid).ok()?;
+        (engine.start == Some(counters.proc_start_abstime)).then(|| {
+            ProcessFootprint::from_counters(
+                counters.phys_footprint,
+                counters.lifetime_max_phys_footprint,
+            )
+        })
     }
 }
 
@@ -173,8 +202,8 @@ impl Sampler for MacSampler {
             at,
             free_percent: self.reader.free_percent(),
             swap_used_bytes: self.reader.swap().map(|swap| swap.used_bytes),
-            engine: self.engine,
-            footprint: self.engine.and_then(|pid| self.reader.footprint(pid).ok()),
+            engine: self.engine.map(|engine| engine.pid),
+            footprint: self.footprint(),
             neighbor: self.neighbor.status(),
         }
     }
