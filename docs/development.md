@@ -1778,8 +1778,11 @@ Current working directory: /current/directory
 A chat with a directory override, as after Pi's "Continue in", runs in that
 directory while it exists instead, and print mode writes `Using working
 directory DIR (stored directory is missing)` on stderr. Pi cannot record such
-a choice, so it has no such case. Ephemeral chats are not checked, as Pi does
-not check in-memory sessions. `--continue` still matches the stored
+a choice, so it has no such case. Once the stored directory exists again,
+print mode clears the override, for the chat and for the agent chats that
+share it, and the turn runs in the stored directory without a note, as Pi
+runs a chat there whenever it exists. Ephemeral chats are not checked, as Pi
+does not check in-memory sessions. `--continue` still matches the stored
 directory, so an override does not move a chat to another project. A chat,
 in print mode or in the terminal, started from a directory that was removed
 prints Pi's `Error: The current working directory no longer exists. Change to

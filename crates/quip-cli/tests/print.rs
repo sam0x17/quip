@@ -1437,6 +1437,152 @@ fn print_mode_runs_in_an_existing_override_and_says_so_on_stderr() {
     );
 }
 
+fn refuse(stream: &mut BufReader<UnixStream>, request: &ClientRequest, error: ProtocolError) {
+    serde_json::to_writer(
+        stream.get_mut(),
+        &ServerResponse {
+            version: PROTOCOL_VERSION,
+            request_id: request.request_id,
+            result: Err(error),
+        },
+    )
+    .unwrap();
+    stream.get_mut().write_all(b"\n").unwrap();
+    stream.get_mut().flush().unwrap();
+}
+
+/// Reads the request that clears the chat's directory override, expecting
+/// metadata revision `revision`, and returns it with its command ID.
+fn read_clear(
+    stream: &mut BufReader<UnixStream>,
+    session_id: SessionId,
+    revision: Revision,
+) -> (ClientRequest, CommandId) {
+    let request = read(stream);
+    let ClientAction::SessionEnvironment(command) = &request.action else {
+        panic!("expected a session environment request, got {request:?}");
+    };
+    assert_eq!(
+        command.command,
+        Command::SetSessionCwdOverride {
+            session_id,
+            expected_revision: revision,
+            cwd: None,
+            descendants: true,
+        }
+    );
+    let id = command.id;
+    (request, id)
+}
+
+fn cleared(command_id: CommandId, session: &Session) -> ServerResult {
+    let mut session = session.clone();
+    session.metadata_revision += 1;
+    if let Some(binding) = &mut session.binding {
+        binding.cwd_override = None;
+    }
+    ServerResult::Command(Box::new(CommandOutcome {
+        command_id,
+        first_event: 2,
+        last_event: 2,
+        result: CommandResult::EnvironmentBound {
+            session,
+            descendants: vec![],
+            live_run: false,
+        },
+    }))
+}
+
+/// Once the stored directory exists again, print mode clears the override
+/// that an earlier "Continue in" left and runs there silently, as Pi does,
+/// whether or not the override still exists.
+#[test]
+fn print_mode_clears_a_stale_override_and_runs_in_the_stored_directory() {
+    // Whether the override exists, and whether another client changed the
+    // chat first, leaving the override set or not.
+    for (override_exists, conflict) in [
+        (true, None),
+        (false, None),
+        (true, Some(true)),
+        (true, Some(false)),
+    ] {
+        let mut fixture = Fixture::new();
+        let state = state(&fixture);
+        let stored = state.join("stored");
+        std::fs::create_dir(&stored).unwrap();
+        let elsewhere = state.join("elsewhere");
+        if override_exists {
+            std::fs::create_dir(&elsewhere).unwrap();
+        }
+        fixture.session.cwd = stored.to_str().unwrap().into();
+        fixture.session.binding = Some(override_binding(&elsewhere));
+        let mut command = fixture.command(false);
+        let server = std::thread::spawn(move || {
+            let id = fixture.session.id;
+            let mut stream = accept(&fixture.listener);
+            fixture.bind(&mut stream);
+            let (request, command_id) = read_clear(&mut stream, id, 0);
+            match conflict {
+                None => reply(&mut stream, &request, cleared(command_id, &fixture.session)),
+                Some(still_set) => {
+                    refuse(
+                        &mut stream,
+                        &request,
+                        ProtocolError::new(
+                            ErrorCode::Conflict,
+                            "expected revision 0, current revision is 3",
+                        ),
+                    );
+                    let request = read(&mut stream);
+                    assert!(
+                        matches!(request.action, ClientAction::GetSession { session_id } if session_id == id)
+                    );
+                    let mut current = fixture.session.clone();
+                    current.metadata_revision = 3;
+                    if !still_set {
+                        current.binding.as_mut().unwrap().cwd_override = None;
+                    }
+                    reply(
+                        &mut stream,
+                        &request,
+                        ServerResult::Session(current.clone()),
+                    );
+                    if still_set {
+                        let (request, command_id) = read_clear(&mut stream, id, 3);
+                        reply(&mut stream, &request, cleared(command_id, &current));
+                    }
+                }
+            }
+            fixture.branch(&mut stream);
+            let (mut stream, run, request) =
+                fixture.turn(stream, Message::text(Role::User, "test input"));
+            let ClientAction::StartTurn(turn) = &request.action else {
+                unreachable!()
+            };
+            reply(&mut stream, &request, receipt(turn.id, &run));
+            let request = read(&mut stream);
+            assert_events(&request);
+            reply(
+                &mut stream,
+                &request,
+                ServerResult::Events(vec![
+                    node(
+                        &run,
+                        12,
+                        NodePayload::Message(Message::text(Role::Assistant, "done")),
+                    ),
+                    ended(&run, 13, RunState::Completed),
+                ]),
+            );
+        });
+        let output = command.output().unwrap();
+        server.join().unwrap();
+        assert!(output.status.success(), "{conflict:?}: {output:?}");
+        assert_eq!(output.stdout, b"done\n");
+        assert!(output.stderr.is_empty(), "{output:?}");
+    }
+}
+
 #[test]
 fn a_removed_process_directory_stops_a_chat_before_it_starts() {
     let fixture = Fixture::new();

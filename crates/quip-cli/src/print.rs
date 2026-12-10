@@ -109,7 +109,26 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
     };
     // Pi has no stored directory for an in-memory chat.
     if !ephemeral {
-        check_directory(&paths, &session)?;
+        match directory(&session) {
+            Directory::Stored {
+                stale_override: false,
+            } => {}
+            // Pi runs a chat in its stored directory whenever that exists,
+            // so the override an earlier "Continue in" left is cleared, as
+            // the terminal client clears it when it attaches.
+            Directory::Stored {
+                stale_override: true,
+            } => tokio::select! {
+                result = clear_override(&mut client, &session) => result?,
+                _ = interrupts.recv() => return Err(before_turn_interrupt()),
+            },
+            // Pi cannot record such a choice, so this case has no Pi text.
+            Directory::Override(cwd_override) => eprintln!(
+                "Using working directory {} (stored directory is missing)",
+                crate::terminal_safe(cwd_override)
+            ),
+            Directory::Missing => return Err(missing_directory(&paths, &session)),
+        }
     }
     tokio::select! {
         result = apply_setup(&mut client, session.id, &options.setup) => result?,
@@ -217,32 +236,104 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
     }
 }
 
-/// Pi stops print mode when a chat's stored directory no longer exists. A
-/// chat that the terminal client continued in another directory runs in
-/// that override while it exists, which Pi cannot record, so this says so
-/// on stderr.
-fn check_directory(paths: &RuntimePaths, session: &Session) -> Result<()> {
-    if Path::new(&session.cwd).exists() {
-        return Ok(());
-    }
-    if let Some(cwd_override) = session
+/// Where print mode runs a persistent chat. Pi runs a chat in its stored
+/// directory and stops print mode when that no longer exists. A chat that the
+/// terminal client continued in another directory runs in that override
+/// while the stored directory is missing.
+#[derive(Debug, PartialEq, Eq)]
+enum Directory<'a> {
+    /// The stored directory exists; an override is left from a time when it
+    /// did not.
+    Stored { stale_override: bool },
+    /// The stored directory is missing and this override exists.
+    Override(&'a str),
+    /// Neither the stored directory nor an override exists.
+    Missing,
+}
+
+/// Where `session` runs, by Pi's `existsSync` test of its stored directory.
+fn directory(session: &Session) -> Directory<'_> {
+    let cwd_override = session
         .binding
         .as_ref()
-        .and_then(|binding| binding.cwd_override.as_deref())
-        .filter(|cwd_override| Path::new(cwd_override).exists())
-    {
-        eprintln!(
-            "Using working directory {} (stored directory is missing)",
-            crate::terminal_safe(cwd_override)
-        );
-        return Ok(());
+        .and_then(|binding| binding.cwd_override.as_deref());
+    if Path::new(&session.cwd).exists() {
+        return Directory::Stored {
+            stale_override: cwd_override.is_some(),
+        };
     }
-    Err(Box::new(Failure::new(format!(
-        "Stored session working directory does not exist: {}\nSession file: {}\nCurrent working directory: {}",
-        session.cwd,
-        paths.database().display(),
-        crate::process_cwd()?.display()
-    ))))
+    match cwd_override.filter(|cwd_override| Path::new(cwd_override).exists()) {
+        Some(cwd_override) => Directory::Override(cwd_override),
+        None => Directory::Missing,
+    }
+}
+
+/// Pi's error for a chat whose stored directory no longer exists. The
+/// session file line names the journal, as `/session` does.
+fn missing_directory(paths: &RuntimePaths, session: &Session) -> Box<dyn Error> {
+    match crate::process_cwd() {
+        Ok(cwd) => Box::new(Failure::new(format!(
+            "Stored session working directory does not exist: {}\nSession file: {}\nCurrent working directory: {}",
+            session.cwd,
+            paths.database().display(),
+            cwd.display()
+        ))),
+        Err(error) => error,
+    }
+}
+
+/// Clears the directory override of `session` and of the agent chats that
+/// share it. When another client changed the chat first, the chat is read
+/// again and the override cleared once more if it is still set.
+async fn clear_override(client: &mut Client, session: &Session) -> Result<()> {
+    let mut expected_revision = session.metadata_revision;
+    let mut retried = false;
+    loop {
+        let command = CommandRequest::new(Command::SetSessionCwdOverride {
+            session_id: session.id,
+            expected_revision,
+            cwd: None,
+            descendants: true,
+        });
+        let action = ClientAction::SessionEnvironment(Box::new(command));
+        match tokio::time::timeout(Duration::from_secs(30), client.request(action)).await {
+            Ok(Ok(ServerResult::Command(_))) => return Ok(()),
+            Ok(Ok(_)) => return Err("daemon returned the wrong directory override receipt".into()),
+            Ok(Err(RuntimeError::Remote(error)))
+                if error.code == ErrorCode::Conflict && !retried =>
+            {
+                retried = true;
+                let ServerResult::Session(current) = request(
+                    client,
+                    ClientAction::GetSession {
+                        session_id: session.id,
+                    },
+                )
+                .await?
+                else {
+                    return Err("daemon returned the wrong session response".into());
+                };
+                match directory(&current) {
+                    Directory::Stored {
+                        stale_override: false,
+                    } => return Ok(()),
+                    Directory::Stored {
+                        stale_override: true,
+                    } => expected_revision = current.metadata_revision,
+                    // The stored directory went away meanwhile.
+                    Directory::Override(_) | Directory::Missing => {
+                        return Err(RuntimeError::Remote(error).into());
+                    }
+                }
+            }
+            Ok(Err(error)) => return Err(error.into()),
+            Err(_) => {
+                return Err(
+                    "daemon request timed out while clearing the directory override".into(),
+                );
+            }
+        }
+    }
 }
 
 fn before_turn_interrupt() -> Box<dyn Error> {
