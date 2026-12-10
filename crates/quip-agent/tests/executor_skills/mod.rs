@@ -471,3 +471,176 @@ async fn a_turn_without_file_access_keeps_loaded_skills_for_the_next_permitted_t
     assert!(!turn_tools(3).contains("ORIGINAL_LOADED_INSTRUCTIONS"));
     assert!(offers_load_skill(3));
 }
+
+/// A turn without file access still drops a loaded skill that this turn's
+/// catalog no longer lists, because its files were deleted or it was added
+/// to `disabled_skills`, and keeps the one it still lists, without reading
+/// its changed file.
+#[tokio::test]
+async fn a_turn_without_file_access_drops_a_loaded_skill_the_catalog_no_longer_lists() {
+    let server = FakeServer::start(vec![
+        tool_reply("kept", "load_skill", json!({"name":"fix-slop"})),
+        tool_reply("deleted", "load_skill", json!({"name":"tidy"})),
+        tool_reply("disabled", "load_skill", json!({"name":"terse"})),
+        answer("Loaded."),
+        answer("No file access."),
+    ])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let skills = fixture.root.path().join(".codex/skills");
+    for name in ["tidy", "terse"] {
+        std::fs::create_dir_all(skills.join(name)).unwrap();
+        std::fs::write(
+            skills.join(name).join("SKILL.md"),
+            format!(
+                "---\nname: {name}\ndescription: Shorten prose.\n---\n{}_LOADED_INSTRUCTIONS",
+                name.to_uppercase()
+            ),
+        )
+        .unwrap();
+    }
+    let (_, old_source) = install_skill(&mut fixture, "ORIGINAL_LOADED_INSTRUCTIONS");
+    assert_eq!(
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new())
+            .await
+            .unwrap(),
+        TurnOutcome::Completed
+    );
+    install_skill(&mut fixture, "REVISED_LOADED_INSTRUCTIONS");
+    std::fs::remove_dir_all(skills.join("tidy")).unwrap();
+    let catalog = discover(
+        &SkillPaths::from_home(fixture.root.path()),
+        &SkillSettings {
+            disabled_skills: vec!["terse".into()],
+            ..SkillSettings::default()
+        },
+        &DiscoveryLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(catalog.model_index().count(), 1);
+    fixture.executor.skill_catalog = Some(Arc::new(catalog));
+    begin_followup(&mut fixture, "Continue without file access.");
+    fixture.executor.permissions = Some(AgentPermissions {
+        files: AgentFileAccess::None,
+        shell: false,
+        ..AgentPermissions::FULL
+    });
+    assert_eq!(
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new())
+            .await
+            .unwrap(),
+        TurnOutcome::Completed
+    );
+    let edits = fixture
+        .history()
+        .into_iter()
+        .filter(|node| matches!(node.payload, NodePayload::ContextEdit { .. }))
+        .count();
+    assert_eq!(edits, 2, "one for each skill no longer listed");
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 5);
+    let tools = requests[4]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .map(|message| message["content"].as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(tools.contains(&old_source), "{tools}");
+    assert!(!tools.contains("REVISED_LOADED_INSTRUCTIONS"));
+    assert!(!tools.contains("TIDY_LOADED_INSTRUCTIONS"));
+    assert!(!tools.contains("TERSE_LOADED_INSTRUCTIONS"));
+    for name in ["tidy", "terse"] {
+        assert!(
+            tools.contains(&format!(
+                "Previously loaded skill {name:?} is unavailable for this turn: skill is not present in this catalog."
+            )),
+            "{tools}"
+        );
+    }
+    assert!(!tools.contains("\"fix-slop\" is unavailable"));
+}
+
+/// Settings that take file reads away while the turn reads its loaded
+/// skills again discard what it read: the request keeps the body loaded
+/// before, as a turn that started without file access does.
+#[tokio::test]
+async fn a_narrowing_while_loaded_skills_are_read_keeps_the_earlier_bodies() {
+    let server = FakeServer::start(vec![
+        tool_reply("skill", "load_skill", json!({"name":"fix-slop"})),
+        answer("Loaded."),
+        answer("Narrowed while reading."),
+    ])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let (_, old_source) = install_skill(&mut fixture, "ORIGINAL_LOADED_INSTRUCTIONS");
+    assert_eq!(
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new())
+            .await
+            .unwrap(),
+        TurnOutcome::Completed
+    );
+    let (_, new_source) = install_skill(&mut fixture, "REVISED_LOADED_INSTRUCTIONS");
+    let read = stored_at(&fixture, &new_source);
+    // The settings narrow as the turn stores the body it read again.
+    fixture.executor.permission_ceiling = Some(Arc::new(move || {
+        quip_agent::executor::Ceiling::Ready(if read.exists() {
+            AgentPermissions {
+                files: AgentFileAccess::None,
+                shell: false,
+                ..AgentPermissions::FULL
+            }
+        } else {
+            AgentPermissions::FULL
+        })
+    }));
+    begin_followup(&mut fixture, "Continue.");
+    assert_eq!(
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new())
+            .await
+            .unwrap(),
+        TurnOutcome::Completed
+    );
+    assert!(
+        fixture
+            .history()
+            .iter()
+            .all(|node| !matches!(node.payload, NodePayload::ContextEdit { .. }))
+    );
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 3);
+    let tools = requests[2]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .map(|message| message["content"].as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(tools.contains(&old_source), "{tools}");
+    assert!(!tools.contains("REVISED_LOADED_INSTRUCTIONS"));
+    assert!(
+        !requests[2]["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|tool| tool["function"]["name"] == "load_skill")
+    );
+}
+
+/// Where the turn stores `source` once it reads it as a loaded skill.
+pub(super) fn stored_at(fixture: &Fixture, source: &str) -> std::path::PathBuf {
+    let reference = BlobStore::in_memory()
+        .put(source.as_bytes(), "text/markdown", u64::MAX)
+        .unwrap();
+    fixture.root.path().join("blobs").join(reference.sha256)
+}

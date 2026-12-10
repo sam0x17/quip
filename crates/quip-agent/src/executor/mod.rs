@@ -284,12 +284,17 @@ impl Executor {
                         lease,
                         &mut loaded.branch,
                         &loaded.projection,
+                        permissions,
                         &cancellation,
                     )
                     .await
                 {
-                    Ok(true) => continue,
-                    Ok(false) => {}
+                    Ok(skills::Refresh::Edited) => continue,
+                    Ok(skills::Refresh::Unchanged) => {}
+                    Ok(skills::Refresh::Retry) => {
+                        skills_refreshed = false;
+                        continue;
+                    }
                     Err(ExecutorError::Invariant(reason)) => {
                         return self.block(lease, reason).await;
                     }

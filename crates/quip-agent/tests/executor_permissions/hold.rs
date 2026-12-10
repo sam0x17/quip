@@ -316,6 +316,83 @@ async fn cancelling_a_held_turn_pauses_it() {
     assert!(system_patches(&fixture).is_empty());
 }
 
+/// Settings that break while the turn reads its loaded skills again keep
+/// what it read out of the context until they read: the turn waits, then
+/// reads the skills again against what the fixed settings allow.
+#[tokio::test]
+async fn settings_that_break_while_loaded_skills_are_read_hold_the_new_bodies() {
+    let mut model = ScriptedModel::start(false).await;
+    let mut fixture = Fixture::new(model.endpoint.clone());
+    skill_execution::install_skill(&mut fixture, "ORIGINAL_LOADED_INSTRUCTIONS");
+    let script = async {
+        let (stream, _) = model.next().await;
+        respond(
+            stream,
+            "text/event-stream",
+            &tool_reply("skill", "load_skill", json!({"name": "fix-slop"})).bytes,
+        )
+        .await;
+        let (stream, _) = model.next().await;
+        say(stream, "Loaded.").await;
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            fixture
+                .executor
+                .execute(fixture.run.lease(), Cancellation::new()),
+            script
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(outcome.unwrap(), TurnOutcome::Completed);
+    let (_, revised) = skill_execution::install_skill(&mut fixture, "REVISED_LOADED_INSTRUCTIONS");
+    let read = skill_execution::stored_at(&fixture, &revised);
+    let released = Arc::new(AtomicBool::new(false));
+    let fixed = released.clone();
+    // The file breaks as the turn stores the body it read again.
+    fixture.executor.permission_ceiling = Some(Arc::new(move || {
+        if !fixed.load(Ordering::SeqCst) && read.exists() {
+            executor::Ceiling::Held { keys: KEYS.into() }
+        } else {
+            executor::Ceiling::Ready(AgentPermissions::FULL)
+        }
+    }));
+    let observer = recorder(&mut fixture);
+    skill_execution::begin_followup(&mut fixture, "Use the revised instructions.");
+    let edits = |fixture: &Fixture| {
+        fixture
+            .history()
+            .into_iter()
+            .filter(|node| matches!(node.payload, NodePayload::ContextEdit { .. }))
+            .count()
+    };
+    let script = async {
+        until_held(&observer).await;
+        assert_no_request(&mut model).await;
+        assert_eq!(edits(&fixture), 0, "nothing read enters the context");
+        released.store(true, Ordering::SeqCst);
+        let (stream, request) = model.next().await;
+        say(stream, "Refreshed.").await;
+        request
+    };
+    let (outcome, request) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            fixture
+                .executor
+                .execute(fixture.run.lease(), Cancellation::new()),
+            script
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(outcome.unwrap(), TurnOutcome::Completed);
+    assert_eq!(edits(&fixture), 1);
+    let context = request["messages"].to_string();
+    assert!(context.contains("REVISED_LOADED_INSTRUCTIONS"), "{context}");
+    assert!(!context.contains("ORIGINAL_LOADED_INSTRUCTIONS"));
+}
+
 /// A browser adapter whose settings read the way a careless one would: no
 /// tools while the shared ceiling is held. `arm` makes its next revision
 /// read find the file just broken.
