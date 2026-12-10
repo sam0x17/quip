@@ -1,7 +1,7 @@
 //! Pause causes, ancestor pauses, root holds and one-turn answer runs.
 
 use super::*;
-use quip_store::{AgentClaim, RunFence};
+use quip_store::{AgentClaim, MailLimits, RunFence};
 
 /// A running child, its claimed run and its executor's actor.
 fn running(fixture: &mut Fixture) -> (AgentRecord, RunLease, AgentActor) {
@@ -919,4 +919,70 @@ fn every_resume_tells_the_resumed_run_after_any_answer_run() {
         resume_notes(&fixture, child.id),
         ["Your pause ended. Continue your assignment."]
     );
+}
+
+/// Each answer run counts toward the hourly cap on mail-started turns,
+/// although every one resumes the same paused run.
+#[test]
+fn answer_runs_on_one_paused_run_count_toward_the_hourly_cap() {
+    const HOUR: u64 = 60 * 60 * 1_000;
+    let mut fixture = Fixture::new();
+    fixture.store.set_mail_limits(MailLimits {
+        spacing_ms: 0,
+        hourly_cap: 2,
+        ..MailLimits::default()
+    });
+    let root = fixture.root;
+    let (child, child_lease, _) = running(&mut fixture);
+    let parent = parent(&mut fixture);
+    fixture
+        .operation(parent, &change(&child, AgentState::Paused))
+        .unwrap();
+    stop_at_boundary(&mut fixture, child_lease);
+    fixture
+        .store
+        .settle_agent_turn(child_lease.run_id, 9)
+        .unwrap();
+    for at in [10, 20] {
+        fixture
+            .operation(
+                parent,
+                &send(root, child.id, MailKind::Question, None, "Which file?"),
+            )
+            .unwrap();
+        let answer = claim(&mut fixture, child.id, at).expect("an answer run");
+        assert_eq!(answer.run.id, child_lease.run_id);
+        stage(&mut fixture, &child, answer.run.lease());
+        fixture
+            .store
+            .execute(
+                &CommandRequest::new(Command::EndAnswerRun {
+                    lease: answer.run.lease(),
+                }),
+                at + 1,
+            )
+            .unwrap();
+        fixture.store.settle_agent_turn(answer.run.id, at + 1).unwrap();
+    }
+    let held = accepted(
+        fixture
+            .operation(
+                parent,
+                &send(root, child.id, MailKind::Question, None, "And now?"),
+            )
+            .unwrap(),
+    );
+    assert_eq!(
+        delivery(&held).decision,
+        DeliveryDecision::Deferred { until: 10 + HOUR }
+    );
+    assert_eq!(
+        fixture
+            .store
+            .try_claim_agent_turn(child.id, "fixture-qwen", 30)
+            .unwrap(),
+        AgentClaim::Deferred(10 + HOUR)
+    );
+    let answer = claim(&mut fixture, child.id, 10 + HOUR).expect("an answer run after the hour");
+    assert_eq!(answer.run.id, child_lease.run_id);
 }

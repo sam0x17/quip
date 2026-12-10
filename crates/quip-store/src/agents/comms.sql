@@ -30,6 +30,16 @@ ALTER TABLE agent_turns ADD COLUMN settled_at INTEGER CHECK(settled_at >= 0);
 ALTER TABLE agent_turns ADD COLUMN responded INTEGER CHECK(responded IN (0, 1));
 CREATE INDEX agent_turns_mail_started ON agent_turns(session_id, started_at)
     WHERE mail_started = 1;
+-- When each mail-started turn began, for the hourly cap. A turn row is reused
+-- by every claim of its run, such as each answer run that resumes one paused
+-- run, so each start is logged here. Starts older than an hour are pruned.
+CREATE TABLE agent_mail_starts (
+    session_id TEXT NOT NULL,
+    started_at INTEGER NOT NULL CHECK(started_at >= 0),
+    run_id TEXT NOT NULL,
+    FOREIGN KEY(run_id, session_id) REFERENCES runs(id, session_id)
+) STRICT;
+CREATE INDEX agent_mail_starts_session ON agent_mail_starts(session_id, started_at);
 
 -- Consecutive update-only exchanges on each parent/child edge, counted on
 -- either side. `step` is the node that ended the last step counted, so a

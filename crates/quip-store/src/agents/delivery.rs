@@ -45,9 +45,28 @@ pub(super) const LATEST_MAIL_TURN: &str = "SELECT settled_at FROM agent_turns
 
 /// When the session started the mail-started turn that is `?3` turns older
 /// than its latest within the hour after `?2`.
-pub(super) const HOURLY_MAIL_TURNS: &str = "SELECT started_at FROM agent_turns
-     WHERE session_id = ?1 AND mail_started = 1 AND started_at > ?2
+pub(super) const HOURLY_MAIL_TURNS: &str = "SELECT started_at FROM agent_mail_starts
+     WHERE session_id = ?1 AND started_at > ?2
      ORDER BY started_at DESC LIMIT 1 OFFSET ?3";
+
+/// Log that a mail-started turn of `id` began in `run` at `now`, for the
+/// hourly cap, and forget its starts that the cap no longer counts.
+pub(in crate::agents) fn log_mail_start(
+    c: &Connection,
+    id: SessionId,
+    run: RunId,
+    now: TimestampMs,
+) -> Result<()> {
+    c.execute(
+        "DELETE FROM agent_mail_starts WHERE session_id = ?1 AND started_at <= ?2",
+        params![id.to_string(), sql_integer(now.saturating_sub(HOUR_MS))?],
+    )?;
+    c.execute(
+        "INSERT INTO agent_mail_starts(session_id, started_at, run_id) VALUES (?1, ?2, ?3)",
+        params![id.to_string(), sql_integer(now)?, run.to_string()],
+    )?;
+    Ok(())
+}
 
 /// The earliest time rate limits let a mail-started turn begin for `id`, if
 /// that is later than `now`. Unread user-origin mail is exempt.

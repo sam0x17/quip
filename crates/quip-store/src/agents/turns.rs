@@ -540,6 +540,7 @@ fn answer(
             sql_integer(now)?
         ],
     )?;
+    delivery::log_mail_start(c, id, run.id, now)?;
     Ok(AgentClaim::Started(Box::new(AgentTurnClaim {
         run,
         agent,
@@ -718,6 +719,9 @@ fn work(
             recovering
         ],
     )?;
+    if mail_started && !recovering {
+        delivery::log_mail_start(c, id, run.id, now)?;
+    }
     Ok(AgentClaim::Started(Box::new(AgentTurnClaim {
         run,
         agent,
