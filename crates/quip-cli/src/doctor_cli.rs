@@ -150,7 +150,7 @@ pub(crate) async fn run(
     } else {
         CredentialMode::Foreground
     };
-    let settings = check_settings(
+    check_settings(
         &mut report,
         paths,
         &executable,
@@ -159,7 +159,7 @@ pub(crate) async fn run(
         live_context,
     );
     if let Some(source) = snapshots {
-        environments::check(&mut report, paths, source, settings.as_ref()).await;
+        environments::check(&mut report, paths, source).await;
     }
 
     report.write(json, io::stdout().lock())?;
@@ -472,7 +472,6 @@ async fn check_linger(report: &mut Report, runner: &dyn CommandRunner, uid: u32,
     }
 }
 
-/// The checks of the saved settings, which returns them when they load.
 fn check_settings(
     report: &mut Report,
     paths: &RuntimePaths,
@@ -480,12 +479,12 @@ fn check_settings(
     daemon: Option<&LifecycleStatus>,
     credential_mode: CredentialMode,
     live_context: Option<u64>,
-) -> Option<Settings> {
+) {
     let store = match SettingsStore::open(&paths.config) {
         Ok(store) => store,
         Err(error) => {
             report.record("desired_settings", Status::Failed, error.to_string());
-            return None;
+            return;
         }
     };
     let snapshot: Option<SettingsSnapshot> = match store.load() {
@@ -507,7 +506,7 @@ fn check_settings(
         }
         Err(error) => {
             report.record("desired_settings", Status::Failed, error.to_string());
-            return None;
+            return;
         }
     };
     match store.load_applied(&paths.state) {
@@ -520,17 +519,17 @@ fn check_settings(
         Err(error) => report.record("applied_settings", Status::Failed, error.to_string()),
     }
 
-    let snapshot = snapshot?;
-    check_backend(
-        report,
-        &snapshot.settings,
-        paths,
-        executable,
-        credential_mode,
-    );
-    check_context(report, &snapshot.settings, paths, live_context);
-    check_lightpanda(report, &snapshot.settings);
-    Some(snapshot.settings)
+    if let Some(snapshot) = snapshot {
+        check_backend(
+            report,
+            &snapshot.settings,
+            paths,
+            executable,
+            credential_mode,
+        );
+        check_context(report, &snapshot.settings, paths, live_context);
+        check_lightpanda(report, &snapshot.settings);
+    }
 }
 
 /// Report the requested and effective context ceilings and why they differ.

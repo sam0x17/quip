@@ -5,7 +5,7 @@
 //! the settings, never a name or value from a snapshot.
 
 use super::{Report, Status};
-use quip_runtime::{Client, EnvironmentStore, RuntimeError, RuntimePaths, Settings};
+use quip_runtime::{Client, EnvironmentStore, RuntimeError, RuntimePaths, Settings, SettingsStore};
 use quip_types::*;
 use std::{
     collections::BTreeMap,
@@ -33,12 +33,7 @@ struct Snapshots {
     missing: Vec<SnapshotHolder>,
 }
 
-pub(super) async fn check(
-    report: &mut Report,
-    paths: &RuntimePaths,
-    source: Source,
-    settings: Option<&Settings>,
-) {
+pub(super) async fn check(report: &mut Report, paths: &RuntimePaths, source: Source) {
     let snapshots = match tokio::time::timeout(Duration::from_secs(8), read(paths, source)).await {
         Ok(Ok(snapshots)) => snapshots,
         Ok(Err(problem)) => {
@@ -62,10 +57,14 @@ pub(super) async fn check(
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_millis() as TimestampMs);
     report_snapshots(report, &snapshots, now);
-    let Some(settings) = settings else {
+    // Settings that do not load were reported by `desired_settings`.
+    let Some(settings) = SettingsStore::open(&paths.config)
+        .and_then(|store| store.load())
+        .ok()
+    else {
         return;
     };
-    let servers = credential_servers(settings);
+    let servers = credential_servers(&settings.settings);
     // Only root chats connect to MCP servers, and a snapshot whose file is
     // gone was reported above.
     let roots: Vec<_> = snapshots
