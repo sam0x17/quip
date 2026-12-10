@@ -66,6 +66,8 @@ pub(crate) async fn wait_events(
             .is_some_and(|(snapshot, (watch, _))| !only_growth(snapshot, watch));
         if page.is_none() || committed || after_commits {
             page = Some(read(journal, session_id, after, limit).await?);
+            #[cfg(test)]
+            tests::after_read().await;
         }
         let read_events = &page.as_ref().expect("the journal was read above").events;
         let fresh = !read_events.is_empty() || snapshot.is_some();

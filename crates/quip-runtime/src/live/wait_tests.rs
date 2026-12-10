@@ -1,11 +1,34 @@
 use super::*;
 use crate::journal::{CommitBus, Job};
 use quip_store::{BlobStore, Store, StoreError};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+use std::{
+    cell::RefCell,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
 use tokio::{sync::mpsc, task::JoinHandle, time::timeout};
+
+type Landing = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+tokio::task_local! {
+    /// What lands once between a wait's journal read and its answer, for a
+    /// wait running on this task.
+    static AFTER_READ: RefCell<Option<Landing>>;
+}
+
+/// Runs what the test set with [`AFTER_READ`], the first time it is called.
+pub(super) async fn after_read() {
+    if let Some(landing) = AFTER_READ
+        .try_with(|landing| landing.borrow_mut().take())
+        .ok()
+        .flatten()
+    {
+        landing.await;
+    }
+}
 
 const WAIT: Duration = Duration::from_secs(5);
 /// A wake must come well before a long wait's deadline.
@@ -463,6 +486,50 @@ async fn a_later_phase_of_the_followed_stream_is_answered_with_the_commits_befor
         assert_eq!(woken.preview, Some(snapshot.clone()), "{phase:?}");
         (followed, head) = (snapshot, committed.last_event);
     }
+}
+
+#[tokio::test]
+async fn a_wait_answers_with_the_snapshot_it_took_before_reading() {
+    let fixture = Arc::new(Fixture::new());
+    let id = fixture.create().await;
+    let head = fixture.head(id).await;
+    let lease = RunLease {
+        run_id: RunId::new(),
+        epoch: 1,
+    };
+    let observer = fixture.previews.begin(lease);
+    let watching = |after_event| WaitEvents {
+        preview: Some(PreviewWatch {
+            run_id: lease.run_id,
+            after: None,
+        }),
+        ..after(id, after_event)
+    };
+    // Between the wait's read and its answer, the executor commits one
+    // stream's message and begins the next stream.
+    let next = preview(lease, "next", 1);
+    let landing: Landing = Box::pin({
+        let (fixture, observer, next) = (fixture.clone(), observer.clone(), next.clone());
+        async move {
+            fixture.rename(id, "the message before it").await;
+            observer.observe(&next);
+        }
+    });
+    let answered = AFTER_READ
+        .scope(RefCell::new(Some(landing)), fixture.wait(watching(0)))
+        .await
+        .unwrap();
+    assert_eq!(sequences(&answered), (1..=head).collect::<Vec<_>>());
+    assert_eq!(answered.session_head, head);
+    assert!(
+        answered.preview.is_none(),
+        "the answer carries a stream that began after its read"
+    );
+
+    // The next wait has the message, then the stream after it.
+    let following = fixture.wait(watching(answered.head)).await.unwrap();
+    assert_eq!(sequences(&following), vec![head + 1]);
+    assert_eq!(following.preview, Some(next));
 }
 
 #[tokio::test]
