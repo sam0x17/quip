@@ -117,10 +117,19 @@ done
         Err(McpError::Disabled)
     ));
     assert!(!session.is_connected());
+    assert_eq!(session.offered_tools().count(), 0);
 
     let defs = session.definitions(&token).await.unwrap();
     assert_eq!(defs.len(), 2);
     assert_eq!(defs[0].name, "mcp__fixture__echo");
+    // Discovery order is the server's; the offered list is in model-name order.
+    assert_eq!(
+        session.offered_tools().collect::<Vec<_>>(),
+        [
+            ("mcp__fixture__cancel_me", "cancel_me"),
+            ("mcp__fixture__echo", "echo")
+        ]
+    );
     let checks = Cell::new(0);
     assert!(matches!(
         session
@@ -161,6 +170,11 @@ done
             .await,
         Err(McpError::InvalidCall)
     ));
+    // The rediscovery that refused the call replaced the offered tools.
+    assert_eq!(
+        session.offered_tools().collect::<Vec<_>>(),
+        [("mcp__fixture__cancel_me", "cancel_me")]
+    );
 
     let cancel = Cancellation::new();
     let arguments = json!({});
@@ -199,6 +213,7 @@ done
 
     assert!(session.close());
     assert!(!session.is_connected());
+    assert_eq!(session.offered_tools().count(), 0);
     assert_child_reaped(wait_for_file(root.path().join("pid")).await);
 }
 
@@ -432,6 +447,14 @@ async fn standard_http_discovers_pages_and_receives_sse() {
     let definitions = session.definitions(&token).await.unwrap();
     assert_eq!(definitions.len(), 2);
     assert!(definitions[0].name.starts_with("mcp__fixture__check_name_"));
+    // A shortened model name still maps to the name the server gave.
+    assert_eq!(
+        session.offered_tools().collect::<Vec<_>>(),
+        [
+            (definitions[0].name.as_str(), "check.name"),
+            (definitions[1].name.as_str(), "second")
+        ]
+    );
     let result = session
         .call_if(
             &definitions[0].name,

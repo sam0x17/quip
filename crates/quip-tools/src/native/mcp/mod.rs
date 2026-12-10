@@ -138,6 +138,16 @@ impl McpSession {
                 .is_some_and(Connection::list_changed)
     }
 
+    /// The tools the last successful discovery offered, as each tool's name
+    /// for the model (prefixed, and shortened with a hash when the server's
+    /// name does not fit) and the name the server gave it, in model-name
+    /// order. Empty before discovery, after a failed one, and after `close`.
+    pub fn offered_tools(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.tools
+            .iter()
+            .map(|(prefixed, raw)| (prefixed.as_str(), raw.as_str()))
+    }
+
     pub fn close(&mut self) -> bool {
         self.tools.clear();
         self.connection.take().is_some()
