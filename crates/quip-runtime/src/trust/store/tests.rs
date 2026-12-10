@@ -1,0 +1,821 @@
+use super::*;
+use std::{os::unix::fs::PermissionsExt, sync::mpsc, thread, time::Duration};
+use tempfile::TempDir;
+
+fn new_store() -> (TempDir, TrustStore) {
+    let state = tempfile::tempdir().unwrap();
+    let store = TrustStore::new(state.path());
+    (state, store)
+}
+
+fn unknown(_: SessionId) -> ChatPresence {
+    ChatPresence::Unknown
+}
+
+fn mode(path: &Path) -> u32 {
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+/// A well-formed digest that differs by `seed`.
+fn fake_digest(seed: usize) -> String {
+    format!("sha256:{:064x}", seed)
+}
+
+/// An approved manifest of `count` MCP servers with summaries of
+/// `summary_bytes` bytes.
+fn manifest(count: usize, summary_bytes: usize) -> ApprovedManifest {
+    ApprovedManifest {
+        manifest_digest: fake_digest(count),
+        entries: (0..count)
+            .map(|index| {
+                (
+                    format!("mcp/server-{index:02}"),
+                    ApprovedEntry {
+                        entry_digest: fake_digest(index),
+                        definition: fake_digest(index + 1),
+                        executable: Some(fake_digest(index + 2)),
+                        referenced: fake_digest(index + 3),
+                        kind: ResourceKind::McpStdio,
+                        summary: "s".repeat(summary_bytes),
+                    },
+                )
+            })
+            .collect(),
+    }
+}
+
+fn record(trusted: bool, revision: u64, decided_by: DecidedBy) -> Record {
+    Record {
+        trusted,
+        revision,
+        decided_at_ms: 1,
+        decided_by,
+        approved: None,
+    }
+}
+
+fn test_grant(root: &str, trusted: bool, revision: u64, last_used_ms: u64) -> Grant {
+    Grant {
+        root: root.into(),
+        trusted,
+        revision,
+        decided_at_ms: 1,
+        last_used_ms,
+        approved: None,
+    }
+}
+
+/// Writes `file` as `projects.json` without the store, privately.
+fn plant(store: &TrustStore, file: &StoreFile) {
+    plant_bytes(store, &serde_json::to_vec(file).unwrap());
+}
+
+fn plant_bytes(store: &TrustStore, bytes: &[u8]) {
+    let path = store.path();
+    let directory = path.parent().unwrap();
+    fs::create_dir_all(directory).unwrap();
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+    // Replace rather than rewrite, so the status always changes.
+    let temporary = directory.join("planted.tmp");
+    fs::write(&temporary, bytes).unwrap();
+    fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::rename(&temporary, &path).unwrap();
+}
+
+fn file_with(revision: u64) -> StoreFile {
+    StoreFile {
+        version: STORE_VERSION,
+        revision,
+        ..StoreFile::default()
+    }
+}
+
+#[test]
+fn decisions_round_trip_through_a_private_file() {
+    let (state, store) = new_store();
+    assert!(store.snapshot().file.records.is_empty());
+    assert!(
+        !state.path().join("trust").exists(),
+        "reading creates nothing"
+    );
+    let session = SessionId::new();
+    let revision = store
+        .update(&unknown, |change| {
+            change.set_record("/work", true, DecidedBy::Tui, None);
+            change.set_record(
+                "/work/foo",
+                true,
+                DecidedBy::Parent("/work".into()),
+                Some(manifest(2, 16)),
+            );
+            change.set_grant(session, "/work/bar", false, None);
+            Ok(change.revision())
+        })
+        .unwrap();
+    assert_eq!(revision, 1);
+    assert_eq!(mode(&state.path().join("trust")), 0o700);
+    assert_eq!(mode(&store.path()), 0o600);
+    assert!(state.path().join("trust/lock").exists());
+
+    let fresh = TrustStore::new(state.path());
+    let snapshot = fresh.snapshot();
+    assert_eq!(snapshot.problem, None);
+    let file = &snapshot.file;
+    assert_eq!((file.version, file.revision), (1, 1));
+    assert_eq!(file.records["/work"].decided_by, DecidedBy::Tui);
+    assert_eq!(file.records["/work"].revision, 1);
+    assert_eq!(
+        file.records["/work/foo"]
+            .approved
+            .as_ref()
+            .unwrap()
+            .entries
+            .len(),
+        2
+    );
+    assert_eq!(file.sessions[&session].root, "/work/bar");
+    assert!(!file.sessions[&session].trusted);
+    assert_eq!(**file, *store.snapshot().file);
+
+    // The JSON shape the design names.
+    let json: serde_json::Value = serde_json::from_slice(&fs::read(store.path()).unwrap()).unwrap();
+    assert_eq!(json["version"], 1);
+    assert_eq!(json["records"]["/work"]["decided_by"], "tui");
+    assert_eq!(
+        json["records"]["/work/foo"]["decided_by"],
+        serde_json::json!({ "parent": "/work" })
+    );
+    let entry = &json["records"]["/work/foo"]["approved"]["entries"]["mcp/server-00"];
+    assert_eq!(entry["kind"], "mcp_stdio");
+    assert_eq!(entry["entry_digest"], fake_digest(0));
+    assert_eq!(json["sessions"][session.to_string()]["root"], "/work/bar");
+    assert!(
+        json["sessions"][session.to_string()]
+            .get("approved")
+            .is_none()
+    );
+}
+
+#[test]
+fn every_write_takes_the_next_revision_and_an_unchanged_one_writes_nothing() {
+    let (_state, store) = new_store();
+    for expected in 1..=3 {
+        let revision = store
+            .update(&unknown, |change| {
+                change.set_record(&format!("/p{expected}"), true, DecidedBy::Cli, None);
+                Ok(change.revision())
+            })
+            .unwrap();
+        assert_eq!(revision, expected);
+    }
+    let before = fs::read(store.path()).unwrap();
+    store
+        .update(&unknown, |change| {
+            assert!(change.remove_record("/missing").is_none());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(fs::read(store.path()).unwrap(), before);
+    assert_eq!(store.snapshot().file.revision, 3);
+    // Each record keeps the revision of the write that set it.
+    let file = store.snapshot().file.clone();
+    assert_eq!(
+        file.records
+            .values()
+            .map(|r| r.revision)
+            .collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+}
+
+#[test]
+fn a_write_applies_on_top_of_another_writers_change() {
+    let (state, first) = new_store();
+    let second = TrustStore::new(state.path());
+    first
+        .update(&unknown, |change| {
+            change.set_record("/a", true, DecidedBy::Tui, None);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(second.snapshot().file.records.len(), 1);
+    second
+        .update(&unknown, |change| {
+            change.set_record("/b", false, DecidedBy::Cli, None);
+            Ok(())
+        })
+        .unwrap();
+    // `first` cached revision 1 but reads the file again under the lock.
+    first
+        .update(&unknown, |change| {
+            assert_eq!(change.file().revision, 2);
+            change.set_record("/c", true, DecidedBy::Tui, None);
+            Ok(())
+        })
+        .unwrap();
+    let file = second.snapshot().file.clone();
+    assert_eq!(file.revision, 3);
+    assert_eq!(
+        file.records.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["/a", "/b", "/c"]
+    );
+}
+
+#[test]
+fn a_write_waits_for_the_store_lock() {
+    let (state, store) = new_store();
+    store.update(&unknown, |_| Ok(())).unwrap();
+    let directory = Directory::create(&state.path().join("trust")).unwrap();
+    let held = directory.lock(LOCK).unwrap();
+    let (sender, receiver) = mpsc::channel();
+    let path = state.path().to_path_buf();
+    let writer = thread::spawn(move || {
+        TrustStore::new(&path)
+            .update(&unknown, |change| {
+                change.set_record("/x", true, DecidedBy::Cli, None);
+                Ok(())
+            })
+            .unwrap();
+        sender.send(()).unwrap();
+    });
+    assert!(receiver.recv_timeout(Duration::from_millis(300)).is_err());
+    assert!(!store.path().exists(), "nothing was written while locked");
+    fs2::FileExt::unlock(&held).unwrap();
+    drop(held);
+    receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+    writer.join().unwrap();
+    assert!(store.snapshot().file.records.contains_key("/x"));
+}
+
+#[test]
+fn an_invalid_store_is_reported_never_overwritten_and_refuses_writes() {
+    let cases: [(&str, &[u8], &str); 4] = [
+        ("malformed", b"{\"version\": 1, \"revision\": ", "not a valid trust store"),
+        (
+            "unknown version",
+            b"{\"version\": 2, \"revision\": 0}",
+            "unknown trust store version 2",
+        ),
+        (
+            "unknown field",
+            b"{\"version\": 1, \"revision\": 0, \"extra\": true}",
+            "not a valid trust store",
+        ),
+        (
+            "untrusted approval",
+            br#"{"version": 1, "revision": 1, "records": {"/p": {"trusted": false, "revision": 1, "decided_at_ms": 0, "decided_by": "tui", "approved": {"manifest_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000", "entries": {}}}}}"#,
+            "an untrusted decision approves resources",
+        ),
+    ];
+    for (name, bytes, reason) in cases {
+        let (_state, store) = new_store();
+        plant_bytes(&store, bytes);
+        let snapshot = store.snapshot();
+        let problem = snapshot
+            .problem
+            .as_deref()
+            .unwrap_or_else(|| panic!("{name}"));
+        assert!(problem.contains(reason), "{name}: {problem}");
+        assert!(
+            problem.starts_with(&store.path().display().to_string()),
+            "{name}"
+        );
+        assert!(snapshot.unreadable, "{name}: no good parse in this process");
+        assert!(snapshot.file.records.is_empty());
+        let error = store
+            .update(&unknown, |change| {
+                change.set_record("/x", true, DecidedBy::Cli, None);
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "trust store is invalid; move it aside: {}",
+                store.path().display()
+            ),
+            "{name}"
+        );
+        assert_eq!(fs::read(store.path()).unwrap(), bytes, "{name}");
+    }
+}
+
+#[test]
+fn a_store_readable_by_others_is_refused() {
+    let (_state, store) = new_store();
+    store
+        .update(&unknown, |change| {
+            change.set_record("/x", true, DecidedBy::Cli, None);
+            Ok(())
+        })
+        .unwrap();
+    let before = fs::read(store.path()).unwrap();
+    fs::set_permissions(store.path(), fs::Permissions::from_mode(0o644)).unwrap();
+    let fresh = TrustStore::new(store.path().parent().unwrap().parent().unwrap());
+    let snapshot = fresh.snapshot();
+    assert!(snapshot.problem.as_deref().unwrap().contains("private"));
+    assert!(snapshot.unreadable);
+    assert!(matches!(
+        fresh.update(&unknown, |_| Ok(())),
+        Err(TrustError::StoreInvalid(_))
+    ));
+    assert_eq!(fs::read(store.path()).unwrap(), before);
+    assert_eq!(mode(&store.path()), 0o644, "the mode is not repaired");
+}
+
+#[test]
+fn readers_keep_the_last_good_decisions_when_the_file_turns_invalid() {
+    let (_state, store) = new_store();
+    store
+        .update(&unknown, |change| {
+            change.set_record("/x", false, DecidedBy::Tui, None);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(store.snapshot().file.records.len(), 1);
+    plant_bytes(&store, b"not json");
+    let snapshot = store.snapshot();
+    assert!(snapshot.problem.is_some());
+    assert!(!snapshot.unreadable);
+    assert!(
+        !snapshot.file.records["/x"].trusted,
+        "the untrusted record still applies"
+    );
+    // A good file again clears the problem.
+    let mut file = file_with(5);
+    file.records
+        .insert("/y".into(), record(true, 5, DecidedBy::Cli));
+    plant(&store, &file);
+    let snapshot = store.snapshot();
+    assert_eq!(snapshot.problem, None);
+    assert_eq!(*snapshot.file, file);
+    // A missing file means no decisions.
+    fs::remove_file(store.path()).unwrap();
+    let snapshot = store.snapshot();
+    assert_eq!(snapshot.problem, None);
+    assert!(snapshot.file.records.is_empty());
+}
+
+#[test]
+fn an_unchanged_file_is_parsed_once() {
+    let (_state, store) = new_store();
+    store
+        .update(&unknown, |change| {
+            change.set_record("/x", true, DecidedBy::Tui, None);
+            Ok(())
+        })
+        .unwrap();
+    let first = store.snapshot();
+    let second = store.snapshot();
+    assert!(Arc::ptr_eq(&first, &second));
+    let mut file = (*first.file).clone();
+    file.revision += 1;
+    file.records
+        .insert("/z".into(), record(true, file.revision, DecidedBy::Cli));
+    plant(&store, &file);
+    let third = store.snapshot();
+    assert!(!Arc::ptr_eq(&second, &third));
+    assert!(third.file.records.contains_key("/z"));
+}
+
+#[test]
+fn malformed_contents_are_named_without_quoting_the_file() {
+    let good = |change: fn(&mut StoreFile)| {
+        let mut file = file_with(4);
+        file.records
+            .insert("/p".into(), record(true, 2, DecidedBy::Tui));
+        let mut derived = record(true, 3, DecidedBy::Parent("/p".into()));
+        derived.approved = Some(manifest(1, 8));
+        file.records.insert("/p/q".into(), derived);
+        file.sessions
+            .insert(SessionId::new(), test_grant("/p/q", true, 4, 1));
+        change(&mut file);
+        serde_json::to_vec(&file).unwrap()
+    };
+    assert_eq!(parse(&good(|_| {})).map(|_| ()), Ok(()));
+    type Edit = fn(&mut StoreFile);
+    let cases: [(Edit, &str); 10] = [
+        (
+            |file| {
+                let record = file.records.remove("/p").unwrap();
+                file.records.insert("/p/".into(), record);
+            },
+            "not a canonical absolute path",
+        ),
+        (
+            |file| {
+                let record = file.records.remove("/p").unwrap();
+                file.records.insert("relative".into(), record);
+            },
+            "not a canonical absolute path",
+        ),
+        (
+            |file| file.records.get_mut("/p").unwrap().revision = 9,
+            "is newer than the store",
+        ),
+        (
+            |file| {
+                file.records.get_mut("/p/q").unwrap().decided_by =
+                    DecidedBy::Parent("/other".into())
+            },
+            "follows a folder that is not above it",
+        ),
+        (
+            |file| file.records.get_mut("/p/q").unwrap().approved = None,
+            "follows a parent folder but approves nothing",
+        ),
+        (
+            |file| file.records.get_mut("/p/q").unwrap().approved = Some(manifest(65, 1)),
+            "approves more than 64 resources",
+        ),
+        (
+            |file| {
+                let approved = file
+                    .records
+                    .get_mut("/p/q")
+                    .unwrap()
+                    .approved
+                    .as_mut()
+                    .unwrap();
+                approved
+                    .entries
+                    .get_mut("mcp/server-00")
+                    .unwrap()
+                    .entry_digest = "sha256:XYZ".into();
+            },
+            "a digest is malformed",
+        ),
+        (
+            |file| {
+                let approved = file
+                    .records
+                    .get_mut("/p/q")
+                    .unwrap()
+                    .approved
+                    .as_mut()
+                    .unwrap();
+                approved.entries.get_mut("mcp/server-00").unwrap().kind = ResourceKind::Extension;
+            },
+            "invalid id",
+        ),
+        (
+            |file| {
+                let approved = file
+                    .records
+                    .get_mut("/p/q")
+                    .unwrap()
+                    .approved
+                    .as_mut()
+                    .unwrap();
+                approved.entries.get_mut("mcp/server-00").unwrap().summary = "x".repeat(129);
+            },
+            "summary is too long",
+        ),
+        (
+            |file| {
+                let approved = file
+                    .records
+                    .get_mut("/p/q")
+                    .unwrap()
+                    .approved
+                    .as_mut()
+                    .unwrap();
+                approved.entries.get_mut("mcp/server-00").unwrap().summary = "a\u{1b}b".into();
+            },
+            "not displayable",
+        ),
+    ];
+    for (change, reason) in cases {
+        let error = parse(&good(change)).unwrap_err();
+        assert!(error.contains(reason), "{error} lacks {reason}");
+    }
+    // The largest valid entry, a summary of 128 quotes, fits 640 bytes.
+    let mut quoted = manifest(1, 0);
+    quoted.entries.get_mut("mcp/server-00").unwrap().summary = "\"".repeat(128);
+    let size = serde_json::to_vec(&quoted.entries["mcp/server-00"])
+        .unwrap()
+        .len();
+    assert!(size <= MAX_ENTRY_BYTES, "{size}");
+    assert_eq!(check_approved(true, Some(&quoted)), Ok(()));
+    // A parse error names a position, not content.
+    let error = parse(br#"{"version": 1, "revision": "secret-value"}"#).unwrap_err();
+    assert!(!error.contains("secret"), "{error}");
+}
+
+#[test]
+fn grants_of_missing_chats_and_moved_folders_are_collected() {
+    let (_state, store) = new_store();
+    let [live, archived, missing, moved, unknown_chat] = std::array::from_fn(|_| SessionId::new());
+    let mut file = file_with(1);
+    for id in [live, archived, missing, moved, unknown_chat] {
+        file.sessions.insert(id, test_grant("/p", false, 1, 1));
+    }
+    plant(&store, &file);
+    let chats = move |id: SessionId| {
+        if id == live {
+            ChatPresence::Present {
+                archived: false,
+                root: Some("/p".into()),
+            }
+        } else if id == archived {
+            ChatPresence::Present {
+                archived: true,
+                root: None,
+            }
+        } else if id == missing {
+            ChatPresence::Missing
+        } else if id == moved {
+            ChatPresence::Present {
+                archived: false,
+                root: Some("/elsewhere".into()),
+            }
+        } else {
+            ChatPresence::Unknown
+        }
+    };
+    assert_eq!(store.collect_garbage(&chats).unwrap(), 2);
+    let file = store.snapshot().file.clone();
+    assert_eq!(file.revision, 2);
+    assert_eq!(
+        file.sessions.keys().copied().collect::<BTreeSet<_>>(),
+        BTreeSet::from([live, archived, unknown_chat])
+    );
+    let before = fs::read(store.path()).unwrap();
+    assert_eq!(store.collect_garbage(&chats).unwrap(), 0);
+    assert_eq!(
+        fs::read(store.path()).unwrap(),
+        before,
+        "nothing to collect writes nothing"
+    );
+
+    // Any write collects, but never the grant it sets.
+    store
+        .update(&|_| ChatPresence::Missing, |change| {
+            change.set_grant(missing, "/p", true, None);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        store
+            .snapshot()
+            .file
+            .sessions
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        [missing]
+    );
+}
+
+#[test]
+fn grants_are_evicted_archived_first_then_trusted_and_never_untrusted_live() {
+    let (_state, store) = new_store();
+    let mut file = file_with(10);
+    let mut archived = BTreeSet::new();
+    let mut ids = Vec::new();
+    for index in 0..MAX_GRANTS {
+        let id = SessionId::new();
+        ids.push(id);
+        // Two archived grants, two trusted live grants, the rest untrusted
+        // live. Least recently used: the higher index.
+        let trusted = index < 4 || index == 7;
+        if index < 2 {
+            archived.insert(id);
+        }
+        file.sessions
+            .insert(id, test_grant("/p", trusted, 1, 1_000 - index as u64));
+    }
+    plant(&store, &file);
+    let presence = move |id: SessionId| ChatPresence::Present {
+        archived: archived.contains(&id),
+        root: None,
+    };
+    let add = |store: &TrustStore| {
+        store.update(&presence, |change| {
+            change.set_grant(SessionId::new(), "/p", false, None);
+            Ok(())
+        })
+    };
+    // Archived first, the least recently used of them first.
+    add(&store).unwrap();
+    let sessions = store.snapshot().file.sessions.clone();
+    assert_eq!(sessions.len(), MAX_GRANTS);
+    assert!(!sessions.contains_key(&ids[1]) && sessions.contains_key(&ids[0]));
+    add(&store).unwrap();
+    assert!(!store.snapshot().file.sessions.contains_key(&ids[0]));
+    // Then trusted live grants, least recently used first: 7, 3, 2.
+    for victim in [7, 3, 2] {
+        add(&store).unwrap();
+        assert!(
+            !store.snapshot().file.sessions.contains_key(&ids[victim]),
+            "{victim}"
+        );
+    }
+    // Only untrusted live grants are left.
+    let before = fs::read(store.path()).unwrap();
+    assert_eq!(add(&store).unwrap_err(), TrustError::StoreFull);
+    assert_eq!(
+        TrustError::StoreFull.to_string(),
+        "trust store is full; remove decisions with quip trust revoke (see quip trust list)"
+    );
+    assert_eq!(fs::read(store.path()).unwrap(), before);
+}
+
+#[test]
+fn derived_records_are_evicted_oldest_first_and_explicit_ones_never() {
+    let (_state, store) = new_store();
+    let mut file = file_with(MAX_DERIVED_RECORDS as u64 + 10);
+    file.records
+        .insert("/p".into(), record(true, 1, DecidedBy::Tui));
+    for index in 0..MAX_DERIVED_RECORDS {
+        let mut derived = record(true, 2 + index as u64, DecidedBy::Parent("/p".into()));
+        derived.approved = Some(manifest(0, 0));
+        file.records.insert(format!("/p/{index:04}"), derived);
+    }
+    plant(&store, &file);
+    store
+        .update(&unknown, |change| {
+            change.set_record(
+                "/p/new",
+                true,
+                DecidedBy::Parent("/p".into()),
+                Some(manifest(0, 0)),
+            );
+            Ok(())
+        })
+        .unwrap();
+    let records = &store.snapshot().file.records;
+    assert!(!records.contains_key("/p/0000"), "the oldest went");
+    assert!(records.contains_key("/p/0001") && records.contains_key("/p/new"));
+
+    let (_state, store) = new_store();
+    let mut file = file_with(1);
+    for index in 0..MAX_EXPLICIT_RECORDS {
+        file.records
+            .insert(format!("/e/{index:04}"), record(false, 1, DecidedBy::Cli));
+    }
+    plant(&store, &file);
+    let before = fs::read(store.path()).unwrap();
+    let error = store
+        .update(&unknown, |change| {
+            change.set_record("/e/more", false, DecidedBy::Cli, None);
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(error, TrustError::StoreFull);
+    assert_eq!(fs::read(store.path()).unwrap(), before);
+}
+
+#[test]
+fn the_byte_budget_evicts_archived_grants_then_trusted_grants_then_derived_records() {
+    let big = || Some(manifest(8, 64));
+    let mut file = file_with(100);
+    let mut presence = BTreeMap::new();
+    let [
+        archived_old,
+        archived_new,
+        trusted_old,
+        trusted_new,
+        untrusted,
+    ] = std::array::from_fn(|_| SessionId::new());
+    for (id, trusted, archived, used) in [
+        (archived_old, true, true, 1),
+        (archived_new, true, true, 2),
+        (trusted_old, true, false, 3),
+        (trusted_new, true, false, 4),
+        (untrusted, false, false, 0),
+    ] {
+        let mut grant = test_grant("/p", trusted, 1, used);
+        grant.approved = big().filter(|_| trusted);
+        file.sessions.insert(id, grant);
+        presence.insert(
+            id,
+            ChatPresence::Present {
+                archived,
+                root: None,
+            },
+        );
+    }
+    file.records
+        .insert("/p".into(), record(true, 1, DecidedBy::Tui));
+    for (path, revision) in [("/p/old", 2), ("/p/new", 3)] {
+        let mut derived = record(true, revision, DecidedBy::Parent("/p".into()));
+        derived.approved = big();
+        file.records.insert(path.into(), derived);
+    }
+    let mut kept = BTreeSet::new();
+    kept.insert(Key::Record("/p/new".into()));
+    let full = encode(&file).len();
+    let item = serde_json::to_vec(&manifest(8, 64)).unwrap().len();
+
+    // Room for all but about one item: the least recently used archived
+    // grant goes.
+    let mut trimmed = file.clone();
+    fit(&mut trimmed, &presence, &kept, full - item / 2).unwrap();
+    assert!(!trimmed.sessions.contains_key(&archived_old));
+    assert!(trimmed.sessions.contains_key(&archived_new));
+    assert_eq!(trimmed.records.len(), 3);
+
+    // Room for all but about three items: both archived grants, then the
+    // least recently used trusted live grant.
+    let mut trimmed = file.clone();
+    fit(&mut trimmed, &presence, &kept, full - item * 2 - item / 2).unwrap();
+    assert_eq!(
+        trimmed.sessions.keys().copied().collect::<BTreeSet<_>>(),
+        BTreeSet::from([trusted_new, untrusted])
+    );
+    assert_eq!(trimmed.records.len(), 3);
+
+    // Then derived records, oldest first, never the one this write set.
+    let mut trimmed = file.clone();
+    let bytes = fit(&mut trimmed, &presence, &kept, full - item * 4 - item / 2).unwrap();
+    assert_eq!(
+        trimmed.sessions.keys().copied().collect::<Vec<_>>(),
+        [untrusted]
+    );
+    assert!(!trimmed.records.contains_key("/p/old"));
+    assert!(trimmed.records.contains_key("/p/new"));
+    assert_eq!(bytes, encode(&trimmed));
+
+    // Explicit records, untrusted live grants and what this write set stay.
+    let mut trimmed = file.clone();
+    assert_eq!(
+        fit(&mut trimmed, &presence, &kept, 100),
+        Err(TrustError::StoreFull)
+    );
+}
+
+#[test]
+fn a_write_past_eight_mebibytes_of_explicit_records_is_refused() {
+    let (_state, store) = new_store();
+    let mut file = file_with(1);
+    let mut explicit = record(true, 1, DecidedBy::Cli);
+    explicit.approved = Some(manifest(64, 128));
+    let each = serde_json::to_vec(&("/e/0000", &explicit)).unwrap().len();
+    for index in 0..(MAX_STORE_BYTES - 16 * 1024) / each {
+        file.records
+            .insert(format!("/e/{index:04}"), explicit.clone());
+    }
+    assert!(encode(&file).len() <= MAX_STORE_BYTES - 16 * 1024 + 64);
+    plant(&store, &file);
+    let before = fs::read(store.path()).unwrap();
+    let error = store
+        .update(&unknown, |change| {
+            change.set_record("/e/more", true, DecidedBy::Cli, Some(manifest(64, 128)));
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(error, TrustError::StoreFull);
+    assert_eq!(fs::read(store.path()).unwrap(), before);
+    // A small decision still fits.
+    store
+        .update(&unknown, |change| {
+            change.set_record("/e/small", false, DecidedBy::Cli, None);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn derived_records_apply_only_while_their_parent_is_explicitly_trusted() {
+    let mut file = file_with(5);
+    let mut derived = record(true, 3, DecidedBy::Parent("/p".into()));
+    derived.approved = Some(manifest(0, 0));
+    file.records.insert("/p/q".into(), derived.clone());
+    assert!(!file.applies(&derived), "no record for /p");
+    file.records
+        .insert("/p".into(), record(false, 4, DecidedBy::Tui));
+    assert!(!file.applies(&derived), "/p is untrusted");
+    file.records
+        .insert("/p".into(), record(true, 5, DecidedBy::Tui));
+    assert!(file.applies(&derived));
+    assert_eq!(file.derived_following("/p"), 1);
+    assert_eq!(
+        file.nearest_explicit_ancestor("/p/q/r")
+            .map(|(path, _)| path),
+        Some("/p"),
+        "a derived record is not a decision for deeper folders"
+    );
+    assert_eq!(
+        file.nearest_explicit_ancestor("/p").map(|(path, _)| path),
+        None
+    );
+}
+
+#[test]
+fn errors_map_to_protocol_codes() {
+    use quip_types::{ErrorCode, ProtocolError};
+    let code = |error: TrustError| ProtocolError::from(error).code;
+    assert_eq!(code(TrustError::Conflict), ErrorCode::Conflict);
+    assert_eq!(code(TrustError::Child), ErrorCode::InvalidRequest);
+    assert_eq!(code(TrustError::TooMany), ErrorCode::InvalidRequest);
+    assert_eq!(code(TrustError::StoreFull), ErrorCode::Internal);
+    assert_eq!(
+        ProtocolError::from(TrustError::Conflict).message,
+        "project resources changed; review them again"
+    );
+    assert_eq!(
+        ProtocolError::from(TrustError::Child).message,
+        "Child agents use the root chat's project trust."
+    );
+}

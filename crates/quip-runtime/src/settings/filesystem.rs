@@ -139,7 +139,9 @@ impl Directory {
     }
 
     /// The returned descriptor owns the advisory lock until it is dropped.
-    pub(super) fn lock(&self, name: &str) -> SettingsResult<File> {
+    /// It blocks until the lock is free, so the daemon takes it on a
+    /// blocking thread.
+    pub(crate) fn lock(&self, name: &str) -> SettingsResult<File> {
         self.lock_with(name, fs2::FileExt::lock_exclusive)
     }
 
