@@ -32,10 +32,14 @@ pub use transfer::*;
 pub const JOURNAL_VERSION: u32 = 1;
 /// Version 3 added chat deletion, transfer, and extension requests and the
 /// journal events they write, which earlier clients cannot decode. Version 4
-/// added status mail, mail from Quip itself and delivery decisions, which
-/// earlier clients cannot decode either, run origins, mailbox summaries,
-/// each inbox item's state, and background jobs.
-pub const PROTOCOL_VERSION: u32 = 4;
+/// is the Claude Code and Codex transfers' line, which this protocol skips so
+/// that a client and daemon that both say 4 never disagree on these sets.
+/// Version 5 added status mail, mail from Quip itself and delivery
+/// decisions, which earlier clients cannot decode either, run origins,
+/// mailbox summaries, each inbox item's state, and background jobs:
+/// `ListJobs`, `KillJob`, `ServerResult::Jobs`, `MailEvent::JobExited` and
+/// `MailEvent::JobLost`.
+pub const PROTOCOL_VERSION: u32 = 5;
 /// Lifecycle requests must also work while replacing the previous executable.
 pub const LIFECYCLE_PROTOCOL_VERSION: u32 = 1;
 

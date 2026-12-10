@@ -684,7 +684,8 @@ Current limits:
   store without a reference.
 - Clients and daemons from before chat deletion, transfers and extensions use
   local protocol 2, and those from before status mail use protocol 3; this
-  build uses protocol 4. An older daemon answers most requests from this client
+  build uses protocol 5 (it skips 4, which the Claude Code and Codex transfers
+  use). An older daemon answers most requests from this client
   with a protocol mismatch and closes the connection on the new ones, which the
   client reports with a hint. Run `quip restart` after updating.
 - A Pi file is committed before its environment is bound. If binding fails,
@@ -1077,8 +1078,9 @@ still waits on, starts a turn; an older update is read at the recipient's next
 turn. Use a schema 13 binary when rolling back a daemon that has done so. The first
 background job advances the journal to schema 14, which records jobs, in the
 same way; roll back with a schema 14 binary after that.
-Status mail, delivery decisions, run origins, mailbox summaries and each
-message's state use local protocol 4, so run `quip restart` after updating.
+Status mail, delivery decisions, run origins, mailbox summaries, each
+message's state and background jobs use local protocol 5, so run
+`quip restart` after updating.
 
 ### Terminal controls
 
