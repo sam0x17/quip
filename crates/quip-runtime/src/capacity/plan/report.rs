@@ -345,7 +345,7 @@ impl ProbePlan {
                 )
             } else {
                 format!(
-                    "  An engine start with the saved settings uses {} tokens ({cause}); the \
+                    "  An engine start with these settings uses {} tokens ({cause}); the \
                      daemon applies changed settings when it starts.",
                     grouped(tokens)
                 )

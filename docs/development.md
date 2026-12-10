@@ -235,7 +235,7 @@ values. It says the next engine start uses the saved settings' ceiling only
 when the running daemon applied exactly those settings; after a deferred or
 overridden settings change it names the next daemon start instead.
 `quip probe --plan` does not ask the daemon, so it gives the ceiling of an
-engine start with the saved settings. Quip does not run capacity measurements
+engine start with the settings it plans. Quip does not run capacity measurements
 yet; until a probe writes a receipt, the fallback applies unmeasured.
 
 Capacity values in the settings file are pins, and a missing value is

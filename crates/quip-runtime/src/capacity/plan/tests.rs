@@ -697,7 +697,7 @@ fn the_linux_plan_predicts_the_qualified_decision_without_an_engine() {
          weights are read from disk, at most 20 minutes; --plan stops nothing",
         "Fallback without a matching receipt: 32,768 tokens, which set this profile's ceiling \
          until a probe measures it; the same as the planned conservative fallback.",
-        "  An engine start with the saved settings uses 32,768 tokens (conservative automatic \
+        "  An engine start with these settings uses 32,768 tokens (conservative automatic \
          limit; not measured on this host); the daemon applies changed settings when it starts.",
     ] {
         assert!(
