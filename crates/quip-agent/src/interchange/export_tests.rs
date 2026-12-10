@@ -494,7 +494,7 @@ fn the_activity_cap_keeps_the_first_and_last_calls_and_tallies_the_rest() {
         render_turn(&prepared, Tier::Conversation, TokenCounter::ClaudeEstimate);
     assert_eq!(
         conversation_tier[1].text,
-        "Done.\n\n[103 tool calls not shown (bash ×81, edit ×11, read ×11)]"
+        "Done.\n\n[103 tool calls already ran in Quip, not shown (bash ×81, edit ×11, read ×11)]"
     );
 }
 
@@ -959,4 +959,92 @@ fn a_codex_export_keeps_its_item_reserve_with_the_note_turn() {
             "cap {cap}: {items} items"
         );
     }
+}
+
+#[test]
+fn a_shortened_request_says_its_calls_already_ran() {
+    let mut chat = long_chat(6);
+    chat.user(&format!(
+        "Run the production migration now. {}",
+        "Context line for the migration. ".repeat(700)
+    ))
+    .tools(
+        "Running it.",
+        &[(
+            "bash",
+            json!({"command": "make migrate-prod"}),
+            &"migrated table\n".repeat(300),
+        )],
+    )
+    .reply("The migration finished.");
+    let secrets = KnownSecrets::default();
+    let mut clipped = 0;
+    for (agent, capacity) in [
+        (ExternalAgent::ClaudeCode, claude_capacity()),
+        (ExternalAgent::Codex, codex_capacity()),
+    ] {
+        for budget in (3_000..=10_000).step_by(100) {
+            let policy = FitPolicy::with_fill(0.5, Some(budget)).unwrap();
+            let rendered =
+                render_export(&request(agent, &chat.nodes, &capacity, policy, &secrets)).unwrap();
+            let Plan::Tiered(tiered) = &rendered.plan else {
+                panic!("{budget}: {:?}", rendered.plan);
+            };
+            if !matches!(
+                tiered.anchor_tier,
+                AnchorTier::PromptOnly | AnchorTier::PromptOnlyClipped
+            ) {
+                continue;
+            }
+            clipped += usize::from(tiered.anchor_tier == AnchorTier::PromptOnlyClipped);
+            // The export ends on the agent's line, not on the request.
+            let last = match &rendered.document {
+                ExportDocument::Claude(entries) => match entries.last() {
+                    Some(cw::Entry::Assistant { content, .. }) => match &content[..] {
+                        [cw::AssistantBlock::Text(text)] => text.clone(),
+                        other => panic!("{other:?}"),
+                    },
+                    other => panic!("{agent:?} at {budget}: {other:?}"),
+                },
+                ExportDocument::Codex(turns) => match turns.last().unwrap().items.last() {
+                    Some(xw::TurnItem::Assistant(text)) => text.clone(),
+                    other => panic!("{agent:?} at {budget}: {other:?}"),
+                },
+            };
+            assert_eq!(
+                last, "[1 tool call already ran in Quip, not shown (bash ×1)]",
+                "{agent:?} at {budget}"
+            );
+            if !tiered.over_budget {
+                assert!(rendered.fit.estimated_tokens <= rendered.fit.budget_tokens);
+            }
+        }
+    }
+    assert!(clipped >= 2, "the sweep reaches a clipped request");
+
+    // Without calls the line says the request was answered, unless the
+    // reply itself is shorter; with neither there is no line.
+    let conversation = Conversation::from_nodes(&small_chat().nodes);
+    let capacity = claude_capacity();
+    let nodes = small_chat().nodes;
+    let base = request(
+        ExternalAgent::ClaudeCode,
+        &nodes,
+        &capacity,
+        FitPolicy::default(),
+        &secrets,
+    );
+    let mut turn = prepare(&base, &conversation.turns[0], 1 << 20);
+    let counter = TokenCounter::ClaudeEstimate;
+    turn.items = vec![
+        PreparedItem::Text("Reading the settings.".into()),
+        PreparedItem::Text("Done.".into()),
+    ];
+    let reply = render_turn(&turn, Tier::PromptOnly, counter);
+    assert_eq!(reply[1].text, "Done.");
+    turn.items = vec![PreparedItem::Text("x".repeat(400))];
+    let answered = render_turn(&turn, Tier::Clipped(10), counter);
+    assert_eq!(answered[1].text, ANSWERED);
+    turn.items.clear();
+    assert_eq!(render_turn(&turn, Tier::PromptOnly, counter).len(), 1);
 }

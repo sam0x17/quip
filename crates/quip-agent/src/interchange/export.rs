@@ -530,6 +530,64 @@ fn append(message: &mut Option<(String, bool)>, piece: String, tool: bool) {
     }
 }
 
+/// `[3 tool calls already ran in Quip, not shown (bash ×2, edit ×1)]`, or
+/// nothing for a turn without calls.
+fn tally_line(turn: &Prepared) -> String {
+    let (total, names) = tally(turn.items.iter().filter_map(|item| match item {
+        PreparedItem::Tool { name, .. } => Some(name.as_str()),
+        _ => None,
+    }));
+    if total == 0 {
+        return String::new();
+    }
+    format!(
+        "[{total} tool {} already ran in Quip, not shown ({names})]",
+        calls(total)
+    )
+}
+
+/// The minimal and conversation tiers' reply: the last assistant text,
+/// clipped, and the tally of the turn's calls.
+fn reply_and_tally(turn: &Prepared) -> String {
+    let last = turn.items.iter().rev().find_map(|item| match item {
+        PreparedItem::Text(text) => Some(text.as_str()),
+        _ => None,
+    });
+    let mut text = last
+        .map(|text| clip_end(text, SHORT_TEXT_CHARS))
+        .unwrap_or_default();
+    let tally = tally_line(turn);
+    if !tally.is_empty() {
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(&tally);
+    }
+    text
+}
+
+/// A shortened request's reply: one line saying the request was already
+/// handled in Quip, so that a resumed agent does not do it again. A turn
+/// with calls gets their tally; one with only a reply gets a line saying it
+/// was answered, or the reply itself when that costs no more. A turn with
+/// neither gets nothing. It never costs more than [`reply_and_tally`], so a
+/// prompt-only anchor is never dearer than a minimal one.
+fn handled(turn: &Prepared, counter: TokenCounter) -> String {
+    let tally = tally_line(turn);
+    if !tally.is_empty() {
+        return tally;
+    }
+    let reply = reply_and_tally(turn);
+    if reply.is_empty() || count_text(counter, &reply) <= count_text(counter, ANSWERED) {
+        reply
+    } else {
+        ANSWERED.to_owned()
+    }
+}
+
+/// [`handled`]'s line for a request answered without tool calls.
+const ANSWERED: &str = "[This request was answered in Quip; the reply is not shown]";
+
 fn render_turn(turn: &Prepared, tier: Tier, counter: TokenCounter) -> Vec<Segment> {
     let caps = tier.caps();
     let mut segments = Vec::new();
@@ -556,22 +614,16 @@ fn render_turn(turn: &Prepared, tier: Tier, counter: TokenCounter) -> Vec<Segmen
         })
     };
     match tier {
-        Tier::PromptOnly | Tier::Clipped(_) => {}
-        Tier::Minimal | Tier::Conversation => {
-            let last = turn.items.iter().rev().find_map(|item| match item {
-                PreparedItem::Text(text) => Some(text.as_str()),
-                _ => None,
-            });
-            let mut text = last
-                .map(|text| clip_end(text, SHORT_TEXT_CHARS))
-                .unwrap_or_default();
-            let (total, names) = tally(tool_names());
-            if total > 0 {
-                if !text.is_empty() {
-                    text.push_str("\n\n");
-                }
-                let _ = write!(text, "[{total} tool {} not shown ({names})]", calls(total));
+        Tier::PromptOnly | Tier::Clipped(_) => {
+            // The request was handled in Quip; saying so keeps the agent from
+            // doing it again.
+            let text = handled(turn, counter);
+            if !text.is_empty() {
+                segments.push(Segment { user: false, text });
             }
+        }
+        Tier::Minimal | Tier::Conversation => {
+            let text = reply_and_tally(turn);
             if !text.is_empty() {
                 segments.push(Segment { user: false, text });
             }

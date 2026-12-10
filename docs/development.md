@@ -981,7 +981,11 @@ counter and item cap; nothing is journaled.
   any run in it (at least three). Long outputs keep a head and a tail of at
   most 600 characters around `[… N chars elided …]`; a turn shows at most 80
   calls in full (24 for a tightened request), the first 16 (8) and the
-  newest, with `… N more tool calls not shown (bash ×19, edit ×2) …`.
+  newest, with `… N more tool calls not shown (bash ×19, edit ×2) …`. A
+  turn shown without its tool activity ends with `[N tool calls already ran
+  in Quip, not shown (bash ×2)]`; a latest request shortened to its text
+  alone keeps that line, or `[This request was answered in Quip; the reply is
+  not shown]`, so the agent does not do it again.
   Thinking is dropped and images become `[image not exported]`.
 - **Identity.** The Claude session id is a UUIDv4 from
   `sha256("claude-session" ‖ command id)` and line ids hash
