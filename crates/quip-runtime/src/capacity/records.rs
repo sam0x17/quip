@@ -1421,7 +1421,9 @@ mod tests {
         write_applied(&state, &unmeasured).unwrap();
         let read = read_applied(&state).unwrap().unwrap();
         assert_eq!(read.receipt_digest, None);
-        assert_eq!(read.context_tokens, 1_048_576);
+        // The conservative fallback, below the model limit.
+        assert_eq!(read.context_tokens, target.fallback);
+        assert!(read.context_tokens < 1_048_576);
         assert_ne!(Some(read), Some(applied));
 
         let mut malformed = unmeasured;

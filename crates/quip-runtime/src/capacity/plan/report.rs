@@ -200,8 +200,8 @@ pub struct PlanVram {
 pub struct PlanFallback {
     /// The automatic ceiling without a matching receipt in this release.
     pub current: u64,
-    /// The conservative fallback for this host class, which a later release
-    /// applies.
+    /// The conservative fallback of this host class for an automatic
+    /// context, which `current` equals unless the context is pinned.
     pub planned: u64,
     /// The profile is automatic and has no matching receipt, so the
     /// fallback sets its ceiling now.
@@ -483,25 +483,29 @@ impl ProbePlan {
             ));
         }
         line(String::new());
-        let current = if self.fallback.applies {
+        let fallback = if self.fallback.applies {
             format!(
                 "{} tokens, which set this profile's ceiling until a probe measures it",
                 grouped(self.fallback.current)
             )
-        } else {
-            format!("{} tokens", grouped(self.fallback.current))
-        };
-        let planned = if self.fallback.planned == self.fallback.current {
-            "the same as the planned conservative fallback".to_owned()
+        } else if self.backend.as_deref() == Some("external") {
+            format!(
+                "{} tokens, the endpoint's configured context",
+                grouped(self.fallback.planned)
+            )
+        } else if self.pins.context_tokens.is_some() {
+            format!(
+                "{} tokens for an automatic context; the saved context pin sets this \
+                 profile's ceiling",
+                grouped(self.fallback.planned)
+            )
         } else {
             format!(
-                "a later release changes it to the conservative {}",
+                "{} tokens; the matching receipt sets this profile's ceiling",
                 grouped(self.fallback.planned)
             )
         };
-        line(format!(
-            "Fallback without a matching receipt: {current}; {planned}."
-        ));
+        line(format!("Fallback without a matching receipt: {fallback}."));
         line(format!("Duration: {}", self.duration.disruption));
         for note in &self.notes {
             line(format!("Note: {note}"));

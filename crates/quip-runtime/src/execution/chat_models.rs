@@ -490,7 +490,10 @@ mod tests {
     mod generations {
         use super::*;
         use crate::{
-            capacity::{CapacityReceipt, CapacityTarget, ReceiptLookup},
+            capacity::{
+                CapacityReceipt, CapacityTarget, ReceiptLookup,
+                host::{HostFacts, MacFacts, PlatformFacts},
+            },
             engine::omlx::ManagedInference,
             journal::Job,
             settings::ManagedOmlxSettings,
@@ -526,10 +529,22 @@ mod tests {
         /// A generation launched with the measurement `measured`, or with
         /// none.
         fn generation(measured: Option<u64>) -> (ManagedInference, Arc<GenerationCapacity>) {
+            let host = HostFacts {
+                os: "macos".into(),
+                arch: "aarch64".into(),
+                platform: PlatformFacts::Mac(MacFacts {
+                    model: Some("Mac17,6".into()),
+                    chip: Some("Apple M5 Max".into()),
+                    memory_bytes: Some(256 << 30),
+                    os_version: Some("27.2.1".into()),
+                    wired_limit_mb: Some(229_376),
+                    translated: false,
+                }),
+            };
             let target = CapacityTarget::omlx_with_maximum(
                 &ManagedOmlxSettings::new("/fixture/python".into()),
                 3,
-                &crate::capacity::host::HostFacts::detect(),
+                &host,
             )
             .unwrap();
             let lookup = measured.map_or(ReceiptLookup::Missing, |tokens| {
@@ -587,7 +602,11 @@ mod tests {
             });
             let journal = JournalHandle(sender, None);
             let (automatic, pinned) = (session(&journal).await, session(&journal).await);
-            let (inference, capacity) = generation(None);
+            // An unmeasured 256 GiB Mac launches at its conservative
+            // fallback.
+            let (_, capacity) = generation(None);
+            assert_eq!(capacity.capacity.limit, 262_144);
+            let (inference, capacity) = generation(Some(1_048_576));
             let routes = Arc::new(EngineRoutes::launched(inference, capacity));
             let config = config();
             let chats = ChatInference {
@@ -600,8 +619,8 @@ mod tests {
                 managed: Some(routes.clone()),
             };
 
-            // Without a measurement the generation runs at the model's limit.
-            // One chat chooses half of it.
+            // A measurement at the model's limit launches first. One chat
+            // chooses half of it.
             let mut preferences = chats.preferences(pinned).await.unwrap();
             chats
                 .apply(

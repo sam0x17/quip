@@ -39,7 +39,8 @@ use tokio::{
     task::JoinHandle,
 };
 
-const MODEL_LIMIT: u64 = 1_048_576;
+/// The automatic ceiling an unmeasured 256 GiB Mac launches with.
+const FALLBACK: u64 = 262_144;
 // 2026-12-09T00:00:00Z
 const MEASURED_AT: TimestampMs = 1_796_774_400_000;
 
@@ -562,40 +563,40 @@ const RESULT_262K: ScriptedResult = ScriptedResult {
 /// limit without a daemon restart, and the history records the change.
 #[tokio::test]
 async fn an_idle_probe_applies_its_receipt_without_a_daemon_restart() {
-    let mut harness = Harness::new(Some(RESULT_262K));
+    let mut harness = Harness::new(Some(ScriptedResult {
+        context_tokens: 524_288,
+        instances: 1,
+    }));
     harness.script.release();
     let mut client = harness.start().await;
     let session = harness.session(&mut client).await;
-    assert_eq!(chat_limit(&mut client, &session).await, MODEL_LIMIT);
+    assert_eq!(chat_limit(&mut client, &session).await, FALLBACK);
     let first = harness.newest_generation();
-    assert_eq!(staged(&first).1, [MODEL_LIMIT].into());
+    assert_eq!(staged(&first).1, [FALLBACK].into());
 
     let started = capacity(&mut client, start(CapacityStart::Idle)).await;
-    assert_eq!(
-        started.current.as_ref().unwrap().context_tokens,
-        MODEL_LIMIT
-    );
+    assert_eq!(started.current.as_ref().unwrap().context_tokens, FALLBACK);
     let run = finished(&mut client).await;
     assert_eq!(run.phase, CapacityPhase::Applied, "{run:?}");
     assert_eq!(run.run_id, started.run.unwrap().run_id);
-    assert_eq!(run.before.as_ref().unwrap().context_tokens, MODEL_LIMIT);
-    assert_eq!(run.after.as_ref().unwrap().context_tokens, 262_144);
+    assert_eq!(run.before.as_ref().unwrap().context_tokens, FALLBACK);
+    assert_eq!(run.after.as_ref().unwrap().context_tokens, 524_288);
     assert!(!run.applies_at_next_start);
 
     let receipt = harness.receipt().expect("the probe's receipt");
-    assert_eq!(receipt.context_tokens, 262_144);
+    assert_eq!(receipt.context_tokens, 524_288);
     let generation = harness.newest_generation();
     assert_ne!(generation, first);
     assert_eq!(
         staged(&generation),
-        (1, [262_144].into(), (262_144, 32_768))
+        (1, [524_288].into(), (524_288, 32_768))
     );
     let applied = read_applied(&harness.paths.state).unwrap().unwrap();
     assert_eq!(applied.receipt_digest, Some(receipt.digest()));
-    assert_eq!((applied.context_tokens, applied.instances), (262_144, 1));
-    assert_eq!(chat_limit(&mut client, &session).await, 262_144);
+    assert_eq!((applied.context_tokens, applied.instances), (524_288, 1));
+    assert_eq!(chat_limit(&mut client, &session).await, 524_288);
     let status = capacity(&mut client, CapacityCommand::Status).await;
-    assert_eq!(status.current.unwrap().context_tokens, 262_144);
+    assert_eq!(status.current.unwrap().context_tokens, 524_288);
     assert!(
         engine(&mut client, EngineCommand::Status)
             .await
@@ -612,8 +613,8 @@ async fn an_idle_probe_applies_its_receipt_without_a_daemon_restart() {
         panic!("one history entry: {history:?}");
     };
     assert_eq!(event.run_id, run.run_id);
-    assert_eq!(event.before.as_ref().unwrap().context_tokens, MODEL_LIMIT);
-    assert_eq!(event.after.context_tokens, 262_144);
+    assert_eq!(event.before.as_ref().unwrap().context_tokens, FALLBACK);
+    assert_eq!(event.after.context_tokens, 524_288);
     harness.stop().await;
 }
 

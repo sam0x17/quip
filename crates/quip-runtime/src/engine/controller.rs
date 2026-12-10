@@ -904,6 +904,14 @@ mod tests {
             paths: RuntimePaths,
             profile: CapacityProfile,
             model: &'static str,
+            /// The automatic ceiling without a matching receipt on this
+            /// Mac's memory class.
+            fallback: u64,
+        }
+
+        /// The sampling output limit a launch stages with `context`.
+        fn output(context: u64) -> u64 {
+            (context / 8).min(32_768)
         }
 
         impl Fixture {
@@ -932,6 +940,7 @@ mod tests {
                     model: quip_models::catalog::catalog_entry(&target.profile.model)
                         .unwrap()
                         .id,
+                    fallback: target.fallback,
                     profile: target.profile,
                 };
                 (fixture, EnginePlan::Omlx(plan))
@@ -1044,7 +1053,7 @@ mod tests {
             let (fixture, plan) = Fixture::new(None);
             let paths = &fixture.paths;
 
-            // Without a receipt, one instance at the model's limit.
+            // Without a receipt, one instance at the conservative fallback.
             let ((mut controller, config), first) = fixture
                 .launch(async || {
                     EngineController::initialize(paths, Some(plan), None)
@@ -1055,15 +1064,16 @@ mod tests {
             let config = config.unwrap();
             let routes = config.engine_routes.clone().unwrap();
             assert_eq!(config.capacity.instances, 1);
+            assert!(fixture.fallback < MODEL_LIMIT);
             assert_eq!(
                 staged(&first),
                 (
                     aliases(&["local-qwen4"]),
-                    [MODEL_LIMIT].into(),
-                    (MODEL_LIMIT, 32_768)
+                    [fixture.fallback].into(),
+                    (fixture.fallback, output(fixture.fallback))
                 )
             );
-            assert_eq!(routes.capacity().capacity.limit, MODEL_LIMIT);
+            assert_eq!(routes.capacity().capacity.limit, fixture.fallback);
             assert_eq!(fixture.routed(&routes).await, aliases(&["local-qwen4"]));
 
             // A measurement of two instances stages two aliases at its limit,
@@ -1219,9 +1229,11 @@ mod tests {
             let ((), second) = fixture
                 .launch(async || restart(&mut controller, paths).await)
                 .await;
-            assert_eq!(staged(&second).1, [MODEL_LIMIT].into());
+            // The 256 GiB Mac's conservative fallback.
+            assert_eq!(fixture.fallback, 262_144);
+            assert_eq!(staged(&second).1, [fixture.fallback].into());
             let capacity = routes.capacity();
-            assert_eq!(capacity.capacity.limit, MODEL_LIMIT);
+            assert_eq!(capacity.capacity.limit, fixture.fallback);
             assert!(capacity.capacity.ignored.is_some());
 
             let changed = fingerprint(&m5_max(110_000).fingerprint_facts());
@@ -1256,8 +1268,8 @@ mod tests {
                 staged(&first),
                 (
                     aliases(&["local-qwen4", "local-qwen4-2"]),
-                    [MODEL_LIMIT].into(),
-                    (MODEL_LIMIT, 32_768)
+                    [fixture.fallback].into(),
+                    (fixture.fallback, output(fixture.fallback))
                 )
             );
             assert!(config.capacity.ignored.is_some());

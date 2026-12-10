@@ -368,21 +368,30 @@ fn a_context_pin_caps_a_receipt_and_applies_without_one() {
 }
 
 #[test]
-fn an_automatic_context_follows_a_receipt_and_falls_back_to_the_configured_limit() {
+fn an_automatic_context_follows_a_receipt_and_falls_back_to_the_conservative_limit() {
     let (_root, state) = state();
     let automatic = omlx_target(None, None, 1);
     assert!(automatic.automatic);
     assert_eq!(automatic.configured, 1_048_576);
     assert_eq!(automatic.model_limit, Some(1_048_576));
-    // Until Quip can measure, the fallback is today's configured limit.
-    assert_eq!(automatic.fallback, automatic.configured);
+    // Without a measurement, this host's conservative fallback applies.
+    let memory_bytes = HostFacts::detect().mac().and_then(|mac| mac.memory_bytes);
+    assert_eq!(
+        automatic.fallback,
+        plan::conservative_fallback(plan::FallbackHost::Mac { memory_bytes }, 1_048_576)
+    );
     let fallback = automatic.resolve(&state);
-    assert_eq!(fallback.limit, 1_048_576);
+    assert_eq!(fallback.limit, automatic.fallback);
     assert!(fallback.automatic);
     assert_eq!(fallback.instances, 1);
     assert_eq!(
+        fallback.reason(),
+        "conservative automatic limit; not measured on this host; configured 1,048,576"
+    );
+    assert_eq!(
         fallback.raise_hint(),
-        "This is the largest context the model supports."
+        "Raising it requires a capacity measurement or a context_tokens pin in the backend \
+         settings."
     );
 
     write_receipt(
@@ -575,11 +584,11 @@ fn a_receipt_from_host_fingerprint_v1_reads_as_stale_with_the_host_named() {
     };
     assert_eq!(changed.to_string(), "host");
     let capacity = target.resolve(&state);
-    assert_eq!(capacity.limit, 1_048_576);
+    assert_eq!(capacity.limit, target.fallback);
     assert_eq!(
         capacity.cause(),
-        "configured backend limit; the saved measurement is for another host or profile (host \
-         changed)"
+        "conservative automatic limit; the saved measurement is for another host or profile \
+         (host changed)"
     );
     let changes = staleness(&receipt, None, &target);
     assert_eq!(changes.len(), 1);
@@ -707,4 +716,71 @@ fn receipt_names_cannot_escape_the_receipt_directory() {
     assert_eq!(utc_date(951_782_400_000), "2000-02-29");
     assert_eq!(grouped(1_048_576), "1,048,576");
     assert_eq!(grouped(999), "999");
+}
+
+/// Without a matching receipt, an automatic Mac context launches at the
+/// conservative fallback of its memory class instead of the model's
+/// 1,048,576 tokens, which fail on a 128 GiB Mac. Linux keeps its shipped
+/// 32,768 tokens, and a pin or an external endpoint keeps its own value.
+#[test]
+fn an_unmeasured_automatic_context_launches_at_its_host_class_fallback() {
+    use super::host::{MacFacts, PlatformFacts};
+    let mac = |gib: Option<u64>| HostFacts {
+        os: "macos".into(),
+        arch: "aarch64".into(),
+        platform: PlatformFacts::Mac(MacFacts {
+            model: Some("Mac17,6".into()),
+            chip: Some("Apple M5 Max".into()),
+            memory_bytes: gib.map(|gib| gib << 30),
+            os_version: Some("27.2".into()),
+            wired_limit_mb: Some(0),
+            translated: false,
+        }),
+    };
+    let automatic = ManagedOmlxSettings::new("/fixture/python".into());
+    for (gib, expected) in [
+        (Some(512), 262_144),
+        (Some(192), 262_144),
+        (Some(128), 262_144),
+        (Some(127), 131_072),
+        (Some(96), 131_072),
+        (None, 131_072),
+    ] {
+        let target = CapacityTarget::omlx_with_maximum(&automatic, 1, &mac(gib)).unwrap();
+        assert_eq!(target.fallback, expected, "{gib:?} GiB");
+        let capacity = target.resolve_lookup(ReceiptLookup::Missing);
+        assert_eq!(capacity.limit, expected, "{gib:?} GiB");
+        assert_eq!(
+            capacity.cause(),
+            "conservative automatic limit; not measured on this host"
+        );
+        // A matching receipt replaces the fallback, above or below it.
+        for measured in [589_824, 98_304] {
+            assert_eq!(
+                target.resolve_lookup(matched(&target, measured)).limit,
+                measured
+            );
+        }
+    }
+    // A context pin is its own fallback on every Mac.
+    let mut pinned = automatic.clone();
+    pinned.context_tokens = Some(524_288);
+    let target = CapacityTarget::omlx_with_maximum(&pinned, 1, &mac(Some(128))).unwrap();
+    assert_eq!((target.configured, target.fallback), (524_288, 524_288));
+    assert_eq!(target.resolve_lookup(ReceiptLookup::Missing).limit, 524_288);
+
+    // Linux stays at the shipped 32,768 tokens.
+    let llama = llama_target(None);
+    assert_eq!(llama.fallback, 32_768);
+    assert_eq!(llama.resolve_lookup(ReceiptLookup::Missing).limit, 32_768);
+
+    // An external endpoint keeps its configured context.
+    let external = ExternalQwenSettings {
+        context_tokens: 200_000,
+        ..ExternalQwenSettings::default()
+    };
+    let target = CapacityTarget::external(&external, &mac(Some(128)));
+    assert!(!target.automatic);
+    assert_eq!(target.fallback, 200_000);
+    assert_eq!(target.resolve_lookup(ReceiptLookup::Missing).limit, 200_000);
 }

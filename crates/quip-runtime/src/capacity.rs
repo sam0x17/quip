@@ -3,10 +3,10 @@
 //! The effective ceiling is the smallest of the model limit, the backend's
 //! launch limit, a context pin from the settings, and a measured capacity
 //! receipt for this host and profile. A profile without a context pin is
-//! automatic: a matching receipt sets its ceiling, and without one a
-//! conservative fallback applies. The fallback equals the launch limit of
-//! earlier releases for now, so no existing installation changes its limit
-//! before Quip can measure it. A probe writes receipts with
+//! automatic: a matching receipt sets its ceiling, and without one the
+//! conservative fallback of [`plan::conservative_fallback`] applies:
+//! 262,144 tokens on a Mac with 128 GiB or more, 131,072 on a smaller Mac
+//! and 32,768 on Linux. A probe writes receipts with
 //! [`write_receipt`]. The daemon resolves a managed engine's receipt each
 //! time it launches an engine generation, against the host facts read at
 //! that launch, and stages the resolved ceiling and instance count. It
@@ -220,10 +220,11 @@ pub struct CapacityTarget {
     /// No context pin: a matching receipt sets the ceiling, and without one
     /// `fallback` applies.
     pub automatic: bool,
-    /// The automatic ceiling without a matching receipt. Until Quip can
-    /// measure capacity it is the limit earlier releases launched with, so
-    /// no installation's limit changes before then: the model limit on
-    /// managed oMLX and the shipped default `ctx-size` on managed llama.cpp.
+    /// The automatic ceiling without a matching receipt, from
+    /// [`plan::conservative_fallback`]: on managed oMLX 262,144 tokens with
+    /// 128 GiB of unified memory or more and 131,072 below that, and on
+    /// managed llama.cpp the shipped default `ctx-size`, 32,768. A pinned
+    /// context's fallback is its pin.
     pub fallback: u64,
     pub instances: InstancePolicy,
 }
@@ -320,6 +321,20 @@ impl CapacityTarget {
         let environment = crate::engine::omlx::provision::environment_identity();
         let model_limit = u64::from(entry.mac_profile.context_tokens);
         let configured = managed.context_tokens.map_or(model_limit, u64::from);
+        let automatic = managed.context_tokens.is_none();
+        // The model limit is known to fail on a 128 GiB Mac, so an
+        // unmeasured automatic profile uses a size whose peak fits with room
+        // to spare.
+        let fallback = if automatic {
+            plan::conservative_fallback(
+                plan::FallbackHost::Mac {
+                    memory_bytes: host.mac().and_then(|mac| mac.memory_bytes),
+                },
+                configured,
+            )
+        } else {
+            configured
+        };
         Some(Self {
             profile: CapacityProfile {
                 host: fingerprint(&host.fingerprint_facts()),
@@ -337,8 +352,8 @@ impl CapacityTarget {
             },
             configured,
             model_limit: Some(model_limit),
-            automatic: managed.context_tokens.is_none(),
-            fallback: configured,
+            automatic,
+            fallback,
             instances: match managed.instances {
                 Some(count) => InstancePolicy::Pinned(count.get()),
                 None => InstancePolicy::Automatic { max: maximum },
