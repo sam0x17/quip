@@ -1,4 +1,5 @@
-//! Splitting a transcript into JSONL lines with the reader limits.
+//! Splitting a transcript into JSONL lines with the reader limits, and the
+//! types both readers share.
 //!
 //! Readers get the bytes a client consumed, which end at a newline unless a
 //! file was handed over directly. A last line without a newline is still
@@ -124,6 +125,46 @@ pub fn window_start(turns: &[(usize, u64)], limits: WindowLimits) -> usize {
         bytes = next_bytes;
     }
     0
+}
+
+/// Index lines keep at most this many characters of a prompt.
+pub const MAX_INDEX_CHARS: usize = 512;
+
+/// One source line of a converted entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceLine {
+    /// 1-based line number.
+    pub number: u32,
+    /// SHA-256 of the line's bytes, without the terminator.
+    pub sha256: String,
+}
+
+impl SourceLine {
+    /// The line's number and hash.
+    pub fn of(line: &Line<'_>) -> Self {
+        Self {
+            number: line.number,
+            sha256: sha256_hex(line.bytes),
+        }
+    }
+}
+
+/// A summary written when the source tool compacted its context.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PriorSummary {
+    pub text: String,
+    pub timestamp_ms: Option<i64>,
+    pub line: SourceLine,
+}
+
+/// One prompt listed in the summary index instead of converted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexedPrompt {
+    pub timestamp_ms: Option<i64>,
+    /// The prompt on one line, at most [`MAX_INDEX_CHARS`] characters.
+    pub text: String,
+    /// Tool calls made in the turn the prompt opened.
+    pub tool_calls: u32,
 }
 
 /// Why a transcript could not be read at all.

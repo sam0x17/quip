@@ -38,8 +38,7 @@ use std::{
     fmt,
 };
 
-/// Index lines keep at most this many characters of a prompt.
-pub const MAX_INDEX_CHARS: usize = 512;
+pub use crate::lines::{IndexedPrompt, MAX_INDEX_CHARS, PriorSummary, SourceLine};
 
 /// Tool names whose calls delegate to a subagent transcript.
 pub const AGENT_TOOL_NAMES: [&str; 2] = ["Agent", "Task"];
@@ -49,15 +48,6 @@ pub const AGENT_TOOL_NAMES: [&str; 2] = ["Agent", "Task"];
 pub struct ReadOptions {
     pub lines: LineLimits,
     pub window: WindowLimits,
-}
-
-/// One source line of a converted entry.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SourceLine {
-    /// 1-based line number.
-    pub number: u32,
-    /// SHA-256 of the line's bytes, without the terminator.
-    pub sha256: String,
 }
 
 /// A Claude Code session's head branch, ready to convert.
@@ -84,24 +74,6 @@ pub struct Transcript {
     /// Turns older than the materialization window, oldest first.
     pub unmaterialized: Vec<IndexedPrompt>,
     pub stats: ReadStats,
-}
-
-/// A compact boundary's summary.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PriorSummary {
-    pub text: String,
-    pub timestamp_ms: Option<i64>,
-    pub line: SourceLine,
-}
-
-/// One prompt listed in the summary index instead of converted.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct IndexedPrompt {
-    pub timestamp_ms: Option<i64>,
-    /// The prompt on one line, at most [`MAX_INDEX_CHARS`] characters.
-    pub text: String,
-    /// Tool calls made in the turn the prompt opened.
-    pub tool_calls: u32,
 }
 
 /// One converted entry. Merged assistant entries list every source line.
@@ -327,12 +299,42 @@ pub fn read(bytes: &[u8], options: &ReadOptions) -> Result<Transcript, ReadError
                 .count() as u32;
         }
     }
+    // Blocks of a message on the conversation, and results of its calls,
+    // fork the tree without being another branch.
+    let mut message_ids: BTreeSet<&str> = BTreeSet::new();
+    for &index in on_path.iter().chain(&compacted) {
+        if let Some(id) = &scan.nodes[index].message_id {
+            message_ids.insert(id);
+        }
+    }
+    let mut calls: BTreeSet<&str> = BTreeSet::new();
+    for (index, node) in scan.nodes.iter().enumerate() {
+        let accounted = on_path.contains(&index)
+            || compacted.contains(&index)
+            || node
+                .message_id
+                .as_deref()
+                .is_some_and(|id| message_ids.contains(id));
+        if accounted {
+            calls.extend(node.calls.iter().map(|call| &**call));
+        }
+    }
     let mut other_leaves = scan.candidate_leaves();
     other_leaves.retain(|leaf| {
+        let node = &scan.nodes[*leaf];
+        let sibling = node
+            .message_id
+            .as_deref()
+            .is_some_and(|id| message_ids.contains(id));
+        let result_fork = node.results_only
+            && !node.results.is_empty()
+            && node.results.iter().all(|id| calls.contains(&**id));
         !on_path.contains(leaf)
             && !scan.recovered.contains(leaf)
             && !compacted.contains(leaf)
-            && !scan.nodes[*leaf].sidechain
+            && !node.sidechain
+            && !sibling
+            && !result_fork
     });
     scan.stats.other_branches = u32::try_from(other_leaves.len()).unwrap_or(u32::MAX);
     for &index in &path {
