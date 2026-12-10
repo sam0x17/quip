@@ -81,6 +81,16 @@ impl PathRef {
 #[error("path is not valid UTF-8")]
 pub struct NotUtf8;
 
+/// A resource name as an entry shows it in its `id`, `name` and `source`: a
+/// name with a character that `{:?}` escapes, such as a control character,
+/// is written as `{:?}` writes it, without the quotes. Only an invalid entry
+/// can have such a name. Distinct names stay distinct, because `\` is
+/// escaped too.
+fn display_name(name: &str) -> String {
+    let quoted = format!("{name:?}");
+    quoted[1..quoted.len() - 1].to_owned()
+}
+
 /// Text for a diagnostic, an invalid entry's reason or a summary: control
 /// characters become U+FFFD, and text longer than `max` bytes is cut at a
 /// character boundary and ends with `…`.

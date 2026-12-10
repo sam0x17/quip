@@ -878,6 +878,50 @@ fn executables_in_the_extensions_directory_are_extensions() {
 }
 
 #[test]
+fn names_that_hold_control_characters_are_shown_escaped() {
+    let fixture = Fixture::new();
+    extension(&fixture, "a\u{1b}[2Jb");
+    write(
+        &fixture.root.join(".quip/mcp.json"),
+        r#"{"mcpServers": {"a\u001b[2Jb": {"command": "x"}, "c\\u{1b}": {"command": "x"}}}"#,
+    );
+    let scan = fixture.scan();
+    assert!(scan.diagnostics.is_empty(), "{:?}", scan.diagnostics);
+    let shown: Vec<_> = scan
+        .entries
+        .iter()
+        .map(|entry| {
+            (
+                entry.id.as_str(),
+                entry.name.as_str(),
+                entry.source.as_str(),
+                entry.summary.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            (
+                "extension/a\\u{1b}[2Jb",
+                "a\\u{1b}[2Jb",
+                ".quip/extensions/a\\u{1b}[2Jb",
+                ".quip/extensions/a\\u{1b}[2Jb",
+            ),
+            ("mcp/a\\u{1b}[2Jb", "a\\u{1b}[2Jb", ".quip/mcp.json", ""),
+            // A backslash is escaped too, so no name reads as another.
+            ("mcp/c\\\\u{1b}", "c\\\\u{1b}", ".quip/mcp.json", ""),
+        ]
+    );
+    for entry in &scan.entries {
+        assert!(entry.resolved().is_none(), "{entry:?}");
+        for text in [&entry.id, &entry.name, &entry.source, &entry.summary] {
+            assert!(!text.chars().any(char::is_control), "{text:?}");
+        }
+    }
+}
+
+#[test]
 fn an_extension_digest_follows_its_executable_and_not_its_checkout() {
     let fixture = Fixture::new();
     let path = extension(&fixture, "lint");

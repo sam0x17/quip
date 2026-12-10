@@ -8,7 +8,7 @@
 //! and writes nothing.
 
 use super::{
-    FileRef, IdentityCache, NotUtf8, ResourceKind, display_text,
+    FileRef, IdentityCache, NotUtf8, ResourceKind, display_name, display_text,
     identity::{self, Definition, EntryParts},
     mcp_config::{self, Stdio},
 };
@@ -108,12 +108,16 @@ fn manifest(entries: &[ProjectEntry]) -> impl Iterator<Item = (&str, &str)> {
         .take(MAX_MANIFEST_ENTRIES)
 }
 
-/// One project executable resource.
+/// One project executable resource. Every text field is display-safe: an
+/// invalid entry whose name holds a control character or another character
+/// that `{:?}` escapes shows it escaped as `{:?}` does, without the quotes,
+/// in `id`, `name` and `source`.
 #[derive(Clone, Debug)]
 pub struct ProjectEntry {
     /// `mcp/<name>` or `extension/<name>`.
     pub id: String,
     pub kind: ResourceKind,
+    /// The server's key in its file or the extension's file name.
     pub name: String,
     /// The file that defines it, relative to the discovery root.
     pub source: String,
@@ -375,8 +379,9 @@ impl Scanner<'_> {
     }
 
     fn mcp_entry(&self, source: &str, server: mcp_config::Server) -> Option<ProjectEntry> {
+        // A valid name is shown as it is written; see `display_name`.
         let name = server.name;
-        let id = format!("mcp/{name}");
+        let id = format!("mcp/{}", display_name(&name));
         let (kind, summary, state) = match server.definition {
             mcp_config::Definition::Disabled => return None,
             mcp_config::Definition::Invalid { kind, reason } => (kind, String::new(), Err(reason)),
@@ -393,7 +398,7 @@ impl Scanner<'_> {
         Some(ProjectEntry {
             id,
             kind,
-            name,
+            name: display_name(&name),
             source: source.to_owned(),
             summary: display_text(&summary, MAX_SUMMARY_BYTES),
             state: match state {
@@ -631,8 +636,9 @@ impl Scanner<'_> {
     }
 
     fn extension_entry(&self, directory: &Path, name: String) -> ProjectEntry {
-        let id = format!("extension/{name}");
-        let source = format!("{EXTENSIONS}/{name}");
+        let shown = display_name(&name);
+        let id = format!("extension/{shown}");
+        let source = format!("{EXTENSIONS}/{shown}");
         let state = validate_extension_name(&name)
             .map_err(|_| EXTENSION_NAME_REASON.to_owned())
             .and_then(|()| {
@@ -662,7 +668,7 @@ impl Scanner<'_> {
         ProjectEntry {
             id,
             kind: ResourceKind::Extension,
-            name,
+            name: shown,
             summary: display_text(&source, MAX_SUMMARY_BYTES),
             source,
             state: match state {

@@ -49,3 +49,17 @@ fn display_text_replaces_controls_and_bounds_its_length() {
     assert_eq!(display_text("aé€xyz", 7), "aé…");
     assert!(display_text(&"€".repeat(100), 128).len() <= 128);
 }
+
+#[test]
+fn display_name_escapes_what_debug_escapes_and_keeps_names_apart() {
+    assert_eq!(display_name("notes"), "notes");
+    assert_eq!(display_name("my-server_2"), "my-server_2");
+    assert_eq!(display_name("a\u{1b}[2Jb"), "a\\u{1b}[2Jb");
+    assert_eq!(display_name("a\nb\t"), "a\\nb\\t");
+    assert_eq!(display_name("bad name"), "bad name");
+    assert_eq!(display_name("say \"hi\""), "say \\\"hi\\\"");
+    assert_eq!(display_name("é"), "é");
+    // A name written as another's escape stays apart from it.
+    assert_ne!(display_name("a\\u{1b}"), display_name("a\u{1b}"));
+    assert!(!display_name("\u{7f}\u{9b}").chars().any(char::is_control));
+}
