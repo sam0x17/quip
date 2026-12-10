@@ -3,14 +3,15 @@ use crate::{
     binding::{
         self, BINDING_FILE, Binding, BoundPaths, InstallationName, NEWER_BINDING, shell_word,
     },
-    service::{self, ServicePlatform},
+    service::{self, CommandRunner, ServicePlatform, SystemCommandRunner},
 };
 use serde::Serialize;
 use std::{
     fs::{self, File, OpenOptions},
+    future::Future,
     io::{self, Read, Seek, SeekFrom, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 const LOCK_OWNER: &[u8] = b"strapon state lock v1\n";
@@ -140,15 +141,18 @@ impl StateGuard {
     /// whenever the change would strand the previous config's settings, the
     /// previous binding's user service, a service directory installed for
     /// another binding, or chats working under the previous state directory.
-    /// `confirm` sees the change after every check passes and before
-    /// anything is written or created; declining leaves the binding
-    /// unchanged and creates no config directory.
+    /// [`RebindOptions`] lets it remove that service and move those chats
+    /// instead. `confirm` sees the change after every check passes and before
+    /// anything is written, created or removed; declining leaves the binding
+    /// unchanged and creates no config directory. It blocks on files, the
+    /// journal and service commands, so async callers run it on a blocking
+    /// thread.
     pub fn rebind(
         paths: &RuntimePaths,
         options: &RebindOptions,
         confirm: impl FnOnce(&RebindChange) -> io::Result<bool>,
     ) -> Result<RebindReport> {
-        rebind_with(paths, options, confirm, |_| Ok(()))
+        rebind_with(paths, options, &SystemCommandRunner, confirm, |_| Ok(()))
     }
 }
 
@@ -163,6 +167,10 @@ pub struct RebindOptions {
     pub allow_empty_config: bool,
     /// Make a copied state directory a separate installation.
     pub independent_copy: bool,
+    /// Unload and remove the previous binding's user service, and set aside
+    /// the new config's service directory when that binding installed it,
+    /// once each is verified as Quip's own for that binding.
+    pub remove_stale_service: bool,
 }
 
 /// The outcome of a rebind. Only `rebound` is present when the binding
@@ -185,15 +193,33 @@ pub struct RebindChange {
     pub state_changed: bool,
     /// Chats whose directories were moved to the new state directory.
     pub rewritten_sessions: u64,
+    /// The previous binding's user service registration, unloaded and
+    /// removed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub removed_service: Option<PathBuf>,
+    /// Where the new config's service directory, installed for the previous
+    /// binding, was set aside.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_set_aside: Option<PathBuf>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub next_steps: Vec<String>,
 }
 
+/// What a rebind repairs on the way, once confirmed.
+#[derive(Default)]
+struct Repairs {
+    /// The previous binding's registration and the contents verified.
+    registration: Option<(Registration, Vec<u8>)>,
+    /// The new config's service directory, installed for the previous binding.
+    service_directory: Option<PathBuf>,
+}
+
 fn rebind_with(
     paths: &RuntimePaths,
     options: &RebindOptions,
+    runner: &dyn CommandRunner,
     confirm: impl FnOnce(&RebindChange) -> io::Result<bool>,
     before_rename: impl FnOnce(&Path) -> io::Result<()>,
 ) -> Result<RebindReport> {
@@ -249,15 +275,28 @@ fn rebind_with(
             new = paths.state.display(),
         )));
     }
+    let mut repairs = Repairs::default();
     refusals.extend(lost_settings(&previous, &paths, options)?);
     if state_changed {
         refusals.extend(stranded_chats(&previous.state, &paths, copy)?);
     }
     // A copy leaves the previous binding valid, so its service is not stranded.
     if !copy {
-        refusals.extend(installed_service(name, &previous, &options.home)?);
+        refusals.extend(installed_service(
+            name,
+            &previous,
+            &paths,
+            options,
+            &mut repairs,
+        )?);
     }
-    refusals.extend(service_directory(&paths, copy)?);
+    refusals.extend(service_directory(
+        &paths,
+        &previous,
+        copy,
+        options,
+        &mut repairs,
+    )?);
     refuse(refusals)?;
     let mut warnings = Vec::new();
     if copy {
@@ -277,12 +316,21 @@ fn rebind_with(
             ));
         }
     }
-    let change = RebindChange {
+    let set_aside = repairs
+        .service_directory
+        .as_ref()
+        .map(|directory| directory.with_file_name(format!("service.rebound-{}", crate::now_ms())));
+    let mut change = RebindChange {
         previous: previous.clone(),
         state: paths.state.clone(),
         config: paths.config.clone(),
         state_changed,
         rewritten_sessions: 0,
+        removed_service: repairs
+            .registration
+            .as_ref()
+            .map(|(registration, _)| registration.file.clone()),
+        service_set_aside: set_aside.clone(),
         warnings,
         next_steps: Vec::new(),
     };
@@ -295,9 +343,48 @@ fn rebind_with(
     if marker != LOCK_OWNER {
         persist_lock_owner(&mut lock.file, &paths.state, &marker, &mut File::sync_all)?;
     }
+    // Each repair leaves the previous binding in place when it fails, and a
+    // failure names the repairs already made.
+    let mut done = Vec::new();
+    let unfinished = |done: &[String], error: RuntimeError| {
+        if done.is_empty() {
+            return error;
+        }
+        let error = error.to_string();
+        let end = if error.ends_with('.') { "" } else { "." };
+        RuntimeError::State(format!(
+            "{error}{end} Already done: {}. Rerun this command to finish.",
+            done.join("; ")
+        ))
+    };
+    if let Some((registration, contents)) = &repairs.registration {
+        registration.remove(runner, contents, &previous)?;
+        done.push(format!(
+            "removed the user service registration {}",
+            registration.file.display()
+        ));
+    }
+    if let (Some(directory), Some(target)) = (&repairs.service_directory, &set_aside) {
+        set_aside_service_directory(directory, target, &previous)
+            .map_err(|error| unfinished(&done, error))?;
+        done.push(format!(
+            "set {} aside as {}",
+            directory.display(),
+            target.display()
+        ));
+    }
+    if change.removed_service.is_some() || change.service_set_aside.is_some() {
+        let quip = format!(
+            "quip --state-dir {} --config-dir {}",
+            shell_word(&paths.state),
+            shell_word(&paths.config)
+        );
+        change.next_steps.push(format!("{quip} daemon install"));
+        change.next_steps.push(format!("{quip} start"));
+    }
     // Acquire removes temporaries only while no binding exists, so an
     // interrupted earlier rebind leaves its temporary for this one.
-    remove_binding_temporaries(&paths.state)?;
+    remove_binding_temporaries(&paths.state).map_err(|error| unfinished(&done, error))?;
     let rebound = Binding {
         application: binding.application,
         version: 1,
@@ -306,7 +393,8 @@ fn rebind_with(
         rebound_from: Some(previous),
         rebound_at: Some(crate::now_ms()),
     };
-    write_binding(&paths.state, &rebound, before_rename)?;
+    write_binding(&paths.state, &rebound, before_rename)
+        .map_err(|error| unfinished(&done, error))?;
     Ok(RebindReport {
         rebound: true,
         change: Some(change),
@@ -412,6 +500,7 @@ struct Registration {
     platform: ServicePlatform,
     uid: u32,
     id: String,
+    home: PathBuf,
     file: PathBuf,
 }
 
@@ -426,8 +515,76 @@ impl Registration {
             platform,
             uid,
             id,
+            home: home.to_owned(),
             file,
         }
+    }
+
+    /// The registration's contents, when it is one Quip wrote for this
+    /// service: its label is the service ID and its program lies in the
+    /// `service/bin` directory of one of `configs`. Otherwise why not.
+    fn verify(&self, configs: [&Path; 2]) -> std::result::Result<Vec<u8>, String> {
+        let service = match service::registered_service(self.platform, &self.file) {
+            Ok(Some(service)) => service,
+            Ok(None) => return Err("it is no longer there".into()),
+            Err(error) => return Err(format!("it cannot be read: {error}")),
+        };
+        if service.label != self.id {
+            return Err(format!("its label is {:?}, not {}", service.label, self.id));
+        }
+        let bins = configs.map(|config| config.join("service").join("bin"));
+        if service
+            .program
+            .components()
+            .any(|component| component == Component::ParentDir)
+            || !bins.iter().any(|bin| service.program.starts_with(bin))
+        {
+            return Err(format!(
+                "its program {:?} is not in {} or {}",
+                service.program,
+                bins[0].display(),
+                bins[1].display()
+            ));
+        }
+        Ok(service.contents)
+    }
+
+    /// Unload and delete the registration verified as `contents`. A failure
+    /// names the commands that remove it by hand.
+    fn remove(
+        &self,
+        runner: &dyn CommandRunner,
+        contents: &[u8],
+        previous: &BoundPaths,
+    ) -> Result<()> {
+        let unchanged = matches!(
+            service::registered_service(self.platform, &self.file),
+            Ok(Some(service)) if service.contents == contents
+        );
+        let result = if unchanged {
+            on_own_thread(service::remove_stale_registration(
+                runner,
+                self.platform,
+                self.uid,
+                &self.home,
+                &self.id,
+                &self.file,
+            ))
+            .and_then(|result| result.map_err(|error| io::Error::other(error.to_string())))
+            .map_err(|error| error.to_string())
+        } else {
+            Err("the registration changed after it was checked".into())
+        };
+        result.map_err(|error| {
+            RuntimeError::State(format!(
+                "the user service for the previous binding ({}, {}) could not be removed: \
+                 {error}. The binding is unchanged. Remove the service with these commands, \
+                 then rerun this command:\n{}",
+                previous.state.display(),
+                previous.config.display(),
+                self.removal_commands(),
+            ))
+        })
     }
 
     fn installed(&self) -> io::Result<bool> {
@@ -508,30 +665,58 @@ fn lost_settings(
 /// A registration left for the previous binding would start a daemon on
 /// paths that no longer match. Quip's own service commands cannot reach it
 /// once the binding changes, so the refusal prints the platform commands.
+/// With `--remove-stale-service`, a registration verified as Quip's own for
+/// that binding is removed instead.
 fn installed_service(
     name: InstallationName,
     previous: &BoundPaths,
-    home: &Path,
+    paths: &RuntimePaths,
+    options: &RebindOptions,
+    repairs: &mut Repairs,
 ) -> Result<Option<Refusal>> {
-    let registration = Registration::of(name, &previous.state, home);
+    let registration = Registration::of(name, &previous.state, &options.home);
     if !registration.installed()? {
         return Ok(None);
     }
-    Ok(Some(Refusal::ServiceStep(format!(
-        "the user service for the previous binding ({}, {}) is still installed at {}. Remove it \
-         with these commands, then rerun this command:\n{}",
+    let (state, config, file, commands) = (
         previous.state.display(),
         previous.config.display(),
         registration.file.display(),
         registration.removal_commands(),
-    ))))
+    );
+    if !options.remove_stale_service {
+        return Ok(Some(Refusal::ServiceStep(format!(
+            "the user service for the previous binding ({state}, {config}) is still installed at \
+             {file}. Rerun this command with --remove-stale-service, or remove it with these \
+             commands and rerun this command:\n{commands}"
+        ))));
+    }
+    match registration.verify([&previous.config, &paths.config]) {
+        Ok(contents) => {
+            repairs.registration = Some((registration, contents));
+            Ok(None)
+        }
+        Err(reason) => Ok(Some(Refusal::ServiceStep(format!(
+            "the user service for the previous binding ({state}, {config}) is installed at \
+             {file}, but --remove-stale-service removes only a registration Quip installed for \
+             that binding, and {reason}. Remove it with these commands, then rerun this \
+             command:\n{commands}"
+        )))),
+    }
 }
 
 /// A service directory in the new config that another binding installed.
 /// Setting it aside is safe only when that binding is no longer in use; a
 /// directory that a valid installation still runs from stays, and this one
-/// needs its own config directory.
-fn service_directory(paths: &RuntimePaths, copy: bool) -> Result<Option<Refusal>> {
+/// needs its own config directory. With `--remove-stale-service`, the
+/// previous binding's directory is set aside instead.
+fn service_directory(
+    paths: &RuntimePaths,
+    previous: &BoundPaths,
+    copy: bool,
+    options: &RebindOptions,
+    repairs: &mut Repairs,
+) -> Result<Option<Refusal>> {
     let directory = paths.config.join("service");
     let recorded = match service::manifest_binding(&paths.config) {
         Ok(recorded) => recorded,
@@ -570,13 +755,66 @@ fn service_directory(paths: &RuntimePaths, copy: bool) -> Result<Option<Refusal>
             if copy { " --independent-copy" } else { "" },
         ))));
     }
+    if owner == *previous {
+        if options.remove_stale_service {
+            repairs.service_directory = Some(directory);
+            return Ok(None);
+        }
+        return Ok(Some(Refusal::ServiceStep(format!(
+            "{} belongs to the previous binding ({}, {}). Rerun this command with \
+             --remove-stale-service to set it aside, or rename it aside yourself; then run `quip \
+             daemon install` after rebinding.",
+            directory.display(),
+            owner.state.display(),
+            owner.config.display(),
+        ))));
+    }
     Ok(Some(Refusal::ServiceStep(format!(
         "{} belongs to the binding ({}, {}). Rename it aside, then run `quip daemon install` \
-         after rebinding.",
+         after rebinding.{}",
         directory.display(),
         owner.state.display(),
         owner.config.display(),
+        if options.remove_stale_service {
+            " --remove-stale-service sets aside only the previous binding's service directory."
+        } else {
+            ""
+        },
     ))))
+}
+
+/// Rename the new config's service directory, still installed for the
+/// previous binding, to `target`, so its generations stay at hand for a
+/// manual rollback and `quip daemon install` starts afresh.
+fn set_aside_service_directory(
+    directory: &Path,
+    target: &Path,
+    previous: &BoundPaths,
+) -> Result<()> {
+    let parent = directory.parent().unwrap_or(directory);
+    let result = match service::manifest_binding(parent) {
+        Ok(Some((state, config))) if state == previous.state && config == previous.config => {
+            rustix::fs::renameat_with(
+                rustix::fs::CWD,
+                directory,
+                rustix::fs::CWD,
+                target,
+                rustix::fs::RenameFlags::NOREPLACE,
+            )
+            .map_err(io::Error::from)
+            .and_then(|()| File::open(parent)?.sync_all())
+            .map_err(|error| error.to_string())
+        }
+        _ => Err("its manifest changed after it was checked".into()),
+    };
+    result.map_err(|error| {
+        RuntimeError::State(format!(
+            "{} could not be set aside as {}: {error}. The binding is unchanged; rename it aside, \
+             then rerun this command.",
+            directory.display(),
+            target.display(),
+        ))
+    })
 }
 
 /// Chats that work under the previous state directory, such as agents in
@@ -625,6 +863,22 @@ fn stranded_chats(old: &Path, paths: &RuntimePaths, copy: bool) -> Result<Option
         old.display(),
         listed(uses.iter().map(|chat| chat.session_id)),
     ))))
+}
+
+/// Drive `future` to completion on a runtime of its own, on a thread of its
+/// own, so service commands run the same from any caller.
+fn on_own_thread<T: Send>(future: impl Future<Output = T> + Send) -> io::Result<T> {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                Ok(tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?
+                    .block_on(future))
+            })
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("the service command panicked")))
+    })
 }
 
 fn chats(count: usize) -> String {

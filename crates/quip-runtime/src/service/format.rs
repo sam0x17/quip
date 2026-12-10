@@ -265,9 +265,133 @@ pub(super) fn systemd(spec: &RenderSpec) -> Result<String, FormatError> {
     Ok(unit)
 }
 
+/// The label and program of a property list exactly as [`launchd`] renders
+/// one, or `None` for anything else.
+pub(super) fn launchd_identity(plist: &str) -> Option<(String, String)> {
+    let field = |prefix: &str| {
+        let start = plist.find(prefix)? + prefix.len();
+        let value = &plist[start..][..plist[start..].find("</string>")?];
+        unxml(value).filter(|value| !value.contains('\n'))
+    };
+    Some((
+        field("\n  <key>Label</key><string>")?,
+        field("\n  <key>Program</key><string>")?,
+    ))
+}
+
+fn unxml(value: &str) -> Option<String> {
+    const ENTITIES: [(&str, char); 5] = [
+        ("&amp;", '&'),
+        ("&lt;", '<'),
+        ("&gt;", '>'),
+        ("&quot;", '"'),
+        ("&apos;", '\''),
+    ];
+    let mut text = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(index) = rest.find(['&', '<', '>']) {
+        text.push_str(&rest[..index]);
+        rest = &rest[index..];
+        let (entity, character) = ENTITIES
+            .into_iter()
+            .find(|(entity, _)| rest.starts_with(entity))?;
+        text.push(character);
+        rest = &rest[entity.len()..];
+    }
+    text.push_str(rest);
+    Some(text)
+}
+
+/// The label and program of a unit exactly as [`systemd`] renders one, or
+/// `None` for anything else.
+pub(super) fn systemd_identity(unit: &str) -> Option<(String, String)> {
+    let line = |prefix: &str| unit.lines().find_map(|line| line.strip_prefix(prefix));
+    let (_, label) = line("Description=")?.split_once(" daemon (")?;
+    let label = label.strip_suffix(')')?;
+    // The first word of ExecStart, as `systemd_word` quotes it.
+    let mut characters = line("ExecStart=:")?.strip_prefix('"')?.chars();
+    let mut program = String::new();
+    loop {
+        match characters.next()? {
+            '"' => break,
+            '\\' => match characters.next()? {
+                character @ ('\\' | '"') => program.push(character),
+                _ => return None,
+            },
+            '%' => match characters.next()? {
+                '%' => program.push('%'),
+                _ => return None,
+            },
+            character => program.push(character),
+        }
+    }
+    Some((label.to_owned(), program))
+}
+
+/// A registration as Quip renders one for `label` and `executable`, for
+/// tests that need a registration file.
+#[cfg(test)]
+pub(crate) fn fixture(platform: super::ServicePlatform, label: &str, executable: &Path) -> String {
+    let spec = RenderSpec {
+        name: InstallationName::Quip,
+        executable: executable.into(),
+        arguments: vec!["daemon".into(), "serve-managed".into()],
+        working_directory: "/".into(),
+        stdout: "/tmp/quip-fixture.stdout.log".into(),
+        stderr: "/tmp/quip-fixture.stderr.log".into(),
+        environment: BTreeMap::new(),
+        label: label.into(),
+    };
+    match platform {
+        super::ServicePlatform::Launchd => launchd(&spec),
+        super::ServicePlatform::Systemd => systemd(&spec),
+    }
+    .unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rendered_registrations_give_back_their_label_and_program() {
+        let mut spec = spec();
+        spec.executable = "/opt/quote\" '&<>/quip % $HOME\\".into();
+        assert_eq!(
+            launchd_identity(&launchd(&spec).unwrap()),
+            Some((spec.label.clone(), spec.executable.display().to_string()))
+        );
+        // An environment variable named Label is not the job's label.
+        spec.environment
+            .insert("Label".into(), "io.example.other".into());
+        assert_eq!(
+            launchd_identity(&launchd(&spec).unwrap()).unwrap().0,
+            spec.label
+        );
+        spec.executable = "/opt/user tools/quip % $HOME".into();
+        assert_eq!(
+            systemd_identity(&systemd(&spec).unwrap()),
+            Some((spec.label.clone(), spec.executable.display().to_string()))
+        );
+
+        // Anything Quip does not write is not read as a registration.
+        for text in [
+            "fixture registration",
+            "  <key>Label</key><string>x</string>",
+            "\n  <key>Label</key><string>a&b</string>\n  <key>Program</key><string>/q</string>",
+        ] {
+            assert_eq!(launchd_identity(text), None, "{text}");
+        }
+        for text in [
+            "Description=quip daemon (x)\nExecStart=/q\n",
+            "Description=quip daemon (x)\nExecStart=:\"/q\\n\"\n",
+            "Description=quip daemon (x)\nExecStart=:\"/q%h\"\n",
+            "Description=quip daemon (x)\nExecStart=:\"/q\n",
+            "Description=quip daemon x\nExecStart=:\"/q\"\n",
+        ] {
+            assert_eq!(systemd_identity(text), None, "{text}");
+        }
+    }
 
     fn spec() -> RenderSpec {
         RenderSpec {

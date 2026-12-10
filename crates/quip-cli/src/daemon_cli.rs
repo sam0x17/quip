@@ -43,7 +43,8 @@ pub enum DaemonAction {
     ///
     /// Records --state-dir and --config-dir as the state directory's binding, refusing
     /// while the change would strand settings, a service or agent worktrees, and prints
-    /// a JSON report.
+    /// a JSON report. --remove-stale-service removes the previous binding's service
+    /// instead of refusing.
     Rebind(Rebind),
     /// Internal entry used by a verified per-user service registration.
     #[command(hide = true)]
@@ -67,6 +68,10 @@ pub struct Rebind {
     /// Make a copied state directory a separate installation.
     #[arg(long)]
     pub independent_copy: bool,
+    /// Unload and remove the previous binding's user service, and set aside the service
+    /// directory it left in the new config; run `quip daemon install` afterwards.
+    #[arg(long)]
+    pub remove_stale_service: bool,
 }
 
 #[derive(Args, Default)]
@@ -185,6 +190,7 @@ async fn rebind(paths: RuntimePaths, options: Rebind) -> Result<()> {
         home,
         allow_empty_config: options.allow_empty_config,
         independent_copy: options.independent_copy,
+        remove_stale_service: options.remove_stale_service,
     };
     let yes = options.yes;
     let report = tokio::task::spawn_blocking(move || {
@@ -207,6 +213,13 @@ fn confirm_rebind(change: &RebindChange, yes: bool) -> io::Result<bool> {
         ));
     }
     let mut prompt = io::stderr().lock();
+    let repairs = planned_repairs(change);
+    if !repairs.is_empty() {
+        writeln!(prompt, "Rebinding will also:")?;
+        for repair in repairs {
+            writeln!(prompt, "- {repair}")?;
+        }
+    }
     write!(
         prompt,
         "Rebind {} to {}? [y/N] ",
@@ -220,6 +233,25 @@ fn confirm_rebind(change: &RebindChange, yes: bool) -> io::Result<bool> {
         answer.trim().to_ascii_lowercase().as_str(),
         "y" | "yes"
     ))
+}
+
+/// What a confirmed rebind removes or moves besides the binding.
+fn planned_repairs(change: &RebindChange) -> Vec<String> {
+    let mut repairs = Vec::new();
+    if let Some(file) = &change.removed_service {
+        repairs.push(format!(
+            "unload and remove the user service registration {}",
+            file.display()
+        ));
+    }
+    if let Some(target) = &change.service_set_aside {
+        repairs.push(format!(
+            "set {} aside as {}",
+            change.config.join("service").display(),
+            target.display()
+        ));
+    }
+    repairs
 }
 
 fn load_settings(paths: &RuntimePaths) -> Result<(SettingsStore, Option<SettingsSnapshot>)> {
@@ -460,6 +492,45 @@ mod tests {
             merge(&Settings::default(), options).unwrap().execution,
             ExecutionSettings::ExternalQwen(_)
         ));
+    }
+
+    #[test]
+    fn the_confirmation_names_what_a_rebind_removes_and_moves() {
+        let Arguments {
+            command: DaemonAction::Rebind(options),
+        } = Arguments::try_parse_from(["daemon", "rebind", "--offline", "--remove-stale-service"])
+            .unwrap()
+        else {
+            panic!("expected rebind");
+        };
+        assert!(options.offline && options.remove_stale_service);
+        assert!(!options.yes && !options.allow_empty_config && !options.independent_copy);
+
+        let mut change = RebindChange {
+            previous: quip_runtime::binding::BoundPaths {
+                state: "/old/state".into(),
+                config: "/config".into(),
+            },
+            state: "/new/state".into(),
+            config: "/config".into(),
+            state_changed: true,
+            rewritten_sessions: 0,
+            removed_service: None,
+            service_set_aside: None,
+            warnings: Vec::new(),
+            next_steps: Vec::new(),
+        };
+        assert!(planned_repairs(&change).is_empty());
+        change.removed_service = Some("/home/LaunchAgents/io.quip.daemon.x.plist".into());
+        change.service_set_aside = Some("/config/service.rebound-7".into());
+        assert_eq!(
+            planned_repairs(&change),
+            [
+                "unload and remove the user service registration \
+                 /home/LaunchAgents/io.quip.daemon.x.plist",
+                "set /config/service aside as /config/service.rebound-7",
+            ]
+        );
     }
 
     #[test]

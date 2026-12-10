@@ -70,6 +70,29 @@ fn stderr(output: &Output) -> String {
     String::from_utf8(output.stderr.clone()).unwrap()
 }
 
+/// Where the user service of a binding with state directory `state` is
+/// registered under `home`.
+fn registration(home: &Path, state: &Path) -> PathBuf {
+    use sha2::Digest;
+    use std::os::unix::ffi::OsStrExt;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(rustix::process::geteuid().as_raw().to_be_bytes());
+    hasher.update(state.as_os_str().as_bytes());
+    let digest: String = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let id = format!("io.quip.daemon.{}", &digest[..32]);
+    if cfg!(target_os = "macos") {
+        home.join("Library/LaunchAgents")
+            .join(format!("{id}.plist"))
+    } else {
+        home.join(".config/systemd/user")
+            .join(format!("{id}.service"))
+    }
+}
+
 #[test]
 fn rebind_needs_offline_and_a_confirmation_then_reports_the_change() {
     let moved = Moved::new();
@@ -172,4 +195,64 @@ fn a_daemon_print_mode_and_the_doctor_name_the_rebind_command() {
         "{output:?}"
     );
     assert!(!Path::new(&moved.old).exists());
+}
+
+#[test]
+fn rebind_removes_only_a_service_it_can_verify_as_quips_own() {
+    let moved = Moved::new();
+    let before = moved.binding();
+    let registration = registration(&moved.home, &moved.old);
+    fs::create_dir_all(registration.parent().unwrap()).unwrap();
+    fs::write(&registration, "fixture registration").unwrap();
+    let previous = format!(
+        "quip: the user service for the previous binding ({}, {})",
+        moved.old.display(),
+        moved.config.display()
+    );
+
+    let output = moved.quip(&["daemon", "rebind", "--offline", "--yes"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let text = stderr(&output);
+    assert!(text.starts_with(&previous), "{text}");
+    assert!(
+        text.contains(". Rerun this command with --remove-stale-service, or remove it with these"),
+        "{text}"
+    );
+
+    // A file Quip did not write is left for the printed commands, and no
+    // service manager is asked anything.
+    let output = moved.quip(&[
+        "daemon",
+        "rebind",
+        "--offline",
+        "--yes",
+        "--remove-stale-service",
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let text = stderr(&output);
+    assert!(text.starts_with(&previous), "{text}");
+    assert!(
+        text.contains(
+            "but --remove-stale-service removes only a registration Quip installed for that \
+             binding, and it cannot be read: "
+        ),
+        "{text}"
+    );
+    assert!(registration.is_file());
+    assert_eq!(moved.binding(), before);
+
+    fs::remove_file(&registration).unwrap();
+    let output = moved.quip(&[
+        "daemon",
+        "rebind",
+        "--offline",
+        "--yes",
+        "--remove-stale-service",
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["rebound"], true);
+    assert_eq!(report["rewritten_sessions"], 0);
+    assert!(report.get("removed_service").is_none(), "{report}");
+    assert!(report.get("next_steps").is_none(), "{report}");
 }

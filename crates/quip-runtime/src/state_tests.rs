@@ -140,6 +140,7 @@ impl Installations {
             home: self.home.clone(),
             allow_empty_config: false,
             independent_copy: false,
+            remove_stale_service: false,
         }
     }
 
@@ -184,6 +185,100 @@ fn install_manifest(config: &Path, owner: &BoundPaths) {
 fn install_registration(file: &Path) {
     fs::create_dir_all(file.parent().unwrap()).unwrap();
     fs::write(file, "fixture registration").unwrap();
+}
+
+/// Write a registration as Quip renders one, owner-only as Quip writes it.
+fn install_rendered_registration(file: &Path, label: &str, program: &Path) {
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let mut registration = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(file)
+        .unwrap();
+    registration
+        .write_all(
+            service::registration_fixture(ServicePlatform::current(), label, program).as_bytes(),
+        )
+        .unwrap();
+}
+
+/// The label a registration file is named for.
+fn service_label(file: &Path) -> String {
+    file.file_stem().unwrap().to_str().unwrap().to_owned()
+}
+
+/// A service manager that records each command it is given and answers as
+/// one with the service loaded, or not, would.
+#[derive(Default)]
+struct FakeManager {
+    commands: std::sync::Mutex<Vec<Vec<String>>>,
+    loaded: bool,
+    /// The operation that fails, such as `bootout` or `disable`.
+    failing: Option<&'static str>,
+}
+
+impl FakeManager {
+    fn commands(&self) -> Vec<Vec<String>> {
+        self.commands.lock().unwrap().clone()
+    }
+}
+
+impl CommandRunner for FakeManager {
+    fn run(&self, command: service::ManagerCommand) -> service::CommandFuture<'_> {
+        let words: Vec<String> = std::iter::once(command.program.display().to_string())
+            .chain(
+                command
+                    .arguments
+                    .iter()
+                    .map(|word| word.to_string_lossy().into_owned()),
+            )
+            .collect();
+        self.commands.lock().unwrap().push(words.clone());
+        let operation = words[1..]
+            .iter()
+            .find(|word| !word.starts_with("--"))
+            .cloned()
+            .unwrap_or_default();
+        let output = |code, stderr: String| service::CommandOutput {
+            code: Some(code),
+            stdout: Vec::new(),
+            stderr: stderr.into_bytes(),
+        };
+        let output = if self.failing == Some(operation.as_str()) {
+            output(5, "failed".into())
+        } else if operation == "print" && !self.loaded {
+            let label = words[2].rsplit('/').next().unwrap();
+            output(
+                113,
+                format!("Could not find service \"{label}\" in domain for user gui: 501\n"),
+            )
+        } else {
+            output(0, String::new())
+        };
+        Box::pin(async move { Ok(output) })
+    }
+}
+
+/// What a service manager is asked to remove the service `label`.
+fn removal_commands(label: &str, loaded: bool) -> Vec<Vec<String>> {
+    let uid = rustix::process::geteuid().as_raw();
+    let words = |words: &[&str]| words.iter().map(|word| (*word).to_owned()).collect();
+    if cfg!(target_os = "macos") {
+        let target = format!("gui/{uid}/{label}");
+        let mut commands = vec![words(&["/bin/launchctl", "print", &target])];
+        if loaded {
+            commands.push(words(&["/bin/launchctl", "bootout", &target]));
+        }
+        commands
+    } else {
+        let unit = format!("{label}.service");
+        vec![
+            words(&["/usr/bin/systemctl", "--user", "disable", "--now", &unit]),
+            words(&["/usr/bin/systemctl", "--user", "daemon-reload"]),
+        ]
+    }
 }
 
 /// Copy a state directory's files, as `cp -Rp` would for these tests.
@@ -457,8 +552,9 @@ fn the_previous_binding_service_registration_must_be_removed_first() {
         )
     };
     let installed = format!(
-        "the user service for the previous binding ({}, {}) is still installed at {}. Remove it \
-         with these commands, then rerun this command:\n{commands}",
+        "the user service for the previous binding ({}, {}) is still installed at {}. Rerun this \
+         command with --remove-stale-service, or remove it with these commands and rerun this \
+         command:\n{commands}",
         old.state.display(),
         old.config.display(),
         registration.display(),
@@ -479,8 +575,9 @@ fn the_previous_binding_service_registration_must_be_removed_first() {
     assert_eq!(
         refusal_text(rebind(&paths, &installations.options())),
         format!(
-            "rebind refused:\n- {installed}\n- {} belongs to the binding ({}, {}). Rename it \
-             aside, then run `quip daemon install` after rebinding.",
+            "rebind refused:\n- {installed}\n- {} belongs to the previous binding ({}, {}). Rerun \
+             this command with --remove-stale-service to set it aside, or rename it aside \
+             yourself; then run `quip daemon install` after rebinding.",
             old.config.join("service").display(),
             old.state.display(),
             old.config.display(),
@@ -615,13 +712,42 @@ fn a_service_directory_installed_for_another_binding_is_refused() {
         )
         .unwrap();
     };
-    manifest(&old.config);
+    // A binding no longer in use, but not the previous one, is set aside
+    // only by hand.
+    let third = installations.root.join("config-c");
+    manifest(&third);
     let config = fs::canonicalize(&target.config).unwrap();
+    let foreign = format!(
+        "{} belongs to the binding ({}, {}). Rename it aside, then run `quip daemon install` after \
+         rebinding.",
+        config.join("service").display(),
+        old.state.display(),
+        third.display(),
+    );
+    assert_eq!(
+        refusal_text(rebind(&target, &installations.options())),
+        foreign
+    );
+    let remove = RebindOptions {
+        remove_stale_service: true,
+        ..installations.options()
+    };
+    assert_eq!(
+        refusal_text(rebind(&target, &remove)),
+        format!(
+            "{foreign} --remove-stale-service sets aside only the previous binding's service \
+             directory."
+        )
+    );
+    assert!(service.join("owner.json").is_file());
+
+    manifest(&old.config);
     assert_eq!(
         refusal_text(rebind(&target, &installations.options())),
         format!(
-            "{} belongs to the binding ({}, {}). Rename it aside, then run `quip daemon install` \
-             after rebinding.",
+            "{} belongs to the previous binding ({}, {}). Rerun this command with \
+             --remove-stale-service to set it aside, or rename it aside yourself; then run `quip \
+             daemon install` after rebinding.",
             config.join("service").display(),
             old.state.display(),
             old.config.display(),
@@ -957,6 +1083,7 @@ fn an_interrupted_rebind_keeps_the_old_binding_and_the_next_one_cleans_up() {
     let result = rebind_with(
         &target,
         &installations.options(),
+        &FakeManager::default(),
         |_| Ok(true),
         |temporary| {
             fs::copy(temporary, &leftover)?;
@@ -994,4 +1121,351 @@ fn refusals_list_five_chats_and_count_the_rest() {
         )
     );
     assert_eq!(listed(ids[..1].iter().copied()), ids[0].to_string());
+}
+
+#[test]
+fn the_previous_binding_service_is_removed_and_set_aside_once_confirmed() {
+    let installations = Installations::new();
+    let old = installations.bound("old-state", "config");
+    install_manifest(
+        &old.config,
+        &BoundPaths {
+            state: old.state.clone(),
+            config: old.config.clone(),
+        },
+    );
+    let registration = installations.registration(&old.state);
+    let label = service_label(&registration);
+    install_rendered_registration(
+        &registration,
+        &label,
+        &old.config.join("service/bin/0123456789abcdef/quip"),
+    );
+    fs::rename(&old.state, installations.root.join("new-state")).unwrap();
+    let paths = installations.paths("new-state", "config");
+    let options = RebindOptions {
+        remove_stale_service: true,
+        ..installations.options()
+    };
+    let manager = FakeManager {
+        loaded: true,
+        ..FakeManager::default()
+    };
+
+    // The confirmation shows what would be removed; declining removes nothing.
+    let declined = rebind_with(
+        &paths,
+        &options,
+        &manager,
+        |change| {
+            assert_eq!(change.removed_service.as_ref(), Some(&registration));
+            let aside = change.service_set_aside.as_ref().unwrap();
+            assert_eq!(aside.parent(), Some(old.config.as_path()));
+            assert!(
+                aside
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .starts_with("service.rebound-")
+            );
+            assert!(change.next_steps.is_empty());
+            Ok(false)
+        },
+        |_| Ok(()),
+    );
+    assert_eq!(
+        refusal_text(declined),
+        "rebind cancelled; the binding is unchanged"
+    );
+    assert!(manager.commands().is_empty());
+    assert!(registration.is_file());
+    assert!(old.config.join("service/owner.json").is_file());
+
+    let report = rebind_with(&paths, &options, &manager, |_| Ok(true), |_| Ok(())).unwrap();
+    assert!(report.rebound);
+    assert_eq!(manager.commands(), removal_commands(&label, true));
+    assert!(!registration.exists());
+    assert!(!old.config.join("service").exists());
+    let change = report.change.unwrap();
+    assert_eq!(change.removed_service, Some(registration));
+    let aside = change.service_set_aside.unwrap();
+    assert!(aside.join("owner.json").is_file());
+    let quip = format!(
+        "quip --state-dir {} --config-dir {}",
+        shell_word(&paths.state),
+        shell_word(&paths.config)
+    );
+    assert_eq!(
+        change.next_steps,
+        [format!("{quip} daemon install"), format!("{quip} start")]
+    );
+    assert_eq!(
+        binding_json(&paths.state)["state"],
+        paths.state.to_str().unwrap()
+    );
+    drop(StateGuard::acquire(&paths).unwrap());
+}
+
+#[test]
+fn only_a_registration_quip_installed_for_the_previous_binding_is_removed() {
+    let installations = Installations::new();
+    let old = installations.bound("state", "config-a");
+    let registration = installations.registration(&old.state);
+    let label = service_label(&registration);
+    let target = installations.paths("state", "config-b");
+    let options = RebindOptions {
+        remove_stale_service: true,
+        ..installations.options()
+    };
+    let uid = rustix::process::geteuid().as_raw();
+    let commands = if cfg!(target_os = "macos") {
+        format!(
+            "  launchctl bootout gui/{uid}/{label}\n  rm {}",
+            registration.display()
+        )
+    } else {
+        format!(
+            "  systemctl --user disable --now {label}.service\n  rm {}\n  systemctl --user \
+             daemon-reload",
+            registration.display()
+        )
+    };
+    let config = fs::canonicalize(&target.config).unwrap_or(target.config.clone());
+    let refusal = |reason: String| {
+        format!(
+            "the user service for the previous binding ({}, {}) is installed at {}, but \
+             --remove-stale-service removes only a registration Quip installed for that binding, \
+             and {reason}. Remove it with these commands, then rerun this command:\n{commands}",
+            old.state.display(),
+            old.config.display(),
+            registration.display(),
+        )
+    };
+    let manager = FakeManager::default();
+
+    let program = old.config.join("service/bin/0123456789abcdef/quip");
+    install_rendered_registration(&registration, "io.quip.daemon.other", &program);
+    assert_eq!(
+        refusal_text(rebind_with(
+            &target,
+            &options,
+            &manager,
+            |_| Ok(true),
+            |_| Ok(())
+        )),
+        refusal(format!(
+            "its label is \"io.quip.daemon.other\", not {label}"
+        ))
+    );
+    let elsewhere = Path::new("/usr/local/bin/quip");
+    install_rendered_registration(&registration, &label, elsewhere);
+    assert_eq!(
+        refusal_text(rebind_with(
+            &target,
+            &options,
+            &manager,
+            |_| Ok(true),
+            |_| Ok(())
+        )),
+        refusal(format!(
+            "its program \"/usr/local/bin/quip\" is not in {} or {}",
+            old.config.join("service/bin").display(),
+            config.join("service/bin").display(),
+        ))
+    );
+    // Quip never renders `..`, but a registration edited by hand can hold it.
+    install_rendered_registration(
+        &registration,
+        &label,
+        &old.config.join("service/bin/up/quip"),
+    );
+    let edited = fs::read_to_string(&registration)
+        .unwrap()
+        .replace("/service/bin/up/", "/service/bin/../../elsewhere/");
+    fs::write(&registration, edited).unwrap();
+    let escaping = old.config.join("service/bin/../../elsewhere/quip");
+    assert!(
+        refusal_text(rebind_with(
+            &target,
+            &options,
+            &manager,
+            |_| Ok(true),
+            |_| Ok(())
+        ))
+        .contains(&format!("its program {escaping:?} is not in"))
+    );
+    fs::remove_file(&registration).unwrap();
+    install_registration(&registration);
+    fs::set_permissions(&registration, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        refusal_text(rebind_with(
+            &target,
+            &options,
+            &manager,
+            |_| Ok(true),
+            |_| Ok(())
+        )),
+        refusal(
+            "it cannot be read: service ownership check failed: the registration is not in the \
+             form Quip writes"
+                .into()
+        )
+    );
+    fs::set_permissions(&registration, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(
+        refusal_text(rebind_with(&target, &options, &manager, |_| Ok(true), |_| Ok(())))
+            .contains("it cannot be read: service ownership check failed: service file is not a private regular file owned by this user")
+    );
+    assert!(manager.commands().is_empty());
+    assert!(registration.is_file());
+
+    // A config change leaves the registration's program in the previous
+    // config; a job launchd has not loaded is only deleted.
+    fs::remove_file(&registration).unwrap();
+    install_rendered_registration(&registration, &label, &program);
+    let report = rebind_with(&target, &options, &manager, |_| Ok(true), |_| Ok(())).unwrap();
+    assert_eq!(manager.commands(), removal_commands(&label, false));
+    assert!(!registration.exists());
+    let change = report.change.unwrap();
+    assert_eq!(change.removed_service, Some(registration));
+    assert_eq!(change.service_set_aside, None);
+    assert_eq!(change.next_steps.len(), 2, "{:?}", change.next_steps);
+    drop(StateGuard::acquire(&target).unwrap());
+}
+
+#[test]
+fn a_failed_unload_keeps_the_binding_and_names_the_commands() {
+    let installations = Installations::new();
+    let old = installations.bound("old-state", "config");
+    install_manifest(
+        &old.config,
+        &BoundPaths {
+            state: old.state.clone(),
+            config: old.config.clone(),
+        },
+    );
+    let registration = installations.registration(&old.state);
+    let label = service_label(&registration);
+    install_rendered_registration(
+        &registration,
+        &label,
+        &old.config.join("service/bin/0123456789abcdef/quip"),
+    );
+    fs::rename(&old.state, installations.root.join("new-state")).unwrap();
+    let paths = installations.paths("new-state", "config");
+    let before = fs::read(paths.state.join(BINDING_FILE)).unwrap();
+    let manager = FakeManager {
+        loaded: true,
+        failing: Some(if cfg!(target_os = "macos") {
+            "bootout"
+        } else {
+            "disable"
+        }),
+        ..FakeManager::default()
+    };
+    let uid = rustix::process::geteuid().as_raw();
+    let (operation, commands) = if cfg!(target_os = "macos") {
+        (
+            "bootout",
+            format!(
+                "  launchctl bootout gui/{uid}/{label}\n  rm {}",
+                registration.display()
+            ),
+        )
+    } else {
+        (
+            "disable",
+            format!(
+                "  systemctl --user disable --now {label}.service\n  rm {}\n  systemctl --user \
+                 daemon-reload",
+                registration.display()
+            ),
+        )
+    };
+
+    let result = rebind_with(
+        &paths,
+        &RebindOptions {
+            remove_stale_service: true,
+            ..installations.options()
+        },
+        &manager,
+        |_| Ok(true),
+        |_| Ok(()),
+    );
+    assert_eq!(
+        refusal_text(result),
+        format!(
+            "the user service for the previous binding ({}, {}) could not be removed: service \
+             manager {operation} failed with exit status Some(5). The binding is unchanged. \
+             Remove the service with these commands, then rerun this command:\n{commands}",
+            old.state.display(),
+            old.config.display(),
+        )
+    );
+    assert!(registration.is_file());
+    assert!(old.config.join("service/owner.json").is_file());
+    assert_eq!(fs::read(paths.state.join(BINDING_FILE)).unwrap(), before);
+}
+
+#[test]
+fn a_rebind_stopped_after_its_repairs_names_them_and_a_rerun_finishes() {
+    let installations = Installations::new();
+    let old = installations.bound("old-state", "config");
+    install_manifest(
+        &old.config,
+        &BoundPaths {
+            state: old.state.clone(),
+            config: old.config.clone(),
+        },
+    );
+    let registration = installations.registration(&old.state);
+    install_rendered_registration(
+        &registration,
+        &service_label(&registration),
+        &old.config.join("service/bin/0123456789abcdef/quip"),
+    );
+    fs::rename(&old.state, installations.root.join("new-state")).unwrap();
+    let paths = installations.paths("new-state", "config");
+    let before = fs::read(paths.state.join(BINDING_FILE)).unwrap();
+    let options = RebindOptions {
+        remove_stale_service: true,
+        ..installations.options()
+    };
+
+    let text = refusal_text(
+        rebind_with(
+            &paths,
+            &options,
+            &FakeManager::default(),
+            |_| Ok(true),
+            |_| Err(io::Error::other("injected crash before rename")),
+        )
+        .map_err(|error| RuntimeError::State(error.to_string())),
+    );
+    let service = old.config.join("service");
+    assert!(
+        text.starts_with(&format!(
+            "injected crash before rename. Already done: removed the user service registration \
+             {}; set {} aside as {}.rebound-",
+            registration.display(),
+            service.display(),
+            service.display(),
+        )),
+        "{text}"
+    );
+    assert!(text.ends_with(". Rerun this command to finish."), "{text}");
+    assert_eq!(fs::read(paths.state.join(BINDING_FILE)).unwrap(), before);
+
+    // Nothing is left to repair, so the rerun only writes the binding.
+    let manager = FakeManager::default();
+    let change = rebind_with(&paths, &options, &manager, |_| Ok(true), |_| Ok(()))
+        .unwrap()
+        .change
+        .unwrap();
+    assert!(manager.commands().is_empty());
+    assert_eq!(change.removed_service, None);
+    assert!(change.next_steps.is_empty());
+    drop(StateGuard::acquire(&paths).unwrap());
 }

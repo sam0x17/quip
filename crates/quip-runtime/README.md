@@ -57,7 +57,10 @@ lock, for clients. `StateGuard::rebind` changes the pair offline after a move,
 a copy or a new config home. It refuses while a daemon holds the lock, and
 whenever the change would strand the previous config's settings, the previous
 binding's user service, a service directory installed for another binding, or
-chats working under the previous state directory.
+chats working under the previous state directory. When asked, it unloads and
+removes the previous binding's service registration through the platform
+service manager, once it has verified the file as one Quip wrote for that
+binding, and sets that binding's service directory aside.
 
 The settings store uses a revision and content digest to detect concurrent
 edits. The applied record identifies the daemon instance that loaded the saved

@@ -24,8 +24,13 @@ pub use runner::{
 };
 
 use crate::RuntimePaths;
+#[cfg(test)]
+pub(crate) use format::fixture as registration_fixture;
+pub(crate) use manager::remove_stale_registration;
 use ownership::{Layout, Manifest, Registration, RegistrationFile};
-pub(crate) use ownership::{manifest_binding, registration_name, service_id, unit_directory};
+pub(crate) use ownership::{
+    manifest_binding, registered_service, registration_name, service_id, unit_directory,
+};
 use quip_types::*;
 use serde::{Deserialize, Serialize};
 use std::{
