@@ -2245,6 +2245,7 @@ fn capacity_status(phase: Option<CapacityPhase>) -> ServerResult {
             after: None,
             proposal: None,
             applies_at_next_start: false,
+            automatic: false,
         }),
         work: None,
         health: None,

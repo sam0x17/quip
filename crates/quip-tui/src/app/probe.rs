@@ -7,7 +7,12 @@
 //! Escape hides a running probe's modal; the footer keeps `probe NN%`
 //! until it ends. Once per daemon generation, a managed engine running at
 //! its conservative unmeasured context shows a banner offering `/probe`
-//! (`auto_probe = "prompt"`, the default) until it is dismissed.
+//! until it is dismissed (`auto_probe = "prompt"`, the default, and
+//! `"idle"`, which also says the daemon measures it when idle and then
+//! reports the automatic run's outcome; `"off"` shows none). The engine's
+//! capacity health shows in the same place first: a ceiling held lower
+//! after capacity errors, a load kept partly on the CPU, and, unless
+//! `auto_probe = "off"`, a measurement repeated spills made suspect.
 
 use super::{
     models::grouped,
@@ -17,7 +22,7 @@ use super::{
 use crate::{palette::role, settings::InstancesCheck, transcript::safe_text};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use quip_types::{
-    CapacityCommand, CapacityPhase, CapacityProbeRequest, CapacityRun, CapacityScope,
+    AutoProbe, CapacityCommand, CapacityPhase, CapacityProbeRequest, CapacityRun, CapacityScope,
     CapacityStart, CapacityStatus, CapacitySummary, CapacityTrigger, EngineBackend, MemoryMode,
 };
 use ratatui::{
@@ -114,6 +119,9 @@ pub(super) struct Probe {
     pub(super) refetch: bool,
     /// The banner's text while it shows.
     pub(super) banner: Option<String>,
+    /// What dismissing the banner remembers: the daemon generation for the
+    /// unmeasured host's offer, the notice or run otherwise.
+    banner_key: Option<String>,
     /// A background status read is wanted: for the banner once a chat is
     /// open, after a settings save, and when `/model` opens.
     pub(super) check: bool,
@@ -330,26 +338,71 @@ impl Probe {
 
     fn refresh_banner(&mut self) {
         self.banner = None;
+        self.banner_key = None;
         let (Some(status), Some(generation)) = (&self.status, &self.generation) else {
             return;
         };
-        if self.dismissed.contains(generation) || self.running().is_some() {
+        if self.running().is_some() {
             return;
         }
         let Some(current) = status.current.as_ref() else {
             return;
         };
+        let notifies = status.auto_probe.notifies();
+        // Health is about the engine as it runs now, so it shows first; a
+        // suspect measurement's re-probe suggestion follows auto_probe.
+        let health = status.health.clone().unwrap_or_default();
+        let notices = [
+            health.cap_notice,
+            health.degraded,
+            health.suspect.filter(|_| notifies),
+        ];
+        if let Some(notice) = notices
+            .into_iter()
+            .flatten()
+            .find(|notice| !self.dismissed.contains(&format!("{generation} {notice}")))
+        {
+            self.banner_key = Some(format!("{generation} {notice}"));
+            self.banner = Some(notice);
+            return;
+        }
+        if !notifies {
+            return;
+        }
+        // The outcome of a probe the daemon ran by itself, once.
+        if let Some(run) = status
+            .run
+            .as_ref()
+            .filter(|run| run.automatic && run.phase.is_finished())
+        {
+            if !self.dismissed.contains(&run.run_id) {
+                self.banner_key = Some(run.run_id.clone());
+                self.banner = Some(automatic_outcome(run));
+            }
+            return;
+        }
         let managed = matches!(
             status.backend,
             EngineBackend::Omlx | EngineBackend::LlamaCpp
         );
-        if !managed || !current.automatic || current.measured_at.is_some() {
+        if self.dismissed.contains(generation)
+            || !managed
+            || !current.automatic
+            || current.measured_at.is_some()
+        {
             return;
         }
+        let idle = if status.auto_probe == AutoProbe::Idle {
+            " The daemon measures it once nothing has run for 10 minutes;"
+        } else {
+            ""
+        };
+        self.banner_key = Some(generation.clone());
         self.banner = Some(format!(
-            "This host's capacity is not measured: chats use a conservative {}-token context. \
-             /probe measures it ({}).",
+            "This host's capacity is not measured: chats use a conservative {}-token context.{idle} \
+             /probe measures it{} ({}).",
             grouped(current.context_tokens),
+            if idle.is_empty() { "" } else { " now" },
             duration(status.backend)
         ));
     }
@@ -358,14 +411,18 @@ impl Probe {
     /// terminals.
     pub(super) fn dismiss_banner(&mut self) {
         self.banner = None;
-        let Some(generation) = self.generation.clone() else {
+        let Some(key) = self.banner_key.take() else {
             return;
         };
-        if !self.dismissed.contains(&generation) {
-            self.dismissed.push(generation.clone());
+        if !self.dismissed.contains(&key) {
+            self.dismissed.push(key.clone());
         }
-        if let Some(path) = &self.banner_file {
-            let _ = std::fs::write(path, format!("{generation}\n"));
+        // Later terminals remember the unmeasured host's offer; health and
+        // automatic results are said again in each.
+        if self.generation.as_ref() == Some(&key)
+            && let Some(path) = &self.banner_file
+        {
+            let _ = std::fs::write(path, format!("{key}\n"));
         }
     }
 
@@ -772,6 +829,30 @@ fn compaction_trigger(window: u64) -> u64 {
 /// `Hardware probe applied` and the like.
 fn result_title(run: &CapacityRun) -> String {
     format!("{TITLE} {}", phase_label(run.phase))
+}
+
+/// The banner after a probe the daemon started by itself.
+fn automatic_outcome(run: &CapacityRun) -> String {
+    let detail = run
+        .detail
+        .as_deref()
+        .map(|detail| format!(": {}", safe_text(detail.trim_end_matches('.'))))
+        .unwrap_or_default();
+    match (run.phase, run.after.as_ref()) {
+        (CapacityPhase::Applied, Some(after)) => format!(
+            "The daemon measured this host's capacity while it was idle: chats now use up to {} \
+             tokens.",
+            grouped(after.context_tokens)
+        ),
+        (CapacityPhase::Deferred, _) => format!(
+            "The daemon's automatic capacity probe was deferred{detail}. It tries again after a \
+             day; /probe measures it now."
+        ),
+        (phase, _) => format!(
+            "The daemon's automatic capacity probe {}{detail}. /probe measures it now.",
+            phase_label(phase)
+        ),
+    }
 }
 
 /// How far a run is, from its steps; 0 before measuring.

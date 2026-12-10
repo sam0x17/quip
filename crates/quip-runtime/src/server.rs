@@ -159,6 +159,62 @@ pub struct ServeOptions {
     /// Probes run this script instead of measuring.
     #[cfg(test)]
     pub(crate) probe_script: Option<Arc<crate::engine::ProbeScript>>,
+    /// The automatic probe's idle window instead of ten minutes.
+    #[cfg(test)]
+    pub(crate) auto_probe_idle: Option<Duration>,
+}
+
+/// When the daemon may start an automatic probe under `auto_probe =
+/// "idle"`: once nothing has run for a whole window. Any turn, summary,
+/// model request or engine transition starts the window again, and so
+/// does each check of the receipt, so the host is read at most once per
+/// window.
+struct AutoProbeTimer {
+    window: Duration,
+    idle_since: tokio::time::Instant,
+    tick: tokio::time::Interval,
+    /// The last refusal said, so it is said once.
+    refused: Option<String>,
+}
+
+impl AutoProbeTimer {
+    fn new(window: Duration) -> Self {
+        // Activity between ticks is seen at the next one, a few seconds
+        // late at most in a ten-minute window.
+        let period = (window / 20).clamp(Duration::from_millis(10), Duration::from_secs(5));
+        let mut tick = tokio::time::interval(period);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        Self {
+            window,
+            idle_since: tokio::time::Instant::now(),
+            tick,
+            refused: None,
+        }
+    }
+
+    fn busy(&mut self) {
+        self.idle_since = tokio::time::Instant::now();
+    }
+
+    /// The window has passed with nothing running. It starts again, so a
+    /// probe that is not due is asked about once per window.
+    fn elapsed(&mut self) -> bool {
+        if self.idle_since.elapsed() < self.window {
+            return false;
+        }
+        self.busy();
+        true
+    }
+
+    fn refused(&mut self, error: &ProtocolError) {
+        if self.refused.as_deref() != Some(error.message.as_str()) {
+            eprintln!(
+                "quip: the automatic capacity probe did not start: {}",
+                error.message
+            );
+            self.refused = Some(error.message.clone());
+        }
+    }
 }
 
 pub type ReadyCallback = Box<dyn FnOnce(&DaemonIdentity) -> Result<()> + Send>;
@@ -313,6 +369,15 @@ async fn serve_inner(
         if let Some(config) = &mut execution {
             config.apply_capacity_receipt(&paths.state);
         }
+        // `auto_probe = "idle"` is read from the settings the daemon
+        // started with, as every other setting.
+        let mut auto_probe = (engine.auto_probe_mode() == AutoProbe::Idle && engine_routes.is_some()).then(|| {
+            #[cfg(test)]
+            let window = options.auto_probe_idle.unwrap_or(crate::capacity::auto_probe::AUTO_PROBE_IDLE);
+            #[cfg(not(test))]
+            let window = crate::capacity::auto_probe::AUTO_PROBE_IDLE;
+            AutoProbeTimer::new(window)
+        });
         let mut engine = Some(engine);
         let mut engine_change: Option<EngineChange> = None;
         let mut probe: Option<ProbeHandle> = None;
@@ -376,6 +441,13 @@ async fn serve_inner(
                 None
             };
             let monitor_engine = engine.as_ref().is_some_and(EngineController::has_process);
+            if let Some(timer) = &mut auto_probe
+                && (engine_change.is_some()
+                    || probe.is_some()
+                    || engine_routes.as_ref().is_some_and(|routes| !routes.is_idle()))
+            {
+                timer.busy();
+            }
             tokio::select! {
                 () = &mut shutdown => break Ok(()),
                 Some(control) = lifecycle_controls.recv() => {
@@ -551,6 +623,31 @@ async fn serve_inner(
                 }, if monitor_engine => {
                     if let Err(error) = result { break Err(error); }
                     engine.as_mut().expect("engine controller").exited();
+                },
+                _ = async { auto_probe.as_mut().expect("automatic probe timer").tick.tick().await },
+                    if auto_probe.is_some() && engine_change.is_none() && admission.is_open() => {
+                    let timer = auto_probe.as_mut().expect("automatic probe timer");
+                    if !timer.elapsed() { continue; }
+                    let Some(controller) = engine.take() else { continue };
+                    if controller.auto_probe_due(&paths).is_err() {
+                        engine = Some(controller);
+                        continue;
+                    }
+                    match controller.begin_auto_probe(&paths).await {
+                        Ok((handle, transition)) => {
+                            eprintln!("quip: this host's capacity is not measured; the daemon was idle, so it started a capacity probe (auto_probe = \"idle\")");
+                            probe = Some(handle);
+                            engine_change = Some(Box::pin(async move {
+                                let (controller, end) = transition.await;
+                                (controller, ChangeEnd::Probe(end))
+                            }));
+                        }
+                        Err(refused) => {
+                            let (controller, error) = *refused;
+                            engine = Some(controller);
+                            timer.refused(&error);
+                        }
+                    }
                 },
                 () = admission.changed() => {},
                 () = async { agent_signal.as_ref().expect("enabled supervisor").notified().await },

@@ -31,6 +31,9 @@ use crate::{
     capacity::{
         CapacityEvent, CapacityEventKind, CapacityLimits, ContextCapacity, ProbeEngine, ProbePhase,
         ProbeRun, append_capacity_event,
+        auto_probe::{
+            AutoProbeInputs, AutoProbeRecord, AutoProbeSkip, auto_probe_due, write_auto_probe,
+        },
         host::HostFacts,
         probe::{
             DEFAULT_PROBE_WAIT, ProbeCancel, ProbeController, ProbeHost, ProbeMode, ProbeOutcome,
@@ -95,6 +98,8 @@ pub(crate) struct ProbeHandle {
     engine: EngineStatus,
     before: Option<CapacitySummary>,
     auto_probe: AutoProbe,
+    /// The daemon started the run by itself.
+    automatic: bool,
 }
 
 impl ProbeHandle {
@@ -131,6 +136,7 @@ impl ProbeHandle {
             after: None,
             proposal: None,
             applies_at_next_start: false,
+            automatic: self.automatic,
         }
     }
 
@@ -275,6 +281,7 @@ fn recorded_run(run: &ProbeRun) -> CapacityRun {
         after: None,
         proposal: None,
         applies_at_next_start: false,
+        automatic: false,
     }
 }
 
@@ -315,7 +322,14 @@ impl EngineController {
             }
             (Some(last), _) => Some(last.clone()),
             (None, recorded) => recorded.as_ref().map(recorded_run),
-        };
+        }
+        .map(|mut run| {
+            run.automatic = self
+                .automatic
+                .as_ref()
+                .is_some_and(|automatic| automatic.run_id == run.run_id);
+            run
+        });
         CapacityStatus {
             backend: managed.plan.backend(),
             current: Some(summary(
@@ -327,6 +341,64 @@ impl EngineController {
             health: managed.routes.health.status(),
             auto_probe: managed.plan.capacity_settings().auto_probe,
         }
+    }
+
+    /// `[capacity] auto_probe` of the managed engine; without one nothing
+    /// is probed or suggested.
+    pub(crate) fn auto_probe_mode(&self) -> AutoProbe {
+        self.managed.as_ref().map_or(AutoProbe::Off, |managed| {
+            managed.plan.capacity_settings().auto_probe
+        })
+    }
+
+    /// Whether the daemon, idle for the automatic probe's window, starts
+    /// one now (design section 6.5). It reads the host and the receipt, so
+    /// the server asks at most once per window.
+    pub(crate) fn auto_probe_due(&self, paths: &RuntimePaths) -> Result<(), AutoProbeSkip> {
+        let Some(managed) = &self.managed else {
+            return Err(AutoProbeSkip::NotIdleMode);
+        };
+        let mode = managed.plan.capacity_settings().auto_probe;
+        if mode != AutoProbe::Idle {
+            return Err(AutoProbeSkip::NotIdleMode);
+        }
+        if managed.inhibited {
+            return Err(AutoProbeSkip::Inhibited);
+        }
+        let Some((target, _)) = managed.plan.probe_target() else {
+            return Err(AutoProbeSkip::Unsupported);
+        };
+        let lookup = target.lookup(&paths.state);
+        let last_run = read_probe_run(&paths.state).ok().flatten();
+        auto_probe_due(&AutoProbeInputs {
+            mode,
+            inhibited: managed.inhibited,
+            lookup: &lookup,
+            last_run: last_run.as_ref(),
+            last_automatic: self
+                .automatic
+                .as_ref()
+                .filter(|automatic| {
+                    automatic.backend == target.profile.backend
+                        && automatic.model == target.profile.model
+                })
+                .map(|automatic| automatic.started_at_ms),
+            now: crate::now_ms(),
+        })
+    }
+
+    /// Start an automatic probe: the whole profile, only once nothing runs,
+    /// so it never delays a turn.
+    pub(crate) async fn begin_auto_probe(
+        self,
+        paths: &RuntimePaths,
+    ) -> Result<(ProbeHandle, ProbeTransition), Box<(Self, ProtocolError)>> {
+        let request = CapacityProbeRequest {
+            start: CapacityStart::Idle,
+            trigger: CapacityTrigger::Automatic,
+            ..CapacityProbeRequest::default()
+        };
+        self.begin_run(paths, RunKind::Measure(request)).await
     }
 
     /// Keep the run a probe transition ended with.
@@ -490,6 +562,21 @@ impl EngineController {
         let cancel = ProbeCancel::new();
         let flags = Arc::new(Flags::default());
         let auto_probe = managed.plan.capacity_settings().auto_probe;
+        let automatic = trigger == CapacityTrigger::Automatic;
+        if automatic {
+            // The record holds the next automatic probe for a day however
+            // this one ends, across daemon restarts.
+            let record = AutoProbeRecord::new(
+                &run_id,
+                &target.profile.backend,
+                &target.profile.model,
+                crate::now_ms(),
+            );
+            if let Err(error) = write_auto_probe(&paths.state, &record) {
+                eprintln!("quip: could not record the automatic capacity probe: {error}");
+            }
+            self.automatic = Some(record);
+        }
         let probe_request = ProbeRequest {
             run_id: run_id.clone(),
             trigger: match trigger {
@@ -524,6 +611,7 @@ impl EngineController {
             engine,
             before: before.clone(),
             auto_probe,
+            automatic,
         };
         let transition = Box::pin(async move {
             let outcome = controller.run(probe_request, &mut measurement).await;
@@ -625,6 +713,7 @@ impl DaemonHost {
                     after: None,
                     proposal: None,
                     applies_at_next_start: false,
+                    automatic: false,
                 };
                 return (self.controller, ProbeEnd { run });
             }
@@ -678,6 +767,7 @@ impl DaemonHost {
             after,
             proposal: outcome.proposal,
             applies_at_next_start: next_start,
+            automatic: false,
         };
         let mut run = run;
         if let Ok(Some(recorded)) = read_probe_run(&self.paths.state)

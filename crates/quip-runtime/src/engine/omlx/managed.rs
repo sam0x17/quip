@@ -58,6 +58,14 @@ impl ManagedOmlxPlan {
         self.settings.capacity
     }
 
+    /// The plan with `capacity` as the `[capacity]` settings, for the
+    /// probe controller's daemon tests, which run on Apple silicon only.
+    #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn with_capacity(mut self, capacity: crate::settings::CapacitySettings) -> Self {
+        self.settings.capacity = capacity;
+        self
+    }
+
     pub(crate) fn new(
         settings: &Settings,
         managed: &ManagedOmlxSettings,

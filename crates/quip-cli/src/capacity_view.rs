@@ -360,7 +360,11 @@ impl CapacityView {
     /// automatic managed context without a matching measurement: the
     /// conservative ceiling, the compaction it causes and how to measure.
     pub(crate) fn update_notice(&self) -> Option<String> {
-        if !self.managed() || !self.capacity.automatic || !self.unmeasured() {
+        if !self.managed()
+            || !self.capacity.automatic
+            || !self.unmeasured()
+            || !self.auto_probe.notifies()
+        {
             return None;
         }
         let fallback = grouped(self.capacity.limit);
@@ -368,11 +372,16 @@ impl CapacityView {
             || "It has no capacity measurement for this host. ".into(),
             |p| format!("{p} "),
         );
+        let idle = if self.auto_probe == quip_types::AutoProbe::Idle {
+            format!(" {AUTO_PROBE_IDLE_NOTE}")
+        } else {
+            String::new()
+        };
         Some(format!(
             "Capacity: {why}The engine uses a conservative {fallback}-token context until it is \
              measured. A chat longer than {fallback} tokens compacts at its next turn, which \
              replaces older messages with a summary. Run `quip probe` to measure the largest \
-             context this host holds; it stops the model while it measures."
+             context this host holds; it stops the model while it measures.{idle}"
         ))
     }
 
@@ -469,6 +478,11 @@ impl CapacityView {
         Some(format!("The last probe {what} on {date}{detail}."))
     }
 }
+
+/// What `auto_probe = "idle"` adds to an unmeasured host's notices.
+pub(crate) const AUTO_PROBE_IDLE_NOTE: &str = "With auto_probe = \"idle\" the daemon measures \
+     it by itself once nothing has run for 10 minutes and the GPU or memory is free, at most \
+     once a day.";
 
 /// The records [`CapacityView::from_parts`] combines with the target.
 #[derive(Default)]
@@ -784,6 +798,25 @@ pub(crate) mod tests {
             view(pinned, ReceiptLookup::Missing, Parts::default()).update_notice(),
             None
         );
+        // `off` leaves it to doctor; `idle` says the daemon measures it.
+        let off = Parts {
+            auto_probe: quip_types::AutoProbe::Off,
+            ..Parts::default()
+        };
+        assert_eq!(
+            view(mac_target(true), ReceiptLookup::Missing, off).update_notice(),
+            None
+        );
+        let idle = Parts {
+            auto_probe: quip_types::AutoProbe::Idle,
+            ..Parts::default()
+        };
+        assert!(
+            view(mac_target(true), ReceiptLookup::Missing, idle)
+                .update_notice()
+                .unwrap()
+                .ends_with(AUTO_PROBE_IDLE_NOTE)
+        );
         let mut external = mac_target(false);
         external.profile.backend = "external".into();
         assert_eq!(
@@ -862,6 +895,7 @@ pub(crate) mod tests {
                 after: None,
                 proposal: None,
                 applies_at_next_start: false,
+                automatic: false,
             }),
             ..measured.clone()
         };

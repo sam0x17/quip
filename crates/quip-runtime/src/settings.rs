@@ -136,7 +136,7 @@ pub struct CapacitySettings {
     /// What happens when the receipt is stale or missing: `prompt` says so,
     /// `idle` also probes once the daemon is idle, `off` says so only in
     /// doctor.
-    #[serde(skip_serializing_if = "is_prompt")]
+    #[serde(skip_serializing_if = "quip_types::AutoProbe::is_prompt")]
     pub auto_probe: quip_types::AutoProbe,
     /// Keep a llama.cpp load that put part of the model on the CPU, with a
     /// persistent notice, instead of unloading it and waiting for GPU
@@ -159,10 +159,6 @@ impl CapacitySettings {
         }
         Ok(())
     }
-}
-
-fn is_prompt(mode: &quip_types::AutoProbe) -> bool {
-    *mode == quip_types::AutoProbe::Prompt
 }
 
 fn appearance_is_default(appearance: &Appearance) -> bool {

@@ -7,6 +7,7 @@ use crate::{
     ExecutionConfig, Result, RuntimeError, RuntimePaths,
     capacity::{
         AppliedCapacity, ContextCapacity,
+        auto_probe::{AutoProbeRecord, read_auto_probe},
         health::{CapacityErrorKind, HealthMonitor},
         probe::ProbeProgress,
         write_applied,
@@ -334,7 +335,7 @@ impl EngineRoutes {
         self.dispatch.probing.store(probing, Ordering::Release);
     }
 
-    fn is_idle(&self) -> bool {
+    pub(crate) fn is_idle(&self) -> bool {
         *self.dispatch.owners.borrow() == 0 && self.local_activity() == (0, 0)
     }
 
@@ -474,6 +475,9 @@ pub(crate) struct EngineController {
     /// The last probe run this daemon ended, with the limits before and
     /// after it, which `probe-run.json` does not keep.
     last_probe: Option<CapacityRun>,
+    /// The last probe the daemon started by itself (`auto_probe = "idle"`),
+    /// kept in memory too in case its record cannot be written.
+    automatic: Option<AutoProbeRecord>,
     #[cfg(test)]
     probe_script: Option<Arc<ProbeScript>>,
 }
@@ -515,6 +519,7 @@ impl EngineController {
                     managed: None,
                     external: external.is_some(),
                     last_probe: None,
+                    automatic: None,
                     #[cfg(test)]
                     probe_script: None,
                 },
@@ -563,6 +568,7 @@ impl EngineController {
                 managed: Some(managed),
                 external: false,
                 last_probe,
+                automatic: read_auto_probe(&paths.state).ok().flatten(),
                 #[cfg(test)]
                 probe_script: None,
             },

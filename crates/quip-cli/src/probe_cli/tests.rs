@@ -231,6 +231,7 @@ fn run(phase: CapacityPhase, step: Option<(u32, &str, Option<u64>)>) -> Capacity
         after: None,
         proposal: None,
         applies_at_next_start: false,
+        automatic: false,
     }
 }
 

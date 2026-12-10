@@ -1,4 +1,4 @@
-use crate::capacity_view::CapacityView;
+use crate::capacity_view::{AUTO_PROBE_IDLE_NOTE, CapacityView};
 use quip_runtime::{
     AppliedSettings, Client, CredentialMode, ExecutionSettings, RuntimeError, RuntimePaths,
     Settings, SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore,
@@ -726,6 +726,9 @@ fn capacity_detail(view: &CapacityView, applies: Applies, live: Option<u64>) -> 
     }
     if (fallback || view.receipt_problem().is_some()) && view.managed() {
         detail.push_str(" Run `quip probe` to measure the largest context this host holds.");
+        if view.auto_probe == quip_types::AutoProbe::Idle {
+            detail.push_str(&format!(" {AUTO_PROBE_IDLE_NOTE}"));
+        }
     }
     if let Some(notice) = view.last_run_notice() {
         status = Status::Notice;
@@ -1199,6 +1202,27 @@ mod tests {
         assert_eq!(
             check(ReceiptLookup::Missing, Parts::default()),
             (Status::Notice, fallback.to_owned() + PROBE + CHOOSE)
+        );
+        // Doctor says so under `off` as well; `idle` adds that the daemon
+        // measures by itself.
+        let off = Parts {
+            auto_probe: quip_types::AutoProbe::Off,
+            ..Parts::default()
+        };
+        assert_eq!(
+            check(ReceiptLookup::Missing, off),
+            (Status::Notice, fallback.to_owned() + PROBE + CHOOSE)
+        );
+        let idle = Parts {
+            auto_probe: quip_types::AutoProbe::Idle,
+            ..Parts::default()
+        };
+        assert_eq!(
+            check(ReceiptLookup::Missing, idle),
+            (
+                Status::Notice,
+                format!("{fallback}{PROBE} {AUTO_PROBE_IDLE_NOTE}{CHOOSE}")
+            )
         );
         assert_eq!(
             check(

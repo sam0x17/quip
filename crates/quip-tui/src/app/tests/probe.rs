@@ -61,6 +61,7 @@ fn run(phase: CapacityPhase, step: u32) -> CapacityRun {
         after: None,
         proposal: None,
         applies_at_next_start: false,
+        automatic: false,
     }
 }
 
@@ -421,6 +422,79 @@ fn the_probe_banner_shows_once_per_daemon_generation() {
     measured.current = Some(summary(589_824, true));
     capacity(&mut later, measured);
     assert!(later.probe.banner.is_none());
+}
+
+/// `auto_probe = "off"` shows no offer and `"idle"` says the daemon
+/// measures by itself, then reports the automatic run once. The engine's
+/// capacity health shows first, each notice until dismissed; a suspect
+/// measurement's re-probe suggestion follows auto_probe.
+#[test]
+fn the_banner_follows_auto_probe_and_shows_the_engine_s_capacity_health() {
+    let mut app = attached();
+    let (actions, _messages) = mpsc::channel(8);
+    let mut off = status(None);
+    off.auto_probe = AutoProbe::Off;
+    capacity(&mut app, off.clone());
+    assert!(app.probe.banner.is_none());
+
+    let mut idle = status(None);
+    idle.auto_probe = AutoProbe::Idle;
+    capacity(&mut app, idle.clone());
+    assert_eq!(
+        app.probe.banner.as_deref(),
+        Some(
+            "This host's capacity is not measured: chats use a conservative 262,144-token \
+             context. The daemon measures it once nothing has run for 10 minutes; /probe \
+             measures it now (about 8 minutes, usually under 20, at most 45)."
+        )
+    );
+    let mut measured = idle.clone();
+    measured.current = Some(summary(524_288, true));
+    measured.run = Some(CapacityRun {
+        phase: CapacityPhase::Applied,
+        progress: None,
+        after: Some(summary(524_288, true)),
+        automatic: true,
+        ..run(CapacityPhase::Applied, 6)
+    });
+    capacity(&mut app, measured.clone());
+    let outcome = "The daemon measured this host's capacity while it was idle: chats now use up \
+                   to 524,288 tokens.";
+    assert_eq!(app.probe.banner.as_deref(), Some(outcome));
+    press(&mut app, &actions, KeyCode::Esc);
+    capacity(&mut app, measured.clone());
+    assert!(app.probe.banner.is_none());
+
+    // Health shows whatever auto_probe says, before anything else.
+    let health = CapacityHealth {
+        cap_tokens: Some(387_000),
+        cap_notice: Some(
+            "Capacity errors at 430,000 tokens (2 in 24 h); the measured ceiling may be too \
+             high for current memory use. Run /probe or choose a lower ceiling in /model."
+                .into(),
+        ),
+        suspect: Some("3 llama.cpp loads in 24 hours did not land entirely on the GPU".into()),
+        degraded: None,
+    };
+    off.current = Some(summary(524_288, true));
+    off.health = Some(health.clone());
+    capacity(&mut app, off.clone());
+    let screen = drawn_screen(&mut app, 120, 30);
+    assert!(
+        screen.contains("Capacity errors at 430,000 tokens (2 in 24 h)"),
+        "{screen}"
+    );
+    press(&mut app, &actions, KeyCode::Esc);
+    capacity(&mut app, off.clone());
+    // Under `off` the suspect measurement waits for doctor.
+    assert!(app.probe.banner.is_none());
+    let mut prompt = off.clone();
+    prompt.auto_probe = AutoProbe::Prompt;
+    capacity(&mut app, prompt);
+    assert_eq!(
+        app.probe.banner.as_deref(),
+        Some("3 llama.cpp loads in 24 hours did not land entirely on the GPU")
+    );
 }
 
 /// The context row names an unmeasured or stale ceiling and offers a

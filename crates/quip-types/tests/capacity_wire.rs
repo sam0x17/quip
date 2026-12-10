@@ -107,6 +107,7 @@ fn capacity_status_has_a_stable_wire_form_and_reads_sparse_replies() {
             after: None,
             proposal: None,
             applies_at_next_start: false,
+            automatic: false,
         }),
         work: Some(CapacityWork {
             running: vec![CapacityChat {
@@ -146,6 +147,32 @@ fn capacity_status_has_a_stable_wire_form_and_reads_sparse_replies() {
             "work": {"running": [{"session_id": session.to_string(), "name": "refactor"}]},
         }),
     );
+    // Health and an auto_probe mode other than the default are sent; an
+    // automatic run says so.
+    let mut unhealthy = status.clone();
+    unhealthy.health = Some(CapacityHealth {
+        cap_tokens: Some(387_000),
+        cap_notice: Some("Capacity errors at 430,000 tokens (2 in 24 h)".into()),
+        suspect: None,
+        degraded: None,
+    });
+    unhealthy.auto_probe = AutoProbe::Idle;
+    unhealthy.run.as_mut().unwrap().automatic = true;
+    let value = serde_json::to_value(&unhealthy).unwrap();
+    assert_eq!(
+        value["health"],
+        json!({"cap_tokens": 387_000, "cap_notice": "Capacity errors at 430,000 tokens (2 in 24 h)"})
+    );
+    assert_eq!(value["auto_probe"], "idle");
+    assert_eq!(value["run"]["automatic"], true);
+    assert_eq!(
+        serde_json::from_value::<CapacityStatus>(value).unwrap(),
+        unhealthy
+    );
+    // A mode from a later daemon reads as unknown.
+    let later: CapacityStatus =
+        serde_json::from_value(json!({"backend": "omlx", "auto_probe": "nightly"})).unwrap();
+    assert_eq!(later.auto_probe, AutoProbe::Unknown);
     let result = ServerResult::Capacity(Box::new(status.clone()));
     let value = serde_json::to_value(&result).unwrap();
     assert_eq!(value["type"], "capacity");
@@ -223,6 +250,7 @@ fn engine_status_carries_a_running_probe_and_reads_older_daemons() {
             after: None,
             proposal: None,
             applies_at_next_start: false,
+            automatic: false,
         })),
     };
     let value = serde_json::to_value(&probing).unwrap();

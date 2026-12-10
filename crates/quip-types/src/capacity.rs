@@ -162,6 +162,11 @@ impl AutoProbe {
     pub fn notifies(self) -> bool {
         self != Self::Off
     }
+
+    /// The default, which files and replies leave out.
+    pub fn is_prompt(&self) -> bool {
+        *self == Self::Prompt
+    }
 }
 
 /// A probe run's phase, as `probe-run.json` records it.
@@ -333,6 +338,9 @@ pub struct CapacityRun {
     /// applies at the next `quip engine start`.
     #[serde(default)]
     pub applies_at_next_start: bool,
+    /// The daemon started the run by itself under `auto_probe = "idle"`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub automatic: bool,
 }
 
 /// What the daemon has seen of the engine's capacity since it launched
@@ -375,6 +383,6 @@ pub struct CapacityStatus {
     /// The `[capacity] auto_probe` setting the daemon runs with, which
     /// decides whether clients mention an unmeasured host. A daemon before
     /// it sends none, which reads as `prompt`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "AutoProbe::is_prompt")]
     pub auto_probe: AutoProbe,
 }

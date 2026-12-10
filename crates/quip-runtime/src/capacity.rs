@@ -17,6 +17,7 @@
 //! facts and the managed backends' requirements are in [`host`], and the
 //! probe's recall request and engine oracles in [`probe`].
 
+pub mod auto_probe;
 mod fingerprint;
 pub mod gguf;
 pub mod health;

@@ -18,7 +18,7 @@ use crate::{
         omlx::{ManagedOmlxPlan, tests::mock_python},
     },
     server::{ServeOptions, serve_with_options},
-    settings::{ManagedOmlxSettings, filesystem::Directory},
+    settings::{CapacitySettings, ManagedOmlxSettings, filesystem::Directory},
 };
 use quip_types::*;
 use serde_json::{Value, json};
@@ -80,6 +80,11 @@ struct Harness {
     /// The saved `instances`, which earlier releases always wrote as 1.
     instances: Option<std::num::NonZeroU32>,
     offload: bool,
+    /// The host the daemon reads.
+    host: fn() -> HostFacts,
+    /// `[capacity] auto_probe`, and the idle window the daemon waits.
+    auto_probe: AutoProbe,
+    auto_probe_idle: Option<Duration>,
     daemon: Option<Daemon>,
 }
 
@@ -131,6 +136,9 @@ impl Harness {
             profile,
             instances: None,
             offload: false,
+            host: m5_max,
+            auto_probe: AutoProbe::Prompt,
+            auto_probe_idle: None,
             daemon: None,
         }
     }
@@ -191,13 +199,16 @@ impl Harness {
             loop {
                 let (shutdown, receiver) = oneshot::channel();
                 let options = ServeOptions {
-                    managed_omlx: Some(Self::plan_in(
-                        &self.paths,
-                        &self.python,
-                        self.instances,
-                        self.offload,
-                    )),
+                    managed_omlx: Some(
+                        Self::plan_in(&self.paths, &self.python, self.instances, self.offload)
+                            .with_host(Arc::new(self.host))
+                            .with_capacity(CapacitySettings {
+                                auto_probe: self.auto_probe,
+                                ..CapacitySettings::default()
+                            }),
+                    ),
                     probe_script: Some(self.script.clone()),
+                    auto_probe_idle: self.auto_probe_idle,
                     ..ServeOptions::default()
                 };
                 let paths = self.paths.clone();
@@ -1911,5 +1922,249 @@ async fn two_guard_refusals_below_the_ceiling_cap_it_until_a_new_receipt() {
         Some(harness.receipt().unwrap().digest())
     );
     assert!(record.errors.is_empty());
+    harness.stop().await;
+}
+
+/// A probe-run record that a probe was deferred `ago_ms` before now.
+fn deferred_run(harness: &Harness, ago_ms: u64) {
+    let now = crate::now_ms();
+    crate::capacity::write_probe_run(
+        &harness.paths.state,
+        &crate::capacity::ProbeRun {
+            schema_version: crate::capacity::CAPACITY_RECORD_SCHEMA_VERSION,
+            run_id: "deferred-run".into(),
+            phase: crate::capacity::ProbePhase::Deferred,
+            backend: harness.profile.backend.clone(),
+            model: harness.profile.model.clone(),
+            started_at_ms: now - ago_ms - 1_000,
+            updated_at_ms: now - ago_ms,
+            engine: None,
+            previous_receipt: None,
+            candidate: None,
+            detail: Some("deferred: the GPU was busy".into()),
+            measurements: None,
+        },
+    )
+    .unwrap();
+}
+
+/// No probe starts while `window` passes and more: the last run and the
+/// automatic probe record stay as they were, and the host unmeasured.
+async fn no_probe_starts(harness: &mut Harness, window: Duration) {
+    let state = harness.paths.state.clone();
+    let automatic = || {
+        crate::capacity::auto_probe::read_auto_probe(&state)
+            .unwrap()
+            .map(|record| record.run_id)
+    };
+    let before = (automatic(), read_probe_run(&state).unwrap());
+    let mut client = harness.start().await;
+    tokio::time::sleep(window * 3).await;
+    let status = capacity(&mut client, CapacityCommand::Status).await;
+    assert!(
+        status
+            .run
+            .as_ref()
+            .is_none_or(|run| run.phase.is_finished()),
+        "{status:?}"
+    );
+    assert_eq!((automatic(), read_probe_run(&state).unwrap()), before);
+    assert!(harness.receipt().is_none());
+    harness.stop().await;
+}
+
+/// Under `auto_probe = "idle"` the daemon probes an unmeasured host by
+/// itself once nothing has run for the idle window, and says the run was
+/// automatic. `prompt` never starts one, and neither does `idle` while the
+/// engine is inhibited, within a day of a deferred probe, or within a day
+/// of its last automatic probe.
+#[tokio::test]
+async fn an_idle_daemon_probes_an_unmeasured_host_once_its_window_passes() {
+    let window = Duration::from_millis(300);
+    let mut harness = Harness::new(Some(ScriptedResult {
+        context_tokens: 524_288,
+        instances: 1,
+    }));
+    harness.script.release();
+    harness.auto_probe_idle = Some(window);
+    harness.initialize().await;
+
+    // `prompt`, the default, only says so.
+    no_probe_starts(&mut harness, window).await;
+    let mut client = harness.start().await;
+    assert_eq!(
+        capacity(&mut client, CapacityCommand::Status)
+            .await
+            .auto_probe,
+        AutoProbe::Prompt
+    );
+    harness.stop().await;
+
+    harness.auto_probe = AutoProbe::Idle;
+    // A probe deferred within the last day holds it.
+    deferred_run(&harness, 23 * 60 * 60 * 1000);
+    no_probe_starts(&mut harness, window).await;
+    // So does an engine `quip engine stop` released.
+    deferred_run(&harness, 25 * 60 * 60 * 1000);
+    harness.inhibit();
+    no_probe_starts(&mut harness, window).await;
+    fs::remove_file(harness.paths.state.join(INTENT_FILE)).unwrap();
+
+    // Idle for the window, the daemon probes and applies the receipt.
+    let window = Duration::from_millis(1_500);
+    harness.auto_probe_idle = Some(window);
+    let started = std::time::Instant::now();
+    let mut client = harness.start().await;
+    let status = capacity(&mut client, CapacityCommand::Status).await;
+    assert_eq!(status.auto_probe, AutoProbe::Idle);
+    assert_eq!(status.run.unwrap().run_id, "deferred-run");
+    let run = run_until(&mut client, |run| run.automatic && run.phase.is_finished()).await;
+    assert!(started.elapsed() >= window, "{:?}", started.elapsed());
+    assert_eq!(run.phase, CapacityPhase::Applied, "{run:?}");
+    assert_eq!(run.after.as_ref().unwrap().context_tokens, 524_288);
+    assert_eq!(harness.receipt().unwrap().context_tokens, 524_288);
+    let record = crate::capacity::auto_probe::read_auto_probe(&harness.paths.state)
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.run_id, run.run_id);
+    harness.stop().await;
+
+    // Within a day of that attempt, a host that is unmeasured again waits.
+    fs::remove_file(crate::capacity::receipt_path(
+        &harness.paths.state,
+        &harness.profile,
+    ))
+    .unwrap();
+    harness.auto_probe_idle = Some(Duration::from_millis(300));
+    no_probe_starts(&mut harness, Duration::from_millis(300)).await;
+}
+
+/// The M5 Max with a raised GPU wired-memory limit.
+fn m5_max_rewired() -> HostFacts {
+    let mut facts = m5_max();
+    if let PlatformFacts::Mac(mac) = &mut facts.platform {
+        mac.wired_limit_mb = Some(245_760);
+    }
+    facts
+}
+
+/// What doctor computes for the receipt the daemon reads now: the lookup's
+/// state and the changed fields, with the measurement's report and the
+/// facts of the host the harness runs.
+fn stale_fields(harness: &Harness) -> Vec<crate::capacity::StaleField> {
+    let plan = Harness::plan_in(
+        &harness.paths,
+        &harness.python,
+        harness.instances,
+        harness.offload,
+    )
+    .with_host(Arc::new(harness.host));
+    let (target, facts) = plan.probe_target().unwrap();
+    let crate::capacity::ReceiptLookup::Stale { receipt, .. } = target.lookup(&harness.paths.state)
+    else {
+        panic!("a stale receipt");
+    };
+    let report = crate::capacity::read_report(
+        &harness.paths.state,
+        &target.profile.backend,
+        &target.profile.model,
+    )
+    .unwrap();
+    crate::capacity::staleness_with_facts(
+        &receipt,
+        report.as_ref(),
+        &target,
+        &facts.fingerprint_facts(),
+    )
+    .into_iter()
+    .map(|change| change.field)
+    .collect()
+}
+
+/// After a measurement, a changed host fact, instance count or backend
+/// revision each makes the daemon fall back to the conservative ceiling
+/// at its next start, with the changed field named; under `auto_probe =
+/// "idle"` the daemon then measures again once its idle window passes.
+#[tokio::test]
+async fn a_changed_host_count_or_backend_falls_back_until_an_idle_daemon_measures_again() {
+    use crate::capacity::{ProfileField, StaleField};
+    let mut harness = Harness::new(Some(ScriptedResult {
+        context_tokens: 524_288,
+        instances: 1,
+    }));
+    harness.script.release();
+    let mut client = harness.start().await;
+    let session = harness.session(&mut client).await;
+    capacity(&mut client, start(CapacityStart::Idle)).await;
+    assert_eq!(finished(&mut client).await.phase, CapacityPhase::Applied);
+    assert_eq!(chat_limit(&mut client, &session).await, 524_288);
+    harness.stop().await;
+
+    let falls_back = async |harness: &mut Harness| {
+        let mut client = harness.start().await;
+        assert_eq!(chat_limit(&mut client, &session).await, FALLBACK);
+        let current = capacity(&mut client, CapacityCommand::Status)
+            .await
+            .current
+            .unwrap();
+        assert!(
+            current.automatic && current.measured_at.is_none(),
+            "{current:?}"
+        );
+        harness.stop().await;
+    };
+
+    // The host: the report names the fact.
+    harness.host = m5_max_rewired;
+    falls_back(&mut harness).await;
+    assert_eq!(
+        stale_fields(&harness),
+        [StaleField::HostFact("iogpu.wired_limit_mb".into())]
+    );
+    harness.host = m5_max;
+
+    // The instance count, pinned to another than the measured one.
+    harness.instances = std::num::NonZeroU32::new(2);
+    falls_back(&mut harness).await;
+    assert_eq!(
+        stale_fields(&harness),
+        [StaleField::Profile(ProfileField::Instances)]
+    );
+    harness.instances = None;
+
+    // The backend, as after an update: the receipt names another revision.
+    let mut receipt = harness.receipt().unwrap();
+    receipt.profile.backend_revision = "0.8.4 0123456789abcdef preset:76543210".into();
+    let path = crate::capacity::receipt_path(&harness.paths.state, &harness.profile);
+    fs::remove_file(&path).unwrap();
+    write_receipt(
+        &harness.paths.state,
+        &CapacityReceipt::new(
+            receipt.profile.clone(),
+            receipt.context_tokens,
+            receipt.measured_at_ms,
+            &receipt.method,
+        ),
+    )
+    .unwrap();
+    falls_back(&mut harness).await;
+    assert_eq!(
+        stale_fields(&harness),
+        [StaleField::Profile(ProfileField::BackendRevision)]
+    );
+
+    // Idle for its window, the daemon measures the host again.
+    harness.auto_probe = AutoProbe::Idle;
+    harness.auto_probe_idle = Some(Duration::from_millis(500));
+    harness.script.set_result(Some(ScriptedResult {
+        context_tokens: 458_752,
+        instances: 1,
+    }));
+    let mut client = harness.start().await;
+    assert_eq!(chat_limit(&mut client, &session).await, FALLBACK);
+    let run = run_until(&mut client, |run| run.automatic && run.phase.is_finished()).await;
+    assert_eq!(run.phase, CapacityPhase::Applied, "{run:?}");
+    assert_eq!(chat_limit(&mut client, &session).await, 458_752);
+    assert_eq!(harness.receipt().unwrap().context_tokens, 458_752);
     harness.stop().await;
 }
