@@ -160,6 +160,33 @@ pub(super) fn set_cwd_override(
     bound(c, chat, changed)
 }
 
+/// Give a research or shared child spawned under its parent's override the
+/// same override. Later changes reach the child through the stored directory
+/// it shares with the parent.
+pub(super) fn inherit_override(
+    tx: &rusqlite::Transaction<'_>,
+    path: Option<&Path>,
+    child: SessionId,
+    parent: SessionId,
+    cwd_override: &str,
+    now: TimestampMs,
+) -> Result<()> {
+    // The parent's override was written after this step, so this changes
+    // nothing; it keeps the binding from ever preceding the step.
+    schema::activate_environment_binding(tx, path)?;
+    let mut chat = session(tx, child)?;
+    chat.binding = Some(SessionBinding {
+        environment_revision: 1,
+        environment_bound_at: now,
+        environment_source: EnvironmentSource::Inherited { from: parent },
+        cwd_override: Some(cwd_override.to_owned()),
+    });
+    touch(&mut chat, now)?;
+    put_session(tx, &chat)?;
+    emit(tx, chat.id, directory_changed(&chat), now)?;
+    Ok(())
+}
+
 /// The stored binding, or the one a chat has implicitly until its first
 /// refresh or override: revision 1, bound when the chat was created.
 fn current_binding(chat: &Session) -> SessionBinding {

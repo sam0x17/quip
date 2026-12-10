@@ -897,3 +897,46 @@ fn an_imported_chat_that_was_never_bound_forks_only_with_a_snapshot() {
     assert_eq!(copy.cwd, "/here");
     assert_eq!(store.get_session(source).unwrap().environment, None);
 }
+
+#[test]
+fn children_spawned_under_an_override_run_there_until_the_parent_clears_it() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root.id;
+    fixture.set_override(root, Some("/alt"), true, 2).unwrap();
+    let before = fixture.store.last_event_sequence().unwrap();
+    let research = fixture.spawn(root, AgentWorkspace::Research);
+    assert_eq!(research.cwd, PROJECT);
+    assert_eq!(research.effective_cwd(), "/alt");
+    assert_eq!(
+        research.binding,
+        Some(SessionBinding {
+            environment_revision: 1,
+            environment_bound_at: 2,
+            environment_source: EnvironmentSource::Inherited { from: root },
+            cwd_override: Some("/alt".into()),
+        })
+    );
+    assert!(fixture.events_since(before).iter().any(|event| {
+        event.session_id == research.id
+            && event.event
+                == Event::SessionDirectoryChanged {
+                    cwd: PROJECT.into(),
+                    cwd_override: Some("/alt".into()),
+                    metadata_revision: research.metadata_revision,
+                }
+    }));
+    let shared = fixture.spawn(research.id, AgentWorkspace::Shared);
+    assert_eq!(shared.effective_cwd(), "/alt");
+    let worktree = fixture.worktree(root);
+    assert_eq!(worktree.binding, None);
+    assert_eq!(worktree.effective_cwd(), WORKTREE);
+
+    let outcome = fixture.set_override(root, None, true, 3).unwrap();
+    assert_eq!(
+        bound(&outcome).1,
+        sorted(vec![research.id, shared.id]).as_slice()
+    );
+    for id in [research.id, shared.id] {
+        assert_eq!(fixture.get(id).effective_cwd(), PROJECT);
+    }
+}

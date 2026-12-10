@@ -122,8 +122,9 @@ flag. On restart, `recover_interrupted` marks outstanding intents unknown.
 stored one is missing. Both refuse deleted chats and stale metadata revisions.
 With `descendants`, a refresh also rebinds the agent chats that still share the
 previous snapshot. With a new directory it moves the agent chats that work in
-the chat's own directory, and an override reaches the same chats. Worktree
-children keep their directory. The first such change advances the journal to
+the chat's own directory, and an override reaches the same chats. A research or
+shared agent spawned while its parent runs under an override gets the same
+override. Worktree children keep their directory. The first such change advances the journal to
 schema 12 after a backup, so older builds refuse the journal instead of
 dropping the binding.
 
