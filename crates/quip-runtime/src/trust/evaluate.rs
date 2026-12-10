@@ -602,9 +602,9 @@ pub enum ChoiceOutcome {
 ///
 /// - Trust: the folder's record, trusted, with its current resources.
 /// - Trust parent folder: the parent's record, trusted, keeping the
-///   resources an explicit trusted record of the parent already approved;
-///   and the folder's record following the parent, with its current
-///   resources.
+///   resources a trusted record of the parent that applies already
+///   approved; and the folder's record following the parent, with its
+///   current resources.
 /// - Trust (this session only): the chat's grant with its current resources.
 /// - Do not trust: the folder's record, untrusted.
 /// - Do not trust (this session only): the chat's grant, untrusted.
@@ -661,11 +661,11 @@ pub fn apply_choice(
             ProjectTrustChoice::TrustParent => {
                 let parent =
                     parent_text(&root).ok_or_else(|| TrustError::NoParent(root.clone()))?;
-                let kept = change
-                    .file()
+                let file = change.file();
+                let kept = file
                     .records
                     .get(&parent)
-                    .filter(|record| record.is_explicit() && record.trusted)
+                    .filter(|record| record.trusted && file.applies(&parent, record))
                     .and_then(|record| record.approved.clone());
                 change.set_record(&parent, true, decider.into(), kept);
                 change.set_record(&root, true, DecidedBy::Parent(parent), manifest());

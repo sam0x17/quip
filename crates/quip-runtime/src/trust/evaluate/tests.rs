@@ -711,6 +711,28 @@ fn trust_parent_folder_keeps_what_the_parent_itself_approved() {
     let parent = &file.records[fixture.top.to_str().unwrap()];
     assert!(parent.trusted);
     assert_eq!(parent.approved, None);
+
+    // A parent whose record follows a folder further up, after Trust parent
+    // folder was chosen there, keeps what that record approved.
+    let fixture = Fixture::with_project();
+    fixture.choose(SessionId::new(), ProjectTrustChoice::TrustParent);
+    let sub = fixture.root.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let scan = fixture.scan_at(&sub);
+    fixture
+        .choose_with(
+            SessionId::new(),
+            &scan,
+            ProjectTrustChoice::TrustParent,
+            sub.to_str().unwrap(),
+            &scan.manifest_digest,
+        )
+        .unwrap();
+    let file = fixture.store.snapshot().file.clone();
+    let parent = &file.records[&fixture.root_text()];
+    assert!(parent.is_explicit() && parent.trusted);
+    assert_eq!(parent.approved, Some(ApprovedManifest::of(&fixture.scan())));
+    assert_eq!(state(&fixture.ask(), NOTES), APPROVED);
 }
 
 #[test]
