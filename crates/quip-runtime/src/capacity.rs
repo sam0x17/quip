@@ -708,6 +708,17 @@ impl ContextCapacity {
         }
     }
 
+    /// The ceiling is an automatic context's conservative fallback, below
+    /// the configured limit, because no measurement matches this host. A
+    /// chat longer than it compacts at its next turn until a probe measures
+    /// the host.
+    pub fn conservative(&self) -> bool {
+        self.measured.is_none()
+            && self.automatic
+            && self.limit == self.fallback
+            && self.fallback < self.configured
+    }
+
     /// Why the effective ceiling has its value, including the configured
     /// request when the two differ.
     pub fn reason(&self) -> String {
@@ -735,7 +746,7 @@ impl ContextCapacity {
         }
         let base = if model_clamp {
             "clamped by the model limit"
-        } else if self.automatic && self.limit == self.fallback && self.fallback < self.configured {
+        } else if self.conservative() {
             "conservative automatic limit"
         } else {
             "configured backend limit"
@@ -773,7 +784,7 @@ impl ContextCapacity {
         } else if measured {
             "Raising it requires a larger context_tokens in the backend settings and a new \
              capacity measurement."
-        } else if self.automatic && self.limit == self.fallback && self.fallback < self.configured {
+        } else if self.conservative() {
             "Raising it requires a capacity measurement or a context_tokens pin in the backend \
              settings."
         } else {

@@ -93,6 +93,12 @@ pub struct ChatModelState {
     /// backend limit or a new capacity measurement. Empty from older daemons.
     #[serde(default)]
     pub context_hint: String,
+    /// `context_limit` is the conservative automatic ceiling of a host
+    /// without a capacity measurement, below the configured limit, so a chat
+    /// longer than it compacts at its next turn until `quip probe` measures
+    /// the host. False from older daemons.
+    #[serde(default)]
+    pub context_conservative: bool,
     /// The level a chat without a saved thinking preference uses when the
     /// selected model offers it; otherwise it uses that model's first level.
     /// `None` when the daemon has no default or is older than this field.
@@ -156,6 +162,7 @@ mod tests {
         assert!(state.context_choices.is_empty());
         assert!(state.context_reason.is_empty());
         assert!(state.context_hint.is_empty());
+        assert!(!state.context_conservative);
         assert_eq!(state.default_thinking, None);
     }
 

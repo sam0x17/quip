@@ -383,6 +383,7 @@ fn an_automatic_context_follows_a_receipt_and_falls_back_to_the_conservative_lim
     let fallback = automatic.resolve(&state);
     assert_eq!(fallback.limit, automatic.fallback);
     assert!(fallback.automatic);
+    assert_eq!(fallback.conservative(), fallback.limit < 1_048_576);
     assert_eq!(fallback.instances, 1);
     assert_eq!(
         fallback.reason(),
@@ -401,6 +402,7 @@ fn an_automatic_context_follows_a_receipt_and_falls_back_to_the_conservative_lim
     .unwrap();
     let measured = automatic.resolve(&state);
     assert_eq!(measured.limit, 622_592);
+    assert!(!measured.conservative());
     assert_eq!(
         measured.reason(),
         "measured on 2026-12-09; configured 1,048,576"
@@ -414,6 +416,7 @@ fn an_automatic_context_follows_a_receipt_and_falls_back_to_the_conservative_lim
     assert_eq!(conservative.resolve(&state).limit, 622_592);
     let unmeasured = conservative.resolve_lookup(ReceiptLookup::Missing);
     assert_eq!(unmeasured.limit, 262_144);
+    assert!(unmeasured.conservative());
     assert_eq!(
         unmeasured.reason(),
         "conservative automatic limit; not measured on this host; configured 1,048,576"
@@ -423,6 +426,7 @@ fn an_automatic_context_follows_a_receipt_and_falls_back_to_the_conservative_lim
         changed: ProfileChanges::between(&profile(), &automatic.profile, automatic.instances),
     });
     assert_eq!(stale.limit, 262_144);
+    assert!(stale.conservative());
     assert_eq!(stale.without_measurement().limit, 262_144);
     let pinned = CapacityTarget {
         fallback: 262_144,
@@ -433,6 +437,7 @@ fn an_automatic_context_follows_a_receipt_and_falls_back_to_the_conservative_lim
         pinned.resolve_lookup(ReceiptLookup::Missing).limit,
         1_048_576
     );
+    assert!(!pinned.resolve_lookup(ReceiptLookup::Missing).conservative());
 
     // Automatic llama.cpp requests the model limit, and without a receipt
     // falls back to the shipped 32,768-token `ctx-size`. Each launch stages
@@ -442,6 +447,7 @@ fn an_automatic_context_follows_a_receipt_and_falls_back_to_the_conservative_lim
     assert_eq!((llama.configured, llama.fallback), (1_048_576, 32_768));
     let unmeasured = llama.resolve_lookup(ReceiptLookup::Missing);
     assert_eq!(unmeasured.limit, 32_768);
+    assert!(unmeasured.conservative());
     assert_eq!(
         unmeasured.cause(),
         "conservative automatic limit; not measured on this host"
@@ -453,6 +459,7 @@ fn an_automatic_context_follows_a_receipt_and_falls_back_to_the_conservative_lim
     );
     let receipt = llama.resolve_lookup(matched(&llama, 184_320));
     assert_eq!(receipt.limit, 184_320);
+    assert!(!receipt.conservative());
     assert_eq!(receipt.cause(), "measured on 2026-12-09");
     assert_eq!(
         receipt.raise_hint(),

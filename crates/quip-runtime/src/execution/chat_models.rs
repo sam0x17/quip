@@ -104,6 +104,8 @@ pub(crate) struct ContextChoices {
     choices: Arc<[u64]>,
     reason: Arc<str>,
     hint: &'static str,
+    /// The limit is the conservative fallback of an unmeasured host.
+    conservative: bool,
 }
 
 impl ContextChoices {
@@ -119,6 +121,7 @@ impl ContextChoices {
             .into(),
             reason: config.capacity.reason().into(),
             hint: config.capacity.raise_hint(),
+            conservative: config.capacity.conservative(),
         }
     }
 
@@ -227,6 +230,7 @@ impl ChatInference {
             context_choices: context.choices.to_vec(),
             context_reason: context.reason.to_string(),
             context_hint: context.hint.into(),
+            context_conservative: context.conservative,
             default_thinking: self.default_reasoning,
         }
     }
@@ -659,6 +663,7 @@ mod tests {
                 state.context_hint,
                 "Raising it requires a new capacity measurement."
             );
+            assert!(!state.context_conservative);
             assert_eq!(routes.capacity().display.context_tokens, 262_144);
 
             // A stopped engine routes nothing and still shows its last limit.
@@ -678,6 +683,21 @@ mod tests {
             let state = chats.state(pinned, chats.preferences(pinned).await.unwrap());
             assert_eq!(state.display.context_tokens, 524_288);
             assert_eq!(state.context_choices.last(), Some(&1_048_576));
+
+            // A generation without a measurement says that its limit is the
+            // conservative fallback, which clients announce.
+            let (inference, capacity) = generation(None);
+            routes.relaunch(inference, capacity);
+            let state = chats.state(pinned, chats.preferences(pinned).await.unwrap());
+            assert_eq!(state.context_limit, 262_144);
+            assert!(state.context_conservative);
+            assert!(
+                state
+                    .context_reason
+                    .starts_with("conservative automatic limit"),
+                "{}",
+                state.context_reason
+            );
             worker.abort();
         }
     }

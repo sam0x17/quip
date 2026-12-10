@@ -348,6 +348,8 @@ async fn context_ceilings_are_validated_clamped_and_reach_the_request() {
         initial.context_hint,
         "Raising it requires a larger context_tokens in the backend settings."
     );
+    // An endpoint Quip does not manage keeps its configured limit.
+    assert!(!initial.context_conservative);
     for tokens in [8_192, 50_000, 262_144] {
         let result = client
             .request(update(&initial, ChatModelChange::Context(Some(tokens))))
