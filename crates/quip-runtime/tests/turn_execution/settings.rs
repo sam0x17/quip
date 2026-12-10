@@ -219,6 +219,79 @@ async fn context_choices_follow_a_saved_prompt() {
     daemon.stop().await;
 }
 
+/// The configured reserve decides the smallest usable ceiling too, so a
+/// saved reserve changes the choices offered in /model without a restart.
+#[tokio::test]
+async fn context_choices_follow_a_saved_reserve() {
+    use quip_agent::{
+        compaction::FixedContextCosts, context::SystemState, executor::coordinated_tool_definitions,
+    };
+    let fixture = Fixture::new();
+    let config = ExecutionConfig::qwen(
+        "http://127.0.0.1:9/v1/chat/completions",
+        "fixture-qwen",
+        std::env::current_exe().unwrap(),
+        65_536,
+        4096,
+    )
+    .unwrap();
+    // What every chat carries with `prompt` as the custom prompt, counted
+    // as the daemon counts it.
+    let fixed = |prompt: &str| {
+        let mut tools = quip_tools::native::NativeTools::new().definitions();
+        tools.extend(coordinated_tool_definitions());
+        let system = SystemState {
+            content: config.base_system_prompt.clone(),
+            sections: vec![("custom".into(), prompt.into())],
+            tools,
+        };
+        FixedContextCosts::from_system(&system, 0, 0).total()
+    };
+    // About 13,300 tokens: above the 12,288-token trigger of a 16,384-token
+    // ceiling with its automatic 4,096-token reserve, below the 14,336 a
+    // 2,048-token reserve leaves.
+    let prompt = "x".repeat(usize::try_from((13_312 - fixed("")) * 8 / 9).unwrap());
+    let cost = fixed(&prompt);
+    assert!((12_289..14_336).contains(&cost), "{cost}");
+
+    let store = SettingsStore::open(&fixture.paths.config).unwrap();
+    let startup = store
+        .initialize(Settings {
+            system_prompt: prompt,
+            ..Settings::default()
+        })
+        .unwrap();
+    let (daemon, mut client) = fixture
+        .start_options(ServeOptions {
+            execution: Some(config.clone()),
+            settings: Some(SettingsBaseline::new(
+                store.clone(),
+                Some(startup.clone()),
+                startup.settings.clone(),
+            )),
+            ..ServeOptions::default()
+        })
+        .await;
+    let session = fixture.session(&mut client).await;
+    assert_eq!(
+        context_choices(&mut client, session.id).await,
+        [32_768, 65_536]
+    );
+    save_context(
+        &store,
+        ContextPreferences {
+            reserve_tokens: Some(2_048),
+            ..ContextPreferences::default()
+        },
+    );
+    assert_eq!(
+        context_choices(&mut client, session.id).await,
+        [16_384, 32_768, 65_536]
+    );
+    drop(client);
+    daemon.stop().await;
+}
+
 /// An embedder that passes no baseline keeps the configured prompt and
 /// reports no live settings.
 #[tokio::test]
