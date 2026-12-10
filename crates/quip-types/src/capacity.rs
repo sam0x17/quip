@@ -123,6 +123,10 @@ pub enum CapacityPhase {
     Failed,
     /// The daemon stopped during the run.
     Interrupted,
+    /// A phase from a later daemon, which this client does not know. Such a
+    /// run is not finished as far as this client can tell.
+    #[serde(other)]
+    Unknown,
 }
 
 impl CapacityPhase {

@@ -173,7 +173,7 @@ fn engine_status_carries_a_running_probe_and_reads_older_daemons() {
     // a daemon from before the field reports none.
     let idle = EngineStatus {
         probe: None,
-        ..probing
+        ..probing.clone()
     };
     let value = serde_json::to_value(&idle).unwrap();
     assert!(value.get("probe").is_none(), "{value}");
@@ -186,4 +186,20 @@ fn engine_status_carries_a_running_probe_and_reads_older_daemons() {
     }))
     .unwrap();
     assert_eq!(older, idle);
+
+    // A phase a later daemon adds reads as unknown rather than failing the
+    // whole status, so `quip engine status`, doctor and the TUI's GPU wait
+    // poll keep working during its probes.
+    let mut newer = serde_json::to_value(&probing).unwrap();
+    newer["probe"]["phase"] = json!("waiting_for_gpu");
+    let newer: EngineStatus = serde_json::from_value(newer).unwrap();
+    let run = newer.probe.unwrap();
+    assert_eq!(run.phase, CapacityPhase::Unknown);
+    assert!(!run.phase.is_finished());
+    let newer: CapacityStatus = serde_json::from_value(json!({
+        "backend": "omlx",
+        "run": {"run_id": "run", "phase": "paused", "started_at": 1, "updated_at": 2},
+    }))
+    .unwrap();
+    assert_eq!(newer.run.unwrap().phase, CapacityPhase::Unknown);
 }
