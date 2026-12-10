@@ -1,3 +1,4 @@
+ ⣾⣿⠋⠉⠉⠙⢿⣿⡄   v<version>
  ⣿⣿  ⢤⣤⣌⠻⡇   escape to interrupt
  ⠻⢿⣷⣶⣶⣿⣿⣷⡀    ctrl+c to clear
    ⠉⠉⠉⠉⠉⠛⠛⠂   ctrl+c twice to exit
@@ -164,7 +165,6 @@
              fn()
              print("ok", name)
      print("edge cases passed")
-
 
 
  Re-running the suite.

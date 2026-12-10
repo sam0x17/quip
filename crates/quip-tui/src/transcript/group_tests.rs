@@ -1767,3 +1767,35 @@ fn a_click_opens_a_live_row_into_its_pending_box() {
     let rows = with_live(&mut transcript, 80, Duration::from_secs(3));
     assert!(rows.contains(&" read src/lib.rs".to_owned()), "{rows:#?}");
 }
+
+/// With the `changes` switch off, as in the `Pi 1.8` preset, a running
+/// write is Pi's pending box with Pi's preview of its content: the first
+/// 10 lines without the empty ones at the end, then how many more of how
+/// many in all; expanded, every line (TX-06).
+#[test]
+fn a_pending_write_previews_its_content_as_pi_does() {
+    let content: String = (1..=25).map(|line| format!("line {line}\n")).collect();
+    let mut chat = Chat::default();
+    chat.user("Write the notes.").assistant(vec![call(
+        "w1",
+        "write",
+        serde_json::json!({ "path": "NOTES.md", "content": format!("{content}\n\n") }),
+    )]);
+    let mut transcript = chat.transcript(Appearance::pi());
+    transcript.set_live(true);
+    let rows: Vec<String> = shown_live(&mut transcript, 80, "write NOTES.md", Duration::ZERO)
+        .into_iter()
+        .filter(|row| !row.is_empty())
+        .collect();
+    let mut expected = vec![" write NOTES.md".to_owned()];
+    expected.extend((1..=10).map(|line| format!(" line {line}")));
+    expected.push(" ... (15 more lines, 25 total, ctrl+o to expand)".into());
+    assert_eq!(rows, expected);
+    transcript.set_visibility(true, true);
+    let rows: Vec<String> = shown_live(&mut transcript, 80, "write NOTES.md", Duration::ZERO)
+        .into_iter()
+        .filter(|row| !row.is_empty())
+        .collect();
+    assert_eq!(rows.len(), 26, "{rows:#?}");
+    assert_eq!(rows.last().map(String::as_str), Some(" line 25"));
+}

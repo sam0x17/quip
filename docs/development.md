@@ -926,8 +926,12 @@ recorded before those facts, or one sent by an older daemon, pads to the last
 line a hunk covers and shows a final `...` after four lines of context. Two
 differences from Pi remain open. `similar`, which produces Quip's patch, and
 jsdiff, which produces Pi's, can choose different hunks around repeated lines.
-Pi also draws a pending edit's diff before the tool runs; Quip shows only the
-pending edit's title until the pending tool previews are built (batch T3b).
+Pi also draws a pending edit's diff before the tool runs, computed from the
+file in its own process. Quip's terminal does not read the project's files, and
+the daemon has no request for such a preview yet, so a pending edit's box shows
+only its title until the call settles. A pending write's box shows Pi's preview
+of its content: the first ten lines, without empty lines at the end, then `...
+(N more lines, M total, ctrl+o to expand)`.
 
 Patches are fetched by a task of their own, on separate connections, so the
 250 ms refresh never waits for them. At most two are fetched at a time: edits

@@ -85,15 +85,7 @@ pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, stat
     rows.styled(&title, width, base, true);
     if name == "write" && !args.is_empty() {
         rows.blank(base);
-        render_tool_body(
-            rows,
-            width,
-            args,
-            if expanded { usize::MAX } else { 10 },
-            false,
-            base,
-            rows.theme.tool_output,
-        );
+        render_write_body(rows, width, args, expanded, base);
     } else if expanded && call.detail.is_empty() && !args.is_empty() {
         rows.blank(base);
         rows.padded(args, width, rows.theme.tool_output, base, false);
@@ -258,6 +250,33 @@ fn render_tool_body(
     if hidden > 0 {
         rows.padded(
             &format!("... ({hidden} more lines, ctrl+o to expand)"),
+            width,
+            MUTED,
+            base,
+            true,
+        );
+    }
+}
+
+/// Pi's preview of a write's content: its lines without the empty ones at
+/// the end, the first 10 unless expanded, then how many more there are of
+/// how many in all.
+fn render_write_body(rows: &mut Rows, width: u16, content: &str, expanded: bool, base: Style) {
+    let mut lines: Vec<&str> = content.split('\n').collect();
+    while lines.last() == Some(&"") {
+        lines.pop();
+    }
+    let shown = if expanded { lines.len() } else { 10 };
+    for line in lines.iter().take(shown) {
+        rows.padded(line, width, rows.theme.tool_output, base, true);
+    }
+    let hidden = lines.len().saturating_sub(shown);
+    if hidden > 0 {
+        rows.padded(
+            &format!(
+                "... ({hidden} more lines, {} total, ctrl+o to expand)",
+                lines.len()
+            ),
             width,
             MUTED,
             base,
