@@ -111,6 +111,10 @@
           "quantization": "Q4_K_M",
           "file": "Qwen4-35B-A3B-Q4_K_M.gguf",
           "bytes": 37308182816,
+          "gpu_resident_bytes": 22676516352,
+          "gpu_resident_provenance": "header-only GGUF tensor accounting of the file header read from the pinned Hugging Face revision, 2026-12-10: every tensor except per_layer_token_embd (Q5_0) and token_embd; planning data only, no download pin in this release",
+          "mtp_bytes": 486792192,
+          "mtp_provenance": "header-only GGUF tensor accounting of the file header read from the pinned Hugging Face revision, 2026-12-10: the 30 tensors of blk.40, identical to Q3_K_M; both Q4_K_M variants have identical tensor tables",
           "sha256": "e460b427a02773d2efb8f7c267460763333991ef46fb7e6db632894f7a2da3e7",
           "download_url": "https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF/resolve/beca70cfdea28322e3ed11e224848936fb0ccfc6/Qwen4-35B-A3B-Q4_K_M.gguf",
           "digest_provenance": "Hugging Face LFS metadata; no local artifact download/hash yet"
@@ -153,6 +157,10 @@
           "quantization": "Q4_K_M",
           "file": "OpenUncensored_Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf",
           "bytes": 37308183424,
+          "gpu_resident_bytes": 22676516352,
+          "gpu_resident_provenance": "header-only GGUF tensor accounting of the file header read from the pinned Hugging Face revision, 2026-12-10: every tensor except per_layer_token_embd (Q5_0) and token_embd; planning data only, no download pin in this release",
+          "mtp_bytes": 486792192,
+          "mtp_provenance": "header-only GGUF tensor accounting of the file header read from the pinned Hugging Face revision, 2026-12-10: the 30 tensors of blk.40, identical to Q3_K_M; both Q4_K_M variants have identical tensor tables",
           "sha256": "c848774f675be4e90a964f8734d670389c8bee0acc63ff0620a5265be4551d20",
           "download_url": "https://huggingface.co/bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF/resolve/e5f9144f581c49e996fcd679039991ca77d894e1/OpenUncensored_Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf",
           "digest_provenance": "Hugging Face LFS metadata; no local artifact download/hash yet"

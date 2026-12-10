@@ -1,6 +1,11 @@
-use super::{CatalogEntry, ModelVariant, PinnedArtifact, catalog_entry};
+use super::{
+    ABLITERATED_GGUF, CatalogEntry, ModelVariant, PinnedArtifact, STANDARD_GGUF, catalog_entry,
+    quant::{QuantFormat, QuantTier, TierFile, TierFileRole, find_tier},
+};
 use crate::download::{Artifact, ArtifactManifest, DownloadError};
 
+/// The quantization tier setup installs: the only Linux tier with download
+/// pins in this release.
 pub const LINUX_WEIGHTS_QUANTIZATION: &str = "Q3_K_M";
 pub const LINUX_PROJECTOR_QUANTIZATION: &str = "F16";
 
@@ -38,99 +43,186 @@ impl LinuxFileBytes {
     pub fn gpu_resident_without_mtp(self) -> u64 {
         self.gpu_resident.saturating_sub(self.mtp)
     }
+
+    fn of(file: &TierFile) -> Option<Self> {
+        Some(Self {
+            size: file.size,
+            gpu_resident: file.gpu_resident_bytes?,
+            mtp: file.mtp_bytes,
+        })
+    }
 }
 
-struct PinnedFile {
+impl QuantTier {
+    /// The GGUF weights and projector of a llama.cpp tier, with their sizes
+    /// and GPU-resident bytes. `None` for a tier without both files.
+    pub fn linux_files(&self) -> Option<LinuxModelFiles> {
+        let weights = self.file(TierFileRole::Weights)?;
+        let projector = self.file(TierFileRole::Projector)?;
+        Some(LinuxModelFiles {
+            weights: weights.path,
+            projector: projector.path,
+            weights_bytes: LinuxFileBytes::of(weights)?,
+            projector_bytes: LinuxFileBytes::of(projector)?,
+        })
+    }
+}
+
+const fn gguf(
+    role: TierFileRole,
     path: &'static str,
     size: u64,
-    sha256: &'static str,
     gpu_resident_bytes: u64,
     mtp_bytes: u64,
-}
-
-impl PinnedFile {
-    fn bytes(&self) -> LinuxFileBytes {
-        LinuxFileBytes {
-            size: self.size,
-            gpu_resident: self.gpu_resident_bytes,
-            mtp: self.mtp_bytes,
-        }
+    sha256: Option<&'static str>,
+) -> TierFile {
+    TierFile {
+        role,
+        path,
+        size,
+        gpu_resident_bytes: Some(gpu_resident_bytes),
+        mtp_bytes,
+        sha256,
     }
 }
 
-// GPU-resident bytes come from a header-only GGUF tensor accounting of the
-// verified files on the RTX 4090 qualification host (2026-12-09). Every
-// Q3_K_M tensor except `per_layer_token_embd` (the 10,986.6 MiB PLE table)
-// and `token_embd` is placed on the GPU: 16,826.8 MiB. Of that, the 30
-// tensors of the multi-token prediction block `blk.40` take 464.2 MiB. The
-// F16 projector's tensors all go to the GPU: 857.6 MiB. Both variants have
-// the same tensor table: names, shapes, types and offsets hash identically.
+// GPU-resident bytes come from a header-only GGUF tensor accounting: every
+// tensor except `per_layer_token_embd` (the PLE table) and `token_embd` is
+// placed on the GPU. Q3_K_M: 16,826.8 MiB, measured on the verified files on
+// the RTX 4090 qualification host (2026-12-09), of which the 30 tensors of
+// the multi-token prediction block `blk.40` take 464.2 MiB. Q4_K_M: 21,626.0
+// MiB with the same 464.2 MiB block, from the file header read from Hugging
+// Face (2026-12-10); its PLE table is Q5_0. The F16 projector's tensors all
+// go to the GPU: 857.6 MiB. Both variants have the same tensor tables: names,
+// shapes, types and offsets match per tier. The header summaries behind
+// these values are golden test data of `quip_runtime::capacity::gguf`.
 const Q3_K_M_GPU_RESIDENT_BYTES: u64 = 17_644_137_984;
 const Q3_K_M_MTP_BYTES: u64 = 486_792_192;
+const Q4_K_M_GPU_RESIDENT_BYTES: u64 = 22_676_516_352;
+const Q4_K_M_MTP_BYTES: u64 = 486_792_192;
 const F16_PROJECTOR_GPU_RESIDENT_BYTES: u64 = 899_263_424;
 
-struct PinnedFiles {
-    weights: PinnedFile,
-    projector: PinnedFile,
+// Sizes and SHA-256 digests come from the immutable Hugging Face trees listed
+// in fixtures/backends/linux-candidates.json. Q4_K_M carries no digest: it is
+// planning data, and nothing in this release downloads it.
+const ABLITERATED_Q3_K_M: TierFile = gguf(
+    TierFileRole::Weights,
+    "OpenUncensored_Qwen4-35B-A3B-Uncensored-Q3_K_M.gguf",
+    29_715_747_712,
+    Q3_K_M_GPU_RESIDENT_BYTES,
+    Q3_K_M_MTP_BYTES,
+    Some("f9f6ec43cb0ba206313d391cb37621b3a19d1c5b212db925f61c44bb95385d13"),
+);
+const ABLITERATED_Q4_K_M: TierFile = gguf(
+    TierFileRole::Weights,
+    "OpenUncensored_Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf",
+    37_308_183_424,
+    Q4_K_M_GPU_RESIDENT_BYTES,
+    Q4_K_M_MTP_BYTES,
+    None,
+);
+const ABLITERATED_PROJECTOR: TierFile = gguf(
+    TierFileRole::Projector,
+    "mmproj-OpenUncensored_Qwen4-35B-A3B-Uncensored-f16.gguf",
+    899_283_680,
+    F16_PROJECTOR_GPU_RESIDENT_BYTES,
+    0,
+    Some("7535e90d61ebe72f0e81594ca37bb68f18ff0ddd45cfe7cb295bb7126f2f1186"),
+);
+const STANDARD_Q3_K_M: TierFile = gguf(
+    TierFileRole::Weights,
+    "Qwen4-35B-A3B-Q3_K_M.gguf",
+    29_715_747_104,
+    Q3_K_M_GPU_RESIDENT_BYTES,
+    Q3_K_M_MTP_BYTES,
+    Some("e36621e05ecf7f35b40ed0b774fed9a0875f7862956842c3b3cb22fe2899b713"),
+);
+const STANDARD_Q4_K_M: TierFile = gguf(
+    TierFileRole::Weights,
+    "Qwen4-35B-A3B-Q4_K_M.gguf",
+    37_308_182_816,
+    Q4_K_M_GPU_RESIDENT_BYTES,
+    Q4_K_M_MTP_BYTES,
+    None,
+);
+const STANDARD_PROJECTOR: TierFile = gguf(
+    TierFileRole::Projector,
+    "mmproj-Qwen4-35B-A3B-f16.gguf",
+    899_283_168,
+    F16_PROJECTOR_GPU_RESIDENT_BYTES,
+    0,
+    Some("96366d806953a079b225b2357bda77c5bed90712d0147e2815f6747667c7bbad"),
+);
+
+/// A variant's ladder: Q4_K_M as planning data without pins, and the pinned
+/// Q3_K_M that setup installs.
+const fn ladder(
+    q4: &'static [TierFile],
+    q3: &'static [TierFile],
+    pins: PinnedArtifact,
+) -> [QuantTier; 2] {
+    [
+        QuantTier {
+            id: "Q4_K_M",
+            format: QuantFormat::GgufType("Q4_K_M"),
+            quality_rank: 2,
+            files: q4,
+            pins: None,
+        },
+        QuantTier {
+            id: LINUX_WEIGHTS_QUANTIZATION,
+            format: QuantFormat::GgufType(LINUX_WEIGHTS_QUANTIZATION),
+            quality_rank: 1,
+            files: q3,
+            pins: Some(pins),
+        },
+    ]
 }
 
-// Sizes and SHA-256 digests come from the immutable Hugging Face trees listed
-// in fixtures/backends/linux-candidates.json.
-const ABLITERATED: PinnedFiles = PinnedFiles {
-    weights: PinnedFile {
-        path: "OpenUncensored_Qwen4-35B-A3B-Uncensored-Q3_K_M.gguf",
-        size: 29_715_747_712,
-        sha256: "f9f6ec43cb0ba206313d391cb37621b3a19d1c5b212db925f61c44bb95385d13",
-        gpu_resident_bytes: Q3_K_M_GPU_RESIDENT_BYTES,
-        mtp_bytes: Q3_K_M_MTP_BYTES,
-    },
-    projector: PinnedFile {
-        path: "mmproj-OpenUncensored_Qwen4-35B-A3B-Uncensored-f16.gguf",
-        size: 899_283_680,
-        sha256: "7535e90d61ebe72f0e81594ca37bb68f18ff0ddd45cfe7cb295bb7126f2f1186",
-        gpu_resident_bytes: F16_PROJECTOR_GPU_RESIDENT_BYTES,
-        mtp_bytes: 0,
-    },
-};
+const ABLITERATED_LADDER: [QuantTier; 2] = ladder(
+    &[ABLITERATED_Q4_K_M, ABLITERATED_PROJECTOR],
+    &[ABLITERATED_Q3_K_M, ABLITERATED_PROJECTOR],
+    ABLITERATED_GGUF,
+);
+const STANDARD_LADDER: [QuantTier; 2] = ladder(
+    &[STANDARD_Q4_K_M, STANDARD_PROJECTOR],
+    &[STANDARD_Q3_K_M, STANDARD_PROJECTOR],
+    STANDARD_GGUF,
+);
 
-const STANDARD: PinnedFiles = PinnedFiles {
-    weights: PinnedFile {
-        path: "Qwen4-35B-A3B-Q3_K_M.gguf",
-        size: 29_715_747_104,
-        sha256: "e36621e05ecf7f35b40ed0b774fed9a0875f7862956842c3b3cb22fe2899b713",
-        gpu_resident_bytes: Q3_K_M_GPU_RESIDENT_BYTES,
-        mtp_bytes: Q3_K_M_MTP_BYTES,
-    },
-    projector: PinnedFile {
-        path: "mmproj-Qwen4-35B-A3B-f16.gguf",
-        size: 899_283_168,
-        sha256: "96366d806953a079b225b2357bda77c5bed90712d0147e2815f6747667c7bbad",
-        gpu_resident_bytes: F16_PROJECTOR_GPU_RESIDENT_BYTES,
-        mtp_bytes: 0,
-    },
-};
-
-fn pinned_files(variant: ModelVariant) -> &'static PinnedFiles {
-    match variant {
-        ModelVariant::Abliterated => &ABLITERATED,
-        ModelVariant::Standard => &STANDARD,
+/// The llama.cpp quantization ladder of `entry`, best quality first.
+pub fn linux_ladder(entry: &CatalogEntry) -> &'static [QuantTier] {
+    match entry.variant {
+        ModelVariant::Abliterated => &ABLITERATED_LADDER,
+        ModelVariant::Standard => &STANDARD_LADDER,
     }
+}
+
+/// The tier setup installs for `entry`.
+pub fn linux_setup_tier(entry: &CatalogEntry) -> &'static QuantTier {
+    find_tier(linux_ladder(entry), LINUX_WEIGHTS_QUANTIZATION)
+        .expect("every Linux ladder has the setup tier")
 }
 
 /// Return the GGUF weights and projector filenames relative to the model
 /// directory, with their pinned sizes, GPU-resident and MTP bytes.
 pub fn linux_model_files(entry: &CatalogEntry) -> LinuxModelFiles {
-    let files = pinned_files(entry.variant);
-    LinuxModelFiles {
-        weights: files.weights.path,
-        projector: files.projector.path,
-        weights_bytes: files.weights.bytes(),
-        projector_bytes: files.projector.bytes(),
-    }
+    linux_setup_tier(entry)
+        .linux_files()
+        .expect("the setup tier has GGUF weights and a projector")
 }
 
 /// Build the pinned Q3_K_M weights and F16 projector download manifest.
 pub fn linux_download_manifest(entry: &CatalogEntry) -> Result<ArtifactManifest, DownloadError> {
+    linux_tier_manifest(entry, linux_setup_tier(entry))
+}
+
+/// Build the download manifest of one tier of `entry`'s ladder. A tier
+/// without download pins, or one from another ladder, is refused.
+pub fn linux_tier_manifest(
+    entry: &CatalogEntry,
+    tier: &QuantTier,
+) -> Result<ArtifactManifest, DownloadError> {
     let pin = entry.linux_candidate.model_artifact;
     if !catalog_entry(entry.id).is_some_and(|known| {
         known.variant == entry.variant && known.linux_candidate.model_artifact == pin
@@ -139,16 +231,24 @@ pub fn linux_download_manifest(entry: &CatalogEntry) -> Result<ArtifactManifest,
             "Linux snapshot does not match the catalog pin",
         ));
     }
-    let files = pinned_files(entry.variant);
-    let artifacts = [&files.weights, &files.projector]
-        .into_iter()
+    if !linux_ladder(entry).contains(tier) {
+        return Err(DownloadError::InvalidManifest(
+            "the quantization tier is not in this model's ladder",
+        ));
+    }
+    if !tier.downloadable() || tier.pins != Some(pin) {
+        return Err(DownloadError::InvalidManifest(
+            "the quantization tier has no download pins in this release",
+        ));
+    }
+    let artifacts = tier
+        .files
+        .iter()
         .map(|file| {
-            Artifact::new(
-                file.path,
-                &resolver_url(pin, file.path),
-                file.size,
-                file.sha256,
-            )
+            let sha256 = file.sha256.ok_or(DownloadError::InvalidManifest(
+                "the quantization tier has no download pins in this release",
+            ))?;
+            Artifact::new(file.path, &resolver_url(pin, file.path), file.size, sha256)
         })
         .collect::<Result<Vec<_>, _>>()?;
     ArtifactManifest::new(pin.revision, artifacts)
@@ -296,39 +396,94 @@ mod tests {
             assert_eq!(pin.repository, recorded.repo);
             assert_eq!(pin.revision, recorded.revision);
             let manifest = linux_download_manifest(&entry).unwrap();
-            let files = linux_model_files(&entry);
-            for (role, quantization, path, bytes) in [
-                (
-                    "weights",
-                    LINUX_WEIGHTS_QUANTIZATION,
-                    files.weights,
-                    files.weights_bytes,
-                ),
-                (
-                    "vision_projector",
-                    LINUX_PROJECTOR_QUANTIZATION,
-                    files.projector,
-                    files.projector_bytes,
-                ),
-            ] {
-                let expected = recorded
+            let mut recorded_weights = 0;
+            for tier in linux_ladder(&entry) {
+                let files = tier.linux_files().unwrap();
+                for (role, quantization, path, bytes) in [
+                    ("weights", tier.id, files.weights, files.weights_bytes),
+                    (
+                        "vision_projector",
+                        LINUX_PROJECTOR_QUANTIZATION,
+                        files.projector,
+                        files.projector_bytes,
+                    ),
+                ] {
+                    let expected = recorded
+                        .artifacts
+                        .iter()
+                        .find(|file| file.role == role && file.quantization == quantization)
+                        .unwrap();
+                    assert_eq!(path, expected.file);
+                    assert_eq!(resolver_url(pin, path), expected.download_url);
+                    assert_eq!(expected.gpu_resident_bytes, Some(bytes.gpu_resident));
+                    assert_eq!(expected.mtp_bytes.unwrap_or(0), bytes.mtp);
+                    assert_eq!(expected.bytes, bytes.size);
+                    if tier.downloadable() {
+                        let actual = manifest
+                            .artifacts()
+                            .iter()
+                            .find(|file| file.path() == path)
+                            .unwrap();
+                        assert_eq!(actual.size(), expected.bytes);
+                        assert_eq!(actual.sha256(), expected.sha256);
+                    }
+                }
+                recorded_weights += 1;
+            }
+            // Every recorded weights file is a ladder tier.
+            assert_eq!(
+                recorded_weights,
+                recorded
                     .artifacts
                     .iter()
-                    .find(|file| file.role == role && file.quantization == quantization)
-                    .unwrap();
-                let actual = manifest
+                    .filter(|file| file.role == "weights")
+                    .count()
+            );
+        }
+    }
+
+    #[test]
+    fn the_unpinned_tier_records_planning_facts_only() {
+        const MIB: f64 = 1024.0 * 1024.0;
+        let mib = |bytes: u64| (bytes as f64 / MIB * 10.0).round() / 10.0;
+        for entry in MODEL_CATALOG {
+            let q4 = find_tier(linux_ladder(&entry), "Q4_K_M").unwrap();
+            let files = q4.linux_files().unwrap();
+            assert_eq!(mib(files.weights_bytes.gpu_resident), 21_626.0);
+            assert_eq!(files.weights_bytes.mtp, 486_792_192);
+            assert_eq!(files.projector_bytes.gpu_resident, 899_263_424);
+            assert!(!q4.downloadable());
+            assert!(matches!(
+                linux_tier_manifest(&entry, q4),
+                Err(DownloadError::InvalidManifest(
+                    "the quantization tier has no download pins in this release"
+                ))
+            ));
+            let setup = linux_setup_tier(&entry);
+            let paths = |manifest: ArtifactManifest| -> Vec<(String, u64, String)> {
+                manifest
                     .artifacts()
                     .iter()
-                    .find(|file| file.path() == path)
-                    .unwrap();
-                assert_eq!(actual.path(), expected.file);
-                assert_eq!(actual.size(), expected.bytes);
-                assert_eq!(actual.sha256(), expected.sha256);
-                assert_eq!(resolver_url(pin, path), expected.download_url);
-                assert_eq!(expected.gpu_resident_bytes, Some(bytes.gpu_resident));
-                assert_eq!(expected.mtp_bytes.unwrap_or(0), bytes.mtp);
-                assert_eq!(expected.bytes, bytes.size);
-            }
+                    .map(|file| {
+                        (
+                            file.path().to_owned(),
+                            file.size(),
+                            file.sha256().to_owned(),
+                        )
+                    })
+                    .collect()
+            };
+            assert_eq!(
+                paths(linux_tier_manifest(&entry, setup).unwrap()),
+                paths(linux_download_manifest(&entry).unwrap())
+            );
+            let other = linux_ladder(&MODEL_CATALOG[usize::from(entry.id == MODEL_CATALOG[0].id)]);
+            assert!(matches!(
+                linux_tier_manifest(&entry, &other[1]),
+                Err(DownloadError::InvalidManifest(
+                    "the quantization tier is not in this model's ladder"
+                ))
+            ));
         }
     }
 }
