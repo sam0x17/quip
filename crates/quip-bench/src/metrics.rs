@@ -804,8 +804,33 @@ Threads:\t9
         );
     }
 
-    /// Measures this test process and a child it starts, on the platforms
-    /// that report them.
+    #[test]
+    fn a_busy_child_uses_no_more_cpu_than_its_lifetime() {
+        if !cfg!(any(target_os = "linux", target_os = "macos")) {
+            return;
+        }
+        let spawned = std::time::Instant::now();
+        let mut busy = std::process::Command::new("yes")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        let used = cpu_time(busy.id());
+        let sampled = sample(busy.id()).ok().and_then(|sample| sample.cpu_time());
+        let lifetime = spawned.elapsed();
+        let _ = busy.kill();
+        let _ = busy.wait();
+        // One thread cannot use more CPU time than it has existed. Mach
+        // ticks read as nanoseconds, or nanoseconds as ticks, are off by a
+        // factor of 41 or more on Apple silicon.
+        let used = used.unwrap();
+        assert!(
+            used > Duration::ZERO && used <= lifetime + Duration::from_millis(20),
+            "{used:?} in {lifetime:?}"
+        );
+        assert!(sampled >= Some(used), "{sampled:?} {used:?}");
+    }
+
     #[test]
     fn mach_ticks_convert_with_the_timebase() {
         // Apple silicon: 24 MHz.
@@ -826,6 +851,8 @@ Threads:\t9
         );
     }
 
+    /// Measures this test process and a child it starts, on the platforms
+    /// that report them.
     #[test]
     fn this_process_and_its_children_are_measured() {
         if !cfg!(any(target_os = "linux", target_os = "macos")) {

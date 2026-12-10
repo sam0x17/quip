@@ -171,11 +171,8 @@ pub fn is_neighbor(command: &str) -> bool {
 /// processes, the harness and their descendants: command name and
 /// footprint, by name. Another user's process reads as 0 bytes.
 pub fn neighbor_processes(measured: &[u32]) -> Vec<report::ProcessFootprint> {
-    let own = tree(measured);
-    let mut found: Vec<report::ProcessFootprint> = metrics::processes()
+    let mut found: Vec<report::ProcessFootprint> = neighbor_pids(measured)
         .into_iter()
-        .filter(|pid| own.binary_search(pid).is_err())
-        .filter(|pid| metrics::command_name(*pid).is_some_and(|command| is_neighbor(&command)))
         .map(metrics::footprint)
         .collect();
     found.sort_by(|a, b| {
@@ -184,6 +181,16 @@ pub fn neighbor_processes(measured: &[u32]) -> Vec<report::ProcessFootprint> {
             .then(b.footprint.cmp(&a.footprint))
     });
     found
+}
+
+/// The processes [`neighbor_processes`] describes.
+fn neighbor_pids(measured: &[u32]) -> Vec<u32> {
+    let own = tree(measured);
+    metrics::processes()
+        .into_iter()
+        .filter(|pid| own.binary_search(pid).is_err())
+        .filter(|pid| metrics::command_name(*pid).is_some_and(|command| is_neighbor(&command)))
+        .collect()
 }
 
 /// The measured processes, this process and their descendants, sorted.
@@ -477,6 +484,10 @@ mod macos {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        io::{BufRead, BufReader},
+        process::{Command, Stdio},
+    };
 
     const PROC_STAT: &str = "\
 cpu  10132153 290696 3084719 46828483 16683 0 25195 1000 175628 0
@@ -671,12 +682,75 @@ softirq 183433 0 21755 12 39 1137 231 21459 2263
         }
     }
 
+    // Sleeps as a process with this test binary's name, `quip_bench-<hash>`.
+    quip_test_support::helper!(neighbor_probe, {
+        std::thread::sleep(Duration::from_secs(30));
+    });
+
+    #[test]
+    fn neighbors_leave_out_the_measured_processes_and_the_harness() {
+        if Platform::current() == Platform::Other {
+            return;
+        }
+        // A shell, orphaned so that it is not below this process, runs the
+        // probe as its child and prints both PIDs.
+        let probe = quip_test_support::reexec!(neighbor_probe);
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                r#"(sh -c 'echo $$; "$@" </dev/null >/dev/null 2>&1 & echo $!; wait' sh "$@" &); exec sleep 30"#,
+                "sh",
+            ])
+            .arg(probe.get_program())
+            .args(probe.get_args())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        for (key, value) in probe.get_envs() {
+            if let Some(value) = value {
+                command.env(key, value);
+            }
+        }
+        // Killing the group stops the shell and the probe.
+        let mut group = quip_test_support::process::ChildGuard::spawn(&mut command).unwrap();
+        let mut output = BufReader::new(group.stdout().unwrap());
+        let mut pid = || {
+            let mut line = String::new();
+            output.read_line(&mut line).unwrap();
+            line.trim().parse::<u32>().unwrap()
+        };
+        let (shell, probe) = (pid(), pid());
+        let own = std::process::id();
+        let name = metrics::command_name(own).unwrap();
+        // This binary's own name is a neighbor's: only the harness rule
+        // leaves it out.
+        assert!(is_neighbor(&name), "{name}");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while metrics::tree(&[own]).contains(&shell)
+            || metrics::command_name(probe).as_deref() != Some(name.as_str())
+        {
+            assert!(Instant::now() < deadline, "the probe did not start");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let unmeasured = neighbor_pids(&[]);
+        let measured = neighbor_pids(&[shell]);
+        assert!(unmeasured.contains(&probe), "{unmeasured:?}");
+        assert!(!unmeasured.contains(&shell), "{unmeasured:?}");
+        // The probe is below a measured process.
+        assert!(!measured.contains(&probe), "{measured:?}");
+        assert!(!unmeasured.contains(&own) && !measured.contains(&own));
+        assert!(
+            neighbor_processes(&[])
+                .iter()
+                .any(|process| process.command == name && process.footprint > 0)
+        );
+        group.kill();
+    }
+
     #[test]
     fn a_window_measures_the_host_beside_the_measured_processes() {
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
         let sampler = ScenarioSampler::every(&[child.id()], Duration::from_millis(200));
         // The harness spins about one core: measured, never "other".
         let started = Instant::now();
@@ -686,8 +760,6 @@ softirq 183433 0 21755 12 39 1137 231 21459 2263
         }
         std::hint::black_box(spin);
         let conditions = sampler.stop();
-        let beside = neighbor_processes(&[child.id()]);
-        let own = tree(&[child.id()]);
         let _ = child.kill();
         let _ = child.wait();
         assert!(conditions.wall >= Duration::from_millis(1_200));
@@ -697,13 +769,10 @@ softirq 183433 0 21755 12 39 1137 231 21459 2263
         }
         // The spin keeps some of a core even on a loaded host.
         assert!(conditions.measured_cpu_cores > 0.2, "{conditions:?}");
-        let host = conditions.host_cpu_cores.expect("host CPU");
-        let other = conditions.other_cpu_cores.expect("other CPU");
-        assert!(host > 0.0 && other >= 0.0, "{conditions:?}");
+        assert!(conditions.host_cpu_cores.is_some_and(|host| host > 0.0));
+        assert!(conditions.other_cpu_cores.is_some());
         if Platform::current() == Platform::MacOs {
             assert!(conditions.memory_pressure.is_some(), "{conditions:?}");
         }
-        assert!(beside.iter().all(|process| is_neighbor(&process.command)));
-        assert!(own.contains(&std::process::id()) && own.contains(&child.id()));
     }
 }
