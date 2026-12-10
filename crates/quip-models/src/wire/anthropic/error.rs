@@ -167,11 +167,18 @@ impl ApiError {
         self.error_code.as_deref().or(self.error_type.as_deref())
     }
 
-    /// A 400 `invalid_request_error`, which a request carrying seals retries
-    /// once without them (EP §5.4.3) unless it is a context overflow.
-    pub fn is_invalid_request(&self) -> bool {
+    /// A 400 `invalid_request_error` about thinking blocks or their
+    /// signatures, which a request carrying seals retries once without them
+    /// (EP §5.4.3). The API names the block and the field (``Invalid
+    /// `signature` in `thinking` block``), so a message that mentions
+    /// neither, such as an oversized `max_tokens` or a bad image, is final
+    /// at once instead of costing a second request. A context overflow and
+    /// the retention error never are.
+    pub fn rejects_seals(&self) -> bool {
+        let message = self.message.to_ascii_lowercase();
         self.status == Some(400)
             && self.error_type.as_deref() == Some("invalid_request_error")
+            && (message.contains("signature") || message.contains("thinking"))
             && !self.is_context_overflow()
             && !self.is_retention()
     }

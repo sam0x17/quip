@@ -167,8 +167,11 @@ fn request_rows_map_to_their_kinds_with_scrubbed_text() {
     );
     assert_eq!(long.kind, ErrorKind::ContextOverflow);
     assert!(
-        !ApiError::parse(400, &body("invalid_request_error", "prompt is too long"))
-            .is_invalid_request()
+        !ApiError::parse(
+            400,
+            &body("invalid_request_error", "prompt is too long: thinking")
+        )
+        .rejects_seals()
     );
     let window = classify(
         400,
@@ -203,7 +206,28 @@ fn request_rows_map_to_their_kinds_with_scrubbed_text() {
             .message
             .starts_with("Claude rejected the request: messages.1.content.0")
     );
-    assert!(ApiError::parse(400, &body("invalid_request_error", "bad")).is_invalid_request());
+    for seal_error in [
+        "messages.1.content.0: Invalid `signature` in `thinking` block",
+        "messages.3.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation.",
+        "messages.1.content.0.redacted_thinking.data: invalid",
+        "Expected `thinking` or `redacted_thinking`, but found `tool_use`.",
+    ] {
+        assert!(
+            ApiError::parse(400, &body("invalid_request_error", seal_error)).rejects_seals(),
+            "{seal_error}"
+        );
+    }
+    for other in [
+        "bad",
+        "max_tokens: 200000 > 128000, which is the maximum allowed number of output tokens",
+        "messages.0.content.1.image.source.base64: invalid image",
+    ] {
+        assert!(
+            !ApiError::parse(400, &body("invalid_request_error", other)).rejects_seals(),
+            "{other}"
+        );
+    }
+    assert!(!ApiError::parse(500, &body("api_error", "thinking signature")).rejects_seals());
     let long_text = plain(400, "invalid_request_error", &"y".repeat(2_000));
     assert!(long_text.message.chars().count() <= "Claude rejected the request: ".len() + 501);
 }

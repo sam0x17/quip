@@ -319,9 +319,10 @@ impl AnthropicProvider {
         }
     }
 
-    /// Streams a response. A 400 `invalid_request_error` on a request that
-    /// carried seals is retried once with every seal stripped; that retry
-    /// is not a model-retry attempt, and the stream reports it through
+    /// Streams a response. A 400 `invalid_request_error` about thinking or
+    /// signatures ([`ApiError::rejects_seals`]) on a request that carried
+    /// seals is retried once with every seal stripped; that retry is not a
+    /// model-retry attempt, and the stream reports it through
     /// [`AnthropicStream::seals_stripped`].
     pub async fn stream(&self, request: CompletionRequest) -> Result<AnthropicStream> {
         let thinking = self.thinking();
@@ -343,7 +344,7 @@ impl AnthropicProvider {
             };
             self.note_signals(&failure.signals);
             let api = ApiError::parse(failure.status, &failure.body);
-            if !strip && built.carries_seals && api.is_invalid_request() {
+            if !strip && built.carries_seals && api.rejects_seals() {
                 strip = true;
                 continue;
             }

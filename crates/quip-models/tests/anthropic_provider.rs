@@ -1058,7 +1058,11 @@ async fn an_invalid_signature_is_retried_once_without_seals() {
     assert_eq!(fake.requests().len(), 4);
 
     // Without seals, or for a context overflow, nothing is retried.
-    fake.push(anthropic::error(400, "invalid_request_error", "bad"));
+    fake.push(anthropic::error(
+        400,
+        "invalid_request_error",
+        "Invalid `signature`",
+    ));
     provider.stream(simple()).await.unwrap_err();
     assert_eq!(fake.requests().len(), 5);
     fake.push(anthropic::error(
@@ -1071,13 +1075,29 @@ async fn an_invalid_signature_is_retried_once_without_seals() {
     assert_eq!(fake.requests().len(), 6);
 
     // A seal bound to another endpoint is never sent, so its 400 is final.
-    fake.push(anthropic::error(400, "invalid_request_error", "bad"));
+    fake.push(anthropic::error(
+        400,
+        "invalid_request_error",
+        "Invalid `signature`",
+    ));
     provider
         .stream(sealed("0123456789abcdef"))
         .await
         .unwrap_err();
     assert_eq!(fake.requests().len(), 7);
     assert!(!String::from_utf8_lossy(&fake.requests()[6].body).contains("sig-sealed-0001"));
+
+    // A 400 about something else is final at once, seals or not: no second
+    // request that could not help.
+    for message in [
+        "max_tokens: 200000 > 128000, which is the maximum allowed number of output tokens",
+        "messages.0.content.1.image.source.base64: invalid image",
+    ] {
+        fake.push(anthropic::error(400, "invalid_request_error", message));
+        let error = provider.stream(sealed(&here)).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidRequest, "{message}");
+    }
+    assert_eq!(fake.requests().len(), 9);
 }
 
 #[tokio::test]
