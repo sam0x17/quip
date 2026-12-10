@@ -273,23 +273,43 @@ nothing; a new config directory is created only once the change is confirmed.
   never copies config content.
 - The user service registered for the previous binding is still installed.
   Quip's service commands cannot reach it once the binding changes, so the
-  refusal prints the `launchctl` or `systemctl` commands that remove it. Run
-  `quip daemon install` after rebinding.
+  refusal prints the `launchctl` or `systemctl` commands that remove it.
+  `--remove-stale-service` removes it instead: it checks that the file is a
+  registration Quip wrote for that binding, with the binding's service ID as
+  its label and its program in the previous or new config's `service/bin`,
+  then unloads it (`launchctl bootout`, or `systemctl --user disable --now`
+  followed by `daemon-reload`) and deletes it. A file it cannot verify is
+  refused with the printed commands. Run `quip daemon install` after
+  rebinding.
 - The new config's `service` directory was installed for another binding.
-  Rename it aside, then run `quip daemon install` after rebinding. When that
-  binding is still in use, as for the original of a copy, its service runs
-  from the directory, so rebind to a config directory of your own instead; the
-  refusal prints the commands.
+  Rename it aside, then run `quip daemon install` after rebinding. When the
+  previous binding installed it, `--remove-stale-service` renames it to
+  `service.rebound-<milliseconds>`, which keeps its executables for a manual
+  rollback. When that binding is still in use, as for the original of a copy,
+  its service runs from the directory, so rebind to a config directory of
+  your own instead; the refusal prints the commands.
 - Chats work under the previous state directory, such as agents in its
   worktrees. Finish or cancel running ones from the old location. Finished and
-  deleted ones would keep pointing there, so move the state directory back to
-  keep using them. A copy whose chats work in the original's directories
-  cannot become a separate installation yet.
+  deleted ones would keep pointing there. `--rewrite-worktrees` moves them,
+  and their agents' worktree assignments, to the same places in the new state
+  directory after a journal backup; then run the `git -C DIR worktree repair`
+  commands that the report lists, so each repository finds its moved
+  worktree. Without the flag, move the state directory back to keep using
+  them. A copy whose chats work in the original's directories cannot become a
+  separate installation, with or without the flag, because Git registers each
+  worktree at one place.
 - The previous state directory still exists and is bound to itself, so the new
   one is a copy. `--independent-copy` makes the copy a separate installation.
   It shares the repositories' agent worktree registrations and branch names
   with the original, which keeps its service. When both keep one config
   directory, only one of them can install the user service there.
+
+On a terminal, the confirmation lists what these flags will remove or move.
+They act only after it, and before the binding is written: the service first,
+then the chats. A failure leaves the previous binding in place and names the
+repairs already made; rerun the command to finish. The report's `next_steps`
+lists the `git worktree repair` commands and, after a service was removed or
+set aside, `quip daemon install` and `quip start` with the new directories.
 
 A rebind interrupted before its final rename leaves the previous binding in
 place, and the next rebind removes its temporary file.
