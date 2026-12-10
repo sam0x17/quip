@@ -1,6 +1,6 @@
 use quip_agent::{
     bridge::{RequestOptions, StoredArtifacts},
-    compaction::CompactionPolicy,
+    compaction::{CompactionPolicy, SystemTokenCache},
     context::project_native,
     executor::{
         Executor, InferenceFuture, InferenceGate, InferenceRoute, InferenceRouter, Journal,
@@ -50,6 +50,9 @@ mod retry_execution;
 
 #[path = "executor_context/mod.rs"]
 mod context_execution;
+
+#[path = "executor_measured/mod.rs"]
+mod measured_execution;
 
 struct MemoryJournal {
     store: Mutex<Store>,
@@ -469,6 +472,7 @@ impl Fixture {
             image_policy: None,
             retry_policy: None,
             retry_clock: None,
+            system_tokens: SystemTokenCache::default(),
         };
         Self {
             root,
@@ -1480,6 +1484,7 @@ impl InferenceRouter for CeilingRouter {
                 gate: None,
                 reasoning: None,
                 context_tokens: self.ceiling,
+                model: None,
                 revoked: Cancellation::new(),
                 assignment: Box::new(()),
             }))

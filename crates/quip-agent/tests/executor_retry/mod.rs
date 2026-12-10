@@ -207,6 +207,7 @@ impl InferenceRouter for ScriptedRouter {
                 gate: self.gate.clone().map(|gate| gate as Arc<dyn InferenceGate>),
                 reasoning: None,
                 context_tokens: None,
+                model: None,
                 revoked,
                 assignment: Box::new(Assignment(self.assignments.clone())),
             }))

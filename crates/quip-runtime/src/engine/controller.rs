@@ -160,6 +160,7 @@ impl EngineRoutes {
             gate: Some(route.gate),
             reasoning: None,
             context_tokens: None,
+            model: None,
             revoked: generation.revoked.clone(),
             assignment: Box::new((route.assignment, run)),
         })

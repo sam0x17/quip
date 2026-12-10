@@ -61,6 +61,10 @@ impl Executor {
         reason: CompactionReason,
         (cancellation, revoked): (&Cancellation, Option<&Cancellation>),
     ) -> Result<Compacted, ExecutorError> {
+        // Say why when no summary can fit beside the system prompt.
+        policy
+            .check_fixed_fit(costs)
+            .map_err(|error| ExecutorError::Context(error.to_string()))?;
         let plan = compaction::plan_compaction(
             &loaded.projection,
             loaded.branch.context_revision,
@@ -220,6 +224,7 @@ pub fn context_costs(
     ContextCosts {
         fixed: FixedContextCosts::from_system(&projection.system, 0, 0),
         message_images,
+        system_counted: false,
     }
 }
 
@@ -238,7 +243,63 @@ pub fn blocked_image_costs(projection: &NativeProjection) -> ContextCosts {
                 placeholder.saturating_mul(bridge::blocked_image_placeholders(message) as u64)
             })
             .collect(),
+        system_counted: false,
     }
+}
+
+/// What counting a request's system prompt needs.
+#[derive(Clone, Copy)]
+pub struct SystemCount<'a> {
+    pub cache: &'a SystemTokenCache,
+    pub provider: &'a OpenAiProvider,
+    /// The chat model of the request, which keys the count.
+    pub model: &'a str,
+    /// The request's options, so the count uses its reasoning level and
+    /// output limit.
+    pub options: &'a RequestOptions,
+}
+
+/// Replace the estimated system prompt and tool schemas in `costs` with
+/// their count by the backend's tokenizer, when the estimate is above
+/// [`compaction::MEASURED_SYSTEM_TOKENS`] and the provider counts tokens.
+/// The count comes from the cache, or from counting a request that carries
+/// the projection's system prompt and tools without its messages, which is
+/// then cached. Smaller prompts keep the estimate, so their requests are
+/// unchanged. A failed count keeps the estimate too; the request's own
+/// count reports the failure.
+pub async fn measure_system_costs(
+    costs: &mut ContextCosts,
+    projection: &NativeProjection,
+    blobs: &BlobStore,
+    count: SystemCount<'_>,
+) {
+    if costs.fixed.system() <= compaction::MEASURED_SYSTEM_TOKENS
+        || !count.provider.supports_token_counting()
+    {
+        return;
+    }
+    let key = compaction::SystemKey::new(count.model, &projection.system);
+    let tokens = match count.cache.get(&key) {
+        Some(tokens) => tokens,
+        None => {
+            let Ok(request) = bridge::prepare_request_from(
+                projection,
+                projection.messages.len(),
+                blobs,
+                count.options,
+            ) else {
+                return;
+            };
+            let Ok(counted) = count.provider.count_tokens(&request).await else {
+                return;
+            };
+            let configured = compaction::ConfiguredPrompt::of(&projection.system);
+            count.cache.insert(key, configured, counted.input_tokens);
+            counted.input_tokens
+        }
+    };
+    costs.fixed = costs.fixed.with_measured_system(tokens);
+    costs.system_counted = true;
 }
 
 /// The result of an in-turn compaction.

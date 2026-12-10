@@ -16,7 +16,7 @@ mod system;
 pub use groups::MessageGroup;
 pub use native::{NativeProjection, NodeContribution, ProjectionBuilder, project_native};
 pub use notices::ImportNotice;
-pub use system::{SYSTEM_OVERRIDE_SECTION, SystemState};
+pub use system::{CUSTOM_PROMPT_SECTION, SYSTEM_OVERRIDE_SECTION, SystemState};
 
 use quip_types::{Message, Role, UserShellResult};
 use serde::{Deserialize, Serialize};

@@ -1,4 +1,8 @@
 pub use quip_types::SYSTEM_OVERRIDE_SECTION;
+
+/// The section that holds the user's custom prompt, appended to the base
+/// text.
+pub const CUSTOM_PROMPT_SECTION: &str = "custom_prompt";
 use quip_types::{SystemPatch, ToolDefinition};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

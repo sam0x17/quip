@@ -767,6 +767,7 @@ impl InferenceRouter for ChatInference {
                         gate: None,
                         reasoning,
                         context_tokens: None,
+                        model: None,
                         revoked: Cancellation::new(),
                         assignment: Box::new(()),
                     }
@@ -776,6 +777,8 @@ impl InferenceRouter for ChatInference {
             route.context_tokens = preferences
                 .context_tokens
                 .map(|_| self.context.effective(preferences.context_tokens));
+            // Every instance of a managed model counts alike.
+            route.model = Some(model.id.clone());
             Ok(Some(route))
         })
     }

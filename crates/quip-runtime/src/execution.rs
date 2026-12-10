@@ -16,7 +16,7 @@ use crate::{
 };
 use quip_agent::{
     bridge::{RequestOptions, StoredArtifacts},
-    compaction::CompactionPolicy,
+    compaction::{CompactionPolicy, SystemTokenCache},
     executor::{Executor, Journal},
 };
 use quip_models::{
@@ -61,6 +61,9 @@ pub struct ExecutionConfig {
     pub(crate) capacity: crate::capacity::ContextCapacity,
     /// The profile whose capacity receipt can lower the configured limit.
     pub(crate) capacity_target: Option<crate::capacity::CapacityTarget>,
+    /// Large system prompts counted by the backend's tokenizer. One daemon
+    /// shares them between its runs, since clones share the counts.
+    pub(crate) system_tokens: SystemTokenCache,
 }
 
 /// The policy a capacity receipt in `state_dir` gives `policy`, with the
@@ -226,6 +229,7 @@ impl ExecutionConfig {
             agents_from_settings: false,
             capacity: crate::capacity::ContextCapacity::configured(context_tokens),
             capacity_target: None,
+            system_tokens: SystemTokenCache::default(),
         };
         config.refresh_chat_model_limits();
         Ok(config)
@@ -1051,6 +1055,7 @@ impl Supervisor {
             // Daemon retries stay off until retry settings are wired in.
             retry_policy: None,
             retry_clock: None,
+            system_tokens: self.config.system_tokens.clone(),
         };
         let settings = turn.skill_settings;
         let limits = self.config.skill_limits.clone();

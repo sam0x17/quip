@@ -372,9 +372,14 @@ async fn a_configured_reserve_gives_way_to_a_system_prompt_in_the_backend_window
     large_custom_prompt(&mut fixture);
     assert_eq!(run(&fixture).await, TurnOutcome::Completed);
     let requests = server.finish();
-    assert_eq!(requests.len(), 2, "one count and the request");
-    assert!(requests[0].get("add_generation_prompt").is_some());
-    assert!(requests[1].get("tools").is_some(), "the turn's own request");
-    assert_eq!(requests[1]["max_tokens"], 32_768);
+    assert_eq!(
+        requests.len(),
+        3,
+        "a count of the prompt, a count of the request and the request"
+    );
+    assert_eq!(requests[0]["messages"].as_array().unwrap().len(), 1);
+    assert!(requests[1].get("add_generation_prompt").is_some());
+    assert!(requests[2].get("tools").is_some(), "the turn's own request");
+    assert_eq!(requests[2]["max_tokens"], 32_768);
     assert_eq!(checkpoints(&fixture), 0);
 }

@@ -627,6 +627,89 @@ fn a_turn_policy_takes_the_saved_context_settings_and_shows_them() {
     );
 }
 
+/// A counted system prompt replaces the estimate of the prompt and the tool
+/// schemas and keeps the image and other costs.
+#[test]
+fn a_counted_system_prompt_replaces_the_estimate_of_the_prompt_and_tools() {
+    let estimated = FixedContextCosts {
+        system_prompt: 1_036_832,
+        tool_schemas: 12_000,
+        images: 300,
+        other: 7,
+    };
+    assert_eq!(estimated.system(), 1_048_832);
+    let counted = estimated.with_measured_system(262_144);
+    assert_eq!(
+        counted,
+        FixedContextCosts {
+            system_prompt: 262_144,
+            tool_schemas: 0,
+            images: 300,
+            other: 7,
+        }
+    );
+    assert_eq!(counted.system(), 262_144);
+    assert_eq!(counted.total(), 262_451);
+}
+
+/// Compaction needs room below the trigger for the fixed costs and a
+/// summary as large as a retried summary request may write. Without it the
+/// error says how large they are, whether they were counted, and what to
+/// change.
+#[test]
+fn fixed_costs_must_leave_room_for_a_retried_summary_below_the_trigger() {
+    let costs = |system_prompt, system_counted| ContextCosts {
+        fixed: FixedContextCosts {
+            system_prompt,
+            tool_schemas: 10_000,
+            ..FixedContextCosts::default()
+        },
+        message_images: Vec::new(),
+        system_counted,
+    };
+    let policy = CompactionPolicy::mac_qwen();
+    assert_eq!(
+        (policy.trigger_tokens(), policy.summary_retry_output_tokens),
+        (983_040, 8_192)
+    );
+    assert_eq!(policy.check_fixed_fit(&costs(964_848, false)), Ok(()));
+    assert_eq!(
+        policy.check_fixed_fit(&costs(964_849, false)),
+        Err(CompactionError::SystemPromptTooLarge {
+            tokens: 974_849,
+            counted: false,
+            trigger: 983_040,
+        })
+    );
+    assert_eq!(
+        policy
+            .check_fixed_fit(&costs(1_036_832, false))
+            .unwrap_err()
+            .to_string(),
+        "The system prompt and tools take about 1,046,832 tokens (estimated), leaving no room \
+         for a summary below this chat's compaction trigger of 983,040 tokens. Shorten the \
+         custom prompt in /settings, raise the context ceiling in /model, or use a backend \
+         that counts tokens."
+    );
+    // A 32K window compacts above 24,576 tokens and retries summaries with
+    // up to 8,192 output tokens.
+    let small = CompactionPolicy::for_capacity(32_768, 32_768).unwrap();
+    assert_eq!(small.check_fixed_fit(&costs(6_384, true)), Ok(()));
+    assert_eq!(
+        small
+            .check_fixed_fit(&costs(252_144, true))
+            .unwrap_err()
+            .to_string(),
+        "The system prompt and tools take about 262,144 tokens (counted), leaving no room for \
+         a summary below this chat's compaction trigger of 24,576 tokens. Shorten the custom \
+         prompt in /settings or raise the context ceiling in /model."
+    );
+    // Image and other fixed costs count too.
+    let mut with_images = costs(6_384, true);
+    with_images.fixed.images = 1;
+    assert!(small.check_fixed_fit(&with_images).is_err());
+}
+
 #[test]
 fn ceiling_shortfalls_name_the_smallest_ceiling_that_holds_fixed_costs() {
     use quip_agent::compaction::{FixedContextCosts, MINIMUM_CONTEXT_CEILING, smallest_ceiling};
@@ -1519,6 +1602,7 @@ fn image_costs(history: &NativeProjection, system_prompt: u64) -> ContextCosts {
                         .count() as u64
             })
             .collect(),
+        system_counted: false,
     }
 }
 
