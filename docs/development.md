@@ -621,8 +621,10 @@ servers can run commands or modify files, so MCP tools, like extension tools,
 need full [agent permissions](#agent-permissions), and a sub-agent has no
 connection to them. A permission change reaches running chats at their next
 tool call and model request: after a narrowing the next MCP call is refused and
-the next request drops the servers' tools, and full access offers them again.
-A connection that was open at the narrowing closes after 60 idle seconds.
+the next request drops the servers' tools, and full access offers them again
+from the next request, through the same connection while it is open. A
+narrowing does not close a connection: like any other, it closes once it has
+gone unused for 60 seconds.
 Lightpanda has its own browser permission. Project manifest review and in-chat
 MCP controls are planned separately.
 

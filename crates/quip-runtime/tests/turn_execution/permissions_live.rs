@@ -684,6 +684,66 @@ async fn an_mcp_server_and_an_extension_enabled_mid_turn_reach_the_next_request(
     daemon.stop().await;
 }
 
+/// A narrowing in the middle of a turn drops an MCP server's tools from the
+/// next request and leaves its connection open, and full access in the same
+/// turn offers them again from the request after, served by the same server
+/// process.
+#[tokio::test]
+async fn a_narrowing_mid_turn_drops_mcp_tools_and_full_access_offers_them_again() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let store = saved(&fixture, endpoint, AgentPermissions::FULL);
+    configure_external_tools(&fixture, &store);
+    switch_external_tools(&store, true, false);
+    let (daemon, mut client) = start(&fixture, &store).await;
+    let session = fixture.session(&mut client).await;
+    let run = begin(&mut client, &session).await;
+    let (mut call, first) = request(&listener).await;
+    assert!(advertised(&first, NOTE_TOOL), "{first}");
+    let server = fs::read_to_string(fixture.cwd.join("server-pid")).unwrap();
+
+    set_permissions(&store, NO_SHELL);
+    reply(&mut call, &tool("look", "ls", json!({}))).await;
+    let (mut call, second) = request(&listener).await;
+    assert!(!advertised(&second, NOTE_TOOL), "{second}");
+    assert!(advertised(&second, "write"), "{second}");
+    assert!(
+        running(&fixture, "server-pid"),
+        "the narrowing leaves the connection open"
+    );
+
+    set_permissions(&store, AgentPermissions::FULL);
+    reply(&mut call, &tool("look-again", "ls", json!({}))).await;
+    let (mut call, third) = request(&listener).await;
+    assert!(advertised(&third, NOTE_TOOL), "{third}");
+    assert_eq!(
+        fs::read_to_string(fixture.cwd.join("server-pid")).unwrap(),
+        server,
+        "the tools come back from the connection that stayed open"
+    );
+    assert!(running(&fixture, "server-pid"));
+    say(&mut call, "Done.").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    let removed_and_added: Vec<_> =
+        system_patches(&history(&mut client, session.active_branch).await)
+            .into_iter()
+            .filter_map(|patch| {
+                if patch.tools_removed.iter().any(|name| name == NOTE_TOOL) {
+                    Some("removed")
+                } else if patch.tools_added.iter().any(|tool| tool.name == NOTE_TOOL) {
+                    Some("added")
+                } else {
+                    None
+                }
+            })
+            .collect();
+    assert_eq!(removed_and_added, ["added", "removed", "added"]);
+    daemon.stop().await;
+}
+
 /// A server turned on while the request waits for the only inference slot
 /// starts after the request has given the slot up: another chat's request
 /// reaches the model while it starts. Its tool then reaches the request.
