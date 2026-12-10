@@ -193,3 +193,27 @@ fn model_errors_become_oracle_errors_without_payloads() {
         OracleError::Backend("sanitized".into())
     );
 }
+
+/// A spec's debug output gives sizes, never the system prompt or the tool
+/// schemas, which can hold the user's project context.
+#[test]
+fn a_spec_s_debug_output_keeps_its_text_out() {
+    let spec = RecallSpec {
+        system: "Project notes from AGENTS.md: deploy with the staging key".into(),
+        tools: vec![quip_types::ToolDefinition {
+            name: "private_lookup".into(),
+            description: "Search the customer ledger.".into(),
+            parameters: serde_json::json!({"type": "object"}),
+        }],
+        seed: 7,
+        image: Some(ProbeImage::largest(ImageTokenProfile::Qwen4LlamaCpp)),
+    };
+    let debug = format!("{spec:?}");
+    for secret in ["AGENTS", "staging", "private_lookup", "ledger"] {
+        assert!(!debug.contains(secret), "{debug}");
+    }
+    assert!(debug.contains("system_bytes: 57"), "{debug}");
+    assert!(debug.contains("tools: 1"), "{debug}");
+    assert!(debug.contains("seed: 7"), "{debug}");
+    assert!(debug.contains("ProbeImage"), "{debug}");
+}

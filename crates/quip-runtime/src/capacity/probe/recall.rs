@@ -112,8 +112,10 @@ impl Markers {
 }
 
 /// What every prompt of a probe run shares: the production request shape
-/// and the filler's seed.
-#[derive(Clone, Debug)]
+/// and the filler's seed. Its `Debug` output gives the system prompt's
+/// length and the tools' count, never their text, which can hold the
+/// user's project context.
+#[derive(Clone)]
 pub struct RecallSpec {
     /// Quip's system prompt, so the request has production shape.
     pub system: String,
@@ -123,6 +125,18 @@ pub struct RecallSpec {
     pub seed: u64,
     /// The image every prompt carries, or `None` to send text only.
     pub image: Option<ProbeImage>,
+}
+
+impl fmt::Debug for RecallSpec {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RecallSpec")
+            .field("system_bytes", &self.system.len())
+            .field("tools", &self.tools.len())
+            .field("seed", &self.seed)
+            .field("image", &self.image)
+            .finish()
+    }
 }
 
 /// The backend's fixed prompt cost and its filler characters per token for
