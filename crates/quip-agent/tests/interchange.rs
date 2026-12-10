@@ -622,13 +622,14 @@ fn the_default_quip_capacity_matches_the_worked_numbers() {
 
 #[test]
 fn a_large_import_fits_with_one_checkpoint_that_projects_cleanly() {
-    let (prepared, _blobs) = big_import(120);
+    let (prepared, blobs) = big_import(120);
     let mut nodes = place(&prepared);
     let policy = CompactionPolicy::for_capacity(65_536, 8_192).unwrap();
     let capacity = quip_capacity(policy, FixedContextCosts::default(), false);
     let fit = fit_import(
         &prepared,
         &nodes,
+        &blobs,
         &capacity,
         FitPolicy::default(),
         0,
@@ -705,7 +706,7 @@ fn projected_tokens(nodes: &[ConversationNode], counter: TokenCounter, image_tok
 /// Fits `prepared`, appends the checkpoint and checks that the context holds
 /// exactly the reported estimate, within budget unless reported over it.
 fn fit_and_check(
-    prepared: &PreparedForeign,
+    (prepared, blobs): &(PreparedForeign, BlobStore),
     capacity: &TargetCapacity,
     policy: FitPolicy,
     image_tokens: u64,
@@ -714,6 +715,7 @@ fn fit_and_check(
     let fit = fit_import(
         prepared,
         &nodes,
+        blobs,
         capacity,
         policy,
         image_tokens,
@@ -759,7 +761,7 @@ fn default_local_capacity() -> TargetCapacity {
 
 /// `small` short turns, then a turn with `calls` Bash calls of `output`
 /// bytes each.
-fn long_anchor_import(small: usize, calls: usize, output: usize) -> PreparedForeign {
+fn long_anchor_import(small: usize, calls: usize, output: usize) -> (PreparedForeign, BlobStore) {
     let mut lines = Vec::new();
     for turn in 0..small {
         lines.push(user(&format!("Small request {turn}.")));
@@ -781,7 +783,7 @@ fn long_anchor_import(small: usize, calls: usize, output: usize) -> PreparedFore
         "msg_final",
         json!([{"type": "text", "text": "All suites pass now."}]),
     ));
-    import_claude(&chain(lines), &KnownSecrets::default()).0
+    import_claude(&chain(lines), &KnownSecrets::default())
 }
 
 #[test]
@@ -835,7 +837,7 @@ impl Rng {
 /// A synthetic Claude Code transcript with random sizes: short and long
 /// requests, parallel calls, large outputs and a sometimes very long final
 /// turn.
-fn random_import(rng: &mut Rng) -> PreparedForeign {
+fn random_import(rng: &mut Rng) -> (PreparedForeign, BlobStore) {
     let turns = 1 + rng.below(30) as usize;
     let mut lines = Vec::new();
     let mut call = 0;
@@ -877,7 +879,7 @@ fn random_import(rng: &mut Rng) -> PreparedForeign {
             json!([{"type": "text", "text": format!("Finished request {turn}.")}]),
         ));
     }
-    import_claude(&chain(lines), &KnownSecrets::default()).0
+    import_claude(&chain(lines), &KnownSecrets::default())
 }
 
 #[test]
@@ -906,15 +908,125 @@ fn fits_of_random_imports_stay_within_budget_once_projected() {
     }
 }
 
+/// Ten old turns with large outputs, then a request of `request` bytes
+/// ending in `TAIL`, with an image, and one call with `output` bytes of
+/// output.
+fn long_request_import(request: usize, output: usize) -> (PreparedForeign, BlobStore) {
+    use base64::Engine;
+    let png = base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\nrest-of-image");
+    let mut lines = Vec::new();
+    for turn in 0..10 {
+        lines.push(user(&format!("Old request {turn}.")));
+        lines.push(assistant(
+            &format!("msg_o{turn}"),
+            json!([{"type": "tool_use", "id": format!("toolu_o{turn}"), "name": "Read",
+                    "input": {"file_path": format!("src/o{turn}.rs")}}]),
+        ));
+        lines.push(result(&format!("toolu_o{turn}"), &"y".repeat(15_000)));
+    }
+    let text = format!("{}TAIL", "z".repeat(request - 4));
+    lines.push((
+        json!({"role": "user", "content": [
+            {"type": "text", "text": text},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png}}
+        ]}),
+        json!({}),
+    ));
+    lines.push(assistant(
+        "msg_last",
+        json!([{"type": "tool_use", "id": "toolu_last", "name": "Bash", "input": {"command": "ls"}}]),
+    ));
+    lines.push(result("toolu_last", &"w".repeat(output)));
+    import_claude(&chain(lines), &KnownSecrets::default())
+}
+
+fn latest_request(summary: &str) -> &str {
+    summary
+        .split_once("## Latest request (verbatim)\n\n")
+        .expect("the request is copied")
+        .1
+}
+
+#[test]
+fn a_long_request_is_copied_in_full_from_its_blob() {
+    let import = long_request_import(30_004, 20_000);
+    let capacity = default_local_capacity();
+    let policy = FitPolicy {
+        budget_tokens: Some(45_000),
+        ..FitPolicy::default()
+    };
+    let (fit, _) = fit_and_check(&import, &capacity, policy, 0);
+    let Plan::Tiered(plan) = &fit.plan else {
+        panic!("{:?}", fit.plan);
+    };
+    assert!(
+        matches!(
+            plan.anchor_tier,
+            AnchorTier::PromptOnly | AnchorTier::Minimal | AnchorTier::Tight
+        ),
+        "{plan:?}"
+    );
+    let summary = fit.checkpoint.unwrap().summary;
+    let request = latest_request(&summary);
+    assert!(request.contains(&format!("{}TAIL", "z".repeat(29_000))));
+    assert!(!request.contains("elided"));
+    assert!(request.contains("[The request also had an image, not shown here;"));
+}
+
+#[test]
+fn a_request_whose_blob_is_missing_is_marked_as_elided() {
+    let (prepared, _) = long_request_import(30_004, 20_000);
+    let empty = (prepared, BlobStore::in_memory());
+    let capacity = default_local_capacity();
+    let policy = FitPolicy {
+        budget_tokens: Some(45_000),
+        ..FitPolicy::default()
+    };
+    let (fit, _) = fit_and_check(&empty, &capacity, policy, 0);
+    let summary = fit.checkpoint.unwrap().summary;
+    let request = latest_request(&summary);
+    assert!(!request.contains("TAIL"));
+    assert!(
+        request.contains("bytes of the request elided; full text in the imported node]"),
+        "{}",
+        &request[request.len().saturating_sub(300)..]
+    );
+}
+
+#[test]
+fn a_request_too_long_for_the_budget_is_clipped_with_a_marker() {
+    let import = long_request_import(30_004, 10);
+    let capacity = default_local_capacity();
+    let policy = FitPolicy {
+        budget_tokens: Some(20_500),
+        ..FitPolicy::default()
+    };
+    let (fit, _) = fit_and_check(&import, &capacity, policy, 0);
+    let FitOutcome::Tiered {
+        anchor,
+        over_budget,
+        ..
+    } = fit.summary.outcome
+    else {
+        panic!("{:?}", fit.summary);
+    };
+    assert_eq!(anchor, AnchorTier::PromptOnlyClipped);
+    assert!(over_budget);
+    let summary = fit.checkpoint.unwrap().summary;
+    let request = latest_request(&summary);
+    assert!(request.contains("chars of the request elided; full text in the imported node]"));
+}
+
 #[test]
 fn a_small_import_fits_verbatim() {
-    let (prepared, _blobs) = big_import(2);
+    let (prepared, blobs) = big_import(2);
     let nodes = place(&prepared);
     let policy = CompactionPolicy::for_capacity(184_320, 32_768).unwrap();
     let capacity = quip_capacity(policy, FixedContextCosts::default(), false);
     let fit = fit_import(
         &prepared,
         &nodes,
+        &blobs,
         &capacity,
         FitPolicy::default(),
         0,

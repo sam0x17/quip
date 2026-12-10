@@ -25,19 +25,20 @@
 use super::{
     extractive::{IndexEntry, SummaryInput, format_date, summary_block},
     import::{PreparedForeign, prior_label},
-    ir::{Conversation, Item, Turn},
+    ir::{Conversation, Item, Prompt, Turn},
     plan::{Plan, PlanInput, TieredPlan, TurnCosts, plan},
 };
 use crate::{
     compaction::{CompactionPolicy, FixedContextCosts},
     context::{
         compaction_message,
-        counters::{count_message, count_text},
+        counters::{count_bytes, count_message, count_text},
         notices::{IMPORT_END_NOTICE, with_import_notices},
         project_native,
     },
     secrets::KnownSecrets,
 };
+use quip_store::BlobStore;
 use quip_types::*;
 use std::{collections::BTreeMap, fmt::Write, ops::Range};
 
@@ -116,9 +117,13 @@ pub enum FitError {
 /// checkpoint is appended: the checkpoint message plus every kept message.
 /// It is checked against the budget after rendering, and a fit that ends up
 /// over budget says so even when the plan did not expect it.
+///
+/// `blobs` holds the import's stored text: a request longer than the inline
+/// limit is copied from it in full.
 pub fn fit_import(
     prepared: &PreparedForeign,
     nodes: &[ConversationNode],
+    blobs: &BlobStore,
     capacity: &TargetCapacity,
     policy: FitPolicy,
     image_tokens: u64,
@@ -179,15 +184,15 @@ pub fn fit_import(
         let range = turn_messages(turn);
         let full = sum(range.clone());
         in_turns = in_turns.saturating_add(full);
-        let prompt_text = turn
-            .prompt
-            .as_ref()
-            .map_or("", |prompt| prompt.text.as_str());
-        let copy_rest = count_text(counter, &format!("\n\n{LATEST_REQUEST_HEADING}\n\n"));
-        let copy = count_text(
-            counter,
-            &format!("\n\n{LATEST_REQUEST_HEADING}\n\n{prompt_text}"),
-        );
+        // The copied request is costed at its full size, blob bodies
+        // included, with its note about images.
+        let copy_rest = format!("\n\n{LATEST_REQUEST_HEADING}\n\n").len() as u64;
+        let copy = turn.prompt.as_ref().map_or(copy_rest, |prompt| {
+            copy_rest
+                .saturating_add(prompt.bytes)
+                .saturating_add(images_note(prompt.images).len() as u64)
+        });
+        let (copy_rest, copy) = (count_bytes(counter, copy_rest), count_bytes(counter, copy));
         // The latest group-aligned suffix within `limit`, and its cost.
         let suffix = |limit: u64| -> (usize, u64) {
             let mut best = (range.end, 0);
@@ -283,6 +288,9 @@ pub fn fit_import(
                 .is_some_and(|(start, kept)| kept <= start);
             let summary = render_checkpoint(&Render {
                 prepared,
+                nodes,
+                blobs,
+                budget,
                 conversation: &conversation,
                 plan: tiered,
                 prior: prior.as_deref(),
@@ -383,6 +391,9 @@ fn shown_line(
 
 struct Render<'a> {
     prepared: &'a PreparedForeign,
+    nodes: &'a [ConversationNode],
+    blobs: &'a BlobStore,
+    budget: u64,
     conversation: &'a Conversation,
     plan: &'a TieredPlan,
     prior: Option<&'a str>,
@@ -483,14 +494,95 @@ fn render_checkpoint(render: &Render<'_>) -> String {
         && !render.prompt_kept
         && let Some(prompt) = &turns[anchor].prompt
     {
+        // No copy needs more bytes than about three per budget token.
+        let full = request_text(
+            render.nodes,
+            prompt,
+            render.blobs,
+            render.budget.saturating_mul(3),
+        );
         let text = match plan.max_prompt_tokens {
-            Some(tokens) => clip_request(&prompt.text, tokens, render.counter),
-            None => prompt.text.clone(),
+            Some(tokens) => clip_request(&full, tokens, render.counter),
+            None => full,
         };
-        let _ = write!(body, "\n\n{LATEST_REQUEST_HEADING}\n\n{text}");
+        let _ = write!(
+            body,
+            "\n\n{LATEST_REQUEST_HEADING}\n\n{text}{}",
+            images_note(prompt.images)
+        );
     }
     let notices: Vec<&str> = prepared.start_notice().into_iter().collect();
     with_import_notices(&notices, &body)
+}
+
+/// The note after a copied request that had images.
+fn images_note(images: u32) -> String {
+    match images {
+        0 => String::new(),
+        1 => {
+            "\n[The request also had an image, not shown here; it is in the imported node.]".into()
+        }
+        count => format!(
+            "\n[The request also had {count} images, not shown here; they are in the imported \
+             node.]"
+        ),
+    }
+}
+
+/// A request's full text, loading blob-stored parts up to `limit` bytes in
+/// all. A part that cannot be loaded keeps its preview and says how much is
+/// missing.
+fn request_text(
+    nodes: &[ConversationNode],
+    prompt: &Prompt,
+    blobs: &BlobStore,
+    limit: u64,
+) -> String {
+    let content = match nodes.get(prompt.node).map(|node| &node.payload) {
+        Some(NodePayload::Message(message)) if prompt.truncated => &message.content,
+        _ => return prompt.text.clone(),
+    };
+    let mut parts: Vec<String> = Vec::new();
+    let mut room = limit;
+    for block in content {
+        let part = match block {
+            ContentBlock::Text { text } => text.clone(),
+            ContentBlock::Resource { description, .. } => description.clone(),
+            ContentBlock::TextBlob {
+                source, preview, ..
+            } => {
+                let length = usize::try_from(source.byte_length.min(room)).unwrap_or(usize::MAX);
+                match blobs.read_range(source, 0, length) {
+                    Ok(bytes) => {
+                        let valid = match std::str::from_utf8(&bytes) {
+                            Ok(text) => text,
+                            Err(error) => std::str::from_utf8(&bytes[..error.valid_up_to()])
+                                .unwrap_or_default(),
+                        };
+                        let mut text = valid.to_owned();
+                        let missing = source.byte_length - valid.len() as u64;
+                        if missing > 0 {
+                            let _ = write!(
+                                text,
+                                "\n[… {missing} bytes of the request elided; full text in the \
+                                 imported node]"
+                            );
+                        }
+                        text
+                    }
+                    Err(_) => format!(
+                        "{preview}\n[… {} bytes of the request elided; full text in the imported \
+                         node]",
+                        source.byte_length.saturating_sub(preview.len() as u64)
+                    ),
+                }
+            }
+            _ => continue,
+        };
+        room = room.saturating_sub(part.len() as u64);
+        parts.push(part);
+    }
+    parts.join("\n")
 }
 
 /// A turn without tool activity: the request, the final reply and a tally.
@@ -499,11 +591,19 @@ pub fn render_conversation_turn(turn: &Turn, number: usize, secrets: &KnownSecre
     let when = turn.at.map(format_date).unwrap_or_default();
     let _ = writeln!(text, "### Turn {number} {when}");
     if let Some(prompt) = &turn.prompt {
-        let _ = writeln!(
+        let _ = write!(
             text,
             "User: {}",
             clip(&secrets.redact(&prompt.text), CONVERSATION_CHARS)
         );
+        match prompt.images {
+            0 => {}
+            1 => text.push_str(" [1 image not shown]"),
+            count => {
+                let _ = write!(text, " [{count} images not shown]");
+            }
+        }
+        text.push('\n');
     }
     if let Some(reply) = turn.final_text() {
         let _ = writeln!(
@@ -608,4 +708,33 @@ fn files_and_commands(turns: &[Turn]) -> (Vec<String>, Vec<String>) {
         }
     }
     (recent, commands)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conversation_turns_say_how_many_images_they_leave_out() {
+        let turn = Turn {
+            prompt: Some(Prompt {
+                text: "Compare these.".into(),
+                images: 2,
+                bytes: 14,
+                truncated: false,
+                node: 0,
+            }),
+            items: vec![Item::Assistant {
+                text: "They match.".into(),
+            }],
+            ..Turn::default()
+        };
+        let text = render_conversation_turn(&turn, 3, &KnownSecrets::default());
+        assert_eq!(
+            text,
+            "### Turn 3 \nUser: Compare these. [2 images not shown]\nAssistant: They match.\n"
+        );
+        assert_eq!(images_note(0), "");
+        assert!(images_note(1).contains("an image"));
+    }
 }
