@@ -433,15 +433,14 @@ impl Fixture {
 }
 
 /// A manifest that matches the key and the content, beside a journal at
-/// the current schema step.
+/// the current schema step and of the length the builder left.
 fn valid(directory: &Path, key: &str, summary: &Summary) -> Option<Manifest> {
     let manifest: Manifest =
         serde_json::from_slice(&fs::read(directory.join(MANIFEST)).ok()?).ok()?;
+    let mut journal = File::open(directory.join(JOURNAL)).ok()?;
     let mut header = [0; 64];
-    File::open(directory.join(JOURNAL))
-        .ok()?
-        .read_exact(&mut header)
-        .ok()?;
+    journal.read_exact(&mut header).ok()?;
+    let length = journal.metadata().ok()?.len();
     let schema = header_version(&header);
     let complete = ["blobs", "environments", TEMPLATE]
         .iter()
@@ -456,6 +455,7 @@ fn valid(directory: &Path, key: &str, summary: &Summary) -> Option<Manifest> {
         && manifest.journal_user_version == SCHEMA_VERSION
         && header.starts_with(SQLITE_HEADER)
         && schema == SCHEMA_VERSION
+        && length == manifest.journal_bytes
         && complete)
         .then_some(manifest)
 }

@@ -292,6 +292,19 @@ fn a_damaged_fixture_is_rebuilt() {
     assert!(rebuilt.built);
     assert_eq!(header_version(&rebuilt.journal()), SCHEMA_VERSION);
     drop(rebuilt);
+    // A journal cut short after its header, as by an interrupted copy or a
+    // full disk, or one that grew.
+    for length in [4_096, manifest.journal_bytes + 4_096] {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(directory.join("journal.sqlite3"))
+            .unwrap()
+            .set_len(length)
+            .unwrap();
+        let rebuilt = cache.cache.fixture(Profile::Tail, 1).unwrap();
+        assert!(rebuilt.built, "{length} bytes");
+        assert_eq!(rebuilt.manifest.journal_bytes, manifest.journal_bytes);
+    }
     std::fs::write(directory.join("journal.sqlite3"), "not a journal").unwrap();
     assert!(cache.cache.fixture(Profile::Tail, 1).unwrap().built);
     let forced = cache.cache.rebuild(Profile::Tail, 1).unwrap();

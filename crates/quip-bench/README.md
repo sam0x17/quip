@@ -133,7 +133,8 @@ the snapshot's search path. A generator, serialization, timing, sink,
 template, location or schema change therefore builds a new fixture. A change
 to how `StoreSink` writes a history (the commands it issues, their IDs or
 what it adds beside the history) bumps `SINK_VERSION`. A manifest that does
-not match, a journal without a SQLite header or a missing part also rebuilds
+not match, a journal without a SQLite header, at an earlier schema step or of
+another length than the manifest records, or a missing part also rebuilds
 it, and `cache.rebuild(profile, seed)` forces a build.
 
 A builder holds the key's lock exclusively, builds into
