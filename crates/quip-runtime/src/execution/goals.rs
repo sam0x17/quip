@@ -228,8 +228,12 @@ impl Supervisor {
         {
             active.cancellation.cancel();
         }
-        self.refresh_goal_wake().await.map_err(store_error)?;
-        self.notify_agent_scheduler();
+        // A grant made while the goal was paused or cancelled readies its
+        // work now that it can run, and work that still waits arms the
+        // settings watch again.
+        self.check_permission_goals(|| {})
+            .await
+            .map_err(store_error)?;
         Ok(ServerResult::GoalCommand(outcome))
     }
 
@@ -809,6 +813,51 @@ pub(super) fn block_work(
         .map(drop)
     })?;
     Ok(())
+}
+
+/// Registers another ready work item on the goal, as the controller would.
+#[cfg(test)]
+pub(super) fn register_work(store: &mut Store, blobs: &BlobStore, id: GoalId) -> StoreResult<()> {
+    let record = store.get_goal(id)?;
+    let mut goal = read_goal(blobs, &record)?;
+    let registration = WorkRegistration {
+        key: Digest([7; 32]),
+        label: "More work".into(),
+        progress: ProgressSnapshot {
+            criteria_revision: goal.criteria().revision,
+            ..ProgressSnapshot::default()
+        },
+        availability: WorkAvailability::Ready,
+    };
+    let now = crate::now_ms();
+    store.execute_goal_operation(blobs, CommandId::new(), &(id, "register"), now, |tx| {
+        mutate(
+            tx,
+            blobs,
+            &record,
+            &mut goal,
+            Authority::Controller,
+            GoalCommand::Register(registration),
+            now,
+        )
+        .map(drop)
+    })?;
+    Ok(())
+}
+
+/// The availability of the goal's work items, in their order.
+#[cfg(test)]
+pub(super) fn work_availability(
+    store: &Store,
+    blobs: &BlobStore,
+    id: GoalId,
+) -> StoreResult<Vec<WorkAvailability>> {
+    let goal = read_goal(blobs, &store.get_goal(id)?)?;
+    Ok(goal
+        .work()
+        .values()
+        .map(|item| item.availability.clone())
+        .collect())
 }
 
 fn wake_engine_goal(store: &mut Store, blobs: &BlobStore, record: &GoalRecord) -> StoreResult<()> {

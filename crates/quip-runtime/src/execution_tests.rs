@@ -835,6 +835,16 @@ impl PermissionGoal {
             .unwrap();
     }
 
+    /// Gives the goal a second work item, ready to run.
+    async fn add_work(&self) {
+        let (blobs, goal) = (self.fixture.supervisor.blobs.clone(), self.goal);
+        self.fixture
+            .journal
+            .call(move |store| goals::register_work(store, &blobs, goal))
+            .await
+            .unwrap();
+    }
+
     async fn view(&self) -> GoalView {
         let (blobs, session, goal) = (
             self.fixture.supervisor.blobs.clone(),
@@ -850,6 +860,45 @@ impl PermissionGoal {
 
     async fn status(&self) -> GoalStatusKind {
         self.view().await.record.checkpoint.status
+    }
+
+    /// Whether each work item waits for a permission, in their order.
+    async fn waiting(&self) -> Vec<bool> {
+        let (blobs, goal) = (self.fixture.supervisor.blobs.clone(), self.goal);
+        let work = self
+            .fixture
+            .journal
+            .call(move |store| goals::work_availability(store, &blobs, goal))
+            .await
+            .unwrap();
+        work.iter()
+            .map(|availability| {
+                matches!(
+                    availability,
+                    quip_agent::goals::WorkAvailability::Blocked {
+                        reason: quip_agent::goals::BlockReason::Permission { .. }
+                    }
+                )
+            })
+            .collect()
+    }
+
+    /// Applies the user's `command` to the goal as it is now.
+    async fn control(&mut self, command: impl FnOnce(GoalTarget) -> GoalUserCommand) {
+        let record = self.view().await.record;
+        let target = GoalTarget {
+            id: record.id,
+            revision: record.revision,
+        };
+        self.fixture
+            .supervisor
+            .control_goal(GoalRequest {
+                id: CommandId::new(),
+                session_id: self.session,
+                command: command(target),
+            })
+            .await
+            .unwrap();
     }
 
     fn watching(&self) -> bool {
@@ -899,6 +948,72 @@ async fn a_grant_right_after_a_permission_wake_check_read_the_settings_readies_t
     assert_eq!(goal.status().await, GoalStatusKind::Running);
     assert!(!goal.watching());
     assert!(goal.fixture.supervisor.goal_wake_at.is_some());
+}
+
+/// No watch sees a grant made while the goal was cancelled, so reopening
+/// it checks its work against the settings.
+#[tokio::test]
+async fn a_grant_while_a_goal_is_cancelled_readies_its_work_when_it_reopens() {
+    let mut goal = PermissionGoal::new().await;
+    goal.block().await;
+    goal.fixture
+        .supervisor
+        .wake_permission_goals()
+        .await
+        .unwrap();
+    assert!(goal.watching());
+    goal.control(|target| GoalUserCommand::Cancel { target })
+        .await;
+    save_permissions(&goal.config(), AgentPermissions::FULL);
+    goal.tick().await;
+    assert!(!goal.watching(), "a cancelled goal waits for nothing");
+    goal.control(|target| GoalUserCommand::Reopen { target })
+        .await;
+    assert_eq!(goal.status().await, GoalStatusKind::Running);
+    assert_eq!(goal.waiting().await, [false]);
+    assert!(!goal.watching());
+}
+
+/// A paused goal stays paused after a grant. Resuming it checks its work
+/// against the settings even when other work runs, so work that waited for
+/// the grant runs too, and work that still waits arms the watch again.
+#[tokio::test]
+async fn a_grant_while_a_goal_is_paused_readies_its_work_when_it_resumes() {
+    let mut goal = PermissionGoal::new().await;
+    goal.add_work().await;
+    goal.block().await;
+    goal.fixture
+        .supervisor
+        .wake_permission_goals()
+        .await
+        .unwrap();
+    assert!(goal.watching());
+    assert_eq!(goal.status().await, GoalStatusKind::Running);
+
+    goal.control(|target| GoalUserCommand::Pause { target })
+        .await;
+    goal.control(|target| GoalUserCommand::Resume {
+        target,
+        retry_item: None,
+    })
+    .await;
+    assert_eq!(goal.waiting().await, [true, false]);
+    assert!(goal.watching(), "work that still waits arms the watch");
+
+    goal.control(|target| GoalUserCommand::Pause { target })
+        .await;
+    save_permissions(&goal.config(), AgentPermissions::FULL);
+    goal.tick().await;
+    assert_eq!(goal.status().await, GoalStatusKind::Paused);
+    assert!(!goal.watching(), "a paused goal waits for nothing");
+    goal.control(|target| GoalUserCommand::Resume {
+        target,
+        retry_item: None,
+    })
+    .await;
+    assert_eq!(goal.status().await, GoalStatusKind::Running);
+    assert_eq!(goal.waiting().await, [false, false]);
+    assert!(!goal.watching());
 }
 
 /// Removing the settings file brings back the defaults, full access, once
