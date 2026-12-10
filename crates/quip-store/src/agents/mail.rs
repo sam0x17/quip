@@ -301,8 +301,7 @@ pub(super) fn send(
         mail
     };
     let correlation_id = correlation(c, mail)?;
-    let cursor = mailbox(c, mail.to)?;
-    let unread = cursor.accepted.saturating_sub(cursor.consumed);
+    let unread = waking_unread(c, mail.to)?;
     let limit = policy.max_pending_mail.get();
     if unread >= u64::from(limit) {
         return Err(StoreError::Busy(format!(
@@ -351,6 +350,26 @@ pub(super) fn send(
 
 /// Accept `mail` into its recipient's mailbox with its provenance. Returns
 /// the accepted item and the last event the acceptance published.
+/// The unread mail that holds `id`'s next turn: everything it has not read
+/// but quiet notes, such as copies of what the user sent as it, which it
+/// reads at a turn that starts for another reason. Agents' mail and Quip's
+/// waking notices are bounded by this count, so quiet notes never cut a
+/// child off from its parent.
+pub(super) fn waking_unread(c: &Connection, id: SessionId) -> Result<u64> {
+    let consumed = mailbox(c, id)?.consumed;
+    let count: i64 = c.query_row(
+        WAKING_UNREAD,
+        params![id.to_string(), sql_integer(consumed)?],
+        |row| row.get(0),
+    )?;
+    Ok(count.max(0) as u64)
+}
+
+pub(super) const WAKING_UNREAD: &str =
+    "SELECT count(*) FROM mail m LEFT JOIN agent_mail a ON a.id = m.id
+     WHERE m.recipient = ?1 AND m.sequence > ?2
+       AND coalesce(json_extract(a.record, '$.quiet'), 0) = 0";
+
 pub(super) fn insert(
     c: &Connection,
     mail: &AgentMail,

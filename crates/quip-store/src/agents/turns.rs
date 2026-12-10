@@ -832,6 +832,7 @@ mod tests {
             ("ended questions", ENDED_QUESTIONS, true),
             ("awaited questions", mail::AWAITED_QUESTIONS, true),
             ("wake mail", waits::WAKE_MAIL, false),
+            ("waking unread", mail::WAKING_UNREAD, false),
             ("answer mail", waits::ANSWER_MAIL, false),
             ("child wait admission", waits::ADMIT_CHILD_WAIT, true),
             ("latest mail turn", delivery::LATEST_MAIL_TURN, false),

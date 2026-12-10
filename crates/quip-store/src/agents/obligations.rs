@@ -574,8 +574,7 @@ pub(super) fn capture(
             return Ok(None);
         }
     }
-    let cursor = mailbox(c, asker)?;
-    let unread = cursor.accepted.saturating_sub(cursor.consumed);
+    let unread = mail::waking_unread(c, asker)?;
     if unread >= u64::from(policy.max_pending_mail.get()) + u64::from(limits.system_headroom) {
         return Ok(None);
     }

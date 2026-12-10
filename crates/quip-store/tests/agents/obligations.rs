@@ -320,6 +320,42 @@ fn the_side_the_user_acted_as_gets_one_quiet_copy() {
     );
 }
 
+/// Quiet copies of what the user sent as a parent wait for its next turn
+/// that starts for another reason, so they never count toward the unread
+/// limit that refuses its child's mail, while waking mail still does.
+#[test]
+fn quiet_copies_never_refuse_a_childs_mail_to_its_parent() {
+    let mut fixture = Fixture::new();
+    fixture.policy.max_pending_mail = NonZeroU16::new(3).unwrap();
+    let root = fixture.root;
+    let (child, actor) = running_child(&mut fixture, root);
+    for body in ["One.", "Two.", "Three."] {
+        fixture
+            .operation(
+                AgentActor::User,
+                &send(root, child.id, MailKind::Update, None, body),
+            )
+            .unwrap();
+    }
+    let cursor = fixture.store.mailbox_cursor(root).unwrap();
+    assert_eq!(cursor.accepted - cursor.consumed, 3, "three quiet copies");
+    ask(&mut fixture, actor, child.id, root);
+    for body in ["Four.", "Five."] {
+        fixture
+            .operation(actor, &send(child.id, root, MailKind::Update, None, body))
+            .unwrap();
+    }
+    let text = refusal(
+        fixture
+            .operation(actor, &send(child.id, root, MailKind::Update, None, "Six."))
+            .unwrap_err(),
+    );
+    assert!(
+        text.starts_with("Not sent: your parent has 3 unread messages (limit 3)."),
+        "{text}"
+    );
+}
+
 #[test]
 fn wait_timeout_is_due_at_its_deadline() {
     let mut fixture = Fixture::new();

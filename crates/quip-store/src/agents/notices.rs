@@ -13,7 +13,9 @@ const UNDELIVERED_IDS: u32 = 32;
 /// pair and `key`, so a retried transition sends nothing new. Status mail may
 /// exceed the recipient's limit on unread messages by the system headroom;
 /// past that the recipient already has more than it can read, and the notice
-/// is dropped rather than failing the transition it reports.
+/// is dropped rather than failing the transition it reports. A notice that
+/// starts a turn counts only the unread mail that holds the next one; a
+/// quiet notice counts every unread message, so quiet notes stay bounded.
 pub(in crate::agents) fn send_status(
     c: &Connection,
     limits: &MailLimits,
@@ -83,8 +85,15 @@ fn send_with_body(
     {
         return Ok(None);
     }
-    let cursor = mailbox(c, to)?;
-    let unread = cursor.accepted.saturating_sub(cursor.consumed);
+    // A session's notes to itself are read at its next turn for another
+    // reason, such as the resume they report, unless they are that reason.
+    let quiet = quiet || event.quiet() || (from == to && !event.wakes_its_subject());
+    let unread = if quiet {
+        let cursor = mailbox(c, to)?;
+        cursor.accepted.saturating_sub(cursor.consumed)
+    } else {
+        mail::waking_unread(c, to)?
+    };
     if unread >= u64::from(cap) + u64::from(limits.system_headroom) {
         return Ok(None);
     }
@@ -101,9 +110,7 @@ fn send_with_body(
         attachments: Vec::new(),
     };
     let mut context = AgentMailContext::new(id, id, AgentMailOrigin::System);
-    // A session's notes to itself are read at its next turn for another
-    // reason, such as the resume they report, unless they are that reason.
-    context.quiet = quiet || event.quiet() || (from == to && !event.wakes_its_subject());
+    context.quiet = quiet;
     // A report that needs attention ends update-only exchanges on its edge,
     // as any other kind of message does.
     if delivery::ends_chatter(&mail, context.origin, Some(&event)) {
