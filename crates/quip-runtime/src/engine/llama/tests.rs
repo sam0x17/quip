@@ -29,6 +29,10 @@ fn fixture(root: &Path) -> LlamaConfig {
         context_tokens: 4096,
         output_tokens: 256,
         idle_timeout_seconds: 60,
+        placement: WeightPlacement {
+            gpu_bytes: 17_644_137_984,
+            host_bytes: 12_071_609_728,
+        },
         working_directory: directory(&state.join("generation-1")),
     }
 }
@@ -55,7 +59,11 @@ fn staged_preset_is_private_and_does_not_map_download_paths_into_ini() {
     // Quip's idle controller unloads the model. llama.cpp sleep would keep
     // the child process and its CUDA context resident.
     assert!(preset.contains("sleep-idle-seconds = -1\n"));
-    assert!(preset.contains("device = CUDA0\n"));
+    // Every layer on the GPU with fit off, so an oversized load fails instead
+    // of moving tensors to the CPU.
+    assert!(preset.contains("device = CUDA0\nn-gpu-layers = all\nfit = off\n"));
+    assert!(!preset.contains("fit-target"));
+    assert!(!preset.contains("ngl"));
     assert!(preset.contains("lazy-mode = auto\n"));
     assert!(preset.contains("spec-type = none\n"));
     assert_eq!(
@@ -87,6 +95,21 @@ fn staged_preset_is_private_and_does_not_map_download_paths_into_ini() {
             Err(error) => panic!("could not reacquire the staged engine lease: {error}"),
         }
     }
+}
+
+#[test]
+fn the_cpu_fixture_profile_keeps_every_layer_off_the_gpu() {
+    let root = private_temp();
+    let config = fixture(root.path());
+    fs::write(&config.executable, []).unwrap();
+    let (command, _) = config.prepare(None).unwrap();
+    let preset = fs::read_to_string(config.working_directory.join("models.ini")).unwrap();
+    assert!(preset.contains("device = none\nngl = 0\n"));
+    assert!(preset.contains("sleep-idle-seconds = -1\n"));
+    for key in ["n-gpu-layers", "fit = ", "fit-target", "CUDA0"] {
+        assert!(!preset.contains(key), "{key}");
+    }
+    drop(command);
 }
 
 #[test]
@@ -207,6 +230,21 @@ mod linux {
             } else if path == "/v1/models" && initializing {
                 initializing = false;
                 ("503 Service Unavailable", "{}".to_owned())
+            } else if method == "POST" && path == "/models/load" {
+                // Quip loads the model explicitly before dispatch.
+                let body: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+                if body != serde_json::json!({"model": "local-qwen4"}) || state != "unloaded" {
+                    ("400 Bad Request", "{}".into())
+                } else {
+                    let child = std::process::Command::new("/bin/sleep")
+                        .arg("600")
+                        .spawn()
+                        .unwrap();
+                    fs::write("model-pid", child.id().to_string()).unwrap();
+                    fs::write("model-state", "loaded").unwrap();
+                    model = Some(child);
+                    ("200 OK", r#"{"success":true}"#.into())
+                }
             } else if method == "POST" && path == "/v1/chat/completions" {
                 // The router loads an unloaded model in a new child process.
                 if state == "unloaded" {
@@ -269,7 +307,9 @@ mod linux {
         fs::write(&config.executable, wrapper).unwrap();
         fs::set_permissions(&config.executable, Permissions::from_mode(0o700)).unwrap();
 
-        LlamaEngine::launch(config, None, check_gpu).await.unwrap()
+        LlamaEngine::launch(config, None, check_gpu, None)
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
@@ -367,7 +407,17 @@ mod linux {
         engine.stop_prepared(permit).await.unwrap();
         assert!(gate.acquire().is_err());
         assert_eq!(engine.status().await.unwrap(), None);
-        assert!(engine_lease(generation.parent().unwrap()).is_ok());
+        // The real router stops its worker when it stops. The fixture's
+        // worker from the explicit load inherited the lease, so end it here.
+        kill_process(model_pid(&generation), Signal::KILL).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while engine_lease(generation.parent().unwrap()).is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the lease stayed held"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     async fn wait_for_state(engine: &mut LlamaEngine, expected: EngineActivity) {
@@ -493,7 +543,7 @@ mod linux {
 
     #[tokio::test]
     #[ignore = "requires an extracted pinned native llama-server and its system libraries"]
-    async fn pinned_router_boots_without_loading_or_exposing_model_requests() {
+    async fn pinned_router_boots_unloaded_and_reports_a_failed_load_with_its_exit_code() {
         let artifact = PathBuf::from(std::env::var_os("QUIP_TEST_LLAMA_APP").unwrap());
         let root = private_temp();
         let config = fixture(root.path());
@@ -505,7 +555,7 @@ mod linux {
             }
         }
         let generation = config.working_directory.clone();
-        let mut engine = LlamaEngine::launch(config, None, Arc::new(|_| Ok(())))
+        let mut engine = LlamaEngine::launch(config, None, Arc::new(|_| Ok(())), None)
             .await
             .unwrap();
         let address = engine.control.address;
@@ -523,7 +573,19 @@ mod linux {
         ));
         let gate = engine.gate();
         let lease = gate.acquire().unwrap();
-        assert!(gate.check_dispatch().await.is_ok());
+        // The fixture weights are only a GGUF header, so the explicit load
+        // fails and dispatch is refused with the worker's exit code.
+        let error = gate.check_dispatch().await.unwrap_err();
+        assert!(
+            error.starts_with(
+                "model name=local-qwen4 failed to load: its llama.cpp worker exited with code "
+            ),
+            "{error}"
+        );
+        assert!(matches!(
+            engine.control.model_state("local-qwen4").await.unwrap(),
+            ModelState::Failed { .. }
+        ));
         drop(lease);
         engine.stop(false).await.unwrap();
         assert!(engine_lease(generation.parent().unwrap()).is_ok());

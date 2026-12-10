@@ -1,7 +1,7 @@
 //! Bind the provisioned server and the verified GGUF pair to daemon execution.
 use super::{
     linux_provision,
-    llama::{LlamaConfig, LlamaEngine},
+    llama::{LlamaConfig, LlamaEngine, WeightPlacement},
     llama_weights,
     omlx::ManagedInference,
 };
@@ -101,6 +101,10 @@ impl ManagedLlamaPlan {
             context_tokens: self.managed.context_tokens,
             output_tokens: self.managed.output_tokens,
             idle_timeout_seconds: self.managed.idle_timeout_seconds,
+            placement: WeightPlacement {
+                gpu_bytes: files.weights_bytes.gpu_resident,
+                host_bytes: files.weights_bytes.host_resident(),
+            },
             working_directory: work,
         })
         .await

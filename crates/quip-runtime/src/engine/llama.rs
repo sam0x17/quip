@@ -1,9 +1,16 @@
-//! Managed llama.cpp router with one lazily loaded model.
+//! Managed llama.cpp router with one model, loaded explicitly before dispatch
+//! with every layer on the GPU and checked for placement after each load.
 
+#[cfg(test)]
+mod fake_router;
 mod gpu;
 mod idle;
+mod load;
+mod placement;
 #[cfg(test)]
 mod tests;
+
+pub use placement::WeightPlacement;
 
 use fs2::FileExt;
 use quip_agent::executor::InferenceGate;
@@ -51,11 +58,16 @@ pub struct LlamaConfig {
     /// Unload the model this long after Quip's last inference ends. Zero keeps
     /// it loaded while the router runs.
     pub idle_timeout_seconds: u32,
+    /// Where full GPU offload puts the weights, for the post-load placement
+    /// check. The CPU-only fixture profile skips the check.
+    pub placement: WeightPlacement,
     /// An existing, empty, owner-only directory for this generation.
     pub working_directory: PathBuf,
 }
 
 type LlamaGpuCheck = Arc<dyn Fn(u32) -> Result<(), String> + Send + Sync>;
+type ListenerCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+type GpuFree = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
 
 /// Check the Linux CUDA profile before downloads or model setup. This performs
 /// only a bounded nvidia-smi query and never creates a CUDA context.
@@ -96,6 +108,8 @@ pub enum LlamaError {
     Busy,
     #[error("timed out waiting for the managed llama.cpp router to stop")]
     ShutdownTimeout,
+    #[error("llama.cpp refused to load the model (HTTP {0})")]
+    LoadRefused(u16),
 }
 
 pub struct LlamaEngine {
@@ -106,6 +120,8 @@ pub struct LlamaEngine {
     endpoint: EndpointConfig,
     stopping: bool,
     idle: Option<IdleTask>,
+    /// Reads the router's memory reports for the placement check.
+    reports: Option<placement::SseTask>,
 }
 
 /// Aborting the controller also releases requests waiting on its unload.
@@ -125,10 +141,12 @@ pub struct LlamaShutdownPermit {
 struct LlamaGate {
     transition: Arc<RwLock<()>>,
     accepting: AtomicBool,
-    address: SocketAddrV4,
     pid: u32,
+    /// Confirms the listener still belongs to the owned router.
+    owned: ListenerCheck,
     check_gpu: LlamaGpuCheck,
     activity: Arc<idle::Activity>,
+    loader: load::Loader,
 }
 
 impl InferenceGate for LlamaGate {
@@ -138,9 +156,7 @@ impl InferenceGate for LlamaGate {
             .clone()
             .try_read_owned()
             .map_err(|_| "llama.cpp is stopping".to_owned())?;
-        if !self.accepting.load(Ordering::Acquire)
-            || !owns_listener(self.pid, self.address).unwrap_or(false)
-        {
+        if !self.accepting.load(Ordering::Acquire) || !(self.owned)() {
             return Err("the managed llama.cpp listener is unavailable".into());
         }
         Ok(Box::new((guard, self.activity.lease())))
@@ -151,17 +167,46 @@ impl InferenceGate for LlamaGate {
             // Admission is checked against the GPU as it will be after an
             // in-progress idle unload has ended the model process.
             self.activity.settled().await;
-            if !self.accepting.load(Ordering::Acquire)
-                || !owns_listener(self.pid, self.address).unwrap_or(false)
-            {
+            if !self.accepting.load(Ordering::Acquire) || !(self.owned)() {
                 return Err("the managed llama.cpp listener is unavailable".into());
             }
             let pid = self.pid;
             let check_gpu = self.check_gpu.clone();
             tokio::task::spawn_blocking(move || check_gpu(pid))
                 .await
-                .map_err(|_| "could not verify NVIDIA GPU admission".to_owned())?
+                .map_err(|_| "could not verify NVIDIA GPU admission".to_owned())??;
+            // Token counts and generation both follow this check, so no
+            // request reaches a worker whose placement is unchecked.
+            self.loader
+                .ensure_loaded()
+                .await
+                .map_err(|error| error.to_string())
         })
+    }
+}
+
+/// Authenticated control requests for one model, sent only after the
+/// listener is confirmed to belong to the owned router.
+struct Router {
+    control: Arc<Control>,
+    model_id: String,
+    /// Confirms the listener still belongs to the owned router before the
+    /// API key is sent to it.
+    owned: ListenerCheck,
+}
+
+impl Router {
+    fn verify(&self) -> Result<(), LlamaError> {
+        if (self.owned)() {
+            Ok(())
+        } else {
+            Err(LlamaError::ListenerUnverified)
+        }
+    }
+
+    async fn state(&self) -> Result<ModelState, LlamaError> {
+        self.verify()?;
+        self.control.model_state(&self.model_id).await
     }
 }
 
@@ -174,13 +219,22 @@ impl LlamaEngine {
             .await
             .map_err(|_| LlamaError::GpuUnavailable)??;
         let device = gpu.uuid().to_owned();
-        Self::launch(config, Some(&device), Arc::new(move |pid| gpu.admit(pid))).await
+        let gpu = Arc::new(gpu);
+        let admission = gpu.clone();
+        Self::launch(
+            config,
+            Some(&device),
+            Arc::new(move |pid| admission.admit(pid)),
+            Some(Arc::new(move || gpu.free_memory_mib())),
+        )
+        .await
     }
 
     async fn launch(
         config: LlamaConfig,
         device: Option<&str>,
         check_gpu: LlamaGpuCheck,
+        gpu_free: Option<GpuFree>,
     ) -> Result<Self, LlamaError> {
         let (mut command, api_key) = config.prepare(device)?;
         let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
@@ -201,21 +255,43 @@ impl LlamaEngine {
         drop(reservation);
         let child = command.spawn()?;
         let pid = child.id().ok_or(LlamaError::StartupExit)?;
+        let owned: ListenerCheck = Arc::new(move || owns_listener(pid, address).unwrap_or(false));
+        let router = || Router {
+            control: control.clone(),
+            model_id: config.model_id.clone(),
+            owned: owned.clone(),
+        };
+        // Only GPU offload is checked for placement; the CPU profile holds
+        // everything in host memory by design.
+        let reports = device.map(|_| placement::MemoryReports::new());
+        let placement = reports
+            .clone()
+            .map(|reports| placement::PlacementCheck::new(config.placement, reports));
+        let loader = load::Loader::new(
+            router(),
+            pid,
+            config.context_tokens,
+            placement,
+            gpu_free,
+            load::LOAD_TIMING,
+        );
         let mut engine = Self {
             child,
             gate: Arc::new(LlamaGate {
                 transition: Arc::new(RwLock::new(())),
                 accepting: AtomicBool::new(false),
-                address,
                 pid,
+                owned: owned.clone(),
                 check_gpu,
                 activity: idle::Activity::new(),
+                loader,
             }),
-            control,
-            model_id: config.model_id,
+            control: control.clone(),
+            model_id: config.model_id.clone(),
             endpoint,
             stopping: false,
             idle: None,
+            reports: None,
         };
         let ready = timeout(STARTUP_TIMEOUT, engine.wait_for_ready())
             .await
@@ -224,17 +300,13 @@ impl LlamaEngine {
             engine.terminate(true).await?;
             return Err(error);
         }
+        engine.reports = reports.map(|reports| placement::watch_memory_reports(router(), reports));
         engine.gate.accepting.store(true, Ordering::Release);
         if config.idle_timeout_seconds > 0 {
-            let router = idle::Router {
-                control: engine.control.clone(),
-                model_id: engine.model_id.clone(),
-                owned: Arc::new(move || owns_listener(pid, address).unwrap_or(false)),
-            };
             engine.idle = Some(IdleTask(tokio::spawn(idle::run(
                 engine.gate.activity.clone(),
                 engine.gate.transition.clone(),
-                router,
+                router(),
                 Duration::from_secs(u64::from(config.idle_timeout_seconds)),
             ))));
         }
@@ -274,6 +346,7 @@ impl LlamaEngine {
         let result = self.child.wait().await;
         self.gate.accepting.store(false, Ordering::Release);
         self.idle = None;
+        self.reports = None;
         result?;
         Ok(())
     }
@@ -343,6 +416,7 @@ impl LlamaEngine {
     async fn terminate(&mut self, force: bool) -> Result<(), LlamaError> {
         // Stopping the router stops its model child, so idle release ends here.
         self.idle = None;
+        self.reports = None;
         if !self.running()? {
             return Ok(());
         }
@@ -461,8 +535,12 @@ impl LlamaConfig {
 
         symlink(parent, root.join("weights"))?;
         symlink(projector, root.join("projector.gguf"))?;
+        // Every layer goes to the GPU and llama.cpp's fit logic stays off, so
+        // a model and context that do not fit fail to load instead of moving
+        // tensors to the CPU without a report. Placement is still checked
+        // after each load.
         let compute = if device.is_some() {
-            "device = CUDA0\nfit-target = 1024\n"
+            "device = CUDA0\nn-gpu-layers = all\nfit = off\n"
         } else {
             "device = none\nngl = 0\n"
         };
@@ -578,6 +656,26 @@ impl Control {
             address,
             api_key,
         })
+    }
+
+    async fn load(&self, model_id: &str) -> Result<load::LoadRequest, LlamaError> {
+        let response = self
+            .client
+            .post(format!("http://{}/models/load", self.address))
+            .bearer_auth(&self.api_key)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(serde_json::json!({ "model": model_id }).to_string())
+            .send()
+            .await
+            .map_err(|_| LlamaError::Unreachable)?;
+        match response.status() {
+            StatusCode::OK => Ok(load::LoadRequest::Started),
+            // The router refuses a load for a model that is loading or loaded.
+            // The caller reads the model state again.
+            StatusCode::BAD_REQUEST => Ok(load::LoadRequest::AlreadyRunning),
+            StatusCode::SERVICE_UNAVAILABLE => Err(LlamaError::Starting),
+            status => Err(LlamaError::LoadRefused(status.as_u16())),
+        }
     }
 
     async fn unload(&self, model_id: &str) -> Result<(), LlamaError> {

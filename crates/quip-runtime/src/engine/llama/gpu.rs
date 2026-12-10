@@ -54,6 +54,20 @@ impl NvidiaGpu {
         }
         Ok(())
     }
+
+    /// Free memory on the selected GPU in MiB, for failure messages.
+    pub(super) fn free_memory_mib(&self) -> Option<u64> {
+        free_memory_mib(&query("--query-gpu=uuid,memory.free").ok()?, &self.uuid)
+    }
+}
+
+fn free_memory_mib(rows: &str, uuid: &str) -> Option<u64> {
+    rows.lines().find_map(|row| {
+        let (device, free) = row.split_once(',')?;
+        (device.trim() == uuid)
+            .then(|| free.trim().parse().ok())
+            .flatten()
+    })
 }
 
 fn qualified_device(row: &str) -> Option<&str> {
@@ -198,6 +212,14 @@ mod tests {
         ] {
             assert_eq!(qualified_device(&invalid), None, "{invalid}");
         }
+    }
+
+    #[test]
+    fn free_memory_is_read_for_the_selected_device_only() {
+        let rows = "GPU-other, 20000\nGPU-selected, 1162\n";
+        assert_eq!(free_memory_mib(rows, "GPU-selected"), Some(1162));
+        assert_eq!(free_memory_mib(rows, "GPU-missing"), None);
+        assert_eq!(free_memory_mib("GPU-selected, [N/A]", "GPU-selected"), None);
     }
 
     #[test]

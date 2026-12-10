@@ -1,0 +1,402 @@
+use super::*;
+use crate::engine::llama::fake_router::{FakeRouter, MODEL, full_offload_memory, memory};
+use serde_json::json;
+
+const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+/// The pinned Q3_K_M weights: 17,644,137,984 GPU-resident bytes of a
+/// 29,715,747,712-byte file.
+const EXPECTED: WeightPlacement = WeightPlacement {
+    gpu_bytes: 17_644_137_984,
+    host_bytes: 29_715_747_712 - 17_644_137_984,
+};
+
+fn gib(value: f64) -> u64 {
+    (value * GIB) as u64
+}
+
+fn report(gpu_model: u64, host_model: u64) -> Option<MemoryReport> {
+    Some(MemoryReport {
+        gpu_model,
+        host_model,
+    })
+}
+
+/// The 184,320-token load recorded on the RTX 4090 with full offload.
+fn measured_full() -> Option<MemoryReport> {
+    report(17_157_376_512, 12_060_602_368)
+}
+
+#[test]
+fn a_load_is_full_only_when_the_signals_say_so() {
+    // CUDA0 holds 16.8 GiB of weights and the worker keeps 0.55 GiB of the
+    // file resident, as measured with full offload.
+    assert_eq!(
+        classify(EXPECTED, measured_full(), Some(gib(0.55))),
+        Verdict::Full
+    );
+    // An older router without the memory report: signal 2 alone decides.
+    assert_eq!(classify(EXPECTED, None, Some(gib(0.55))), Verdict::Full);
+
+    // A spilled load kept 15.7 GiB of model file pages.
+    assert!(matches!(
+        classify(EXPECTED, measured_full(), Some(gib(15.7))),
+        Verdict::Spilled(Evidence::FileResident { .. })
+    ));
+    // A missing report never turns a spill into a full load.
+    assert!(matches!(
+        classify(EXPECTED, None, Some(gib(15.7))),
+        Verdict::Spilled(Evidence::FileResident { .. })
+    ));
+    // Expert tensors moved from CUDA0 to Host.
+    let minimum = EXPECTED.gpu_bytes * 97 / 100;
+    assert!(matches!(
+        classify(
+            EXPECTED,
+            report(minimum - 1, 12_060_602_368),
+            Some(gib(0.55))
+        ),
+        Verdict::Spilled(Evidence::GpuShort { .. })
+    ));
+    assert_eq!(
+        classify(
+            EXPECTED,
+            report(minimum + 1, 12_060_602_368),
+            Some(gib(0.55))
+        ),
+        Verdict::Full
+    );
+    assert!(matches!(
+        classify(EXPECTED, report(gib(15.5), gib(12.0)), None),
+        Verdict::Spilled(Evidence::GpuShort { .. })
+    ));
+    assert!(matches!(
+        classify(EXPECTED, report(17_157_376_512, gib(13.0)), Some(gib(0.55))),
+        Verdict::Spilled(Evidence::HostOver { .. })
+    ));
+    // A report without a CUDA0 row placed nothing on the GPU.
+    assert!(matches!(
+        classify(EXPECTED, report(0, 0), Some(gib(0.55))),
+        Verdict::Spilled(Evidence::GpuShort { .. })
+    ));
+
+    assert_eq!(
+        classify(EXPECTED, measured_full(), None),
+        Verdict::Unknown(Evidence::WorkerUnreadable)
+    );
+    assert_eq!(
+        classify(EXPECTED, None, None),
+        Verdict::Unknown(Evidence::NoSignals)
+    );
+}
+
+#[test]
+fn evidence_names_the_measured_and_limit_sizes() {
+    let Verdict::Spilled(evidence) = classify(EXPECTED, measured_full(), Some(gib(15.7))) else {
+        panic!("a 15.7 GiB file-backed RSS is a spill");
+    };
+    assert_eq!(
+        evidence.to_string(),
+        "the worker holds 16,076 MiB of the model file in memory; full offload stays under 4,206 MiB"
+    );
+    let Verdict::Spilled(evidence) = classify(EXPECTED, report(gib(15.5), gib(12.0)), None) else {
+        panic!("15.5 GiB on CUDA0 is a spill");
+    };
+    assert_eq!(
+        evidence.to_string(),
+        "the router reports 15,872 MiB of weights on the GPU; full offload puts at least 16,321 MiB there"
+    );
+}
+
+fn status_change(model: &str, data: serde_json::Value) -> Vec<u8> {
+    json!({"model": model, "event": "status_change", "data": data})
+        .to_string()
+        .into_bytes()
+}
+
+fn loaded(event: Option<Option<Status>>) -> Option<Option<MemoryReport>> {
+    match event? {
+        Some(Status::Loaded(report)) => Some(report),
+        _ => None,
+    }
+}
+
+#[test]
+fn only_status_changes_of_the_model_are_read() {
+    let full = status_change(
+        MODEL,
+        json!({
+            "status": "loaded",
+            "info": {"model": "weights/model.gguf", "notes": "free text"},
+            "memory": full_offload_memory(),
+        }),
+    );
+    assert_eq!(
+        loaded(status_event(&full, MODEL)),
+        Some(report(17_157_376_512, 12_060_602_368))
+    );
+    // Other models and other kinds of event are ignored.
+    let other = status_change(
+        "other-model",
+        json!({"status": "loaded", "memory": full_offload_memory()}),
+    );
+    assert!(status_event(&other, MODEL).is_none());
+    let model_status =
+        json!({"model": MODEL, "event": "model_status", "data": {"status": "loaded"}});
+    assert!(status_event(model_status.to_string().as_bytes(), MODEL).is_none());
+    assert!(status_event(b"not json", MODEL).is_none());
+    // A load without a memory report.
+    let bare = status_change(MODEL, json!({"status": "loaded"}));
+    assert_eq!(loaded(status_event(&bare, MODEL)), Some(None));
+    // Loading and unloaded end the previous report.
+    for status in [
+        json!({"status": "loading", "progress": {"stage": "model"}}),
+        json!({"status": "unloaded", "exit_code": 1}),
+    ] {
+        assert!(matches!(
+            status_event(&status_change(MODEL, status), MODEL),
+            Some(Some(Status::Other))
+        ));
+    }
+    // A status change of the model that cannot be read is not ignored.
+    let unreadable = status_change(MODEL, json!({"progress": 3}));
+    assert!(matches!(status_event(&unreadable, MODEL), Some(None)));
+}
+
+#[test]
+fn memory_reports_keep_only_the_cuda0_and_host_model_bytes() {
+    let parse = |memory: serde_json::Value| memory_report(memory);
+    assert_eq!(
+        parse(memory(17_157_376_512, 12_060_602_368)),
+        report(17_157_376_512, 12_060_602_368)
+    );
+    // Extra devices and fields are skipped.
+    let extra = json!({"n_ctx": 4096, "devices": [
+        {"kind": "device", "name": "CUDA1", "model": 5},
+        {"kind": "device", "name": "CUDA0", "model": 7, "context": 1, "label": "text"},
+        {"kind": "host", "name": "Host", "model": 3},
+    ]});
+    assert_eq!(parse(extra), report(7, 3));
+    assert_eq!(
+        parse(json!({"devices": [{"kind": "host", "name": "Host", "model": 3}]})),
+        report(0, 3)
+    );
+    for malformed in [
+        json!({"devices": [
+            {"kind": "device", "name": "CUDA0", "model": 7},
+            {"kind": "device", "name": "CUDA0", "model": 8},
+        ]}),
+        json!({"devices": [{"kind": "device", "name": "CUDA0", "model": "7"}]}),
+        json!({"devices": [{"kind": "device", "name": "CUDA0", "model": -1}]}),
+        json!({"n_ctx": 4096}),
+        json!([]),
+    ] {
+        assert_eq!(parse(malformed.clone()), None, "{malformed}");
+    }
+}
+
+fn frames(parser: &mut EventParser, bytes: &[u8]) -> Vec<Option<Vec<u8>>> {
+    let mut frames = Vec::new();
+    parser.feed(bytes, &mut frames);
+    frames
+        .into_iter()
+        .map(|frame| match frame {
+            Frame::Data(data) => Some(data),
+            Frame::Dropped => None,
+        })
+        .collect()
+}
+
+#[test]
+fn the_event_parser_splits_data_payloads_across_chunks() {
+    let mut parser = EventParser::default();
+    assert!(frames(&mut parser, b"data: {\"a\"").is_empty());
+    assert_eq!(
+        frames(
+            &mut parser,
+            b":1}\r\n\r\n: comment\nevent: x\nid: 1\ndata: one\ndata:two\n\n\n"
+        ),
+        [Some(b"{\"a\":1}".to_vec()), Some(b"one\ntwo".to_vec())]
+    );
+    // An oversized event is dropped as a whole and the next one is read.
+    let mut huge = b"data: ".to_vec();
+    huge.extend(std::iter::repeat_n(b'x', MAX_EVENT_BYTES + 1));
+    assert!(frames(&mut parser, &huge).is_empty());
+    assert_eq!(
+        frames(&mut parser, b"\ndata: more\n\ndata: next\n\n"),
+        [None, Some(b"next".to_vec())]
+    );
+}
+
+#[test]
+fn reports_follow_the_latest_status_change() {
+    let reports = MemoryReports::new();
+    reports.connected();
+    let mark = reports.mark();
+    reports.status(Some(Status::Loaded(measured_full())));
+    let state = reports.snapshot();
+    assert_eq!(
+        (state.connection, state.loads, state.report),
+        (1, 1, measured_full())
+    );
+    assert!(state.loads > mark.loads);
+    reports.status(Some(Status::Other));
+    assert_eq!(reports.snapshot().report, None);
+    reports.status(Some(Status::Loaded(measured_full())));
+    reports.status(None);
+    assert_eq!(reports.snapshot().report, None);
+    reports.disconnected();
+    let state = reports.snapshot();
+    assert_eq!(
+        (state.connection, state.connected, state.loads),
+        (1, false, 0)
+    );
+}
+
+#[tokio::test]
+async fn a_report_from_before_a_reconnect_is_never_matched() {
+    let reports = MemoryReports::new();
+    reports.connected();
+    let mark = reports.mark();
+    reports.disconnected();
+    reports.connected();
+    reports.status(Some(Status::Loaded(measured_full())));
+    assert_eq!(
+        reports.report_after(mark, Duration::from_millis(50)).await,
+        None
+    );
+    // The latest report is still there for a model found loaded.
+    assert_eq!(
+        reports.current(Duration::from_millis(50)).await,
+        measured_full()
+    );
+    let mark = reports.mark();
+    assert_eq!(
+        reports.report_after(mark, Duration::from_millis(50)).await,
+        None
+    );
+}
+
+async fn wait_until(mut condition: impl FnMut() -> bool) {
+    timeout(Duration::from_secs(10), async {
+        while !condition() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("condition never held");
+}
+
+#[tokio::test]
+async fn the_stream_reader_survives_reconnects() {
+    let fake = FakeRouter::start().await;
+    let reports = MemoryReports::new();
+    let _task = watch_memory_reports(fake.router(true), reports.clone());
+    wait_until(|| reports.snapshot().connected).await;
+
+    fake.event("model_status", json!({"status": "loaded"}));
+    fake.event(
+        "status_change",
+        json!({"status": "loaded", "info": {"notes": "text"}, "memory": full_offload_memory()}),
+    );
+    wait_until(|| reports.snapshot().loads == 1).await;
+    assert_eq!(reports.snapshot().report, measured_full());
+
+    fake.drop_streams();
+    wait_until(|| fake.sse_connections() == 2 && reports.snapshot().connected).await;
+    let state = reports.snapshot();
+    assert_eq!((state.connection, state.loads, state.report), (2, 0, None));
+
+    // Events of other models and raw payloads that are not events are skipped.
+    fake.raw_event(
+        json!({"model": "other", "event": "status_change", "data": {"status": "loaded", "memory": memory(1, 1)}})
+            .to_string(),
+    );
+    fake.raw_event("not json".into());
+    fake.event(
+        "status_change",
+        json!({"status": "loaded", "memory": memory(9, 4)}),
+    );
+    wait_until(|| reports.snapshot().loads == 1).await;
+    assert_eq!(reports.snapshot().report, report(9, 4));
+}
+
+#[tokio::test]
+async fn the_key_is_sent_only_to_the_owned_listener() {
+    let fake = FakeRouter::start().await;
+    let reports = MemoryReports::new();
+    let _task = watch_memory_reports(fake.router(false), reports.clone());
+    sleep(Duration::from_millis(600)).await;
+    assert_eq!(fake.sse_connections(), 0);
+    assert!(!reports.snapshot().connected);
+}
+
+#[test]
+fn stat_fields_follow_the_last_parenthesis() {
+    let stat = "4242 (llama (server) x) S 77 4242 4242 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 98765 1000 100\n";
+    assert_eq!(parent_and_start(stat), Some((77, 98_765)));
+    assert_eq!(parent_and_start("4242 (llama-server) S 77"), None);
+    assert_eq!(parent_and_start("no parenthesis"), None);
+}
+
+fn process(root: &Path, pid: u32, parent: u32, start: u64, status: &str) {
+    let directory = root.join(pid.to_string());
+    fs::create_dir_all(&directory).unwrap();
+    fs::write(
+        directory.join("stat"),
+        format!(
+            "{pid} (llama-server) S {parent} 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 {start} 1 1\n"
+        ),
+    )
+    .unwrap();
+    fs::write(directory.join("status"), status).unwrap();
+}
+
+#[tokio::test]
+async fn the_worker_is_the_routers_only_child_with_its_start_time() {
+    let root = tempfile::tempdir().unwrap();
+    let check = PlacementCheck::new(EXPECTED, MemoryReports::new())
+        .with_proc_root(root.path().to_owned(), Duration::ZERO);
+    assert_eq!(check.worker(10).await, None);
+    process(
+        root.path(),
+        11,
+        10,
+        500,
+        "Name:\tllama-server\nRssFile:\t  580000 kB\n",
+    );
+    process(root.path(), 12, 1, 600, "Name:\tother\n");
+    fs::create_dir(root.path().join("self")).unwrap();
+    let worker = check.worker(10).await.unwrap();
+    assert_eq!(
+        worker,
+        Worker {
+            pid: 11,
+            start: 500
+        }
+    );
+    assert_eq!(check.rss_file(worker).await, Some(580_000 * 1024));
+
+    // A reused PID is a different process.
+    process(
+        root.path(),
+        11,
+        10,
+        501,
+        "Name:\tllama-server\nRssFile:\t  1 kB\n",
+    );
+    assert_eq!(check.rss_file(worker).await, None);
+    // Two children leave the worker unknown.
+    process(root.path(), 13, 10, 700, "Name:\tllama-server\n");
+    assert_eq!(check.worker(10).await, None);
+
+    for status in [
+        "RssFile:\t580000\n",
+        "RssFile:\t580000 MB\n",
+        "RssFile:\tmany kB\n",
+        "VmRSS:\t1 kB\n",
+    ] {
+        fs::write(root.path().join("11/status"), status).unwrap();
+        assert_eq!(rss_file_bytes(root.path(), 11), None, "{status}");
+    }
+}

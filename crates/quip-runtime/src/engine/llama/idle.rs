@@ -11,7 +11,7 @@
 #[cfg(test)]
 mod tests;
 
-use super::{Control, LlamaError, ModelState};
+use super::{LlamaError, ModelState, Router};
 use std::{sync::Arc, time::Duration};
 use tokio::{
     sync::{OwnedRwLockReadGuard, RwLock, watch},
@@ -21,8 +21,6 @@ use tokio::{
 /// The router waits 10 seconds for a requested unload before killing the child.
 const UNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 const UNLOAD_POLL: Duration = Duration::from_millis(100);
-
-pub(super) type ListenerCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
 #[derive(Clone, Copy)]
 struct ActivityState {
@@ -119,28 +117,7 @@ pub(super) enum Release {
     Busy,
 }
 
-pub(super) struct Router {
-    pub control: Arc<Control>,
-    pub model_id: String,
-    /// Confirms the listener still belongs to the owned router before the
-    /// API key is sent to it.
-    pub owned: ListenerCheck,
-}
-
 impl Router {
-    fn verify(&self) -> Result<(), LlamaError> {
-        if (self.owned)() {
-            Ok(())
-        } else {
-            Err(LlamaError::ListenerUnverified)
-        }
-    }
-
-    async fn state(&self) -> Result<ModelState, LlamaError> {
-        self.verify()?;
-        self.control.model_state(&self.model_id).await
-    }
-
     /// Unload the model when the router confirms it has no work, then wait
     /// until the router reports that the child process has exited.
     pub async fn release(&self) -> Result<Release, LlamaError> {

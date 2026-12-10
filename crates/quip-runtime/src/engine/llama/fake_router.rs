@@ -1,0 +1,466 @@
+//! An in-process fake of the pinned llama.cpp router's control API for unit
+//! tests. A real `sleep` process stands in for the model's worker, so tests
+//! observe that an unload ends a process rather than only changing a status
+//! string. Model states, `/models/load` failures, the `/models/sse` stream
+//! and the worker's `/proc` entries follow the b13085 router as recorded on
+//! the RTX 4090 qualification host.
+
+use super::{Control, Router};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+    process::{Child, Command},
+    sync::{broadcast, watch},
+    time::{sleep, timeout},
+};
+
+pub(super) const KEY: &str = "fixture-api-key";
+pub(super) const MODEL: &str = "local-qwen4";
+/// The router process ID that fake worker `/proc` entries name as parent.
+pub(super) const ROUTER_PID: u32 = 424_242;
+
+/// What `POST /models/load` does.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) enum LoadScript {
+    /// The worker reports ready after the delay.
+    #[default]
+    Succeed,
+    /// The worker exits with this code after the delay, as when a CUDA
+    /// allocation fails with full offload.
+    Fail(i32),
+    /// The model stays loading.
+    Stuck,
+    /// The router answers with this HTTP status line.
+    Refuse(&'static str),
+}
+
+/// A `/proc` tree holding only the fake worker's `stat` and `status` files.
+pub(super) struct FakeProc {
+    pub root: PathBuf,
+    /// `RssFile` of the next worker, in KiB.
+    pub rss_file_kib: u64,
+}
+
+pub(super) struct RouterState {
+    pub status: &'static str,
+    pub failed_exit: Option<i32>,
+    pub processing: u64,
+    pub deferred: u64,
+    pub unload_requests: usize,
+    pub unload_delay: Duration,
+    pub load_requests: usize,
+    pub load: LoadScript,
+    pub load_delay: Duration,
+    /// The `memory` object of the next `status_change` event for a load.
+    pub memory: Option<Value>,
+    /// Close `GET /v1/models` connections without a response.
+    pub drop_status: bool,
+    pub model: Option<Child>,
+    /// Process IDs of every worker a load started.
+    pub workers: Vec<u32>,
+    pub proc: Option<FakeProc>,
+    pub sse_connections: usize,
+}
+
+impl Default for RouterState {
+    fn default() -> Self {
+        Self {
+            status: "unloaded",
+            failed_exit: None,
+            processing: 0,
+            deferred: 0,
+            unload_requests: 0,
+            unload_delay: Duration::ZERO,
+            load_requests: 0,
+            load: LoadScript::Succeed,
+            load_delay: Duration::from_millis(50),
+            memory: None,
+            drop_status: false,
+            model: None,
+            workers: Vec::new(),
+            proc: None,
+            sse_connections: 0,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct FakeRouter {
+    pub address: SocketAddrV4,
+    state: Arc<Mutex<RouterState>>,
+    events: broadcast::Sender<String>,
+    /// Incremented to close every open `/models/sse` stream.
+    disconnect: watch::Sender<u64>,
+}
+
+/// The `memory` object the pinned router sent for a full 184,320-token load
+/// of either Q3_K_M variant on the RTX 4090.
+pub(super) fn full_offload_memory() -> Value {
+    memory(17_157_376_512, 12_060_602_368)
+}
+
+pub(super) fn memory(gpu_model: u64, host_model: u64) -> Value {
+    json!({
+        "n_ctx": 184_320,
+        "devices": [
+            {
+                "kind": "device", "name": "CUDA0", "model": gpu_model,
+                "context": 4_784_750_592_u64, "compute": 417_836_672,
+                "total": 25_252_724_736_u64, "free": 1_237_057_536,
+            },
+            {"kind": "host", "name": "Host", "model": host_model, "context": 0, "compute": 71_056_704},
+        ],
+    })
+}
+
+impl FakeRouter {
+    pub async fn start() -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let SocketAddr::V4(address) = listener.local_addr().unwrap() else {
+            unreachable!("bound an IPv4 listener")
+        };
+        let router = Self {
+            address,
+            state: Arc::default(),
+            events: broadcast::channel(64).0,
+            disconnect: watch::channel(0).0,
+        };
+        let serving = router.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(serving.clone().serve(stream));
+            }
+        });
+        router
+    }
+
+    pub fn control(&self) -> Arc<Control> {
+        Arc::new(Control::new(self.address, KEY.into()).unwrap())
+    }
+
+    pub fn router(&self, owned: bool) -> Router {
+        Router {
+            control: self.control(),
+            model_id: MODEL.into(),
+            owned: Arc::new(move || owned),
+        }
+    }
+
+    pub fn with<T>(&self, change: impl FnOnce(&mut RouterState) -> T) -> T {
+        change(&mut self.state.lock().unwrap())
+    }
+
+    pub fn status(&self) -> &'static str {
+        self.with(|state| state.status)
+    }
+
+    pub fn unload_requests(&self) -> usize {
+        self.with(|state| state.unload_requests)
+    }
+
+    pub fn load_requests(&self) -> usize {
+        self.with(|state| state.load_requests)
+    }
+
+    pub fn sse_connections(&self) -> usize {
+        self.with(|state| state.sse_connections)
+    }
+
+    pub fn model_pid(&self) -> Option<u32> {
+        self.with(|state| state.model.as_ref().and_then(Child::id))
+    }
+
+    /// Send a `/models/sse` event to every open stream.
+    pub fn event(&self, event: &str, data: Value) {
+        let _ = self
+            .events
+            .send(json!({"model": MODEL, "event": event, "data": data}).to_string());
+    }
+
+    /// Send a raw `data:` payload to every open stream.
+    pub fn raw_event(&self, payload: String) {
+        let _ = self.events.send(payload);
+    }
+
+    /// Close every open `/models/sse` stream, as a router restart would.
+    pub fn drop_streams(&self) {
+        self.disconnect.send_modify(|generation| *generation += 1);
+    }
+
+    /// Send an inference request directly, as the provider would after dispatch.
+    pub async fn request(&self) {
+        let response = reqwest::Client::new()
+            .post(format!("http://{}/v1/chat/completions", self.address))
+            .bearer_auth(KEY)
+            .body(json!({"model": MODEL}).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+    }
+
+    pub async fn wait_for(&self, status: &str) {
+        timeout(Duration::from_secs(10), async {
+            while self.status() != status {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("router never reported {status}"));
+    }
+
+    async fn serve(self, stream: TcpStream) {
+        let mut stream = BufReader::new(stream);
+        let mut line = String::new();
+        if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
+            return;
+        }
+        let mut request = line.split_whitespace();
+        let method = request.next().unwrap_or_default().to_owned();
+        let path = request.next().unwrap_or_default().to_owned();
+        let (mut length, mut authorized) = (0, false);
+        loop {
+            line.clear();
+            if stream.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                let value = value.trim();
+                if name.eq_ignore_ascii_case("content-length") {
+                    length = value.parse().unwrap();
+                } else if name.eq_ignore_ascii_case("authorization") {
+                    authorized = value == format!("Bearer {KEY}");
+                }
+            }
+        }
+        let mut body = vec![0; length];
+        stream.read_exact(&mut body).await.unwrap();
+        if !authorized {
+            return reply(stream, "401 Unauthorized", "{}").await;
+        }
+        if method == "GET" && path == "/models/sse" {
+            return self.stream(stream).await;
+        }
+        if method == "GET" && path == "/v1/models" && self.with(|state| state.drop_status) {
+            // Drop the connection without an answer.
+            return;
+        }
+        let (status, response) = self.respond(&method, &path, &body);
+        reply(stream, status, &response).await;
+    }
+
+    async fn stream(self, mut stream: BufReader<TcpStream>) {
+        let mut events = self.events.subscribe();
+        let mut disconnect = self.disconnect.subscribe();
+        disconnect.borrow_and_update();
+        self.with(|state| state.sse_connections += 1);
+        let head =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+        if stream.get_mut().write_all(head.as_bytes()).await.is_err() {
+            return;
+        }
+        loop {
+            tokio::select! {
+                event = events.recv() => {
+                    let Ok(event) = event else { return };
+                    let frame = format!("data: {event}\n\n");
+                    if stream.get_mut().write_all(frame.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+                _ = disconnect.changed() => {
+                    let _ = stream.get_mut().shutdown().await;
+                    return;
+                }
+            }
+        }
+    }
+
+    fn respond(&self, method: &str, path: &str, body: &[u8]) -> (&'static str, String) {
+        let mut state = self.state.lock().unwrap();
+        match (method, path) {
+            ("GET", "/v1/models") => {
+                let mut status = json!({"value": state.status, "args": ["--ctx-size", "184320"]});
+                if let Some(code) = state.failed_exit {
+                    status["exit_code"] = json!(code);
+                    status["failed"] = json!(true);
+                }
+                (
+                    "200 OK",
+                    json!({"data": [{"id": MODEL, "status": status}], "object": "list"})
+                        .to_string(),
+                )
+            }
+            ("GET", "/metrics?model=local-qwen4&autoload=false") => (
+                "200 OK",
+                format!(
+                    "llamacpp:requests_processing {}\nllamacpp:requests_deferred {}\n",
+                    state.processing, state.deferred
+                ),
+            ),
+            ("POST", "/models/load") => {
+                assert_eq!(
+                    serde_json::from_slice::<Value>(body).unwrap(),
+                    json!({"model": MODEL})
+                );
+                if let LoadScript::Refuse(status) = state.load {
+                    return (status, r#"{"error":{"message":"refused"}}"#.into());
+                }
+                if matches!(state.status, "loading" | "loaded" | "sleeping") {
+                    return (
+                        "400 Bad Request",
+                        r#"{"error":{"message":"model is already running"}}"#.into(),
+                    );
+                }
+                state.load_requests += 1;
+                self.begin_load(&mut state);
+                ("200 OK", r#"{"success":true}"#.into())
+            }
+            ("POST", "/models/unload") => {
+                assert_eq!(
+                    serde_json::from_slice::<Value>(body).unwrap(),
+                    json!({"model": MODEL})
+                );
+                if !matches!(state.status, "loaded" | "sleeping" | "loading") {
+                    return ("400 Bad Request", r#"{"error":"not running"}"#.into());
+                }
+                state.unload_requests += 1;
+                // Like llama.cpp, keep reporting the model until its child exits.
+                let model = state.model.take();
+                let delay = state.unload_delay;
+                let router = self.clone();
+                tokio::spawn(async move {
+                    sleep(delay).await;
+                    if let Some(mut model) = model {
+                        if let Some(pid) = model.id() {
+                            router.with(|state| remove_worker(state, pid));
+                        }
+                        model.kill().await.unwrap();
+                    }
+                    router.with(|state| state.status = "unloaded");
+                    router.event(
+                        "status_change",
+                        json!({"status": "unloaded", "exit_code": 0}),
+                    );
+                });
+                ("200 OK", r#"{"success":true}"#.into())
+            }
+            ("POST", "/v1/chat/completions") => {
+                // The router loads an unloaded model for the request.
+                if state.status == "unloaded" {
+                    state.model = Some(spawn_model());
+                    state.status = "loaded";
+                    state.failed_exit = None;
+                }
+                ("200 OK", "{}".into())
+            }
+            _ => ("404 Not Found", "{}".into()),
+        }
+    }
+
+    fn begin_load(&self, state: &mut RouterState) {
+        state.status = "loading";
+        state.failed_exit = None;
+        self.event("model_status", json!({"status": "loading"}));
+        self.event(
+            "status_change",
+            json!({"status": "loading", "progress": {"stage": "model"}}),
+        );
+        let (script, delay, memory) = (state.load, state.load_delay, state.memory.clone());
+        let router = self.clone();
+        tokio::spawn(async move {
+            sleep(delay).await;
+            match script {
+                LoadScript::Succeed => {
+                    let model = spawn_model();
+                    let pid = model.id().unwrap();
+                    router.with(|state| {
+                        write_worker(state, pid);
+                        state.workers.push(pid);
+                        state.model = Some(model);
+                        state.status = "loaded";
+                    });
+                    let mut data = json!({
+                        "status": "loaded",
+                        "info": {"model": "weights/model.gguf", "notes": "free text the reader drops"},
+                    });
+                    if let Some(memory) = memory {
+                        data["memory"] = memory;
+                    }
+                    router.event("status_change", data);
+                }
+                LoadScript::Fail(code) => {
+                    router.with(|state| {
+                        state.status = "unloaded";
+                        state.failed_exit = Some(code);
+                    });
+                    router.event(
+                        "status_change",
+                        json!({"status": "unloaded", "exit_code": code}),
+                    );
+                }
+                LoadScript::Stuck | LoadScript::Refuse(_) => {}
+            }
+        });
+    }
+}
+
+async fn reply(mut stream: BufReader<TcpStream>, status: &str, body: &str) {
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.get_mut().write_all(response.as_bytes()).await;
+    let _ = stream.get_mut().shutdown().await;
+}
+
+fn write_worker(state: &RouterState, pid: u32) {
+    let Some(proc) = &state.proc else { return };
+    let directory = proc.root.join(pid.to_string());
+    fs::create_dir_all(&directory).unwrap();
+    // Field 4 is the parent and field 22 the start time, as in /proc/<pid>/stat.
+    fs::write(
+        directory.join("stat"),
+        format!(
+            "{pid} (llama-server) S {ROUTER_PID} {ROUTER_PID} {ROUTER_PID} 0 -1 4194560 \
+             0 0 0 0 0 0 0 0 20 0 1 0 {pid}77 1000 100 18446744073709551615\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        directory.join("status"),
+        format!(
+            "Name:\tllama-server\nVmRSS:\t  {} kB\nRssAnon:\t  390484 kB\nRssFile:\t  {} kB\n",
+            proc.rss_file_kib + 390_484,
+            proc.rss_file_kib
+        ),
+    )
+    .unwrap();
+}
+
+fn remove_worker(state: &RouterState, pid: u32) {
+    if let Some(proc) = &state.proc {
+        let _ = fs::remove_dir_all(proc.root.join(pid.to_string()));
+    }
+}
+
+pub(super) fn spawn_model() -> Child {
+    Command::new("/bin/sleep")
+        .arg("600")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap()
+}
+
+pub(super) fn alive(pid: u32) -> bool {
+    use rustix::process::{Pid, test_kill_process};
+    test_kill_process(Pid::from_raw(pid as i32).unwrap()).is_ok()
+}
