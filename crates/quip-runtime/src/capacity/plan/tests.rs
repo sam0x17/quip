@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     capacity::{
-        CapacityProfile, CapacityReceipt, CapacityTarget, fingerprint,
+        CapacityProbeReport, CapacityProfile, CapacityReceipt, CapacityTarget, fingerprint,
         host::{
             EligibilityOptions, HostFacts, LinuxFacts, MacFacts, PlatformFacts,
             gpu::{
@@ -10,7 +10,7 @@ use crate::{
             },
             linux::KernelGpu,
         },
-        write_receipt,
+        write_receipt, write_report,
     },
     settings::{
         ExecutionSettings, ExternalQwenSettings, ManagedLlamaSettings, ManagedOmlxSettings,
@@ -705,7 +705,11 @@ fn a_matched_or_stale_receipt_is_explained() {
         ..Settings::default()
     };
     let facts = linux_facts();
-    let target = CapacityTarget::for_installation(&settings, directory.path()).unwrap();
+    // A receipt measured on the plan's host, whose facts are not this test
+    // machine's.
+    let mut target = CapacityTarget::for_installation(&settings, directory.path()).unwrap();
+    target.profile.host = fingerprint(&facts.fingerprint_facts());
+    assert_ne!(target.profile.host, crate::capacity::host_fingerprint());
     let receipt = CapacityReceipt::new(target.profile.clone(), 180_224, 1_765_324_800_000, "test");
     write_receipt(directory.path(), &receipt).unwrap();
     let plan = build(&settings, &facts, &qualified_gpu(24_066), directory.path());
@@ -737,6 +741,78 @@ fn a_matched_or_stale_receipt_is_explained() {
             .explanation
             .contains("is for another host or profile: backend revision")
     );
+
+    // A receipt measured on this host under an earlier driver names the
+    // driver as the change from the plan's facts.
+    let earlier = HostFacts {
+        platform: PlatformFacts::Linux(LinuxFacts {
+            driver: Some("590.48.01".into()),
+            ..facts.linux().unwrap().clone()
+        }),
+        ..facts.clone()
+    };
+    let measured = CapacityReceipt::new(
+        CapacityProfile {
+            host: fingerprint(&earlier.fingerprint_facts()),
+            ..target.profile.clone()
+        },
+        180_224,
+        1_765_324_800_000,
+        "test",
+    );
+    write_receipt(directory.path(), &measured).unwrap();
+    write_report(directory.path(), &report_for(&measured, &earlier)).unwrap();
+    let plan = build(&settings, &facts, &qualified_gpu(24_066), directory.path());
+    assert_eq!(plan.receipt.state, "stale");
+    assert_eq!(plan.receipt.changes, ["driver 590.48.01 → 595.91.07"]);
+    // And a receipt for this test machine's own facts is for another host.
+    let local = CapacityReceipt::new(
+        CapacityProfile {
+            host: crate::capacity::host_fingerprint().into(),
+            ..target.profile.clone()
+        },
+        180_224,
+        1_765_324_800_000,
+        "test",
+    );
+    write_receipt(directory.path(), &local).unwrap();
+    let plan = build(&settings, &facts, &qualified_gpu(24_066), directory.path());
+    assert_eq!(plan.receipt.state, "stale");
+    assert_eq!(plan.receipt.changes.len(), 1);
+    assert!(
+        plan.receipt.changes[0].starts_with("host sha256:"),
+        "{:?}",
+        plan.receipt.changes
+    );
+}
+
+/// The report a probe writes with `receipt`, measured on `facts`.
+fn report_for(receipt: &CapacityReceipt, facts: &HostFacts) -> CapacityProbeReport {
+    CapacityProbeReport {
+        schema_version: crate::capacity::CAPACITY_RECORD_SCHEMA_VERSION,
+        run_id: "01run".into(),
+        probe_version: 1,
+        build: "quip 0.1.0 (0123456789ab)".into(),
+        measured_at_ms: receipt.measured_at_ms,
+        duration_ms: 1,
+        profile: receipt.profile.clone(),
+        host_facts: facts.fingerprint_facts(),
+        conditions: Default::default(),
+        steps: Vec::new(),
+        memory_model: None,
+        vram_model: None,
+        decision: crate::capacity::ProbeDecision {
+            context_tokens: receipt.context_tokens,
+            output_tokens: 1_024,
+            instances: 1,
+            parallel: 1,
+            quantization: Some("Q3_K_M".into()),
+            ple_ssd_offload: false,
+            limited_by: "free VRAM reserve".into(),
+        },
+        alternatives: Vec::new(),
+        quantizations: Vec::new(),
+    }
 }
 
 #[test]

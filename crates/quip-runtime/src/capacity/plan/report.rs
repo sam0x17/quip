@@ -13,8 +13,8 @@ use crate::{
         ReceiptLookup, VramFit, fingerprint, grouped,
         host::{Eligibility, EligibilityOptions, GpuInventory, HostFacts},
         read_report,
-        stale::short,
-        staleness, utc_date,
+        stale::{short, staleness_with_facts},
+        utc_date,
     },
     engine::{llama_weights::GgufTier, omlx::maximum_instances_for_memory},
     settings::{
@@ -484,11 +484,23 @@ fn eligibility_section(eligibility: &Eligibility, free_mib: Option<u64>) -> Plan
     }
 }
 
+/// `target` on the plan's host. The constructors digest this process's
+/// cached host facts; the plan reports `context.facts`, so the receipt
+/// lookup and the staleness diff use their fingerprint instead of a second
+/// detection.
+fn on_plan_host(mut target: CapacityTarget, context: &PlanContext<'_>) -> CapacityTarget {
+    target.profile.host = fingerprint(&context.facts.fingerprint_facts());
+    target
+}
+
 /// The receipt section and whether the profile has a matching receipt.
+/// `facts` are the plan's host facts, which a stale receipt's report is
+/// compared with.
 fn receipt_section(
     target: &CapacityTarget,
     lookup: ReceiptLookup,
     report: Option<&CapacityProbeReport>,
+    facts: &[HostFact],
 ) -> (PlanReceipt, bool) {
     let mut section = PlanReceipt {
         state: "missing",
@@ -520,7 +532,7 @@ fn receipt_section(
         }
         ReceiptLookup::Stale { receipt, .. } => {
             section.state = "stale";
-            section.changes = staleness(receipt, report, target)
+            section.changes = staleness_with_facts(receipt, report, target, facts)
                 .iter()
                 .map(ToString::to_string)
                 .collect();
@@ -593,12 +605,19 @@ fn omlx_plan(context: &PlanContext<'_>, managed: &ManagedOmlxSettings) -> Option
     let entry = catalog_entry(&managed.model)?;
     let memory = context.facts.mac().and_then(|mac| mac.memory_bytes);
     let maximum = maximum_instances_for_memory(memory.unwrap_or(0)).max(1);
-    let target = CapacityTarget::omlx_with_maximum(managed, maximum)?;
+    let target = on_plan_host(
+        CapacityTarget::omlx_with_maximum(managed, maximum)?,
+        context,
+    );
     let report = read_report(context.state_dir, &target.profile.backend, entry.id)
         .ok()
         .flatten();
-    let (receipt, matched) =
-        receipt_section(&target, target.lookup(context.state_dir), report.as_ref());
+    let (receipt, matched) = receipt_section(
+        &target,
+        target.lookup(context.state_dir),
+        report.as_ref(),
+        &context.facts.fingerprint_facts(),
+    );
     let model_limit = u64::from(entry.mac_profile.context_tokens);
     let cost = report
         .as_ref()
@@ -704,16 +723,23 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
         context.settings.execution,
         ExecutionSettings::ManagedLlamaCpp(_)
     );
-    let target = if saved {
-        CapacityTarget::for_installation(context.settings, context.config_dir)?
-    } else {
-        CapacityTarget::llama(managed, GgufTier::setup(entry))?
-    };
+    let target = on_plan_host(
+        if saved {
+            CapacityTarget::for_installation(context.settings, context.config_dir)?
+        } else {
+            CapacityTarget::llama(managed, GgufTier::setup(entry))?
+        },
+        context,
+    );
     let report = read_report(context.state_dir, &target.profile.backend, entry.id)
         .ok()
         .flatten();
-    let (receipt, matched) =
-        receipt_section(&target, target.lookup(context.state_dir), report.as_ref());
+    let (receipt, matched) = receipt_section(
+        &target,
+        target.lookup(context.state_dir),
+        report.as_ref(),
+        &context.facts.fingerprint_facts(),
+    );
     let eligibility = Eligibility::llama(context.facts, context.gpus, context.options);
     let mut notes = Vec::new();
     let uuid = eligibility.gpu.as_ref().map(|gpu| gpu.device.uuid.clone());
@@ -866,8 +892,13 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
 }
 
 fn external_plan(context: &PlanContext<'_>, external: &ExternalQwenSettings) -> Option<ProbePlan> {
-    let target = CapacityTarget::external(external);
-    let (receipt, _) = receipt_section(&target, target.lookup(context.state_dir), None);
+    let target = on_plan_host(CapacityTarget::external(external), context);
+    let (receipt, _) = receipt_section(
+        &target,
+        target.lookup(context.state_dir),
+        None,
+        &context.facts.fingerprint_facts(),
+    );
     let mut prediction = empty_prediction();
     prediction.context_tokens = Some(target.configured);
     prediction.limited_by = Some("the configured endpoint limit".into());
