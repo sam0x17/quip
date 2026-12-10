@@ -31,6 +31,10 @@ const COMMITS: usize = 64;
 /// Previews of `frame/preview_stream`, cycled.
 const PREVIEWS: usize = 256;
 
+/// The size of each node of [`ChatWindow::saturated`]: above the client's
+/// 16 KiB preview of a node.
+const SATURATED_NODE_BYTES: usize = 17 * 1024;
+
 /// A chat as an attach shows it: the session, its branch and the newest
 /// page of history, oldest first.
 #[derive(Clone)]
@@ -104,6 +108,58 @@ impl ChatWindow {
             },
             nodes,
         }
+    }
+
+    /// The same chat's window at its limits: a page of [`PAGE`] nodes, each
+    /// a prompt or an answer of [`SATURATED_NODE_BYTES`], so that every
+    /// preview is cut at the client's 16 KiB and the rendered rows reach the
+    /// client's cap of 4,096 at any width. The client replaces its window
+    /// with each page it reads, so it never holds more nodes than a page;
+    /// the page's 1.7 MB stays under the daemon's 2 MiB page limit.
+    pub(super) fn saturated(&self) -> Result<Self, Error> {
+        let mut rng = SplitMix64::new(0x5a_7e_d0);
+        let mut parent = self.nodes.first().and_then(|node| node.parent);
+        let nodes = (0..PAGE as usize)
+            .map(|index| {
+                let message = if index % 2 == 0 {
+                    let text = corpus::prompt(&mut rng, SATURATED_NODE_BYTES, Default::default());
+                    Message::text(Role::User, text)
+                } else {
+                    let mut text = String::new();
+                    while text.len() < SATURATED_NODE_BYTES {
+                        text.push_str(&corpus::answer(&mut rng, 40));
+                    }
+                    Message::text(Role::Assistant, text)
+                };
+                let node = ConversationNode {
+                    id: NodeId::new(),
+                    session_id: self.session.id,
+                    branch_id: self.branch.id,
+                    parent,
+                    payload: NodePayload::Message(message),
+                    created_at: index as u64 + 1,
+                };
+                parent = Some(node.id);
+                node
+            })
+            .collect::<Vec<_>>();
+        let bytes = nodes
+            .iter()
+            .map(|node| serde_json::to_vec(node).map(|json| json.len()))
+            .sum::<Result<usize, _>>()?;
+        if bytes > quip_store::MAX_PAGE_BYTES {
+            return Err(Error::Fixture(format!(
+                "a saturated window of {bytes} bytes is more than a page can carry"
+            )));
+        }
+        Ok(Self {
+            session: self.session.clone(),
+            branch: Branch {
+                head: parent,
+                ..self.branch.clone()
+            },
+            nodes,
+        })
     }
 
     /// The window after `answers` more answers are committed.

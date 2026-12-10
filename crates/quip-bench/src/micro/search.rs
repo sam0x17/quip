@@ -43,6 +43,9 @@ const WIDTHS: [u16; 3] = [80, 120, 200];
 /// What the transcript search looks for: a word the synthetic answers use.
 const QUERY: &str = "parser";
 
+/// The notice that replaces the rows above the client's cap.
+const ROWS_OMITTED: &str = "[Earlier display rows omitted";
+
 /// Files of the synthetic repository per directory.
 const FILES_PER_DIRECTORY: usize = 100;
 
@@ -55,14 +58,21 @@ pub(super) fn cases(context: &Context) -> Result<Vec<Case>, Error> {
     let window = ChatWindow::load(context, "search")?;
     let mut cases = Vec::new();
 
-    // Ctrl+Shift+F over the rendered transcript: the index built for a new
-    // set of rows, and a query matched against an index already built.
-    let mut chat = window.chat(TerminalMode::Fullscreen);
+    // Ctrl+Shift+F over the rendered transcript of a saturated window: the
+    // index built for a new set of rows, and a query matched against an
+    // index already built.
+    let mut chat = window.saturated()?.chat(TerminalMode::Fullscreen);
     for width in WIDTHS {
         let rows = Arc::new(chat.transcript_rows(width));
         if !rows.text().contains(QUERY) {
             return Err(Error::Fixture(format!(
                 "the transcript at {width} columns never says {QUERY:?}"
+            )));
+        }
+        if !rows.text().contains(ROWS_OMITTED) {
+            return Err(Error::Fixture(format!(
+                "the saturated transcript at {width} columns has {} rows, short of the cap",
+                rows.len()
             )));
         }
         let count = rows.len() as u64;

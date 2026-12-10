@@ -286,7 +286,7 @@ default cache. Case IDs are the same at both scales.
 | `mail` | `store_send/1kib` (`Command::SendMail`); `store_read_consume` (1,000 messages, pages of 100); `daemon_send_rtt` (`SendMail` over the socket) | `long` |
 | `ipc` | `rtt/{display_profile,get_session}/{1,4,16}` clients at once; `read_branch_page_2mib` (the newest page of 100 nodes); `poll_load/{1,4,16}_tuis` (one 250 ms tick of each idle TUI, as `quip-tui`'s `Worker::refresh` sends it: the chat, its branch, its active run and its mail summary); `poll_load/{1,4,16}_tuis_working` (the same tick while a turn runs, which adds the queued input and the turn preview); `attach_sequence` (`Worker::attach` on a new connection: bind, the branch, one 100-node page, the active run, chat models, resources and queued input, with the extension commands listed on a second connection); `transfer_chunk_1mib` (`SessionTransfer` reads of a staged export) | `long` |
 | `store` | `session_card/{small,long}`; `session_stats/long`; `read_session_tree/long_deep_page` (the last page); `append_node` (one user message committed) | `small`, `long` |
-| `search` | `transcript_index/{build,search}/{80,120,200}` (Ctrl+Shift+F over the chat's rendered transcript at that width: a new index and its first match, then a changed query against the built index); `picker_filter/4096` (the picker's query over 4,096 chats); `tree_filter/20k` (a `/tree` query key over 20,000 entries); `native_grep/synthetic_repo_20k_files` (the model's `grep` tool over 20,000 files of about 2 KiB) | `tail` |
+| `search` | `transcript_index/{build,search}/{80,120,200}` (Ctrl+Shift+F over a saturated window's rendered transcript at that width: a new index and its first match, then a changed query against the built index); `picker_filter/4096` (the picker's query over 4,096 chats); `tree_filter/20k` (a `/tree` query key over 20,000 entries); `native_grep/synthetic_repo_20k_files` (the model's `grep` tool over 20,000 files of about 2 KiB) | `tail` |
 | `tui` | `frame/idle_key` (a key typed or deleted in an idle chat, and its frame); `frame/append_commit` (the worker's history window after a commit, and its frame); `frame/preview_stream` (a streamed preview and its frame); `frame/resize` (between 120 and 100 columns); `attach_replace/100_nodes` (another chat's 100 nodes replace the window); `editor/type_at_end_1mib` (a key at the end of a 1 MiB draft); `inline_document/compare` (regular mode's document built and compared with the previous one) | `tail` |
 
 The `ipc` and `mail` daemons are `quip_runtime::serve` in the benchmark
@@ -307,7 +307,13 @@ The `search` and `tui` groups drive `quip-tui`'s headless client (its `bench`
 feature) at 120x40 with no terminal and no daemon. Their history is the
 newest page an attach reads, 100 nodes of the shared tail, so it is the same
 for every profile; the picker entries, tree entries, draft and repository are
-generated. At test scale the picker has 256 chats, the tree 1,000 entries,
+generated. The transcript search cases instead index a saturated window: the
+same chat with a page of 100 generated prompts and answers of 17 KiB each, so
+every node's preview is cut at the client's 16 KiB and the rendered rows
+reach its cap of 4,096 at all three widths. The page is about 1.7 MB, under
+the daemon's 2 MiB page limit. The client replaces its window with each page
+it reads, `/older` included, so one page is the most it ever holds; the
+transcript's own limits of 200 nodes and 2 MiB are not reached. At test scale the picker has 256 chats, the tree 1,000 entries,
 the draft 64 KiB and the repository 500 files.
 
 Not yet measured: `GetSession` p95 under `poll_load`, which is a latency
