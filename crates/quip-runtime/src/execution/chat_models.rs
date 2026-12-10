@@ -174,8 +174,8 @@ impl ExecutionConfig {
 
     /// What Claude Code and Codex imports are fitted to. `live` is the
     /// daemon's saved settings, as the supervisor gets them, so an import
-    /// is fitted to the custom prompt and `[context]` settings its chat's
-    /// next turn would use.
+    /// is fitted to the custom prompt, `[context]` settings and image
+    /// blocking its chat's next turn would use.
     pub(crate) fn import_destination(
         &self,
         live: Option<Arc<crate::settings::LiveSettings>>,
@@ -219,6 +219,7 @@ impl ExecutionConfig {
             base_system_prompt: self.base_system_prompt.clone(),
             custom_system_prompt: self.custom_system_prompt.clone(),
             thinking: self.thinking.clone(),
+            block_images: self.request_options.block_images,
             live,
         }
     }
@@ -251,6 +252,9 @@ struct NextTurnContext {
     custom_system_prompt: String,
     /// The levels the daemon started with, used without saved settings.
     thinking: ThinkingPreferences,
+    /// Whether the daemon started blocking images, used without saved
+    /// settings.
+    block_images: bool,
     live: Option<Arc<crate::settings::LiveSettings>>,
 }
 
@@ -260,6 +264,8 @@ struct TurnStart {
     policy: CompactionPolicy,
     fixed: FixedContextCosts,
     thinking: ThinkingPreferences,
+    /// Requests send each image as its placeholder text.
+    block_images: bool,
 }
 
 impl NextTurnContext {
@@ -267,16 +273,18 @@ impl NextTurnContext {
     /// touch the settings file.
     fn current(&self) -> TurnStart {
         let hot = self.live.as_ref().map(|live| live.current());
-        let (policy, custom, thinking) = match &hot {
+        let (policy, custom, thinking, block_images) = match &hot {
             Some(hot) => (
                 self.policy.with_overrides(hot.context.into()),
                 hot.custom_system_prompt.as_str(),
                 &hot.thinking,
+                hot.images.block_images,
             ),
             None => (
                 self.policy,
                 self.custom_system_prompt.as_str(),
                 &self.thinking,
+                self.block_images,
             ),
         };
         let fixed = fixed_context_costs(&self.base_system_prompt, &NativeTools::new(), custom);
@@ -284,6 +292,7 @@ impl NextTurnContext {
             policy: policy.with_fixed_costs(fixed),
             fixed,
             thinking: thinking.clone(),
+            block_images,
         }
     }
 }
@@ -292,17 +301,30 @@ impl NextTurnContext {
 /// is fitted to.
 pub(crate) struct ImportDestination {
     next_turn: NextTurnContext,
+    /// Each sent image's vision tokens, at most.
     image_tokens: u64,
 }
 
 impl ImportDestination {
-    /// A new chat at the daemon's ceiling, with the compaction trigger and
-    /// the fixed prompt and tool costs of a turn starting now. Saved
-    /// settings are read again, as a turn reads them, so this can touch the
-    /// settings file.
+    /// A new chat at the daemon's ceiling, with the compaction trigger, the
+    /// fixed prompt and tool costs and the image costs of a turn starting
+    /// now. Saved settings are read again, as a turn reads them, so this
+    /// can touch the settings file.
     pub(crate) fn target(&self) -> crate::interchange::ImportTarget {
-        let TurnStart { policy, fixed, .. } = self.next_turn.current();
-        crate::interchange::ImportTarget::new(policy, fixed, self.image_tokens)
+        let TurnStart {
+            policy,
+            fixed,
+            block_images,
+            ..
+        } = self.next_turn.current();
+        // A blocked image costs its placeholder text. Charging it to every
+        // image, not once per run of images, can only overestimate.
+        let image_tokens = if block_images {
+            compaction::estimate_text(quip_agent::bridge::BLOCKED_IMAGE_TEXT).tokens
+        } else {
+            self.image_tokens
+        };
+        crate::interchange::ImportTarget::new(policy, fixed, image_tokens)
     }
 }
 
@@ -933,6 +955,49 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// An import is charged for images as its chat's next request would send
+    /// them: vision tokens, or while images are blocked their placeholder
+    /// text. Saved settings decide when the daemon has them.
+    #[test]
+    fn imports_charge_blocked_images_as_their_placeholder() {
+        use crate::settings::{LiveSettings, Settings, SettingsBaseline, SettingsStore};
+        let mut config = ExecutionConfig::qwen(
+            "http://127.0.0.1:1/v1/chat/completions",
+            "fixture",
+            std::env::current_exe().unwrap(),
+            65_536,
+            4_096,
+        )
+        .unwrap();
+        let vision = config.provider.profile().image_tokens.unknown_image_tokens();
+        let placeholder = compaction::estimate_text(quip_agent::bridge::BLOCKED_IMAGE_TEXT).tokens;
+        assert!(placeholder < vision);
+        let charged = |config: &ExecutionConfig, live: Option<&Arc<LiveSettings>>| {
+            config
+                .import_destination(live.cloned())
+                .target()
+                .image_tokens
+        };
+        assert_eq!(charged(&config, None), vision);
+        config.request_options.block_images = true;
+        assert_eq!(charged(&config, None), placeholder);
+
+        let root = tempfile::tempdir().unwrap();
+        let store = SettingsStore::open(root.path().join("config")).unwrap();
+        let first = store.initialize(Settings::default()).unwrap();
+        let live = Arc::new(LiveSettings::new(SettingsBaseline::new(
+            store.clone(),
+            Some(first.clone()),
+            first.settings.clone(),
+        )));
+        // The saved value replaces the one the daemon started with.
+        assert_eq!(charged(&config, Some(&live)), vision);
+        let mut settings = first.settings.clone();
+        settings.images.block_images = true;
+        store.update(&first.stamp, settings).unwrap();
+        assert_eq!(charged(&config, Some(&live)), placeholder);
     }
 
     /// Models with different levels, which one external endpoint cannot have.

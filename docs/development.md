@@ -996,7 +996,9 @@ daemon's context ceiling: its compaction trigger, its fixed prompt and tool
 costs and 8,000 tokens for the first turn. The custom prompt in the fixed
 costs and the `[context]` reserve behind the trigger are those that saved
 settings give the next turn, read again at the inspection and at the commit,
-so a change saved in between converts the import again. A
+so a change saved in between converts the import again. Each image costs the
+most vision tokens one image can take, or while `[images] block_images` is
+on, the placeholder text that replaces it. A
 daemon without inference fits to a 64 Ki-token chat. `--fill` (0.2 to 0.95, default 0.5) and `--budget-tokens`
 set the budget; `--fit none` keeps every imported node in context and leaves
 the first turn to native compaction, with a checkpoint that lists only the
