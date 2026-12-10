@@ -559,11 +559,13 @@ A file Quip cannot read, because of a syntax error or an invalid `[agents]` or
 Running turns wait before their next model request or tool call, without an
 inference slot, and the terminal shows `Waiting for settings.toml (<keys>).
 quip doctor shows the problem.` That turn phase needs local protocol 6, so
-run `quip restart` after updating. No goal attempt or sub-agent turn starts. A
-goal stays running and is not charged for the wait, and `/goal status` gives
-the reason. Within a second of the fix, the work goes on with the same tools,
-plus any server, extension or Lightpanda the fix enabled. Browsers, MCP servers
-and extensions that are already open stay open. These messages name keys or a
+run `quip restart` after updating. A pause still ends the wait, including a
+pause at the turn's boundary from its parent's `agent_interrupt` or a paused
+ancestor. No goal attempt or sub-agent turn starts. A goal stays running and
+is not charged for the wait, and `/goal status` gives the reason. Within a
+second of the fix, the work goes on with the same tools, plus any server,
+extension or Lightpanda the fix enabled. Browsers, MCP servers and extensions
+that are already open stay open. These messages name keys or a
 line number, never a value.
 
 #### Goals that need a permission
@@ -1806,7 +1808,8 @@ An answering turn reads the mail after a note on why the agent is stopped. It
 can use `read`, `grep`, `find`, `ls`, `load_skill`, `agent_list`,
 `agent_result`, `agent_mail_read`, and
 `agent_send` with an update, a question or an answer, and makes at most 16
-model requests. Other tools return a refusal as their result. A call from
+model requests. Other tools return a refusal as their result, decided before
+the call starts and ahead of any refusal by the agent permissions. A call from
 before the pause that never started shows that it did not run, and a call whose
 outcome is unknown shows a placeholder and stays unknown. Afterwards the agent
 returns to where it was: a paused agent stays paused, and a finished agent
