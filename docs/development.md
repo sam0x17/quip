@@ -1151,9 +1151,12 @@ against the protocol codec, do not reach crates that use it.
   to resolve inside your home directory or a live installation.
 - `http`, `sse` and `provider`: a scripted loopback HTTP server, OpenAI stream
   builders, and a fake model endpoint whose request bodies are the model
-  context. A reply can hold, delay, truncate or reset the connection. `finish`
-  fails on an unexpected, oversized or unrequested exchange. A fake of a
-  stateful protocol computes each reply with `FakeHttp::respond_with`.
+  context. A reply can hold, delay, truncate or reset the connection, and a
+  schedule paces its body pieces. `finish` fails on an unexpected, oversized
+  or unrequested exchange. A fake of a stateful protocol computes each reply
+  with `FakeHttp::respond_with`. Each reply records when its request arrived
+  and when its headers, each body piece and its last byte were written
+  (`FakeHttp::timings`).
 - `process`: `ChildGuard` kills and reaps a child, and the process group it
   leads, when a test ends or panics. `helper!` declares an ignored test whose
   body runs only in a copy of the test binary that `reexec!` starts for it,

@@ -302,6 +302,107 @@ async fn close_before_headers_sends_nothing_and_a_delay_is_observed() {
 }
 
 #[tokio::test]
+async fn a_schedule_paces_pieces_and_every_reply_records_its_timing() {
+    let events: Vec<String> = ["a", "b", "c", "d"]
+        .iter()
+        .map(|name| format!("data: {name}\n\n"))
+        .collect();
+    let ms = Duration::from_millis;
+    let server = FakeHttp::start(vec![
+        Exchange::post(
+            "/paced",
+            Reply::sse(events)
+                .with_schedule(vec![ms(60), ms(60), ms(120)])
+                .with_tag(7),
+        ),
+        Exchange::post("/plain", Reply::json(201, json!({"ok": true}))),
+        Exchange::post(
+            "/cut",
+            Reply::sse(vec!["data: long\n\n".into()]).with_fault(WireFault::TruncateAfter(3)),
+        ),
+        Exchange::post(
+            "/closed",
+            Reply::json(200, json!({})).with_fault(WireFault::CloseBeforeHeaders),
+        ),
+    ])
+    .await;
+    let address = server.address();
+    let before = Instant::now();
+    let (response, _) = roundtrip(address, &post("/paced", b"{\"n\":1}")).await;
+    assert_eq!(
+        dechunk(&split(&response).1),
+        (
+            b"data: a\n\ndata: b\n\ndata: c\n\ndata: d\n\n".to_vec(),
+            true
+        )
+    );
+    roundtrip(address, &post("/plain", b"12345")).await;
+    roundtrip(address, &post("/cut", b"")).await;
+    roundtrip(address, &post("/closed", b"")).await;
+
+    let timings = server.wait_for_replies(4).await;
+    let requests: Vec<usize> = timings.iter().map(|timing| timing.request).collect();
+    assert_eq!(requests, [0, 1, 2, 3]);
+
+    let paced = &timings[0];
+    assert_eq!((paced.tag, paced.status), (Some(7), 200));
+    assert_eq!(paced.request_body_bytes, 7);
+    let headers = paced.headers_sent.expect("headers were sent");
+    assert!(before <= paced.request_started, "{paced:?}");
+    assert!(paced.request_started <= paced.received, "{paced:?}");
+    assert!(paced.received <= headers, "{paced:?}");
+    assert_eq!(paced.pieces.len(), 4);
+    // Offsets are deadlines from the headers, not gaps between pieces; the
+    // piece past the schedule follows at once.
+    assert!(paced.pieces[0] >= headers + ms(60), "{paced:?}");
+    assert!(paced.pieces[1] >= headers + ms(60), "{paced:?}");
+    assert!(paced.pieces[1] - paced.pieces[0] < ms(60), "{paced:?}");
+    assert!(paced.pieces[2] >= headers + ms(120), "{paced:?}");
+    assert!(paced.pieces.windows(2).all(|pair| pair[0] <= pair[1]));
+    assert_eq!(paced.body_bytes_written, 36);
+    assert!(paced.completed.expect("completed") >= paced.pieces[3]);
+
+    let plain = &timings[1];
+    assert_eq!((plain.tag, plain.status), (None, 201));
+    assert_eq!(plain.request_body_bytes, 5);
+    assert_eq!((plain.pieces.len(), plain.body_bytes_written), (1, 11));
+    assert!(plain.completed.is_some());
+
+    let cut = &timings[2];
+    assert_eq!((cut.pieces.len(), cut.body_bytes_written), (1, 3));
+    assert_eq!(cut.completed, None);
+
+    let closed = &timings[3];
+    assert_eq!((closed.headers_sent, closed.completed), (None, None));
+    assert!(closed.pieces.is_empty());
+    let (requests, finished) = server.try_finish_timed().await.unwrap();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(finished, timings);
+}
+
+#[tokio::test]
+async fn a_reply_whose_client_leaves_publishes_its_timing_unfinished() {
+    let ms = Duration::from_millis;
+    let events: Vec<String> = (0..6).map(|n| format!("data: {n}\n\n")).collect();
+    let schedule = (0..6).map(|n| ms(80 * n)).collect();
+    let server = FakeHttp::start(vec![Exchange::post(
+        "/stream",
+        Reply::sse(events).with_schedule(schedule),
+    )])
+    .await;
+    let mut stream = send(server.address(), &post("/stream", b"")).await;
+    let mut first = [0; 64];
+    let read = stream.read(&mut first).await.unwrap();
+    assert!(read > 0);
+    drop(stream);
+    let timings = server.wait_for_replies(1).await;
+    assert!(timings[0].headers_sent.is_some());
+    assert!(timings[0].pieces.len() < 6, "{:?}", timings[0]);
+    assert_eq!(timings[0].completed, None);
+    server.finish().await;
+}
+
+#[tokio::test]
 async fn unexpected_and_oversized_requests_are_refused_and_fail_finish() {
     let server = FakeHttp::start_with_limits(
         vec![Exchange::post("/expected", Reply::json(200, json!("ok")))],

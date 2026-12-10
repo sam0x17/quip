@@ -11,6 +11,11 @@
 //! A fake of a stateful protocol, whose replies depend on what came before,
 //! computes each reply with a [`Responder`] instead
 //! ([`FakeHttp::respond_with`]).
+//!
+//! A reply's body pieces can be paced ([`Reply::with_schedule`]), and the
+//! server records when each request arrived and when each piece of its reply
+//! was written ([`ReplyTiming`], [`FakeHttp::timings`]), so a harness can
+//! tell the time a fake backend spent from the time its client spent.
 
 use crate::bounded::{DEFAULT, bounded_for};
 use serde_json::Value;
@@ -19,7 +24,7 @@ use std::{
     net::SocketAddr,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, Mutex, MutexGuard},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -202,6 +207,8 @@ pub struct Reply {
     framing: Framing,
     fault: Option<WireFault>,
     headers: Vec<(String, String)>,
+    schedule: Vec<Duration>,
+    tag: Option<u64>,
 }
 
 impl Reply {
@@ -218,6 +225,8 @@ impl Reply {
             framing,
             fault: None,
             headers: Vec::new(),
+            schedule: Vec::new(),
+            tag: None,
         }
     }
 
@@ -246,6 +255,23 @@ impl Reply {
     /// Adds a header. A `Content-Type` header replaces the body's default.
     pub fn with_header(mut self, name: &str, value: &str) -> Self {
         self.headers.push((name.into(), value.into()));
+        self
+    }
+
+    /// Paces the body: piece `i` is written no earlier than `offsets[i]`
+    /// after the headers were written. Pieces beyond the schedule follow the
+    /// previous piece at once, and an offset that has already passed does not
+    /// wait. Offsets are deadlines from one start, so a long schedule does not
+    /// drift with the time each write takes.
+    pub fn with_schedule(mut self, offsets: Vec<Duration>) -> Self {
+        self.schedule = offsets;
+        self
+    }
+
+    /// Labels the reply. The label is copied to its [`ReplyTiming`], so a
+    /// [`Responder`] can find the timing of a reply it computed.
+    pub fn with_tag(mut self, tag: u64) -> Self {
+        self.tag = Some(tag);
         self
     }
 
@@ -307,6 +333,36 @@ impl CapturedRequest {
     }
 }
 
+/// When the server read one request and wrote its reply, on the monotonic
+/// clock of the process that runs the server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplyTiming {
+    /// The request's position in [`FakeHttp::requests`], from zero.
+    pub request: usize,
+    /// The reply's [`Reply::with_tag`] label.
+    pub tag: Option<u64>,
+    /// The reply's status code.
+    pub status: u16,
+    /// The first bytes of the request arrived.
+    pub request_started: Instant,
+    /// The whole request had been read.
+    pub received: Instant,
+    /// The decoded request body's length.
+    pub request_body_bytes: usize,
+    /// The status line and headers were written; `None` if the reply never
+    /// started, after [`WireFault::CloseBeforeHeaders`] or a client that went
+    /// away first.
+    pub headers_sent: Option<Instant>,
+    /// When each body piece had been written and flushed, in order. A piece
+    /// that a fault cut off or a departed client never received is missing.
+    pub pieces: Vec<Instant>,
+    /// Body bytes written, before chunk framing.
+    pub body_bytes_written: usize,
+    /// The reply's last byte (the final chunk, or the last piece) had been
+    /// written; `None` if the reply never completed.
+    pub completed: Option<Instant>,
+}
+
 /// Computes the reply to one request. `Err` is a fixture failure: the server
 /// records it, so [`FakeHttp::finish`] fails, and answers `400` with the
 /// message. A panic is recorded the same way and answered with `500`.
@@ -352,6 +408,11 @@ struct State {
 struct Shared {
     limits: Limits,
     state: Mutex<State>,
+    /// Reply timings in the order their replies ended. A lock of its own, so
+    /// a connection task dropped while the state is locked can still publish.
+    timings: Mutex<Vec<ReplyTiming>>,
+    /// The number of published reply timings.
+    replies: watch::Sender<usize>,
     /// The number of captured requests.
     arrivals: watch::Sender<usize>,
     /// Connections that are receiving a request or sending a reply, as
@@ -362,6 +423,12 @@ struct Shared {
 impl Shared {
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn timings(&self) -> MutexGuard<'_, Vec<ReplyTiming>> {
+        self.timings
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
     }
 }
 
@@ -427,6 +494,8 @@ impl FakeHttp {
                 problems: Vec::new(),
                 connections: Vec::new(),
             }),
+            timings: Mutex::new(Vec::new()),
+            replies: watch::Sender::new(0),
             arrivals: watch::Sender::new(0),
             busy: watch::Sender::new(0),
         });
@@ -451,6 +520,38 @@ impl FakeHttp {
     /// Every request read so far, in arrival order.
     pub fn requests(&self) -> Vec<CapturedRequest> {
         self.shared.state().requests.clone()
+    }
+
+    /// The timings of every reply that has ended, ordered by request. A reply
+    /// ends when its last byte is written, when a fault cuts it off or holds
+    /// it open after its body, or when its client goes away.
+    pub fn timings(&self) -> Vec<ReplyTiming> {
+        let mut timings = self.shared.timings().clone();
+        timings.sort_by_key(|timing| timing.request);
+        timings
+    }
+
+    /// Waits up to [`DEFAULT`] until `n` replies have ended, and returns
+    /// their timings ordered by request.
+    pub async fn wait_for_replies(&self, n: usize) -> Vec<ReplyTiming> {
+        self.wait_for_replies_within(n, DEFAULT).await
+    }
+
+    /// [`Self::wait_for_replies`] with another bound.
+    pub async fn wait_for_replies_within(&self, n: usize, timeout: Duration) -> Vec<ReplyTiming> {
+        let mut replies = self.shared.replies.subscribe();
+        bounded_for(timeout, &format!("{n} HTTP replies"), async {
+            loop {
+                if *replies.borrow_and_update() >= n {
+                    return self.timings();
+                }
+                replies
+                    .changed()
+                    .await
+                    .expect("the server outlives its handle");
+            }
+        })
+        .await
     }
 
     /// Waits up to [`DEFAULT`] until the `n`th request (counting from one)
@@ -510,6 +611,18 @@ impl FakeHttp {
     /// [`Self::finish`], returning the failure instead of panicking.
     pub async fn try_finish(self) -> Result<Vec<CapturedRequest>, String> {
         self.try_finish_within(DEFAULT).await
+    }
+
+    /// [`Self::try_finish`], also returning the timings of every reply that
+    /// ended, ordered by request.
+    pub async fn try_finish_timed(
+        self,
+    ) -> Result<(Vec<CapturedRequest>, Vec<ReplyTiming>), String> {
+        let shared = self.shared.clone();
+        let requests = self.try_finish().await?;
+        let mut timings = shared.timings().clone();
+        timings.sort_by_key(|timing| timing.request);
+        Ok((requests, timings))
     }
 
     /// [`Self::try_finish`] with another bound on the wait for unused
@@ -656,6 +769,38 @@ impl Drop for Busy {
     }
 }
 
+/// A reply's timing, published when the reply ends or its task is dropped,
+/// whichever comes first.
+struct TimingRecord {
+    shared: Arc<Shared>,
+    timing: Option<ReplyTiming>,
+}
+
+impl TimingRecord {
+    fn update(&mut self, change: impl FnOnce(&mut ReplyTiming)) {
+        if let Some(timing) = &mut self.timing {
+            change(timing);
+        }
+    }
+
+    fn publish(&mut self) {
+        if let Some(timing) = self.timing.take() {
+            let count = {
+                let mut timings = self.shared.timings();
+                timings.push(timing);
+                timings.len()
+            };
+            self.shared.replies.send_replace(count);
+        }
+    }
+}
+
+impl Drop for TimingRecord {
+    fn drop(&mut self) {
+        self.publish();
+    }
+}
+
 struct Refusal {
     status: u16,
     problem: String,
@@ -667,7 +812,8 @@ async fn connection(shared: Arc<Shared>, mut stream: TcpStream) {
         shared: shared.clone(),
         counted: false,
     };
-    let request = match read_request(&mut stream, &shared.limits, &mut busy).await {
+    let mut started = None;
+    let request = match read_request(&mut stream, &shared.limits, &mut busy, &mut started).await {
         Ok(Some(request)) => request,
         Ok(None) => return,
         Err(refusal) => {
@@ -676,11 +822,16 @@ async fn connection(shared: Arc<Shared>, mut stream: TcpStream) {
                 refusal.status,
                 serde_json::json!({"error": {"message": refusal.problem}}),
             );
-            send(&mut stream, reply, &mut busy).await;
+            let mut timing = TimingRecord {
+                shared: shared.clone(),
+                timing: None,
+            };
+            send(&mut stream, reply, &mut busy, &mut timing).await;
             return;
         }
     };
-    let answer = {
+    let received = Instant::now();
+    let (answer, index) = {
         let mut state = shared.state();
         let answer = match &mut state.source {
             Source::Script(script) => Answer::Scripted(
@@ -704,7 +855,7 @@ async fn connection(shared: Arc<Shared>, mut stream: TcpStream) {
         state.requests.push(request.clone());
         let count = state.requests.len();
         shared.arrivals.send_replace(count);
-        answer
+        (answer, count - 1)
     };
     let reply = match answer {
         Answer::Scripted(Some(reply)) => reply,
@@ -717,7 +868,22 @@ async fn connection(shared: Arc<Shared>, mut stream: TcpStream) {
         ),
         Answer::Computed(responder) => compute(&shared, &*responder, &request),
     };
-    send(&mut stream, reply, &mut busy).await;
+    let mut timing = TimingRecord {
+        shared: shared.clone(),
+        timing: Some(ReplyTiming {
+            request: index,
+            tag: reply.tag,
+            status: reply.status,
+            request_started: started.unwrap_or(received),
+            received,
+            request_body_bytes: request.body.len(),
+            headers_sent: None,
+            pieces: Vec::new(),
+            body_bytes_written: 0,
+            completed: None,
+        }),
+    };
+    send(&mut stream, reply, &mut busy, &mut timing).await;
 }
 
 /// Runs a responder, recording a reported problem or a panic.
@@ -739,11 +905,17 @@ fn compute(shared: &Shared, responder: &Responder, request: &CapturedRequest) ->
     Reply::json(status, serde_json::json!({"error": {"message": problem}}))
 }
 
-async fn read_more(stream: &mut TcpStream, buffer: &mut Vec<u8>, busy: &mut Busy) -> bool {
+async fn read_more(
+    stream: &mut TcpStream,
+    buffer: &mut Vec<u8>,
+    busy: &mut Busy,
+    started: &mut Option<Instant>,
+) -> bool {
     let mut chunk = [0; 16 * 1024];
     match stream.read(&mut chunk).await {
         Ok(0) | Err(_) => false,
         Ok(read) => {
+            started.get_or_insert_with(Instant::now);
             busy.start();
             buffer.extend_from_slice(&chunk[..read]);
             true
@@ -767,6 +939,7 @@ async fn read_request(
     stream: &mut TcpStream,
     limits: &Limits,
     busy: &mut Busy,
+    started: &mut Option<Instant>,
 ) -> Result<Option<CapturedRequest>, Refusal> {
     let too_large = || {
         refusal(
@@ -782,7 +955,7 @@ async fn read_request(
         if buffer.len() > limits.max_header_bytes {
             return Err(too_large());
         }
-        if !read_more(stream, &mut buffer, busy).await {
+        if !read_more(stream, &mut buffer, busy, started).await {
             return Ok(None);
         }
     };
@@ -836,7 +1009,7 @@ async fn read_request(
             return Err(too_long());
         }
         while rest.len() < length {
-            if !read_more(stream, &mut rest, busy).await {
+            if !read_more(stream, &mut rest, busy, started).await {
                 return Ok(None);
             }
         }
@@ -854,7 +1027,7 @@ async fn read_request(
                 if rest.len() > 64 {
                     return Err(refusal(400, "malformed chunk size line".into()));
                 }
-                if !read_more(stream, &mut rest, busy).await {
+                if !read_more(stream, &mut rest, busy, started).await {
                     return Ok(None);
                 }
             };
@@ -867,7 +1040,7 @@ async fn read_request(
             }
             let needed = line_end + 2 + size + 2;
             while rest.len() < needed {
-                if !read_more(stream, &mut rest, busy).await {
+                if !read_more(stream, &mut rest, busy, started).await {
                     return Ok(None);
                 }
             }
@@ -904,13 +1077,15 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
-async fn send(stream: &mut TcpStream, reply: Reply, busy: &mut Busy) {
+async fn send(stream: &mut TcpStream, reply: Reply, busy: &mut Busy, timing: &mut TimingRecord) {
     let Reply {
         status,
         body,
         framing,
         fault,
         headers,
+        schedule,
+        tag: _,
     } = reply;
     match &fault {
         Some(WireFault::Delay(delay)) => tokio::time::sleep(*delay).await,
@@ -951,15 +1126,20 @@ async fn send(stream: &mut TcpStream, reply: Reply, busy: &mut Busy) {
     if stream.write_all(head.as_bytes()).await.is_err() {
         return;
     }
+    let start = Instant::now();
+    timing.update(|timing| timing.headers_sent = Some(start));
     let mut remaining = match fault {
         Some(WireFault::TruncateAfter(limit) | WireFault::ResetAfter(limit)) => limit,
         _ => usize::MAX,
     };
-    for piece in &pieces {
+    for (index, piece) in pieces.iter().enumerate() {
         let data = &piece[..piece.len().min(remaining)];
         remaining -= data.len();
         if data.is_empty() {
             continue;
+        }
+        if let Some(offset) = schedule.get(index) {
+            tokio::time::sleep_until((start + *offset).into()).await;
         }
         let framed = match framing {
             Framing::ContentLength => data.to_vec(),
@@ -970,17 +1150,25 @@ async fn send(stream: &mut TcpStream, reply: Reply, busy: &mut Busy) {
         if stream.write_all(&framed).await.is_err() || stream.flush().await.is_err() {
             return;
         }
+        let written = Instant::now();
+        timing.update(|timing| {
+            timing.pieces.push(written);
+            timing.body_bytes_written += data.len();
+        });
         tokio::task::yield_now().await;
     }
     match fault {
         Some(WireFault::TruncateAfter(_)) => {
+            timing.publish();
             let _ = stream.shutdown().await;
         }
         Some(WireFault::ResetAfter(_)) => {
+            timing.publish();
             tokio::time::sleep(RESET_SETTLE).await;
             let _ = stream.set_zero_linger();
         }
         Some(WireFault::HoldOpen) => {
+            timing.publish();
             busy.pause();
             let mut byte = [0; 1024];
             while matches!(stream.read(&mut byte).await, Ok(read) if read > 0) {}
@@ -989,6 +1177,9 @@ async fn send(stream: &mut TcpStream, reply: Reply, busy: &mut Busy) {
             if framing == Framing::Chunked && stream.write_all(b"0\r\n\r\n").await.is_err() {
                 return;
             }
+            let completed = Instant::now();
+            timing.update(|timing| timing.completed = Some(completed));
+            timing.publish();
             let _ = stream.shutdown().await;
         }
     }
