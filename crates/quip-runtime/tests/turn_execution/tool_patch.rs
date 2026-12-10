@@ -157,6 +157,25 @@ async fn edit_patches_are_read_inline_or_from_their_moved_details_without_argume
             .any(|block| matches!(block, ContentBlock::Resource { source, .. } if *source == full))
     );
 
+    // A moved patch whose blob file the daemon refuses to read is the
+    // daemon's failure, not a request it cannot decode.
+    let moved: BlobRef = serde_json::from_value(details["details_blob"].clone()).unwrap();
+    let file = fixture.paths.state.join("blobs").join(&moved.sha256);
+    let private = fs::metadata(&file).unwrap().permissions();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    let result = ask_patch(&mut client, large, MAX_TOOL_PATCH_BYTES).await;
+    assert!(
+        format!("{result:?}").contains("the edit's patch could not be read"),
+        "{result:?}"
+    );
+    refused(result, ErrorCode::Internal);
+    fs::set_permissions(&file, private).unwrap();
+    assert!(
+        patch(ask_patch(&mut client, large, MAX_TOOL_PATCH_BYTES).await)
+            .0
+            .is_some()
+    );
+
     // The reply is cut at the end of a line within `max_bytes`.
     let (cut, truncated, _) = patch(ask_patch(&mut client, large, 100).await);
     assert_eq!(

@@ -1012,8 +1012,12 @@ impl App {
                 view,
                 serial,
             } => self.patches.insert(tool_id, view, serial),
+            Update::ToolPatchFailed(tool_id) => self.patches.failed(tool_id),
             Update::ToolPatchSupport(supported) => {
                 self.patches.unsupported = !supported;
+                if supported {
+                    self.patches.retry();
+                }
                 self.patches.resend();
             }
             Update::Run(run) => {

@@ -186,7 +186,12 @@ pub(crate) enum Update {
         /// Counts the patch task's answers, this one included.
         serial: u64,
     },
+    /// The daemon could not send this patch; it is not asked for again
+    /// until the worker reconnects.
+    ToolPatchFailed(ToolInvocationId),
     /// Whether the daemon can send patches; it is too old when it cannot.
+    /// `true` after a reconnection also means patches that failed are worth
+    /// asking for again.
     ToolPatchSupport(bool),
     Session(Session),
     Renamed(Session),

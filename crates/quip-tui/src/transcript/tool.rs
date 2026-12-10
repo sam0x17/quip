@@ -10,6 +10,7 @@ use ratatui::{
 
 const LOADING: &str = "Loading diff…";
 const UNAVAILABLE: &str = "Diff unavailable from this daemon; quip restart to update";
+const FAILED: &str = "Diff unavailable: the daemon could not send it";
 
 /// A Pi tool box: a separator row, then a padded box of the title and body.
 /// A settled edit's body is its diff, as in Pi, whatever `expanded` says.
@@ -85,6 +86,7 @@ pub(super) fn render_tool(
             match diff {
                 EditDiff::Loading => rows.padded(LOADING, width, dim, base, true),
                 EditDiff::Unavailable => rows.padded(UNAVAILABLE, width, dim, base, true),
+                EditDiff::Failed => rows.padded(FAILED, width, dim, base, true),
                 EditDiff::Ready(view) => render_diff(rows, width, view, base),
             }
         }

@@ -92,13 +92,17 @@ pub(crate) enum EditDiff {
     Loading,
     /// The daemon is too old to send patches.
     Unavailable,
+    /// The daemon could not send the patch.
+    Failed,
     Ready(Arc<DiffView>),
 }
 
 impl PartialEq for EditDiff {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Loading, Self::Loading) | (Self::Unavailable, Self::Unavailable) => true,
+            (Self::Loading, Self::Loading)
+            | (Self::Unavailable, Self::Unavailable)
+            | (Self::Failed, Self::Failed) => true,
             (Self::Ready(left), Self::Ready(right)) => Arc::ptr_eq(left, right),
             _ => false,
         }

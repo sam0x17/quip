@@ -359,6 +359,32 @@ fn a_daemon_too_old_for_patches_shows_that_diffs_are_unavailable() {
 }
 
 #[test]
+fn a_patch_the_daemon_could_not_send_says_so_until_it_may_be_asked_again() {
+    let mut app = attached();
+    app.fullscreen = true;
+    let (actions, mut received) = mpsc::channel(16);
+    let summaries = edits(&mut app, 1);
+    let tool_id = summaries[0].tool_id;
+    draw(&mut app, 80, 24);
+    app.sync_patches(&actions);
+    assert_eq!(sent(&mut received), [vec![tool_id]]);
+    app.update(Update::ToolPatchFailed(tool_id));
+    app.sync_patches(&actions);
+    assert_eq!(sent(&mut received), [Vec::<ToolInvocationId>::new()]);
+    let screen = draw(&mut app, 80, 24);
+    assert!(
+        screen.contains(" Diff unavailable: the daemon could not send it"),
+        "{screen}"
+    );
+    assert!(!screen.contains("Loading diff"), "{screen}");
+    // The worker reconnected.
+    app.update(Update::ToolPatchSupport(true));
+    app.sync_patches(&actions);
+    assert_eq!(sent(&mut received), [vec![tool_id]]);
+    assert!(draw(&mut app, 80, 24).contains("Loading diff…"));
+}
+
+#[test]
 fn failed_and_unsettled_edits_and_other_tools_ask_for_nothing() {
     let mut app = attached();
     app.fullscreen = true;

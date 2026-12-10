@@ -34,6 +34,8 @@ pub(super) struct Patches {
     evicted: HashSet<ToolInvocationId>,
     /// Edits on screen at the last sync, whose patches are never dropped.
     on_screen: HashSet<ToolInvocationId>,
+    /// Patches the daemon could not send, until the worker reconnects.
+    failures: HashSet<ToolInvocationId>,
     /// The daemon cannot send patches.
     pub(super) unsupported: bool,
     /// The serial of the last patch taken in.
@@ -59,6 +61,7 @@ impl Patches {
         self.uses += 1;
         self.seen = self.seen.max(serial);
         self.evicted.remove(&tool_id);
+        self.failures.remove(&tool_id);
         let bytes = view.as_ref().map_or(0, |view| view.bytes());
         if let Some(old) = self.cache.insert(
             tool_id,
@@ -112,6 +115,16 @@ impl Patches {
     pub(super) fn resend(&mut self) {
         self.sent = None;
     }
+
+    /// The daemon could not send the patch of `tool_id`.
+    pub(super) fn failed(&mut self, tool_id: ToolInvocationId) {
+        self.failures.insert(tool_id);
+    }
+
+    /// Ask again for the patches that failed.
+    pub(super) fn retry(&mut self) {
+        self.failures.clear();
+    }
 }
 
 impl App {
@@ -164,6 +177,9 @@ impl App {
                         Some(Some(view)) => EditDiff::Ready(view),
                         Some(None) => continue,
                         None if self.patches.unsupported => EditDiff::Unavailable,
+                        None if self.patches.failures.contains(&summary.tool_id) => {
+                            EditDiff::Failed
+                        }
                         None => {
                             if shown {
                                 first.push(summary.tool_id);

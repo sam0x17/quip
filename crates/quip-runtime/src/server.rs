@@ -724,7 +724,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                         };
                         tokio::task::spawn_blocking(move || {
                             let (_permit, _owner) = (permit, owner);
-                            let text = record.read(&blobs, max_bytes).map_err(store_error)?;
+                            let text = record.read(&blobs, max_bytes).map_err(patch_error)?;
                             Ok(ServerResult::ToolPatch {
                                 patch: text.patch,
                                 truncated: text.truncated,
@@ -902,6 +902,18 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             let _ = written.send(());
         }
     }
+}
+
+/// A patch the daemon cannot read, such as one in a blob file that lost its
+/// private permissions, is the daemon's failure, never the request's: a
+/// client takes `InvalidRequest` to mean the daemon is too old to send
+/// patches at all.
+fn patch_error(error: quip_store::StoreError) -> ProtocolError {
+    let code = match error.code() {
+        ErrorCode::Busy => ErrorCode::Busy,
+        _ => ErrorCode::Internal,
+    };
+    protocol(code, format!("the edit's patch could not be read: {error}"))
 }
 
 fn version_mismatch(version: u32) -> ProtocolError {

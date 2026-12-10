@@ -347,6 +347,93 @@ async fn a_daemon_too_old_for_patches_is_asked_once_until_the_worker_reconnects(
     .unwrap();
 }
 
+/// A patch the daemon could not read is given up at once, without taking
+/// the daemon for one too old to send patches, and one that keeps meeting a
+/// busy daemon is given up after a few tries. Both are asked for again after
+/// the worker reconnects.
+#[tokio::test]
+async fn a_patch_the_daemon_cannot_send_is_given_up_until_the_worker_reconnects() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let ids = (0..3).map(|_| ToolInvocationId::new()).collect::<Vec<_>>();
+        let broken = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let answer = {
+            let (ids, broken) = (ids.clone(), broken.clone());
+            Arc::new(move |tool_id| {
+                if !broken.load(Ordering::SeqCst) || tool_id == ids[2] {
+                    patch(tool_id)
+                } else if tool_id == ids[0] {
+                    Err(ProtocolError {
+                        code: ErrorCode::Internal,
+                        message: "the edit's patch could not be read: blob storage requires \
+                                  private files"
+                            .into(),
+                    })
+                } else {
+                    Err(ProtocolError {
+                        code: ErrorCode::Busy,
+                        message: "journal is busy".into(),
+                    })
+                }
+            })
+        };
+        let (seen, server) = daemon(
+            listener,
+            session.clone(),
+            branch.clone(),
+            None,
+            Arc::new(Notify::new()),
+            answer,
+        );
+        let (mut worker, mut rx) = attached(paths, &session, &branch);
+        worker.want_patches(session.id, ids.clone(), 0);
+        let (mut failed, mut received) = (Vec::new(), Vec::new());
+        while failed.len() < 2 || received.is_empty() {
+            match rx.recv().await.unwrap() {
+                Update::ToolPatchFailed(tool_id) => failed.push(tool_id),
+                Update::ToolPatch { tool_id, .. } => received.push(tool_id),
+                Update::ToolPatchSupport(_) => panic!("the daemon can send patches"),
+                _ => {}
+            }
+        }
+        assert_eq!(failed, ids[..2]);
+        assert_eq!(received, [ids[2]]);
+        let asked = |id: ToolInvocationId| {
+            seen.patches
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, asked)| *asked == id)
+                .count()
+        };
+        assert_eq!(asked(ids[0]), 1);
+        assert_eq!(asked(ids[1]), super::super::patches::MAX_ATTEMPTS as usize);
+        // The terminal still lists them until it takes the failures in.
+        worker.want_patches(session.id, ids[..2].to_vec(), 1);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(asked(ids[0]), 1);
+        assert_eq!(asked(ids[1]), super::super::patches::MAX_ATTEMPTS as usize);
+
+        // After a reconnection the daemon is asked again.
+        broken.store(false, Ordering::SeqCst);
+        worker.patches.reconnected();
+        loop {
+            if let Update::ToolPatchSupport(true) = rx.recv().await.unwrap() {
+                break;
+            }
+        }
+        worker.want_patches(session.id, ids[..2].to_vec(), 1);
+        let mut again = patches(&mut rx, 2).await;
+        again.sort_by_key(|(id, _)| ids.iter().position(|known| known == id));
+        assert_eq!(again, [(ids[0], true), (ids[1], true)]);
+        drop(worker);
+        server.abort();
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn an_ephemeral_chats_patch_connections_bind_to_it_first() {
     tokio::time::timeout(Duration::from_secs(10), async {

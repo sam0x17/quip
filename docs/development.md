@@ -791,7 +791,9 @@ as jsdiff's `diffWords` chooses them. The diff comes from the patch the edit
 recorded, which the terminal fetches with `GetToolPatch` once the call's
 display facts say it has one. Until it arrives, the box shows `Loading diff…`.
 A daemon too old to send patches shows `Diff unavailable from this daemon; quip
-restart to update`. A patch the edit displayed only in part ends with `...
+restart to update`. A patch the daemon could not read, or one still failing
+after five tries against a busy or unreachable daemon, shows `Diff
+unavailable: the daemon could not send it` until the terminal reconnects. A patch the edit displayed only in part ends with `...
 (diff truncated; the full patch is saved as blob <sha12>)`. The patch arrives
 with the edit's display facts, which give the file's length after the edit, so
 line numbers are padded to the longer file's line breaks plus one and a final
@@ -1050,7 +1052,9 @@ displays the first 50 KiB and 2000 lines of its patch and saves the whole patch
 as an artifact; the reply sets `truncated` and names that artifact in `blob`.
 When the call's structured content was moved to a blob, the daemon reads the
 patch from it, off the connection task, and holds only the patch while it
-parses. `max_bytes` is 1 to 1 MiB; a longer patch is cut after its last whole
+parses. A blob it cannot read, for example one whose file is no longer
+private, is answered `Internal` (or `Busy`), never `InvalidRequest`, which a
+client takes to mean the daemon is too old for the request. `max_bytes` is 1 to 1 MiB; a longer patch is cut after its last whole
 line, and `truncated` is set. With a patch, `display` carries the edit's
 display facts, so the terminal can number the patch's lines as Pi numbers an
 edit's diff; it is absent for an edit recorded before them and from an older
