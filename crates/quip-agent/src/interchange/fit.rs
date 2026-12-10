@@ -279,6 +279,7 @@ fn fit(fitting: &Fitting<'_>, planning: Planning) -> Result<QuipFit, FitError> {
                 prompt,
                 blobs,
                 budget.saturating_mul(3),
+                "the imported node",
             ))
             .into_owned()
         });
@@ -653,12 +654,13 @@ fn images_note(images: u32) -> String {
 
 /// A request's full text, loading blob-stored parts up to `limit` bytes in
 /// all. A part that cannot be loaded keeps its preview and says how much is
-/// missing.
-fn request_text(
+/// missing and that the full text is in `place`.
+pub(crate) fn request_text(
     nodes: &[ConversationNode],
     prompt: &Prompt,
     blobs: &BlobStore,
     limit: u64,
+    place: &str,
 ) -> String {
     let content = match nodes.get(prompt.node).map(|node| &node.payload) {
         Some(NodePayload::Message(message)) if prompt.truncated => &message.content,
@@ -686,15 +688,13 @@ fn request_text(
                         if missing > 0 {
                             let _ = write!(
                                 text,
-                                "\n[… {missing} bytes of the request elided; full text in the \
-                                 imported node]"
+                                "\n[… {missing} bytes of the request elided; full text in {place}]"
                             );
                         }
                         text
                     }
                     Err(_) => format!(
-                        "{preview}\n[… {} bytes of the request elided; full text in the imported \
-                         node]",
+                        "{preview}\n[… {} bytes of the request elided; full text in {place}]",
                         source.byte_length.saturating_sub(preview.len() as u64)
                     ),
                 }
@@ -784,7 +784,7 @@ fn clip_request(text: &str, tokens: u64, counter: TokenCounter) -> String {
 
 /// Files touched (most recent first) and shell commands (oldest first) in
 /// the elided turns' tool calls.
-fn files_and_commands(turns: &[Turn]) -> (Vec<String>, Vec<String>) {
+pub(crate) fn files_and_commands(turns: &[Turn]) -> (Vec<String>, Vec<String>) {
     let mut files: Vec<String> = Vec::new();
     let mut commands: Vec<String> = Vec::new();
     for call in turns.iter().flat_map(Turn::tool_calls) {

@@ -92,8 +92,13 @@ pub struct ToolCallIr {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolResultIr {
+    /// The output, with blob-stored parts as their previews.
     pub text: String,
     pub is_error: bool,
+    /// The byte length of the full output, blob bodies included.
+    pub bytes: u64,
+    /// Part of the output is stored in a blob beyond its preview.
+    pub truncated: bool,
 }
 
 impl Conversation {
@@ -198,12 +203,18 @@ impl Conversation {
                     }
                     Role::Tool => {
                         let text = text_of(&message.content);
+                        let (bytes, truncated) = full_size(&message.content);
                         let is_error = text.starts_with("Tool reported an error:");
                         let id = message.tool_call_id.as_deref();
                         if let Some(Item::Tool { result, .. }) = turn.items.iter_mut().find(
                             |item| matches!(item, Item::Tool { call, result: None } if Some(call.id.as_str()) == id),
                         ) {
-                            *result = Some(ToolResultIr { text, is_error });
+                            *result = Some(ToolResultIr {
+                                text,
+                                is_error,
+                                bytes,
+                                truncated,
+                            });
                         }
                     }
                     Role::System => {}

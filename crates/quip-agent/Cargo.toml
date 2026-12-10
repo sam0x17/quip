@@ -32,3 +32,4 @@ regex = "1.13.2"
 
 [dev-dependencies]
 tempfile.workspace = true
+uuid.workspace = true
