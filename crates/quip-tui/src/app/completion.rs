@@ -447,10 +447,11 @@ impl Menu {
             count: self.count(),
             selected: self.selected,
             max_visible: VISIBLE_ITEMS,
-            columns: self
-                .arguments
-                .as_ref()
-                .map_or(Columns::SLASH, |arguments| columns(&arguments.prefix)),
+            columns: columns(match (&self.paths, &self.arguments) {
+                (Some(search), _) => &search.prefix,
+                (None, Some(arguments)) => &arguments.prefix,
+                (None, None) => "/",
+            }),
         };
         view.rows(width, |row| self.item(row), accent, muted)
     }
@@ -659,6 +660,21 @@ mod tests {
         assert_eq!(&editor.text()[editor.cursor()..], "END");
         editor.undo();
         assert_eq!(editor.text(), "line one\nreview @\"café notes/日\" END");
+    }
+
+    #[tokio::test]
+    async fn mention_menus_give_labels_a_fixed_32_column_layout() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("src")).unwrap();
+        std::fs::write(root.path().join("src/main.rs"), []).unwrap();
+        let mut menu = Menu::default();
+        menu.refresh_paths("see @src/ma", root.path(), false, false);
+        assert!(menu.active());
+        assert!(!menu.wait_for_paths("see @src/ma").await);
+        assert_eq!(
+            rows(&menu, 80),
+            ["→ main.rs                         src/main.rs"]
+        );
     }
 
     #[tokio::test]
