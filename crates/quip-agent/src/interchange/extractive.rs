@@ -2,11 +2,13 @@
 //!
 //! The block is always wrapped and prefaced as a record, so no model reads
 //! it as instructions. Its parts, in order: the source's own earlier summary
-//! (at most 35% of the budget, clipped at a paragraph), goals, the index of
-//! elided requests (the remainder), files and commands (at most 10%), the
-//! last assistant text before the kept window (at most 1,500 characters),
-//! outcomes and pointers. Every part is redacted with the generated-text
-//! rules before it is measured.
+//! (at most 35% of the budget, clipped at a paragraph), goals and the first
+//! request (at most 15%, each line clipped), the index of elided requests
+//! (the remainder), files and commands (at most 10%), the last assistant text
+//! before the kept window (at most 1,500 characters), outcomes and pointers.
+//! Every part is redacted with the generated-text rules before it is
+//! measured. Parts that do not fit are dropped, from the end, down to the
+//! bare wrapper; a budget too small even for that is reported.
 //!
 //! Index lines read `YYYY-MM-DD HH:MM — <first line, ≤ 180 chars>`, with
 //! runs of short replies folded. When the index does not fit, lines are
@@ -27,6 +29,18 @@ pub const SHORT_REPLY_CHARS: usize = 24;
 pub const LAST_STATE_CHARS: usize = 1_500;
 /// The first prompt among the goals keeps this many characters.
 pub const FIRST_PROMPT_CHARS: usize = 600;
+/// Share of the block that goals and the first request may take, in percent.
+pub const GOALS_SHARE_PERCENT: u64 = 15;
+/// Goal line widths, tried in order until a line fits the goals' share.
+const GOAL_LINE_CHARS: [usize; 5] = [FIRST_PROMPT_CHARS, 300, 150, 80, 40];
+
+/// A rendered summary block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SummaryBlock {
+    pub text: String,
+    /// Even the bare wrapper exceeds the budget.
+    pub over_budget: bool,
+}
 
 /// One elided or unmaterialized request.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,7 +110,7 @@ fn civil(at: TimestampMs) -> (String, String) {
 }
 
 /// Builds the block within `budget_tokens`.
-pub fn summary_block(input: &SummaryInput<'_>) -> String {
+pub fn summary_block(input: &SummaryInput<'_>) -> SummaryBlock {
     let redact = |text: &str| input.secrets.redact_generated(text).into_owned();
     let tokens = |text: &str| count_text(input.counter, text);
     let budget = input.budget_tokens;
@@ -124,19 +138,33 @@ pub fn summary_block(input: &SummaryInput<'_>) -> String {
             parts.push(prior);
         }
     }
-    let mut goals = String::new();
-    for goal in input.goals {
-        let _ = writeln!(goals, "- {}", one_line(&redact(goal), FIRST_PROMPT_CHARS));
-    }
+    let goals_share = share(budget, GOALS_SHARE_PERCENT);
+    let mut lines: Vec<(&str, &str)> = input.goals.iter().map(|goal| ("", goal.as_str())).collect();
     if let Some(first) = input.first_prompt {
-        let _ = writeln!(
-            goals,
-            "- First request: {}",
-            one_line(&redact(first), FIRST_PROMPT_CHARS)
-        );
+        lines.push(("First request: ", first));
     }
-    if !goals.is_empty() {
-        parts.push(format!("Goals:\n{}", goals.trim_end()));
+    let mut goals = String::from("Goals:\n");
+    let mut listed = 0;
+    for (label, text) in &lines {
+        let text = redact(text);
+        let line = GOAL_LINE_CHARS.iter().find_map(|width| {
+            let line = format!("- {label}{}\n", one_line(&text, *width));
+            (tokens(&goals) + tokens(&line) <= goals_share).then_some(line)
+        });
+        let Some(line) = line else {
+            break;
+        };
+        goals.push_str(&line);
+        listed += 1;
+    }
+    if listed < lines.len() && listed > 0 {
+        let more = format!("- ({} more not listed)\n", lines.len() - listed);
+        if tokens(&goals) + tokens(&more) <= goals_share {
+            goals.push_str(&more);
+        }
+    }
+    if listed > 0 {
+        parts.push(goals.trim_end().to_owned());
     }
     let mut extras: Vec<String> = Vec::new();
     let files_share = budget / 10;
@@ -202,7 +230,7 @@ pub fn summary_block(input: &SummaryInput<'_>) -> String {
     while tokens(&assemble(&parts, "", &extras)) > budget && !extras.is_empty() {
         extras.pop();
     }
-    while tokens(&assemble(&parts, "", &extras)) > budget && parts.len() > 1 {
+    while tokens(&assemble(&parts, "", &extras)) > budget && !parts.is_empty() {
         parts.pop();
     }
     let fixed = tokens(&assemble(&parts, "", &extras));
@@ -219,7 +247,15 @@ pub fn summary_block(input: &SummaryInput<'_>) -> String {
         budget.saturating_sub(fixed).saturating_sub(4),
         input.counter,
     );
-    assemble(&parts, &index, &extras)
+    let mut text = assemble(&parts, &index, &extras);
+    if tokens(&text) > budget {
+        // Even the shortest index did not fit.
+        text = assemble(&parts, "", &extras);
+    }
+    SummaryBlock {
+        over_budget: tokens(&text) > budget,
+        text,
+    }
 }
 
 /// Renders the index within `budget_tokens`, shortening it in stages.

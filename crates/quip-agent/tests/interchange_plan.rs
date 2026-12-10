@@ -587,6 +587,8 @@ fn the_summary_block_is_wrapped_bounded_and_redacted() {
         counter: TokenCounter::QuipConservative,
         secrets: &secrets,
     });
+    assert!(!block.over_budget);
+    let block = block.text;
     assert!(block.starts_with(
         "<quip-transfer-summary source=\"Codex\" generated-by=\"extractive\" covers=\"turns 1–200\">"
     ));
@@ -598,4 +600,66 @@ fn the_summary_block_is_wrapped_bounded_and_redacted() {
     assert!(
         quip_agent::context::counters::count_text(TokenCounter::QuipConservative, &block) <= 3_000
     );
+}
+
+fn goals_input<'a>(
+    goals: &'a [String],
+    first: &'a str,
+    budget: u64,
+    secrets: &'a KnownSecrets,
+) -> SummaryInput<'a> {
+    SummaryInput {
+        source: "Codex",
+        covers: Some((1, 3)),
+        prior: None,
+        goals,
+        first_prompt: Some(first),
+        index: &[],
+        files: &[],
+        commands: &[],
+        last_state: Some("The last reply."),
+        tool_errors: 0,
+        unknown_outcomes: 0,
+        pointers: None,
+        budget_tokens: budget,
+        counter: TokenCounter::QuipConservative,
+        secrets,
+    }
+}
+
+#[test]
+fn long_goals_are_clipped_to_their_share_of_the_block() {
+    let secrets = KnownSecrets::default();
+    let goals: Vec<String> = (0..6)
+        .map(|index| format!("Goal {index}: {}", "make every module faster ".repeat(30)))
+        .collect();
+    let first = "Start with the parser. ".repeat(40);
+    let count = |text: &str| {
+        quip_agent::context::counters::count_text(TokenCounter::QuipConservative, text)
+    };
+    for budget in [500, 2_000, 6_000] {
+        let block = summary_block(&goals_input(&goals, &first, budget, &secrets));
+        assert!(!block.over_budget, "{budget}");
+        assert!(
+            count(&block.text) <= budget,
+            "{} > {budget}",
+            count(&block.text)
+        );
+        assert!(block.text.ends_with("</quip-transfer-summary>"));
+    }
+    // A roomy block lists every goal and the first request.
+    let block = summary_block(&goals_input(&goals, &first, 40_000, &secrets));
+    assert!(block.text.contains("- Goal 5:"));
+    assert!(
+        block
+            .text
+            .contains("- First request: Start with the parser.")
+    );
+    // A budget too small for the bare wrapper is reported, not exceeded
+    // silently.
+    let block = summary_block(&goals_input(&goals, &first, 50, &secrets));
+    assert!(block.over_budget);
+    assert!(!block.text.contains("Goal 0"));
+    let none = summary_block(&goals_input(&goals, &first, 0, &secrets));
+    assert!(none.over_budget);
 }

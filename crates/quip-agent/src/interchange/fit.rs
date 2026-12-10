@@ -464,7 +464,9 @@ fn render_checkpoint(render: &Render<'_>) -> String {
             counter: render.counter,
             secrets: render.secrets,
         });
-        let _ = write!(body, "\n\n{block}");
+        // A block over its share still counts in the fit's estimate, which
+        // is checked against the budget.
+        let _ = write!(body, "\n\n{}", block.text);
     }
     if !plan.conversation.is_empty() {
         let _ = write!(body, "\n\n{RECENT_HEADING}\n");
