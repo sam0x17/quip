@@ -300,6 +300,30 @@ fn codex_threads_list_with_archived_ones_on_request() {
 }
 
 #[test]
+fn a_symlinked_session_folder_is_skipped_with_a_notice() {
+    let fixture = Fixture::new();
+    let config = fixture.root.join("claude-config");
+    fixture.write_claude_store(&config);
+    let slug_dir = config.join("projects").join(fixture.slug(&fixture.work()));
+    let moved = fixture.root.join("moved");
+    fs::rename(&slug_dir, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &slug_dir).unwrap();
+    let output = fixture.list(
+        &["--from", "claude", "--json"],
+        &[("CLAUDE_CONFIG_DIR", &config)],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let listing: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(listing["sessions"], json!([]));
+    assert_eq!(listing["notices"][0]["code"], "store.symlinks_skipped");
+    let output = fixture.list(&["--from", "claude"], &[("CLAUDE_CONFIG_DIR", &config)]);
+    assert!(
+        stderr(&output).starts_with("notice: 1 symlinked session files or folders"),
+        "{output:?}"
+    );
+}
+
+#[test]
 fn missing_stores_exit_7() {
     let fixture = Fixture::new();
     let missing = fixture.root.join("missing");

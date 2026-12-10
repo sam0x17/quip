@@ -4,7 +4,9 @@
 //! The crate reads no configuration and holds no secrets: callers pass the
 //! store directories (`CLAUDE_CONFIG_DIR` or `CODEX_HOME`, resolved by
 //! `quip-external-config`). Listing reads only a bounded head and tail of each
-//! file, and never follows a symlink inside a store.
+//! file. It follows a store's own `projects/`, `sessions/` or
+//! `archived_sessions/` directory when that is a symlink, but never a symlink
+//! below them.
 
 mod civil;
 pub mod claude;

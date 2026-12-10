@@ -224,6 +224,7 @@ pub fn list_external_sessions(
                 },
             )?;
             unreadable_notice(&mut notices, listing.unreadable);
+            symlink_notice(&mut notices, listing.skipped_symlinks);
             let rows = listing.sessions.into_iter().map(claude_row).collect();
             (rows, listing.truncated, listing.bounded)
         }
@@ -248,6 +249,7 @@ pub fn list_external_sessions(
                 });
             }
             unreadable_notice(&mut notices, listing.unreadable);
+            symlink_notice(&mut notices, listing.skipped_symlinks);
             let rows = listing.sessions.into_iter().map(codex_row).collect();
             (rows, listing.truncated, listing.bounded)
         }
@@ -271,6 +273,17 @@ fn unreadable_notice(notices: &mut Vec<Notice>, unreadable: u32) {
         notices.push(Notice {
             code: "store.unreadable_files",
             text: format!("{unreadable} files could not be read and were skipped."),
+        });
+    }
+}
+
+fn symlink_notice(notices: &mut Vec<Notice>, skipped: u32) {
+    if skipped > 0 {
+        notices.push(Notice {
+            code: "store.symlinks_skipped",
+            text: format!(
+                "{skipped} symlinked session files or folders inside the store were skipped; Quip does not follow links below the store's session directories."
+            ),
         });
     }
 }

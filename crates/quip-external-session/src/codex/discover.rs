@@ -4,7 +4,9 @@
 //! `archived_sessions/` (flat or dated). Compressed `.jsonl.zst` rollouts are
 //! never opened here: they are listed from the file name and the session
 //! index only, so a folder-scoped listing cannot place them and counts them
-//! instead. Subagent threads are hidden. Symlinks are skipped.
+//! instead. Subagent threads are hidden. `sessions/` and
+//! `archived_sessions/` themselves may be symlinks, but nothing below them is
+//! followed; listings count the symlinked rollouts and directories they skip.
 
 use super::{
     archived_root,
@@ -65,6 +67,8 @@ pub struct CodexListing {
     pub bounded: bool,
     /// Files that could not be read.
     pub unreadable: u32,
+    /// Symlinked rollouts and dated directories that were not followed.
+    pub skipped_symlinks: u32,
     /// Compressed rollouts left out of a folder-scoped listing because their
     /// recorded folder is unknown without decompressing them.
     pub unmatched_compressed: u32,
@@ -93,41 +97,50 @@ pub fn roots(home: &Path, include_archived: bool) -> Vec<(PathBuf, bool)> {
     roots
 }
 
-/// Every rollout file under the roots, unsorted. Returns whether a limit
-/// stopped the walk.
+/// What a walk of the roots found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RolloutFiles {
+    /// Every rollout file, unsorted.
+    pub files: Vec<CodexRolloutFile>,
+    /// A walk limit stopped the walk.
+    pub bounded: bool,
+    /// Symlinked rollouts and directories below the roots, not followed.
+    pub symlinks: u32,
+}
+
+/// Every rollout file under the roots. A root that is a symlink to a
+/// directory is walked; symlinks below the roots are not followed.
 pub fn rollout_files(
     home: &Path,
     include_archived: bool,
     limits: DiscoveryLimits,
-) -> io::Result<(Vec<CodexRolloutFile>, bool)> {
+) -> io::Result<RolloutFiles> {
     let mut walk = Walk {
-        files: Vec::new(),
+        found: RolloutFiles::default(),
         directories: 0,
-        truncated: false,
         limits,
     };
     for (root, archived) in roots(home, include_archived) {
-        match fs::symlink_metadata(&root) {
+        match fs::metadata(&root) {
             Ok(metadata) if metadata.is_dir() => walk.visit(&root, archived, 0)?,
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
     }
-    Ok((walk.files, walk.truncated))
+    Ok(walk.found)
 }
 
 struct Walk {
-    files: Vec<CodexRolloutFile>,
+    found: RolloutFiles,
     directories: usize,
-    truncated: bool,
     limits: DiscoveryLimits,
 }
 
 impl Walk {
     fn visit(&mut self, directory: &Path, archived: bool, depth: usize) -> io::Result<()> {
         if self.directories >= self.limits.max_directories {
-            self.truncated = true;
+            self.found.bounded = true;
             return Ok(());
         }
         self.directories += 1;
@@ -147,11 +160,21 @@ impl Walk {
                 }
                 continue;
             }
+            if kind.is_symlink() {
+                let rollout = entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| parse_rollout_file_name(name).is_some());
+                if rollout || fs::metadata(entry.path()).is_ok_and(|m| m.is_dir()) {
+                    self.found.symlinks += 1;
+                }
+                continue;
+            }
             if !kind.is_file() {
                 continue;
             }
-            if self.files.len() >= self.limits.max_files {
-                self.truncated = true;
+            if self.found.files.len() >= self.limits.max_files {
+                self.found.bounded = true;
                 return Ok(());
             }
             let Some(name) = entry.file_name().to_str().and_then(parse_rollout_file_name) else {
@@ -160,7 +183,7 @@ impl Walk {
             let Ok(metadata) = entry.metadata() else {
                 continue;
             };
-            self.files.push(CodexRolloutFile {
+            self.found.files.push(CodexRolloutFile {
                 name,
                 path: entry.path(),
                 archived,
@@ -201,8 +224,8 @@ pub fn find_by_id(
     include_archived: bool,
     limits: DiscoveryLimits,
 ) -> io::Result<Option<FoundById>> {
-    let (files, _) = rollout_files(home, include_archived, limits)?;
-    let mut found: Vec<_> = files
+    let mut found: Vec<_> = rollout_files(home, include_archived, limits)?
+        .files
         .into_iter()
         .filter(|file| file.name.thread_id.eq_ignore_ascii_case(thread_id))
         .collect();
@@ -243,9 +266,14 @@ pub fn list(
     limit: usize,
     limits: DiscoveryLimits,
 ) -> io::Result<CodexListing> {
-    let (files, bounded) = rollout_files(home, include_archived, limits)?;
+    let RolloutFiles {
+        files,
+        bounded,
+        symlinks,
+    } = rollout_files(home, include_archived, limits)?;
     let mut listing = CodexListing {
         bounded,
+        skipped_symlinks: symlinks,
         searched: roots(home, include_archived)
             .into_iter()
             .map(|(root, _)| root)

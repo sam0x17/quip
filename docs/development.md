@@ -739,8 +739,10 @@ Codex rollout, extended up to 1 MiB to finish a first line still open there).
 To rule out subagent and other-folder threads, a Codex listing first reads each
 rollout's first line in growing chunks, up to 1 MiB. One listing reads at most
 50,000 first lines and 5,000 heads and tails, and says when that bound rather
-than `--limit` stopped it. Listing ignores a cut or half-written line, never
-follows a symlink inside a store, and deserializes only the fields it shows. Two crates hold
+than `--limit` stopped it. Listing ignores a cut or half-written line and
+deserializes only the fields it shows. It follows a store's `projects/`,
+`sessions/` or `archived_sessions/` directory when that is a symlink, but no
+symlink below them, and a notice says how many it skipped. Two crates hold
 this code with no Tokio, HTTP or clock: `quip-external-session` (formats,
 slugs, discovery and scans) and `quip-external-config` (what each CLI would
 resolve, through allowlists that never read credential keys; later commands

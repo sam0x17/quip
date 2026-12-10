@@ -275,6 +275,7 @@ fn discovery_covers_dated_archived_and_compressed_rollouts() {
     );
     assert_eq!(listing.hidden_subagents, 1);
     assert_eq!(listing.unmatched_compressed, 1);
+    assert_eq!(listing.skipped_symlinks, 1);
 
     let with_archive = discover::list(&home, &Scope::Cwd(work.clone()), true, 10, limits).unwrap();
     assert_eq!(with_archive.sessions.len(), 3);
@@ -505,4 +506,48 @@ fn first_line_reads_are_bounded_separately_from_scans() {
     let listing = discover::list(&home, &Scope::Cwd(work), false, 10, enough).unwrap();
     assert_eq!(listing.sessions.len(), 1);
     assert!(!listing.bounded);
+}
+
+#[test]
+fn a_symlinked_sessions_root_is_followed_and_links_below_it_are_not() {
+    let (_dir, root) = temp();
+    let home = root.join("codex");
+    let work = root.join("work");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir(&work).unwrap();
+    // The user moved sessions/ to another disk and left a symlink.
+    let disk = root.join("disk/sessions");
+    let moved = disk
+        .join("2026/12/09")
+        .join(format!("rollout-2026-12-09T09-00-00-{THREAD_A}.jsonl"));
+    write_lines(&moved, &[meta(THREAD_A, &work), user_item("moved")]);
+    std::os::unix::fs::symlink(&disk, sessions_root(&home)).unwrap();
+    // A dated directory linked in from elsewhere is not followed.
+    let outside = root.join("outside/10");
+    write_lines(
+        &outside.join(format!("rollout-2026-12-10T09-00-00-{THREAD_B}.jsonl")),
+        &[meta(THREAD_B, &work), user_item("outside")],
+    );
+    std::os::unix::fs::symlink(&outside, disk.join("2026/12/10")).unwrap();
+    let limits = DiscoveryLimits::default();
+    for scope in [Scope::Cwd(work.clone()), Scope::All] {
+        let listing = discover::list(&home, &scope, false, 10, limits).unwrap();
+        let threads: Vec<_> = listing
+            .sessions
+            .iter()
+            .map(|s| s.file.name.thread_id.as_str())
+            .collect();
+        assert_eq!(threads, [THREAD_A], "{scope:?}");
+        assert_eq!(listing.skipped_symlinks, 1);
+    }
+    assert!(
+        discover::find_by_id(&home, THREAD_A, false, limits)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        discover::find_by_id(&home, THREAD_B, false, limits)
+            .unwrap()
+            .is_none()
+    );
 }

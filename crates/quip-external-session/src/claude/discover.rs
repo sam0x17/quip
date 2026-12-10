@@ -3,7 +3,9 @@
 //! Sessions are `projects/<slug>/<uuid>.jsonl`, one level below the projects
 //! root. Subagent transcripts (`<uuid>/subagents/…`) sit deeper and are never
 //! visited; a file whose first chain line is a sidechain is skipped too.
-//! Symlinked directories and files are skipped.
+//! `projects/` itself may be a symlink, but nothing below it is followed:
+//! listing a folder, the whole store and lookup by id all skip a symlinked
+//! slug directory or session file, and listings count what they skipped.
 
 use super::{ProjectsDir, SlugError, is_session_id, projects_dir, projects_root, summary};
 use crate::{DiscoveryLimits, Scope, recorded_cwd_matches, scan::ScanStats};
@@ -45,6 +47,8 @@ pub struct ClaudeListing {
     pub bounded: bool,
     /// Files that could not be read (permissions, races with a writer).
     pub unreadable: u32,
+    /// Symlinked slug directories and session files that were not followed.
+    pub skipped_symlinks: u32,
     /// The projects directories that were searched.
     pub searched: Vec<PathBuf>,
 }
@@ -103,7 +107,7 @@ pub fn find_by_id(
     let root = projects_root(config_dir);
     let mut found = Vec::new();
     let file_name = format!("{id}.jsonl");
-    for directory in project_dirs(&root, limits)?.0 {
+    for directory in project_dirs(&root, limits)?.directories {
         let path = directory.join(&file_name);
         if let Some(file) = session_file(&path, &directory) {
             found.push(file);
@@ -146,9 +150,10 @@ pub fn list(
     let mut listing = ClaudeListing::default();
     let (directories, cwd_filter) = match scope {
         Scope::All => {
-            let (directories, bounded) = project_dirs(&root, limits)?;
-            listing.bounded |= bounded;
-            (directories, None)
+            let found = project_dirs(&root, limits)?;
+            listing.bounded |= found.bounded;
+            listing.skipped_symlinks += found.symlinks;
+            (found.directories, None)
         }
         Scope::Cwd(cwd) => {
             let dir = projects_dir(config_dir, cwd)?;
@@ -164,10 +169,17 @@ pub fn list(
             listing.bounded = true;
             break;
         }
+        // The folder's own slug directory is skipped like any other symlink
+        // below `projects/`, so all three lookups agree.
+        if fs::symlink_metadata(directory).is_ok_and(|metadata| metadata.is_symlink()) {
+            listing.skipped_symlinks += 1;
+            continue;
+        }
         match session_files(directory, limits.max_files - files.len()) {
-            Ok((found, bounded)) => {
-                listing.bounded |= bounded;
-                files.extend(found);
+            Ok(found) => {
+                listing.bounded |= found.bounded;
+                listing.skipped_symlinks += found.symlinks;
+                files.extend(found.files);
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(_) => listing.unreadable += 1,
@@ -212,44 +224,91 @@ pub fn list(
     Ok(listing)
 }
 
-/// The real (non-symlink) directories under the projects root, sorted.
-fn project_dirs(root: &Path, limits: DiscoveryLimits) -> io::Result<(Vec<PathBuf>, bool)> {
+/// The directories found under the projects root.
+#[derive(Default)]
+struct ProjectDirs {
+    /// Real (non-symlink) directories, sorted.
+    directories: Vec<PathBuf>,
+    /// `max_directories` stopped the read.
+    bounded: bool,
+    /// Symlinks to directories that were not followed.
+    symlinks: u32,
+}
+
+fn project_dirs(root: &Path, limits: DiscoveryLimits) -> io::Result<ProjectDirs> {
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), false)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(ProjectDirs::default());
+        }
         Err(error) => return Err(error),
     };
-    let mut directories = Vec::new();
-    let mut truncated = false;
+    let mut found = ProjectDirs::default();
     for entry in entries.filter_map(Result::ok) {
-        if directories.len() >= limits.max_directories {
-            truncated = true;
+        if found.directories.len() >= limits.max_directories {
+            found.bounded = true;
             break;
         }
-        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            directories.push(entry.path());
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            found.directories.push(entry.path());
+        } else if kind.is_symlink() && fs::metadata(entry.path()).is_ok_and(|m| m.is_dir()) {
+            found.symlinks += 1;
         }
     }
-    directories.sort();
-    Ok((directories, truncated))
+    found.directories.sort();
+    Ok(found)
+}
+
+/// The session files found directly in one projects directory.
+struct SessionFiles {
+    files: Vec<ClaudeSessionFile>,
+    /// The `max` files were reached.
+    bounded: bool,
+    /// Symlinks named like session files that were not followed.
+    symlinks: u32,
 }
 
 /// The `<uuid>.jsonl` regular files directly in `directory`.
-fn session_files(directory: &Path, max: usize) -> io::Result<(Vec<ClaudeSessionFile>, bool)> {
-    let mut files = Vec::new();
+fn session_files(directory: &Path, max: usize) -> io::Result<SessionFiles> {
+    let mut found = SessionFiles {
+        files: Vec::new(),
+        bounded: false,
+        symlinks: 0,
+    };
     for entry in fs::read_dir(directory)?.filter_map(Result::ok) {
-        if files.len() >= max {
-            return Ok((files, true));
+        if found.files.len() >= max {
+            found.bounded = true;
+            break;
         }
-        if let Some(file) = entry_file(&entry, directory) {
-            files.push(file);
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_symlink() {
+            if is_session_file_name(&entry) {
+                found.symlinks += 1;
+            }
+            continue;
+        }
+        if let Some(file) = entry_file(&entry, kind, directory) {
+            found.files.push(file);
         }
     }
-    Ok((files, false))
+    Ok(found)
 }
 
-fn entry_file(entry: &DirEntry, directory: &Path) -> Option<ClaudeSessionFile> {
-    if !entry.file_type().ok()?.is_file() {
+fn is_session_file_name(entry: &DirEntry) -> bool {
+    entry
+        .file_name()
+        .to_str()
+        .and_then(|name| name.strip_suffix(".jsonl"))
+        .is_some_and(is_session_id)
+}
+
+fn entry_file(entry: &DirEntry, kind: fs::FileType, directory: &Path) -> Option<ClaudeSessionFile> {
+    if !kind.is_file() {
         return None;
     }
     session_file(&entry.path(), directory)

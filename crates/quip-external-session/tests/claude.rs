@@ -249,6 +249,7 @@ fn listing_is_newest_first_and_skips_subagents_and_empty_files() {
         .collect();
     assert_eq!(ids, [ID_B, ID_A]);
     assert!(!listing.truncated);
+    assert_eq!(listing.skipped_symlinks, 1);
     assert_eq!(
         listing.sessions[0].summary.title.as_ref().unwrap().0,
         "newer"
@@ -371,4 +372,43 @@ fn truncated_means_another_session_would_have_been_listed() {
     let listing = discover::list(&config, &Scope::Cwd(work), 1, limits).unwrap();
     assert_eq!(listing.sessions.len(), 1);
     assert!(listing.truncated && !listing.bounded);
+}
+
+#[test]
+fn symlinks_below_projects_are_skipped_by_every_lookup() {
+    let (_dir, root) = temp();
+    let config = root.join("config");
+    let work = root.join("work");
+    fs::create_dir_all(&config).unwrap();
+    fs::create_dir(&work).unwrap();
+    let disk = root.join("disk/projects");
+    let moved = disk.join(slug(&work).unwrap());
+    write_lines(
+        &moved.join(format!("{ID_A}.jsonl")),
+        &[user(ID_A, &work, "moved")],
+    );
+    let limits = DiscoveryLimits::default();
+    let lookups = || {
+        let folder = discover::list(&config, &Scope::Cwd(work.clone()), 10, limits).unwrap();
+        let all = discover::list(&config, &Scope::All, 10, limits).unwrap();
+        let by_id = discover::find_by_id(&config, ID_A, limits).unwrap();
+        (folder, all, by_id)
+    };
+
+    // `projects/` itself moved to another disk behind a symlink is followed.
+    std::os::unix::fs::symlink(&disk, projects_root(&config)).unwrap();
+    let (folder, all, by_id) = lookups();
+    assert_eq!(folder.sessions.len(), 1);
+    assert_eq!(all.sessions.len(), 1);
+    assert!(by_id.is_some());
+    assert_eq!((folder.skipped_symlinks, all.skipped_symlinks), (0, 0));
+
+    // A symlinked slug directory below it is skipped by all three lookups.
+    fs::remove_file(projects_root(&config)).unwrap();
+    fs::create_dir(projects_root(&config)).unwrap();
+    std::os::unix::fs::symlink(&moved, projects_root(&config).join(slug(&work).unwrap())).unwrap();
+    let (folder, all, by_id) = lookups();
+    assert!(folder.sessions.is_empty() && all.sessions.is_empty());
+    assert!(by_id.is_none());
+    assert_eq!((folder.skipped_symlinks, all.skipped_symlinks), (1, 1));
 }
