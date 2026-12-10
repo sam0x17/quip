@@ -4,14 +4,13 @@
 mod paths;
 
 use crate::editor::{EditError, Editor};
+use quip_types::UiPreferences;
 use ratatui::{
     style::Style,
     text::{Line, Span},
 };
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
-
-const VISIBLE_ITEMS: usize = 5;
 
 pub(super) const COMMANDS: &[(&str, &str)] = &[
     ("settings", "Open settings menu"),
@@ -80,7 +79,6 @@ pub(crate) fn is_builtin(name: &str) -> bool {
         || matches!(name, "help" | "pause" | "run-resume" | "older" | "latest")
 }
 
-#[derive(Default)]
 pub(super) struct Menu {
     start: usize,
     matches: Vec<usize>,
@@ -88,6 +86,23 @@ pub(super) struct Menu {
     templates: Vec<(String, String)>,
     extensions: Vec<(String, String)>,
     paths: Option<paths::Search>,
+    /// Rows shown at once, `[ui].autocomplete_max_visible`. Page keys move
+    /// by it.
+    max_visible: usize,
+}
+
+impl Default for Menu {
+    fn default() -> Self {
+        Self {
+            start: 0,
+            matches: Vec::new(),
+            selected: 0,
+            templates: Vec::new(),
+            extensions: Vec::new(),
+            paths: None,
+            max_visible: usize::from(UiPreferences::DEFAULT_AUTOCOMPLETE_MAX_VISIBLE),
+        }
+    }
 }
 
 /// Pi joins an argument hint and a description with an em dash.
@@ -103,6 +118,15 @@ fn describe(description: &str, hint: Option<&str>) -> String {
 }
 
 impl Menu {
+    /// Shows `rows` items at once, clamped to 3 to 20 as Pi's editor clamps
+    /// `autocompleteMaxVisible`.
+    pub(super) fn set_max_visible(&mut self, rows: u8) {
+        self.max_visible = usize::from(rows.clamp(
+            UiPreferences::MIN_AUTOCOMPLETE_MAX_VISIBLE,
+            UiPreferences::MAX_AUTOCOMPLETE_MAX_VISIBLE,
+        ));
+    }
+
     pub(super) fn set_templates(&mut self, templates: &[quip_types::PromptTemplateInfo]) {
         self.close();
         self.templates = templates
@@ -258,8 +282,8 @@ impl Menu {
         self.selected = match (down, page) {
             (true, false) => (self.selected + 1) % count,
             (false, false) => (self.selected + count - 1) % count,
-            (true, true) => (self.selected + VISIBLE_ITEMS).min(count - 1),
-            (false, true) => self.selected.saturating_sub(VISIBLE_ITEMS),
+            (true, true) => (self.selected + self.max_visible).min(count - 1),
+            (false, true) => self.selected.saturating_sub(self.max_visible),
         };
     }
 
@@ -310,11 +334,11 @@ impl Menu {
             .min(width.saturating_sub(6).max(1));
         let first = self
             .selected
-            .saturating_sub(VISIBLE_ITEMS / 2)
-            .min(count.saturating_sub(VISIBLE_ITEMS));
+            .saturating_sub(self.max_visible / 2)
+            .min(count.saturating_sub(self.max_visible));
         let mut rows: Vec<_> = (0..count)
             .skip(first)
-            .take(VISIBLE_ITEMS)
+            .take(self.max_visible)
             .map(|row| {
                 let (name, description) = self.item(row);
                 let selected = row == self.selected;
@@ -343,7 +367,7 @@ impl Menu {
                 }
             })
             .collect();
-        if count > VISIBLE_ITEMS {
+        if count > self.max_visible {
             let hint = format!("  ({}/{})", self.selected + 1, count);
             rows.push(Line::styled(truncate(&hint, width), muted));
         }
@@ -586,5 +610,46 @@ mod tests {
         assert!(!menu.open());
         menu.refresh("old\n/res");
         assert!(!menu.open());
+    }
+
+    #[test]
+    fn the_menu_shows_and_pages_by_the_saved_number_of_rows() {
+        let rows = |menu: &Menu| -> Vec<String> {
+            menu.render(100, Style::default(), Style::default())
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+        let mut menu = Menu::default();
+        menu.set_max_visible(3);
+        menu.refresh("/");
+        let count = menu.matches.len();
+        let shown = rows(&menu);
+        assert_eq!(shown.len(), 4, "{shown:?}");
+        assert!(shown[0].starts_with("→ settings"));
+        assert_eq!(shown[3], format!("  (1/{count})"));
+        menu.move_selection(true, true);
+        assert_eq!(menu.selected, 3);
+        assert_eq!(rows(&menu)[3], format!("  (4/{count})"));
+        menu.move_selection(false, true);
+        assert_eq!(menu.selected, 0);
+
+        // Twenty rows show every match of a short list without a counter.
+        menu.set_max_visible(20);
+        menu.refresh("/s");
+        let matches = menu.matches.len();
+        assert!(matches <= 20);
+        assert_eq!(rows(&menu).len(), matches);
+        menu.refresh("/");
+        assert_eq!(rows(&menu).len(), 21);
+        menu.move_selection(true, true);
+        assert_eq!(menu.selected, 20);
+
+        // Pi clamps the size to 3..=20.
+        menu.set_max_visible(1);
+        assert_eq!(menu.max_visible, 3);
+        menu.set_max_visible(99);
+        assert_eq!(menu.max_visible, 20);
+        assert_eq!(Menu::default().max_visible, 5);
     }
 }

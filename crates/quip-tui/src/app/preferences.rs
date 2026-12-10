@@ -54,6 +54,7 @@ impl App {
     /// are read when they are used, the editor padding at each frame.
     pub(super) fn apply_ui(&mut self, ui: UiPreferences) {
         self.preferences.ui = ui;
+        self.input.menu.set_max_visible(ui.autocomplete_max_visible);
     }
 
     /// The status line takes a startup settings error once a chat opens.
@@ -153,12 +154,17 @@ mod tests {
         let ui = UiPreferences {
             quiet_startup: QuietStartup::Header,
             editor_padding_x: 2,
+            autocomplete_max_visible: 3,
             ..UiPreferences::default()
         };
         app.apply_startup_settings(snapshot(ui));
         assert_eq!(app.preferences.ui, ui);
         assert_eq!(app.preferences.quiet_startup, QuietStartup::Header);
         assert!(app.preferences.startup_error.is_none());
+        app.editor.set_text("/").unwrap();
+        app.refresh_completion();
+        let shown = app.completion_rows(100, Default::default(), Default::default());
+        assert_eq!(shown.len(), 4);
         // A later `[ui]` table leaves the header as it started.
         app.apply_ui(UiPreferences::default());
         assert_eq!(app.preferences.quiet_startup, QuietStartup::Header);
