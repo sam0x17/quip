@@ -592,6 +592,15 @@ pub enum ClientAction {
         offset: u32,
         limit: u32,
     },
+    /// This chat's nodes after `after`, on every branch, in the order they
+    /// were appended, so each comes after its parent. `after` must be one of
+    /// the chat's nodes. Bounded as [`ClientAction::ReadEvents`] pages are;
+    /// continue from the last returned node.
+    ReadSessionNodes {
+        session_id: SessionId,
+        after: Option<NodeId>,
+        limit: u32,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -671,6 +680,7 @@ pub enum ServerResult {
     // jsonl-rpc.
     EventWait(Box<EventWait>),
     Context(Box<ContextPage>),
+    SessionNodes(Vec<ConversationNode>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]

@@ -66,3 +66,46 @@ fn read_context_and_its_page_keep_their_wire_shapes() {
     };
     assert_eq!(*read, page);
 }
+
+#[test]
+fn read_session_nodes_and_its_page_keep_their_wire_shapes() {
+    let action = ClientAction::ReadSessionNodes {
+        session_id: SESSION.parse().unwrap(),
+        after: Some(NODE.parse().unwrap()),
+        limit: 256,
+    };
+    let wire = json!({"type":"read_session_nodes","data":{
+        "session_id":SESSION,"after":NODE,"limit":256
+    }});
+    assert_eq!(serde_json::to_value(&action).unwrap(), wire);
+    // The first page may leave the cursor out.
+    let first: ClientAction = serde_json::from_value(json!({"type":"read_session_nodes","data":{
+        "session_id":SESSION,"limit":256
+    }}))
+    .unwrap();
+    assert!(matches!(
+        first,
+        ClientAction::ReadSessionNodes {
+            after: None,
+            limit: 256,
+            ..
+        }
+    ));
+
+    let node = ConversationNode {
+        id: NODE.parse().unwrap(),
+        session_id: SESSION.parse().unwrap(),
+        branch_id: BRANCH.parse().unwrap(),
+        parent: None,
+        payload: NodePayload::Message(Message::text(Role::User, "hello")),
+        created_at: 1_700_000_000_000,
+    };
+    let answer = ServerResult::SessionNodes(vec![node.clone()]);
+    let wire = serde_json::to_value(&answer).unwrap();
+    assert_eq!(wire["type"], "session_nodes");
+    assert_eq!(wire["data"][0], serde_json::to_value(&node).unwrap());
+    let ServerResult::SessionNodes(read) = serde_json::from_value(wire).unwrap() else {
+        panic!("expected session nodes");
+    };
+    assert_eq!(read, [node]);
+}

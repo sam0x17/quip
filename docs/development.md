@@ -1022,6 +1022,8 @@ from an offset, oldest first, each with the node it comes from and that node's
 time, plus the branch and context revision projected and the total count, which
 `limit: 0` reads alone. Each read projects the whole context within the
 executor's limits, so a client caches the total by branch and context revision.
+`ReadSessionNodes` pages all of a chat's nodes, on every branch, in the order
+they were appended, which puts each after its parent.
 These actions are additive, so the local protocol version is unchanged; a daemon
 from before them answers with a `quip restart` hint. The TUI, print mode and
 `quip rpc` still poll.

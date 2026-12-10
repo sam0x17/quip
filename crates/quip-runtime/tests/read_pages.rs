@@ -1,7 +1,8 @@
 #![cfg(all(feature = "client", feature = "server"))]
 
 //! The session RPC's page reads against a running daemon without inference:
-//! `ReadContext` pages a chat's model context as the executor projects it.
+//! `ReadContext` pages a chat's model context as the executor projects it,
+//! and `ReadSessionNodes` pages its nodes in the order they were appended.
 
 use quip_agent::context::project_native;
 use quip_runtime::{Client, RuntimeError, RuntimePaths, import_session, serve};
@@ -405,6 +406,146 @@ async fn an_ephemeral_chats_context_is_read_from_its_own_journal() {
     // An unbound connection reads the durable journal, which lacks the chat.
     rejected(
         bounded(durable.request(reading(chat.id, 0, 10))).await,
+        ErrorCode::NotFound,
+    );
+    daemon.stop().await;
+}
+
+async fn nodes(
+    client: &mut Client,
+    session_id: SessionId,
+    after: Option<NodeId>,
+    limit: u32,
+) -> Vec<ConversationNode> {
+    match ask(
+        client,
+        ClientAction::ReadSessionNodes {
+            session_id,
+            after,
+            limit,
+        },
+    )
+    .await
+    {
+        ServerResult::SessionNodes(nodes) => nodes,
+        other => panic!("expected session nodes, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn session_node_pages_read_every_branch_in_append_order() {
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start().await;
+    let chat = fixture.import(&mut client, "branches-v3").await;
+    let mut read: Vec<ConversationNode> = Vec::new();
+    loop {
+        let after = read.last().map(|node| node.id);
+        let page = nodes(&mut client, chat.id, after, 3).await;
+        if page.is_empty() {
+            break;
+        }
+        assert!(page.len() <= 3);
+        read.extend(page);
+    }
+    // The tree lists the same nodes newest first.
+    let ServerResult::SessionTree(tree) = ask(
+        &mut client,
+        ClientAction::ReadSessionTree {
+            session_id: chat.id,
+            after: None,
+            limit: 1000,
+        },
+    )
+    .await
+    else {
+        panic!("expected the session tree");
+    };
+    assert!(tree.next.is_none());
+    assert_eq!(
+        read.iter().map(|node| node.id).collect::<Vec<_>>(),
+        tree.entries
+            .iter()
+            .rev()
+            .map(|entry| entry.id)
+            .collect::<Vec<_>>()
+    );
+    let branches: std::collections::HashSet<_> = read.iter().map(|node| node.branch_id).collect();
+    assert!(branches.len() > 1, "the fixture has several branches");
+    for node in &read {
+        let ServerResult::SessionNode(stored) = ask(
+            &mut client,
+            ClientAction::GetSessionNode {
+                session_id: chat.id,
+                node_id: node.id,
+            },
+        )
+        .await
+        else {
+            panic!("expected a node");
+        };
+        assert_eq!(*stored, *node);
+    }
+    // Another chat's node is no cursor for this one.
+    let other = fixture.session(&mut client).await;
+    rejected(
+        bounded(client.request(ClientAction::ReadSessionNodes {
+            session_id: other.id,
+            after: Some(read[0].id),
+            limit: 10,
+        }))
+        .await,
+        ErrorCode::InvalidRequest,
+    );
+    rejected(
+        bounded(client.request(ClientAction::ReadSessionNodes {
+            session_id: SessionId::new(),
+            after: None,
+            limit: 10,
+        }))
+        .await,
+        ErrorCode::NotFound,
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn an_ephemeral_chats_nodes_are_read_from_its_own_journal() {
+    let fixture = Fixture::new();
+    let (daemon, mut durable) = fixture.start().await;
+    let mut owner = fixture.connect().await;
+    let open = ClientAction::OpenEphemeral {
+        request: Box::new(fixture.create()),
+        environment: InlineEnvironment(String::new()),
+    };
+    let CommandResult::Session(chat) = (match ask(&mut owner, open).await {
+        ServerResult::Command(outcome) => outcome.result,
+        other => panic!("expected the ephemeral chat, got {other:?}"),
+    }) else {
+        panic!("expected a session");
+    };
+    append(&mut owner, &chat, Role::User, "first").await;
+    append(&mut owner, &chat, Role::Assistant, "second").await;
+    let read = nodes(&mut owner, chat.id, None, 10).await;
+    assert_eq!(
+        read.iter()
+            .map(|node| node.payload.clone())
+            .collect::<Vec<_>>(),
+        [
+            NodePayload::Message(Message::text(Role::User, "first")),
+            NodePayload::Message(Message::text(Role::Assistant, "second")),
+        ]
+    );
+    assert_eq!(
+        nodes(&mut owner, chat.id, Some(read[0].id), 10).await,
+        read[1..]
+    );
+    rejected(
+        bounded(durable.request(ClientAction::ReadSessionNodes {
+            session_id: chat.id,
+            after: None,
+            limit: 10,
+        }))
+        .await,
         ErrorCode::NotFound,
     );
     daemon.stop().await;

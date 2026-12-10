@@ -1214,5 +1214,10 @@ fn dispatch(
         ClientAction::GetMailbox { session_id } => {
             ServerResult::Mailbox(store.mailbox_cursor(session_id)?)
         }
+        ClientAction::ReadSessionNodes {
+            session_id,
+            after,
+            limit,
+        } => ServerResult::SessionNodes(store.read_session_nodes(session_id, after, limit)?),
     })
 }

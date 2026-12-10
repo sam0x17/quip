@@ -525,6 +525,40 @@ impl Store {
         .collect()
     }
 
+    /// One chat's nodes after `after`, in the order they were appended, read
+    /// through the `nodes_session` index. Every node comes after its parent.
+    /// `after` is an exclusive cursor and must be one of this chat's nodes.
+    /// Pages are bounded as [`Store::read_events`] pages are; continue from
+    /// the last returned node.
+    pub fn read_session_nodes(
+        &self,
+        session_id: SessionId,
+        after: Option<NodeId>,
+        limit: u32,
+    ) -> Result<Vec<ConversationNode>> {
+        query_limit(limit)?;
+        let c = &self.connection;
+        session(c, session_id)?;
+        let ordinal = match after {
+            None => 0,
+            Some(node_id) => c
+                .query_row(
+                    "SELECT ordinal FROM nodes WHERE id = ?1 AND session_id = ?2",
+                    params![node_id.to_string(), session_id.to_string()],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?
+                .ok_or_else(|| {
+                    StoreError::Invalid("node cursor does not belong to this session".into())
+                })?,
+        };
+        page_records(
+            c,
+            "SELECT record FROM nodes INDEXED BY nodes_session WHERE session_id = ?1 AND ordinal > ?2 ORDER BY ordinal LIMIT ?3",
+            params![session_id.to_string(), ordinal, limit],
+        )
+    }
+
     /// Only the current daemon directory-lock owner may invoke recovery.
     /// Prepared invocations never crossed the dispatch boundary and stay prepared.
     pub fn recover_interrupted(&mut self, now: TimestampMs) -> Result<Vec<Run>> {
