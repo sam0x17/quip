@@ -66,6 +66,17 @@ Base modules:
   session on cue, and can require a bearer token. It records the methods,
   call parameters and bearer tokens it received, and a request that breaks
   the protocol's headers fails `finish`.
+- `extension`: `ExtensionScript`, a native extension generated the same
+  way. It speaks the newline-delimited JSON extension protocol as literal
+  frames, which the self-tests decode with `quip_tools::extension`, so
+  protocol drift fails a test rather than a build. Each tool answers its
+  invocations with scripted `InvokeBehavior`s: output, an exit, a hang, a
+  stall, a truncated line, a line that is not JSON, an oversized result, or
+  a result for another request ID. Commands reply with output and an
+  optional panel, declared or not. It can select another protocol revision,
+  leave out cancellation, or stop reading after `describe`, and has the
+  ledger, PID, environment and start-condition knobs of `StdioScript`. Its
+  ledger records tool names, `/command` for commands and `(shutdown)`.
 - `script`: `pids` and `environment` read the PID files and environment
   dumps that the generated fakes write.
 - `fault`: the `quip_types::fault` plan types, and `wait_reached`, which

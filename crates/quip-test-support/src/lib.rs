@@ -4,6 +4,7 @@
 pub mod bounded;
 pub mod canary;
 pub mod dirs;
+pub mod extension;
 pub mod fault;
 pub mod fixture_bin;
 pub mod http;

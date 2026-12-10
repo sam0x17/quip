@@ -41,5 +41,7 @@ uuid.workspace = true
 [dev-dependencies]
 # The provider self-tests drive the fakes with Quip's own streaming client.
 quip-models.workspace = true
+# The extension self-tests decode the fake's frames with the protocol's codec.
+quip-tools = { workspace = true, features = ["sdk"] }
 # The fault self-tests stop and kill real processes at fault points.
 quip-types = { workspace = true, features = ["fault-injection"] }

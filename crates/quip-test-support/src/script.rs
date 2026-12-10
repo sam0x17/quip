@@ -1,6 +1,7 @@
-//! Generated POSIX shell fakes such as
-//! [`StdioScript`](crate::mcp::StdioScript): the parts they share, and
-//! readers for the files they write.
+//! Generated POSIX shell fakes: the parts that
+//! [`StdioScript`](crate::mcp::StdioScript) and
+//! [`ExtensionScript`](crate::extension::ExtensionScript) share, and readers
+//! for the files they write.
 //!
 //! Stdio fakes are shell scripts rather than re-executed test binaries:
 //! libtest writes to standard output before a helper's body runs, which would
@@ -182,6 +183,11 @@ esac
 /// A line that prints `fields`, a JSON object, with `"id": $id` added as its
 /// first member.
 pub(crate) fn print_with_id(fields: &Value) -> String {
+    print_with_id_from("\"$id\"", fields)
+}
+
+/// [`print_with_id`] with the ID taken from `id`, one shell word.
+pub(crate) fn print_with_id_from(id: &str, fields: &Value) -> String {
     let text = serde_json::to_string(fields).expect("serialize a frame");
     let rest = text
         .strip_prefix('{')
@@ -192,7 +198,7 @@ pub(crate) fn print_with_id(fields: &Value) -> String {
         format!(",{rest}")
     };
     format!(
-        "printf '%s%s%s\\n' {} \"$id\" {}\n",
+        "printf '%s%s%s\\n' {} {id} {}\n",
         shell_quote("{\"id\":"),
         shell_quote(&rest)
     )
