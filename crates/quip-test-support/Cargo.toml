@@ -29,6 +29,7 @@ default = []
 [dependencies]
 rustix = { workspace = true, features = ["fs", "process", "pty", "termios"] }
 serde_json.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 

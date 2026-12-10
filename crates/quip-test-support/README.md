@@ -41,6 +41,13 @@ Base modules:
   `/v1/chat/completions` with an optional oMLX-style `/v1/tokenize` route. It
   exposes the request bodies, which are the model context, and counts requests
   that contain a string.
+- `oracle`: checks of what an interrupted write may leave behind. A document
+  must equal one of the allowed versions byte for byte, only a hidden
+  `.<name>.<id>.tmp` may sit beside it, and `DirSnapshot` records the bytes,
+  permission bits and inode of every entry in a tree, so a test can prove that
+  a refused operation changed nothing.
+- `ledger`: `EffectLedger`, a file that a tool, hook or fake appends one line
+  to per external effect, so a test can prove an effect ran exactly once.
 
 The `quip-pty-exec PROGRAM [ARGS...]` binary starts a new session, makes its
 standard input (a pseudo-terminal) the controlling terminal and replaces

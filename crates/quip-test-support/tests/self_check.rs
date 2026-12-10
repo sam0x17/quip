@@ -9,6 +9,8 @@ mod dirs;
 mod http;
 #[path = "self_check/manifest.rs"]
 mod manifest;
+#[path = "self_check/oracle.rs"]
+mod oracle;
 #[path = "self_check/process.rs"]
 mod process;
 #[path = "self_check/provider.rs"]
