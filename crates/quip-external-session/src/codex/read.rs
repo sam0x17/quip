@@ -11,18 +11,26 @@
 //! What the result holds:
 //!
 //! - The effective history after `thread_rolled_back` events: each drops the
-//!   newest N user turns and everything after them.
+//!   newest N user turns and everything after them. A user turn starts where
+//!   Codex 0.175 says one does: at a user message that is not contextual
+//!   ([`super::is_contextual_fragment`]) and not a compaction summary, at an
+//!   agent message (a `response_item` or an older `inter_agent_communication`
+//!   record), or at an assistant message that is an inter-agent message in
+//!   JSON. Realtime end-of-call input never starts one.
 //! - The summary of the latest `compacted` record whose summary is readable,
 //!   and the prompts before it as an index. A thread that starts from a
 //!   checkpoint (a fork or a new context window) also indexes the prompts
 //!   that checkpoint retains. A compaction whose summary is only encrypted is
 //!   ignored, so the raw history before it stays.
 //! - Genuine prompts (user messages that are neither harness context nor goal
-//!   auto-continues), each marked with how an event confirmed it.
+//!   auto-continues), each marked with how an event confirmed it. A message
+//!   is harness context when any of its text items is.
 //! - The newest whole turns that fit the materialization window; older turns
 //!   only as index lines.
 
-use super::{GOAL_PREFIX, is_injected, request_text, summary::Git, summary::Source};
+use super::{
+    GOAL_PREFIX, is_contextual_fragment, is_injected, request_text, summary::Git, summary::Source,
+};
 use crate::{
     de::lenient,
     lines::{
@@ -214,8 +222,10 @@ pub struct ReadStats {
     /// Known lines that carry no conversation (events, world state, usage
     /// records, repeated turn contexts).
     pub metadata_lines: u32,
-    /// Developer and system messages, injected context, tool declarations
-    /// and transfer markers, spliced out.
+    /// Developer and system messages, injected context (user shell commands,
+    /// subagent notifications and the rest of Codex's contextual fragments),
+    /// compaction summaries recorded as user messages, tool declarations and
+    /// transfer markers, spliced out.
     pub harness_items: u32,
     /// `thread_rolled_back` events applied.
     pub rollbacks: u32,
@@ -373,6 +383,8 @@ enum Class {
     Goal,
     /// Assistant and agent messages, reasoning and notes.
     Content,
+    /// An older `inter_agent_communication` record.
+    Mail,
     Call,
     Output,
     /// A changed model or effort.
@@ -385,6 +397,14 @@ enum Class {
         summary: Option<String>,
         retained: Vec<Box<str>>,
     },
+}
+
+/// The start of a user turn: the position in `history` where its first item
+/// is or would be, and the Codex turn it came in.
+#[derive(Clone, Copy, Debug)]
+struct Boundary {
+    position: usize,
+    turn: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -401,8 +421,8 @@ struct Scan<'a> {
     turns: Vec<TurnInfo>,
     current_turn: Option<usize>,
     history: Vec<Head<'a>>,
-    /// Positions in `history` of genuine prompts, for rollbacks.
-    prompt_positions: Vec<usize>,
+    /// Where each user turn starts, for rollbacks.
+    boundaries: Vec<Boundary>,
     confirmations: Vec<(Option<usize>, u64, ConfirmKind)>,
     last_context: Option<(Option<String>, Option<String>)>,
     /// Position in `history` of the current turn's token count.
@@ -454,9 +474,20 @@ impl<'a> Scan<'a> {
             match envelope.kind.as_deref() {
                 Some("session_meta") => self.meta(payload),
                 Some("response_item") => {
-                    if let Some(class) = self.response_item(payload) {
+                    let end_input = envelope
+                        .metadata
+                        .is_some_and(|metadata| metadata.realtime_session_end_input == Some(true));
+                    let (class, boundary) = self.response_item(payload);
+                    if boundary && !end_input {
+                        self.boundary();
+                    }
+                    if let Some(class) = class {
                         self.push(head(class));
                     }
+                }
+                Some("inter_agent_communication") => {
+                    self.boundary();
+                    self.push(head(Class::Mail));
                 }
                 Some("event_msg") => self.event(payload, head(Class::Aborted)),
                 Some("turn_context") => {
@@ -493,11 +524,16 @@ impl<'a> Scan<'a> {
         Ok(())
     }
 
+    /// Marks a user turn starting at the next item.
+    fn boundary(&mut self) {
+        self.boundaries.push(Boundary {
+            position: self.history.len(),
+            turn: self.current_turn,
+        });
+    }
+
     fn push(&mut self, mut head: Head<'a>) {
         head.turn = self.current_turn;
-        if matches!(head.class, Class::Prompt { .. }) {
-            self.prompt_positions.push(self.history.len());
-        }
         if matches!(head.class, Class::TokenCount) {
             // Only a turn's last token count is kept.
             if let Some((turn, position)) = self.turn_usage
@@ -507,11 +543,13 @@ impl<'a> Scan<'a> {
             {
                 self.history.remove(position);
                 self.stats.metadata_lines += 1;
-                for prompt in self.prompt_positions.iter_mut().rev() {
-                    if *prompt < position {
+                // A turn that starts at the removed item now starts at what
+                // followed it, at the same position.
+                for boundary in self.boundaries.iter_mut().rev() {
+                    if boundary.position <= position {
                         break;
                     }
-                    *prompt -= 1;
+                    boundary.position -= 1;
                 }
             }
             self.turn_usage = Some((head.turn, self.history.len()));
@@ -541,58 +579,72 @@ impl<'a> Scan<'a> {
             meta.source.as_deref() == Some("subagent") || payload.parent_thread_id.is_some();
     }
 
-    fn response_item(&mut self, payload: Payload) -> Option<Class> {
+    /// The item's class, if it is kept, and whether a user turn starts at it.
+    fn response_item(&mut self, payload: Payload) -> (Option<Class>, bool) {
         let class = match payload.kind.as_deref() {
             Some("message") => match payload.role.as_deref() {
                 Some("user") => {
-                    let (text, images) = payload.content.map(Content::text).unwrap_or_default();
+                    let content = payload.content;
+                    let contextual = content.as_ref().is_some_and(|content| {
+                        content.any_text(is_contextual_fragment)
+                            || content.any_text(is_summary_message)
+                    });
+                    let (text, images) = content.map(Content::text).unwrap_or_default();
                     let trimmed = text.trim_start();
                     if trimmed.starts_with(GOAL_PREFIX) {
-                        Class::Goal
-                    } else if is_injected(&text)
+                        return (Some(Class::Goal), !contextual);
+                    } else if contextual
+                        || is_injected(&text)
                         || trimmed.starts_with(IMPORTED_MARKER)
                         || (text.trim().is_empty() && images == 0)
                     {
+                        // Older harness prefixes and transfer markers still
+                        // start a turn in Codex; contextual fragments do not.
                         self.stats.harness_items += 1;
-                        return None;
+                        return (None, !contextual);
                     } else {
-                        Class::Prompt {
-                            hash: normalized_hash(&text),
-                            index: one_line(request_text(&text), MAX_INDEX_CHARS).into(),
-                            confirmation: Confirmation::PrefixOnly,
-                        }
+                        return (
+                            Some(Class::Prompt {
+                                hash: normalized_hash(&text),
+                                index: one_line(request_text(&text), MAX_INDEX_CHARS).into(),
+                                confirmation: Confirmation::PrefixOnly,
+                            }),
+                            true,
+                        );
                     }
                 }
-                Some("assistant") => Class::Content,
+                Some("assistant") => {
+                    let mail = payload.content.as_ref().is_some_and(Content::is_mail);
+                    return (Some(Class::Content), mail);
+                }
                 _ => {
                     self.stats.harness_items += 1;
-                    return None;
+                    return (None, false);
                 }
             },
-            Some("agent_message" | "reasoning" | "web_search_call" | "image_generation_call") => {
-                Class::Content
-            }
+            Some("agent_message") => return (Some(Class::Content), true),
+            Some("reasoning" | "web_search_call" | "image_generation_call") => Class::Content,
             Some("tool_search_call" | "tool_search_output") => Class::Content,
             Some("function_call" | "custom_tool_call" | "local_shell_call") => Class::Call,
             Some("function_call_output" | "custom_tool_call_output") => Class::Output,
             Some("compaction" | "compaction_summary" | "context_compaction") => {
                 self.stats.encrypted_items += 1;
-                return None;
+                return (None, false);
             }
             Some("additional_tools") => {
                 self.stats.harness_items += 1;
-                return None;
+                return (None, false);
             }
             Some("configuration_update" | "compaction_trigger") => {
                 self.stats.metadata_lines += 1;
-                return None;
+                return (None, false);
             }
             _ => {
                 self.stats.unknown_types += 1;
-                return None;
+                return (None, false);
             }
         };
-        Some(class)
+        (Some(class), false)
     }
 
     fn event(&mut self, payload: Payload, aborted: Head<'a>) {
@@ -659,18 +711,22 @@ impl<'a> Scan<'a> {
             Some("thread_rolled_back") => {
                 self.stats.rollbacks += 1;
                 let turns = usize::try_from(payload.num_turns.unwrap_or(0)).unwrap_or(usize::MAX);
-                let drop = turns.min(self.prompt_positions.len());
+                let drop = turns.min(self.boundaries.len());
                 if drop > 0 {
-                    let keep = self.prompt_positions.len() - drop;
-                    let cut = self.prompt_positions[keep];
+                    let keep = self.boundaries.len() - drop;
+                    let Boundary {
+                        position: cut,
+                        turn,
+                    } = self.boundaries[keep];
                     // Events confirming the dropped prompts go with them.
-                    if let Some(first) = self.history[cut].turn {
+                    if let Some(first) = turn {
                         self.confirmations
                             .retain(|(turn, _, _)| turn.is_none_or(|turn| turn < first));
                     }
+                    let cut = cut.min(self.history.len());
                     self.stats.rolled_back_items += count(self.history.len() - cut);
                     self.history.truncate(cut);
-                    self.prompt_positions.truncate(keep);
+                    self.boundaries.truncate(keep);
                     if self.turn_usage.is_some_and(|(_, at)| at >= cut) {
                         self.turn_usage = None;
                     }
@@ -828,9 +884,14 @@ fn retained_prompts(payload: &Payload) -> Vec<Box<str>> {
             item.kind.as_deref() == Some("message") && item.role.as_deref() == Some("user")
         })
         .filter_map(|item| {
+            let contextual = item
+                .content
+                .as_ref()
+                .is_some_and(|content| content.any_text(is_contextual_fragment));
             let (text, _) = item.content.clone().map(Content::text).unwrap_or_default();
             let trimmed = text.trim_start();
             let genuine = !text.starts_with(SUMMARY_PREFIX)
+                && !contextual
                 && !is_injected(&text)
                 && !trimmed.starts_with(IMPORTED_MARKER)
                 && !trimmed.is_empty();
@@ -857,6 +918,15 @@ fn convert(head: &Head<'_>, stats: &mut ReadStats) -> Option<ItemKind> {
             text: message_parts(&payload).0,
         }),
         Class::Content => content(&payload, stats),
+        Class::Mail => {
+            let text = text_of("content")
+                .filter(|text| !text.is_empty())
+                .unwrap_or_else(|| "[encrypted message]".to_owned());
+            Some(ItemKind::AgentMessage {
+                author: text_of("author").unwrap_or_default(),
+                text,
+            })
+        }
         Class::Call => match payload.get("type").and_then(Value::as_str)? {
             "function_call" => Some(ItemKind::FunctionCall {
                 call_id: text_of("call_id").unwrap_or_default(),
@@ -903,10 +973,21 @@ fn convert(head: &Head<'_>, stats: &mut ReadStats) -> Option<ItemKind> {
 fn content(payload: &Value, stats: &mut ReadStats) -> Option<ItemKind> {
     let text_of = |key: &str| payload.get(key).and_then(Value::as_str).map(str::to_owned);
     match payload.get("type").and_then(Value::as_str)? {
-        "message" => Some(ItemKind::Assistant {
-            text: message_parts(payload).0,
-            phase: text_of("phase"),
-        }),
+        "message" => {
+            let text = message_parts(payload).0;
+            // An inter-agent message is a message from another agent, not
+            // the assistant's text.
+            if let Some(mail) = inter_agent_mail(payload) {
+                return Some(ItemKind::AgentMessage {
+                    author: mail.author,
+                    text: mail.content,
+                });
+            }
+            Some(ItemKind::Assistant {
+                text,
+                phase: text_of("phase"),
+            })
+        }
         "agent_message" => Some(ItemKind::AgentMessage {
             author: text_of("author").unwrap_or_default(),
             text: message_parts(payload).0,
@@ -1045,6 +1126,16 @@ struct Envelope {
     // Not lenient: that would buffer the whole payload, base instructions and
     // account fields included, before picking fields out of it.
     payload: Option<Payload>,
+    #[serde(deserialize_with = "lenient")]
+    metadata: Option<LineMetadata>,
+}
+
+/// Codex's harness metadata on a `response_item` line.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct LineMetadata {
+    #[serde(deserialize_with = "lenient")]
+    realtime_session_end_input: Option<bool>,
 }
 
 /// The union of the payload fields the first pass reads. Every other key,
@@ -1134,6 +1225,33 @@ struct ReplacementItem {
     content: Option<Content>,
 }
 
+/// Whether a text is a compaction summary Codex recorded as a user message.
+fn is_summary_message(text: &str) -> bool {
+    text.strip_prefix(SUMMARY_PREFIX)
+        .is_some_and(|rest| rest.starts_with('\n'))
+}
+
+/// The fields of Codex's `InterAgentCommunication` that decide whether a
+/// message is one.
+#[derive(Deserialize)]
+struct InterAgent {
+    author: String,
+    #[allow(dead_code)]
+    recipient: String,
+    content: String,
+    #[allow(dead_code)]
+    trigger_turn: bool,
+}
+
+/// An assistant message whose content is one text part holding an
+/// inter-agent message in JSON.
+fn inter_agent_mail(payload: &Value) -> Option<InterAgent> {
+    match payload.get("content")?.as_array()?.as_slice() {
+        [part] => serde_json::from_str(part.get("text")?.as_str()?).ok(),
+        _ => None,
+    }
+}
+
 /// Message content: a string or a list of parts.
 #[derive(Clone, Deserialize)]
 #[serde(untagged)]
@@ -1152,6 +1270,32 @@ struct Part {
 }
 
 impl Content {
+    /// Whether any text part satisfies `test`.
+    fn any_text(&self, test: impl Fn(&str) -> bool) -> bool {
+        match self {
+            Self::Text(text) => test(text),
+            Self::Parts(parts) => parts
+                .iter()
+                .filter_map(|part| part.text.as_deref())
+                .any(test),
+        }
+    }
+
+    /// Whether the content is one text part holding an inter-agent message
+    /// in JSON, which starts a user turn in Codex.
+    fn is_mail(&self) -> bool {
+        match self {
+            Self::Parts(parts) => match parts.as_slice() {
+                [part] => part
+                    .text
+                    .as_deref()
+                    .is_some_and(|text| serde_json::from_str::<InterAgent>(text).is_ok()),
+                _ => false,
+            },
+            Self::Text(_) => false,
+        }
+    }
+
     /// The text parts joined as Codex joins them, and the image count.
     fn text(self) -> (String, usize) {
         match self {

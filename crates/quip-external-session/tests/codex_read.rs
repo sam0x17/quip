@@ -543,3 +543,78 @@ fn local_transcripts_read_without_panicking() {
         }
     }
 }
+
+#[test]
+fn contextual_fragments_are_harness_context_not_prompts() {
+    let rollout = check_fixture("contextual");
+    assert_eq!(
+        prompts(&rollout),
+        [
+            ("Fix the flaky test.", Confirmation::ItemCompleted),
+            (
+                "<skill> tags confuse me; what are they?",
+                Confirmation::ItemCompleted
+            ),
+        ]
+    );
+    // Shell commands, notifications, internal context, skills, external
+    // context, hook prompts, the three legacy warnings, a message with one
+    // contextual item and a summary recorded as a user message.
+    assert_eq!(rollout.stats.harness_items, 13);
+}
+
+#[test]
+fn agent_messages_and_inter_agent_mail_start_turns_a_rollback_drops() {
+    let rollout = check_fixture("agent-rollback");
+    let texts: Vec<String> = rollout
+        .items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            ItemKind::Prompt { text, .. } => Some(format!("user: {text}")),
+            ItemKind::Assistant { text, .. } => Some(format!("assistant: {text}")),
+            ItemKind::AgentMessage { author, text } => Some(format!("{author}: {text}")),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            "user: Plan the migration.",
+            "assistant: Here is the plan.",
+            "/root/worker: Worker finished the schema step.",
+            "assistant: Noted the schema step.",
+            "user: Write the changelog.",
+            "assistant: Changelog written.",
+        ]
+    );
+    assert_eq!(rollout.stats.rollbacks, 1);
+}
+
+#[test]
+fn inter_agent_mail_reads_as_an_agent_message() {
+    let input = std::fs::read(fixture_dir().join("agent-rollback.input.jsonl")).unwrap();
+    // Without the rollback, both kinds of mail are kept as agent messages.
+    let input: Vec<u8> = String::from_utf8(input)
+        .unwrap()
+        .lines()
+        .filter(|line| !line.contains("thread_rolled_back"))
+        .flat_map(|line| format!("{line}\n").into_bytes())
+        .collect();
+    let rollout = read(&input, &options()).unwrap();
+    let mail: Vec<(&str, &str)> = rollout
+        .items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            ItemKind::AgentMessage { author, text } => Some((author.as_str(), text.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        mail,
+        [
+            ("/root/worker", "Worker finished the schema step."),
+            ("/root/reviewer", "Reviewer approved the plan."),
+            ("/root/tester", "Tests pass on the branch."),
+        ]
+    );
+}
