@@ -282,6 +282,23 @@ fn missing_directory(paths: &RuntimePaths, session: &Session) -> Box<dyn Error> 
     }
 }
 
+/// Pi checks the stored directory of a chat it resumes before it resolves
+/// the model flags. When those fail, print mode looks the chat up and
+/// reports a missing stored directory with no usable override in their
+/// place. A chat that cannot be looked up, or that could run, leaves the
+/// flags' error to be reported.
+pub async fn check_stored_directory(paths: &RuntimePaths, session_id: SessionId) -> Result<()> {
+    let Ok(mut client) = Client::connect(paths).await else {
+        return Ok(());
+    };
+    match bind(&mut client, session_id).await {
+        Ok((session, false)) if directory(&session) == Directory::Missing => {
+            Err(missing_directory(paths, &session))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Clears the directory override of `session` and of the agent chats that
 /// share it. When another client changed the chat first, the chat is read
 /// again and the override cleared once more if it is still set.

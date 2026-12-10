@@ -1766,8 +1766,11 @@ output retrieves the full final text from stored blobs when needed.
 
 Print mode attached to a chat whose stored directory no longer exists stops
 before it applies model flags or starts a turn, prints Pi's error in red on
-stderr and exits 1. The session file line names the journal, as `/session`
-does:
+stderr and exits 1. Pi checks the directory before it resolves `--model` and
+`--provider`, so a chat resumed with `--session` reports its missing
+directory in place of an unknown model or a `--provider` without `--model`,
+when a daemon runs to look the chat up. The session file line names the
+journal, as `/session` does:
 
 ```text
 Stored session working directory does not exist: /old/project
@@ -1788,7 +1791,8 @@ in print mode or in the terminal, started from a directory that was removed
 prints Pi's `Error: The current working directory no longer exists. Change to
 an existing directory and try again.` in red and exits 1 before any flag is
 read. `.local/verification/env-print-missing-cwd.py` compares both cases with
-Pi 1.8.0, with temporary directories and a journal-only daemon.
+Pi 1.8.0, the first also with a bad `--model` and a lone `--provider`, with
+temporary directories and a journal-only daemon.
 
 `--json` emits versioned JSONL records for session start, durable journal events,
 preview snapshots, and run end. Preview cursors and journal cursors are separate;
