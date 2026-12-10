@@ -86,6 +86,11 @@ pub struct ProviderProfile {
     pub require_done: bool,
     /// Vision preprocessing used to charge image prompt tokens before dispatch.
     pub image_tokens: ImageTokenProfile,
+    /// Chat-template control-token spellings this backend turns into real
+    /// tokens when they appear in text. Quip's injection defenses neutralise
+    /// them in every request string. `None` for APIs that separate roles
+    /// structurally.
+    pub control_tokens: Option<&'static [&'static str]>,
 }
 
 impl ProviderProfile {
@@ -100,6 +105,7 @@ impl ProviderProfile {
             stream_usage: true,
             require_done: true,
             image_tokens: ImageTokenProfile::Qwen4Omlx,
+            control_tokens: Some(crate::control_tokens::QWEN_CONTROL_TOKENS),
         }
     }
 
@@ -127,6 +133,7 @@ impl ProviderProfile {
             stream_usage: false,
             require_done: true,
             image_tokens: ImageTokenProfile::Qwen4Conservative,
+            control_tokens: None,
         }
     }
 }
