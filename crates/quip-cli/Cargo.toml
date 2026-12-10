@@ -37,4 +37,5 @@ tempfile.workspace = true
 time = { workspace = true, features = ["local-offset"] }
 
 [dev-dependencies]
+quip-external-session.workspace = true
 ruzstd = "0.9.1"
