@@ -383,3 +383,65 @@ async fn mcp_controls_reach_the_executor_only_from_a_bound_connection() {
     drop(owner);
     daemon.stop().await;
 }
+
+/// Both daemon kinds refuse an unknown chat, and a deleted one with the text
+/// binding it shows, so no MCP request reaches a chat that cannot run.
+#[tokio::test]
+async fn either_daemon_refuses_mcp_requests_for_unknown_or_deleted_chats() {
+    let fixture = Fixture::new();
+    initialize(&fixture);
+    let (_provider, endpoint) = listener().await;
+    let view = |session_id| {
+        ClientAction::Mcp(Box::new(McpSessionRequest {
+            session_id,
+            action: McpSessionAction::View {
+                connect: true,
+                keepalive: true,
+            },
+        }))
+    };
+    fn not_found(result: Result<ServerResult, RuntimeError>, expected: Option<&str>) {
+        assert!(
+            matches!(
+                &result,
+                Err(RuntimeError::Remote(ProtocolError { code: ErrorCode::NotFound, message }))
+                    if expected.is_none_or(|expected| message == expected)
+            ),
+            "{result:?}"
+        );
+    }
+    for executor in [true, false] {
+        let (daemon, mut client) = if executor {
+            fixture.start(&endpoint).await
+        } else {
+            fixture.start_config(None).await
+        };
+        not_found(bounded(client.request(view(SessionId::new()))).await, None);
+
+        let durable = chat(&fixture, &mut client, "durable").await;
+        archive(&mut client, &durable).await.unwrap();
+        not_found(
+            bounded(client.request(view(durable.id))).await,
+            Some(&format!(
+                "This chat was deleted. Restore it with quip session unarchive {}.",
+                durable.id
+            )),
+        );
+
+        // An ephemeral chat cannot be restored, so its refusal names no command.
+        let mut owner = bounded(Client::connect(&fixture.paths)).await.unwrap();
+        let CommandResult::Session(ephemeral) =
+            command(ask(&mut owner, fixture.ephemeral_create()).await).result
+        else {
+            panic!("expected the ephemeral chat");
+        };
+        archive(&mut owner, &ephemeral).await.unwrap();
+        not_found(
+            bounded(owner.request(view(ephemeral.id))).await,
+            Some("This chat was deleted."),
+        );
+        assert!(!fixture.cwd.join("process-ids").exists());
+        drop(owner);
+        daemon.stop().await;
+    }
+}

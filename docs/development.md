@@ -295,7 +295,8 @@ daemon refuses every request from a client of another protocol version except
 lifecycle requests, so run `quip restart` after updating. Until the controls
 are implemented, a daemon with an inference endpoint answers this request with
 "MCP controls are not available yet". A daemon started without one answers
-with an empty view that says it runs no MCP servers. A connection must bind an
+with an empty view that says it runs no MCP servers. Both refuse an unknown
+chat, and a deleted chat as binding it does. A connection must bind an
 ephemeral chat before sending it this request, as for other commands.
 
 ### Native extensions

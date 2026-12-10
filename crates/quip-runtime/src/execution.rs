@@ -464,7 +464,7 @@ impl Supervisor {
     }
 
     pub async fn handle(&mut self, control: Control) {
-        let Some(control) = self.mcp_control(control) else {
+        let Some(control) = self.mcp_control(control).await else {
             return;
         };
         let Some(control) = self.extension_control(control).await else {

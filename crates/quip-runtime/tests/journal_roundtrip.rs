@@ -801,6 +801,33 @@ async fn a_journal_only_daemon_lists_no_mcp_servers_and_says_why() {
         "{error:?}"
     );
     assert_eq!(last_event(&mut client).await, before);
+
+    // A deleted chat is refused as when binding it.
+    let archive = CommandRequest::new(Command::ArchiveSession {
+        session_id: chat.id,
+        expected_revision: chat.metadata_revision,
+    });
+    assert!(session(&execute(&mut client, &archive).await).archived);
+    let error = bounded(client.request(mcp(
+        chat.id,
+        McpSessionAction::View {
+            connect: true,
+            keepalive: true,
+        },
+    )))
+    .await
+    .unwrap_err();
+    let RuntimeError::Remote(error) = error else {
+        panic!("expected a protocol error, got {error:?}");
+    };
+    assert_eq!(error.code, ErrorCode::NotFound);
+    assert_eq!(
+        error.message,
+        format!(
+            "This chat was deleted. Restore it with quip session unarchive {}.",
+            chat.id
+        )
+    );
     drop(client);
     daemon.stop().await;
 }

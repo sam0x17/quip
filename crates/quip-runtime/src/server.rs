@@ -779,7 +779,13 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                         ExtensionCommandList::default(),
                     ))
                 } else if let ClientAction::Mcp(mcp) = &request.action {
-                    crate::mcp::view::journal_only(journal, resources.paths(), mcp.session_id).await
+                    crate::mcp::view::journal_only(
+                        journal,
+                        bound.is_some(),
+                        resources.paths(),
+                        mcp.session_id,
+                    )
+                    .await
                 } else {
                     Err(protocol(
                         ErrorCode::InvalidRequest,
