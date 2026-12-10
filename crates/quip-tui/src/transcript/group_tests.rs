@@ -1062,15 +1062,23 @@ fn incremental_rows_equal_rows_drawn_from_scratch() {
             incremental.set_visibility(appearance.hide_thinking, true);
             incremental.rows(width);
             incremental.set_visibility(!appearance.hide_thinking, false);
-            let fresh_rows = {
+            let check = |incremental: &mut Transcript, step: &str| {
                 let mut fresh = chat.transcript(appearance);
-                let rows = fresh.rows(width).to_vec();
-                (rows, fresh.prompt_rows().to_vec(), fresh.regions().to_vec())
+                fresh.overrides.clone_from(&incremental.overrides);
+                let rows = incremental.rows(width).to_vec();
+                assert_eq!(rows, fresh.rows(width), "{appearance:?} at {width} {step}");
+                assert_eq!(incremental.prompt_rows(), fresh.prompt_rows(), "{step}");
+                assert_eq!(incremental.regions(), fresh.regions(), "{step}");
             };
-            let rows = incremental.rows(width).to_vec();
-            assert_eq!(rows, fresh_rows.0, "{appearance:?} at {width}");
-            assert_eq!(incremental.prompt_rows(), fresh_rows.1);
-            assert_eq!(incremental.regions(), fresh_rows.2);
+            check(&mut incremental, "before clicks");
+            // Click every item in turn, then the first again to close it.
+            let clicks = incremental.regions().len();
+            assert!(clicks > 0, "{appearance:?} at {width}");
+            for index in (0..clicks).chain([0]) {
+                let start = incremental.regions()[index].rows.start;
+                assert!(incremental.click(start, 1, width));
+                check(&mut incremental, &format!("after click {index}"));
+            }
         }
     }
 }
