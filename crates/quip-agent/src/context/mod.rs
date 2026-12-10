@@ -5,6 +5,7 @@
 //! transaction can assign native IDs and materialize inline attachments as blobs.
 //! Pi compatibility source attribution is retained in `PI-NOTICE.md`.
 
+pub mod counters;
 mod groups;
 mod native;
 pub mod notices;
