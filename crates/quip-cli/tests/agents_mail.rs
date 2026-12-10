@@ -474,3 +474,64 @@ fn agents_wake_resets_chatter_and_retries_a_broken_recipient() {
         thread::sleep(Duration::from_millis(50));
     }
 }
+
+/// The card `quip resume` reads for each of its rows.
+fn session_card(fixture: &Fixture, id: SessionId) -> SessionCard {
+    let paths = quip_runtime::RuntimePaths::new(fixture.state(), fixture.config()).unwrap();
+    let result = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut client = quip_runtime::Client::connect(&paths).await.unwrap();
+            client
+                .request(ClientAction::GetSessionCard { session_id: id })
+                .await
+                .unwrap()
+        });
+    let ServerResult::SessionCard(card) = result else {
+        panic!("expected a session card");
+    };
+    card
+}
+
+#[test]
+fn resume_rows_show_mail_badges() {
+    let fixture = Fixture::new();
+    let mut journal = fixture.journal();
+    let root = journal.root;
+    let child = journal.spawn("Builder");
+    let (_, actor) = journal.start(&child);
+    journal.send(actor, (child.id, root), MailKind::Update, "Started.");
+    journal.root_reads();
+    journal.send(
+        actor,
+        (child.id, root),
+        MailKind::Question,
+        "Keep the old API?",
+    );
+    journal.send(actor, (child.id, root), MailKind::Update, "Tests pass.");
+    drop(journal);
+    let _daemon = fixture.journal_daemon();
+
+    // This daemon runs no turns, so both unread messages are held for the
+    // engine. The root read its first message in a mail-started turn.
+    let badges = session_card(&fixture, root)
+        .mail
+        .expect("the root has mail badges");
+    assert_eq!(
+        badges,
+        MailBadges {
+            held: 2,
+            open_questions: 1,
+            deferred: 0,
+            mail_turns: 1,
+        }
+    );
+    assert_eq!(
+        quip_tui::resume_badges(&badges),
+        "2 held messages · 1 open question · 1 turn started by agent mail"
+    );
+    // The child has none.
+    assert_eq!(session_card(&fixture, child.id).mail, None);
+}

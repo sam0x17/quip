@@ -47,6 +47,7 @@ fn worker(paths: RuntimePaths) -> Worker {
         run: None,
         goal_card: None,
         agent_card: None,
+        mailbox: None,
         goal_refresh: None,
         chat_model_state: None,
         preview: None,
@@ -257,7 +258,7 @@ async fn child_guidance_retries_the_same_user_mail_after_disconnect() {
                     panic!("expected send mail");
                 };
                 assert_eq!(message.recipient, Some(child_id));
-                assert_eq!(message.kind, MailKind::Redirect);
+                assert_eq!(message.kind, MailKind::Update);
                 assert_eq!(message.body, format!("{prefix}{body}"));
                 assert_eq!(message.attachments.as_slice(), std::slice::from_ref(&image_ref));
                 let mail_id = MailId(request.id.0);
@@ -293,6 +294,7 @@ async fn child_guidance_retries_the_same_user_mail_after_disconnect() {
                 let mut bytes = serde_json::to_vec(&response).unwrap();
                 bytes.push(b'\n');
                 stream.get_mut().write_all(&bytes).await.unwrap();
+                reply_session_name(&mut stream, child_id, "Reviewer").await;
             }
         });
         let mut worker = worker(paths);
@@ -318,7 +320,7 @@ async fn child_guidance_retries_the_same_user_mail_after_disconnect() {
         assert!(worker.pending.is_none());
         assert!(matches!(rx.recv().await, Some(Update::Status(_))));
         assert!(matches!(rx.recv().await, Some(Update::Accepted)));
-        assert!(matches!(rx.recv().await, Some(Update::AgentNotice(_))));
+        assert!(matches!(rx.recv().await, Some(Update::AgentNotice(notice)) if notice == "Sent to Reviewer."));
         server.await.unwrap();
     })
     .await
@@ -417,6 +419,24 @@ async fn reply_to_template(
         ServerResult::ExpandedPrompt(Some(body.into())),
     )
     .await;
+}
+
+/// Answer the worker's request for a chat's name.
+async fn reply_session_name(
+    stream: &mut BufReader<tokio::net::UnixStream>,
+    id: SessionId,
+    name: &str,
+) {
+    let request = read_request(stream).await;
+    assert!(
+        matches!(request.action, ClientAction::GetSession { session_id } if session_id == id),
+        "{:?}",
+        request.action
+    );
+    let (mut session, _) = session();
+    session.id = id;
+    session.name = name.into();
+    reply(stream, &request, ServerResult::Session(session)).await;
 }
 
 async fn read_request(stream: &mut BufReader<tokio::net::UnixStream>) -> ClientRequest {
@@ -2085,4 +2105,447 @@ async fn reconcile_command_settles_the_attached_chats_unknown_tool() {
     })
     .await
     .expect("the reconciliation must settle");
+}
+
+/// A direct agent of `parent` in `state`.
+fn child_record(parent: SessionId, state: AgentState) -> AgentRecord {
+    AgentRecord {
+        id: SessionId::new(),
+        parent_id: parent,
+        root_id: parent,
+        branch_id: BranchId::new(),
+        parent_goal: None,
+        depth: 1,
+        objective: "Build the parser.".into(),
+        model: "fixture".into(),
+        permissions: AgentPermissions::FULL,
+        workspace: AgentWorkspace::Research,
+        state,
+        reason: None,
+        result: None,
+        revision: 3,
+        created_at: 1,
+        updated_at: 2,
+        assignment_event: 0,
+        pause_cause: None,
+    }
+}
+
+/// The daemon's receipt for user mail, with Quip's delivery sentence.
+fn mail_receipt(
+    request: &AgentControlRequest,
+    to: SessionId,
+    reply_to: Option<MailId>,
+    delivery: &str,
+) -> ServerResult {
+    let AgentUserCommand::Send(message) = &request.command else {
+        panic!("expected mail");
+    };
+    let id = MailId(request.id.0);
+    ServerResult::AgentCommand(Box::new(AgentOutcome {
+        command_id: request.id,
+        first_event: 1,
+        last_event: 2,
+        result: AgentCommandResult::Mail(Box::new(AgentMailEnvelope {
+            item: MailItem {
+                sequence: 1,
+                mail: AgentMail {
+                    id,
+                    from: request.session_id,
+                    to,
+                    reply_to,
+                    kind: message.kind,
+                    body: message.body.clone(),
+                    attachments: Vec::new(),
+                },
+            },
+            context: AgentMailContext::new(id, id, AgentMailOrigin::User),
+            delivery: Some(MailDelivery {
+                decision: DeliveryDecision::Boundary,
+                text: delivery.into(),
+            }),
+        })),
+    }))
+}
+
+/// Answer the requests that name a chat's direct agents: the list, then
+/// each agent's name.
+async fn reply_children(
+    stream: &mut BufReader<tokio::net::UnixStream>,
+    parent: SessionId,
+    children: &[(AgentRecord, &str)],
+) {
+    let request = read_request(stream).await;
+    assert!(
+        matches!(request.action, ClientAction::ListAgents { parent_id, .. } if parent_id == parent),
+        "{:?}",
+        request.action
+    );
+    reply(
+        stream,
+        &request,
+        ServerResult::Agents(children.iter().map(|(record, _)| record.clone()).collect()),
+    )
+    .await;
+    for (record, name) in children {
+        reply_session_name(stream, record.id, name).await;
+    }
+}
+
+async fn agents_command(worker: &mut Worker, chat: Session, input: &str) {
+    let action = crate::agents::Action::parse(input).unwrap();
+    worker
+        .handle(Action::AgentActivity {
+            session: chat,
+            action,
+            draft: format!("/agents {input}"),
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn typed_input_in_a_child_chat_sends_an_update() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (mut child, branch) = session();
+        let parent = SessionId::new();
+        child.parent_id = Some(parent);
+        child.root_id = parent;
+        let child_id = child.id;
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let request = read_request(&mut stream).await;
+            let ClientAction::AgentCommand(command) = &request.action else {
+                panic!("typed input in a child chat is mail: {:?}", request.action);
+            };
+            assert_eq!(command.session_id, parent);
+            let AgentUserCommand::Send(message) = &command.command else {
+                panic!("expected mail");
+            };
+            assert_eq!(message.recipient, Some(child_id));
+            assert_eq!(message.kind, MailKind::Update);
+            assert_eq!(message.body, "Keep the old API.");
+            let receipt = mail_receipt(
+                command,
+                child_id,
+                None,
+                "Sent. Builder sees it before its next model request.",
+            );
+            reply(&mut stream, &request, receipt).await;
+            reply_session_name(&mut stream, child_id, "Builder").await;
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(child.clone());
+        worker.agent_card = Some(AgentCard {
+            objective: "Build the parser.".into(),
+            state: AgentState::Running,
+            model: "fixture".into(),
+            updated_at: 1,
+        });
+        worker
+            .handle(Action::Submit {
+                session: child,
+                branch,
+                text: "Keep the old API.".into(),
+                attachments: Vec::new(),
+            })
+            .await
+            .unwrap();
+        worker.finish_pending().await.unwrap();
+        assert!(matches!(rx.recv().await, Some(Update::Accepted)));
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::AgentNotice(notice))
+                if notice == "Sent to Builder. Builder sees it before its next model request."
+        ));
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn agents_follow_up_reopens_a_finished_child() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (chat, _) = session();
+        let root = chat.id;
+        let builder = child_record(root, AgentState::Complete);
+        let tester = child_record(root, AgentState::Running);
+        let builder_id = builder.id;
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            // A unique start of the name picks the finished child.
+            reply_children(
+                &mut stream,
+                root,
+                &[(builder, "Builder"), (tester, "Tester")],
+            )
+            .await;
+            let request = read_request(&mut stream).await;
+            let ClientAction::AgentCommand(command) = &request.action else {
+                panic!("expected mail: {:?}", request.action);
+            };
+            let AgentUserCommand::Send(message) = &command.command else {
+                panic!("expected mail");
+            };
+            // A redirect gives a finished child a new assignment.
+            assert_eq!(message.recipient, Some(builder_id));
+            assert_eq!(message.kind, MailKind::Redirect);
+            assert_eq!(message.body, "Also write the docs.");
+            let receipt = mail_receipt(
+                command,
+                builder_id,
+                None,
+                "Sent. Builder reopens with this as its new objective.",
+            );
+            reply(&mut stream, &request, receipt).await;
+            reply_session_name(&mut stream, builder_id, "Builder").await;
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(chat.clone());
+        agents_command(&mut worker, chat, "follow-up bui Also write the docs.").await;
+        assert!(matches!(rx.recv().await, Some(Update::Accepted)));
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::AgentNotice(notice))
+                if notice == "Sent to Builder. Builder reopens with this as its new objective."
+        ));
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn agents_reply_without_id_answers_the_only_question() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (chat, _) = session();
+        let root = chat.id;
+        let builder = child_record(root, AgentState::Waiting);
+        let builder_id = builder.id;
+        let question = MailId::new();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            // The first word names no agent, so the whole text is the answer.
+            reply_children(&mut stream, root, &[(builder, "Builder")]).await;
+            let request = read_request(&mut stream).await;
+            let ClientAction::AgentCommand(command) = &request.action else {
+                panic!("expected mail: {:?}", request.action);
+            };
+            let AgentUserCommand::Send(message) = &command.command else {
+                panic!("expected mail");
+            };
+            // Quip binds an answer that names neither to the only open
+            // question.
+            assert_eq!(
+                (message.recipient, message.kind, message.reply_to, message.body.as_str()),
+                (None, MailKind::Answer, None, "Keep the old API for now.")
+            );
+            let receipt = mail_receipt(
+                command,
+                builder_id,
+                Some(question),
+                "Sent. It starts a turn for Builder.",
+            );
+            reply(&mut stream, &request, receipt).await;
+            reply_session_name(&mut stream, builder_id, "Builder").await;
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(chat.clone());
+        agents_command(&mut worker, chat, "reply Keep the old API for now.").await;
+        assert!(matches!(rx.recv().await, Some(Update::Accepted)));
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::AgentNotice(notice)) if notice == "Sent to Builder. It starts a turn for Builder."
+        ));
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+/// An inbox item as a read with states reports it.
+fn inbox_item(
+    from: SessionId,
+    to: SessionId,
+    (kind, origin): (MailKind, AgentMailOrigin),
+    body: &str,
+    (accepted_at, state): (u64, MailState),
+) -> AgentInboxItem {
+    let id = MailId::new();
+    AgentInboxItem {
+        item: MailItem {
+            sequence: accepted_at,
+            mail: AgentMail {
+                id,
+                from,
+                to,
+                reply_to: None,
+                kind,
+                body: body.into(),
+                attachments: Vec::new(),
+            },
+        },
+        context: Some(AgentMailContext::new(id, id, origin)),
+        accepted_at: Some(accepted_at),
+        state: Some(state),
+    }
+}
+
+#[tokio::test]
+async fn activity_view_shows_user_to_child_traffic() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (mut chat, _) = session();
+        chat.name = "Parent chat".into();
+        let root = chat.id;
+        let builder = child_record(root, AgentState::Complete);
+        let child = builder.id;
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            reply_children(&mut stream, root, &[(builder, "Builder")]).await;
+            let incoming = read_request(&mut stream).await;
+            assert!(matches!(
+                incoming.action,
+                ClientAction::ReadAgentInbox { session_id, newest_first: true, .. } if session_id == root
+            ));
+            reply(
+                &mut stream,
+                &incoming,
+                ServerResult::AgentInbox(vec![
+                    inbox_item(
+                        child,
+                        root,
+                        (MailKind::Status, AgentMailOrigin::System),
+                        "Builder completed: parser done.",
+                        (30, MailState::Pending),
+                    ),
+                    inbox_item(
+                        child,
+                        root,
+                        (MailKind::Update, AgentMailOrigin::Agent),
+                        "Tests pass.",
+                        (20, MailState::Read),
+                    ),
+                ]),
+            )
+            .await;
+            let outgoing = read_request(&mut stream).await;
+            assert!(matches!(
+                outgoing.action,
+                ClientAction::ReadAgentInbox { session_id, .. } if session_id == child
+            ));
+            reply(
+                &mut stream,
+                &outgoing,
+                ServerResult::AgentInbox(vec![inbox_item(
+                    root,
+                    child,
+                    (MailKind::Update, AgentMailOrigin::User),
+                    "Use the new API.",
+                    (10, MailState::Read),
+                )]),
+            )
+            .await;
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(chat.clone());
+        agents_command(&mut worker, chat, "activity").await;
+        let Some(Update::AgentNotice(notice)) = rx.recv().await else {
+            panic!("expected the activity view");
+        };
+        assert_eq!(
+            notice.lines().collect::<Vec<_>>(),
+            [
+                "You -> Builder: Use the new API. (update, read)",
+                "Builder -> Parent chat: Tests pass. (update, read)",
+                "Quip for Builder -> Parent chat: Builder completed: parser done. (status, unread)",
+            ]
+        );
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn mailbox_summary_is_polled_on_the_tick() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (chat, branch) = session();
+        let id = chat.id;
+        let summary = MailboxSummary {
+            open_questions: 1,
+            unread_count: 1,
+            ..MailboxSummary::default()
+        };
+        let polled = summary.clone();
+        let reply_chat = chat.clone();
+        let reply_branch = branch.clone();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            for tick in 0..3 {
+                let request = read_request(&mut stream).await;
+                assert!(matches!(request.action, ClientAction::GetSession { .. }));
+                reply(&mut stream, &request, ServerResult::Session(reply_chat.clone())).await;
+                let request = read_request(&mut stream).await;
+                assert!(matches!(request.action, ClientAction::GetBranch { .. }));
+                reply(&mut stream, &request, ServerResult::Branch(reply_branch.clone())).await;
+                let request = read_request(&mut stream).await;
+                assert!(matches!(request.action, ClientAction::GetActiveRun { .. }));
+                reply(&mut stream, &request, ServerResult::ActiveRun(None)).await;
+                let request = read_request(&mut stream).await;
+                assert!(
+                    matches!(request.action, ClientAction::GetMailboxSummary { session_id } if session_id == id),
+                    "{:?}",
+                    request.action
+                );
+                // A failed poll is not fatal.
+                let result = if tick == 2 {
+                    Err(ProtocolError {
+                        code: ErrorCode::Internal,
+                        message: "summary failed".into(),
+                    })
+                } else {
+                    Ok(ServerResult::MailboxSummary(Box::new(polled.clone())))
+                };
+                reply_result(&mut stream, &request, result).await;
+            }
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(chat);
+        worker.branch = Some(branch.clone());
+        worker.input_queue = Some((branch.id, Vec::new()));
+        for _ in 0..3 {
+            worker.refresh().await.unwrap();
+        }
+        // Only a change is sent on.
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::MailboxSummary { session_id, summary: Some(sent) })
+                if session_id == id && *sent == summary
+        ));
+        assert!(rx.try_recv().is_err());
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
 }

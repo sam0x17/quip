@@ -227,6 +227,11 @@ pub(crate) enum Update {
         session_id: SessionId,
         agent: Option<AgentCard>,
     },
+    /// The attached chat's agent mail changed.
+    MailboxSummary {
+        session_id: SessionId,
+        summary: Option<Box<MailboxSummary>>,
+    },
     AgentNotice(String),
     BranchSummary {
         id: CommandId,
@@ -396,6 +401,7 @@ pub(crate) async fn work(
         run: None,
         goal_card: None,
         agent_card: None,
+        mailbox: None,
         goal_refresh: None,
         chat_model_state: None,
         preview: None,
@@ -468,6 +474,7 @@ struct Worker {
     run: Option<Run>,
     goal_card: Option<GoalCard>,
     agent_card: Option<AgentCard>,
+    mailbox: Option<Box<MailboxSummary>>,
     goal_refresh: Option<Instant>,
     chat_model_state: Option<Box<ChatModelState>>,
     preview: Option<PreviewCursor>,
@@ -1402,19 +1409,14 @@ impl Worker {
                 && receipt.command_id == request.id
                 && mail.context.id == MailId(request.id.0)
             {
-                let label = match mail.item.mail.kind {
-                    MailKind::Redirect => "Guidance",
-                    MailKind::Answer => "Answer",
-                    _ => "Mail",
-                };
                 self.emit(Update::Accepted).await;
+                let name = self.chat_name(mail.item.mail.to).await;
                 let delivery = mail
                     .delivery
                     .as_ref()
-                    .map_or_else(|| "Sent.".to_owned(), |delivery| delivery.text.clone());
-                self.emit(Update::AgentNotice(format!(
-                    "{label} for {}: {delivery}",
-                    mail.item.mail.to
+                    .map_or("Sent.", |delivery| delivery.text.as_str());
+                self.emit(Update::AgentNotice(crate::agents::sent_notice(
+                    &name, delivery,
                 )))
                 .await;
                 self.goal_refresh = Some(Instant::now());
@@ -1601,6 +1603,7 @@ impl Worker {
         self.run = None;
         self.goal_card = None;
         self.agent_card = None;
+        self.mailbox = None;
         self.preview = None;
         self.viewing_older = false;
         self.refresh_runs().await?;
@@ -1713,6 +1716,7 @@ impl Worker {
         self.run = None;
         self.goal_card = None;
         self.agent_card = None;
+        self.mailbox = None;
         self.goal_refresh = None;
         self.chat_model_state = None;
         self.preview = None;
@@ -1832,6 +1836,7 @@ impl Worker {
                 self.emit(Update::Preview(preview)).await;
             }
         }
+        self.refresh_mailbox(session.id).await;
         if self.goal_refresh.is_some_and(|at| Instant::now() >= at) {
             self.refresh_goal_card(session.id).await;
             self.refresh_agent_card(&session).await;

@@ -1,5 +1,6 @@
 //! Pi-inspired terminal client. Execution always belongs to the daemon.
 
+mod agent_lines;
 mod agents;
 mod app;
 mod clipboard;
@@ -15,6 +16,8 @@ mod palette;
 pub mod settings;
 mod terminal;
 mod transcript;
+
+pub use agent_lines::resume_badges;
 
 use quip_runtime::RuntimePaths;
 use quip_types::SessionId;
