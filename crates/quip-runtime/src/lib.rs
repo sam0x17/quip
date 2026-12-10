@@ -50,6 +50,8 @@ mod transfer;
 #[cfg(feature = "client")]
 mod transfer_client;
 #[cfg(feature = "server")]
+pub mod trust;
+#[cfg(feature = "server")]
 pub mod update_queue;
 
 #[cfg(feature = "server")]

@@ -111,7 +111,10 @@ pub struct McpSession {
 }
 
 impl McpSession {
-    pub fn new(server: String, endpoint: McpEndpoint) -> Result<Self, McpError> {
+    /// Checks a server name as [`McpSession::new`] does: 1 to 32 ASCII
+    /// letters, digits, `_` or `-`, without `__` or a trailing `_`, and not
+    /// Lightpanda's reserved name in any case.
+    pub fn check_name(server: &str) -> Result<(), McpError> {
         if server.is_empty()
             || server.len() > 32
             || !server.bytes().all(valid_provider_character)
@@ -121,6 +124,11 @@ impl McpSession {
         {
             return Err(McpError::Configuration("invalid or reserved server name"));
         }
+        Ok(())
+    }
+
+    pub fn new(server: String, endpoint: McpEndpoint) -> Result<Self, McpError> {
+        Self::check_name(&server)?;
         Ok(Self {
             prefix: format!("mcp__{server}__"),
             target: ServerTarget::new(endpoint)?,
