@@ -526,7 +526,7 @@ async fn connect(paths: &RuntimePaths) -> Result<(Client, LifecycleStatus), Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use quip_runtime::{AuthReference, ExternalQwenSettings, ManagedOmlxSettings, ServeOptions};
+    use quip_runtime::{AuthReference, ExternalQwenSettings, ManagedOmlxSettings};
     use std::num::NonZeroU32;
 
     #[test]
@@ -837,12 +837,12 @@ mod tests {
         let (stop, shutdown) = tokio::sync::oneshot::channel();
         let daemon = tokio::spawn(quip_runtime::serve_with_options(
             paths.clone(),
-            ServeOptions {
+            quip_runtime::ServeOptions {
                 on_ready: Some(Box::new(move |identity| {
                     let _ = ready.send(identity.instance_id);
                     Ok(())
                 })),
-                ..ServeOptions::default()
+                ..quip_runtime::ServeOptions::default()
             },
             async move {
                 let _ = shutdown.await;
