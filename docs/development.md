@@ -289,7 +289,9 @@ result records the refused capability and its source under
 While the permissions are narrower than full access, the system prompt tells
 the model what they allow, what restricts the rest (a research workspace, its
 parent's limits or the settings) and that you can change the settings at any
-time. Under full access it says nothing, so a chat's requests stay as they
+time. A chat that may start sub-agents also learns that they get its
+permissions, and that a research workspace, which may be the default, leaves
+them no file writes or shell commands. Under full access it says nothing, so a chat's requests stay as they
 were. After a change, the model's next request says what changed in one line,
 such as `[Quip] Agent permissions changed. Now allowed: file writes, shell
 commands.` Mid-turn the line ends the last tool result, so no user message

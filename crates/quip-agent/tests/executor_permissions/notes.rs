@@ -108,6 +108,12 @@ const OFF_TOOLS: &str = " Tools that are off are not in your tool list. The user
 const SUB_AGENTS: &str = " Sub-agents you start without a permissions argument get your \
      permissions and follow the same settings.";
 
+/// What it adds instead when that chat may also write files or run shell
+/// commands, which a research workspace keeps from its sub-agents.
+const WRITING_SUB_AGENTS: &str = " Sub-agents you start without a permissions argument get your \
+     permissions and follow the same settings, except that in a research workspace, which may be \
+     the configured default, they get no file writes or shell commands.";
+
 /// Coordinated-agent tools, which a chat that can start sub-agents has. The
 /// scripted models here never call them.
 struct NoAgents;
@@ -181,6 +187,18 @@ async fn a_restricted_chat_is_told_what_its_permissions_allow_and_what_restricts
             )),
         ),
         (
+            "a root chat with sub-agents under research settings",
+            Box::new(|fixture: &mut Fixture| {
+                fixture.executor.permissions = Some(AgentPermissions::FULL);
+                fixture.executor.coordinated = Some(Arc::new(NoAgents));
+                Ceiling::install(fixture, AgentPermissions::RESEARCH);
+            }),
+            Some(format!(
+                "Agent permissions now: reading files and sub-agents. Off: file writes and shell \
+                 commands (Quip settings).{OFF_TOOLS}{SUB_AGENTS}"
+            )),
+        ),
+        (
             "a research child its parent kept from sub-agents, without the browser in settings",
             Box::new(|fixture: &mut Fixture| {
                 fixture.executor.permissions = Some(NO_SPAWN);
@@ -212,7 +230,7 @@ async fn a_restricted_chat_is_told_what_its_permissions_allow_and_what_restricts
             Some(format!(
                 "Agent permissions now: reading files, file writes and sub-agents. Off: shell \
                  commands (Quip settings). MCP and extension tools need full permissions.\
-                 {OFF_TOOLS}{SUB_AGENTS}"
+                 {OFF_TOOLS}{WRITING_SUB_AGENTS}"
             )),
         ),
         (

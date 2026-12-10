@@ -303,8 +303,19 @@ impl Executor {
         if view.allows(AgentCapability::Spawn) == Some(true) {
             text.push_str(
                 " Sub-agents you start without a permissions argument get your permissions and \
-                 follow the same settings.",
+                 follow the same settings",
             );
+            // A research workspace, which the settings may make the default
+            // for agent_spawn, keeps writes and the shell from a child.
+            if view.allows(AgentCapability::FileWrite) == Some(true)
+                || view.allows(AgentCapability::Shell) == Some(true)
+            {
+                text.push_str(
+                    ", except that in a research workspace, which may be the configured default, \
+                     they get no file writes or shell commands",
+                );
+            }
+            text.push('.');
         }
         text
     }

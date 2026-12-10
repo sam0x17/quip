@@ -295,3 +295,68 @@ async fn a_childs_final_answer_written_during_a_widening_is_its_result() {
     assert_eq!(count(&nodes, is_edit), 0);
     daemon.stop().await;
 }
+
+/// With research as the default workspace, a chat that may write files is
+/// told that a research workspace keeps file writes and shell commands from
+/// its sub-agents, and one it starts without arguments indeed gets neither.
+#[tokio::test]
+async fn a_chat_is_told_that_a_research_workspace_keeps_writes_from_its_sub_agents() {
+    const OBJECTIVE: &str = "Inspect the fixture.";
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let store = saved(&fixture, endpoint, NO_SHELL);
+    let snapshot = store.load().unwrap();
+    let mut settings = snapshot.settings;
+    settings.agents.default_workspace = AgentWorkspaceChoice::Research;
+    store.update(&snapshot.stamp, settings).unwrap();
+    let (daemon, mut client) = start(&fixture, &store).await;
+    let session = fixture.session(&mut client).await;
+    let run = begin(&mut client, &session).await;
+    let (mut call, first) = request(&listener).await;
+    assert!(advertised(&first, "write") && advertised(&first, "agent_spawn"));
+    assert!(
+        system_prompt(&first).ends_with(
+            " Sub-agents you start without a permissions argument get your permissions and \
+             follow the same settings, except that in a research workspace, which may be the \
+             configured default, they get no file writes or shell commands."
+        ),
+        "{first}"
+    );
+    let spawn = json!({"objective": OBJECTIVE});
+    reply(&mut call, &tool("spawn", "agent_spawn", spawn)).await;
+
+    // The chat's next request and the child's first, in either order.
+    for _ in 0..2 {
+        let (mut call, request) = request(&listener).await;
+        if request.to_string().contains("Write output.txt") {
+            say(&mut call, "Started.").await;
+        } else {
+            assert!(request.to_string().contains(OBJECTIVE));
+            assert!(advertised(&request, "read"));
+            assert!(!advertised(&request, "write") && !advertised(&request, "bash"));
+            say(&mut call, "Inspected.").await;
+        }
+    }
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    let ServerResult::Agents(children) = ask(
+        &mut client,
+        ClientAction::ListAgents {
+            parent_id: session.id,
+            after: None,
+            limit: 10,
+        },
+    )
+    .await
+    else {
+        panic!("expected the chat's children");
+    };
+    let [child] = children.as_slice() else {
+        panic!("expected one child: {children:?}");
+    };
+    assert_eq!(child.workspace, AgentWorkspace::Research);
+    assert_eq!(child.permissions, AgentPermissions::RESEARCH);
+    daemon.stop().await;
+}
