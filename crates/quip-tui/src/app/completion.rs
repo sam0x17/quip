@@ -75,9 +75,14 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
     ),
 ];
 
+/// Built-ins, with the hidden ones that stay out of the menu: `/env` is a
+/// rarely needed recovery command that the recovery messages name instead.
 pub(crate) fn is_builtin(name: &str) -> bool {
     COMMANDS.iter().any(|(command, _)| *command == name)
-        || matches!(name, "help" | "pause" | "run-resume" | "older" | "latest")
+        || matches!(
+            name,
+            "help" | "pause" | "run-resume" | "older" | "latest" | "env"
+        )
 }
 
 #[derive(Default)]
@@ -453,6 +458,24 @@ mod tests {
         menu.set_templates(&[]);
         menu.refresh("/review");
         assert!(!menu.open());
+    }
+
+    #[test]
+    fn env_is_a_hidden_built_in_that_templates_and_extensions_cannot_take() {
+        assert!(is_builtin("env"));
+        let listed = |menu: &Menu| (0..menu.count()).any(|row| menu.item(row).0 == "env");
+        let mut menu = Menu::default();
+        menu.refresh("/env");
+        assert!(!listed(&menu), "/env stays out of the menu");
+        menu.set_templates(&[quip_types::PromptTemplateInfo {
+            name: "env".into(),
+            description: "Shadowed".into(),
+            argument_hint: None,
+            path: "fixture.md".into(),
+        }]);
+        menu.refresh("/env");
+        assert!(!listed(&menu), "a template named env is not offered");
+        assert!(crate::prompt_template_name("/env refresh").is_none());
     }
 
     #[test]

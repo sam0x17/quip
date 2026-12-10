@@ -1,7 +1,11 @@
-//! Pi's /session report. Its snapshot stays in this client's transcript.
+//! Pi's /session report, and Quip's `/env` report drawn the same way. Their
+//! snapshots stay in this client's transcript.
 
 use super::{Line, Modifier, Rows, Span, Style, Transcript, safe_text};
-use quip_types::{ChatModelState, Session, SessionId, SessionStats};
+use crate::network::SnapshotState;
+use quip_types::{
+    ChatModelState, EnvironmentProblem, EnvironmentSource, Session, SessionId, SessionStats,
+};
 
 pub(super) struct SessionInfo {
     id: SessionId,
@@ -48,28 +52,34 @@ impl Transcript {
     }
 }
 
+/// A report's bold section heading.
+fn heading(rows: &mut Rows, width: u16, name: &str) {
+    rows.padded(
+        name,
+        width,
+        Style::default().add_modifier(Modifier::BOLD),
+        Style::default(),
+        false,
+    );
+}
+
+/// A report line: a dim label and its value.
+fn field(rows: &mut Rows, width: u16, label: &str, value: &str, word_wrap: bool) {
+    rows.styled(
+        &[
+            Span::styled(label, crate::palette::role("dim")),
+            Span::raw(value),
+        ],
+        width,
+        Style::default(),
+        word_wrap,
+    );
+}
+
 impl SessionInfo {
     pub fn render(&self, rows: &mut Rows, width: u16) {
-        let heading = |rows: &mut Rows, name| {
-            rows.padded(
-                name,
-                width,
-                Style::default().add_modifier(Modifier::BOLD),
-                Style::default(),
-                false,
-            );
-        };
-        let field = |rows: &mut Rows, label, value: &str| {
-            rows.styled(
-                &[
-                    Span::styled(label, crate::palette::role("dim")),
-                    Span::raw(value),
-                ],
-                width,
-                Style::default(),
-                false,
-            );
-        };
+        let heading = |rows: &mut Rows, name| heading(rows, width, name);
+        let field = |rows: &mut Rows, label, value: &str| field(rows, width, label, value, false);
         heading(rows, "Session Info");
         rows.push(Line::raw(""));
         if !self.name.is_empty() {
@@ -155,6 +165,152 @@ impl SessionInfo {
     }
 }
 
+/// The body of `/env` in an ephemeral chat.
+const EPHEMERAL: &str =
+    "Ephemeral chats keep their environment in daemon memory; it cannot be refreshed.";
+
+/// Quip's `/env` report. Pi has none: it runs in the environment of the
+/// process that opens a session, where Quip keeps a snapshot for each chat.
+/// It holds counts and paths, never a variable's name or value.
+pub(super) enum EnvironmentInfo {
+    /// An ephemeral chat keeps its environment in the daemon's memory.
+    Ephemeral,
+    /// Labelled lines. The last one, with an empty label, can be advice.
+    Persistent(Vec<(&'static str, String)>),
+}
+
+impl Transcript {
+    /// `/env` for a persistent chat, with its snapshot as this client
+    /// compared it with its own environment.
+    pub(crate) fn show_environment(&mut self, session: &Session, snapshot: SnapshotState) {
+        self.push_notice(super::NoticeContent::Environment(
+            EnvironmentInfo::Persistent(environment_lines(session, snapshot, local_minute)),
+        ));
+    }
+
+    pub(crate) fn show_ephemeral_environment(&mut self) {
+        self.push_notice(super::NoticeContent::Environment(
+            EnvironmentInfo::Ephemeral,
+        ));
+    }
+}
+
+impl EnvironmentInfo {
+    pub fn render(&self, rows: &mut Rows, width: u16) {
+        heading(rows, width, "Environment");
+        rows.push(Line::raw(""));
+        match self {
+            Self::Ephemeral => field(rows, width, "", EPHEMERAL, true),
+            Self::Persistent(lines) => {
+                for (label, value) in lines {
+                    field(rows, width, label, value, true);
+                }
+            }
+        }
+    }
+}
+
+/// The report's lines. `time` shows a refresh's time, in milliseconds since
+/// the epoch.
+fn environment_lines(
+    session: &Session,
+    snapshot: SnapshotState,
+    time: impl Fn(u64) -> Option<String>,
+) -> Vec<(&'static str, String)> {
+    let single_line = |text: &str| safe_text(text).replace('\n', " ");
+    let mut lines = Vec::new();
+    // A chat that was never bound has no revision to speak of.
+    if snapshot != SnapshotState::NotBound {
+        lines.push(("Revision: ", revision(session, time)));
+    }
+    let variables = match snapshot {
+        SnapshotState::NotBound => "none captured".into(),
+        SnapshotState::Unusable(EnvironmentProblem::Missing) => "snapshot missing".into(),
+        SnapshotState::Unusable(EnvironmentProblem::Invalid) => "snapshot invalid".into(),
+        SnapshotState::Unusable(_) => "snapshot unreadable".into(),
+        SnapshotState::Loaded { variables, .. } => number(variables as u64),
+    };
+    lines.push(("Variables: ", variables));
+    lines.push(("Directory: ", single_line(&session.cwd)));
+    if let Some(directory) = session
+        .binding
+        .as_ref()
+        .and_then(|binding| binding.cwd_override.as_deref())
+    {
+        lines.push(("Directory override: ", single_line(directory)));
+    }
+    lines.push(match snapshot {
+        SnapshotState::Loaded { differing: 0, .. } => {
+            ("This terminal: ", "matches the snapshot.".into())
+        }
+        SnapshotState::Loaded { differing, .. } => (
+            "This terminal: ",
+            format!(
+                "{} variable{} differ{}. Use /env refresh to replace the snapshot.",
+                number(differing as u64),
+                if differing == 1 { "" } else { "s" },
+                if differing == 1 { "s" } else { "" },
+            ),
+        ),
+        SnapshotState::NotBound => (
+            "",
+            "Use /env refresh to bind this terminal's environment.".into(),
+        ),
+        SnapshotState::Unusable(_) => (
+            "",
+            "Use /env refresh to capture this terminal's environment.".into(),
+        ),
+    });
+    lines
+}
+
+/// The environment revision and how the chat got its snapshot.
+fn revision(session: &Session, time: impl Fn(u64) -> Option<String>) -> String {
+    let revision = session.environment_revision();
+    let source = match session.environment_source() {
+        EnvironmentSource::Created => "captured when the chat was created".to_owned(),
+        EnvironmentSource::Imported => "bound on import".into(),
+        EnvironmentSource::Refreshed => match session
+            .binding
+            .as_ref()
+            .and_then(|binding| time(binding.environment_bound_at))
+        {
+            Some(at) => format!("refreshed {at}"),
+            None => "refreshed".into(),
+        },
+        EnvironmentSource::Inherited { from } => {
+            let from = from.to_string();
+            format!("inherited from {}", &from[..from.len().min(8)])
+        }
+        // Written by a newer build.
+        EnvironmentSource::Unknown => return revision.to_string(),
+    };
+    format!("{revision} ({source})")
+}
+
+/// `timestamp`, in milliseconds since the epoch, as `YYYY-MM-DD HH:MM` in
+/// this machine's time zone, or in UTC when that is unknown.
+fn local_minute(timestamp: u64) -> Option<String> {
+    use time::{OffsetDateTime, UtcOffset};
+    let date = OffsetDateTime::from_unix_timestamp_nanos(i128::from(timestamp) * 1_000_000).ok()?;
+    minute_at(
+        date,
+        UtcOffset::local_offset_at(date).unwrap_or(UtcOffset::UTC),
+    )
+}
+
+fn minute_at(date: time::OffsetDateTime, offset: time::UtcOffset) -> Option<String> {
+    let date = date.checked_to_offset(offset)?;
+    Some(format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        date.year(),
+        u8::from(date.month()),
+        date.day(),
+        date.hour(),
+        date.minute()
+    ))
+}
+
 fn number(value: u64) -> String {
     let digits = value.to_string();
     let mut result = String::new();
@@ -165,4 +321,175 @@ fn number(value: u64) -> String {
         result.push(c);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quip_types::{BranchId, SessionBinding};
+
+    fn chat() -> Session {
+        let id = SessionId::new();
+        Session {
+            id,
+            root_id: id,
+            parent_id: None,
+            copied_from: None,
+            cwd: "/Users/sam/work/quip".into(),
+            name: "chat".into(),
+            environment: None,
+            active_branch: BranchId::new(),
+            metadata_revision: 1,
+            created_at: 1,
+            updated_at: 1,
+            archived: false,
+            binding: None,
+        }
+    }
+
+    fn bound(session: &mut Session, revision: u64, source: EnvironmentSource) {
+        session.binding = Some(SessionBinding {
+            environment_revision: revision,
+            environment_bound_at: 1_796_825_007_000,
+            environment_source: source,
+            cwd_override: None,
+        });
+    }
+
+    fn lines(session: &Session, snapshot: SnapshotState) -> Vec<String> {
+        environment_lines(session, snapshot, |at| {
+            (at == 1_796_825_007_000).then(|| "2026-12-09 14:03".to_owned())
+        })
+        .into_iter()
+        .map(|(label, value)| format!("{label}{value}"))
+        .collect()
+    }
+
+    #[test]
+    fn the_report_names_the_revision_counts_and_directories() {
+        let mut session = chat();
+        assert_eq!(
+            lines(
+                &session,
+                SnapshotState::Loaded {
+                    variables: 61,
+                    differing: 0
+                }
+            ),
+            [
+                "Revision: 1 (captured when the chat was created)",
+                "Variables: 61",
+                "Directory: /Users/sam/work/quip",
+                "This terminal: matches the snapshot.",
+            ]
+        );
+        bound(&mut session, 2, EnvironmentSource::Refreshed);
+        session.binding.as_mut().unwrap().cwd_override = Some("/Users/sam/work/quip-moved".into());
+        assert_eq!(
+            lines(
+                &session,
+                SnapshotState::Loaded {
+                    variables: 1_024,
+                    differing: 3
+                }
+            ),
+            [
+                "Revision: 2 (refreshed 2026-12-09 14:03)",
+                "Variables: 1,024",
+                "Directory: /Users/sam/work/quip",
+                "Directory override: /Users/sam/work/quip-moved",
+                "This terminal: 3 variables differ. Use /env refresh to replace the snapshot.",
+            ]
+        );
+        bound(&mut session, 3, EnvironmentSource::Imported);
+        assert_eq!(
+            lines(
+                &session,
+                SnapshotState::Loaded {
+                    variables: 2,
+                    differing: 1
+                }
+            )[..2],
+            ["Revision: 3 (bound on import)", "Variables: 2"]
+        );
+        assert_eq!(
+            lines(
+                &session,
+                SnapshotState::Loaded {
+                    variables: 2,
+                    differing: 1
+                }
+            )
+            .last()
+            .unwrap(),
+            "This terminal: 1 variable differs. Use /env refresh to replace the snapshot."
+        );
+        bound(&mut session, 4, EnvironmentSource::Unknown);
+        assert_eq!(
+            lines(
+                &session,
+                SnapshotState::Unusable(EnvironmentProblem::Missing)
+            )[0],
+            "Revision: 4"
+        );
+    }
+
+    #[test]
+    fn a_childs_source_names_its_parent_and_a_lost_time_is_left_out() {
+        let parent: SessionId = "0193a1b2-c3d4-7e5f-8a6b-1c2d3e4f5a6b".parse().unwrap();
+        let mut session = chat();
+        session.parent_id = Some(parent);
+        let loaded = SnapshotState::Loaded {
+            variables: 1,
+            differing: 0,
+        };
+        assert_eq!(
+            lines(&session, loaded)[0],
+            "Revision: 1 (inherited from 0193a1b2)"
+        );
+        bound(&mut session, 2, EnvironmentSource::Refreshed);
+        session.binding.as_mut().unwrap().environment_bound_at = 7;
+        assert_eq!(lines(&session, loaded)[0], "Revision: 2 (refreshed)");
+    }
+
+    #[test]
+    fn a_snapshot_that_cannot_be_used_asks_for_a_refresh() {
+        let mut session = chat();
+        session.cwd = "/gone\nproject".into();
+        for (problem, variables) in [
+            (EnvironmentProblem::Missing, "snapshot missing"),
+            (EnvironmentProblem::Invalid, "snapshot invalid"),
+            (EnvironmentProblem::Unreadable, "snapshot unreadable"),
+        ] {
+            assert_eq!(
+                lines(&session, SnapshotState::Unusable(problem)),
+                [
+                    "Revision: 1 (captured when the chat was created)".to_owned(),
+                    format!("Variables: {variables}"),
+                    "Directory: /gone project".into(),
+                    "Use /env refresh to capture this terminal's environment.".into(),
+                ]
+            );
+        }
+        assert_eq!(
+            lines(&session, SnapshotState::NotBound),
+            [
+                "Variables: none captured",
+                "Directory: /gone project",
+                "Use /env refresh to bind this terminal's environment.",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_refresh_time_is_shown_to_the_minute_in_the_given_zone() {
+        let date = time::OffsetDateTime::from_unix_timestamp(1_796_825_007).unwrap();
+        assert_eq!(
+            minute_at(date, time::UtcOffset::UTC).as_deref(),
+            Some("2026-12-09 14:03")
+        );
+        let offset = time::UtcOffset::from_hms(10, 30, 0).unwrap();
+        assert_eq!(minute_at(date, offset).as_deref(), Some("2026-12-10 00:33"));
+        assert!(local_minute(1_796_825_007_000).is_some());
+    }
 }

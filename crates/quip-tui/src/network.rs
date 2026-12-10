@@ -11,6 +11,7 @@ mod shell;
 mod tree;
 
 pub(crate) use directory::{DirectoryChoice, DirectoryQuestion, Refused, asks_at_launch};
+pub(crate) use environment::{EnvironmentReport, SnapshotState};
 pub(crate) use picker::PickerRow;
 
 use crate::{Launch, LaunchMode, TuiError, goal};
@@ -143,6 +144,8 @@ pub(crate) enum Action {
         question: Box<DirectoryQuestion>,
         choice: DirectoryChoice,
     },
+    /// `/env`: compare the chat's snapshot with this client's environment.
+    ShowEnvironment(SessionId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -283,6 +286,8 @@ pub(crate) enum Update {
         message: String,
         startup: bool,
     },
+    /// What `/env` shows.
+    Environment(Box<EnvironmentReport>),
 }
 
 /// A verified import waiting for the user's choice of directory. The daemon
@@ -872,6 +877,7 @@ impl Worker {
             Action::AnswerDirectory { question, choice } => {
                 self.answer_directory(*question, choice).await?;
             }
+            Action::ShowEnvironment(session_id) => self.show_environment(session_id).await?,
             Action::Export {
                 session_id,
                 path,

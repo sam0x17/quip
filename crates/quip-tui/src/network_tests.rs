@@ -3691,3 +3691,58 @@ async fn an_environment_refusal_shows_the_daemons_message_and_keeps_the_command(
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn env_compares_the_chats_snapshot_with_this_process_by_count() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut case = directory_case(false).await;
+        let id = case.worker.attached.as_ref().unwrap().id;
+        let store = EnvironmentStore::open(&case.worker.paths.state).unwrap();
+        let report = |case: &mut DirectoryCase| {
+            drain(&mut case.updates)
+                .into_iter()
+                .find_map(|update| match update {
+                    Update::Environment(report) => Some(*report),
+                    _ => None,
+                })
+                .expect("the report arrives")
+        };
+
+        // The chat is read again: another client bound it meanwhile.
+        let snapshot = store.capture_current().unwrap();
+        case.daemon.lock().unwrap().chats[1].0.environment = Some(snapshot);
+        case.worker
+            .handle(Action::ShowEnvironment(id))
+            .await
+            .unwrap();
+        let shown = report(&mut case);
+        assert_eq!(shown.session.environment, Some(snapshot));
+        assert_eq!(
+            shown.snapshot,
+            SnapshotState::Loaded {
+                variables: std::env::vars_os().count(),
+                differing: 0,
+            }
+        );
+
+        case.daemon.lock().unwrap().chats[1].0.environment = Some(EnvironmentId::new());
+        case.worker
+            .handle(Action::ShowEnvironment(id))
+            .await
+            .unwrap();
+        assert_eq!(
+            report(&mut case).snapshot,
+            SnapshotState::Unusable(EnvironmentProblem::Missing)
+        );
+
+        case.daemon.lock().unwrap().chats[1].0.environment = None;
+        case.worker
+            .handle(Action::ShowEnvironment(id))
+            .await
+            .unwrap();
+        assert_eq!(report(&mut case).snapshot, SnapshotState::NotBound);
+        assert_eq!(case.snapshots(), 1, "a report writes no snapshot");
+    })
+    .await
+    .unwrap();
+}

@@ -4,6 +4,7 @@ pub(crate) mod completion;
 mod delete;
 mod dialog;
 mod directory;
+mod environment;
 mod extensions;
 mod input;
 mod models;
@@ -1252,6 +1253,7 @@ impl App {
                 self.directory_failed(message, startup);
             }
             Update::StatusNotice(message) => self.directory_notice(message),
+            Update::Environment(report) => self.show_environment(*report),
         }
     }
 
@@ -1875,6 +1877,11 @@ impl App {
                     }
                 } else {
                     self.notice("No chat attached.".into());
+                }
+            }
+            "/env" => {
+                if !self.environment_command(argument, actions) {
+                    return false;
                 }
             }
             "/older" => {
