@@ -567,9 +567,10 @@ this order:
 4. With `Fallback::Off`, the Hugging Face failure ends the run, followed by
    "Pirate Face fallback is off (pirate_face_fallback = false)."
 5. Otherwise the final file of every pin the HTTP phase did not verify is
-   checked on disk; pins it verified are not hashed again. Only the pins that
-   still fail go to the planner, so a 28-file model with 27 files on disk
-   sends one hash to the index.
+   checked on disk, with as many checks at once as the HTTP phase runs
+   workers; pins it verified are not hashed again. Only the pins that still
+   fail go to the planner, so a 28-file model with 27 files on disk sends
+   one hash to the index.
 
 The planner's errors (not mirrored, licence required, Pirate Face
 unavailable, duplicate content) all come before any swarm traffic. The
@@ -578,7 +579,8 @@ caller's gate, `Fallback::On(gate)`, is then called once per run with a
 until it returns `NoticeDecision::Proceed`; `Cancel`, or the caller's
 cancellation while it waits, ends the run as cancelled. `FetchUpdate` carries
 progress over the whole manifest and `FetchNotice`s: the lookup starting,
-what was found, and each torrent rejected and replaced.
+what was found (with the number of files already verified, by Hugging Face
+or on disk), and each torrent rejected and replaced.
 
 A torrent rejected during the transfer is replaced within the run when the
 planner finds other torrents for the files it had not published. The planner
@@ -588,9 +590,13 @@ The replacements join the same session with fresh slots, and if no byte was
 verified since the rejection, the first-data timer starts again when their
 check ends. A run replaces at most two torrents and holds at most eight; past
 that, or when nothing else holds the files, the rejection's integrity error
-ends the run. Replacements share what the running torrents leave of the
-64-peer budget, at least 8 each, so a run can briefly reach 80 peer sockets
-(four torrents left at 16 and four replacements at 8).
+ends the run. When the new lookup finds a licence gate as the first route to
+one of the files, for example a gated listing that was skipped while the
+rejected torrent held its files, the run reports the rejection and ends with
+the licence error and its sign-in steps. Replacements share what the running
+torrents leave of the 64-peer budget, at least 8 each, so a run can briefly
+reach 82 peer sockets: a plan of three torrents at 21 loses one, and five
+replacements at 8 join the two left (`swarm::MAX_PEER_SOCKETS`).
 
 The Pirate Face client sends `quip/<version>` as its user agent and no
 cookie or credential; a Hugging Face token on the manifest's artifacts never
@@ -610,7 +616,8 @@ destination's staging directory and holding its cache lock:
 - Only the trackers the plan kept are announced to, and trackers and peers see
   librqbit's own client name, `rqbit 9.1.0`.
 - Each torrent may connect to `max(8, 64 / torrents)` peers, so a plan of up
-  to eight torrents stays within 64 peer sockets.
+  to eight torrents stays within 64 peer sockets. Torrents that replace a
+  rejected one can take a run to 82 (see above).
 - Peers at loopback, unspecified, RFC 1918, shared (CGNAT), link-local,
   multicast or reserved IPv4 addresses, their IPv4-mapped forms, and IPv6
   loopback, unique local, link-local and multicast addresses are refused. The

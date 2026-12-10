@@ -19,7 +19,8 @@
 //!
 //! A torrent rejected during the transfer is replaced within the run when the
 //! lookup finds other torrents for its files: at most [`MAX_REPLACEMENTS`]
-//! times, and at most [`MAX_TORRENTS`] torrents in a run.
+//! times, and at most [`MAX_TORRENTS`] torrents in a run. When a licence gate
+//! is the first route left to its files, the run ends with that gate.
 
 use super::{
     api::{Outage, PirateFace},
@@ -41,6 +42,7 @@ use crate::{
     },
 };
 use std::{collections::BTreeSet, fmt, path::Path, sync::Arc, time::Duration};
+use tokio::task::JoinSet;
 
 /// Torrents that may replace rejected ones in one run.
 pub const MAX_REPLACEMENTS: usize = 2;
@@ -161,9 +163,11 @@ pub enum FetchNotice {
     },
     /// Pirate Face has every file still needed. The privacy notice follows.
     Found {
+        /// Files the swarm phase fetches.
         files: usize,
-        /// Files the run found already verified on disk after Hugging Face failed.
-        verified_on_disk: usize,
+        /// Files of the manifest verified before the swarm phase: by the
+        /// Hugging Face phase, or found on disk after it failed.
+        verified: usize,
         /// Repositories whose torrents the swarm phase uses.
         repositories: Vec<String>,
         listed_seeders: u64,
@@ -177,6 +181,8 @@ pub enum FetchNotice {
         cause: IntegrityCause,
         /// Why the torrent could not be added to the reject list, if so.
         unlisted: Option<String>,
+        /// Empty when nothing replaces the torrent: the run then ends with
+        /// the error that stopped the replacement, such as a licence gate.
         replaced_by: Vec<String>,
     },
 }
@@ -200,11 +206,11 @@ impl fmt::Display for FetchNotice {
             }
             Self::Found {
                 files: count,
-                verified_on_disk,
+                verified,
                 repositories,
                 listed_seeders,
             } => {
-                let found = if *verified_on_disk == 0 {
+                let found = if *verified == 0 {
                     format!("{count} of {}", files(*count))
                 } else {
                     format!("the {} still needed", files(*count))
@@ -214,11 +220,11 @@ impl fmt::Display for FetchNotice {
                     "Found {found} on Pirate Face in {} (listed seeders: {listed_seeders}).",
                     repositories.join(", ")
                 )?;
-                if *verified_on_disk > 0 {
+                if *verified > 0 {
                     write!(
                         f,
-                        " {} already verified on disk.",
-                        match verified_on_disk {
+                        " {} already verified.",
+                        match verified {
                             1 => "1 file was".to_owned(),
                             count => format!("{count} files were"),
                         }
@@ -250,7 +256,11 @@ impl fmt::Display for FetchNotice {
                         write!(f, "; it could not be added to the reject list ({error})")?
                     }
                 }
-                write!(f, ". Continuing with {}.", replaced_by.join(", "))
+                if replaced_by.is_empty() {
+                    f.write_str(".")
+                } else {
+                    write!(f, ". Continuing with {}.", replaced_by.join(", "))
+                }
             }
         }
     }
@@ -271,7 +281,8 @@ pub struct FetchSummary {
     pub http: DownloadSummary,
     /// How Hugging Face failed, when the run continued without it.
     pub fallback: Option<FallbackReason>,
-    /// Files found verified on disk after Hugging Face failed.
+    /// Files found verified on disk after Hugging Face failed. Those the
+    /// Hugging Face phase verified are counted in `http`.
     pub verified_on_disk: usize,
     /// The swarm phase, when one ran.
     pub swarm: Option<SwarmSummary>,
@@ -297,7 +308,8 @@ pub enum FetchError {
         /// Repositories whose torrents hold the other files.
         found_in: Vec<String>,
     },
-    /// A licence-gated listing or torrent is the first route to a file.
+    /// A licence-gated listing or torrent is the first route to a file, in
+    /// the first lookup or after a rejected torrent left the run.
     #[error("{}", licence_message(repository, *gate))]
     LicenceRequired {
         repository: String,
@@ -321,7 +333,7 @@ pub enum FetchError {
         waited: Duration,
     },
     #[error(
-        "The Pirate Face swarm sent no verified data for {model} for {} ({}, {seeders} seeders). {} of {} are kept for the next download from Pirate Face.",
+        "The Pirate Face swarm sent no verified data for {model} in {} ({}, {seeders} seeders). {} of {} are kept for the next download from Pirate Face.",
         span(*waited),
         peers(*live),
         human_bytes(*available),
@@ -590,6 +602,8 @@ where
         download,
         fallback,
     } = options;
+    // The handover checks files on disk as concurrently as the HTTP phase.
+    let concurrency = download.max_concurrency;
     let downloader =
         Downloader::with_network(download, &network.http).map_err(FetchError::local)?;
     if cancellation.is_cancelled() {
@@ -637,6 +651,7 @@ where
         manifest,
         &unverified,
         http.transferred_bytes,
+        concurrency,
         cancellation,
         &mut on_update,
     )
@@ -662,7 +677,7 @@ where
     let (swarm, replacements) = mirror
         .run(
             gate,
-            summary.verified_on_disk,
+            manifest.artifacts().len() - needed.len(),
             http.transferred_bytes,
             cancellation,
             &mut on_update,
@@ -747,38 +762,66 @@ pub(super) fn decide(report: DownloadReport, cancelled: bool) -> Result<Decision
 }
 
 /// Check the final file of every pin the HTTP phase did not verify, as the
-/// HTTP path checks them before each transfer, and return the manifest
-/// indices of those that still fail. Pins the HTTP phase verified are not
-/// hashed again.
+/// HTTP path checks them before each transfer, with up to `concurrency`
+/// checks at once, and return the manifest indices of those that still fail,
+/// in manifest order. Pins the HTTP phase verified are not hashed again.
+///
+/// The first failed check stops the others, and every check has ended when
+/// this returns. If the future is dropped instead, the checks still running
+/// stop at their next cancellation check.
 pub(super) async fn handover(
     cache: &Arc<Cache>,
     manifest: &ArtifactManifest,
     unverified: &[usize],
     transferred: u64,
+    concurrency: usize,
     cancellation: &DownloadCancellation,
     on_update: &mut impl FnMut(FetchUpdate),
 ) -> Result<Vec<usize>, FetchError> {
     let artifacts = manifest.artifacts();
     let mut tally = Tally::new(manifest, unverified, transferred);
     on_update(FetchUpdate::Progress(tally.progress()));
+    let token = cancellation.child_token();
+    let _stop_on_drop = token.clone().drop_guard();
+    let mut pending = unverified.iter().copied();
+    let mut checks = JoinSet::new();
     let mut needed = Vec::new();
-    for &index in unverified {
-        let (cache, artifact, token) = (
-            Arc::clone(cache),
-            artifacts[index].clone(),
-            cancellation.clone(),
-        );
-        if blocking(move || cache.verify_final(&artifact, &token))
-            .await
-            .map_err(FetchError::local)?
-        {
-            tally.files += 1;
-            tally.bytes += artifacts[index].size();
-            on_update(FetchUpdate::Progress(tally.progress()));
-        } else {
-            needed.push(index);
+    let mut failure = None;
+    loop {
+        while failure.is_none() && checks.len() < concurrency.max(1) {
+            let Some(index) = pending.next() else {
+                break;
+            };
+            let (cache, artifact, token) =
+                (Arc::clone(cache), artifacts[index].clone(), token.clone());
+            checks.spawn_blocking(move || (index, cache.verify_final(&artifact, &token)));
+        }
+        let Some(joined) = checks.join_next().await else {
+            break;
+        };
+        match joined {
+            Ok((index, Ok(true))) => {
+                tally.files += 1;
+                tally.bytes += artifacts[index].size();
+                on_update(FetchUpdate::Progress(tally.progress()));
+            }
+            Ok((index, Ok(false))) => needed.push(index),
+            // The first failure is the one reported; the checks it cancels
+            // end as cancelled.
+            Ok((_, Err(error))) => {
+                token.cancel();
+                failure.get_or_insert(error);
+            }
+            Err(_) => {
+                token.cancel();
+                failure.get_or_insert(DownloadError::WorkerStopped);
+            }
         }
     }
+    if let Some(error) = failure {
+        return Err(FetchError::local(error));
+    }
+    needed.sort_unstable();
     Ok(needed)
 }
 
@@ -853,12 +896,13 @@ struct Mirror<'a> {
 }
 
 impl Mirror<'_> {
-    /// Plan, ask the gate, then transfer. Returns the transfer's summary and
-    /// the replacements it used.
+    /// Plan, ask the gate, then transfer. `verified` counts the manifest's
+    /// files verified before the swarm phase. Returns the transfer's summary
+    /// and the replacements it used.
     async fn run<G>(
         &self,
         mut gate: G,
-        verified_on_disk: usize,
+        verified: usize,
         transferred: u64,
         cancellation: &DownloadCancellation,
         on_update: &mut impl FnMut(FetchUpdate),
@@ -918,7 +962,7 @@ impl Mirror<'_> {
         }
         on_update(FetchUpdate::Notice(FetchNotice::Found {
             files: artifacts.len(),
-            verified_on_disk,
+            verified,
             repositories,
             listed_seeders: torrents.iter().map(|torrent| torrent.listed_seeders).sum(),
         }));
@@ -958,8 +1002,9 @@ impl Mirror<'_> {
             excluded,
             replacements: 0,
             torrents: found.torrents.len(),
+            gated: None,
         };
-        let summary = transfer(
+        let result = transfer(
             &self.network.swarm,
             &found,
             &slots,
@@ -987,9 +1032,38 @@ impl Mirror<'_> {
             },
             &mut replacer,
         )
-        .await
-        .map_err(|error| FetchError::swarm(error, self.model))?;
-        Ok((summary, replacer.replacements))
+        .await;
+        match (result, replacer.gated.take()) {
+            (Ok(summary), _) => Ok((summary, replacer.replacements)),
+            // Only a licence gate stands between the rejected torrent's files
+            // and another torrent: the user must accept the terms, as when
+            // the first lookup meets the gate (design section 7).
+            (
+                Err(SwarmError::Integrity {
+                    path,
+                    repository,
+                    infohash,
+                    cause,
+                    unlisted,
+                    ..
+                }),
+                Some((gated, gate)),
+            ) => {
+                on_update(FetchUpdate::Notice(FetchNotice::TorrentRejected {
+                    path,
+                    repository,
+                    infohash,
+                    cause,
+                    unlisted,
+                    replaced_by: Vec::new(),
+                }));
+                Err(FetchError::LicenceRequired {
+                    repository: gated,
+                    gate,
+                })
+            }
+            (Err(error), _) => Err(FetchError::swarm(error, self.model)),
+        }
     }
 }
 
@@ -1008,6 +1082,9 @@ struct Replacer<'a> {
     replacements: usize,
     /// Torrents in the run so far, rejected ones included.
     torrents: usize,
+    /// The licence gate that stopped the last replacement plan, with its
+    /// repository. The rejection then ends the run with that gate.
+    gated: Option<(String, LicenceGate)>,
 }
 
 impl Replace for Replacer<'_> {
@@ -1018,6 +1095,7 @@ impl Replace for Replacer<'_> {
 
 impl Replacer<'_> {
     async fn plan_replacement(&mut self, rejection: &Rejection) -> Replacement {
+        self.gated = None;
         self.excluded.insert(rejection.infohash.clone());
         if self.replacements >= MAX_REPLACEMENTS
             || self.torrents >= MAX_TORRENTS
@@ -1039,8 +1117,15 @@ impl Replacer<'_> {
         let found = match plan(self.api, self.lookups, request, self.cancellation).await {
             Ok(found) => found,
             Err(PlanError::Cancelled) => return Err(SwarmError::Cancelled),
-            // Not mirrored elsewhere, gated, or the site is gone: the
-            // rejection ends the run, and a later run plans again.
+            // A gated listing or torrent is now the first route to one of the
+            // files, such as a gated candidate skipped while the rejected
+            // torrent held its pins. The run stops with the gate.
+            Err(PlanError::LicenceRequired { repository, gate }) => {
+                self.gated = Some((repository, gate));
+                return Ok(None);
+            }
+            // Not mirrored elsewhere, or the site is gone: the rejection
+            // ends the run, and a later run plans again.
             Err(_) => return Ok(None),
         };
         if self.torrents + found.torrents.len() > MAX_TORRENTS {

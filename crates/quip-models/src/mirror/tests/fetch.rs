@@ -11,15 +11,16 @@ use super::super::{
         fetch_model, fetch_with, handover, human_bytes,
     },
     plan::{LicenceGate, MissingFile, MissingReason},
-    storage::StorageAbort,
+    storage::{PinnedShared, StorageAbort},
     swarm::{
         IntegrityCause, LoopbackNetwork, NoPeersDetail, SessionHook, SwarmConfig, SwarmError,
-        SwarmNetwork,
+        SwarmNetwork, TorrentHook,
     },
 };
 use super::{
     Answer, KIB, ListingJson, Seeder, Seeding, Site, SiteFixture, TorrentBuilder, content,
-    sha256_hex, swarm::SERIAL,
+    sha256_hex,
+    swarm::{SERIAL, eventually},
 };
 use crate::{
     catalog::PinnedArtifact,
@@ -34,7 +35,7 @@ use librqbit::Session;
 use std::{
     fs,
     net::SocketAddr,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::Path,
     sync::{
         Arc, Mutex,
@@ -351,13 +352,20 @@ async fn cut_transfers_continue_from_the_swarm_matched_by_content() {
                 model: MODEL.into(),
                 reason: reason.clone(),
             },
+            // config.json came from Hugging Face before the cut transfers.
             FetchNotice::Found {
                 files: 1,
-                verified_on_disk: 0,
+                verified: 1,
                 repositories: vec![REPOSITORY.into()],
                 listed_seeders: 0,
             },
         ]
+    );
+    assert_eq!(
+        run.notices()[1].to_string(),
+        format!(
+            "Found the 1 file still needed on Pirate Face in {REPOSITORY} (listed seeders: 0). 1 file was already verified."
+        )
     );
     assert_eq!(
         gate.calls(),
@@ -872,6 +880,7 @@ async fn the_handover_checks_only_files_the_http_phase_did_not_verify() {
         &manifest,
         &[1, 2],
         77,
+        1,
         &DownloadCancellation::new(),
         &mut |update| updates.push(update),
     )
@@ -890,6 +899,102 @@ async fn the_handover_checks_only_files_the_http_phase_did_not_verify() {
         })
         .collect();
     assert_eq!(progress, [(1, 1000, 77), (2, 4000, 77)]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_handover_checks_several_files_at_once_and_stops_on_a_failure() {
+    let destination = private_directory();
+    let cache = Arc::new(Cache::open(destination.path()).unwrap());
+    let files: Vec<(String, Vec<u8>)> = (0..12u8)
+        .map(|index| {
+            (
+                format!("shard-{index:02}.bin"),
+                content(index, 64 * KIB as usize + usize::from(index)),
+            )
+        })
+        .collect();
+    let manifest = manifest(
+        files
+            .iter()
+            .map(|(path, bytes)| artifact(path, &hf_url(9, path), bytes))
+            .collect(),
+    );
+    // Of every three files, the first is missing, the second has other
+    // bytes of its pinned length, and the third is in place.
+    let mut in_place = 0;
+    for (index, (path, bytes)) in files.iter().enumerate() {
+        let path = destination.path().join(path);
+        match index % 3 {
+            0 => {}
+            1 => write_private(&path, &content(99, bytes.len())),
+            _ => {
+                write_private(&path, bytes);
+                in_place += bytes.len() as u64;
+            }
+        }
+    }
+    let all: Vec<usize> = (0..files.len()).collect();
+    let mut updates = Vec::new();
+    let needed = handover(
+        &cache,
+        &manifest,
+        &all,
+        0,
+        4,
+        &DownloadCancellation::new(),
+        &mut |update| updates.push(update),
+    )
+    .await
+    .unwrap();
+    // In manifest order, whatever order the checks ended in.
+    assert_eq!(needed, [0, 1, 3, 4, 6, 7, 9, 10]);
+    // The starting totals, then one update per verified file.
+    assert_eq!(updates.len(), 1 + 4);
+    match updates.last() {
+        Some(FetchUpdate::Progress(progress)) => assert_eq!(
+            (progress.verified_files, progress.verified_bytes),
+            (4, in_place)
+        ),
+        other => panic!("expected progress, got {other:?}"),
+    }
+
+    // The caller's cancellation ends the handover as cancelled.
+    let cancelled = DownloadCancellation::new();
+    cancelled.cancel();
+    let result = handover(&cache, &manifest, &all, 0, 4, &cancelled, &mut |_| {}).await;
+    assert!(matches!(result, Err(FetchError::Cancelled)), "{result:?}");
+
+    // A directory in a pin's path that is a file ends it with that error.
+    let nested = content(7, 1000);
+    let unsafe_manifest = ArtifactManifest::new(
+        REVISION,
+        vec![
+            artifact("dir/nested.bin", &hf_url(9, "dir/nested.bin"), &nested),
+            artifact("shard-02.bin", &hf_url(9, "shard-02.bin"), &files[2].1),
+        ],
+    )
+    .unwrap();
+    write_private(&destination.path().join("dir"), b"not a directory");
+    let result = handover(
+        &cache,
+        &unsafe_manifest,
+        &[0, 1],
+        0,
+        4,
+        &DownloadCancellation::new(),
+        &mut |_| {},
+    )
+    .await;
+    assert!(
+        matches!(
+            result,
+            Err(FetchError::Source {
+                reason: None,
+                error: DownloadError::UnsafeDestination(_)
+            })
+        ),
+        "{result:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -955,7 +1060,7 @@ async fn twenty_seven_of_twenty_eight_files_on_disk_send_one_pin_to_the_mirror()
         run.notices()[1],
         FetchNotice::Found {
             files: 1,
-            verified_on_disk: summary.verified_on_disk,
+            verified: summary.verified_on_disk,
             repositories: vec!["other/shards".into()],
             listed_seeders: 0,
         }
@@ -1217,6 +1322,235 @@ async fn a_run_replaces_at_most_two_torrents() {
     seeder.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gate_left_as_the_only_route_after_a_rejection_ends_the_run_with_the_licence() {
+    let _serial = SERIAL.lock().await;
+    let b = content(80, MIB);
+    let bad = content(81, MIB);
+    // Its pieces match its own bytes, but not b.bin's pin.
+    let t1 = TorrentBuilder::new(PIECE).file("b.bin", &bad);
+    let mut site = Site::default();
+    let h1 = site.serve(&t1);
+    // The catalog repository is not listed. The index names an open listing
+    // and a gated one for the pin. The open one ranks first by name, so the
+    // gate is skipped while that listing's torrent holds the pin.
+    site.indexed(&sha256_hex(&b), "a/claims", "b.bin");
+    site.indexed(&sha256_hex(&b), "z/gated", "b.bin");
+    site.listing(
+        "a/claims",
+        None,
+        vec![ListingJson::new("a/claims", vec![("b.bin", sha256_hex(&b))], Some(&h1)).answer()],
+    );
+    site.listing(
+        "z/gated",
+        None,
+        vec![Answer::Json(403, r#"{"error":"licence"}"#.into())],
+    );
+    let site = SiteFixture::start(site).await;
+    let seeder = Seeder::start(&t1, Seeding::Complete).await;
+    let network = fetch_network(ScriptedResolver::failing(), &site, &[seeder.addr], LONG);
+    let destination = private_directory();
+    let manifest = manifest(vec![artifact("b.bin", &hf_url(9, "b.bin"), &b)]);
+    let gate = Gate::default();
+    let run = fetch(
+        &network,
+        &manifest,
+        destination.path(),
+        options(Fallback::On(gate.answering(NoticeDecision::Proceed))),
+        &DownloadCancellation::new(),
+    )
+    .await;
+    assert!(
+        matches!(
+            run.error(),
+            FetchError::LicenceRequired { repository, gate: LicenceGate::Status(403) }
+                if repository == "z/gated"
+        ),
+        "{}",
+        run.error()
+    );
+    assert_eq!(
+        run.error().to_string(),
+        "Pirate Face lists z/gated only for signed-in users who accepted its licence (HTTP 403).\nSign in at https://pirateface.co, accept the terms on https://pirateface.co/z/gated, then run the download again."
+    );
+    // The rejection comes first, with nothing to continue with.
+    let rejection = FetchNotice::TorrentRejected {
+        path: "b.bin".into(),
+        repository: "a/claims".into(),
+        infohash: h1.clone(),
+        cause: IntegrityCause::DigestMismatch,
+        unlisted: None,
+        replaced_by: Vec::new(),
+    };
+    assert_eq!(run.notices().last(), Some(&rejection));
+    assert_eq!(
+        rejection.to_string(),
+        format!(
+            "b.bin from Pirate Face (a/claims, torrent {h1}) does not match the pinned SHA-256 and was discarded; Quip will not use that torrent again."
+        )
+    );
+    assert_eq!(gate.calls().len(), 1);
+    assert_eq!(rejected(destination.path()), [h1]);
+    assert!(!destination.path().join("b.bin").exists());
+    // The replacement plan met the gate in the run's lookups: no listing,
+    // index query or torrent was requested twice.
+    let listings = site.listing_requests();
+    for repository in [REPOSITORY, "a/claims", "z/gated"] {
+        assert_eq!(
+            listings
+                .iter()
+                .filter(|(listed, _)| listed == repository)
+                .count(),
+            1,
+            "{repository}: {listings:?}"
+        );
+    }
+    assert_eq!(site.index_requests(), [vec![sha256_hex(&b)]]);
+    assert_eq!(site.torrent_requests(), 1);
+    assert_anonymous(&site);
+    seeder.stop().await;
+}
+
+/// Bytes in the partial files of a destination's staging directory.
+fn part_bytes(destination: &Path) -> u64 {
+    staging_names(destination)
+        .iter()
+        .filter(|name| name.ends_with(".part"))
+        .map(|name| {
+            fs::metadata(destination.join(".quip-download").join(name))
+                .map_or(0, |metadata| metadata.len())
+        })
+        .sum()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_torrent_whose_storage_aborts_is_replaced_over_the_bytes_it_wrote() {
+    let _serial = SERIAL.lock().await;
+    let first = content(90, 32 * KIB as usize);
+    let second = content(91, MIB);
+    let garbage = content(92, MIB);
+    // The catalog torrent holds both pins, but other bytes for the second
+    // one, whose pieces match only themselves. It writes some of them into
+    // the second pin's part before the test seals that file.
+    let t1 = TorrentBuilder::new(PIECE)
+        .file("first.bin", &first)
+        .file("second.bin", &garbage);
+    let t2 = TorrentBuilder::new(PIECE).file("weights/second.bin", &second);
+    let mut site = Site::default();
+    let (h1, h2) = (site.serve(&t1), site.serve(&t2));
+    site.listing(
+        REPOSITORY,
+        None,
+        vec![
+            ListingJson::new(
+                REPOSITORY,
+                vec![
+                    ("first.bin", sha256_hex(&first)),
+                    ("second.bin", sha256_hex(&second)),
+                ],
+                Some(&h1),
+            )
+            .answer(),
+        ],
+    );
+    site.indexed(&sha256_hex(&second), "y/good", "weights/second.bin");
+    site.listing(
+        "y/good",
+        None,
+        vec![
+            ListingJson::new(
+                "y/good",
+                vec![("weights/second.bin", sha256_hex(&second))],
+                Some(&h2),
+            )
+            .answer(),
+        ],
+    );
+    let site = SiteFixture::start(site).await;
+    let slow = Seeder::start(&t1, Seeding::RateLimited(64 * 1024)).await;
+    let quick = Seeder::start(&t2, Seeding::Complete).await;
+    let storage: Arc<Mutex<Option<Arc<PinnedShared>>>> = Arc::default();
+    let on_torrent: TorrentHook = {
+        let (storage, h1) = (Arc::clone(&storage), h1.clone());
+        Arc::new(move |infohash: &str, shared: &Arc<PinnedShared>| {
+            if infohash == h1 {
+                *storage.lock().unwrap() = Some(Arc::clone(shared));
+            }
+        })
+    };
+    let mut network = fetch_network(ScriptedResolver::failing(), &site, &[], LONG);
+    network.swarm.network = SwarmNetwork::Loopback(LoopbackNetwork {
+        peers_for: [
+            (h1.clone(), vec![slow.addr]),
+            (h2.clone(), vec![quick.addr]),
+        ]
+        .into(),
+        on_torrent: Some(on_torrent),
+        ..LoopbackNetwork::default()
+    });
+    let destination = private_directory();
+    let manifest = manifest(vec![
+        artifact("first.bin", &hf_url(9, "first.bin"), &first),
+        artifact("second.bin", &hf_url(9, "second.bin"), &second),
+    ]);
+    let published = destination.path().join("first.bin");
+    let cancellation = DownloadCancellation::new();
+    let run = fetch(
+        &network,
+        &manifest,
+        destination.path(),
+        options(Fallback::On(
+            Gate::default().answering(NoticeDecision::Proceed),
+        )),
+        &cancellation,
+    );
+    let seal = async {
+        assert!(eventually(LONG, || published.exists()).await);
+        let before = fs::metadata(&published).unwrap();
+        // The only part left is the second pin's.
+        assert!(eventually(LONG, || part_bytes(destination.path()) >= PIECE).await);
+        let shared = storage.lock().unwrap().clone().expect("storage");
+        let file = (0..t1.entries().len())
+            .find(|&file| shared.mapped(file).is_some_and(|mapped| mapped.pin == 1))
+            .expect("the second pin's file");
+        // As if the second file were verified: the torrent's next write to it
+        // is refused and gives up on the torrent.
+        shared.seal(file);
+        before
+    };
+    let (run, before) = tokio::join!(run, seal);
+    let summary = run.summary();
+    assert_eq!(summary.replacements, 1);
+    assert_eq!(summary.swarm.expect("swarm").published_files, 2);
+    assert_eq!(
+        fs::read(destination.path().join("second.bin")).unwrap(),
+        second
+    );
+    let after = fs::metadata(&published).unwrap();
+    assert_eq!(
+        (after.ino(), after.mtime(), after.mtime_nsec()),
+        (before.ino(), before.mtime(), before.mtime_nsec())
+    );
+    assert_eq!(fs::read(&published).unwrap(), first);
+    assert_eq!(
+        run.notices().last(),
+        Some(&FetchNotice::TorrentRejected {
+            path: "second.bin".into(),
+            repository: REPOSITORY.into(),
+            infohash: h1.clone(),
+            cause: IntegrityCause::Storage(StorageAbort::WroteVerifiedFile),
+            unlisted: None,
+            replaced_by: vec!["y/good".into()],
+        })
+    );
+    // The storage kept here holds the destination's lock through its slots.
+    storage.lock().unwrap().take();
+    assert_eq!(rejected(destination.path()), [h1]);
+    assert_eq!(part_bytes(destination.path()), 0);
+    slow.stop().await;
+    quick.stop().await;
+}
+
 // --- The notice gate -------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1417,9 +1751,9 @@ fn notices_and_errors_read_as_the_design_says() {
         .to_string(),
         "Hugging Face could not be reached (DNS lookup for huggingface.co failed twice). Looking for Qwen4 35B A3B on Pirate Face…"
     );
-    let found = |files, verified_on_disk| FetchNotice::Found {
+    let found = |files, verified| FetchNotice::Found {
         files,
-        verified_on_disk,
+        verified,
         repositories: vec!["mlx-community/Qwen4-35B-A3B-oQ8e-mtp".into()],
         listed_seeders: 0,
     };
@@ -1429,20 +1763,33 @@ fn notices_and_errors_read_as_the_design_says() {
     );
     assert_eq!(
         found(1, 27).to_string(),
-        "Found the 1 file still needed on Pirate Face in mlx-community/Qwen4-35B-A3B-oQ8e-mtp (listed seeders: 0). 27 files were already verified on disk."
+        "Found the 1 file still needed on Pirate Face in mlx-community/Qwen4-35B-A3B-oQ8e-mtp (listed seeders: 0). 27 files were already verified."
     );
+    // Hugging Face verified 20 files before it failed.
     assert_eq!(
-        FetchNotice::TorrentRejected {
-            path: "b.bin".into(),
-            repository: "x/claims".into(),
-            infohash: "ab".repeat(20),
-            cause: IntegrityCause::Storage(StorageAbort::WroteOutsidePins),
-            unlisted: Some("disk full".into()),
-            replaced_by: vec!["y/good".into(), "z/other".into()],
-        }
-        .to_string(),
+        found(8, 20).to_string(),
+        "Found the 8 files still needed on Pirate Face in mlx-community/Qwen4-35B-A3B-oQ8e-mtp (listed seeders: 0). 20 files were already verified."
+    );
+    let rejected = |replaced_by: Vec<String>| FetchNotice::TorrentRejected {
+        path: "b.bin".into(),
+        repository: "x/claims".into(),
+        infohash: "ab".repeat(20),
+        cause: IntegrityCause::Storage(StorageAbort::WroteOutsidePins),
+        unlisted: Some("disk full".into()),
+        replaced_by,
+    };
+    assert_eq!(
+        rejected(vec!["y/good".into(), "z/other".into()]).to_string(),
         format!(
             "Pirate Face torrent {} (x/claims) was dropped: torrent wrote outside its pinned files; it could not be added to the reject list (disk full). Continuing with y/good, z/other.",
+            "ab".repeat(20)
+        )
+    );
+    // Nothing replaced it; the error that ended the run follows.
+    assert_eq!(
+        rejected(Vec::new()).to_string(),
+        format!(
+            "Pirate Face torrent {} (x/claims) was dropped: torrent wrote outside its pinned files; it could not be added to the reject list (disk full).",
             "ab".repeat(20)
         )
     );
@@ -1506,7 +1853,7 @@ fn notices_and_errors_read_as_the_design_says() {
             waited: Duration::from_secs(600),
         }
         .to_string(),
-        "The Pirate Face swarm sent no verified data for Qwen4 35B A3B for 10 minutes (1 peer, 0 seeders). 41.2 GB of 62.1 GB are kept for the next download from Pirate Face."
+        "The Pirate Face swarm sent no verified data for Qwen4 35B A3B in 10 minutes (1 peer, 0 seeders). 41.2 GB of 62.1 GB are kept for the next download from Pirate Face."
     );
     assert_eq!(
         FetchError::DuplicateContent {

@@ -51,6 +51,12 @@ pub const STALL_TIMEOUT: Duration = Duration::from_secs(600);
 pub const PEER_BUDGET: usize = 64;
 /// The fewest peer connections a torrent gets.
 pub const MIN_PEERS_PER_TORRENT: usize = 8;
+/// The most peer connections a run can hold at once. A plan stays within
+/// [`PEER_BUDGET`], but torrents that replace a rejected one get at least
+/// [`MIN_PEERS_PER_TORRENT`] each ([`replacement_peer_limit`]). The worst case
+/// is a plan of 3 torrents at 21 peers: one is rejected, and 5 replacements
+/// at 8 join the 2 left, for 42 + 40.
+pub const MAX_PEER_SOCKETS: usize = 82;
 /// The peer blocklist written into the staging directory for each session.
 pub const BLOCKLIST_FILE: &str = "mirror-blocklist.txt";
 const TICK: Duration = Duration::from_secs(1);
@@ -62,6 +68,14 @@ const SPEED_WINDOW: Duration = Duration::from_secs(5);
 /// sockets for up to eight torrents.
 pub fn peer_limit(torrents: usize) -> usize {
     (PEER_BUDGET / torrents.max(1)).max(MIN_PEERS_PER_TORRENT)
+}
+
+/// The peer limit of each of `torrents` torrents that replace a rejected one,
+/// while the session's live torrents hold `live` peer slots: what they leave
+/// of [`PEER_BUDGET`], split evenly, and at least [`MIN_PEERS_PER_TORRENT`].
+/// The floor can take a run past the budget, up to [`MAX_PEER_SOCKETS`].
+pub fn replacement_peer_limit(live: usize, torrents: usize) -> usize {
+    (PEER_BUDGET.saturating_sub(live) / torrents.max(1)).max(MIN_PEERS_PER_TORRENT)
 }
 
 /// The destination's staging directory, held under its exclusive lock, and
@@ -1214,7 +1228,7 @@ impl Swarm<'_> {
             .filter(|torrent| torrent.id.is_some())
             .map(|torrent| torrent.peer_limit)
             .sum();
-        let limit = (PEER_BUDGET.saturating_sub(live) / torrents.len()).max(MIN_PEERS_PER_TORRENT);
+        let limit = replacement_peer_limit(live, torrents.len());
         for planned in &torrents {
             self.add(config, planned, limit, cancellation).await?;
         }

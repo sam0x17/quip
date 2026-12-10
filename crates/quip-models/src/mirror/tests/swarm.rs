@@ -3,12 +3,17 @@
 //! every tracker is a loopback fixture, so nothing leaves the machine.
 
 use super::super::{
-    plan::{LookupCache, MirrorPlan, MissingReason, PlanError, PlanRequest, PlannedTorrent, plan},
+    fetch::MAX_REPLACEMENTS,
+    plan::{
+        LookupCache, MAX_TORRENTS, MirrorPlan, MissingReason, PlanError, PlanRequest,
+        PlannedTorrent, plan,
+    },
     storage::{PinnedShared, StorageAbort},
     swarm::{
-        BLOCKLIST_FILE, IntegrityCause, LoopbackNetwork, NoPeersDetail, SessionHook, SwarmConfig,
-        SwarmError, SwarmNetwork, SwarmSlots, SwarmSummary, TorrentHook, blocklist, peer_limit,
-        session_options, transfer_with,
+        BLOCKLIST_FILE, IntegrityCause, LoopbackNetwork, MAX_PEER_SOCKETS, MIN_PEERS_PER_TORRENT,
+        NoPeersDetail, PEER_BUDGET, SessionHook, SwarmConfig, SwarmError, SwarmNetwork, SwarmSlots,
+        SwarmSummary, TorrentHook, blocklist, peer_limit, replacement_peer_limit, session_options,
+        transfer_with,
     },
     torrent::{Torrent, TrackerAllowlist, select_trackers},
 };
@@ -258,7 +263,7 @@ fn open_descriptors() -> usize {
 }
 
 /// Poll `condition` every 20 ms for up to `limit`.
-async fn eventually(limit: Duration, mut condition: impl FnMut() -> bool) -> bool {
+pub(super) async fn eventually(limit: Duration, mut condition: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + limit;
     loop {
         if condition() {
@@ -416,6 +421,65 @@ fn the_peer_budget_splits_sixty_four_sockets_with_eight_per_torrent_at_least() {
     assert_eq!(peer_limit(3), 21);
     assert_eq!(peer_limit(8), 8);
     assert_eq!(peer_limit(9), 8);
+}
+
+/// Every way a run can go, as the peer limits of its live torrents: any live
+/// torrent may finish, or be rejected and replaced by 1 to the rest of the
+/// run's torrents, at most [`MAX_REPLACEMENTS`] times. Returns the most peer
+/// slots held at once from `live` on.
+fn peak_peers(
+    live: &mut Vec<usize>,
+    used: usize,
+    replacements: usize,
+    seen: &mut HashMap<(Vec<usize>, usize, usize), usize>,
+) -> usize {
+    let mut key = live.clone();
+    key.sort_unstable();
+    let key = (key, used, replacements);
+    if let Some(&peak) = seen.get(&key) {
+        return peak;
+    }
+    let mut peak: usize = live.iter().sum();
+    for index in 0..live.len() {
+        let gone = live.remove(index);
+        // Finished, or rejected with nothing to replace it.
+        peak = peak.max(peak_peers(live, used, replacements, seen));
+        if replacements < MAX_REPLACEMENTS {
+            for added in 1..=MAX_TORRENTS - used {
+                let limit = replacement_peer_limit(live.iter().sum(), added);
+                live.extend(std::iter::repeat_n(limit, added));
+                peak = peak.max(peak_peers(live, used + added, replacements + 1, seen));
+                live.truncate(live.len() - added);
+            }
+        }
+        live.insert(index, gone);
+    }
+    seen.insert(key, peak);
+    peak
+}
+
+#[test]
+fn replacements_take_a_run_to_at_most_eighty_two_peers() {
+    assert_eq!(replacement_peer_limit(0, 1), 64);
+    assert_eq!(replacement_peer_limit(42, 2), 11);
+    assert_eq!(replacement_peer_limit(42, 5), 8);
+    assert_eq!(replacement_peer_limit(70, 1), 8);
+    let mut seen = HashMap::new();
+    let mut worst = (0, 0);
+    for torrents in 1..=MAX_TORRENTS {
+        let mut live = vec![peer_limit(torrents); torrents];
+        // A plan alone stays within the budget.
+        assert!(live.iter().sum::<usize>() <= PEER_BUDGET, "{torrents}");
+        let peak = peak_peers(&mut live, torrents, 0, &mut seen);
+        worst = worst.max((peak, torrents));
+    }
+    // Three torrents at 21; one is rejected, and five replacements at 8 join
+    // the two left: 42 + 40.
+    assert_eq!(worst, (MAX_PEER_SOCKETS, 3));
+    assert_eq!(
+        MAX_PEER_SOCKETS,
+        2 * peer_limit(3) + 5 * MIN_PEERS_PER_TORRENT
+    );
 }
 
 #[test]
