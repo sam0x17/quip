@@ -82,13 +82,23 @@ pub(crate) enum Staging<'a> {
     /// cache in `cache`, or its default directory without one.
     Production { cache: Option<&'a Path> },
     /// A capacity probe's server. oMLX's idle timeout is off, so the model
-    /// cannot unload between probe steps, and the SSD cache is off, so prompts
-    /// near the model's limit neither write gigabytes to disk nor evict the
-    /// production cache. The memory guard, the hot cache size and everything
-    /// else that sets what oMLX allocates match production, so the probe
-    /// measures what production admits.
+    /// cannot unload between probe steps. Everything that sets what oMLX
+    /// allocates matches production, so the probe measures what production
+    /// admits: the memory guard, the hot cache size and the SSD cache. oMLX
+    /// 0.8.5 builds its block prefix cache, the boundary snapshots of the
+    /// hybrid model's recurrent layers (held in memory until written, up to
+    /// 512 MB) and the post-prefill cache extraction only while the SSD cache
+    /// is on, so a probe without it would measure a smaller peak than
+    /// production reaches. The probe's cache is its own directory,
+    /// [`PROBE_CACHE_DIRECTORY`] in the generation, with production's size
+    /// limit: it never reads or evicts the production cache, and it goes
+    /// with the probe's directory. A long probe prompt still writes its
+    /// blocks there, as the same prompt in production would.
     Probe,
 }
+
+/// The SSD cache directory of a probe generation, inside it.
+pub(crate) const PROBE_CACHE_DIRECTORY: &str = "ssd-cache";
 
 impl OmlxConfig {
     /// Publish a fresh generation directory under an existing private state directory.
@@ -110,10 +120,6 @@ impl OmlxConfig {
         staging: Staging<'_>,
         qwen4_ple_ssd_offload: bool,
     ) -> Result<PreparedOmlx, OmlxError> {
-        let cache = match staging {
-            Staging::Production { cache } => cache,
-            Staging::Probe => None,
-        };
         let model = catalog_entry(&self.model_id).ok_or(OmlxError::Invalid(
             "unknown oMLX model from the Qwen catalog",
         ))?;
@@ -161,7 +167,12 @@ impl OmlxConfig {
         let model_path = model_directory.to_str().ok_or(OmlxError::Invalid(
             "the oMLX model discovery path must be valid UTF-8",
         ))?;
+        let cache = match staging {
+            Staging::Production { cache } => cache.map(Path::to_path_buf),
+            Staging::Probe => Some(base.join(PROBE_CACHE_DIRECTORY)),
+        };
         let cache = cache
+            .as_deref()
             .map(|path| {
                 path.to_str()
                     .filter(|_| path.is_absolute())
@@ -184,6 +195,10 @@ impl OmlxConfig {
                     .map_err(io::Error::from)?,
             );
             rustix::fs::mkdirat(&stage, "models", PRIVATE_DIRECTORY).map_err(io::Error::from)?;
+            if matches!(staging, Staging::Probe) {
+                rustix::fs::mkdirat(&stage, PROBE_CACHE_DIRECTORY, PRIVATE_DIRECTORY)
+                    .map_err(io::Error::from)?;
+            }
             let models = File::from(
                 rustix::fs::openat(&stage, "models", OPEN_DIRECTORY, Mode::empty())
                     .map_err(io::Error::from)?,
@@ -237,10 +252,7 @@ impl OmlxConfig {
             cache_settings["ssd_cache_dir"] = json!(cache);
             let timeout = match staging {
                 Staging::Production { .. } => NonZeroU32::new(self.idle_timeout_seconds),
-                Staging::Probe => {
-                    cache_settings["enabled"] = json!(false);
-                    None
-                }
+                Staging::Probe => None,
             };
             write_json(
                 &stage,
@@ -657,7 +669,8 @@ mod tests {
     }
 
     #[test]
-    fn a_probe_generation_never_idles_or_caches_to_disk_and_keeps_the_production_guard() {
+    fn a_probe_generation_never_idles_and_keeps_production_s_guard_and_caches_in_its_own_directory()
+    {
         let root = tempfile::tempdir().unwrap();
         let state = private_state(root.path());
         let cache = root.path().join("production cache");
@@ -689,15 +702,26 @@ mod tests {
             production_settings["cache"]["ssd_cache_dir"],
             cache.to_str().unwrap()
         );
+        // The probe's SSD cache is on with production's limits, in a private
+        // directory of its own generation.
+        let probe_cache = probe.base.join(PROBE_CACHE_DIRECTORY);
         assert_eq!(
             probe_settings["cache"],
             json!({
-                "enabled": false,
+                "enabled": true,
                 "hot_cache_max_size": "0",
                 "ssd_cache_max_size": "64GB",
-                "ssd_cache_dir": null,
+                "ssd_cache_dir": probe_cache.to_str().unwrap(),
             })
         );
+        let metadata = fs::symlink_metadata(&probe_cache).unwrap();
+        assert!(metadata.is_dir());
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+        assert!(fs::read_dir(&probe_cache).unwrap().next().is_none());
+        let mut production_cache = production_settings["cache"].clone();
+        production_cache["ssd_cache_dir"] = probe_settings["cache"]["ssd_cache_dir"].clone();
+        assert_eq!(probe_settings["cache"], production_cache);
+        assert!(!production.base.join(PROBE_CACHE_DIRECTORY).exists());
         // The guard, the scheduler, the context and every model setting are
         // production's.
         assert_eq!(

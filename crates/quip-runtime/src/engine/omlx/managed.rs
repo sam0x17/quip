@@ -207,10 +207,10 @@ impl ManagedOmlxPlan {
     }
 
     /// Stage and start one probe engine in `probe` with one instance at
-    /// `context_tokens`: oMLX's idle timeout and SSD cache are off, it listens
-    /// on an ephemeral port even when the settings pin one, and its key is
-    /// its own. Nothing routes chats to it. The engine inherits the probe's
-    /// engine lease.
+    /// `context_tokens`: oMLX's idle timeout is off, its SSD cache is on in a
+    /// directory of the probe generation, it listens on an ephemeral port
+    /// even when the settings pin one, and its key is its own. Nothing routes
+    /// chats to it. The engine inherits the probe's engine lease.
     pub async fn start_probe(
         &self,
         probe: &ProbeGenerations,
@@ -589,8 +589,8 @@ mod tests {
     }
 
     /// A probe engine starts in the probe's directory under the production
-    /// lease, on its own port and key with no idle unload or SSD cache, and
-    /// the probe's directory goes when the probe ends.
+    /// lease, on its own port and key with no idle unload and its own SSD
+    /// cache, and the probe's directory goes when the probe ends.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[tokio::test]
     async fn a_probe_engine_runs_under_the_engine_lease_on_its_own_port_and_key() {
@@ -631,7 +631,14 @@ mod tests {
             "the probe listens on an ephemeral port"
         );
         assert!(settings["idle_timeout"]["idle_timeout_seconds"].is_null());
-        assert_eq!(settings["cache"]["enabled"], false);
+        // The SSD cache is on, as in production, in the probe generation.
+        assert_eq!(settings["cache"]["enabled"], true);
+        let probe_cache = generation.join(super::super::config::PROBE_CACHE_DIRECTORY);
+        assert_eq!(
+            settings["cache"]["ssd_cache_dir"],
+            probe_cache.to_str().unwrap()
+        );
+        assert!(probe_cache.is_dir());
         assert_eq!(settings["memory"]["memory_guard_tier"], "aggressive");
         assert_eq!(settings["sampling"]["max_context_window"], 262_144);
         let models = read("model_settings.json");
