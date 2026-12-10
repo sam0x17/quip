@@ -25,6 +25,16 @@ a particular run lease. A preview is a snapshot; its partial tool arguments are
 never executable. Durable events have their own cursor. Blob upload and range
 read messages carry full-text storage independently of journal record limits.
 
+The global settings file's preference tables are shared with clients:
+`ContextPreferences` (`[context]`), `ThinkingPreferences` (`[thinking]`),
+`GoalPreferences` (`[goals]`), `UiPreferences` (`[ui]`, with Pi's
+`kebab-case` values and `quiet_startup` as `false`, `"header"` or `true`) and
+`ImagePreferences` (`[images]`). Each table rejects unknown keys, fills missing
+keys with defaults and omits defaults when written. Validation returns static
+messages that never quote a value. `[thinking.models]` values are strings, so
+external providers' effort names fit. `SettingsRevision` carries a saved
+revision and its document digest across the protocol.
+
 `GetActiveRun` requests a session's authoritative unfinished run. Paginated
 session queries use update time and ID as their cursor; paginated run queries
 order opaque IDs and do not establish creation chronology.
