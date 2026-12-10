@@ -1021,7 +1021,8 @@ the next turn's executor projects it, without the system prompt: the messages
 from an offset, oldest first, each with the node it comes from and that node's
 time, plus the branch and context revision projected and the total count, which
 `limit: 0` reads alone. Each read projects the whole context within the
-executor's limits, so a client caches the total by branch and context revision.
+executor's limits, so a client caches the total by branch and context revision;
+a context past those limits answers a conflict with the executor's reason.
 `ReadSessionNodes` pages all of a chat's nodes, on every branch, in the order
 they were appended, which puts each after its parent; a cursor that is not one
 of the chat's nodes is not found, as Pi's `get_entries` reports. While a `!`

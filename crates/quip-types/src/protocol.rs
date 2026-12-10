@@ -600,7 +600,10 @@ pub enum ClientAction {
     /// `offset..offset + limit`, oldest first, in a page bounded as
     /// [`ClientAction::ReadEvents`] pages are. `limit` 0 reads only the total.
     /// Each read projects the whole context, so cache the total by branch and
-    /// context revision rather than polling it.
+    /// context revision rather than polling it. A context the executor would
+    /// refuse, as one past its message or text bounds, answers
+    /// [`ErrorCode::Conflict`] with the executor's reason, as does a branch
+    /// that keeps changing while it is projected.
     ReadContext {
         session_id: SessionId,
         offset: u32,

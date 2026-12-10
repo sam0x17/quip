@@ -26,29 +26,46 @@ pub(crate) async fn read_context(
     offset: u32,
     limit: u32,
 ) -> Result<ContextPage, ProtocolError> {
+    read_context_within(
+        journal,
+        session_id,
+        offset,
+        limit,
+        &RequestOptions::default(),
+    )
+    .await
+}
+
+/// As [`read_context`], projecting within `options`' bounds.
+async fn read_context_within(
+    journal: &JournalHandle,
+    session_id: SessionId,
+    offset: u32,
+    limit: u32,
+    options: &RequestOptions,
+) -> Result<ContextPage, ProtocolError> {
     if limit > MAX_QUERY_ITEMS {
         return Err(protocol(
             ErrorCode::InvalidRequest,
             format!("query limit exceeds {MAX_QUERY_ITEMS}"),
         ));
     }
-    let options = RequestOptions::default();
     let mut attempt = 1;
     let loaded = loop {
         let session = journal
             .call(move |store| store.get_session(session_id))
             .await
             .map_err(store_error)?;
-        match load_context(journal, session.active_branch, &options).await {
+        match load_context(journal, session.active_branch, options).await {
             Ok(loaded) => break loaded,
             // The branch moved between the projection's first and last read.
             Err(ExecutorError::Journal(StoreError::Conflict(_))) if attempt < ATTEMPTS => {
                 attempt += 1;
             }
             Err(ExecutorError::Journal(error)) => return Err(store_error(error)),
-            Err(error) => {
-                return Err(protocol(ErrorCode::InvalidRequest, error.to_string()));
-            }
+            // The request is sound; the chat's context is past the executor's
+            // bounds or cannot be projected, as a turn on it would find.
+            Err(error) => return Err(protocol(ErrorCode::Conflict, error.to_string())),
         }
     };
     let projection = loaded.projection;
