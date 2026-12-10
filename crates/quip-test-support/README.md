@@ -29,8 +29,9 @@ Base modules:
   exchanges by method and path; replies choose content-length or chunked
   framing and can hold, delay, truncate (FIN) or reset (RST) the connection.
   Unexpected, oversized or unrequested exchanges fail `finish`.
-  `refused_endpoint` reserves a port that refuses connections until a server
-  takes it.
+  `refused_endpoint` names a loopback port that it bound and released, so
+  connections are refused until something binds it. Nothing holds the port in
+  between: another process can take it, and `FakeHttp::start_on` then fails.
 - `sse`: OpenAI chat-completions event builders and complete replies: answers,
   tool calls, reasoning, usage, context overflow, memory admission, a
   transient 503, malformed JSON, UTF-8 split across chunks, a duplicate end
@@ -45,7 +46,8 @@ Base modules:
   must equal one of the allowed versions byte for byte, only a hidden
   `.<name>.<id>.tmp` may sit beside it, and `DirSnapshot` records the bytes,
   permission bits and inode of every entry in a tree, so a test can prove that
-  a refused operation changed nothing.
+  a refused operation changed nothing. Capture a tree only when nothing is
+  writing to it: a file that changes while it is read is recorded as read.
 - `ledger`: `EffectLedger`, a file that a tool, hook or fake appends one line
   to per external effect, so a test can prove an effect ran exactly once.
 - `canary`: unique `QUIP_CANARY_<UUID v7>` secrets and `SecretScan`, which

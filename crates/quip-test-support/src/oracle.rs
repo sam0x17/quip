@@ -104,7 +104,10 @@ pub struct DirSnapshot {
 
 impl DirSnapshot {
     /// Records `root` and everything below it, without following symbolic
-    /// links. Panics if the tree changes while it is read.
+    /// links. Panics if an entry disappears between being listed and being
+    /// read. It does not detect other concurrent changes: a file modified
+    /// while it is read is hashed as read, so capture a tree only when nothing
+    /// is writing to it.
     pub fn capture(root: &Path) -> Self {
         let mut snapshot = Self::default();
         snapshot.visit(root, PathBuf::new());

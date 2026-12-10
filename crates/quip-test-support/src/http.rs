@@ -526,8 +526,9 @@ impl Drop for FakeHttp {
 }
 
 /// Returns `http://127.0.0.1:<port>/v1/chat/completions` for a port that was
-/// just bound and released, so connecting to it is refused until a server
-/// takes it with [`FakeHttp::start_on`].
+/// just bound and released, so connecting to it is refused until something
+/// binds it. Nothing reserves the port: another process may take it before a
+/// test starts a server there with [`FakeHttp::start_on`], which then fails.
 pub fn refused_endpoint() -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
     let address = listener.local_addr().expect("listener address");
