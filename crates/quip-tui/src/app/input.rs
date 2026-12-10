@@ -61,6 +61,11 @@ impl App {
         if other {
             return false;
         }
+        // pi-tui's global debug key comes before search, modals and the focused component.
+        if super::debug::is_key(&key, &self.keymap.platform()) {
+            self.write_debug_log();
+            return false;
+        }
         if search::toggle_key(key) {
             if self.fullscreen {
                 self.toggle_search();

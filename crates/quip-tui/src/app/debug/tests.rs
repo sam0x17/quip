@@ -122,6 +122,10 @@ fn submit_debug(app: &mut App, actions: &mpsc::Sender<Action>) {
     app.key(key(KeyCode::Enter, KeyModifiers::NONE), actions);
 }
 
+fn debug_key(code: char, modifiers: KeyModifiers) -> KeyEvent {
+    key(KeyCode::Char(code), modifiers)
+}
+
 #[test]
 fn the_log_holds_pis_three_parts_then_the_client_state() {
     let (session, branch, run) = (SessionId::new(), BranchId::new(), RunId::new());
@@ -454,6 +458,63 @@ fn debug_works_while_a_command_is_pending_or_a_turn_runs() {
         "  run: {} running  ",
         app.run.as_ref().unwrap().id
     )));
+}
+
+#[test]
+fn shift_ctrl_d_writes_the_log_over_the_tree_settings_and_search() {
+    let (mut app, state) = chat_with_state();
+    let (tx, mut rx) = mpsc::channel(4);
+    let shift_ctrl = KeyModifiers::SHIFT | KeyModifiers::CONTROL;
+
+    app.editor.set_text("/tree").unwrap();
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert!(matches!(rx.try_recv().unwrap(), Action::ReadTree { .. }));
+    assert!(app.tree.is_some());
+    assert!(!app.key(debug_key('d', shift_ctrl), &tx));
+    assert!(app.tree.is_some(), "the tree stays open");
+    assert!(log_path(&state).exists());
+    app.tree = None;
+    app.pending = false;
+    fs::remove_file(log_path(&state)).unwrap();
+
+    app.settings = Some(super::super::settings::test_modal());
+    // Some terminals report the shifted letter instead of the Shift flag.
+    app.key(debug_key('D', KeyModifiers::CONTROL), &tx);
+    assert!(app.settings.is_some(), "settings stay open");
+    assert!(log_path(&state).exists());
+    app.settings = None;
+    fs::remove_file(log_path(&state)).unwrap();
+
+    app.key(key(KeyCode::Char('f'), shift_ctrl), &tx);
+    assert!(app.search.is_some());
+    app.key(debug_key('D', shift_ctrl), &tx);
+    assert!(app.search.is_some(), "search stays open");
+    assert!(log_path(&state).exists());
+    app.search = None;
+    fs::remove_file(log_path(&state)).unwrap();
+
+    // Keys wait while a chat opens or queued messages are restored, but this one does not.
+    app.switching = true;
+    app.key(debug_key('d', shift_ctrl), &tx);
+    assert!(log_path(&state).exists());
+    app.switching = false;
+    fs::remove_file(log_path(&state)).unwrap();
+    app.restoring_inputs = true;
+    app.key(debug_key('d', shift_ctrl), &tx);
+    assert!(log_path(&state).exists());
+    app.restoring_inputs = false;
+    fs::remove_file(log_path(&state)).unwrap();
+
+    // Without Shift, or with Alt as well, the key is not Pi's debug key.
+    assert!(!app.key(debug_key('d', shift_ctrl | KeyModifiers::ALT), &tx));
+    assert!(!log_path(&state).exists());
+    assert!(app.editor.is_empty());
+    assert!(
+        app.key(debug_key('d', KeyModifiers::CONTROL), &tx),
+        "Ctrl+D still exits"
+    );
+    assert!(!log_path(&state).exists());
+    assert!(rx.try_recv().is_err());
 }
 
 #[test]

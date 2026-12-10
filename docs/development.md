@@ -761,6 +761,7 @@ and code in their Markdown do not. The Q logo keeps its own colors.
 | Ctrl-G | Edit the draft in your external editor |
 | Ctrl-Z | Suspend the terminal client. Use `fg` to return to the same draft while the daemon continues working |
 | Ctrl-X | Copy the last assistant reply on the active branch |
+| Shift-Ctrl-D | Write the debug log, as `/debug` does, from anywhere in the chat |
 | Up / Down | Move through the draft or browse input history |
 | Alt-Up | Restore queued messages to the editor |
 | Tab | Complete a slash command |
@@ -886,6 +887,12 @@ the slash menu or the input history, and only the exact text counts:
 `/debug` with arguments is ordinary input, so a prompt template named `debug`
 still runs. A write that fails shows `Debug log failed:` and the error in the
 status line.
+
+Shift-Ctrl-D writes the same log, like Pi's global debug key, even over the
+tree, settings, dialogs and transcript search, which stay open. It is not a
+key binding, and `/hotkeys` does not list it, as in Pi. Only terminals that
+report Shift with Ctrl can send it, such as kitty, Ghostty, WezTerm, or iTerm2
+with CSI u reporting. Elsewhere the press arrives as Ctrl-D, as in Pi.
 
 `/model` opens one panel for the chat's model, reasoning effort and context
 ceiling. Type to search the model list. When the chat has a saved model scope,

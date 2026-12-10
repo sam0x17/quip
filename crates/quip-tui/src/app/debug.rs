@@ -1,9 +1,14 @@
 //! Pi 1.8's debug log (`handleDebugCommand` in `interactive-mode.js`): the rendered screen with
 //! each row's visible width, then the loaded messages as JSON lines. Quip adds a section of client
-//! state. The exact submitted text `/debug` writes it, as in Pi.
+//! state. The exact submitted text `/debug` and Shift+Ctrl+D write it, as in Pi.
 
 use super::App;
-use crate::{terminal::line_to_ansi, transcript::safe_text};
+use crate::{
+    keymap::{KeyId, Platform},
+    terminal::line_to_ansi,
+    transcript::safe_text,
+};
+use crossterm::event::KeyEvent;
 use quip_types::{BranchId, ConversationNode, PROTOCOL_VERSION, RunId, RunState, SessionId};
 use ratatui::text::Line;
 use std::{
@@ -11,6 +16,7 @@ use std::{
     io::{self, Write},
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
+    sync::LazyLock,
 };
 use time::OffsetDateTime;
 
@@ -24,6 +30,16 @@ const MAX_MESSAGE_LINE: usize = 1024 * 1024;
 const MAX_LOG_BYTES: usize = 64 * 1024 * 1024;
 /// What an ephemeral chat's rows and messages are replaced by.
 const OMITTED: &str = "<omitted: ephemeral chat>";
+
+/// pi-tui's global debug key. Pi hardcodes it rather than binding it as an action.
+static KEY: LazyLock<KeyId> =
+    LazyLock::new(|| KeyId::parse("shift+ctrl+d").expect("Pi's debug key follows its grammar"));
+
+/// Whether a key press is Shift+Ctrl+D. Only terminals that report Shift with Ctrl can send it;
+/// elsewhere it arrives as Ctrl+D, as in Pi.
+pub(super) fn is_key(event: &KeyEvent, platform: &Platform) -> bool {
+    KEY.matches(event, platform)
+}
 
 /// Whether a submitted draft is `/debug`: Pi compares the text trimmed of JavaScript whitespace,
 /// so `/debug` with arguments stays ordinary input, such as a template named `debug`.
