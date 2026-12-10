@@ -1,27 +1,23 @@
 //! One-shot clients attach to daemon-owned turns. Dropping this client detaches.
 
 use crate::exit::ExitCode;
-use quip_runtime::chat_setup::{self, PreparedSetup};
+use quip_runtime::chat_setup::PreparedSetup;
 use quip_runtime::prompt::UserPrompt;
-use quip_runtime::{Client, EnvironmentStore, RuntimeError, RuntimePaths};
+use quip_runtime::turn::{self, BlobChunks};
+use quip_runtime::{Client, RuntimeError, RuntimePaths};
 use quip_types::*;
 use std::{
     error::Error,
     fmt,
     io::{self, Write},
-    path::PathBuf,
     time::Duration,
 };
 use tokio::sync::{mpsc, oneshot};
 
+pub use quip_runtime::turn::SessionSelection;
+
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const PAGE_SIZE: u32 = 128;
-
-pub enum SessionSelection {
-    New { cwd: PathBuf, ephemeral: bool },
-    Existing(SessionId),
-    Continue { cwd: PathBuf },
-}
 
 pub struct PrintOptions {
     pub selection: SessionSelection,
@@ -102,12 +98,9 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
         result = crate::exit::connect(&paths) => result?,
         _ = interrupts.recv() => return Err(before_turn_interrupt()),
     };
+    // Print mode opens one chat, so it is the first and takes `--name`.
     let (session, ephemeral) = tokio::select! {
-        result = select_session(&mut client, &paths, options.selection) => result?,
-        _ = interrupts.recv() => return Err(before_turn_interrupt()),
-    };
-    tokio::select! {
-        result = apply_setup(&mut client, session.id, &options.setup) => result?,
+        result = turn::select_session(&mut client, &paths, options.selection, &options.setup, true) => result?,
         _ = interrupts.recv() => return Err(before_turn_interrupt()),
     };
     let private_scope = ephemeral.then_some(session.id);
@@ -234,152 +227,26 @@ fn observation_error(error: Box<dyn Error>, user_interrupt: bool) -> Box<dyn Err
     }
 }
 
-/// Gives the chat the model and thinking level the flags chose, as one
-/// revision, before its turn starts.
-async fn apply_setup(
-    client: &mut Client,
-    session_id: SessionId,
-    setup: &PreparedSetup,
-) -> Result<()> {
-    tokio::time::timeout(
-        Duration::from_secs(30),
-        chat_setup::apply(client, session_id, setup, true),
-    )
-    .await
-    .map_err(|_| "daemon request timed out while applying the model flags")??;
-    Ok(())
-}
-
 async fn request(client: &mut Client, action: ClientAction) -> Result<ServerResult> {
-    Ok(
-        tokio::time::timeout(Duration::from_secs(30), client.request(action))
-            .await
-            .map_err(
-                |_| "daemon request timed out; any accepted turn remains owned by the daemon",
-            )??,
-    )
+    Ok(turn::request(client, action).await?)
 }
 
-/// Resolve a template against the selected session and freeze its expanded message
-/// with the observed branch revision before submitting the turn.
+/// Builds the turn as the terminal client would: a prompt naming one of its
+/// built-in commands is sent as written, not expanded as a template.
 pub(super) async fn prepare_turn(
     client: &mut Client,
     session: &Session,
     run_id: RunId,
     prompt: UserPrompt,
 ) -> Result<CommandRequest> {
-    prompt.validate_limits()?;
-    let ServerResult::Branch(branch) = request(
+    Ok(turn::prepare_turn(
         client,
-        ClientAction::GetBranch {
-            branch_id: session.active_branch,
-        },
+        session,
+        run_id,
+        prompt,
+        quip_tui::prompt_template_name,
     )
-    .await?
-    else {
-        return Err("daemon returned the wrong branch response".into());
-    };
-    if branch.session_id != session.id || branch.id != session.active_branch {
-        return Err("daemon returned a branch outside the selected chat".into());
-    }
-    let expansion = if let Some(input) = prompt
-        .template_input()
-        .filter(|input| quip_tui::prompt_template_name(input).is_some())
-    {
-        let ServerResult::ExpandedPrompt(expansion) = request(
-            client,
-            ClientAction::ExpandPromptTemplate {
-                session_id: session.id,
-                input: input.to_owned(),
-            },
-        )
-        .await?
-        else {
-            return Err("daemon returned the wrong prompt expansion response".into());
-        };
-        if let Some(expanded) = &expansion {
-            if expanded.len() > MAX_STORED_TEXT_BYTES {
-                return Err("expanded prompt exceeds 4 MiB".into());
-            }
-            if expanded.trim().is_empty() {
-                return Err("expanded prompt is empty".into());
-            }
-        }
-        expansion
-    } else {
-        None
-    };
-    let (message, uploads) = prompt.prepare_with_text(expansion.as_deref())?;
-    for upload in uploads {
-        let receipt = request(client, upload.action()).await?;
-        upload.check(&receipt)?;
-    }
-    Ok(CommandRequest::new(Command::BeginTurn {
-        id: run_id,
-        session_id: session.id,
-        branch_id: branch.id,
-        expected_revision: branch.context_revision,
-        user_node_id: NodeId::new(),
-        message,
-    }))
-}
-
-async fn select_session(
-    client: &mut Client,
-    paths: &RuntimePaths,
-    selection: SessionSelection,
-) -> Result<(Session, bool)> {
-    match selection {
-        SessionSelection::New { cwd, ephemeral } => {
-            let action = EnvironmentStore::create_session(&paths.state, &cwd, ephemeral)?;
-            let response = request(client, action).await?;
-            let ServerResult::Command(receipt) = response else {
-                return Err("daemon returned the wrong session receipt".into());
-            };
-            let CommandResult::Session(session) = receipt.result else {
-                return Err("daemon returned the wrong session result".into());
-            };
-            Ok((session, ephemeral))
-        }
-        SessionSelection::Existing(session_id) => bind(client, session_id).await,
-        SessionSelection::Continue { cwd } => {
-            let cwd = std::fs::canonicalize(cwd)?;
-            let mut before = None;
-            loop {
-                let ServerResult::Sessions(sessions) = request(
-                    client,
-                    ClientAction::ListSessionPage {
-                        before,
-                        limit: PAGE_SIZE,
-                    },
-                )
-                .await?
-                else {
-                    return Err("daemon returned the wrong session list".into());
-                };
-                for session in &sessions {
-                    if !session.archived
-                        && session.parent_id.is_none()
-                        && std::fs::canonicalize(&session.cwd)
-                            .is_ok_and(|candidate| candidate == cwd)
-                    {
-                        return Ok((session.clone(), false));
-                    }
-                }
-                let Some(last) = sessions.last() else {
-                    return Err("no previous chat exists for this working directory".into());
-                };
-                let next = SessionCursor {
-                    updated_at: last.updated_at,
-                    id: last.id,
-                };
-                if before.as_ref() == Some(&next) {
-                    return Err("daemon session pagination did not advance".into());
-                }
-                before = Some(next);
-            }
-        }
-    }
+    .await?)
 }
 
 struct Progress {
@@ -535,12 +402,7 @@ async fn monitor(
 }
 
 pub(super) async fn bind(client: &mut Client, session_id: SessionId) -> Result<(Session, bool)> {
-    match request(client, ClientAction::BindSession { session_id }).await? {
-        ServerResult::BoundSession { session, ephemeral } if session.id == session_id => {
-            Ok((session, ephemeral))
-        }
-        _ => Err("daemon returned the wrong session binding".into()),
-    }
+    Ok(turn::bind_session(client, session_id).await?)
 }
 
 async fn connect_for_pause(
@@ -622,33 +484,8 @@ async fn finish(
                 kind: TextBlobKind::Text,
                 ..
             } => {
-                let mut offset = 0;
-                while offset < source.byte_length {
-                    let ServerResult::BlobChunk {
-                        reference,
-                        offset: chunk_offset,
-                        bytes,
-                    } = request(
-                        client,
-                        ClientAction::ReadBlob {
-                            reference: source.clone(),
-                            offset,
-                            length: MAX_BLOB_CHUNK_BYTES,
-                        },
-                    )
-                    .await?
-                    else {
-                        return Err("daemon returned the wrong blob response".into());
-                    };
-                    if reference != *source
-                        || chunk_offset != offset
-                        || bytes.is_empty()
-                        || bytes.len() > MAX_BLOB_CHUNK_BYTES as usize
-                        || bytes.len() as u64 > source.byte_length - offset
-                    {
-                        return Err("daemon returned an invalid assistant-output chunk".into());
-                    }
-                    offset += bytes.len() as u64;
+                let mut chunks = BlobChunks::new(source.clone());
+                while let Some(bytes) = chunks.next(client).await? {
                     newline = bytes.last() == Some(&b'\n');
                     output.bytes(bytes).await?;
                     wrote = true;
