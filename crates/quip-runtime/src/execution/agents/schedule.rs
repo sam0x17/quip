@@ -452,48 +452,130 @@ fn child_result(
 /// The final response of the child's latest work segment, read back from the
 /// end of its branch. A segment runs from just after one final response (an
 /// assistant message without tool calls) through the next. It is a reply
-/// segment when it begins with mail from the parent that only asks or
-/// informs, it called no tools but `agent_send` and read-only ones, and it
-/// read no redirect, which starts a new assignment wherever it arrives. An
-/// update that replies to a question the child asked does not count: the
-/// child reads it as its answer and carries on with its work. Every other
-/// segment, including the first on the branch, is work. `None` when the
-/// branch does not end in a final response.
+/// segment when it begins with mail from the parent that asks, informs or
+/// replies, it called no tools but `agent_send`, an answer wait and read-only
+/// ones, and it read no redirect, which starts a new assignment wherever it
+/// arrives.
+///
+/// Mail that replies to a question the child asked, an answer or an update
+/// read as one, continues whatever the child was doing when it asked. So a
+/// segment that reads such a reply is a reply segment only when the segment
+/// that asked is one too: a child that asks a clarifying question while it
+/// replies, and answers once it hears back, still replies, while a child that
+/// asked during its work carries on with that work. A question asked before
+/// the branch's first node or beyond the scan counts as asked during work.
+/// Every other segment, including the first on the branch, is work. `None`
+/// when the branch does not end in a final response.
 fn work_report(store: &Store, child: &AgentRecord) -> quip_store::Result<Option<String>> {
-    // The newest final response, and the one that ends the segment being read.
-    let mut newest = None;
-    let mut ending: Option<String> = None;
-    let mut segment = Segment::default();
+    let mut scan = Scan::default();
     let mut before = None;
     let mut read = 0;
     loop {
         let page = store.read_branch(child.branch_id, before, PAGE)?;
         let Some(oldest) = page.last() else {
-            return Ok(ending);
+            return Ok(scan.finish());
         };
         before = Some(oldest.id);
         for node in page {
             read += 1;
             if read > RESULT_SCAN_NODES {
-                return Ok(newest);
+                return Ok(scan.newest);
             }
             let step = Segment::step(store, &node.payload, child)?;
-            match (step, &ending) {
-                (Step::Final(text), None) => {
-                    newest = Some(text.clone());
-                    ending = Some(text);
-                }
-                (Step::Final(text), Some(_)) => {
-                    if !segment.reply() {
-                        return Ok(ending);
-                    }
-                    ending = Some(text);
-                    segment = Segment::default();
-                }
-                (Step::Neutral, _) => {}
-                (_, None) => return Ok(None),
-                (step, Some(_)) => segment.record(step),
+            if let Some(report) = scan.read(node.id, step) {
+                return Ok(report);
             }
+        }
+    }
+}
+
+/// The backward scan for a child's report.
+#[derive(Default)]
+struct Scan {
+    /// The newest final response.
+    newest: Option<String>,
+    /// The segment being read and the final response that ends it.
+    current: Option<(String, Segment)>,
+    /// Segments read so far that are work or may be, newest first, with the
+    /// final responses that end them.
+    open: Vec<(String, Status)>,
+}
+
+/// What a finished segment turned out to be, short of a reply.
+enum Status {
+    Work,
+    /// A reply if the segments that sent the questions answered in it, named
+    /// by the result node of each `agent_send` call, are replies too.
+    Pending(Vec<NodeId>),
+}
+
+impl Scan {
+    /// Read the next node back. `Some` once the report is known.
+    fn read(&mut self, node: NodeId, step: Step) -> Option<Option<String>> {
+        let Some((_, segment)) = &mut self.current else {
+            return match step {
+                Step::Final(text) => {
+                    self.newest = Some(text.clone());
+                    self.current = Some((text, Segment::default()));
+                    None
+                }
+                Step::Neutral => None,
+                // The branch does not end in a final response.
+                _ => Some(None),
+            };
+        };
+        let Step::Final(text) = step else {
+            segment.record(node, step);
+            return None;
+        };
+        let (ending, segment) = self
+            .current
+            .replace((text, Segment::default()))
+            .expect("a segment is being read");
+        let status = segment.status();
+        self.close(ending, &segment.nodes, status);
+        match self.open.first() {
+            Some((report, Status::Work)) => Some(Some(report.clone())),
+            _ => None,
+        }
+    }
+
+    /// The branch's first node has been read. Its first segment is work, and
+    /// a segment still waiting on a question asked before it counts as work.
+    fn finish(mut self) -> Option<String> {
+        let (ending, segment) = self.current.take()?;
+        self.close(ending, &segment.nodes, Some(Status::Work));
+        self.open.first().map(|(report, _)| report.clone())
+    }
+
+    /// Record a finished segment, `None` for a reply, and settle the later
+    /// segments that wait on the questions it sent.
+    fn close(&mut self, ending: String, nodes: &[NodeId], status: Option<Status>) {
+        for (_, later) in &mut self.open {
+            let Status::Pending(waits) = later else {
+                continue;
+            };
+            let before = waits.len();
+            waits.retain(|node| !nodes.contains(node));
+            if waits.len() == before {
+                continue;
+            }
+            match &status {
+                Some(Status::Work) => *later = Status::Work,
+                Some(Status::Pending(more)) => {
+                    for node in more {
+                        if !waits.contains(node) {
+                            waits.push(*node);
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        self.open
+            .retain(|(_, later)| !matches!(later, Status::Pending(waits) if waits.is_empty()));
+        if let Some(status) = status {
+            self.open.push((ending, status));
         }
     }
 }
@@ -503,23 +585,37 @@ enum Step {
     Final(String),
     /// Assistant tool calls, and whether all of them leave the reply intact.
     Calls(bool),
-    /// Agent mail: whether all of it asks or informs from the parent, and
-    /// whether any of it redirects the child.
-    Mail { asks: bool, redirect: bool },
+    /// Agent mail.
+    Mail(MailStep),
     /// Anything else a turn can begin with, such as user input.
     Other,
     /// Tool results, partial responses, prompt changes, and compaction.
     Neutral,
 }
 
+struct MailStep {
+    /// All of it asks, informs or replies, from the parent.
+    replies: bool,
+    /// Some of it redirects the child.
+    redirect: bool,
+    /// Where the child sent each question it replies to, `None` where no
+    /// call of the child's own turn did.
+    asked: Vec<Option<NodeId>>,
+}
+
 /// One segment, read from its end towards its beginning.
 #[derive(Default)]
 struct Segment {
     /// The earliest step read so far, which is where the segment begins:
-    /// whether it is mail that asks or informs from the parent.
+    /// whether it is mail that asks, informs or replies, from the parent.
     first: Option<bool>,
-    /// Whether the segment called a tool a reply does not need.
+    /// Whether the segment called a tool a reply does not need, or read a
+    /// redirect or a reply to a question no call of the child's sent.
     worked: bool,
+    /// Where the child sent the questions answered in this segment.
+    asked: Vec<NodeId>,
+    /// The nodes read, but for the final response that ends the segment.
+    nodes: Vec<NodeId>,
 }
 
 impl Segment {
@@ -527,14 +623,18 @@ impl Segment {
         Ok(match payload {
             NodePayload::Message(message) if message.role == Role::Assistant => {
                 let mut calls = message.content.iter().filter_map(|block| match block {
-                    ContentBlock::ToolCall { name, .. } => Some(name.as_str()),
+                    ContentBlock::ToolCall {
+                        name, arguments, ..
+                    } => Some((name.as_str(), arguments)),
                     _ => None,
                 });
                 let Some(first) = calls.next() else {
                     return Ok(Step::Final(message_text(message)));
                 };
-                let allowed = |name: &str| {
+                // Asking back and waiting for the answer is part of a reply.
+                let allowed = |(name, arguments): (&str, &serde_json::Value)| {
                     name == "agent_send"
+                        || (name == "agent_wait" && arguments["kind"] == "answer")
                         || quip_agent::executor::tool_effect(name) == EffectKind::ReadOnly
                 };
                 Step::Calls(allowed(first) && calls.all(allowed))
@@ -542,44 +642,66 @@ impl Segment {
             NodePayload::Message(message) if message.role == Role::User => Step::Other,
             NodePayload::UserShell(_) | NodePayload::CustomMessage { .. } => Step::Other,
             NodePayload::AgentMail { items } => {
-                // An update that replies to the child's own open question
-                // resumes the child's work rather than asking for a reply.
-                let (mut asks, mut redirect) = (true, false);
+                let mut step = MailStep {
+                    replies: true,
+                    redirect: false,
+                    asked: Vec::new(),
+                };
                 for item in items {
                     let mail = &item.item.mail;
-                    redirect |= mail.kind == MailKind::Redirect;
-                    asks &= mail.from == child.parent_id
-                        && mail.to == child.id
-                        && match mail.kind {
-                            MailKind::Question => true,
-                            MailKind::Update => !store.mail_replies_to_open_question(mail.id)?,
-                            _ => false,
-                        };
+                    let from_parent = mail.from == child.parent_id && mail.to == child.id;
+                    step.redirect |= mail.kind == MailKind::Redirect;
+                    step.replies &= from_parent
+                        && matches!(
+                            mail.kind,
+                            MailKind::Question | MailKind::Update | MailKind::Answer
+                        );
+                    if from_parent && matches!(mail.kind, MailKind::Update | MailKind::Answer) {
+                        step.asked.extend(store.replied_questions(mail.id)?);
+                    }
                 }
-                Step::Mail { asks, redirect }
+                Step::Mail(step)
             }
             _ => Step::Neutral,
         })
     }
 
-    fn record(&mut self, step: Step) {
+    fn record(&mut self, node: NodeId, step: Step) {
+        self.nodes.push(node);
         match step {
             Step::Calls(allowed) => {
                 self.worked |= !allowed;
                 self.first = Some(false);
             }
             // A redirect is new work wherever the child reads it.
-            Step::Mail { asks, redirect } => {
-                self.worked |= redirect;
-                self.first = Some(asks);
+            Step::Mail(mail) => {
+                self.worked |= mail.redirect;
+                for asked in mail.asked {
+                    match asked {
+                        Some(node) => self.asked.push(node),
+                        None => self.worked = true,
+                    }
+                }
+                self.first = Some(mail.replies);
             }
             Step::Other => self.first = Some(false),
             Step::Final(_) | Step::Neutral => {}
         }
     }
 
-    fn reply(&self) -> bool {
-        self.first == Some(true) && !self.worked
+    /// `None` for a reply. A question sent from this segment and answered in
+    /// it leaves the outcome to the rest of the segment.
+    fn status(&self) -> Option<Status> {
+        if self.worked || self.first != Some(true) {
+            return Some(Status::Work);
+        }
+        let waits = self
+            .asked
+            .iter()
+            .filter(|node| !self.nodes.contains(node))
+            .copied()
+            .collect::<Vec<_>>();
+        (!waits.is_empty()).then_some(Status::Pending(waits))
     }
 }
 

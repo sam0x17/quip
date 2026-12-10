@@ -2005,3 +2005,103 @@ async fn a_redirect_read_during_a_reply_replaces_the_report() {
     assert_eq!(record.result.unwrap().summary, REOPENED);
     daemon.stop().await;
 }
+
+/// A child asked about its report asks back while it replies, and answers
+/// once it hears back. The whole exchange is a reply, so the report stays,
+/// whether the child ends its turn after asking or, with `wait` set, waits
+/// for the answer with agent_wait.
+#[tokio::test]
+async fn a_clarifying_question_inside_a_reply_keeps_the_report() {
+    for wait in [false, true] {
+        clarifying_question_inside_a_reply(wait).await;
+    }
+}
+
+async fn clarifying_question_inside_a_reply(wait: bool) {
+    const CLARIFY: &str = "Which two files do you mean?";
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let parent = fixture.session(&mut client).await;
+    let child = spawn_research_child(&mut client, parent.id, "Report the fixture value.").await;
+    let (mut call, _) = next_child_request(&listener).await;
+    let question = "Did you check both files?";
+    user_mail(
+        &mut client,
+        (parent.id, child.id),
+        MailKind::Question,
+        question,
+    )
+    .await;
+    say(&mut call, RESULT).await;
+    let (mut call, body) = next_child_request(&listener).await;
+    assert_model_mail(&body, question, AgentMailOrigin::User);
+    let clarify = json!({"recipient": parent.id, "kind": "question", "body": CLARIFY});
+    reply(&mut call, &tool("clarify", "agent_send", clarify)).await;
+    let (mut call, _) = next_child_request(&listener).await;
+    let clarify = inbox(&mut client, parent.id).await.pop().unwrap();
+    assert_eq!(clarify.item.mail.body, CLARIFY);
+    let clarify = clarify.context.unwrap().id;
+    let waiting = if wait {
+        wait_for_answer(&mut call, clarify).await;
+        None
+    } else {
+        say(&mut call, "I asked which files you mean.").await;
+        Some("awaiting answer")
+    };
+    let record = child_at(&mut client, child.id, AgentState::Waiting).await;
+    assert_eq!(record.reason.as_deref(), waiting);
+    let answer = (MailKind::Answer, Some(clarify));
+    user_reply(
+        &mut client,
+        (parent.id, child.id),
+        answer,
+        "a.txt and b.txt",
+    )
+    .await;
+    let (mut call, body) = next_child_request(&listener).await;
+    assert_model_mail(&body, "a.txt and b.txt", AgentMailOrigin::User);
+    say(&mut call, "Yes, both files.").await;
+    let record = child_at(&mut client, child.id, AgentState::Complete).await;
+    assert_eq!(record.result.unwrap().summary, RESULT, "wait: {wait}");
+    daemon.stop().await;
+}
+
+/// A child that asked during its work, and replied to an unrelated question
+/// while it waited, carries on with that work once the answer comes. Its
+/// response to the answer is its report.
+#[tokio::test]
+async fn an_answer_to_a_question_asked_during_work_resumes_the_work() {
+    const CHECK_IN: &str = "How is it going?";
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let parent = fixture.session(&mut client).await;
+    let child = spawn_research_child(&mut client, parent.id, "Report the fixture value.").await;
+    let (mut call, _) = next_child_request(&listener).await;
+    ask_parent(&mut call, parent.id).await;
+    let (mut call, _) = next_child_request(&listener).await;
+    say(&mut call, "I asked which value to report and will wait.").await;
+    child_at(&mut client, child.id, AgentState::Waiting).await;
+    user_mail(
+        &mut client,
+        (parent.id, child.id),
+        MailKind::Question,
+        CHECK_IN,
+    )
+    .await;
+    let (mut call, body) = next_child_request(&listener).await;
+    assert_model_mail(&body, CHECK_IN, AgentMailOrigin::User);
+    say(&mut call, "Waiting for your answer about the value.").await;
+    child_at(&mut client, child.id, AgentState::Waiting).await;
+    let question = inbox(&mut client, parent.id).await.pop().unwrap();
+    assert_eq!(question.item.mail.body, QUESTION);
+    let answer = (MailKind::Answer, question.context.map(|context| context.id));
+    user_reply(&mut client, (parent.id, child.id), answer, ANSWER).await;
+    let (mut call, body) = next_child_request(&listener).await;
+    assert_model_mail(&body, ANSWER, AgentMailOrigin::User);
+    say(&mut call, RESULT).await;
+    let record = child_at(&mut client, child.id, AgentState::Complete).await;
+    assert_eq!(record.result.unwrap().summary, RESULT);
+    daemon.stop().await;
+}

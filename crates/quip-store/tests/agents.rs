@@ -3367,8 +3367,82 @@ fn reading_a_redirect_starts_a_new_assignment() {
     assert_eq!(latest(&fixture).1.as_deref(), Some("B is 3."));
 }
 
+/// A model's `agent_send` call and the question it sends share one ID, so a
+/// reply names the node that recorded the call's result.
 #[test]
-fn an_update_after_an_open_question_replies_to_it() {
+fn a_reply_names_where_its_question_was_asked() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let child = fixture.spawn(root);
+    let lease = fixture.run_agent(&child);
+    let invocation = tool_call(
+        &mut fixture,
+        lease,
+        "agent_send",
+        serde_json::json!({"recipient": root, "kind": "question", "body": "Keep the API?"}),
+        EffectKind::Mutating,
+    );
+    let mut question = send(child.id, root, MailKind::Question, None, "Keep the API?");
+    let AgentCommand::SendMail(mail) = &mut question.command else {
+        unreachable!()
+    };
+    mail.id = MailId(invocation.0);
+    let question = accepted(
+        fixture
+            .operation(
+                AgentActor::Session {
+                    id: child.id,
+                    lease,
+                },
+                &question,
+            )
+            .unwrap(),
+    );
+    let asked = NodeId::new();
+    let revision = fixture
+        .store
+        .get_branch(child.branch_id)
+        .unwrap()
+        .context_revision;
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::SettleToolAndAppend {
+                lease,
+                id: invocation,
+                outcome: ToolOutcome {
+                    content: vec![ContentBlock::text("Sent.")],
+                    is_error: false,
+                    structured_content: serde_json::Value::Null,
+                },
+                expected_revision: revision,
+                node_id: asked,
+            }),
+            10,
+        )
+        .unwrap();
+    for (kind, reply_to) in [
+        (MailKind::Update, None),
+        (MailKind::Answer, Some(question.context.id)),
+    ] {
+        let reply = accepted(
+            fixture
+                .operation(
+                    AgentActor::User,
+                    &send(root, child.id, kind, reply_to, "Keep it."),
+                )
+                .unwrap(),
+        );
+        assert_eq!(
+            fixture.store.replied_questions(reply.context.id).unwrap(),
+            [Some(asked)],
+            "{kind:?}"
+        );
+    }
+}
+
+#[test]
+fn replies_to_an_open_question_name_it() {
     let mut fixture = Fixture::new();
     let root = fixture.root;
     let child = fixture.spawn(root);
@@ -3377,27 +3451,34 @@ fn an_update_after_an_open_question_replies_to_it() {
         id: child.id,
         lease,
     };
-    let parent_sends = |fixture: &mut Fixture, kind| {
+    let parent_sends = |fixture: &mut Fixture, kind, reply_to| {
         let mail = accepted(
             fixture
-                .operation(AgentActor::User, &send(root, child.id, kind, None, "note"))
+                .operation(
+                    AgentActor::User,
+                    &send(root, child.id, kind, reply_to, "note"),
+                )
                 .unwrap(),
         );
-        fixture
-            .store
-            .mail_replies_to_open_question(mail.context.id)
-            .unwrap()
+        fixture.store.replied_questions(mail.context.id).unwrap()
     };
     // Nothing is open before the child asks.
-    assert!(!parent_sends(&mut fixture, MailKind::Update));
-    fixture
-        .operation(
-            actor,
-            &send(child.id, root, MailKind::Question, None, "Keep the API?"),
-        )
-        .unwrap();
-    // A further question leaves it open; the first update replies to it.
-    assert!(!parent_sends(&mut fixture, MailKind::Question));
-    assert!(parent_sends(&mut fixture, MailKind::Update));
-    assert!(!parent_sends(&mut fixture, MailKind::Update));
+    assert!(parent_sends(&mut fixture, MailKind::Update, None).is_empty());
+    let question = accepted(
+        fixture
+            .operation(
+                actor,
+                &send(child.id, root, MailKind::Question, None, "Keep the API?"),
+            )
+            .unwrap(),
+    );
+    // A further question leaves it open; the first update replies to it. No
+    // agent_send call of the child's sent it, so where it was asked is
+    // unknown.
+    assert!(parent_sends(&mut fixture, MailKind::Question, None).is_empty());
+    assert_eq!(parent_sends(&mut fixture, MailKind::Update, None), [None]);
+    assert!(parent_sends(&mut fixture, MailKind::Update, None).is_empty());
+    // An answer replies to the question it names, whatever came between.
+    let answer = parent_sends(&mut fixture, MailKind::Answer, Some(question.context.id));
+    assert_eq!(answer, [None]);
 }

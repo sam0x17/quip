@@ -64,32 +64,19 @@ impl Store {
             .transpose()
     }
 
-    /// Whether `mail` is the reply to a question its recipient had asked the
-    /// sender: `mail` is not itself a question, the recipient asked, and the
-    /// sender sent nothing but further questions between that question and
-    /// `mail`. A reply ends the asker's
-    /// wait, so the asker's turn that reads it is the asker's work.
-    pub fn mail_replies_to_open_question(&self, mail: MailId) -> Result<bool> {
+    /// Where its recipient sent each question that `mail` replies to. An
+    /// answer replies to the question it names. An update replies to every
+    /// question its recipient asked the sender since the sender last sent
+    /// anything but a question. Other kinds reply to nothing. Each entry is the
+    /// node that recorded the result of the `agent_send` call that asked, or
+    /// `None` when no call of the asker's own turn sent the question. A reply
+    /// ends the asker's wait, so the turn that reads it carries on with
+    /// whatever the asker was doing when it asked.
+    pub fn replied_questions(&self, mail: MailId) -> Result<Vec<Option<NodeId>>> {
         if !schema_available(&self.connection)? {
-            return Ok(false);
+            return Ok(Vec::new());
         }
-        Ok(self.connection.query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM mail m JOIN agent_mail am ON am.id = m.id
-                 JOIN mail q ON q.sender = m.recipient AND q.recipient = m.sender
-                 JOIN agent_mail aq ON aq.id = q.id
-                 WHERE m.id = ?1 AND aq.first_event < am.first_event
-                   AND json_extract(m.record, '$.mail.kind') != 'question'
-                   AND json_extract(q.record, '$.mail.kind') = 'question'
-                   AND NOT EXISTS(
-                       SELECT 1 FROM mail r JOIN agent_mail ar ON ar.id = r.id
-                       WHERE r.sender = m.sender AND r.recipient = m.recipient
-                         AND ar.first_event > aq.first_event
-                         AND ar.first_event < am.first_event
-                         AND json_extract(r.record, '$.mail.kind') != 'question'))",
-            [mail.to_string()],
-            |row| row.get(0),
-        )?)
+        page_records(&self.connection, REPLIED_QUESTIONS, [mail.to_string()])
     }
 
     /// Capture the unread prefix and its cursor in the same read transaction.
@@ -112,6 +99,29 @@ impl Store {
         Ok((cursor, items))
     }
 }
+
+/// See `Store::replied_questions`. A model's `agent_send` call and the mail
+/// it sends share one ID.
+const REPLIED_QUESTIONS: &str = "
+    SELECT json_quote(json_extract(t.record, '$.result_node_id'))
+    FROM mail m JOIN mail q ON q.id = m.reply_to
+        LEFT JOIN tools t ON t.id = q.id AND t.session_id = q.sender
+    WHERE m.id = ?1 AND json_extract(m.record, '$.mail.kind') = 'answer'
+      AND q.sender = m.recipient AND json_extract(q.record, '$.mail.kind') = 'question'
+    UNION ALL
+    SELECT json_quote(json_extract(t.record, '$.result_node_id'))
+    FROM mail m JOIN agent_mail am ON am.id = m.id
+        JOIN mail q ON q.sender = m.recipient AND q.recipient = m.sender
+        JOIN agent_mail aq ON aq.id = q.id
+        LEFT JOIN tools t ON t.id = q.id AND t.session_id = q.sender
+    WHERE m.id = ?1 AND json_extract(m.record, '$.mail.kind') = 'update'
+      AND aq.first_event < am.first_event
+      AND json_extract(q.record, '$.mail.kind') = 'question'
+      AND NOT EXISTS(
+          SELECT 1 FROM mail r JOIN agent_mail ar ON ar.id = r.id
+          WHERE r.sender = m.sender AND r.recipient = m.recipient
+            AND ar.first_event > aq.first_event AND ar.first_event < am.first_event
+            AND json_extract(r.record, '$.mail.kind') != 'question')";
 
 fn read_context(
     c: &Connection,
