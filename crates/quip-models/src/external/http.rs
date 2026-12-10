@@ -58,7 +58,7 @@ pub const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 /// The longest provider message an error shows.
 pub const MAX_ERROR_MESSAGE_CHARS: usize = 500;
 /// The longest provider code an error shows.
-pub const MAX_PROVIDER_CODE_CHARS: usize = 64;
+pub use quip_types::MAX_PROVIDER_CODE_CHARS;
 /// The largest CA bundle, certificate or key file read.
 const MAX_PEM_BYTES: u64 = 4 * 1024 * 1024;
 /// The most files read from `SSL_CERT_DIR`.
@@ -809,16 +809,11 @@ pub fn bound_chars(text: &str, limit: usize) -> String {
     }
 }
 
-/// A provider code fit for display: printable ASCII without spaces, at most
-/// 64 characters.
+/// A provider code fit for display, by the journal's own rule
+/// ([`quip_types::is_provider_code`]).
 pub fn provider_code(code: &str) -> Option<String> {
     let code = code.trim();
-    (!code.is_empty()
-        && code.len() <= MAX_PROVIDER_CODE_CHARS
-        && code
-            .bytes()
-            .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\\')))
-    .then(|| code.to_owned())
+    quip_types::is_provider_code(code).then(|| code.to_owned())
 }
 
 /// Whether a proxy applies to `https`, `http` or both.

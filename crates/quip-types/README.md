@@ -21,7 +21,8 @@ instead of failing its message; its block stays sealed, so no model receives
 it, and its text is still shown.
 Interrupted assistant output remains visible diagnostic history and cannot
 authorize tool execution. A failed model attempt carries an optional
-`AttemptFailure`, and a run's optional `ModelRetry` describes an automatic retry
+`AttemptFailure`, whose provider code the journal keeps only when
+`is_provider_code` accepts it, and a run's optional `ModelRetry` describes an automatic retry
 of its failed model request: the attempt, the policy ceiling, the
 `TransientCause`, the bounded diagnostic, and whether the retry is scheduled,
 requesting, failed, cancelled, or interrupted. Clients render a backoff's

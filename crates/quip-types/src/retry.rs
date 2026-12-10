@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 
 /// Longest diagnostic kept in a retry record or a failed-attempt node.
 pub const MAX_RETRY_ERROR_BYTES: usize = 1024;
+/// Longest provider code a failed attempt keeps.
+pub const MAX_PROVIDER_CODE_CHARS: usize = 64;
 /// Most retries one model request may schedule.
 pub const MAX_MODEL_RETRIES: u32 = 10;
 /// Longest backoff one retry may schedule.
@@ -138,10 +140,22 @@ pub struct AttemptFailure {
     /// when unknown, so older readers ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<u16>,
-    /// The provider's own error type or code, scrubbed and at most 64
-    /// characters, such as Claude's `overloaded_error`.
+    /// The provider's own error type or code, scrubbed, such as Claude's
+    /// `overloaded_error`. The journal keeps only one that
+    /// [`is_provider_code`] accepts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_code: Option<String>,
+}
+
+/// Whether `code` is fit to keep and show as a provider code: at most
+/// [`MAX_PROVIDER_CODE_CHARS`] printable ASCII characters, without spaces,
+/// quotes or backslashes.
+pub fn is_provider_code(code: &str) -> bool {
+    !code.is_empty()
+        && code.len() <= MAX_PROVIDER_CODE_CHARS
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\\'))
 }
 
 /// Shorten a diagnostic to [`MAX_RETRY_ERROR_BYTES`] on a character boundary.
