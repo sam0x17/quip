@@ -2011,9 +2011,9 @@ will mark the processes a chat's tools start.
 
 In the terminal client, `/env` shows the environment of the chat shown: the
 environment revision and how the chat got its snapshot (captured when the chat
-was created, bound on import, refreshed at a local time, or inherited from the
-chat whose ID starts with the eight characters shown, for an agent chat), the
-number of variables in the snapshot, the stored directory, the directory
+was created, bound on import, refreshed at a local time, or, for an agent
+chat, inherited from the chat named by its whole ID, which `/resume` takes),
+the number of variables in the snapshot, the stored directory, the directory
 override when one is set, and how many variables this terminal adds, removes
 or sets to another value than the snapshot. It shows counts only, never a
 variable's name or value; the client reads the snapshot itself, and the

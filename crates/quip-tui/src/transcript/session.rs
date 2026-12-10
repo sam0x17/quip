@@ -297,10 +297,9 @@ fn revision(session: &Session, time: impl Fn(u64) -> Option<String>) -> String {
             Some(at) => format!("refreshed {at}"),
             None => "refreshed".into(),
         },
-        EnvironmentSource::Inherited { from } => {
-            let from = from.to_string();
-            format!("inherited from {}", &from[..from.len().min(8)])
-        }
+        // The whole ID, which `/resume` takes. Its first characters are a
+        // creation time, which chats made in the same minute share.
+        EnvironmentSource::Inherited { from } => format!("inherited from {from}"),
         // Written by a newer build.
         EnvironmentSource::Unknown => return revision.to_string(),
     };
@@ -455,7 +454,9 @@ mod tests {
 
     #[test]
     fn a_childs_source_names_its_parent_and_a_lost_time_is_left_out() {
+        // Two parents created in the same minute share their first characters.
         let parent: SessionId = "0193a1b2-c3d4-7e5f-8a6b-1c2d3e4f5a6b".parse().unwrap();
+        let sibling: SessionId = "0193a1b2-c3d4-7e5f-8a6b-1c2d3e4f5a6c".parse().unwrap();
         let mut session = chat();
         session.parent_id = Some(parent);
         let loaded = SnapshotState::Loaded {
@@ -464,8 +465,20 @@ mod tests {
         };
         assert_eq!(
             lines(&session, loaded)[0],
-            "Revision: 1 (inherited from 0193a1b2)"
+            "Revision: 1 (inherited from 0193a1b2-c3d4-7e5f-8a6b-1c2d3e4f5a6b)"
         );
+        session.parent_id = Some(sibling);
+        assert_eq!(
+            lines(&session, loaded)[0],
+            "Revision: 1 (inherited from 0193a1b2-c3d4-7e5f-8a6b-1c2d3e4f5a6c)"
+        );
+        // The ID shown is one `/resume` takes.
+        let shown = lines(&session, loaded)[0].clone();
+        let shown = shown
+            .strip_prefix("Revision: 1 (inherited from ")
+            .and_then(|rest| rest.strip_suffix(')'))
+            .unwrap();
+        assert_eq!(shown.parse::<SessionId>().unwrap(), sibling);
         bound(&mut session, 2, EnvironmentSource::Refreshed);
         session.binding.as_mut().unwrap().environment_bound_at = 7;
         assert_eq!(lines(&session, loaded)[0], "Revision: 2 (refreshed)");
