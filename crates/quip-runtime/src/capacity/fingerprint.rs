@@ -6,11 +6,15 @@
 //! that differ between processes, such as a cgroup memory limit, stay out.
 
 use serde::{Deserialize, Serialize};
-use std::sync::OnceLock;
+use std::{path::Path, sync::OnceLock};
 
 /// The fact set and digest version. Receipts from earlier versions are stale.
 pub const HOST_FINGERPRINT_SCHEMA: &str = "quip-capacity-host-v2";
 const MAX_FACTS: usize = 64;
+/// How long to wait for the NVIDIA driver to initialize a GPU whose
+/// information file has no UUID yet.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const DEVICE_OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// One named hardware fact, such as `driver` = `595.91.07`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,19 +150,57 @@ fn platform_facts() -> Vec<HostFact> {
 
 #[cfg(target_os = "linux")]
 fn platform_facts() -> Vec<HostFact> {
-    let read = |path: &std::path::Path| std::fs::read_to_string(path).ok();
-    let gpus: Vec<String> = std::fs::read_dir("/proc/driver/nvidia/gpus")
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| read(&entry.path().join("information")))
-        .collect();
+    let read = |path: &Path| std::fs::read_to_string(path).ok();
     linux_facts(&LinuxSources {
         meminfo: read("/proc/meminfo".as_ref()),
         cpuinfo: read("/proc/cpuinfo".as_ref()),
-        gpu_information: gpus,
+        gpu_information: gpu_information("/proc/driver/nvidia/gpus".as_ref(), open_nvidia_device),
         nvidia_version: read("/proc/driver/nvidia/version".as_ref()),
     })
+}
+
+/// Each GPU's `information` file under `root`. The NVIDIA driver prints a
+/// GPU's `GPU UUID:` line only after it has initialized the GPU, which the
+/// first open of its device file does, and keeps it until the module is
+/// unloaded. Without a persistence daemon, a process that read the file
+/// before anything opened the GPU would otherwise digest different facts
+/// from one that read it later. So a GPU listed without a UUID is opened once
+/// with `open(minor)`, as `nvidia-smi` would open it, and its file is read
+/// again.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn gpu_information(root: &Path, open: impl Fn(u32) -> bool) -> Vec<String> {
+    let read = |path: &Path| std::fs::read_to_string(path).ok();
+    std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path().join("information");
+            let info = read(&path)?;
+            if gpu_uuid(&info).is_some() {
+                return Some(info);
+            }
+            let opened = information_field(&info, "Device Minor")
+                .and_then(|minor| minor.parse::<u32>().ok())
+                .is_some_and(&open);
+            Some(opened.then(|| read(&path)).flatten().unwrap_or(info))
+        })
+        .collect()
+}
+
+/// Open and close `/dev/nvidia<minor>`, which makes the driver initialize
+/// the GPU and cache its UUID. The open runs on its own thread so a stuck
+/// driver delays the facts by at most [`DEVICE_OPEN_TIMEOUT`].
+#[cfg(target_os = "linux")]
+fn open_nvidia_device(minor: u32) -> bool {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let path = format!("/dev/nvidia{minor}");
+    let spawned = std::thread::Builder::new()
+        .name("quip-gpu-open".into())
+        .spawn(move || {
+            let _ = sender.send(std::fs::File::open(path).is_ok());
+        });
+    spawned.is_ok() && receiver.recv_timeout(DEVICE_OPEN_TIMEOUT) == Ok(true)
 }
 
 #[cfg(not(any(all(target_os = "macos", target_arch = "aarch64"), target_os = "linux")))]
@@ -247,20 +289,12 @@ pub(super) fn linux_facts(sources: &LinuxSources) -> Vec<HostFact> {
     }) {
         facts.push(HostFact::new("cpu", model));
     }
-    let field = |info: &str, key: &str| {
-        info.lines().find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            (name.trim() == key)
-                .then(|| value.trim().to_owned())
-                .filter(|value| !value.is_empty())
-        })
-    };
     let mut gpus: Vec<(String, String)> = sources
         .gpu_information
         .iter()
         .filter_map(|info| {
-            let model = field(info, "Model")?;
-            Some((field(info, "GPU UUID").unwrap_or_default(), model))
+            let model = information_field(info, "Model")?;
+            Some((gpu_uuid(info).unwrap_or_default(), model))
         })
         .collect();
     gpus.sort();
@@ -274,6 +308,31 @@ pub(super) fn linux_facts(sources: &LinuxSources) -> Vec<HostFact> {
         facts.push(HostFact::new("driver", version));
     }
     facts
+}
+
+/// A nonempty `key: value` field of a GPU's `information` file.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn information_field(info: &str, key: &str) -> Option<String> {
+    info.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        (name.trim() == key)
+            .then(|| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    })
+}
+
+/// The GPU's UUID, such as `GPU-0b3c56a1-8d2e-…`. Older closed drivers print
+/// `GPU-????????-…` before the GPU is initialized, which counts as absent.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn gpu_uuid(info: &str) -> Option<String> {
+    information_field(info, "GPU UUID").filter(|uuid| {
+        uuid.strip_prefix("GPU-").is_some_and(|hex| {
+            hex.bytes().any(|byte| byte.is_ascii_hexdigit())
+                && hex
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+        })
+    })
 }
 
 /// The kernel module version from `/proc/driver/nvidia/version`, such as
@@ -300,7 +359,9 @@ mod tests {
     const GPU: &str = "Model: \t\t NVIDIA GeForce RTX 4090\nIRQ:   \t\t 202\n\
                        GPU UUID: \t GPU-0b3c56a1-8d2e-4f7a-9c11-2e5d6f708192\n\
                        Video BIOS: \t 95.02.18.00.e0\nBus Type: \t PCIe\n\
-                       Bus Location: \t 0000:01:00.0\nGPU Firmware: \t 595.91.07\n";
+                       Bus Location: \t 0000:01:00.0\nDevice Minor: \t 0\n\
+                       GPU Firmware: \t 595.91.07\n";
+    const UUID_LINE: &str = "GPU UUID: \t GPU-0b3c56a1-8d2e-4f7a-9c11-2e5d6f708192\n";
     const DRIVER: &str = "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  595.91.07  \
                           Release Build  (dvs-builder@U22-I3-B08-02-2)  Wed Jul 29 03:01:16 UTC \
                           2026\nGCC version:  gcc version 15.2.0 (Ubuntu 15.2.0-16ubuntu1)\n";
@@ -442,6 +503,94 @@ mod tests {
                 .as_deref(),
             Some("550.54.14")
         );
+    }
+
+    #[test]
+    fn a_gpu_the_driver_has_not_initialized_has_no_uuid_fact() {
+        // The open kernel module leaves the line out until the first open of
+        // the GPU; older closed drivers print a placeholder.
+        let initialized = with_platform("linux", "x86_64", linux_facts(&linux()));
+        for information in [
+            GPU.replace(UUID_LINE, ""),
+            GPU.replace(
+                "GPU-0b3c56a1-8d2e-4f7a-9c11-2e5d6f708192",
+                "GPU-????????-????-????-????-????????????",
+            ),
+        ] {
+            let facts = linux_facts(&LinuxSources {
+                gpu_information: vec![information],
+                ..linux()
+            });
+            let names: Vec<&str> = facts.iter().map(|fact| fact.name.as_str()).collect();
+            assert_eq!(names, ["memory_gib", "cpu", "gpu.0.model", "driver"]);
+            assert_ne!(
+                fingerprint(&with_platform("linux", "x86_64", facts)),
+                fingerprint(&initialized)
+            );
+        }
+    }
+
+    #[test]
+    fn a_gpu_listed_without_a_uuid_is_opened_once_and_read_again() {
+        let root = tempfile::tempdir().unwrap();
+        let write = |bus: &str, information: &str| {
+            let directory = root.path().join(bus);
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join("information"), information).unwrap();
+        };
+        let second = GPU
+            .replace("GPU-0b3c", "GPU-0000")
+            .replace("Device Minor: \t 0", "Device Minor: \t 1");
+        write("0000:01:00.0", &GPU.replace(UUID_LINE, ""));
+        write("0000:02:00.0", &second);
+        // The fake driver caches the UUID when the GPU is opened.
+        let opened = std::cell::RefCell::new(Vec::new());
+        let information = gpu_information(root.path(), |minor| {
+            opened.borrow_mut().push(minor);
+            write("0000:01:00.0", GPU);
+            true
+        });
+        assert_eq!(*opened.borrow(), [0]);
+        let facts = linux_facts(&LinuxSources {
+            gpu_information: information,
+            ..linux()
+        });
+        let uuids: Vec<&str> = facts
+            .iter()
+            .filter(|fact| fact.name.ends_with(".uuid"))
+            .map(|fact| fact.value.as_str())
+            .collect();
+        assert_eq!(
+            uuids,
+            [
+                "GPU-000056a1-8d2e-4f7a-9c11-2e5d6f708192",
+                "GPU-0b3c56a1-8d2e-4f7a-9c11-2e5d6f708192",
+            ]
+        );
+
+        // A GPU that cannot be opened, or names no device, keeps the file as
+        // read, and an initialized GPU is never opened.
+        write("0000:01:00.0", &GPU.replace(UUID_LINE, ""));
+        write(
+            "0000:03:00.0",
+            &GPU.replace(UUID_LINE, "")
+                .replace("Device Minor: \t 0\n", ""),
+        );
+        opened.borrow_mut().clear();
+        let information = gpu_information(root.path(), |minor| {
+            opened.borrow_mut().push(minor);
+            false
+        });
+        assert_eq!(*opened.borrow(), [0]);
+        assert_eq!(information.len(), 3);
+        assert_eq!(
+            information
+                .iter()
+                .filter(|info| gpu_uuid(info).is_some())
+                .count(),
+            1
+        );
+        assert!(gpu_information(&root.path().join("missing"), |_| unreachable!()).is_empty());
     }
 
     #[test]

@@ -199,6 +199,13 @@ records the largest stable context, its date, and the profile it applies to:
 - the model weights and, for GGUF weights, the installed quantization tier;
 - the instance count and PLE offload.
 
+On Linux, the GPU UUIDs come from the driver's
+`/proc/driver/nvidia/gpus/*/information` files. Without a persistence
+daemon, the driver lists a UUID only once something has opened the GPU since
+boot. When one is missing, Quip opens that GPU's device file once, as
+`nvidia-smi` does, and reads the file again, so the doctor and the daemon
+digest the same facts.
+
 The daemon ignores a receipt for a different host or profile, or one below
 the 16,384-token minimum, and the doctor reports a notice that names the
 changed fields, such as `host and backend revision`. Receipts written before
