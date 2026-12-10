@@ -142,11 +142,23 @@ fn apply_with_waiting(
         Command::ArchiveSession {
             session_id,
             expected_revision,
-        } => archive::archive(c, *session_id, *expected_revision, now),
+        } => archive::archive(
+            c,
+            request_steps(steps)?,
+            *session_id,
+            *expected_revision,
+            now,
+        ),
         Command::UnarchiveSession {
             session_id,
             expected_revision,
-        } => archive::unarchive(c, *session_id, *expected_revision, now),
+        } => archive::unarchive(
+            c,
+            request_steps(steps)?,
+            *session_id,
+            *expected_revision,
+            now,
+        ),
         Command::AppendNode {
             session_id,
             branch_id,

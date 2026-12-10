@@ -593,3 +593,47 @@ fn deleting_a_chat_waits_for_its_goal_turn_and_requires_its_goals_cancelled() {
     ));
     assert!(!fixture.store.get_session(fixture.session).unwrap().archived);
 }
+
+/// The daemon deletes a chat that still has goals in one goal operation that
+/// cancels them first. The deletion takes its schema step there too, so a
+/// build that cannot read deletion events refuses the journal by its version.
+#[test]
+fn deleting_a_chat_inside_a_goal_operation_takes_the_deletion_schema_step() {
+    const DELETION_SCHEMA: u32 = 11;
+    let mut fixture = Fixture::new();
+    let goal = fixture.create_goal(GoalSlot::Active, 2);
+    let version = |path: &std::path::Path| -> u32 {
+        rusqlite::Connection::open(path)
+            .unwrap()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap()
+    };
+    let before = version(&fixture.path);
+    assert!(before < DELETION_SCHEMA);
+    let cancelled = checkpoint(&fixture.blobs, 2, GoalStatusKind::Cancelled, None, None);
+    let detail = detail(&fixture.blobs, "cancel");
+    let archive = CommandRequest::new(Command::ArchiveSession {
+        session_id: fixture.session,
+        expected_revision: 0,
+    });
+    fixture
+        .operation(3, |tx| {
+            tx.checkpoint_goal(goal.id, goal.revision, cancelled, detail)?;
+            tx.execute_command(&archive)?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(fixture.store.get_session(fixture.session).unwrap().archived);
+    assert_eq!(version(&fixture.path), DELETION_SCHEMA);
+    let backups: Vec<String> = std::fs::read_dir(fixture.path.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".pre-v"))
+        .collect();
+    assert!(
+        backups
+            .iter()
+            .any(|name| name.starts_with(&format!("journal.sqlite3.pre-v{before}-"))),
+        "{backups:?}"
+    );
+}

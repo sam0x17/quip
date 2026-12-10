@@ -178,15 +178,11 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        match request.command {
-            Command::QueueInput { .. } => {
-                schema::activate_input_queue(&tx, self.path.as_deref())?;
-            }
-            // A refused deletion rolls the step back with the rest.
-            Command::ArchiveSession { .. } | Command::UnarchiveSession { .. } => {
-                schema::activate_archive(&tx, self.path.as_deref())?;
-            }
-            _ => {}
+        // Queued input needs its tables before the command runs. A step that
+        // only makes older builds refuse the journal is taken by its command,
+        // once the command's checks pass.
+        if matches!(request.command, Command::QueueInput { .. }) {
+            schema::activate_input_queue(&tx, self.path.as_deref())?;
         }
         let execution = execute_command(&tx, self.path.as_deref(), request, &hash, now)?;
         tx.commit()?;

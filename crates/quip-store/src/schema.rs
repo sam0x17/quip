@@ -134,7 +134,7 @@ pub(super) fn activate_session_transfer(tx: &Transaction<'_>, path: Option<&Path
     )
 }
 
-pub(super) fn activate_archive(tx: &Transaction<'_>, path: Option<&Path>) -> Result<()> {
+fn activate_archive(tx: &Transaction<'_>, path: Option<&Path>) -> Result<()> {
     apply_steps(
         tx,
         path,
@@ -170,6 +170,10 @@ pub(super) struct Steps<'a> {
 impl<'a> Steps<'a> {
     pub(super) fn new(tx: &'a Transaction<'a>, path: Option<&'a Path>) -> Self {
         Self { tx, path }
+    }
+
+    pub(super) fn archive(self) -> Result<()> {
+        activate_archive(self.tx, self.path)
     }
 
     pub(super) fn environment_binding(self) -> Result<()> {
@@ -735,15 +739,20 @@ mod tests {
         ));
     }
 
-    /// A refused deletion leaves the journal at its schema.
+    /// A refused deletion leaves the journal at its schema and writes no
+    /// backup.
     #[test]
     fn a_refused_deletion_takes_no_schema_step() {
-        let mut connection = Connection::open_in_memory().unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = directory.path().join("journal.sqlite3");
+        let mut connection = Connection::open(&path).unwrap();
         let released = (PI_RECONVERSION_SCHEMA_VERSION - BASE_SCHEMA_VERSION) as usize;
-        initialize_with_migrations(&mut connection, None, &MIGRATIONS[..released]).unwrap();
+        initialize_with_migrations(&mut connection, Some(&path), &MIGRATIONS[..released]).unwrap();
         let mut store = Store {
             connection,
-            path: None,
+            path: Some(path),
         };
         let id = SessionId::new();
         store
@@ -775,5 +784,11 @@ mod tests {
                 PI_RECONVERSION_SCHEMA_VERSION
             );
         }
+        let backups: Vec<_> = std::fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().contains(".pre-v"))
+            .collect();
+        assert!(backups.is_empty(), "{backups:?}");
     }
 }
