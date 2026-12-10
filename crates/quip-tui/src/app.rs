@@ -696,9 +696,8 @@ impl App {
                     .filter(|_| self.screen != Screen::Picker)
                 {
                     modal.paste(&text);
-                } else if self.mcp.panel.is_some() && self.screen != Screen::Picker {
-                    // Pi's manager takes no pasted text, and the editor
-                    // behind it must not either.
+                } else if self.mcp_takes_paste() {
+                    // The `/mcp` manager ignores it.
                 } else if let Some(tree) = &mut self.tree
                     && tree.summary_progress().is_none()
                 {

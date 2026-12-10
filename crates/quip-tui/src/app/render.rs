@@ -265,23 +265,6 @@ impl App {
             };
         }
 
-        // Pi's `/mcp` manager replaces the editor and keeps the loader above
-        // it. The dock leaves at least five rows for the transcript, unless
-        // the list is down to one row.
-        if let Some(panel) = &self.mcp.panel {
-            let mut dock = vec![Line::raw("")];
-            dock.extend(self.working_rows(width));
-            let rows = usize::from(height).saturating_sub(5 + dock.len() + 2);
-            dock.extend(panel.rows(width, rows));
-            dock.extend(self.footer(width));
-            return Surface {
-                document,
-                prompts,
-                dock,
-                cursor: None,
-            };
-        }
-
         if let Some(tree) = &mut self.tree
             && tree.summary_progress().is_none()
         {
@@ -301,8 +284,41 @@ impl App {
         let view = self
             .editor
             .display(width.saturating_sub(1).max(1), max_visible_lines);
+        let working = self
+            .run
+            .as_ref()
+            .is_some_and(|run| matches!(run.state, RunState::Running | RunState::Waiting));
         let mut dock = vec![Line::raw("")];
-        dock.extend(self.working_rows(width));
+        let progress = self
+            .compaction
+            .as_ref()
+            .map(super::compaction::State::progress)
+            .or_else(|| {
+                working.then(
+                    || match self.preview.as_ref().map(|preview| preview.phase) {
+                        Some(TurnPhase::Compacting) => "Auto-compacting... (esc to cancel)",
+                        _ => "Working",
+                    },
+                )
+            });
+        if let Some(message) = progress {
+            dock.push(clip_line(
+                super::tree::summary::progress_row(self.spinner(), message),
+                usize::from(width),
+            ));
+            dock.push(Line::raw(""));
+        }
+        // Pi's `/mcp` manager replaces the editor and keeps the loader above.
+        if let Some(manager) = self.mcp_rows(width, height, dock.len()) {
+            dock.extend(manager);
+            dock.extend(self.footer(width));
+            return Surface {
+                document,
+                prompts,
+                dock,
+                cursor: None,
+            };
+        }
         dock.push(rule(width, self.border_style()));
         let editor_row = dock.len() as u16;
         dock.extend(view.lines.into_iter().map(Line::raw));
@@ -538,36 +554,6 @@ impl App {
             Line::styled(truncate(&safe_text(&cwd), width, "..."), role("dim"))
         };
         [location, footer_stats(stats, &safe_text(&model), width)]
-    }
-
-    /// Pi's loader above the editor while compaction or a turn works: the
-    /// spinner row and a blank row.
-    fn working_rows(&self, width: u16) -> Vec<Line<'static>> {
-        let working = self
-            .run
-            .as_ref()
-            .is_some_and(|run| matches!(run.state, RunState::Running | RunState::Waiting));
-        let progress = self
-            .compaction
-            .as_ref()
-            .map(super::compaction::State::progress)
-            .or_else(|| {
-                working.then(
-                    || match self.preview.as_ref().map(|preview| preview.phase) {
-                        Some(TurnPhase::Compacting) => "Auto-compacting... (esc to cancel)",
-                        _ => "Working",
-                    },
-                )
-            });
-        progress.map_or_else(Vec::new, |message| {
-            vec![
-                clip_line(
-                    super::tree::summary::progress_row(self.spinner(), message),
-                    usize::from(width),
-                ),
-                Line::raw(""),
-            ]
-        })
     }
 
     fn border_style(&self) -> Style {

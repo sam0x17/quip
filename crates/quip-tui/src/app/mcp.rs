@@ -573,6 +573,27 @@ impl App {
         true
     }
 
+    /// The manager's rows for the dock, under `above` rows of blank line and
+    /// loader, or `None` while it is closed. The dock leaves at least five
+    /// rows for the transcript, unless the list is down to one row. The tree
+    /// draws before the manager, but the two never show together: each takes
+    /// every key, and a branch summary holds commands until it ends.
+    pub(super) fn mcp_rows(
+        &self,
+        width: u16,
+        height: u16,
+        above: usize,
+    ) -> Option<Vec<Line<'static>>> {
+        let rows = usize::from(height).saturating_sub(5 + above + 2);
+        Some(self.mcp.panel.as_ref()?.rows(width, rows))
+    }
+
+    /// Whether the manager ignores pasted text, as Pi's does, so the editor
+    /// behind it does not take it either.
+    pub(super) fn mcp_takes_paste(&self) -> bool {
+        self.mcp.panel.is_some() && self.screen != super::Screen::Picker
+    }
+
     /// Closes the manager and stops its polling.
     pub(super) fn close_mcp(&mut self, actions: &mpsc::Sender<Action>) {
         if let Some(panel) = self.mcp.panel.take() {
