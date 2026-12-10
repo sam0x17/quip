@@ -9,8 +9,9 @@ use quip_runtime::{
     ExecutionSettings, Settings,
     capacity::{
         AppliedCapacity, CapacityProbeReport, CapacityTarget, ContextCapacity, HostFact,
-        InstancePolicy, ProbeRun, ReceiptLookup, StaleField, grouped, host_facts, read_applied,
-        read_probe_run, read_report, staleness_with_facts, utc_date,
+        InstancePolicy, ProbeRun, ReceiptLookup, StaleField, grouped,
+        health::{HealthRecord, read_health},
+        host_facts, read_applied, read_probe_run, read_report, staleness_with_facts, utc_date,
     },
 };
 use quip_types::{CapacityPhase, CapacityRun, CapacityStatus, MemoryMode};
@@ -33,6 +34,11 @@ pub(crate) struct CapacityView {
     pub(crate) report: Option<CapacityProbeReport>,
     pub(crate) run: Option<ProbeRun>,
     pub(crate) applied: Option<AppliedCapacity>,
+    /// The engine's capacity health for the receipt that applies, or for
+    /// no receipt.
+    pub(crate) health: Option<HealthRecord>,
+    /// The `[capacity] auto_probe` setting.
+    pub(crate) auto_probe: quip_types::AutoProbe,
     /// Probe records that exist but cannot be read.
     pub(crate) unreadable: Vec<String>,
 }
@@ -114,6 +120,11 @@ impl CapacityView {
             note("applied.json", error);
             None
         });
+        let health = read_health(state, &target.profile.backend, &target.profile.model)
+            .unwrap_or_else(|error| {
+                note("capacity health record", error);
+                None
+            });
         let changes = match &lookup {
             ReceiptLookup::Stale { receipt, .. } => {
                 stale_changes(receipt, report.as_ref(), &target, &host_facts())
@@ -129,6 +140,8 @@ impl CapacityView {
                 report,
                 run,
                 applied,
+                health,
+                auto_probe: settings.capacity.auto_probe,
                 unreadable,
             },
         ))
@@ -151,6 +164,17 @@ impl CapacityView {
         let recommended_instances = report
             .as_ref()
             .map(CapacityProbeReport::recommended_instances);
+        // The daemon starts the record again for each new receipt, so a
+        // record of another receipt says nothing about this one.
+        let receipt_digest = match &lookup {
+            ReceiptLookup::Matched(receipt) => Some(receipt.digest()),
+            _ => None,
+        };
+        let health = parts.health.filter(|health| {
+            health.backend == profile.backend
+                && health.model == profile.model
+                && health.receipt_digest == receipt_digest
+        });
         Self {
             target,
             lookup,
@@ -161,8 +185,25 @@ impl CapacityView {
             report,
             run,
             applied,
+            health,
+            auto_probe: parts.auto_probe,
             unreadable: parts.unreadable,
         }
+    }
+
+    /// What the engine's capacity health says now: repeated capacity
+    /// errors that call for a lower ceiling, and a suspect receipt.
+    pub(crate) fn health_notices(&self, now: quip_types::TimestampMs) -> Vec<String> {
+        let Some(health) = &self.health else {
+            return Vec::new();
+        };
+        // The daemon's cap itself lives in memory; `quip status` shows it.
+        health
+            .cap(now)
+            .map(|cap| cap.notice())
+            .into_iter()
+            .chain(health.suspect_notice())
+            .collect()
     }
 
     /// How a managed engine holds the model's per-layer embeddings: managed
@@ -382,14 +423,27 @@ impl CapacityView {
                 "updated_at": run.updated_at_ms,
                 "detail": run.detail.as_deref().map(redact_gpu_uuids),
             })),
-            "health": self.applied.as_ref().map(|applied| json!({
-                "launched_at": applied.applied_at_ms,
-                "context_tokens": applied.context_tokens,
-                "instances": applied.instances,
-                "receipt_applied": receipt_digest.is_some()
-                    && applied.receipt_digest == receipt_digest,
-                "reason": applied.reason,
-            })),
+            "health": self.applied.as_ref().map(|applied| {
+                let now = quip_runtime::now_ms();
+                json!({
+                    "launched_at": applied.applied_at_ms,
+                    "context_tokens": applied.context_tokens,
+                    "instances": applied.instances,
+                    "receipt_applied": receipt_digest.is_some()
+                        && applied.receipt_digest == receipt_digest,
+                    "reason": applied.reason,
+                    "capacity_errors_24h": self.health.as_ref()
+                        .map_or(0, |health| health.recent_errors(now)),
+                    "cap_tokens": self.health.as_ref()
+                        .and_then(|health| health.cap(now))
+                        .map(|cap| cap.tokens),
+                    "degraded_loads_24h": self.health.as_ref()
+                        .map_or(0, |health| health.unexplained_loads(now)),
+                    "suspect": self.health.as_ref()
+                        .is_some_and(|health| health.suspect_at_ms.is_some()),
+                })
+            }),
+            "auto_probe": self.auto_probe.as_str(),
             "unreadable": self.unreadable,
         })
     }
@@ -424,6 +478,8 @@ pub(crate) struct Parts {
     pub(crate) report: Option<CapacityProbeReport>,
     pub(crate) run: Option<ProbeRun>,
     pub(crate) applied: Option<AppliedCapacity>,
+    pub(crate) health: Option<HealthRecord>,
+    pub(crate) auto_probe: quip_types::AutoProbe,
     pub(crate) unreadable: Vec<String>,
 }
 
@@ -535,8 +591,9 @@ pub(crate) fn status_line(
             .or_else(|| view.and_then(CapacityView::memory))
             .map(|memory| format!(" · memory: {}", memory.label()))
             .unwrap_or_default();
+        let health = live.map(health_markers).unwrap_or_default();
         return Some(format!(
-            "Capacity: {} tokens ({when}) · {count} instance{}{memory} · {probe}",
+            "Capacity: {} tokens ({when}) · {count} instance{}{memory}{health} · {probe}",
             grouped(current.context_tokens),
             if count == 1 { "" } else { "s" }
         ));
@@ -551,6 +608,30 @@ pub(crate) fn status_line(
         view.ceiling(),
         view.instances()
     ))
+}
+
+/// What the daemon's capacity health adds to the status line: a cap
+/// repeated capacity errors set, a degraded load `allow_partial_offload`
+/// kept, and, unless `auto_probe = "off"`, a suspect receipt's re-probe
+/// suggestion.
+fn health_markers(status: &CapacityStatus) -> String {
+    let Some(health) = &status.health else {
+        return String::new();
+    };
+    let mut markers = String::new();
+    if let Some(cap) = health.cap_tokens {
+        markers.push_str(&format!(
+            " · held to {} tokens after capacity errors",
+            grouped(cap)
+        ));
+    }
+    if health.degraded.is_some() {
+        markers.push_str(" · partly on the CPU");
+    }
+    if health.suspect.is_some() && status.auto_probe.notifies() {
+        markers.push_str(" · re-probe suggested");
+    }
+    markers
 }
 
 /// `probe validating 589,824 tokens, 71%, ETA 1:42` for a running run.
@@ -627,6 +708,7 @@ pub(crate) mod tests {
             automatic,
             fallback: if automatic { 262_144 } else { 524_288 },
             instances: InstancePolicy::Automatic { max: 2 },
+            allow_partial_offload: false,
         }
     }
 
@@ -725,6 +807,8 @@ pub(crate) mod tests {
             }),
             run: None,
             work: None,
+            health: None,
+            auto_probe: Default::default(),
         };
         assert_eq!(
             status_line(Some(&measured), None).unwrap(),
@@ -737,6 +821,27 @@ pub(crate) mod tests {
             status_line(Some(&offloaded), None).unwrap(),
             "Capacity: 589,824 tokens (measured 2026-12-09) · 1 instance · memory: SSD-backed \
              embeddings · no probe running"
+        );
+        // The daemon's capacity health shows beside the ceiling; a suspect
+        // receipt's suggestion follows auto_probe.
+        let mut unhealthy = measured.clone();
+        unhealthy.health = Some(quip_types::CapacityHealth {
+            cap_tokens: Some(387_000),
+            cap_notice: Some("Capacity errors at 430,000 tokens (2 in 24 h)".into()),
+            suspect: Some("3 llama.cpp loads".into()),
+            degraded: Some("kept".into()),
+        });
+        assert_eq!(
+            status_line(Some(&unhealthy), None).unwrap(),
+            "Capacity: 589,824 tokens (measured 2026-12-09) · 1 instance · held to 387,000 \
+             tokens after capacity errors · partly on the CPU · re-probe suggested · no probe \
+             running"
+        );
+        unhealthy.auto_probe = quip_types::AutoProbe::Off;
+        assert_eq!(
+            status_line(Some(&unhealthy), None).unwrap(),
+            "Capacity: 589,824 tokens (measured 2026-12-09) · 1 instance · held to 387,000 \
+             tokens after capacity errors · partly on the CPU · no probe running"
         );
         let running = CapacityStatus {
             run: Some(CapacityRun {

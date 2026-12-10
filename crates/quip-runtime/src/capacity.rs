@@ -19,6 +19,7 @@
 
 mod fingerprint;
 pub mod gguf;
+pub mod health;
 pub mod host;
 pub mod plan;
 pub mod probe;
@@ -228,6 +229,10 @@ pub struct CapacityTarget {
     /// context's fallback is its pin.
     pub fallback: u64,
     pub instances: InstancePolicy,
+    /// `[capacity] allow_partial_offload` on managed llama.cpp: a context
+    /// pin may exceed the full-offload measurement, because llama.cpp then
+    /// puts what does not fit on the CPU.
+    pub allow_partial_offload: bool,
 }
 
 impl CapacityTarget {
@@ -246,7 +251,12 @@ impl CapacityTarget {
             ExecutionSettings::ManagedOmlx(managed) => Self::omlx(managed, host),
             ExecutionSettings::ManagedLlamaCpp(managed) => {
                 let entry = quip_models::catalog::catalog_entry(&managed.model)?;
-                Self::llama(managed, GgufTier::setup(entry), host)
+                Self::llama(
+                    managed,
+                    GgufTier::setup(entry),
+                    host,
+                    settings.capacity.allow_partial_offload,
+                )
             }
         }
     }
@@ -279,7 +289,7 @@ impl CapacityTarget {
                     .ok()
             })
             .map_or_else(|| GgufTier::setup(entry), |verified| verified.tier);
-        Self::llama(managed, tier, host)
+        Self::llama(managed, tier, host, settings.capacity.allow_partial_offload)
     }
 
     /// The external endpoint's target on a host with the facts `host`.
@@ -301,6 +311,7 @@ impl CapacityTarget {
             automatic: false,
             fallback: external.context_tokens,
             instances: InstancePolicy::Pinned(slots),
+            allow_partial_offload: false,
         }
     }
 
@@ -359,16 +370,19 @@ impl CapacityTarget {
                 Some(count) => InstancePolicy::Pinned(count.get()),
                 None => InstancePolicy::Automatic { max: maximum },
             },
+            allow_partial_offload: false,
         })
     }
 
     /// The managed llama.cpp target on a host with the facts `host`. `tier`
     /// is the installed quantization tier of `managed.model`. Its id names
-    /// the weights, and its files feed the preset digest.
+    /// the weights, and its files feed the preset digest, as does
+    /// `allow_partial_offload`, which changes the placement keys.
     pub(crate) fn llama(
         managed: &ManagedLlamaSettings,
         tier: GgufTier,
         host: &HostFacts,
+        allow_partial_offload: bool,
     ) -> Option<Self> {
         let entry = quip_models::catalog::catalog_entry(&managed.model)?;
         let candidate = entry.linux_candidate;
@@ -384,7 +398,9 @@ impl CapacityTarget {
                     short_digest(&crate::engine::linux_provision::binary_identity()),
                     short_digest(&crate::engine::linux_provision::runtime_identity()),
                     short_digest(&crate::engine::llama::capacity_preset_digest(
-                        entry.id, tier.files
+                        entry.id,
+                        tier.files,
+                        allow_partial_offload,
                     )),
                 ),
                 model: entry.id.into(),
@@ -402,6 +418,7 @@ impl CapacityTarget {
             fallback: u64::from(managed.configured_context_tokens()),
             // One router drives one GPU with one slot.
             instances: InstancePolicy::Automatic { max: 1 },
+            allow_partial_offload,
         })
     }
 
@@ -423,6 +440,7 @@ impl CapacityTarget {
                 automatic: self.automatic,
                 fallback: self.fallback,
                 instances: self.instances,
+                measurement_bounds_pin: !self.allow_partial_offload,
             },
             lookup,
         )
@@ -595,6 +613,9 @@ struct Limits {
     automatic: bool,
     fallback: u64,
     instances: InstancePolicy,
+    /// A measurement lowers a context pin above it. Only partial offload
+    /// lets a pin run past the full-offload measurement.
+    measurement_bounds_pin: bool,
 }
 
 /// The effective ceiling and the limits that produced it.
@@ -614,6 +635,9 @@ pub struct ContextCapacity {
     /// receipt's count under an automatic policy, or one.
     pub instances: u32,
     pub instance_policy: InstancePolicy,
+    /// A measurement lowers a context pin above it, unless partial offload
+    /// lets the pin run past the full-offload measurement.
+    pub measurement_bounds_pin: bool,
 }
 
 impl ContextCapacity {
@@ -634,6 +658,7 @@ impl ContextCapacity {
                 automatic: false,
                 fallback: configured,
                 instances: InstancePolicy::Pinned(instances),
+                measurement_bounds_pin: true,
             },
             lookup,
         )
@@ -665,15 +690,14 @@ impl ContextCapacity {
         } else {
             limits.configured
         };
-        let limit = [
-            Some(base),
-            limits.model_limit,
-            measured.map(|measured| measured.tokens),
-        ]
-        .into_iter()
-        .flatten()
-        .min()
-        .unwrap_or(base);
+        let bound = measured
+            .filter(|_| limits.automatic || limits.measurement_bounds_pin)
+            .map(|measured| measured.tokens);
+        let limit = [Some(base), limits.model_limit, bound]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(base);
         let instances = match limits.instances {
             InstancePolicy::Pinned(count) => count,
             InstancePolicy::Automatic { .. } => measured_instances.unwrap_or(1),
@@ -688,6 +712,7 @@ impl ContextCapacity {
             fallback: limits.fallback,
             instances,
             instance_policy: limits.instances,
+            measurement_bounds_pin: limits.measurement_bounds_pin,
         }
     }
 
@@ -703,6 +728,7 @@ impl ContextCapacity {
                     automatic: self.automatic,
                     fallback: self.fallback,
                     instances: self.instance_policy,
+                    measurement_bounds_pin: self.measurement_bounds_pin,
                 },
                 ReceiptLookup::Missing,
             )
@@ -737,6 +763,13 @@ impl ContextCapacity {
             let date = utc_date(measured.at_ms);
             if measured.tokens == self.limit {
                 return format!("measured on {date}");
+            }
+            if measured.tokens < self.limit {
+                return format!(
+                    "context pin with partial offload; measured {} on {date} with the model \
+                     entirely on the GPU",
+                    grouped(measured.tokens)
+                );
             }
             let clamp = if model_clamp {
                 "clamped by the model limit"

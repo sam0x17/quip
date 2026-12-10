@@ -2039,6 +2039,8 @@ mod tests {
                             applies_at_next_start: false,
                         }),
                         work: None,
+                        health: None,
+                        auto_probe: Default::default(),
                     },
                 ))),
             };
@@ -2120,6 +2122,8 @@ mod tests {
                         applies_at_next_start: false,
                     }),
                     work: None,
+                    health: None,
+                    auto_probe: Default::default(),
                 },
             ))),
             other => panic!("unexpected request {other:?}"),

@@ -32,6 +32,14 @@
 //! when another compute job appeared stays loaded while the dispatch waits,
 //! but the wait counts as idle time, so the idle release frees its VRAM after
 //! the usual period.
+//!
+//! Each load that is not entirely on the GPU is reported to the engine's
+//! capacity health, which marks the receipt suspect after three such loads
+//! in a day with no other compute process to explain them. With
+//! `[capacity] allow_partial_offload`, the preset lets llama.cpp fit the
+//! model, a degraded load is kept with a persistent notice instead of
+//! unloaded, and a GPU short of the load's full-offload memory is no reason
+//! to wait; another compute job still is.
 
 #[cfg(test)]
 mod tests;
@@ -44,7 +52,8 @@ use super::{
     vram::{ExpectedVram, FullLoad},
 };
 use crate::capacity::{
-    grouped,
+    PlacementVerdict, grouped,
+    health::HealthMonitor,
     plan::vram::{VramModel, required_free_bytes},
 };
 use std::{
@@ -266,6 +275,11 @@ pub(super) struct Loader {
     clock: Arc<dyn WaitClock>,
     waiting: WaitStatus,
     state: Mutex<LoadState>,
+    /// Where loads that are not entirely on the GPU are reported.
+    health: Option<Arc<HealthMonitor>>,
+    /// `allow_partial_offload`: keep a degraded load instead of unloading
+    /// it.
+    keep_partial: bool,
 }
 
 impl Loader {
@@ -285,7 +299,17 @@ impl Loader {
             clock: Arc::new(TokioClock),
             waiting: WaitStatus::default(),
             state: Mutex::default(),
+            health: None,
+            keep_partial: false,
         }
+    }
+
+    /// Report degraded loads to `health`, and with `keep_partial` keep
+    /// them.
+    pub fn with_health(mut self, health: Option<Arc<HealthMonitor>>, keep_partial: bool) -> Self {
+        self.health = health;
+        self.keep_partial = keep_partial;
+        self
     }
 
     #[cfg(test)]
@@ -503,8 +527,12 @@ impl Loader {
         }
     }
 
-    /// The free GPU memory a load needs, or nothing without GPU offload.
+    /// The free GPU memory a load needs, or nothing without GPU offload or
+    /// when partial offload may put what does not fit on the CPU.
     fn need(&self) -> Option<LoadNeed> {
+        if self.keep_partial {
+            return None;
+        }
         let offload = self.offload.as_ref()?;
         let (mib, source) = match (offload.expected.last(), offload.estimate) {
             // A load that fit with less than the reserve free does not wait
@@ -668,6 +696,9 @@ impl Loader {
             });
         let verdict = classify(placement.expected(), report, resident, vram);
         if verdict == Verdict::Full {
+            if let Some(health) = &self.health {
+                health.full_load();
+            }
             *verified = worker;
             // Another compute job could have changed what the GPU had free.
             if let (Some(gpu), Some(worker_mib)) = (&gpu, used)
@@ -683,12 +714,54 @@ impl Loader {
             }
             return Ok(());
         }
+        let foreign = gpu.as_ref().is_some_and(|gpu| !gpu.foreign.is_empty());
+        let reported = match verdict {
+            Verdict::Spilled(_) => PlacementVerdict::Spilled,
+            _ => PlacementVerdict::Unknown,
+        };
+        if self.keep_partial {
+            let notice = self.kept_message(verdict);
+            if let Some(health) = &self.health {
+                health.degraded_load(
+                    reported,
+                    u64::from(self.context_tokens),
+                    foreign,
+                    Some(notice),
+                );
+            }
+            *verified = worker;
+            return Ok(());
+        }
+        if let Some(health) = &self.health {
+            health.degraded_load(reported, u64::from(self.context_tokens), foreign, None);
+        }
         *verified = None;
         let unloaded = self.unload().await.is_ok();
         Err(LoadError::Placement {
             verdict,
             message: self.placement_message(verdict, unloaded),
         })
+    }
+
+    /// The persistent notice of a degraded load `allow_partial_offload`
+    /// keeps.
+    fn kept_message(&self, verdict: Verdict) -> String {
+        let model = &self.router.model_id;
+        let what = match verdict {
+            Verdict::Spilled(evidence) => {
+                format!("llama.cpp loaded {model} with part of it on the CPU ({evidence})")
+            }
+            Verdict::Unknown(evidence) => format!(
+                "Quip could not confirm that llama.cpp loaded {model} entirely on the GPU \
+                 ({evidence})"
+            ),
+            Verdict::Full => unreachable!("a full load needs no notice"),
+        };
+        format!(
+            "{what}. allow_partial_offload keeps the load, so replies at the {}-token context \
+             may be slower; the next load after an idle unload tries the GPU again.",
+            grouped(u64::from(self.context_tokens))
+        )
     }
 
     fn placement_message(&self, verdict: Verdict, unloaded: bool) -> String {

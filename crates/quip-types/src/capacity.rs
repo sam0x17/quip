@@ -335,6 +335,27 @@ pub struct CapacityRun {
     pub applies_at_next_start: bool,
 }
 
+/// What the daemon has seen of the engine's capacity since it launched
+/// (design sections 5.5a and 6.6). Every field is a notice for the user.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapacityHealth {
+    /// A ceiling below the measured one that repeated capacity errors set.
+    /// It holds until the engine relaunches or a new measurement applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cap_tokens: Option<u64>,
+    /// Why the cap was set and what to do about it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cap_notice: Option<String>,
+    /// Repeated loads that did not land on the GPU make the measurement
+    /// suspect; the notice suggests a re-probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspect: Option<String>,
+    /// `allow_partial_offload` kept a load with part of the model on the
+    /// CPU, which is slower until the next load lands on the GPU.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degraded: Option<String>,
+}
+
 /// The daemon's capacity and its latest probe run.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapacityStatus {
@@ -347,4 +368,13 @@ pub struct CapacityStatus {
     /// client planning a probe. A daemon before this field sends none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work: Option<CapacityWork>,
+    /// Capacity errors and degraded loads worth a notice. A daemon before
+    /// this field sends none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<CapacityHealth>,
+    /// The `[capacity] auto_probe` setting the daemon runs with, which
+    /// decides whether clients mention an unmeasured host. A daemon before
+    /// it sends none, which reads as `prompt`.
+    #[serde(default)]
+    pub auto_probe: AutoProbe,
 }

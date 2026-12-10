@@ -1390,3 +1390,95 @@ async fn low_system_memory_or_an_unreadable_gpu_blocks_the_dispatch() {
     assert_eq!(harness.fake.load_requests(), 0);
     assert_eq!(harness.waiting(), None);
 }
+
+/// A capacity health monitor for a generation launched without a receipt.
+fn health() -> Arc<HealthMonitor> {
+    let health = Arc::new(HealthMonitor::in_memory());
+    health.launched(&crate::capacity::AppliedCapacity {
+        schema_version: crate::capacity::CAPACITY_RECORD_SCHEMA_VERSION,
+        applied_at_ms: 1_796_774_400_000,
+        backend: "llama.cpp".into(),
+        model: MODEL.into(),
+        receipt_digest: None,
+        context_tokens: u64::from(CONTEXT),
+        instances: 1,
+        automatic: false,
+        reason: "fixture".into(),
+    });
+    health
+}
+
+/// Every load that is not entirely on the GPU is reported to the engine's
+/// health, and the third within a day with no other compute job on the GPU
+/// marks the receipt suspect, so status suggests a re-probe.
+#[tokio::test]
+async fn three_spilled_loads_without_another_job_mark_the_receipt_suspect() {
+    let mut harness = Harness::gpu(SPILLED_RSS_KIB, Some(full_offload_memory())).await;
+    let monitor = health();
+    harness.gate.loader.health = Some(monitor.clone());
+    for load in 1..=3 {
+        let error = harness.dispatch().await.unwrap_err();
+        assert!(error.contains("part of it on the CPU"), "{error}");
+        assert_eq!(harness.fake.unload_requests(), load);
+        let suspect = monitor.status().and_then(|health| health.suspect);
+        assert_eq!(suspect.is_some(), load == 3, "{suspect:?}");
+    }
+    let suspect = monitor.status().unwrap().suspect.unwrap();
+    assert!(
+        suspect.contains("Run /probe to measure it again."),
+        "{suspect}"
+    );
+}
+
+/// `allow_partial_offload` keeps a spilled load, which then serves the
+/// next dispatches with a persistent notice, until a load lands on the GPU.
+/// Without it the same load is unloaded and the dispatch waits.
+#[tokio::test]
+async fn allow_partial_offload_keeps_a_spilled_load_with_a_notice() {
+    let mut harness = Harness::gpu(SPILLED_RSS_KIB, Some(full_offload_memory())).await;
+    let monitor = health();
+    harness.gate.loader.health = Some(monitor.clone());
+    harness.gate.loader.keep_partial = true;
+    harness.dispatch().await.unwrap();
+    harness.dispatch().await.unwrap();
+    assert_eq!(harness.fake.status(), "loaded");
+    assert_eq!(harness.fake.load_requests(), 1);
+    assert_eq!(harness.fake.unload_requests(), 0);
+    assert_eq!(harness.waiting(), None);
+    let status = monitor.status().unwrap();
+    let notice = status.degraded.unwrap();
+    assert!(
+        notice.starts_with(
+            "llama.cpp loaded local-qwen4 with part of it on the CPU (the worker holds 16,076 \
+             MiB of the model file in memory"
+        ),
+        "{notice}"
+    );
+    assert!(
+        notice.ends_with(
+            "allow_partial_offload keeps the load, so replies at the 184,320-token context may \
+             be slower; the next load after an idle unload tries the GPU again."
+        ),
+        "{notice}"
+    );
+    assert_eq!(status.suspect, None);
+
+    // The idle release unloads it, and the next load lands on the GPU.
+    harness.fake.control().unload(MODEL).await.unwrap();
+    harness.fake.wait_for("unloaded").await;
+    rss_file(&harness, FULL_RSS_KIB);
+    harness.dispatch().await.unwrap();
+    assert_eq!(harness.fake.load_requests(), 2);
+    assert_eq!(monitor.status(), None);
+
+    // Without the setting, a spilled load that fit before is unloaded and
+    // the dispatch waits for the GPU.
+    let mut harness = recorded_harness(Some(full_offload_memory())).await;
+    let monitor = health();
+    harness.gate.loader.health = Some(monitor.clone());
+    rss_file(&harness, SPILLED_RSS_KIB);
+    let (message, worker) = spilled(&harness).await;
+    assert!(message.contains("so Quip unloaded it"), "{message}");
+    assert_unloaded(&harness, worker).await;
+    assert_eq!(monitor.status(), None);
+}

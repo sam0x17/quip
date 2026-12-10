@@ -732,6 +732,11 @@ fn capacity_detail(view: &CapacityView, applies: Applies, live: Option<u64>) -> 
         detail.push(' ');
         detail.push_str(&notice);
     }
+    for notice in view.health_notices(quip_runtime::now_ms()) {
+        status = Status::Notice;
+        detail.push(' ');
+        detail.push_str(&notice);
+    }
     for unreadable in &view.unreadable {
         status = Status::Notice;
         detail.push_str(&format!(" Unreadable {unreadable}."));
@@ -909,6 +914,7 @@ mod tests {
         capacity::{
             AppliedCapacity, CAPACITY_RECORD_SCHEMA_VERSION, CapacityProbeReport, CapacityReceipt,
             HostFact, ProbeDecision, ProbePhase, ProbeRun, ReceiptLookup, fingerprint,
+            health::{CapacityError, CapacityErrorKind, HealthRecord},
             host::{
                 EligibilityOptions, GpuInventory, HostFacts, LinuxFacts, PlatformFacts,
                 gpu::{ComputeMode, GpuComputeApp, GpuDetails, GpuDevice, GpuFreeMemory, GpuUsage},
@@ -1303,6 +1309,19 @@ mod tests {
             receipt: measured.clone(),
             changed: Default::default(),
         };
+        // The engine ran on the fallback, without a receipt, and met two
+        // capacity errors and three degraded loads.
+        let now = quip_runtime::now_ms();
+        let mut health = HealthRecord::new(&target.profile.backend, &target.profile.model, None);
+        for (ago, prompt_tokens) in [(2_000, 200_000), (1_000, 150_000)] {
+            health.errors.push(CapacityError {
+                at_ms: now - ago,
+                kind: CapacityErrorKind::MemoryAdmission,
+                prompt_tokens,
+                ceiling_tokens: 262_144,
+            });
+        }
+        health.suspect_at_ms = Some(now - 500);
         let applied = AppliedCapacity::new(
             &target.profile,
             &lookup,
@@ -1325,11 +1344,21 @@ mod tests {
                     &format!("{} was in use by another process.", uuid("6789")),
                 )),
                 applied: Some(applied),
+                health: Some(health),
+                auto_probe: quip_types::AutoProbe::Off,
                 unreadable: Vec::new(),
             },
         );
         let (status, detail) = capacity_detail(&view, Applies::EngineStart, None);
         assert_eq!(status, Status::Notice);
+        // Doctor names the engine's capacity health whatever auto_probe is.
+        assert!(
+            detail.contains(
+                "Capacity errors at 150,000 tokens (2 in 24 h); the measured ceiling may be too \
+                 high for current memory use. Run /probe or choose a lower ceiling in /model."
+            ) && detail.contains("3 llama.cpp loads in 24 hours did not land entirely on the GPU"),
+            "{detail}"
+        );
         assert!(
             detail.contains("for another profile: GPU UUID …6789 → …4321. Using 262,144 tokens")
                 && detail.contains(
@@ -1357,6 +1386,10 @@ mod tests {
         assert_eq!(json["last_run"]["run_id"], "r2");
         assert_eq!(json["health"]["context_tokens"], 262_144);
         assert_eq!(json["health"]["receipt_applied"], false);
+        assert_eq!(json["health"]["capacity_errors_24h"], 2);
+        assert_eq!(json["health"]["cap_tokens"], 135_000);
+        assert_eq!(json["health"]["suspect"], true);
+        assert_eq!(json["auto_probe"], "off");
         assert_eq!(json["context_tokens"], 262_144);
     }
 

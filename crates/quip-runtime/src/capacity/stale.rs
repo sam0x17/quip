@@ -253,6 +253,7 @@ mod tests {
             automatic: true,
             fallback: 32_768,
             instances: InstancePolicy::Pinned(2),
+            allow_partial_offload: false,
         };
         let changes = staleness_with_facts(&receipt, Some(&report), &target, &current_facts);
         let labels: Vec<String> = changes.iter().map(StaleChange::label).collect();
@@ -308,6 +309,7 @@ mod tests {
             automatic: true,
             fallback: 32_768,
             instances: InstancePolicy::Automatic { max: 4 },
+            allow_partial_offload: false,
         };
         let lines: Vec<String> =
             staleness_with_facts(&receipt, Some(&report), &target, &current_facts)

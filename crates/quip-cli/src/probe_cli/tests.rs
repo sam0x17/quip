@@ -243,6 +243,8 @@ fn status(run: Option<CapacityRun>) -> CapacityStatus {
         )),
         run,
         work: None,
+        health: None,
+        auto_probe: Default::default(),
     }
 }
 

@@ -115,6 +115,8 @@ fn capacity_status_has_a_stable_wire_form_and_reads_sparse_replies() {
             }],
             waiting: Vec::new(),
         }),
+        health: None,
+        auto_probe: Default::default(),
     };
     round_trip(
         &status,

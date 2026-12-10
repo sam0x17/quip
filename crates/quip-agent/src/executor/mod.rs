@@ -102,6 +102,12 @@ pub trait InferenceGate: Send + Sync {
     fn check_dispatch(&self) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
         Box::pin(async { Ok(()) })
     }
+
+    /// A request of `prompt_tokens`, counted or estimated, met a capacity
+    /// error: the backend's memory guard refused it or it overflowed the
+    /// context. The engine keeps count so a ceiling too high for current
+    /// memory use can be lowered. It must not block.
+    fn capacity_error(&self, _prompt_tokens: u64, _error: &ModelError) {}
 }
 
 /// Managed routes are selected again when execution returns from a tool group.
@@ -554,6 +560,11 @@ impl Executor {
                         _ = wait_for_engine_revoke(revoked) => return self.block(lease, ENGINE_DISABLED_RUN_REASON).await,
                         count = provider.count_tokens(&request) => count,
                     };
+                    if let (Err(error), Some(gate)) = (&count, gate)
+                        && is_capacity(error)
+                    {
+                        gate.capacity_error(fallback, error);
+                    }
                     match count {
                         Ok(count) => {
                             input_tokens = count.input_tokens;
@@ -648,6 +659,11 @@ impl Executor {
                 let attempt = self
                     .generate(provider, request, &cancellation, revoked, progress)
                     .await;
+                if let (Generation::Interrupted { error, .. }, Some(gate)) = (&attempt, gate)
+                    && is_capacity(error)
+                {
+                    gate.capacity_error(input_tokens, error);
+                }
                 if let Generation::Interrupted { partial, error } = &attempt
                     && is_capacity(error)
                     && !recovered_capacity

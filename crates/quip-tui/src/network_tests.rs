@@ -2247,6 +2247,8 @@ fn capacity_status(phase: Option<CapacityPhase>) -> ServerResult {
             applies_at_next_start: false,
         }),
         work: None,
+        health: None,
+        auto_probe: Default::default(),
     }))
 }
 

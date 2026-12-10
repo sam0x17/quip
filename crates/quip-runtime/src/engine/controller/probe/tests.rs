@@ -1763,3 +1763,153 @@ async fn an_inhibited_engine_measures_and_applies_at_the_next_engine_start() {
     );
     harness.stop().await;
 }
+
+/// Answer every token count with `tokens` and refuse every chat request as
+/// oMLX's memory guard does, counting the turn requests, which offer tools,
+/// unlike a compaction summary.
+fn refuse_as_the_guard(
+    upstream: Upstream,
+    tokens: u64,
+) -> (Arc<std::sync::atomic::AtomicUsize>, JoinHandle<()>) {
+    let chats = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = chats.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            let (stream, _) = upstream.0.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            let path = line.split_whitespace().nth(1).unwrap().to_owned();
+            let mut length = 0;
+            loop {
+                line.clear();
+                stream.read_line(&mut line).await.unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            stream.read_exact(&mut body).await.unwrap();
+            let mut stream = stream.into_inner();
+            if path == "/v1/tokenize" {
+                let ids = vec!["1"; tokens as usize].join(",");
+                let count = format!(r#"{{"count":{tokens},"tokens":[{ids}]}}"#);
+                reply(&mut stream, "application/json", &count).await;
+                continue;
+            }
+            let request: Value = serde_json::from_slice(&body).unwrap();
+            if request.get("tools").is_some() {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            let refusal = json!({
+                "error": {
+                    "message": "Prefill memory guard: estimated peak exceeds the limit.",
+                    "type": "invalid_request_error",
+                    "code": "prefill_memory_exceeded",
+                    "omlx_code": "prefill_memory_exceeded",
+                    "estimated_bytes": 120_000_000_000_u64,
+                    "limit_bytes": 103_000_000_000_u64,
+                },
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{refusal}",
+                refusal.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.shutdown().await.unwrap();
+        }
+    });
+    (chats, task)
+}
+
+/// Runtime health (design section 9.3, test 11): two guard refusals of
+/// prompts below 90% of the measured ceiling hold the next requests to 90%
+/// of the smallest refused prompt, with the notice, and the health record
+/// keeps the sizes. A new receipt clears the cap, the notice and the
+/// record.
+#[tokio::test]
+async fn two_guard_refusals_below_the_ceiling_cap_it_until_a_new_receipt() {
+    use crate::capacity::health::read_health;
+    let mut harness = Harness::new(Some(RESULT_262K));
+    harness.initialize().await;
+    harness.measure(1, 589_824);
+    let measured = harness.receipt().unwrap();
+    let upstream = Upstream::start(&harness).await;
+    let mut client = harness.start().await;
+    let status = capacity(&mut client, CapacityCommand::Status).await;
+    assert_eq!(status.current.unwrap().context_tokens, 589_824);
+    assert_eq!(status.health, None);
+    assert_eq!(status.auto_probe, AutoProbe::Prompt);
+
+    let (chats, server) = refuse_as_the_guard(upstream, 300_000);
+    let mut turn = async || {
+        let session = harness.session(&mut client).await;
+        let run = turn_run(
+            ask(
+                &mut client,
+                ClientAction::StartTurn(Box::new(begin_turn(&session))),
+            )
+            .await,
+        );
+        settled(&mut client, run.id).await
+    };
+    for _ in 0..2 {
+        let run = turn().await;
+        assert_eq!(run.state, RunState::Blocked, "{run:?}");
+    }
+    let refused = chats.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(refused >= 2, "{refused}");
+    // The next turn is held to 270,000 tokens, which its 300,000-token
+    // prompt exceeds, so its request never reaches the model.
+    let held = turn().await;
+    assert_eq!(held.state, RunState::Blocked);
+    assert_eq!(chats.load(std::sync::atomic::Ordering::SeqCst), refused);
+    server.abort();
+
+    let status = capacity(&mut client, CapacityCommand::Status).await;
+    let health = status.health.expect("the capacity errors' notice");
+    assert_eq!(health.cap_tokens, Some(270_000));
+    let notice = health.cap_notice.unwrap();
+    assert!(
+        notice.starts_with("Capacity errors at 300,000 tokens (")
+            && notice.ends_with(
+                " in 24 h); the measured ceiling may be too high for current memory use. Run \
+                 /probe or choose a lower ceiling in /model."
+            ),
+        "{notice}"
+    );
+    let record = read_health(&harness.paths.state, "omlx", &harness.profile.model)
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.receipt_digest, Some(measured.digest()));
+    assert!(record.errors.len() >= 2, "{record:?}");
+    assert!(
+        record
+            .errors
+            .iter()
+            .all(|error| error.prompt_tokens == 300_000 && error.ceiling_tokens == 589_824),
+        "{record:?}"
+    );
+
+    // A new measurement clears the cap and starts the record again.
+    harness.script.release();
+    capacity(&mut client, start(CapacityStart::Idle)).await;
+    assert_eq!(finished(&mut client).await.phase, CapacityPhase::Applied);
+    let status = capacity(&mut client, CapacityCommand::Status).await;
+    assert_eq!(status.current.unwrap().context_tokens, 262_144);
+    assert_eq!(status.health, None);
+    let record = read_health(&harness.paths.state, "omlx", &harness.profile.model)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        record.receipt_digest,
+        Some(harness.receipt().unwrap().digest())
+    );
+    assert!(record.errors.is_empty());
+    harness.stop().await;
+}

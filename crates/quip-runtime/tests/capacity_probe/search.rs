@@ -164,6 +164,7 @@ fn target() -> CapacityTarget {
         automatic: true,
         fallback: MODEL_LIMIT,
         instances: InstancePolicy::Automatic { max: 1 },
+        allow_partial_offload: false,
     }
 }
 

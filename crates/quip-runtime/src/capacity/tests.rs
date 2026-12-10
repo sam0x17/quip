@@ -45,7 +45,7 @@ fn llama_target(context: Option<u32>) -> CapacityTarget {
         context_tokens: context,
         ..ManagedLlamaSettings::default()
     };
-    CapacityTarget::llama(&managed, setup_tier(), &HostFacts::detect()).unwrap()
+    CapacityTarget::llama(&managed, setup_tier(), &HostFacts::detect(), false).unwrap()
 }
 
 /// The tier setup installs for the default Linux model.
@@ -367,6 +367,48 @@ fn a_context_pin_caps_a_receipt_and_applies_without_one() {
     assert_eq!(llama.resolve_lookup(ReceiptLookup::Missing).limit, 184_320);
 }
 
+/// `allow_partial_offload` measures another profile, and only with it may a
+/// context pin run past the full-offload measurement; an automatic context
+/// still follows the measurement.
+#[test]
+fn partial_offload_lets_a_pin_exceed_the_full_offload_measurement() {
+    let partial = |context: Option<u32>| {
+        let managed = ManagedLlamaSettings {
+            context_tokens: context,
+            ..ManagedLlamaSettings::default()
+        };
+        CapacityTarget::llama(&managed, setup_tier(), &HostFacts::detect(), true).unwrap()
+    };
+    let pinned = partial(Some(262_144));
+    assert!(pinned.allow_partial_offload);
+    assert_ne!(
+        pinned.profile.backend_revision,
+        llama_target(Some(262_144)).profile.backend_revision
+    );
+    let spilled = pinned.resolve_lookup(matched(&pinned, 184_320));
+    assert_eq!(spilled.limit, 262_144);
+    assert_eq!(
+        spilled.reason(),
+        "context pin with partial offload; measured 184,320 on 2026-12-09 with the model \
+         entirely on the GPU"
+    );
+    // The pin still applies without a measurement, and a measurement above
+    // it does not raise it.
+    assert_eq!(pinned.resolve_lookup(ReceiptLookup::Missing).limit, 262_144);
+    assert_eq!(
+        pinned.resolve_lookup(matched(&pinned, 393_216)).limit,
+        262_144
+    );
+    let automatic = partial(None);
+    assert_eq!(
+        automatic.resolve_lookup(matched(&automatic, 184_320)).limit,
+        184_320
+    );
+    // Without the setting the pin is clamped to the measurement.
+    let full = llama_target(Some(262_144));
+    assert_eq!(full.resolve_lookup(matched(&full, 184_320)).limit, 184_320);
+}
+
 #[test]
 fn an_automatic_context_follows_a_receipt_and_falls_back_to_the_conservative_limit() {
     let (_root, state) = state();
@@ -659,9 +701,13 @@ fn managed_profiles_name_their_presets_and_installed_tier() {
         },
     };
     let changed = |tier| {
-        let target =
-            CapacityTarget::llama(&ManagedLlamaSettings::default(), tier, &HostFacts::detect())
-                .unwrap();
+        let target = CapacityTarget::llama(
+            &ManagedLlamaSettings::default(),
+            tier,
+            &HostFacts::detect(),
+            false,
+        )
+        .unwrap();
         ProfileChanges::between(&target.profile, &llama.profile, llama.instances).to_string()
     };
     assert_eq!(changed(other_tier), "backend revision and weights tier");

@@ -159,6 +159,9 @@ pub struct EngineSpec {
     pub context_tokens: u64,
     pub instances: u32,
     pub ple_ssd_offload: bool,
+    /// Linux: let llama.cpp put what does not fit on the CPU, to measure
+    /// past the full-offload ceiling.
+    pub partial_offload: bool,
 }
 
 /// The processes a sampler watches: the probe engine, or on Linux the

@@ -94,6 +94,7 @@ pub(crate) struct ProbeHandle {
     /// The engine status when the probe started.
     engine: EngineStatus,
     before: Option<CapacitySummary>,
+    auto_probe: AutoProbe,
 }
 
 impl ProbeHandle {
@@ -158,6 +159,8 @@ impl ProbeHandle {
             current: self.before.clone(),
             run: Some(self.run()),
             work: None,
+            health: None,
+            auto_probe: self.auto_probe,
         }
     }
 
@@ -301,6 +304,8 @@ impl EngineController {
                 current: None,
                 run: None,
                 work: None,
+                health: None,
+                auto_probe: Default::default(),
             };
         };
         let recorded = read_probe_run(&paths.state).ok().flatten();
@@ -319,6 +324,8 @@ impl EngineController {
             )),
             run: run.map(ended_run),
             work: None,
+            health: managed.routes.health.status(),
+            auto_probe: managed.plan.capacity_settings().auto_probe,
         }
     }
 
@@ -482,6 +489,7 @@ impl EngineController {
             .min(MAX_PROBE_WAIT);
         let cancel = ProbeCancel::new();
         let flags = Arc::new(Flags::default());
+        let auto_probe = managed.plan.capacity_settings().auto_probe;
         let probe_request = ProbeRequest {
             run_id: run_id.clone(),
             trigger: match trigger {
@@ -515,6 +523,7 @@ impl EngineController {
             flags,
             engine,
             before: before.clone(),
+            auto_probe,
         };
         let transition = Box::pin(async move {
             let outcome = controller.run(probe_request, &mut measurement).await;

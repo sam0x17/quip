@@ -12,6 +12,7 @@ use crate::{
     ExecutionConfig, Result as RuntimeResult, RuntimePaths,
     capacity::{
         AppliedCapacity, CapacityTarget, ContextCapacity,
+        health::HealthMonitor,
         host::{Eligibility, EligibilityOptions, HostFacts, NvidiaSmi, ReadHostFacts},
         plan::OverheadEstimate,
     },
@@ -24,7 +25,10 @@ use quip_models::{
     EndpointConfig,
     catalog::{CatalogEntry, catalog_entry},
 };
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 /// The provisioned CUDA environments, under the state directory.
 const ENVIRONMENTS: &str = "llama-environments";
@@ -43,6 +47,8 @@ pub struct ManagedLlamaPlan {
     /// Reads the host facts at each launch, since a driver can change while
     /// the daemon runs.
     host: ReadHostFacts,
+    /// Where production loads report placements that were not full.
+    health: Option<Arc<HealthMonitor>>,
     /// Starts production routers in place of [`LlamaEngine::start`], which
     /// needs the GPU.
     #[cfg(test)]
@@ -92,6 +98,7 @@ impl ManagedLlamaPlan {
             tier: GgufTier::setup(catalog),
             host_notices: host.notices,
             host: std::sync::Arc::new(HostFacts::detect),
+            health: None,
             #[cfg(test)]
             launch: None,
         };
@@ -130,7 +137,12 @@ impl ManagedLlamaPlan {
     /// The capacity profile of these settings with the weights of `tier` on
     /// this host as it is now.
     pub(crate) fn capacity_target(&self, tier: GgufTier) -> Option<CapacityTarget> {
-        CapacityTarget::llama(&self.managed, tier, &(self.host)())
+        CapacityTarget::llama(
+            &self.managed,
+            tier,
+            &(self.host)(),
+            self.settings.capacity.allow_partial_offload,
+        )
     }
 
     /// The profile a capacity probe measures, with the weights verified at
@@ -138,7 +150,12 @@ impl ManagedLlamaPlan {
     /// reading of the host.
     pub(crate) fn probe_target(&self) -> Option<(CapacityTarget, HostFacts)> {
         let facts = (self.host)();
-        let target = CapacityTarget::llama(&self.managed, self.tier, &facts)?;
+        let target = CapacityTarget::llama(
+            &self.managed,
+            self.tier,
+            &facts,
+            self.settings.capacity.allow_partial_offload,
+        )?;
         Some((target, facts))
     }
 
@@ -146,6 +163,17 @@ impl ManagedLlamaPlan {
     /// preflight.
     pub(crate) fn installed(&self) -> (&'static CatalogEntry, GgufTier) {
         (self.catalog, self.tier)
+    }
+
+    /// The `[capacity]` settings the plan was built with.
+    pub(crate) fn capacity_settings(&self) -> crate::settings::CapacitySettings {
+        self.settings.capacity
+    }
+
+    /// Report production loads that are not entirely on the GPU to
+    /// `health`.
+    pub(crate) fn observe_health(&mut self, health: Arc<HealthMonitor>) {
+        self.health = Some(health);
     }
 
     /// How the profile's routers choose their GPU.
@@ -248,6 +276,8 @@ impl ManagedLlamaPlan {
             backend: linux_provision::environment_identity(),
             working_directory: work,
             gpu: self.gpu_options(),
+            allow_partial_offload: self.settings.capacity.allow_partial_offload,
+            health: self.health.clone(),
         }
     }
 
@@ -325,15 +355,18 @@ impl ManagedLlamaPlan {
     }
 
     /// Stage and start a probe router in `probe` at `context_tokens` with the
-    /// weights verified now: the production preset and placement keys at
-    /// that context with the output limit a launch derives for it, the
-    /// router's memory figures, no idle release, and nice 19.
+    /// weights verified now: the production preset at that context with the
+    /// output limit a launch derives for it, the router's memory figures, no
+    /// idle release, and nice 19. Its placement keys are full offload, or
+    /// with `partial_offload` llama.cpp's fit, which measures past the
+    /// full-offload ceiling with part of the model on the CPU.
     pub async fn start_probe(
         &self,
         probe: &ProbeGenerations,
         context_tokens: u32,
+        partial_offload: bool,
     ) -> RuntimeResult<ProbeRouter> {
-        self.start_probe_with(probe, context_tokens, ProbeRouter::start)
+        self.start_probe_with(probe, context_tokens, partial_offload, ProbeRouter::start)
             .await
     }
 
@@ -342,6 +375,7 @@ impl ManagedLlamaPlan {
         &self,
         probe: &ProbeGenerations,
         context_tokens: u32,
+        partial_offload: bool,
         launch: impl FnOnce(LlamaConfig, ProbePreset) -> Started,
     ) -> RuntimeResult<ProbeRouter>
     where
@@ -360,6 +394,9 @@ impl ManagedLlamaPlan {
             work,
         );
         config.idle_timeout_seconds = 0;
+        // The probe judges its own loads; production's health is not its.
+        config.allow_partial_offload = partial_offload;
+        config.health = None;
         launch(config, preset).await.map_err(super::state_error)
     }
 
@@ -446,6 +483,7 @@ impl ManagedLlamaPlan {
             tier: GgufTier::setup(catalog),
             host_notices: Vec::new(),
             host: std::sync::Arc::new(HostFacts::detect),
+            health: None,
             launch: None,
         };
         (plan, settings)
@@ -555,7 +593,7 @@ mod tests {
         );
         assert_eq!(
             installed,
-            CapacityTarget::llama(&managed, verified.tier, &HostFacts::detect()).unwrap()
+            CapacityTarget::llama(&managed, verified.tier, &HostFacts::detect(), false).unwrap()
         );
 
         // Changed weights fail verification, and the plan refuses them.
@@ -815,7 +853,7 @@ mod tests {
         let probe = plan.begin_probe(&paths, "run-9").unwrap();
         let runtime = private(root.path().join("probe router"));
         let mut router = plan
-            .start_probe_with(&probe, 65_536, |config, preset| {
+            .start_probe_with(&probe, 65_536, false, |config, preset| {
                 launch_fixture_probe_router(config, preset, runtime)
             })
             .await
@@ -860,7 +898,7 @@ mod tests {
         // probe router.
         let second = private(root.path().join("second probe router"));
         assert!(
-            plan.start_probe_with(&probe, 32_768, |config, preset| {
+            plan.start_probe_with(&probe, 32_768, false, |config, preset| {
                 launch_fixture_probe_router(config, preset, second)
             })
             .await
@@ -877,7 +915,7 @@ mod tests {
         router.stop().await.unwrap();
         let next = private(root.path().join("next probe router"));
         let mut router = plan
-            .start_probe_with(&probe, 32_768, |config, preset| {
+            .start_probe_with(&probe, 32_768, false, |config, preset| {
                 launch_fixture_probe_router(config, preset, next)
             })
             .await

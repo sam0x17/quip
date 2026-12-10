@@ -82,6 +82,46 @@ pub struct LlamaConfig {
     pub working_directory: PathBuf,
     /// Which GPU the router may load on, from the profile's settings.
     pub gpu: EligibilityOptions,
+    /// `[capacity] allow_partial_offload`: llama.cpp fits the model to the
+    /// free GPU memory, putting what does not fit on the CPU, and a load
+    /// that does so is kept with a notice instead of unloaded.
+    pub allow_partial_offload: bool,
+    /// Where production loads report placements that were not full. A
+    /// probe router reports none.
+    pub health: Option<Arc<crate::capacity::health::HealthMonitor>>,
+}
+
+/// Where the router's worker puts the model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Compute {
+    /// The CPU-only fixture profile.
+    Cpu,
+    /// Every layer on the GPU with llama.cpp's fit logic off, so a model
+    /// and context that do not fit fail to load instead of moving tensors
+    /// to the CPU without a report.
+    FullOffload,
+    /// llama.cpp fits the model to the free GPU memory and moves what does
+    /// not fit to the CPU, as before production failed loudly. Placement is
+    /// still classified after each load.
+    PartialOffload,
+}
+
+impl Compute {
+    fn of(gpu: bool, allow_partial_offload: bool) -> Self {
+        match (gpu, allow_partial_offload) {
+            (false, _) => Self::Cpu,
+            (true, false) => Self::FullOffload,
+            (true, true) => Self::PartialOffload,
+        }
+    }
+
+    fn keys(self) -> &'static str {
+        match self {
+            Self::Cpu => "device = none\nngl = 0\n",
+            Self::FullOffload => "device = CUDA0\nn-gpu-layers = all\nfit = off\n",
+            Self::PartialOffload => "device = CUDA0\nfit-target = 1024\n",
+        }
+    }
 }
 
 type ListenerCheck = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -332,7 +372,8 @@ impl LlamaEngine {
             config.context_tokens,
             offload,
             load::LOAD_TIMING,
-        );
+        )
+        .with_health(config.health.clone(), config.allow_partial_offload);
         let mut engine = Self {
             child,
             gate: Arc::new(LlamaGate {
@@ -696,7 +737,7 @@ impl LlamaConfig {
             weight_name,
             self.context_tokens,
             self.output_tokens,
-            device.is_some(),
+            Compute::of(device.is_some(), self.allow_partial_offload),
         );
         private_file(&root.join("models.ini"))?.write_all(preset.text().as_bytes())?;
         let projector_name = projector
@@ -778,16 +819,8 @@ struct PresetText {
 }
 
 impl PresetText {
-    fn new(model_id: &str, weight_name: &str, context: u32, output: u32, gpu: bool) -> Self {
-        // Every layer goes to the GPU and llama.cpp's fit logic stays off, so
-        // a model and context that do not fit fail to load instead of moving
-        // tensors to the CPU without a report. Placement is still checked
-        // after each load.
-        let compute = if gpu {
-            "device = CUDA0\nn-gpu-layers = all\nfit = off\n"
-        } else {
-            "device = none\nngl = 0\n"
-        };
+    fn new(model_id: &str, weight_name: &str, context: u32, output: u32, compute: Compute) -> Self {
+        let compute = compute.keys();
         // Sleep keeps the child process and its CUDA context resident. Quip's
         // idle controller unloads the model through the router instead.
         Self {
@@ -811,13 +844,22 @@ impl PresetText {
 /// `ctx-size` and `predict`, which the capacity receipt decides, the router's
 /// arguments, the per-image token limit, where full offload puts the
 /// installed tier's weights and projector, and the placement rules that judge
-/// a load full. `files` are that tier's files.
+/// a load full. `files` are that tier's files. `allow_partial_offload`
+/// changes the placement keys; without it the digest is the one receipts
+/// were measured with before the setting existed.
 pub(crate) fn capacity_preset_digest(
     model_id: &str,
     files: quip_models::catalog::LinuxModelFiles,
+    allow_partial_offload: bool,
 ) -> String {
     // The limits are placeholders; the digest leaves them out.
-    let preset = PresetText::new(model_id, files.weights, 32_768, 1_024, true);
+    let preset = PresetText::new(
+        model_id,
+        files.weights,
+        32_768,
+        1_024,
+        Compute::of(true, allow_partial_offload),
+    );
     capacity_digest(
         &preset.text(),
         WeightPlacement::full_offload(files.weights_bytes, files.projector_bytes),

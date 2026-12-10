@@ -5,12 +5,17 @@ use super::{
 };
 use crate::{
     ExecutionConfig, Result, RuntimeError, RuntimePaths,
-    capacity::{AppliedCapacity, ContextCapacity, probe::ProbeProgress, write_applied},
+    capacity::{
+        AppliedCapacity, ContextCapacity,
+        health::{CapacityErrorKind, HealthMonitor},
+        probe::ProbeProgress,
+        write_applied,
+    },
     execution::{GenerationCapacity, protocol},
     settings::filesystem::Directory,
 };
-use quip_agent::executor::InferenceRoute;
-use quip_models::EndpointConfig;
+use quip_agent::executor::{InferenceGate, InferenceRoute};
+use quip_models::{EndpointConfig, ErrorKind, ModelError};
 use quip_tools::native::Cancellation;
 use quip_types::*;
 use std::{
@@ -121,6 +126,21 @@ impl EnginePlan {
         }
     }
 
+    /// The `[capacity]` settings the engine launched with.
+    pub(crate) fn capacity_settings(&self) -> crate::settings::CapacitySettings {
+        match self {
+            Self::Omlx(plan) => plan.capacity_settings(),
+            Self::Llama(plan) => plan.capacity_settings(),
+        }
+    }
+
+    /// Report llama.cpp placements to `health`. oMLX has none to report.
+    fn observe_health(&mut self, health: &Arc<HealthMonitor>) {
+        if let Self::Llama(plan) = self {
+            plan.observe_health(health.clone());
+        }
+    }
+
     /// How each instance holds the model: managed oMLX as its settings
     /// say, and managed llama.cpp always with SSD-backed embeddings, which
     /// it maps from the GGUF file.
@@ -182,6 +202,37 @@ pub(crate) struct EngineRoutes {
     /// failing.
     transition: Arc<tokio::sync::Mutex<()>>,
     dispatch: Dispatch,
+    /// Capacity errors and degraded loads since the generation launched,
+    /// and the temporary cap they set (design section 6.6).
+    health: Arc<HealthMonitor>,
+}
+
+/// An engine's gate that also tells the health monitor about capacity
+/// errors.
+struct HealthGate {
+    gate: Arc<dyn InferenceGate>,
+    health: Arc<HealthMonitor>,
+}
+
+impl InferenceGate for HealthGate {
+    fn acquire(&self) -> std::result::Result<Box<dyn Send>, String> {
+        self.gate.acquire()
+    }
+
+    fn check_dispatch(
+        &self,
+    ) -> std::pin::Pin<Box<dyn Future<Output = std::result::Result<(), String>> + Send + '_>> {
+        self.gate.check_dispatch()
+    }
+
+    fn capacity_error(&self, prompt_tokens: u64, error: &ModelError) {
+        let kind = match error.kind {
+            ErrorKind::ContextOverflow => CapacityErrorKind::ContextOverflow,
+            _ => CapacityErrorKind::MemoryAdmission,
+        };
+        self.health.capacity_error(prompt_tokens, kind);
+        self.gate.capacity_error(prompt_tokens, error);
+    }
 }
 
 /// How often a probe's drain looks at local inference again.
@@ -213,10 +264,11 @@ struct Generation {
 }
 
 impl EngineRoutes {
-    fn new(capacity: Arc<GenerationCapacity>) -> Self {
+    fn new(capacity: Arc<GenerationCapacity>, health: Arc<HealthMonitor>) -> Self {
         Self {
             current: Mutex::default(),
             capacity: Mutex::new(capacity),
+            health,
             transition: Arc::default(),
             dispatch: Dispatch {
                 closed: AtomicBool::new(false),
@@ -392,13 +444,24 @@ impl EngineRoutes {
         } else {
             route.provider
         };
+        // Repeated capacity errors hold every chat below a lower ceiling
+        // until the engine launches again.
+        let limit = self
+            .health
+            .cap()
+            .map_or(generation.capacity.capacity.limit, |cap| {
+                cap.min(generation.capacity.capacity.limit)
+            });
         Some(InferenceRoute {
             provider,
             permit: route.permit,
-            gate: Some(route.gate),
+            gate: Some(Arc::new(HealthGate {
+                gate: route.gate,
+                health: self.health.clone(),
+            })),
             reasoning: None,
-            context_tokens: Some(generation.capacity.choices.effective(requested)),
-            context_limit: Some(generation.capacity.capacity.limit),
+            context_tokens: Some(generation.capacity.choices.effective(requested).min(limit)),
+            context_limit: Some(limit),
             revoked: generation.revoked.clone(),
             assignment: Box::new((route.assignment, run)),
         })
@@ -427,12 +490,15 @@ struct Managed {
     relaunch_pending: bool,
 }
 
-/// Record what a launch applied. The record is for doctor and crash
-/// recovery, so failing to write it never fails the launch.
-fn record_applied(paths: &RuntimePaths, applied: Option<AppliedCapacity>) {
-    if let Some(applied) = applied
-        && let Err(error) = write_applied(&paths.state, &applied)
-    {
+/// Record what a launch applied, and start the generation's health with
+/// it. The record is for doctor and crash recovery, so failing to write it
+/// never fails the launch.
+fn record_applied(paths: &RuntimePaths, routes: &EngineRoutes, applied: Option<AppliedCapacity>) {
+    let Some(applied) = applied else {
+        return;
+    };
+    routes.health.launched(&applied);
+    if let Err(error) = write_applied(&paths.state, &applied) {
         eprintln!("quip: could not record the applied engine capacity: {error}");
     }
 }
@@ -462,6 +528,9 @@ impl EngineController {
         // A probe the previous daemon did not finish holds production's
         // lease or replaced its receipt (design section 8.4).
         let last_probe = probe::recover(paths).await;
+        let health = Arc::new(HealthMonitor::new(&paths.state));
+        let mut plan = plan;
+        plan.observe_health(&health);
         let (mut config, process) = if inhibited {
             (plan.disabled_execution(paths)?, None)
         } else {
@@ -469,7 +538,7 @@ impl EngineController {
             (config, Some(process))
         };
         let capacity = Arc::new(GenerationCapacity::new(&config));
-        let routes = Arc::new(EngineRoutes::new(capacity.clone()));
+        let routes = Arc::new(EngineRoutes::new(capacity.clone(), health));
         if process.is_some() {
             routes.publish(
                 config
@@ -478,7 +547,7 @@ impl EngineController {
                     .expect("managed inference routes"),
                 capacity,
             );
-            record_applied(paths, config.launched.take());
+            record_applied(paths, &routes, config.launched.take());
         }
         let managed = Managed {
             plan: Arc::new(plan),
@@ -657,7 +726,7 @@ impl Managed {
                 .expect("managed inference routes"),
             capacity,
         );
-        record_applied(paths, config.launched.take());
+        record_applied(paths, &self.routes, config.launched.take());
     }
 
     /// Show chats the capacity the next launch resolves, while production
@@ -732,7 +801,7 @@ fn busy(gpu_wait: Option<&str>) -> String {
 impl EngineRoutes {
     /// Routes to an engine launched with `capacity`, as after daemon startup.
     pub(crate) fn launched(inference: ManagedInference, capacity: Arc<GenerationCapacity>) -> Self {
-        let routes = Self::new(capacity.clone());
+        let routes = Self::new(capacity.clone(), Arc::new(HealthMonitor::in_memory()));
         routes.publish(inference, capacity);
         routes
     }

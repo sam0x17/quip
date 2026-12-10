@@ -277,6 +277,8 @@ struct InferenceProbe {
     hold_dispatch: bool,
     dispatch_waiting: Notify,
     dispatch_dropped: AtomicBool,
+    /// The prompt sizes of the capacity errors the executor reported.
+    capacity_errors: std::sync::Mutex<Vec<u64>>,
 }
 
 struct ProbeLease(Arc<AtomicUsize>);
@@ -321,6 +323,11 @@ impl InferenceGate for InferenceProbe {
             }
             Ok(())
         })
+    }
+
+    fn capacity_error(&self, prompt_tokens: u64, error: &quip_models::ModelError) {
+        assert_eq!(error.kind, quip_models::ErrorKind::ContextOverflow);
+        self.capacity_errors.lock().unwrap().push(prompt_tokens);
     }
 }
 
@@ -1402,7 +1409,9 @@ async fn capacity_failure_compacts_once_and_retries_with_a_changed_projection() 
             },
         ])
         .await;
-        let fixture = Fixture::new(server.endpoint.clone());
+        let mut fixture = Fixture::new(server.endpoint.clone());
+        let inference = Arc::new(InferenceProbe::default());
+        fixture.executor.inference_gate = Some(inference.clone());
         let original_revision = fixture
             .journal
             .store
@@ -1438,6 +1447,15 @@ async fn capacity_failure_compacts_once_and_retries_with_a_changed_projection() 
             })
             .collect::<Vec<_>>();
         assert_eq!(checkpoints, vec![original_revision]);
+        // The engine hears of every capacity error with the prompt's size,
+        // so repeated errors below its ceiling can lower it.
+        let reported = inference.capacity_errors.lock().unwrap().clone();
+        assert_eq!(
+            reported.len(),
+            if fail_again { 2 } else { 1 },
+            "{reported:?}"
+        );
+        assert!(reported.iter().all(|tokens| *tokens > 0), "{reported:?}");
         assert!(history.iter().any(|node| matches!(&node.payload, NodePayload::Message(message) if message.role == Role::User)), "raw user history must survive compaction");
         assert!(fixture.tools().is_empty());
         let requests = server.finish().await;

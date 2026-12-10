@@ -37,6 +37,8 @@ fn status(run: Option<CapacityRun>) -> CapacityStatus {
                 name: "goal chat".into(),
             }],
         }),
+        health: None,
+        auto_probe: Default::default(),
     }
 }
 

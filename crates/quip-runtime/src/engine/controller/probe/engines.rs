@@ -347,6 +347,7 @@ impl ProbeEngines for LlamaProbeEngines {
             .start_probe(
                 probe,
                 u32::try_from(spec.context_tokens).unwrap_or(u32::MAX),
+                spec.partial_offload,
             )
             .await
             .map_err(backend)?;

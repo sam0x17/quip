@@ -801,7 +801,12 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
     let target = if saved {
         CapacityTarget::for_installation_on(context.settings, context.config_dir, context.facts)?
     } else {
-        CapacityTarget::llama(managed, GgufTier::setup(entry), context.facts)?
+        CapacityTarget::llama(
+            managed,
+            GgufTier::setup(entry),
+            context.facts,
+            context.settings.capacity.allow_partial_offload,
+        )?
     };
     let report = read_report(context.state_dir, &target.profile.backend, entry.id)
         .ok()

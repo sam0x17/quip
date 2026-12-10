@@ -178,6 +178,7 @@ where
                 context_tokens: context,
                 instances: 1,
                 ple_ssd_offload: false,
+                partial_offload: false,
             })
             .await
             .map_err(|error| End::Failed(format!("the probe router did not start: {error}")))?;

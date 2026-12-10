@@ -624,6 +624,8 @@ async fn a_capacity_status_waits_for_the_journal_off_the_daemon_loop() {
         current: None,
         run: None,
         work: None,
+        health: None,
+        auto_probe: Default::default(),
     };
     fixture
         .supervisor

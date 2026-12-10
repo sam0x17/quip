@@ -182,6 +182,7 @@ where
                 context_tokens: self.inputs.model_limit,
                 instances,
                 ple_ssd_offload: offload,
+                partial_offload: false,
             })
             .await
             .map_err(|error| End::Failed(format!("the probe engine did not start: {error}")))?;
