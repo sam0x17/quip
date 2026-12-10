@@ -225,7 +225,7 @@ pub struct HttpPlan {
     key: EndpointKey,
     headers: Vec<SecretHeader>,
     /// Query parameters every request carries, after the request's own.
-    query: Vec<(String, Secret)>,
+    query: Vec<QueryParam>,
     transport: TransportEnv,
     guards: Vec<Guard>,
     /// Hosts the ChatGPT backend guard refuses besides its own.
@@ -234,6 +234,43 @@ pub struct HttpPlan {
     provider_id: Option<String>,
     known_secrets: Vec<Secret>,
     idle_timeout: Duration,
+}
+
+/// A query parameter every request carries.
+struct QueryParam {
+    name: String,
+    value: Secret,
+    /// The value as the URL carries it, when that differs from `value`
+    /// ([`form_encoded`]): an error body that echoes the URL holds this
+    /// form, so it is scrubbed and redacted too.
+    encoded: Option<Secret>,
+}
+
+impl QueryParam {
+    fn new(name: String, value: Secret) -> Self {
+        let encoded = form_encoded(reveal(&value)).map(Secret::from_string);
+        Self {
+            name,
+            value,
+            encoded,
+        }
+    }
+
+    /// The value, then its encoded form when that differs.
+    fn values(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(reveal(&self.value)).chain(self.encoded.as_ref().map(reveal))
+    }
+}
+
+/// `value` as [`HttpPlan::url`] writes it into a query, with the same
+/// `application/x-www-form-urlencoded` serializer (`+` becomes `%2B`, `/`
+/// `%2F`, `=` `%3D` and a space `+`), or `None` when that leaves it
+/// unchanged.
+fn form_encoded(value: &str) -> Option<String> {
+    let mut url = Url::parse("http://query.invalid/").ok()?;
+    url.query_pairs_mut().append_pair("v", value);
+    let encoded = url.query()?.strip_prefix("v=")?;
+    (encoded != value).then(|| encoded.to_owned())
 }
 
 impl fmt::Debug for HttpPlan {
@@ -255,7 +292,7 @@ impl fmt::Debug for HttpPlan {
                 &self
                     .query
                     .iter()
-                    .map(|(name, _)| name.as_str())
+                    .map(|param| param.name.as_str())
                     .collect::<Vec<_>>(),
             )
             .field(
@@ -381,7 +418,10 @@ impl HttpPlan {
             base: base_url,
             key,
             headers: secret_headers,
-            query,
+            query: query
+                .into_iter()
+                .map(|(name, value)| QueryParam::new(name, value))
+                .collect(),
             transport,
             guards: vec![Guard::ChatGptBackend, Guard::ChatGptToken],
             refused_hosts,
@@ -461,8 +501,8 @@ impl HttpPlan {
         for header in &self.headers {
             scrubber.add(reveal(&header.value));
         }
-        for (_, value) in &self.query {
-            scrubber.add(reveal(value));
+        for value in self.query.iter().flat_map(QueryParam::values) {
+            scrubber.add(value);
         }
         for (name, value, _) in &self.transport.values {
             scrubber.add_env(name, reveal(value));
@@ -476,7 +516,8 @@ impl HttpPlan {
     /// The values the chat's `SecretRedactor` keeps out of tool and shell
     /// output (EP §10.3), named by the variable that set each: both
     /// credential slots, and each custom header or query parameter that
-    /// carries a credential ([`quip_secrets::is_credential_header`]). A
+    /// carries a credential ([`quip_secrets::is_credential_header`]), a
+    /// query value also in the encoded form the URL carries it in. A
     /// routing or tag header's value stays in tool output, which can hold a
     /// file the model edits next; [`Self::scrubber`] still removes it from
     /// error text. The set gives no value back, so nothing outside this
@@ -491,8 +532,13 @@ impl HttpPlan {
                 credentials.add_header(&header.variable, header.name.as_str(), value);
             }
         }
-        for (name, value) in &self.query {
-            credentials.add_header("query_params", name, reveal(value));
+        for param in &self.query {
+            let value = reveal(&param.value);
+            if quip_secrets::is_credential_header(&param.name, value) {
+                for value in param.values() {
+                    credentials.add("query_params", value.trim());
+                }
+            }
         }
         credentials
     }
@@ -544,8 +590,8 @@ impl HttpPlan {
                     let query = || {
                         self.query
                             .iter()
-                            .find(|(_, value)| holds_chatgpt_token(reveal(value)))
-                            .map(|(name, _)| format!("query_params ({name})"))
+                            .find(|param| holds_chatgpt_token(reveal(&param.value)))
+                            .map(|param| format!("query_params ({})", param.name))
                     };
                     if let Some(source) = header.or_else(query) {
                         return Err(refusal(
@@ -575,8 +621,8 @@ impl HttpPlan {
         })?;
         if !self.query.is_empty() {
             let mut pairs = url.query_pairs_mut();
-            for (name, value) in &self.query {
-                pairs.append_pair(name, reveal(value));
+            for param in &self.query {
+                pairs.append_pair(&param.name, reveal(&param.value));
             }
         }
         Ok(url)

@@ -622,6 +622,59 @@ fn a_responses_plan_scrubs_and_redacts_its_query_and_headers() {
     assert_eq!(encoded.query(), Some("key=a+b%26c%3Dd"));
 }
 
+/// A gateway's 400 or 404 body can echo the request URL, where a query
+/// value is form-encoded: that form is a secret too.
+#[test]
+fn an_encoded_query_value_is_scrubbed_and_redacted_like_the_raw_one() {
+    let raw = "Zx9+Qw/Lm3=Pt7Rv8Sx QUIP";
+    let plan = responses_plan(
+        "https://gw.example/v1",
+        None,
+        &[],
+        &[("deployment-auth", raw), ("api-version", "2025-04-01")],
+        None,
+    );
+    let url = plan.url("/responses", None).unwrap();
+    let encoded = url
+        .query()
+        .unwrap()
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("deployment-auth="))
+        .unwrap()
+        .to_owned();
+    assert_eq!(encoded, "Zx9%2BQw%2FLm3%3DPt7Rv8Sx+QUIP");
+    let echoed = format!(
+        "No deployment at https://gw.example/v1/responses?{}",
+        url.query().unwrap()
+    );
+    for text in [
+        echoed.clone(),
+        format!("for value {encoded}"),
+        format!("for value {raw}"),
+    ] {
+        let scrubbed = plan.scrubber().scrub(&text);
+        assert!(!scrubbed.contains("Zx9"), "{scrubbed}");
+        assert!(!scrubbed.contains("Pt7Rv8Sx"), "{scrubbed}");
+    }
+    // Every query value is a secret in error text.
+    assert_eq!(
+        plan.scrubber().scrub(&echoed),
+        "No deployment at https://gw.example/v1/responses?deployment-auth=<redacted>\
+         &api-version=<redacted>"
+    );
+    let secrets = quip_secrets::KnownSecrets::with_credentials(
+        std::iter::empty::<(&str, &str)>(),
+        &plan.redaction_credentials(),
+    );
+    assert_eq!(
+        secrets.redact_values(&format!("raw {raw} encoded {encoded} version 2025-04-01")),
+        "raw <redacted:query_params> encoded <redacted:query_params> version 2025-04-01"
+    );
+    // A value the encoding leaves alone is held once.
+    assert_eq!(form_encoded("query-QUIP-UNIT-333333"), None);
+    assert_eq!(form_encoded("a b&c=d").as_deref(), Some("a+b%26c%3Dd"));
+}
+
 #[test]
 fn codex_subscription_headers_signal_only_from_another_host() {
     let mut headers = HeaderMap::new();
