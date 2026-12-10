@@ -737,13 +737,25 @@ fn valid_date(date: &str) -> bool {
 }
 
 /// Writes `contents` through a temporary file in the same directory, so a
-/// reader never sees half a report.
+/// reader never sees half a report. An existing file keeps its mode, and a
+/// new one gets the mode any new file would (0666 less the umask), not the
+/// temporary file's owner-only 0600.
 pub fn write_file(path: &Path, contents: &str) -> Result<(), Error> {
     let directory = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o666));
+    }
+    let mut file = builder.tempfile_in(directory)?;
+    #[cfg(unix)]
+    if let Ok(existing) = fs::metadata(path) {
+        file.as_file().set_permissions(existing.permissions())?;
+    }
     std::io::Write::write_all(&mut file, contents.as_bytes())?;
     file.as_file().sync_all()?;
     file.persist(path).map_err(|error| error.error)?;

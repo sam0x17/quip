@@ -703,6 +703,42 @@ fn a_full_catalog_report_publishes_with_room_to_spare() {
     assert!(problems.is_empty(), "{problems:?}");
 }
 
+#[cfg(unix)]
+#[test]
+fn written_files_keep_their_mode_or_get_the_usual_one() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+    let directory = tempfile::tempdir().unwrap();
+    let usual = directory.path().join("usual");
+    fs::File::create(&usual).unwrap();
+    let new = directory.path().join("new.md");
+    write_file(&new, "new\n").unwrap();
+    assert_eq!(mode(&new), mode(&usual));
+    assert_eq!(fs::read_to_string(&new).unwrap(), "new\n");
+
+    let existing = directory.path().join("README.md");
+    for kept in [0o644, 0o664, 0o640] {
+        fs::write(&existing, "old\n").unwrap();
+        fs::set_permissions(&existing, fs::Permissions::from_mode(kept)).unwrap();
+        write_file(&existing, "new\n").unwrap();
+        assert_eq!(mode(&existing), kept, "{kept:o}");
+    }
+
+    // A publication leaves the README and its own files readable as before.
+    let readme = readme(directory.path());
+    fs::set_permissions(&readme, fs::Permissions::from_mode(0o644)).unwrap();
+    let published = publish(
+        &sample(),
+        &redactor(),
+        &directory.path().join("reports"),
+        false,
+    )
+    .unwrap();
+    assert_eq!(mode(&readme), 0o644);
+    assert_eq!(mode(&published.sidecar), mode(&usual));
+    assert_eq!(mode(&published.markdown), mode(&usual));
+}
+
 #[test]
 fn an_empty_index_says_so() {
     let root = tempfile::tempdir().unwrap();
