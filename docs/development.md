@@ -1001,7 +1001,9 @@ chat.
 A `bash` call that Quip stops at its timeout or output limit is a failed
 result, not an unknown effect, once its whole process group is verified
 stopped and its output pipes are closed. The model reads the result, which
-says that changes made before the stop remain, and the turn continues. A user
+says that changes made before the stop remain and that a process that left the
+group may still be running, and the turn continues. A process outside the group
+that still holds the output pipes keeps the call `outcome_unknown`. A user
 abort, a capture failure, and a stop whose cleanup cannot be verified still
 leave the call `outcome_unknown`. A `!` shell command stopped the same way
 reports that it did not finish normally.

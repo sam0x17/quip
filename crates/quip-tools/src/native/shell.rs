@@ -493,10 +493,12 @@ pub(super) async fn execute_gated(
     output_complete &= !capture.is_limited() && stop != Stop::CaptureFailed;
     // Quip chose to stop a command at its timeout or output limit. Forced
     // cleanup succeeds only after two equal snapshots show the leader exited
-    // and no member runnable; with the pipes closed too, nothing of the command
-    // can still act, so the result is a known failure. A snapshot that failed
-    // while signaling only means unseen members were killed with the rest,
-    // which a deliberate stop intends.
+    // and no member runnable, and the group signal also reaches members no
+    // snapshot saw, so a failed inspection is not a reason for doubt here.
+    // The pipes must also have closed: a process outside the group that still
+    // holds them keeps the outcome unknown. A process that left the group and
+    // redirected its output is beyond what Quip can see; the note says so, as
+    // it does for a command that finished with such a process left behind.
     let verified_stop =
         matches!(stop, Stop::TimedOut | Stop::OutputLimit) && !cleanup_failed && drained;
     let uncertain = !verified_stop
@@ -532,9 +534,9 @@ pub(super) async fn execute_gated(
     let note = match stop {
         Stop::Finished => None,
         Stop::Cancelled => Some("Command cancelled; partial external effects may require reconciliation.".to_owned()),
-        Stop::TimedOut if verified_stop => Some(format!("Command timed out after {} seconds and was stopped with its process group. Changes it made before stopping remain; check them before re-running.", timeout.as_secs_f64())),
+        Stop::TimedOut if verified_stop => Some(format!("Command timed out after {} seconds and its process group was stopped. Changes made before the stop remain, and a process that left the group may still be running; check both before re-running.", timeout.as_secs_f64())),
         Stop::TimedOut => Some(format!("Command timed out after {} seconds; partial external effects may require reconciliation.", timeout.as_secs_f64())),
-        Stop::OutputLimit if verified_stop => Some("Command reached its output capture limit and was stopped with its process group; captured bytes are available. Changes it made before stopping remain; check them before re-running.".to_owned()),
+        Stop::OutputLimit if verified_stop => Some("Command reached its output capture limit and its process group was stopped; captured bytes are available. Changes made before the stop remain, and a process that left the group may still be running; check both before re-running.".to_owned()),
         Stop::OutputLimit => Some("Command stopped at its output capture limit; captured bytes are available, and external effects may require reconciliation.".to_owned()),
         Stop::BindFailed => Some("The spawned process identity could not be recorded; its group was stopped before releasing the command.".to_owned()),
         Stop::CaptureFailed => Some("Shell output capture failed; external effects require reconciliation.".to_owned()),

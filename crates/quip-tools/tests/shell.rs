@@ -184,7 +184,7 @@ async fn timeout_kills_descendants_even_after_leader_exit() {
     assert_eq!(result.structured_content["shell_exited_before_stop"], true);
     assert_eq!(result.structured_content["outcome_unknown"], false);
     assert!(text(&result).contains(
-        "Command timed out after 1 seconds and was stopped with its process group. Changes it made before stopping remain; check them before re-running."
+        "Command timed out after 1 seconds and its process group was stopped. Changes made before the stop remain, and a process that left the group may still be running; check both before re-running."
     ));
     release_after_cleanup(&fixture).await;
 }
@@ -210,9 +210,10 @@ async fn output_limit_with_verified_cleanup_is_known() {
     assert_eq!(result.structured_content["output_limit"], true);
     assert_eq!(result.structured_content["cleanup_failed"], false);
     assert_eq!(result.structured_content["outcome_unknown"], false);
-    assert!(text(&result).contains(
-        "Command reached its output capture limit and was stopped with its process group"
-    ));
+    assert!(
+        text(&result)
+            .contains("Command reached its output capture limit and its process group was stopped")
+    );
     let process = fixture.observer.processes.lock().unwrap()[0].clone();
     assert_reaped(process.pid);
     let child = fs::read_to_string(fixture.root.path().join("child.pid"))
@@ -227,6 +228,38 @@ async fn output_limit_with_verified_cleanup_is_known() {
     })
     .await
     .expect("the flooding descendant must be stopped");
+}
+
+/// A timed-out command is a known failure only once its pipes close. A
+/// process that left the group but still holds them may keep acting, so the
+/// outcome stays unknown.
+#[tokio::test]
+async fn timeout_with_an_escaped_pipe_holder_stays_unknown() {
+    let fixture = Fixture::new();
+    let result = fixture
+        .call(
+            "bash",
+            json!({"command":"perl -e 'open(my $f, \">\", \"escaped.pid\") or die; print $f $$; close($f); setpgrp(0, 0); sleep 3' & while [ ! -s escaped.pid ]; do sleep 0.01; done; sleep 30", "timeout":1.0}),
+        )
+        .await
+        .unwrap();
+    let escaped: i32 = fs::read_to_string(fixture.root.path().join("escaped.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // The escaped process is outside the stopped group; end it here.
+    let _ = std::process::Command::new("kill")
+        .args(["-KILL", &escaped.to_string()])
+        .status();
+    assert!(result.is_error);
+    assert_eq!(result.structured_content["timed_out"], true);
+    assert_eq!(result.structured_content["cleanup_failed"], false);
+    assert_eq!(result.structured_content["output_complete"], false);
+    assert_eq!(result.structured_content["outcome_unknown"], true);
+    assert!(text(&result).contains(
+        "Command timed out after 1 seconds; partial external effects may require reconciliation."
+    ));
 }
 
 async fn release_after_cleanup(fixture: &Fixture) {

@@ -193,7 +193,7 @@ async fn root_continues_after_a_bash_timeout() {
     assert!(
         body["messages"]
             .to_string()
-            .contains("Command timed out after 1 seconds and was stopped with its process group."),
+            .contains("Command timed out after 1 seconds and its process group was stopped."),
         "{body}"
     );
     reply(
