@@ -216,6 +216,11 @@ refuses a file with a table it does not know. Before rolling back to a build
 without native extensions, remove every `[extensions.NAME]` table, even a
 disabled one, or that build's daemon will not start. Builds from this one on
 name the unknown table in the error.
+A chat that uses a global `SYSTEM.md` keeps its text in a separate system
+prompt section. A build without `SYSTEM.md` support sends that section after
+the built-in instructions instead of in their place, so the chat gets both.
+To avoid that, remove `SYSTEM.md` and run a turn in each such chat before
+rolling back.
 
 `quip engine stop` stops the managed inference backend while the daemon stays
 running. The stop inhibits automatic loading across daemon restarts.
@@ -997,6 +1002,30 @@ Each directory contributes its first readable instruction file. Quip checks
 in that order.
 In a linked worktree nested inside the main checkout, the worktree copy
 supersedes the main checkout's file of the same name.
+
+Pi's system prompt files work as user overrides. A global `SYSTEM.md`
+replaces Quip's built-in instructions, and a global `APPEND_SYSTEM.md`
+follows the custom system prompt. Quip reads each from `~/.quip`, or from
+the Pi agent directory when `~/.quip` has none. Only the first file that
+exists is used, so an empty `~/.quip/SYSTEM.md` keeps the built-in
+instructions even when the Pi agent directory has a `SYSTEM.md`. A
+delegated agent's assignment follows `SYSTEM.md` as it follows the built-in
+instructions. In the directory where you launch the chat,
+`.quip/APPEND_SYSTEM.md`, or `.pi/APPEND_SYSTEM.md` when there is no Quip
+file, is read like an instruction file and comes before the other
+instruction files. A project `SYSTEM.md` is not used, because it would
+replace Quip's own instructions; the startup header reports it as a
+diagnostic. Each file may be up to 64 KiB. Quip skips a larger, unreadable,
+or non-UTF-8 file with a diagnostic and uses the next candidate.
+
+Instructions therefore take precedence in this order: Quip's built-in
+instructions or the global `SYSTEM.md`, the custom system prompt, the
+global `APPEND_SYSTEM.md`, the project `APPEND_SYSTEM.md`, the instruction
+files, and then the user's task. Pi uses a single `APPEND_SYSTEM.md`, the
+project's in a trusted folder, where Quip applies both. Pi replaces its
+prompt with a whitespace-only `SYSTEM.md`, which Quip ignores. Edits to
+these files take effect when the chat next executes. Ctrl+O lists the
+selected system prompt files first under `[Context]`, as Pi does.
 
 Save a template as `.quip/prompts/review.md` in the directory where you
 launch the chat. This example defines a `/review` command.

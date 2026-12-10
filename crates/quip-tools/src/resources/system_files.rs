@@ -1,0 +1,109 @@
+//! Pi's `SYSTEM.md` and `APPEND_SYSTEM.md` prompt files.
+//!
+//! The global files come from the Quip config directory, then the Pi agent
+//! directory; the first candidate that exists and loads is the only one used.
+//! A project may add an `APPEND_SYSTEM.md`, read like any other project
+//! instruction file. A project `SYSTEM.md` is never used: it would replace
+//! Quip's product policy, so discovery reports it instead.
+use super::read_text;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+/// Each file is limited like the custom system prompt in settings.
+pub const MAX_SYSTEM_FILE_BYTES: usize = 64 * 1024;
+
+const PROJECT_SYSTEM: &str =
+    "a project SYSTEM.md is not used; put project guidance in AGENTS.md or APPEND_SYSTEM.md";
+
+/// The text of one discovered prompt file, without a leading byte order mark.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadedText {
+    pub path: PathBuf,
+    pub text: String,
+}
+
+impl LoadedText {
+    /// The text this file contributes. An empty or whitespace-only file
+    /// contributes nothing, although it still shadows later candidates.
+    pub fn contribution(&self) -> Option<&str> {
+        (!self.text.trim().is_empty()).then_some(self.text.as_str())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SystemPromptFiles {
+    /// The global `SYSTEM.md`, which replaces Quip's base prompt.
+    pub system: Option<LoadedText>,
+    /// The global `APPEND_SYSTEM.md`, appended after the custom prompt.
+    pub append: Option<LoadedText>,
+    /// The project `APPEND_SYSTEM.md`, the first project instruction entry.
+    pub project_append: Option<LoadedText>,
+    /// `path: reason` for skipped candidates and unused project files.
+    pub diagnostics: Vec<String>,
+}
+
+impl SystemPromptFiles {
+    /// `pi_agent_dir` must already be resolved against `cwd`. Discovery reads
+    /// only these fixed paths and never walks a directory.
+    pub fn discover(cwd: &Path, config: &Path, pi_agent_dir: Option<&Path>) -> Self {
+        let globals: Vec<&Path> = std::iter::once(config).chain(pi_agent_dir).collect();
+        // With the home directory as cwd, `<cwd>/.quip` is the config
+        // directory. Its files are global and are not read twice.
+        let projects: Vec<PathBuf> = [cwd.join(".quip"), cwd.join(".pi")]
+            .into_iter()
+            .filter(|dir| !globals.iter().any(|global| same_directory(dir, global)))
+            .collect();
+        let mut files = Self::default();
+        files.system = files.first(globals.iter().map(|dir| dir.join("SYSTEM.md")));
+        files.append = files.first(globals.iter().map(|dir| dir.join("APPEND_SYSTEM.md")));
+        files.project_append = files.first(projects.iter().map(|dir| dir.join("APPEND_SYSTEM.md")));
+        for path in projects.iter().map(|dir| dir.join("SYSTEM.md")) {
+            if fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
+                files.warn(&path, PROJECT_SYSTEM);
+            }
+        }
+        files
+    }
+
+    /// The replacement for Quip's base prompt, if a global `SYSTEM.md` has text.
+    pub fn system_prompt(&self) -> Option<&str> {
+        self.system.as_ref().and_then(LoadedText::contribution)
+    }
+
+    /// The global addendum, if a global `APPEND_SYSTEM.md` has text.
+    pub fn append_prompt(&self) -> Option<&str> {
+        self.append.as_ref().and_then(LoadedText::contribution)
+    }
+
+    fn first(&mut self, candidates: impl IntoIterator<Item = PathBuf>) -> Option<LoadedText> {
+        for path in candidates {
+            match read_text(&path, MAX_SYSTEM_FILE_BYTES) {
+                Ok(Some(text)) => {
+                    let text = match text.strip_prefix('\u{feff}') {
+                        Some(rest) => rest.to_owned(),
+                        None => text,
+                    };
+                    return Some(LoadedText { path, text });
+                }
+                Ok(None) => {}
+                Err(reason) => self.warn(&path, reason),
+            }
+        }
+        None
+    }
+
+    fn warn(&mut self, path: &Path, message: &str) {
+        self.diagnostics
+            .push(format!("{}: {message}", path.display()));
+    }
+}
+
+fn same_directory(a: &Path, b: &Path) -> bool {
+    a == b
+        || matches!(
+            (fs::canonicalize(a), fs::canonicalize(b)),
+            (Ok(a), Ok(b)) if a == b
+        )
+}

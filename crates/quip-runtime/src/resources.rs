@@ -111,9 +111,14 @@ impl ResourceRoots {
         }
     }
 
-    pub fn instructions(&self, cwd: &Path, config: &Path) -> Result<String, String> {
+    /// The system prompt files and project instructions for one execution.
+    pub fn prompt_resources(&self, cwd: &Path, config: &Path) -> Result<ProjectResources, String> {
         ProjectResources::load_instructions(cwd, config, self.pi.as_deref())
-            .map(|resources| resources.instruction_prompt())
             .map_err(|e| e.to_string())
     }
 }
+
+// A `SYSTEM.md` or `APPEND_SYSTEM.md` may be as long as the custom prompt in settings.
+const _: () = assert!(
+    quip_tools::resources::MAX_SYSTEM_FILE_BYTES == crate::settings::MAX_SYSTEM_PROMPT_BYTES
+);

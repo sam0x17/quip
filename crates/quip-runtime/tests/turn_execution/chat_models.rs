@@ -4,7 +4,7 @@ use quip_runtime::{
     settings::{CredentialMode, ExecutionSettings, ExternalQwenSettings, Settings},
 };
 
-async fn state(client: &mut Client, session_id: SessionId) -> ChatModelState {
+pub(super) async fn state(client: &mut Client, session_id: SessionId) -> ChatModelState {
     let ServerResult::ChatModels(state) =
         ask(client, ClientAction::GetChatModels { session_id }).await
     else {
@@ -21,7 +21,7 @@ fn update(state: &ChatModelState, change: ChatModelChange) -> ClientAction {
     })
 }
 
-async fn change(
+pub(super) async fn change(
     client: &mut Client,
     before: &ChatModelState,
     change: ChatModelChange,
@@ -191,7 +191,7 @@ fn context_settings(endpoint: &str, context_tokens: u64) -> Settings {
     }
 }
 
-fn context_config(endpoint: &str, context_tokens: u64) -> quip_runtime::ExecutionConfig {
+pub(super) fn context_config(endpoint: &str, context_tokens: u64) -> quip_runtime::ExecutionConfig {
     context_settings(endpoint, context_tokens)
         .execution_config(std::env::current_exe().unwrap(), CredentialMode::Foreground)
         .unwrap()
@@ -202,7 +202,7 @@ async fn finish_turn(client: &mut Client, listener: &TcpListener, session: &Sess
     finish_turn_with(client, listener, session, "Ceiling fixture.").await
 }
 
-async fn finish_turn_with(
+pub(super) async fn finish_turn_with(
     client: &mut Client,
     listener: &TcpListener,
     session: &Session,
@@ -240,7 +240,7 @@ async fn finish_turn_with(
 
 /// Run `/compact` and return the summary request the endpoint received, or
 /// `None` when the daemon found nothing to compact.
-async fn compact(
+pub(super) async fn compact(
     client: &mut Client,
     listener: &TcpListener,
     session: &Session,

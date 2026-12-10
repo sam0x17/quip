@@ -1339,3 +1339,104 @@ fn positional_files_and_piped_data_survive_template_expansion() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn print_mode_sends_the_global_system_file_in_place_of_the_built_in_prompt() {
+    struct Daemon(Child);
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let root = tempfile::Builder::new()
+        .prefix("quip-print-system-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let (home, work) = (root.path().join("home"), root.path().join("work"));
+    for directory in [&home, &work, &root.path().join("config")] {
+        std::fs::create_dir(directory).unwrap();
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::write(root.path().join("config/SYSTEM.md"), "print-system-file").unwrap();
+    let model = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/v1/chat/completions", model.local_addr().unwrap());
+    let command = || {
+        let mut command = ProcessCommand::new(env!("CARGO_BIN_EXE_quip"));
+        command
+            .arg("--state-dir")
+            .arg(root.path().join("state"))
+            .arg("--config-dir")
+            .arg(root.path().join("config"))
+            .current_dir(&work)
+            .env("HOME", &home)
+            .env_remove("PI_CODING_AGENT_DIR")
+            .env_remove("CODEX_HOME")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .stdin(Stdio::null());
+        command
+    };
+    let mut daemon = Daemon(
+        command()
+            .args(["daemon", "run", "--endpoint", &endpoint])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let socket = root.path().join("state/daemon.sock");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while UnixStream::connect(&socket).is_err() {
+        assert!(
+            daemon.0.try_wait().unwrap().is_none(),
+            "daemon exited before binding"
+        );
+        assert!(Instant::now() < deadline, "daemon socket did not appear");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let server = std::thread::spawn(move || {
+        let (stream, _) = model.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).unwrap();
+        let events = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            serde_json::json!({"choices":[{"index":0,"delta":{"content":"print done"},"finish_reason":"stop"}]})
+        );
+        let mut stream = reader.into_inner();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}",
+            events.len()
+        )
+        .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+    });
+    let output = command().args(["-p", "hello"]).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "print done");
+    let request = server.join().unwrap();
+    assert_eq!(request["messages"][0]["role"], "system");
+    let system = request["messages"][0]["content"].as_str().unwrap();
+    assert_eq!(system, "print-system-file");
+}

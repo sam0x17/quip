@@ -841,9 +841,10 @@ impl Supervisor {
             }
             None => (&self.journal, &self.blobs, &self.previews, provider),
         };
+        let child_instruction = child.as_ref().map(agents::child_instruction);
         let mut base_system_prompt = self.config.base_system_prompt.clone();
-        if let Some(child) = &child {
-            base_system_prompt.push_str(&agents::child_instruction(child));
+        if let Some(instruction) = &child_instruction {
+            base_system_prompt.push_str(instruction);
         }
         let resource_roots = crate::resources::ResourceRoots::new(&tool_context.environment);
         let resource_cwd = tool_context.cwd.clone();
@@ -884,8 +885,8 @@ impl Supervisor {
             let result = async {
                 let discovery =
                     crate::preparation::readonly(preparation_admission, &token, move |cancelled| {
-                        let instructions =
-                            resource_roots.instructions(&resource_cwd, &resource_config)?;
+                        let resources =
+                            resource_roots.prompt_resources(&resource_cwd, &resource_config)?;
                         let catalog = skill_paths
                             .map(|paths| {
                                 skills::discover_with_cancellation(
@@ -894,19 +895,30 @@ impl Supervisor {
                             })
                             .transpose()
                             .map_err(|error| error.to_string())?;
-                        Ok((instructions, catalog))
+                        Ok((resources, catalog))
                     })
                     .await;
                 match discovery {
-                    Ok(Some((instructions, catalog))) => {
-                        // Keep both pieces in a single replaceable system section. This
+                    Ok(Some((resources, catalog))) => {
+                        // A global SYSTEM.md replaces the base text. A child keeps
+                        // its delegation instruction after it, as after the base.
+                        executor.system_override = resources.system_prompt().map(|text| {
+                            let mut text = text.to_owned();
+                            text.push_str(child_instruction.as_deref().unwrap_or_default());
+                            text
+                        });
+                        // Keep the custom prompt, the global addendum and the project
+                        // instructions in a single replaceable system section. This
                         // preserves precedence even if the global prompt was initially empty
                         // or the active branch was restored from a compaction checkpoint.
-                        if !instructions.is_empty() {
-                            if !executor.custom_system_prompt.is_empty() {
-                                executor.custom_system_prompt.push_str("\n\n");
+                        let instructions = resources.instruction_prompt();
+                        for part in [resources.append_prompt().unwrap_or_default(), &instructions] {
+                            if !part.is_empty() {
+                                if !executor.custom_system_prompt.is_empty() {
+                                    executor.custom_system_prompt.push_str("\n\n");
+                                }
+                                executor.custom_system_prompt.push_str(part);
                             }
-                            executor.custom_system_prompt.push_str(&instructions);
                         }
                         executor.skill_catalog = catalog.map(Arc::new);
                     }

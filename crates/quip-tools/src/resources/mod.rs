@@ -1,4 +1,5 @@
 //! Text instructions and prompt templates scoped to a session's working directory.
+mod system_files;
 mod template;
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
@@ -10,6 +11,7 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
+pub use system_files::{LoadedText, MAX_SYSTEM_FILE_BYTES, SystemPromptFiles};
 use template::MAX_TEMPLATE_BYTES;
 
 const INSTRUCTION_NAMES: &[&str] = &[
@@ -33,6 +35,7 @@ pub struct ResourceError(&'static str);
 #[derive(Clone, Default)]
 pub struct ProjectResources {
     instructions: String,
+    system_files: SystemPromptFiles,
     inventory: ResourceInventory,
     bodies: BTreeMap<String, String>,
 }
@@ -111,7 +114,32 @@ impl ProjectResources {
         }
         // Pi's agent dir may be relative to the captured cwd. Never consult the daemon's HOME.
         let pi = pi_agent_dir.map(|dir| cwd.join(dir));
+        let system_files = SystemPromptFiles::discover(cwd, config, pi.as_deref());
+        for message in &system_files.diagnostics {
+            resources.diagnostic(message.clone());
+        }
+        // Pi lists the system prompt files first, in the order the prompt uses them.
+        for loaded in [&system_files.system, &system_files.append]
+            .into_iter()
+            .flatten()
+        {
+            resources
+                .inventory
+                .instructions
+                .push(loaded.path.to_string_lossy().into_owned());
+        }
         let mut instructions = Vec::new();
+        // The project addendum is ordinary project text: it comes first among
+        // the instruction files and shares their combined budget.
+        if let Some(loaded) = &system_files.project_append {
+            match loaded.contribution() {
+                Some(text) => instructions.push((loaded.path.clone(), text.to_owned())),
+                None => resources
+                    .inventory
+                    .instructions
+                    .push(loaded.path.to_string_lossy().into_owned()),
+            }
+        }
         for directory in pi
             .as_deref()
             .into_iter()
@@ -162,12 +190,22 @@ impl ProjectResources {
             resources.instructions.push_str(&section);
             resources.inventory.instructions.push(origin.into_owned());
         }
-
+        resources.system_files = system_files;
         Ok(resources)
     }
 
     pub fn instruction_prompt(&self) -> String {
         self.instructions.clone()
+    }
+
+    /// The global `SYSTEM.md` text that replaces Quip's base prompt.
+    pub fn system_prompt(&self) -> Option<&str> {
+        self.system_files.system_prompt()
+    }
+
+    /// The global `APPEND_SYSTEM.md` text, which follows the custom prompt.
+    pub fn append_prompt(&self) -> Option<&str> {
+        self.system_files.append_prompt()
     }
 
     pub fn manifest(&self) -> ResourceInventory {
@@ -357,10 +395,12 @@ impl ProjectResources {
     }
 
     fn warn(&mut self, path: &Path, message: &str) {
+        self.diagnostic(format!("{}: {message}", path.display()));
+    }
+
+    fn diagnostic(&mut self, message: String) {
         if self.inventory.diagnostics.len() < MAX_DIAGNOSTICS {
-            self.inventory
-                .diagnostics
-                .push(format!("{}: {message}", path.display()));
+            self.inventory.diagnostics.push(message);
         }
     }
 }

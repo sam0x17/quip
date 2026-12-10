@@ -7,7 +7,7 @@ const QUESTION: &str = "Which fixture value should I report?";
 const ANSWER: &str = "Report the fixture value 42.";
 const RESULT: &str = "The confirmed fixture value is 42.";
 
-async fn list(client: &mut Client, parent_id: SessionId) -> Vec<AgentRecord> {
+pub(super) async fn list(client: &mut Client, parent_id: SessionId) -> Vec<AgentRecord> {
     let ServerResult::Agents(children) = ask(
         client,
         ClientAction::ListAgents {
@@ -47,7 +47,11 @@ async fn mailbox(client: &mut Client, session_id: SessionId) -> MailboxCursor {
     cursor
 }
 
-async fn child_at(client: &mut Client, child: AgentId, expected: AgentState) -> AgentRecord {
+pub(super) async fn child_at(
+    client: &mut Client,
+    child: AgentId,
+    expected: AgentState,
+) -> AgentRecord {
     let mut last = None;
     let result = timeout(Duration::from_secs(4), async {
         loop {
@@ -72,7 +76,7 @@ async fn child_at(client: &mut Client, child: AgentId, expected: AgentState) -> 
         .unwrap_or_else(|_| panic!("child {child} should reach {expected:?}, last state {last:?}"))
 }
 
-async fn active_run(client: &mut Client, session_id: SessionId) -> Run {
+pub(super) async fn active_run(client: &mut Client, session_id: SessionId) -> Run {
     let ServerResult::ActiveRun(Some(run)) =
         ask(client, ClientAction::GetActiveRun { session_id }).await
     else {
@@ -93,7 +97,7 @@ async fn control(client: &mut Client, request: &AgentControlRequest) -> AgentOut
     *outcome
 }
 
-async fn say(stream: &mut TcpStream, message: &str) {
+pub(super) async fn say(stream: &mut TcpStream, message: &str) {
     reply(
         stream,
         &(delta(json!({"content":message}), json!("stop")) + "data: [DONE]\n\n"),
@@ -181,7 +185,7 @@ async fn wait_for_answer(stream: &mut TcpStream, correlation: MailId) {
     .await;
 }
 
-async fn wait_for_child(stream: &mut TcpStream, child: AgentId, id: &str) {
+pub(super) async fn wait_for_child(stream: &mut TcpStream, child: AgentId, id: &str) {
     reply(
         stream,
         &tool(
