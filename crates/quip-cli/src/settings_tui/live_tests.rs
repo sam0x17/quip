@@ -2,15 +2,9 @@
 //! such as the agent permissions, before the changes that need a restart,
 //! and says what applied and what waits.
 
-use super::{
-    machine::{Machine, MachineFuture},
-    *,
-};
-use quip_runtime::{
-    ExternalQwenSettings, ManagedOmlxSettings, ServeOptions,
-    service::{ServiceResult, ServiceStatus},
-};
-use quip_types::{AgentPermissions, DaemonIdentity};
+use super::*;
+use quip_runtime::{ExternalQwenSettings, ManagedOmlxSettings, ServeOptions};
+use quip_types::AgentPermissions;
 use serde_json::{Value, json};
 use std::{os::unix::fs::PermissionsExt, path::Path};
 use tokio::{
@@ -164,13 +158,22 @@ async fn permissions_and_a_model_on_a_busy_managed_daemon_save_the_permissions_a
 
 /// A service that refuses to stop its daemon, as one with running work
 /// does. It checks the revision it is asked to replace as the service's
-/// own activation does before it stops anything.
+/// own activation does before it stops anything. Only the tests of the
+/// platforms with a managed engine use it.
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
 struct BusyService {
     store: SettingsStore,
     activations: Mutex<Vec<(SettingsStamp, Settings)>>,
 }
 
-impl Machine for BusyService {
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+impl super::machine::Machine for BusyService {
     fn ready<'a>(
         &'a self,
         _: &'a EditSession,
@@ -179,7 +182,7 @@ impl Machine for BusyService {
         _: &'a str,
         _: &'a LifecycleStatus,
         _: &'a SaveControl,
-    ) -> MachineFuture<'a, Result<Settings, Unapplied>> {
+    ) -> super::machine::MachineFuture<'a, Result<Settings, Unapplied>> {
         // The model files are taken as verified.
         Box::pin(async { Ok(desired) })
     }
@@ -189,8 +192,11 @@ impl Machine for BusyService {
         _: &'a EditSession,
         expected: &'a SettingsStamp,
         desired: Settings,
-        _: &'a DaemonIdentity,
-    ) -> MachineFuture<'a, Result<ServiceResult<ServiceStatus>, String>> {
+        _: &'a quip_types::DaemonIdentity,
+    ) -> super::machine::MachineFuture<
+        'a,
+        Result<quip_runtime::service::ServiceResult<quip_runtime::service::ServiceStatus>, String>,
+    > {
         Box::pin(async move {
             self.activations
                 .lock()
@@ -238,7 +244,7 @@ async fn a_busy_managed_service_keeps_the_permissions_and_retries_the_model_on_t
     });
     let (opened, mut edited) = session(&paths);
     let session = Arc::new(EditSession {
-        machine: Arc::clone(&service) as Arc<dyn Machine>,
+        machine: Arc::clone(&service) as Arc<dyn super::machine::Machine>,
         ..opened
     });
     edited.agents.permissions = NO_SHELL;
@@ -635,6 +641,11 @@ impl Daemon {
         live: true,
         service: false,
     };
+    /// Only the tests of the platforms with a managed engine use it.
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
     const SERVICE: DaemonKind = DaemonKind {
         live: true,
         service: true,
