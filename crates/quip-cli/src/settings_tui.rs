@@ -191,6 +191,7 @@ impl Session for EditSession {
                     return Ok(Applied {
                         message,
                         profile: None,
+                        retry: None,
                     });
                 }
             }
@@ -321,6 +322,7 @@ impl EditSession {
             return Ok(Applied {
                 message: "Settings saved. Restart the foreground daemon to apply them.".into(),
                 profile: None,
+                retry: None,
             });
         }
 
@@ -417,7 +419,11 @@ impl EditSession {
                 None,
             ),
         };
-        Applied { message, profile }
+        Applied {
+            message,
+            profile,
+            retry: None,
+        }
     }
 
     async fn activate(&self, snapshot: &SettingsSnapshot) -> Result<Activation, String> {
@@ -537,6 +543,7 @@ fn settings_applied(profile: Option<DisplayProfile>) -> Applied {
     Applied {
         message: "Shared settings applied.".into(),
         profile,
+        retry: None,
     }
 }
 

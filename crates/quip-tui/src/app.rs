@@ -548,6 +548,12 @@ impl App {
         let Some(outcome) = modal.take_outcome() else {
             return modal.progress_changed();
         };
+        // A partial save keeps the modal open and shows what it saved now.
+        let appearance = if outcome.close {
+            modal.changed_appearance()
+        } else {
+            outcome.appearance
+        };
         if let Some(profile) = outcome.profile {
             self.profile = Some(profile);
             if let Some(session) = &self.session {
@@ -555,11 +561,12 @@ impl App {
             }
         }
         if outcome.close {
-            let appearance = modal.changed_appearance();
             self.settings = None;
-            if let Some(appearance) = appearance {
-                self.apply_appearance(appearance);
-            }
+        }
+        if let Some(appearance) = appearance {
+            self.apply_appearance(appearance);
+        }
+        if outcome.close {
             self.notice(safe_text(&outcome.message));
         }
         true

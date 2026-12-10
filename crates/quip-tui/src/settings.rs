@@ -86,6 +86,12 @@ pub type SaveFuture = Pin<Box<dyn Future<Output = Result<Applied, String>> + Sen
 pub struct Applied {
     pub message: String,
     pub profile: Option<DisplayProfile>,
+    /// Set when the save wrote only part of the draft, such as agent
+    /// permissions that apply at once while a model change waits for a busy
+    /// daemon: the draft of what the settings now hold. The editor stays open
+    /// with the message and the draft, counts these values as saved, and
+    /// saving again retries the rest.
+    pub retry: Option<Draft>,
 }
 
 /// Progress of one settings save. Only preparation and model transfer can be cancelled.
