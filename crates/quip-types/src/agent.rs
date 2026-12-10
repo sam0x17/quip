@@ -78,6 +78,53 @@ impl AgentPermissions {
             parts.join(", ")
         }
     }
+
+    /// Files, the browser and sub-agents, without shell commands.
+    pub const NO_SHELL: Self = Self {
+        shell: false,
+        ..Self::FULL
+    };
+
+    /// The presets `/permissions` and `quip settings permissions` set, by
+    /// name. `read-only` is [`AgentPermissions::RESEARCH`].
+    pub const PRESETS: [(&'static str, Self); 3] = [
+        ("full", Self::FULL),
+        ("no-shell", Self::NO_SHELL),
+        ("read-only", Self::RESEARCH),
+    ];
+
+    /// The preset called `name`.
+    pub fn preset(name: &str) -> Option<Self> {
+        Self::PRESETS
+            .iter()
+            .find(|(preset, _)| *preset == name)
+            .map(|(_, permissions)| *permissions)
+    }
+
+    /// The name of the preset these permissions equal, if any.
+    pub fn preset_name(self) -> Option<&'static str> {
+        Self::PRESETS
+            .iter()
+            .find(|(_, permissions)| *permissions == self)
+            .map(|(name, _)| *name)
+    }
+
+    /// What the user should know after setting these permissions in place
+    /// of `previous` (`None` when those could not be read), as sentences:
+    /// that a narrowing stops no command already running, and that goals
+    /// cannot verify the files they change without shell commands. Empty
+    /// when there is nothing to add.
+    pub fn change_notes(self, previous: Option<Self>) -> String {
+        let narrowed = previous.map_or(self != Self::FULL, |previous| !self.allows(previous));
+        let mut notes = Vec::new();
+        if narrowed {
+            notes.push("Commands already running are not stopped.");
+        }
+        if self.files == AgentFileAccess::ReadWrite && !self.shell {
+            notes.push("Goals that change files need shell commands to verify them.");
+        }
+        notes.join(" ")
+    }
 }
 
 /// The permissions a spawn asks for. A field left out keeps the spawner's

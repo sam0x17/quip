@@ -183,3 +183,52 @@ fn a_summary_names_what_full_access_would_add() {
         "no file access, no shell commands, no browser tools, no sub-agents"
     );
 }
+
+/// `/permissions` and `quip settings permissions` name three presets, and a
+/// value that equals none of them has no name.
+#[test]
+fn presets_are_found_by_name_and_name_their_values() {
+    assert_eq!(AgentPermissions::NO_SHELL, NO_SHELL);
+    for (name, permissions) in [
+        ("full", AgentPermissions::FULL),
+        ("no-shell", NO_SHELL),
+        ("read-only", AgentPermissions::RESEARCH),
+    ] {
+        assert_eq!(AgentPermissions::preset(name), Some(permissions));
+        assert_eq!(permissions.preset_name(), Some(name));
+    }
+    assert_eq!(AgentPermissions::preset("Full"), None);
+    assert_eq!(AgentPermissions::preset("research"), None);
+    let custom = AgentPermissions {
+        browser: false,
+        ..AgentPermissions::RESEARCH
+    };
+    assert_eq!(custom.preset_name(), None);
+}
+
+/// A narrowing says that running commands go on, and permissions that let
+/// a goal change files but not run commands say what that means for goals.
+#[test]
+fn change_notes_name_a_narrowing_and_files_without_the_shell() {
+    let full = AgentPermissions::FULL;
+    let read_only = AgentPermissions::RESEARCH;
+    assert_eq!(full.change_notes(Some(read_only)), "");
+    assert_eq!(full.change_notes(None), "");
+    assert_eq!(
+        read_only.change_notes(Some(full)),
+        "Commands already running are not stopped."
+    );
+    assert_eq!(
+        NO_SHELL.change_notes(Some(full)),
+        "Commands already running are not stopped. Goals that change files need shell \
+         commands to verify them."
+    );
+    assert_eq!(
+        NO_SHELL.change_notes(Some(read_only)),
+        "Goals that change files need shell commands to verify them."
+    );
+    assert_eq!(
+        read_only.change_notes(None),
+        "Commands already running are not stopped."
+    );
+}

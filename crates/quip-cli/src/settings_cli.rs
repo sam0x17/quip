@@ -6,7 +6,7 @@ use quip_runtime::{
     lifecycle_status,
     settings::apply::{APPLY_CLASSES, activation, changes},
 };
-use quip_types::LifecycleStatus;
+use quip_types::{AgentPermissions, LifecycleStatus};
 use std::{
     io::{IsTerminal, Write},
     path::PathBuf,
@@ -33,6 +33,15 @@ pub enum SettingsAction {
     Set(SetSetting),
     /// Report whether the running daemon has applied the saved settings.
     Apply,
+    /// Print the agent permissions, or set them: full, no-shell or read-only.
+    Permissions(SetPermissions),
+}
+
+#[derive(Args)]
+pub struct SetPermissions {
+    /// The preset to set. Without one, print the permissions in force.
+    #[arg(value_parser = ["full", "no-shell", "read-only"])]
+    preset: Option<String>,
 }
 
 #[derive(Args)]
@@ -174,6 +183,12 @@ pub async fn run(paths: RuntimePaths, action: SettingsAction) -> Result<()> {
             receipt(&paths, &current.settings, &updated).await?;
         }
         SettingsAction::Apply => apply(&paths, &store).await?,
+        SettingsAction::Permissions(options) => {
+            println!(
+                "{}",
+                permissions(&paths, &store, options.preset.as_deref())?
+            );
+        }
         SettingsAction::Edit(options) => {
             if !options.stdin
                 && (!std::io::stdin().is_terminal() || !std::io::stdout().is_terminal())
@@ -318,6 +333,49 @@ async fn apply(paths: &RuntimePaths, store: &SettingsStore) -> Result<()> {
     Err(CliExit::new(ExitCode::Blocked, message).into())
 }
 
+/// `quip settings permissions`: the line that reports the agent permissions
+/// in force, or that sets the preset `preset`. It writes only
+/// `[agents.permissions]`, as `/permissions` does, so it works while other
+/// settings keep a whole save from working.
+fn permissions(
+    paths: &RuntimePaths,
+    store: &SettingsStore,
+    preset: Option<&str>,
+) -> Result<String> {
+    let name = |permissions: AgentPermissions| match permissions.preset_name() {
+        Some(name) => name.to_owned(),
+        None => format!("custom ({})", permissions.summary()),
+    };
+    let Some(preset) = preset else {
+        return match crate::settings_tui::saved_agent_permissions(paths) {
+            Some(permissions) => Ok(format!("Agent permissions: {}", name(permissions))),
+            None => Err(CliExit::new(
+                ExitCode::Blocked,
+                "the agent permissions cannot be shown while settings.toml cannot be read whole; quip doctor shows the problem, and quip settings permissions <preset> still sets them",
+            )
+            .into()),
+        };
+    };
+    let permissions = AgentPermissions::preset(preset).ok_or_else(|| {
+        format!("unknown permission preset {preset:?}; use full, no-shell or read-only")
+    })?;
+    let written = store
+        .set_agent_permissions(permissions)
+        .map_err(|error| CliExit::new(ExitCode::Blocked, error.to_string()))?;
+    let mut line = format!("Agent permissions: {preset}.");
+    if !written.changed {
+        line.push_str(" They were already set.");
+        return Ok(line);
+    }
+    line.push_str(" They apply at the next tool call.");
+    let notes = permissions.change_notes(written.previous);
+    if !notes.is_empty() {
+        line.push(' ');
+        line.push_str(&notes);
+    }
+    Ok(line)
+}
+
 fn write_json(value: serde_json::Value) -> Result<()> {
     let mut stdout = std::io::stdout().lock();
     serde_json::to_writer_pretty(&mut stdout, &value)?;
@@ -429,6 +487,67 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
+    }
+
+    /// `quip settings permissions` prints the permissions in force and sets
+    /// a preset through the writer of `[agents.permissions]`, also while a
+    /// key this build does not know keeps a whole save from working.
+    #[test]
+    fn permissions_print_and_set_presets_while_other_settings_cannot_be_saved() {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let line = |preset| permissions(&paths, &store, preset).unwrap();
+        let blocked = |preset| {
+            let error = permissions(&paths, &store, preset).unwrap_err();
+            let exit = error.downcast_ref::<CliExit>().unwrap();
+            assert_eq!(exit.code(), ExitCode::Blocked);
+            exit.to_string()
+        };
+        assert_eq!(line(None), "Agent permissions: full");
+        assert_eq!(
+            line(Some("full")),
+            "Agent permissions: full. They were already set."
+        );
+        let file = paths.config.join("settings.toml");
+        assert!(!file.exists(), "the defaults need no file");
+        assert_eq!(
+            line(Some("no-shell")),
+            "Agent permissions: no-shell. They apply at the next tool call. Commands already \
+             running are not stopped. Goals that change files need shell commands to verify them."
+        );
+        assert_eq!(line(None), "Agent permissions: no-shell");
+
+        let saved = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, format!("future_switch = true\n{saved}")).unwrap();
+        assert!(matches!(
+            store.load(),
+            Err(SettingsError::UnknownSetting(_))
+        ));
+        assert!(blocked(None).contains("quip settings permissions <preset> still sets them"));
+        assert_eq!(
+            line(Some("read-only")),
+            "Agent permissions: read-only. They apply at the next tool call. Commands already \
+             running are not stopped."
+        );
+        assert_eq!(
+            line(Some("full")),
+            "Agent permissions: full. They apply at the next tool call."
+        );
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.starts_with("future_switch = true\n"), "{text}");
+
+        std::fs::write(&file, saved.replace("browser = true", "browser = false")).unwrap();
+        assert_eq!(
+            line(None),
+            "Agent permissions: custom (no shell commands, no browser tools)"
+        );
+        std::fs::write(&file, "schema_version = 1\n[agents\n").unwrap();
+        assert_eq!(
+            blocked(Some("full")),
+            "settings.toml has a syntax error; fix it first (quip doctor shows where)."
+        );
     }
 
     #[tokio::test]

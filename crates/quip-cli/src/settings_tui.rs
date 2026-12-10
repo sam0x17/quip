@@ -40,19 +40,7 @@ impl Source for SettingsSource {
     }
 
     fn agent_permissions(&self, paths: &RuntimePaths) -> Option<quip_types::AgentPermissions> {
-        use quip_runtime::settings::AgentsRead;
-        let store = SettingsStore::open(&paths.config).ok()?;
-        // A file read only in part, or saved by a newer Quip, is bounded by
-        // tables the daemon read before, which a store opened here has not.
-        match store.load_agents() {
-            AgentsRead::Ready {
-                tables,
-                newer: None,
-                unread: None,
-            } => Some(tables.agents.permissions),
-            AgentsRead::Missing => Some(quip_types::AgentSettings::default().permissions),
-            AgentsRead::Ready { .. } | AgentsRead::Held(_) => None,
-        }
+        saved_agent_permissions(paths)
     }
 
     fn external_editor(&self, paths: &RuntimePaths) -> Result<Option<String>, String> {
@@ -99,6 +87,26 @@ impl Source for SettingsSource {
                 max_instances,
             )),
         })
+    }
+}
+
+/// The agent permissions the saved settings allow, as the daemon reads them
+/// before each check, or `None` while they cannot be read whole.
+pub(crate) fn saved_agent_permissions(
+    paths: &RuntimePaths,
+) -> Option<quip_types::AgentPermissions> {
+    use quip_runtime::settings::AgentsRead;
+    let store = SettingsStore::open(&paths.config).ok()?;
+    // A file read only in part, or saved by a newer Quip, is bounded by
+    // tables the daemon read before, which a store opened here has not.
+    match store.load_agents() {
+        AgentsRead::Ready {
+            tables,
+            newer: None,
+            unread: None,
+        } => Some(tables.agents.permissions),
+        AgentsRead::Missing => Some(quip_types::AgentSettings::default().permissions),
+        AgentsRead::Ready { .. } | AgentsRead::Held(_) => None,
     }
 }
 
