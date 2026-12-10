@@ -269,18 +269,12 @@ impl Listing<'_> {
                             path: &extension.path,
                             scope: extension.scope,
                             package: None,
-                            label: self.display(&extension.path),
+                            label: self.extension_display(&extension.path),
                         })
                         .collect(),
                 )
             } else {
-                vec![compact(
-                    inventory
-                        .extensions
-                        .iter()
-                        .map(|extension| extension.name.clone()),
-                    true,
-                )]
+                vec![compact(self.extension_labels().into_iter(), true)]
             };
             out.section("[Extensions]", role("mdHeading"), body);
         }
@@ -344,6 +338,72 @@ impl Listing<'_> {
             Ok(rest) => format!("~/{}", rest.display()),
             Err(_) => path.to_owned(),
         }
+    }
+
+    /// Pi's `formatExtensionDisplayPath`: the path as [`Self::display`]
+    /// shows it, without a final `/index.ts` or `/index.js`.
+    fn extension_display(&self, path: &str) -> String {
+        let display = self.display(path);
+        let display = display.strip_suffix("/index.ts").unwrap_or(&display);
+        display
+            .strip_suffix("/index.js")
+            .unwrap_or(display)
+            .to_owned()
+    }
+
+    /// Pi's `getCompactExtensionLabels` for extensions outside packages,
+    /// which are all of Quip's: the shortest end of each path, as
+    /// [`Self::display`] shows it, that no other extension's path ends
+    /// with. Path parts are split at `/` and `\`, `~` and empty parts are
+    /// skipped, and a final `index.ts` or `index.js` is dropped. Two
+    /// extensions that run the same executable both show its whole path.
+    fn extension_labels(&self) -> Vec<String> {
+        let displays: Vec<String> = self
+            .inventory
+            .extensions
+            .iter()
+            .map(|extension| self.display(&extension.path).replace('\\', "/"))
+            .collect();
+        let segments: Vec<Vec<&str>> = displays
+            .iter()
+            .map(|display| {
+                let mut segments: Vec<&str> = display
+                    .split('/')
+                    .filter(|segment| !segment.is_empty() && *segment != "~")
+                    .collect();
+                if segments.len() > 1 && matches!(segments.last(), Some(&("index.ts" | "index.js")))
+                {
+                    segments.pop();
+                }
+                segments
+            })
+            .collect();
+        let tail = |segments: &[&str], count: usize| {
+            segments[segments.len().saturating_sub(count)..].join("/")
+        };
+        segments
+            .iter()
+            .enumerate()
+            .map(|(index, own)| {
+                if own.is_empty() {
+                    // Pi's `getCompactPathLabel`: nothing is left of `~`
+                    // or `/`, so the path shows whole.
+                    return displays[index].clone();
+                }
+                (1..=own.len())
+                    .find_map(|count| {
+                        let candidate = tail(own, count);
+                        segments
+                            .iter()
+                            .enumerate()
+                            .all(|(other, theirs)| {
+                                other == index || tail(theirs, count) != candidate
+                            })
+                            .then_some(candidate)
+                    })
+                    .unwrap_or_else(|| own.join("/"))
+            })
+            .collect()
     }
 
     /// Pi's `formatContextPath`: relative to the working directory when the

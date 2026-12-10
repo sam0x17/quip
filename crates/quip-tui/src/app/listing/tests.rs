@@ -505,6 +505,36 @@ fn a_template_lists_in_the_group_the_daemon_sends() {
 }
 
 #[test]
+fn extensions_are_labelled_by_the_shortest_end_of_their_path_as_in_pi() {
+    let extension = |name: &str, path: &str, scope| ExtensionInfo {
+        name: name.into(),
+        path: path.into(),
+        scope,
+    };
+    use ResourceScope::{Project, User};
+    let inventory = ResourceInventory {
+        extensions: vec![
+            extension("notes", "/home/u/bin/notes", User),
+            extension("notes-two", "/opt/tools/bin/notes", User),
+            extension("node", "/srv/ext/index.js", User),
+            extension("py-a", "/usr/bin/python3", User),
+            extension("py-b", "/usr/bin/python3", User),
+            extension(
+                "lint",
+                "/home/u/proj/.quip/extensions/lint/index.ts",
+                Project,
+            ),
+            extension("slash", "/home/u/a\\b", User),
+            extension("home", "/home/u", User),
+        ],
+        ..Default::default()
+    };
+    let rows = |expanded| listing(&inventory, &[], &NO_CLIENT).rows(100, expanded);
+    assert_rows(&rows(false), EXTENSIONS_COLLAPSED);
+    assert_rows(&rows(true), EXTENSIONS_EXPANDED);
+}
+
+#[test]
 fn working_directory_templates_are_project_templates() {
     let inventory = ResourceInventory::default();
     let listing = listing(&inventory, &[], &NO_CLIENT);
@@ -1059,5 +1089,31 @@ const WRAPPED_30: Expected = &[
     ],
     &[("default", "eeeeeeeeeeeeeeeeeeeeeeeeeeeeee")],
     &[("default", "eeeeeeeee (skipped)")],
+    &[],
+];
+
+/// Pi's rows for the extensions of
+/// `extensions_are_labelled_by_the_shortest_end_of_their_path_as_in_pi`.
+const EXTENSIONS_COLLAPSED: Expected = &[
+    &[("mdHeading", "[Extensions]")],
+    &[(
+        "dim",
+        "  ~, b, bin/notes, ext, lint, tools/bin/notes, usr/bin/python3, usr/bin/python3",
+    )],
+    &[],
+];
+
+const EXTENSIONS_EXPANDED: Expected = &[
+    &[("mdHeading", "[Extensions]")],
+    &[("default", "  "), ("accent", "project")],
+    &[("dim", "    ~/proj/.quip/extensions/lint")],
+    &[("default", "  "), ("accent", "user")],
+    &[("dim", "    ~")],
+    &[("dim", "    ~/a\\b")],
+    &[("dim", "    ~/bin/notes")],
+    &[("dim", "    /opt/tools/bin/notes")],
+    &[("dim", "    /srv/ext")],
+    &[("dim", "    /usr/bin/python3")],
+    &[("dim", "    /usr/bin/python3")],
     &[],
 ];
