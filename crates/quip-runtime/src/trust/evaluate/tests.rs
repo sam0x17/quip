@@ -810,6 +810,10 @@ fn a_parent_baseline_never_replaces_another_chats_grant() {
         }
     );
     let record = &fixture.store.snapshot().file.records[&fixture.root_text()];
+    assert_eq!(
+        record.decided_by,
+        DecidedBy::Baseline(fixture.top.to_str().unwrap().into())
+    );
     assert!(record.revision > first_grant.revision);
     let evaluation = fixture.evaluate(Some(&first_grant), DefaultProjectTrust::Ask);
     assert_eq!(
@@ -822,6 +826,44 @@ fn a_parent_baseline_never_replaces_another_chats_grant() {
         APPROVED,
         "the second chat starts them"
     );
+}
+
+#[test]
+fn trust_parent_folder_from_another_chat_replaces_a_grant_and_resolves_its_prompt() {
+    let fixture = Fixture::with_project();
+    let first = SessionId::new();
+    fixture.choose(first, ProjectTrustChoice::TrustSession);
+    let grant = fixture.store.snapshot().grant(first).cloned().unwrap();
+    executable(&fixture.root.join("server.sh"), "#!/bin/sh\nexit 3\n");
+    let waiting = fixture.evaluate(Some(&grant), DefaultProjectTrust::Ask);
+    assert_eq!(
+        state(&waiting, NOTES),
+        changed(&[ChangedPart::Executable], false)
+    );
+    assert_eq!(waiting.prompt, Some(TrustPromptReason::Changed));
+
+    // Another chat in the folder chooses Trust parent folder, as `quip trust
+    // allow --parent` would: the newer choice for the folder governs.
+    fixture.choose(SessionId::new(), ProjectTrustChoice::TrustParent);
+    let snapshot = fixture.store.snapshot();
+    assert_eq!(snapshot.grant(first), Some(&grant), "the grant is kept");
+    let decided = fixture.evaluate(Some(&grant), DefaultProjectTrust::Ask);
+    assert_eq!(state(&decided, NOTES), APPROVED);
+    assert_eq!(decided.prompt, None);
+    assert_eq!(decided.session_grant, Some(true));
+    assert_eq!(
+        decided.folder.source,
+        DecisionSource::Inherited {
+            path: fixture.top.to_str().unwrap().into()
+        }
+    );
+
+    // A newer grant governs again.
+    fixture.choose(first, ProjectTrustChoice::UntrustSession);
+    let grant = fixture.store.snapshot().grant(first).cloned().unwrap();
+    let evaluation = fixture.evaluate(Some(&grant), DefaultProjectTrust::Ask);
+    assert_eq!(state(&evaluation, NOTES), DISABLED);
+    assert_eq!(evaluation.folder.source, DecisionSource::Grant);
 }
 
 #[test]

@@ -87,15 +87,20 @@ pub struct Record {
 impl Record {
     /// Whether a user saved it, rather than it following a parent folder.
     pub fn is_explicit(&self) -> bool {
-        !matches!(self.decided_by, DecidedBy::Parent(_))
+        self.parent().is_none()
     }
 
     /// The trusted parent folder a derived record follows.
     pub fn parent(&self) -> Option<&str> {
         match &self.decided_by {
-            DecidedBy::Parent(parent) => Some(parent),
-            _ => None,
+            DecidedBy::Parent(parent) | DecidedBy::Baseline(parent) => Some(parent),
+            DecidedBy::Tui | DecidedBy::Cli => None,
         }
+    }
+
+    /// Whether it is a baseline, which no user chose for its folder.
+    pub fn is_baseline(&self) -> bool {
+        matches!(self.decided_by, DecidedBy::Baseline(_))
     }
 }
 
@@ -107,10 +112,16 @@ pub enum DecidedBy {
     Tui,
     /// `quip trust`.
     Cli,
-    /// A baseline under the trusted folder it names: it applies only while
-    /// that folder's own record is trusted and applies, and no folder
-    /// between them is explicitly untrusted.
+    /// Trust parent folder, chosen for this folder in the terminal or with
+    /// `quip trust allow --parent`, which saved the folder it names as
+    /// trusted in the same write. It applies only while that folder's own
+    /// record is trusted and applies, and no folder between them is
+    /// explicitly untrusted.
     Parent(String),
+    /// A baseline, recorded when a new chat opened under the trusted folder
+    /// it names. It applies as `Parent` does, but no user chose it for this
+    /// folder, so it never replaces a chat's grant.
+    Baseline(String),
 }
 
 /// A user who saves a choice.

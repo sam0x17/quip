@@ -141,13 +141,14 @@ impl<'a> Saved<'a> {
         }
     }
 
-    /// A newer explicit record replaces the chat's grant: a choice saved
-    /// for the folder after the grant was made wins. A derived record never
-    /// does, so a baseline written when another chat opened in the folder
-    /// cannot override this chat's `--no-approve`.
+    /// Whether the record replaces the chat's grant: a choice saved after
+    /// the grant was made wins, whichever chat or `quip trust` saved it,
+    /// Trust parent folder included. A baseline never does, so one written
+    /// when another chat opened in the folder cannot override this chat's
+    /// `--no-approve`.
     fn supersedes(self, grant: &Grant) -> bool {
         let record = self.record();
-        record.is_explicit() && record.revision > grant.revision
+        !record.is_baseline() && record.revision > grant.revision
     }
 }
 
@@ -692,21 +693,21 @@ pub struct BaselineChat<'a> {
 /// What a baseline did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BaselineOutcome {
-    /// The folder's record now follows the trusted parent folder `parent`,
-    /// with the folder's current resources.
+    /// The folder's record is now a baseline that follows the trusted parent
+    /// folder `parent`, with the folder's current resources.
     Written { parent: String },
     /// Nothing applied, so nothing was written.
     Skipped,
 }
 
-/// Records the resources of a new chat's folder as approved when an
-/// explicitly trusted parent folder governs it, so that resources an agent
-/// writes later stay pending. It writes only for a root chat with no runs,
-/// no grant for the folder and no applicable record of the folder's own,
-/// whose nearest explicit record above is trusted, and whose manifest is
-/// neither empty nor truncated. The conditions are checked again under the
-/// store lock, `has_runs` included. It never runs for a fork, clone,
-/// transfer, import, attach, reload or model request.
+/// Records the resources of a new chat's folder as approved, in a baseline
+/// record, when an explicitly trusted parent folder governs it, so that
+/// resources an agent writes later stay pending. It writes only for a root
+/// chat with no runs, no grant for the folder and no applicable record of
+/// the folder's own, whose nearest explicit record above is trusted, and
+/// whose manifest is neither empty nor truncated. The conditions are checked
+/// again under the store lock, `has_runs` included. It never runs for a
+/// fork, clone, transfer, import, attach, reload or model request.
 pub fn baseline_new_chat(
     store: &TrustStore,
     chat: &BaselineChat<'_>,
@@ -745,7 +746,7 @@ pub fn baseline_new_chat(
         change.set_record(
             &root,
             true,
-            DecidedBy::Parent(parent.clone()),
+            DecidedBy::Baseline(parent.clone()),
             Some(ApprovedManifest::of(chat.scan)),
         );
         Ok(BaselineOutcome::Written { parent })

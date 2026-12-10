@@ -108,6 +108,12 @@ fn decisions_round_trip_through_a_private_file() {
                 DecidedBy::Parent("/work".into()),
                 Some(manifest(2, 16)),
             );
+            change.set_record(
+                "/work/baz/qux",
+                true,
+                DecidedBy::Baseline("/work".into()),
+                Some(manifest(1, 16)),
+            );
             change.set_grant(session, "/work/bar", false, None);
             Ok(change.revision())
         })
@@ -145,6 +151,14 @@ fn decisions_round_trip_through_a_private_file() {
         json["records"]["/work/foo"]["decided_by"],
         serde_json::json!({ "parent": "/work" })
     );
+    assert_eq!(
+        json["records"]["/work/baz/qux"]["decided_by"],
+        serde_json::json!({ "baseline": "/work" })
+    );
+    let baseline = &file.records["/work/baz/qux"];
+    assert!(baseline.is_baseline() && !baseline.is_explicit());
+    assert_eq!(baseline.parent(), Some("/work"));
+    assert!(!file.records["/work/foo"].is_baseline());
     let entry = &json["records"]["/work/foo"]["approved"]["entries"]["mcp/server-00"];
     assert_eq!(entry["kind"], "mcp_stdio");
     assert_eq!(entry["entry_digest"], fake_digest(0));
