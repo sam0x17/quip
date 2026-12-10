@@ -53,7 +53,8 @@ impl App {
         let mut surface = self.surface(area.width, area.height);
         let from = surface.dock.len().saturating_sub(usize::from(area.height));
         let dock_height = (surface.dock.len() - from) as u16;
-        let standalone_picker = self.screen == Screen::Picker && self.session.is_none();
+        let standalone_picker =
+            (self.screen == Screen::Picker && self.session.is_none()) || self.startup_surface();
         let document_height = if standalone_picker {
             0
         } else {
@@ -155,6 +156,14 @@ impl App {
     }
 
     fn surface(&mut self, width: u16, height: u16) -> Surface {
+        if self.startup_surface() {
+            return Surface {
+                document: Vec::new(),
+                prompts: Vec::new(),
+                dock: self.startup_rows(width),
+                cursor: None,
+            };
+        }
         let (document, prompts) = self.document(width);
         if self.screen == Screen::Picker {
             let (dock, cursor) = self.picker(width, height);
@@ -220,9 +229,14 @@ impl App {
                 cursor: Some((view.cursor.0 + 2, 5)),
             };
         }
-        if let Some(prompt) = &self.import_prompt {
+        let prompt = match (&self.directory_prompt, &self.import_prompt) {
+            (Some(prompt), _) => Some(prompt.rows(width)),
+            (None, Some(prompt)) => Some(prompt.rows(width)),
+            (None, None) => None,
+        };
+        if let Some(rows) = prompt {
             let mut dock = vec![Line::raw("")];
-            dock.extend(prompt.rows(width));
+            dock.extend(rows);
             dock.extend(self.footer(width));
             return Surface {
                 document,
@@ -401,6 +415,7 @@ impl App {
             && self.tree.is_none()
             && self.rename_dialog.is_none()
             && self.import_prompt.is_none()
+            && self.directory_prompt.is_none()
             && width >= 7
             && first_visible < if wide_logo(width, self.tools) { 5 } else { 3 }
     }
@@ -415,7 +430,7 @@ impl App {
         {
             paint_inline_cursor(line, usize::from(column));
         }
-        if self.screen == Screen::Picker && self.session.is_none() {
+        if (self.screen == Screen::Picker && self.session.is_none()) || self.startup_surface() {
             return surface.dock;
         }
         surface.document.extend(surface.dock);
@@ -990,7 +1005,7 @@ fn render_rows(frame: &mut Frame, area: Rect, offset: u16, lines: Vec<Line<'stat
     }
 }
 
-fn visible_status(status: &str) -> bool {
+pub(super) fn visible_status(status: &str) -> bool {
     !matches!(
         status,
         "" | "Connecting to daemon..."

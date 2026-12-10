@@ -3,6 +3,7 @@ mod compaction;
 pub(crate) mod completion;
 mod delete;
 mod dialog;
+mod directory;
 mod extensions;
 mod input;
 mod models;
@@ -194,6 +195,7 @@ pub(crate) async fn run(
                         app.fullscreen = layout == TerminalMode::Fullscreen;
                     }
                     app.update(update);
+                    if app.failure.is_some() { break; }
                     app.apply_requested_chat_model(&actions);
                     dirty = true;
                 },
@@ -283,11 +285,18 @@ pub(crate) async fn run(
     }
     app.logo_frame = 0;
     let size = terminal.terminal.size()?;
+    // Pi clears its startup question from the screen before it exits.
+    if layout == TerminalMode::Regular && app.startup_surface() {
+        terminal.draw_inline(size.width, size.height, Vec::new())?;
+    }
     terminal.finish(
         size.width,
         size.height,
         app.exit_document(size.width, size.height),
-    )
+    )?;
+    app.failure
+        .take()
+        .map_or(Ok(()), |failure| Err(TuiError::Failure(failure)))
 }
 
 /// Hold the front face between turns. The event loop sleeps until the next
@@ -375,6 +384,13 @@ struct App {
     /// The chat pinned when `/delete` opened its confirmation.
     delete_dialog: Option<Session>,
     import_prompt: Option<transfer::Prompt>,
+    /// The question for a chat whose directory is missing.
+    directory_prompt: Option<directory::Prompt>,
+    /// The question was asked at launch, so until a chat is shown the
+    /// surface holds only it.
+    directory_startup: bool,
+    /// Pi's error for a launch that cannot continue. The client exits 1.
+    failure: Option<String>,
     editor: Editor,
     transcript: Transcript,
     session: Option<Session>,
@@ -449,6 +465,9 @@ impl Default for App {
             rename_dialog: None,
             delete_dialog: None,
             import_prompt: None,
+            directory_prompt: None,
+            directory_startup: false,
+            failure: None,
             editor: Editor::new(),
             transcript: Transcript::new(),
             session: None,
@@ -658,6 +677,10 @@ impl App {
                 if self.restoring_inputs {
                     return (false, had_hint);
                 }
+                if self.directory_prompt.is_some() {
+                    // Pi's selector ignores pasted text.
+                    return (false, had_hint);
+                }
                 if let Some(search) = &mut self.search {
                     search.paste(&text);
                 } else if let Some(editor) = &mut self.rename_dialog {
@@ -845,6 +868,7 @@ impl App {
                 self.pending = false;
                 self.status = "Attached. /quit detaches; Esc pauses active work.".into();
                 self.switching = false;
+                self.directory_startup = false;
             }
             Update::History {
                 branch,
@@ -1221,6 +1245,11 @@ impl App {
             Update::ImportDirectoryMissing { recorded, fallback } => {
                 self.ask_import_directory(recorded, fallback);
             }
+            Update::DirectoryMissing(question) => self.ask_directory(question),
+            Update::DirectoryFailed { message, startup } => {
+                self.directory_failed(message, startup);
+            }
+            Update::StatusNotice(message) => self.directory_notice(message),
         }
     }
 
@@ -1312,6 +1341,7 @@ impl App {
             // its modal, which closes itself when the save finishes.
             self.search = None;
             self.import_prompt = None;
+            self.directory_prompt = None;
             if !self.settings_pending() {
                 self.settings = None;
             }
@@ -1452,6 +1482,7 @@ impl App {
                 | Action::Picker
                 | Action::Import { .. }
                 | Action::CommitImport
+                | Action::AnswerDirectory { .. }
         );
         if switching && self.screen == Screen::Chat && !self.save_draft() {
             return false;
@@ -3406,7 +3437,7 @@ mod tests {
         );
     }
 
-    fn drawn_screen(app: &mut App, width: u16, height: u16) -> String {
+    pub(super) fn drawn_screen(app: &mut App, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|frame| app.draw(frame)).unwrap();
         let buffer = terminal.backend().buffer();

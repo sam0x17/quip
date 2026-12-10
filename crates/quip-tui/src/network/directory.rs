@@ -1,0 +1,407 @@
+//! Pi's question for a chat whose stored working directory is gone:
+//! "Continue in" another directory, "Fork into" it, or Cancel. The worker
+//! asks before it shows such a chat, and the user's choice comes back as
+//! [`Action::AnswerDirectory`]. Cancel never reaches the worker.
+
+use super::*;
+use std::path::Path;
+
+/// Pi's error when its own working directory was removed.
+const PROCESS_CWD_GONE: &str = "Error: The current working directory no longer exists. Change to an existing directory and try again.";
+
+/// The choices that reach the worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DirectoryChoice {
+    /// Run the chat in the offered directory through its directory override,
+    /// keeping its stored directory, so the next attach asks again.
+    Continue,
+    /// Copy the chat's active path into a new chat in the offered directory,
+    /// bound to this client's environment.
+    Fork,
+}
+
+/// A chat whose directory is missing, waiting for the user's choice.
+pub(crate) struct DirectoryQuestion {
+    /// Pi's title: `Session cwd does not exist: <path>`.
+    pub(crate) title: String,
+    /// The existing directory offered instead, canonical.
+    pub(crate) fallback: String,
+    /// No chat is shown yet. Cancel exits, and a refused choice ends the
+    /// client with Pi's error.
+    pub(crate) startup: bool,
+    session_id: SessionId,
+}
+
+impl DirectoryQuestion {
+    /// Pi's three options, in its order and words.
+    pub(crate) fn options(&self) -> Vec<String> {
+        vec![
+            format!("Continue in {} (asks again next time)", self.fallback),
+            format!(
+                "Fork into {} (new session ID, original kept)",
+                self.fallback
+            ),
+            "Cancel".into(),
+        ]
+    }
+}
+
+#[cfg(test)]
+impl DirectoryQuestion {
+    pub(crate) fn for_tests(
+        session_id: SessionId,
+        cwd: &str,
+        fallback: &str,
+        startup: bool,
+    ) -> Self {
+        Self {
+            title: format!("Session cwd does not exist: {cwd}"),
+            fallback: fallback.into(),
+            startup,
+            session_id,
+        }
+    }
+}
+
+/// The worker's memory of a question between its answer and the attach.
+#[derive(Default)]
+pub(super) struct State {
+    /// The chat the user chose to continue in its override. Its next attach
+    /// shows it without asking; the one after asks again, as in Pi.
+    checked: Option<SessionId>,
+    /// The status Pi shows once the chosen chat is shown.
+    notice: Option<(SessionId, String)>,
+}
+
+/// A choice being committed.
+pub(super) struct Step {
+    question: DirectoryQuestion,
+    kind: StepKind,
+    /// The chat as read when the choice was made, or again after a revision
+    /// conflict.
+    source: Session,
+    retried: bool,
+}
+
+enum StepKind {
+    Continue,
+    Fork {
+        snapshot: EnvironmentId,
+    },
+    /// The chat had nothing to copy: a new empty chat with its name, as Pi
+    /// forks an empty session file into an empty session.
+    Empty {
+        snapshot: EnvironmentId,
+    },
+}
+
+impl StepKind {
+    fn snapshot(&self) -> Option<EnvironmentId> {
+        match self {
+            Self::Continue => None,
+            Self::Fork { snapshot } | Self::Empty { snapshot } => Some(*snapshot),
+        }
+    }
+}
+
+/// The canonical path of an existing directory, as the daemon requires for
+/// an override or a fork.
+fn existing_directory(path: &Path) -> Option<String> {
+    let path = std::fs::canonicalize(path)
+        .ok()
+        .filter(|path| path.is_dir())?;
+    path.into_os_string().into_string().ok()
+}
+
+/// Pi offers its runtime directory: the shown chat's, or this process's
+/// (`process`) when no chat is shown or the chat's directory is gone too.
+pub(super) fn fallback_directory(
+    attached: Option<&Session>,
+    process: Option<std::path::PathBuf>,
+) -> Option<String> {
+    attached
+        .and_then(|session| existing_directory(Path::new(session.effective_cwd())))
+        .or_else(|| process.and_then(|cwd| existing_directory(&cwd)))
+}
+
+/// Whether the daemon refused a command only because the chat changed
+/// since it was read.
+fn stale_revision(error: &ProtocolError) -> bool {
+    error.code == ErrorCode::Conflict && refusal(error).starts_with("expected revision ")
+}
+
+impl Worker {
+    /// Whether a persistent chat can be shown. When its stored directory is
+    /// gone (Pi's `existsSync` test, so a regular file counts as existing)
+    /// the user is asked instead, and the attach stops here. A chat the user
+    /// just chose to continue is shown without asking.
+    pub(super) async fn directory_ready(&mut self, session: &Session) -> bool {
+        if self.directory.checked == Some(session.id) || Path::new(&session.cwd).exists() {
+            return true;
+        }
+        let startup = self.attached.is_none();
+        let update = match fallback_directory(self.attached.as_ref(), std::env::current_dir().ok())
+        {
+            Some(fallback) => Update::DirectoryMissing(Box::new(DirectoryQuestion {
+                title: format!("Session cwd does not exist: {}", session.cwd),
+                fallback,
+                startup,
+                session_id: session.id,
+            })),
+            None => Update::DirectoryFailed {
+                message: PROCESS_CWD_GONE.into(),
+                startup,
+            },
+        };
+        self.emit(update).await;
+        false
+    }
+
+    /// Binding another chat on an ephemeral chat's connection releases that
+    /// chat, which must survive a Cancel. So the next chat is read over
+    /// another connection and checked before it is bound. A chat that cannot
+    /// be read this way is left to the bind, which reports it.
+    pub(super) async fn directory_ready_before_bind(&mut self, id: SessionId) -> bool {
+        match self
+            .durable(ClientAction::GetSession { session_id: id })
+            .await
+        {
+            Ok(ServerResult::Session(session)) if session.id == id && !session.archived => {
+                self.directory_ready(&session).await
+            }
+            _ => true,
+        }
+    }
+
+    /// Reports a choice that could not be made. At startup Pi prints the
+    /// error in red and exits 1; in a chat it is the status.
+    async fn directory_failed(&self, question: &DirectoryQuestion, message: String) {
+        let startup = question.startup;
+        self.emit(Update::DirectoryFailed {
+            message: if startup {
+                format!("Error: {message}")
+            } else {
+                message
+            },
+            startup,
+        })
+        .await;
+    }
+
+    /// Requests about a chat that is not the ephemeral chat shown, whose
+    /// connection only reaches that chat.
+    async fn durable(&mut self, action: ClientAction) -> Result<ServerResult, TuiError> {
+        if self.private_scope.is_some() {
+            let mut client = connect(&self.paths).await?;
+            return exchange(&mut client, action).await;
+        }
+        self.ask(action).await
+    }
+
+    async fn durable_session(&mut self, id: SessionId) -> Result<Session, TuiError> {
+        match self
+            .durable(ClientAction::GetSession { session_id: id })
+            .await?
+        {
+            ServerResult::Session(session) => Ok(session),
+            _ => Err(TuiError::Message("unexpected session response".into())),
+        }
+    }
+
+    /// Starts committing the user's choice, with the chat read again: the
+    /// question may have been open for a while.
+    pub(super) async fn answer_directory(
+        &mut self,
+        question: DirectoryQuestion,
+        choice: DirectoryChoice,
+    ) -> Result<(), TuiError> {
+        let source = match self.durable_session(question.session_id).await {
+            Ok(source) => source,
+            Err(error) => {
+                self.directory_failed(&question, error.to_string()).await;
+                return Ok(());
+            }
+        };
+        let kind = match choice {
+            DirectoryChoice::Continue => StepKind::Continue,
+            // Pi forks in the launching process's environment, so the fork
+            // gets this client's, which also binds a chat that had none.
+            DirectoryChoice::Fork => match EnvironmentStore::open(&self.paths.state)
+                .and_then(|store| store.capture_current())
+            {
+                Ok(snapshot) => StepKind::Fork { snapshot },
+                Err(error) => {
+                    self.directory_failed(&question, error.to_string()).await;
+                    return Ok(());
+                }
+            },
+        };
+        self.commit_directory(Step {
+            question,
+            kind,
+            source,
+            retried: false,
+        })
+        .await
+    }
+
+    async fn commit_directory(&mut self, step: Step) -> Result<(), TuiError> {
+        let fallback = step.question.fallback.clone();
+        let source = &step.source;
+        let action = match step.kind {
+            StepKind::Continue => ClientAction::SessionEnvironment(Box::new(CommandRequest::new(
+                Command::SetSessionCwdOverride {
+                    session_id: source.id,
+                    expected_revision: source.metadata_revision,
+                    cwd: Some(fallback),
+                    descendants: true,
+                },
+            ))),
+            StepKind::Fork { snapshot } => {
+                let branch = match self
+                    .durable(ClientAction::GetBranch {
+                        branch_id: source.active_branch,
+                    })
+                    .await
+                {
+                    Ok(ServerResult::Branch(branch)) => branch,
+                    result => {
+                        let message = match result {
+                            Err(error) => error.to_string(),
+                            Ok(_) => "unexpected branch response".into(),
+                        };
+                        self.discard_snapshot(snapshot);
+                        self.directory_failed(&step.question, message).await;
+                        return Ok(());
+                    }
+                };
+                ClientAction::Execute(Box::new(CommandRequest::new(Command::ForkSession {
+                    source_session_id: source.id,
+                    expected_revision: source.metadata_revision,
+                    expected_context_revision: branch.context_revision,
+                    target: SessionForkTarget::ActiveLeaf,
+                    id: SessionId::new(),
+                    branch_id: BranchId::new(),
+                    cwd: Some(fallback),
+                    environment: Some(snapshot),
+                })))
+            }
+            StepKind::Empty { snapshot } => {
+                ClientAction::Execute(Box::new(CommandRequest::new(Command::CreateSession {
+                    id: SessionId::new(),
+                    branch_id: BranchId::new(),
+                    parent_id: None,
+                    cwd: fallback,
+                    name: source.name.clone(),
+                    environment: Some(snapshot),
+                })))
+            }
+        };
+        self.pending = Some(Pending {
+            action,
+            after: After::Directory(Box::new(step)),
+        });
+        self.finish_pending().await
+    }
+
+    /// The daemon refused the choice. A chat changed by another client is
+    /// read again and tried once more; a chat with nothing to copy becomes a
+    /// new empty chat; any other refusal is final and deletes the snapshot
+    /// captured for it.
+    pub(super) async fn directory_refused(
+        &mut self,
+        mut step: Step,
+        error: ProtocolError,
+    ) -> Result<(), TuiError> {
+        if stale_revision(&error) && !step.retried && !matches!(step.kind, StepKind::Empty { .. }) {
+            match self.durable_session(step.source.id).await {
+                Ok(source) => {
+                    step.source = source;
+                    step.retried = true;
+                    return self.commit_directory(step).await;
+                }
+                Err(error) => {
+                    if let Some(snapshot) = step.kind.snapshot() {
+                        self.discard_snapshot(snapshot);
+                    }
+                    self.directory_failed(&step.question, error.to_string())
+                        .await;
+                    return Ok(());
+                }
+            }
+        }
+        if let StepKind::Fork { snapshot } = step.kind
+            && error.code == ErrorCode::InvalidRequest
+            && refusal(&error) == "nothing to clone yet"
+        {
+            step.kind = StepKind::Empty { snapshot };
+            return self.commit_directory(step).await;
+        }
+        if let Some(snapshot) = step.kind.snapshot() {
+            self.discard_snapshot(snapshot);
+        }
+        self.directory_failed(&step.question, refusal(&error)).await;
+        Ok(())
+    }
+
+    /// A snapshot captured for a fork the daemon definitely refused is bound
+    /// to nothing. A failure leaves it for `quip env purge`.
+    fn discard_snapshot(&self, snapshot: EnvironmentId) {
+        if let Ok(store) = EnvironmentStore::open(&self.paths.state) {
+            let _ = store.discard(snapshot);
+        }
+    }
+
+    /// The choice committed: show the chosen chat, then Pi's status in a
+    /// chat. At startup Pi shows none.
+    pub(super) async fn directory_done(
+        &mut self,
+        step: Step,
+        result: CommandResult,
+    ) -> Result<(), TuiError> {
+        let question = step.question;
+        let (id, notice) = match (step.kind, result) {
+            (StepKind::Continue, CommandResult::EnvironmentBound { session, .. })
+                if session.id == question.session_id =>
+            {
+                self.directory.checked = Some(session.id);
+                (
+                    session.id,
+                    format!("Resumed session in {}", question.fallback),
+                )
+            }
+            (StepKind::Fork { .. } | StepKind::Empty { .. }, CommandResult::Session(session)) => (
+                session.id,
+                format!(
+                    "Forked into new session {} in {}",
+                    session.id, question.fallback
+                ),
+            ),
+            _ => {
+                self.directory_failed(
+                    &question,
+                    "daemon receipt does not match the requested operation".into(),
+                )
+                .await;
+                return Ok(());
+            }
+        };
+        self.directory.notice = (!question.startup).then_some((id, notice));
+        self.attach(id).await
+    }
+
+    /// Once a chat is shown, it asks again next time, and Pi's status for
+    /// the choice that opened it follows.
+    pub(super) async fn directory_shown(&mut self, id: SessionId) {
+        if self.directory.checked == Some(id) {
+            self.directory.checked = None;
+        }
+        if let Some((_, notice)) = self
+            .directory
+            .notice
+            .take_if(|(session_id, _)| *session_id == id)
+        {
+            self.emit(Update::StatusNotice(notice)).await;
+        }
+    }
+}

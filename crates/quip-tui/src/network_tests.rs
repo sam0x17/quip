@@ -16,7 +16,8 @@ fn session() -> (Session, Branch) {
             root_id: id,
             parent_id: None,
             copied_from: None,
-            cwd: "/project".into(),
+            // An existing directory, so attaching asks nothing.
+            cwd: "/".into(),
             name: "chat".into(),
             environment: None,
             active_branch: branch_id,
@@ -63,6 +64,7 @@ fn worker(paths: RuntimePaths) -> Worker {
         extensions: Default::default(),
         viewing_older: false,
         staged_import: None,
+        directory: Default::default(),
     }
 }
 
@@ -140,6 +142,22 @@ async fn reconnect_after_a_failed_switch_binds_before_sending_ephemeral_content(
     let id = SessionId::new();
     let missing = SessionId::new();
     let server = tokio::spawn(async move {
+        // Leaving the ephemeral chat reads the next one over another
+        // connection first, so a Cancel there keeps the ephemeral chat bound.
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut stream = BufReader::new(socket);
+        let request = read_request(&mut stream).await;
+        assert!(
+            matches!(request.action, ClientAction::GetSession { session_id } if session_id == missing)
+        );
+        reply_result(
+            &mut stream,
+            &request,
+            Err(ProtocolError::new(ErrorCode::NotFound, "session expired")),
+        )
+        .await;
+        let mut extra = String::new();
+        assert_eq!(stream.read_line(&mut extra).await.unwrap(), 0);
         for expected in [missing, id] {
             let (socket, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(socket);
@@ -2371,4 +2389,635 @@ async fn launch_flags_apply_again_when_the_chat_was_not_shown() {
     })
     .await
     .expect("the retried launch flags must apply within the timeout");
+}
+
+/// The chats a fake daemon serves while a missing directory is answered,
+/// and the refusals it gives the next commands, in order.
+#[derive(Default)]
+struct DirectoryDaemon {
+    chats: Vec<(Session, Branch)>,
+    ephemeral: Vec<SessionId>,
+    refusals: VecDeque<ProtocolError>,
+}
+
+type SharedDaemon = std::sync::Arc<std::sync::Mutex<DirectoryDaemon>>;
+
+fn command_receipt(command: &CommandRequest, result: CommandResult) -> ServerResult {
+    ServerResult::Command(Box::new(CommandOutcome {
+        command_id: command.id,
+        first_event: 1,
+        last_event: 1,
+        result,
+    }))
+}
+
+fn new_chat(id: SessionId, branch_id: BranchId, cwd: &str, name: &str) -> (Session, Branch) {
+    let (mut session, mut branch) = session();
+    session.id = id;
+    session.root_id = id;
+    session.cwd = cwd.into();
+    session.name = name.into();
+    session.active_branch = branch_id;
+    branch.id = branch_id;
+    branch.session_id = id;
+    (session, branch)
+}
+
+impl DirectoryDaemon {
+    fn answer(&mut self, action: &ClientAction) -> Result<ServerResult, ProtocolError> {
+        let missing = || ProtocolError::new(ErrorCode::NotFound, "not served by this fixture");
+        let chat = |chats: &[(Session, Branch)], id: SessionId| {
+            chats.iter().find(|(session, _)| session.id == id).cloned()
+        };
+        match action {
+            ClientAction::BindSession { session_id } => {
+                let (session, _) = chat(&self.chats, *session_id).ok_or_else(missing)?;
+                if session.archived {
+                    return Err(ProtocolError::new(
+                        ErrorCode::NotFound,
+                        format!(
+                            "This chat was deleted. Restore it with quip session unarchive {}.",
+                            session.id
+                        ),
+                    ));
+                }
+                let ephemeral = self.ephemeral.contains(session_id);
+                Ok(ServerResult::BoundSession { session, ephemeral })
+            }
+            ClientAction::GetSession { session_id } => chat(&self.chats, *session_id)
+                .map(|(session, _)| ServerResult::Session(session))
+                .ok_or_else(missing),
+            ClientAction::GetBranch { branch_id } => self
+                .chats
+                .iter()
+                .find(|(_, branch)| branch.id == *branch_id)
+                .map(|(_, branch)| ServerResult::Branch(branch.clone()))
+                .ok_or_else(missing),
+            ClientAction::ReadBranch { .. } => Ok(ServerResult::Nodes(Vec::new())),
+            ClientAction::GetActiveRun { .. } => Ok(ServerResult::ActiveRun(None)),
+            ClientAction::GetQueuedInputs { .. } => Ok(ServerResult::QueuedInputs(Vec::new())),
+            ClientAction::SessionEnvironment(command) => {
+                if let Some(refusal) = self.refusals.pop_front() {
+                    return Err(refusal);
+                }
+                let Command::SetSessionCwdOverride {
+                    session_id, cwd, ..
+                } = &command.command
+                else {
+                    return Err(missing());
+                };
+                let (session, _) = self
+                    .chats
+                    .iter_mut()
+                    .find(|(session, _)| session.id == *session_id)
+                    .ok_or_else(missing)?;
+                session.metadata_revision += 1;
+                session.binding = Some(SessionBinding {
+                    environment_revision: 1,
+                    environment_bound_at: 1,
+                    environment_source: EnvironmentSource::Created,
+                    cwd_override: cwd.clone(),
+                });
+                let session = session.clone();
+                Ok(command_receipt(
+                    command,
+                    CommandResult::EnvironmentBound {
+                        session,
+                        descendants: Vec::new(),
+                        live_run: false,
+                    },
+                ))
+            }
+            ClientAction::Execute(command) => {
+                if let Some(refusal) = self.refusals.pop_front() {
+                    return Err(refusal);
+                }
+                let (id, branch_id, cwd, name, environment) = match &command.command {
+                    Command::ForkSession {
+                        source_session_id,
+                        id,
+                        branch_id,
+                        cwd,
+                        environment,
+                        ..
+                    } => {
+                        let (source, _) =
+                            chat(&self.chats, *source_session_id).ok_or_else(missing)?;
+                        (
+                            *id,
+                            *branch_id,
+                            cwd.clone().unwrap(),
+                            source.name,
+                            *environment,
+                        )
+                    }
+                    Command::CreateSession {
+                        id,
+                        branch_id,
+                        cwd,
+                        name,
+                        environment,
+                        ..
+                    } => (*id, *branch_id, cwd.clone(), name.clone(), *environment),
+                    _ => return Err(missing()),
+                };
+                let (mut session, branch) = new_chat(id, branch_id, &cwd, &name);
+                session.environment = environment;
+                self.chats.push((session.clone(), branch));
+                Ok(command_receipt(command, CommandResult::Session(session)))
+            }
+            _ => Err(missing()),
+        }
+    }
+}
+
+/// Serves `daemon` on every connection and reports each request's action.
+fn serve_directory(
+    listener: UnixListener,
+    daemon: SharedDaemon,
+) -> mpsc::UnboundedReceiver<ClientAction> {
+    let (seen, requests) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (daemon, seen) = (daemon.clone(), seen.clone());
+            tokio::spawn(async move {
+                let mut stream = BufReader::new(socket);
+                loop {
+                    let mut line = String::new();
+                    if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let request: ClientRequest = serde_json::from_str(&line).unwrap();
+                    let _ = seen.send(request.action.clone());
+                    let result = daemon.lock().unwrap().answer(&request.action);
+                    reply_result(&mut stream, &request, result).await;
+                }
+            });
+        }
+    });
+    requests
+}
+
+fn drain<T>(rx: &mut mpsc::Receiver<T>) -> Vec<T> {
+    std::iter::from_fn(|| rx.try_recv().ok()).collect()
+}
+
+fn drain_seen(rx: &mut mpsc::UnboundedReceiver<ClientAction>) -> Vec<ClientAction> {
+    std::iter::from_fn(|| rx.try_recv().ok()).collect()
+}
+
+fn question(updates: &[Update]) -> Option<&DirectoryQuestion> {
+    updates.iter().find_map(|update| match update {
+        Update::DirectoryMissing(question) => Some(question.as_ref()),
+        _ => None,
+    })
+}
+
+fn shown(updates: &[Update]) -> Option<&Session> {
+    updates.iter().find_map(|update| match update {
+        Update::Attached { session, .. } => Some(session.as_ref()),
+        _ => None,
+    })
+}
+
+fn notices(updates: &[Update]) -> Vec<&str> {
+    updates
+        .iter()
+        .filter_map(|update| match update {
+            Update::StatusNotice(notice) => Some(notice.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn canonical(path: &std::path::Path) -> String {
+    path.canonicalize().unwrap().to_str().unwrap().to_owned()
+}
+
+/// A worker attached to `here`, or to nothing at launch, with a daemon that
+/// also serves a chat whose stored directory is gone.
+struct DirectoryCase {
+    _directory: tempfile::TempDir,
+    worker: Worker,
+    updates: mpsc::Receiver<Update>,
+    seen: mpsc::UnboundedReceiver<ClientAction>,
+    daemon: SharedDaemon,
+    gone: Session,
+    here: String,
+}
+
+async fn directory_case(startup: bool) -> DirectoryCase {
+    let (directory, paths, listener) = fixture();
+    let here = directory.path().join("here");
+    std::fs::create_dir(&here).unwrap();
+    let here = canonical(&here);
+    let gone_path = directory.path().join("gone").display().to_string();
+    let (gone, gone_branch) = new_chat(SessionId::new(), BranchId::new(), &gone_path, "old work");
+    let (shown_chat, shown_branch) = new_chat(SessionId::new(), BranchId::new(), &here, "current");
+    let daemon = SharedDaemon::default();
+    daemon.lock().unwrap().chats = vec![
+        (gone.clone(), gone_branch),
+        (shown_chat.clone(), shown_branch),
+    ];
+    let seen = serve_directory(listener, daemon.clone());
+    let mut worker = worker(paths);
+    let (updates, rx) = mpsc::channel(64);
+    worker.updates = updates;
+    if !startup {
+        worker.attached = Some(shown_chat);
+    }
+    DirectoryCase {
+        _directory: directory,
+        worker,
+        updates: rx,
+        seen,
+        daemon,
+        gone,
+        here,
+    }
+}
+
+impl DirectoryCase {
+    /// Attaches the chat whose directory is gone and returns the question.
+    async fn ask(&mut self) -> Box<DirectoryQuestion> {
+        self.worker.attach(self.gone.id).await.unwrap();
+        let updates = drain(&mut self.updates);
+        assert!(
+            shown(&updates).is_none(),
+            "nothing is shown before the choice"
+        );
+        let Some(Update::DirectoryMissing(question)) = updates
+            .into_iter()
+            .find(|update| matches!(update, Update::DirectoryMissing(_)))
+        else {
+            panic!("expected a directory question");
+        };
+        drain_seen(&mut self.seen);
+        question
+    }
+
+    async fn answer(&mut self, choice: DirectoryChoice) -> Vec<Update> {
+        let question = self.ask().await;
+        self.worker
+            .handle(Action::AnswerDirectory { question, choice })
+            .await
+            .unwrap();
+        drain(&mut self.updates)
+    }
+
+    fn snapshots(&self) -> usize {
+        match std::fs::read_dir(self.worker.paths.state.join("environments")) {
+            Ok(entries) => entries.count(),
+            Err(_) => 0,
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_chat_whose_directory_is_gone_asks_at_launch_and_continue_runs_it_in_the_process_cwd() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut case = directory_case(true).await;
+        let process = canonical(&std::env::current_dir().unwrap());
+        let question = case.ask().await;
+        assert_eq!(
+            question.title,
+            format!("Session cwd does not exist: {}", case.gone.cwd)
+        );
+        assert_eq!(question.fallback, process);
+        assert!(question.startup);
+        assert!(case.worker.attached.is_none());
+
+        case.worker
+            .handle(Action::AnswerDirectory {
+                question,
+                choice: DirectoryChoice::Continue,
+            })
+            .await
+            .unwrap();
+        let updates = drain(&mut case.updates);
+        let seen = drain_seen(&mut case.seen);
+        assert!(matches!(&seen[0], ClientAction::GetSession { session_id } if *session_id == case.gone.id));
+        assert!(matches!(&seen[1], ClientAction::SessionEnvironment(command)
+            if command.command == Command::SetSessionCwdOverride {
+                session_id: case.gone.id,
+                expected_revision: case.gone.metadata_revision,
+                cwd: Some(process.clone()),
+                descendants: true,
+            }));
+        assert!(matches!(&seen[2], ClientAction::BindSession { session_id } if *session_id == case.gone.id));
+        let session = shown(&updates).expect("the chat is shown");
+        assert_eq!(session.cwd, case.gone.cwd);
+        assert_eq!(session.effective_cwd(), process);
+        assert!(notices(&updates).is_empty(), "Pi shows no status at launch");
+        assert!(question_absent(&updates));
+
+        // The stored directory is still gone, so the next attach asks again.
+        case.ask().await;
+    })
+    .await
+    .unwrap();
+}
+
+fn question_absent(updates: &[Update]) -> bool {
+    question(updates).is_none()
+}
+
+#[tokio::test]
+async fn continue_in_a_chat_offers_the_shown_chats_directory_and_reports_it() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut case = directory_case(false).await;
+        let question = case.ask().await;
+        assert_eq!(question.fallback, case.here);
+        assert!(!question.startup);
+        let updates = {
+            case.worker
+                .handle(Action::AnswerDirectory {
+                    question,
+                    choice: DirectoryChoice::Continue,
+                })
+                .await
+                .unwrap();
+            drain(&mut case.updates)
+        };
+        assert_eq!(shown(&updates).unwrap().effective_cwd(), case.here);
+        assert_eq!(
+            notices(&updates),
+            [format!("Resumed session in {}", case.here)]
+        );
+        // The notice follows the chat it describes.
+        let attached = updates
+            .iter()
+            .position(|update| matches!(update, Update::Attached { .. }))
+            .unwrap();
+        let notice = updates
+            .iter()
+            .position(|update| matches!(update, Update::StatusNotice(_)))
+            .unwrap();
+        assert!(attached < notice);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn fork_copies_the_active_path_into_the_fallback_with_this_clients_environment() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut case = directory_case(false).await;
+        let updates = case.answer(DirectoryChoice::Fork).await;
+        let seen = drain_seen(&mut case.seen);
+        let fork = seen
+            .iter()
+            .find_map(|action| match action {
+                ClientAction::Execute(command) => Some(command.command.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let Command::ForkSession {
+            source_session_id,
+            expected_revision,
+            expected_context_revision,
+            target,
+            id,
+            cwd,
+            environment: Some(snapshot),
+            ..
+        } = fork
+        else {
+            panic!("expected a fork with a snapshot, got {fork:?}");
+        };
+        assert_eq!(source_session_id, case.gone.id);
+        assert_eq!(expected_revision, case.gone.metadata_revision);
+        assert_eq!(expected_context_revision, 2);
+        assert_eq!(target, SessionForkTarget::ActiveLeaf);
+        assert_eq!(cwd.as_deref(), Some(case.here.as_str()));
+        let store = EnvironmentStore::open(&case.worker.paths.state).unwrap();
+        assert!(!store.load(snapshot).unwrap().is_empty());
+        let session = shown(&updates).unwrap();
+        assert_eq!(session.id, id);
+        assert_eq!(session.name, "old work");
+        assert_eq!(
+            notices(&updates),
+            [format!("Forked into new session {id} in {}", case.here)]
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_refused_fork_discards_its_snapshot_and_reports_the_store_text() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for (startup, refusal, expected) in [
+            (
+                true,
+                "conflict: wait for the current response to finish before changing the session tree",
+                "Error: wait for the current response to finish before changing the session tree",
+            ),
+            (
+                false,
+                "conflict: branch contains unresolved read-only Pi history",
+                "branch contains unresolved read-only Pi history",
+            ),
+        ] {
+            let mut case = directory_case(startup).await;
+            case.daemon
+                .lock()
+                .unwrap()
+                .refusals
+                .push_back(ProtocolError::new(ErrorCode::Conflict, refusal));
+            let updates = case.answer(DirectoryChoice::Fork).await;
+            assert!(shown(&updates).is_none());
+            assert!(updates.iter().any(|update| matches!(update,
+                Update::DirectoryFailed { message, startup: actual }
+                    if message == expected && *actual == startup)));
+            assert_eq!(case.snapshots(), 0, "the refused fork's snapshot is gone");
+            assert_eq!(case.worker.attached.is_none(), startup);
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn forking_a_chat_with_nothing_to_copy_creates_an_empty_chat_with_its_name() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut case = directory_case(false).await;
+        case.daemon
+            .lock()
+            .unwrap()
+            .refusals
+            .push_back(ProtocolError::new(
+                ErrorCode::InvalidRequest,
+                "invalid operation: nothing to clone yet",
+            ));
+        let updates = case.answer(DirectoryChoice::Fork).await;
+        let commands: Vec<Command> = drain_seen(&mut case.seen)
+            .into_iter()
+            .filter_map(|action| match action {
+                ClientAction::Execute(command) => Some(command.command),
+                _ => None,
+            })
+            .collect();
+        let [
+            Command::ForkSession {
+                environment: Some(forked),
+                ..
+            },
+            Command::CreateSession {
+                id,
+                parent_id: None,
+                cwd,
+                name,
+                environment: Some(created),
+                ..
+            },
+        ] = &commands[..]
+        else {
+            panic!("expected a fork, then a new chat: {commands:?}");
+        };
+        assert_eq!(forked, created, "the new chat keeps the captured snapshot");
+        assert_eq!(cwd, &case.here);
+        assert_eq!(name, "old work");
+        assert_eq!(shown(&updates).unwrap().id, *id);
+        assert_eq!(
+            notices(&updates),
+            [format!("Forked into new session {id} in {}", case.here)]
+        );
+        assert_eq!(case.snapshots(), 1);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_chat_changed_meanwhile_is_read_again_and_tried_once_more() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let stale = |current| {
+            ProtocolError::new(
+                ErrorCode::Conflict,
+                format!("conflict: expected revision 1, current revision is {current}"),
+            )
+        };
+        // One conflict: the chat is read again and the override set.
+        let mut case = directory_case(false).await;
+        case.daemon.lock().unwrap().refusals.push_back(stale(2));
+        let updates = case.answer(DirectoryChoice::Continue).await;
+        let seen = drain_seen(&mut case.seen);
+        let overrides: Vec<CommandId> = seen
+            .iter()
+            .filter_map(|action| match action {
+                ClientAction::SessionEnvironment(command) => Some(command.id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(overrides.len(), 2);
+        assert_ne!(
+            overrides[0], overrides[1],
+            "a refused command is not replayed"
+        );
+        let reads = seen
+            .iter()
+            .filter(|action| matches!(action, ClientAction::GetSession { .. }))
+            .count();
+        assert_eq!(reads, 2);
+        assert!(shown(&updates).is_some());
+
+        // A second conflict is final, with the store's text.
+        let mut case = directory_case(false).await;
+        case.daemon
+            .lock()
+            .unwrap()
+            .refusals
+            .extend([stale(2), stale(3)]);
+        let updates = case.answer(DirectoryChoice::Fork).await;
+        assert!(shown(&updates).is_none());
+        assert!(updates.iter().any(|update| matches!(update,
+            Update::DirectoryFailed { message, startup: false }
+                if message == "expected revision 1, current revision is 3")));
+        assert_eq!(case.snapshots(), 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn ephemeral_and_deleted_chats_are_never_asked_about() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut case = directory_case(false).await;
+        case.daemon.lock().unwrap().ephemeral.push(case.gone.id);
+        case.worker.attach(case.gone.id).await.unwrap();
+        let updates = drain(&mut case.updates);
+        assert!(question(&updates).is_none());
+        assert_eq!(shown(&updates).unwrap().id, case.gone.id);
+
+        let mut case = directory_case(false).await;
+        case.daemon.lock().unwrap().chats[0].0.archived = true;
+        let error = case.worker.attach(case.gone.id).await.unwrap_err();
+        assert!(
+            error.to_string().starts_with("This chat was deleted."),
+            "{error}"
+        );
+        assert!(question(&drain(&mut case.updates)).is_none());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn leaving_an_ephemeral_chat_asks_before_binding_so_cancel_keeps_it() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut case = directory_case(false).await;
+        let private = case.worker.attached.as_ref().unwrap().id;
+        case.daemon.lock().unwrap().ephemeral.push(private);
+        case.worker.private_scope = Some(private);
+        case.worker.attach(case.gone.id).await.unwrap();
+        assert!(question(&drain(&mut case.updates)).is_some());
+        let seen = drain_seen(&mut case.seen);
+        assert!(
+            seen.iter()
+                .all(|action| !matches!(action, ClientAction::BindSession { .. })),
+            "{seen:?}"
+        );
+        assert_eq!(case.worker.private_scope, Some(private));
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn the_fallback_is_the_shown_chats_directory_then_the_process_cwd() {
+    let root = tempfile::tempdir().unwrap();
+    let (here, there) = (root.path().join("here"), root.path().join("there"));
+    std::fs::create_dir(&here).unwrap();
+    std::fs::create_dir(&there).unwrap();
+    let gone = root.path().join("gone");
+    let file = root.path().join("file");
+    std::fs::write(&file, "").unwrap();
+    let (mut chat, _) = session();
+    chat.cwd = gone.display().to_string();
+    assert_eq!(
+        directory::fallback_directory(Some(&chat), Some(there.clone())),
+        Some(canonical(&there))
+    );
+    chat.binding = Some(SessionBinding {
+        environment_revision: 1,
+        environment_bound_at: 1,
+        environment_source: EnvironmentSource::Created,
+        cwd_override: Some(here.display().to_string()),
+    });
+    assert_eq!(
+        directory::fallback_directory(Some(&chat), Some(there.clone())),
+        Some(canonical(&here))
+    );
+    assert_eq!(
+        directory::fallback_directory(None, Some(there.clone())),
+        Some(canonical(&there))
+    );
+    assert_eq!(
+        directory::fallback_directory(None, Some(gone.clone())),
+        None
+    );
+    assert_eq!(directory::fallback_directory(None, Some(file)), None);
+    assert_eq!(directory::fallback_directory(None, None), None);
 }

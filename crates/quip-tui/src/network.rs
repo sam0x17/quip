@@ -2,12 +2,14 @@
 
 mod agents;
 pub(crate) mod binding;
+mod directory;
 mod extensions;
 mod goals;
 mod picker;
 mod shell;
 mod tree;
 
+pub(crate) use directory::{DirectoryChoice, DirectoryQuestion};
 pub(crate) use picker::PickerRow;
 
 use crate::{Launch, LaunchMode, TuiError, goal};
@@ -134,6 +136,12 @@ pub(crate) enum Action {
     CommitImport,
     /// Discard the staged import.
     CancelImport,
+    /// The user's choice for a chat whose directory is missing. Cancel is
+    /// handled by the UI alone.
+    AnswerDirectory {
+        question: Box<DirectoryQuestion>,
+        choice: DirectoryChoice,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -263,6 +271,17 @@ pub(crate) enum Update {
         recorded: String,
         fallback: String,
     },
+    /// A chat about to be shown has no directory to run in. It is shown
+    /// only after the user's choice.
+    DirectoryMissing(Box<DirectoryQuestion>),
+    /// Pi's status line after the chat a choice opened is shown.
+    StatusNotice(String),
+    /// No choice could be made. In a chat the message is the status; at
+    /// launch the client exits 1 and prints it in red, as Pi does.
+    DirectoryFailed {
+        message: String,
+        startup: bool,
+    },
 }
 
 /// A verified import waiting for the user's choice of directory. The daemon
@@ -317,6 +336,7 @@ enum After {
         remaining: VecDeque<PromptUpload>,
         submit: Box<Pending>,
     },
+    Directory(Box<directory::Step>),
 }
 
 impl Pending {
@@ -418,6 +438,7 @@ pub(crate) async fn work(
         extensions: Default::default(),
         viewing_older: false,
         staged_import: None,
+        directory: Default::default(),
     };
     let initial = match mode {
         LaunchMode::New {
@@ -494,6 +515,7 @@ struct Worker {
     extensions: extensions::Tasks,
     viewing_older: bool,
     staged_import: Option<StagedImport>,
+    directory: directory::State,
 }
 
 /// The directory Pi offers for an import whose recorded one is missing.
@@ -846,6 +868,9 @@ impl Worker {
                 self.finish_pending().await?;
             }
             Action::Attach(id) => self.attach(id).await?,
+            Action::AnswerDirectory { question, choice } => {
+                self.answer_directory(*question, choice).await?;
+            }
             Action::Export {
                 session_id,
                 path,
@@ -1284,6 +1309,11 @@ impl Worker {
     }
 
     async fn send_pending(&mut self, pending: &Pending) -> Result<ServerResult, TuiError> {
+        // The chat shown may be ephemeral, and its connection reaches only it.
+        if matches!(pending.after, After::Directory(_)) && self.private_scope.is_some() {
+            let mut client = connect(&self.paths).await?;
+            return exchange(&mut client, pending.action.clone()).await;
+        }
         let row = match &pending.after {
             After::Rename {
                 session_id,
@@ -1343,6 +1373,10 @@ impl Worker {
                     || (matches!(pending.after, After::Delete { .. })
                         && !transient_busy(&error)) =>
             {
+                if let After::Directory(step) = pending.after {
+                    // A retry commits again through this function.
+                    return Box::pin(self.directory_refused(*step, error)).await;
+                }
                 if let After::Delete { session, .. } = pending.after {
                     // An ephemeral chat refuses rebinding once deleted, so a
                     // retry after a lost receipt learns the outcome this way.
@@ -1518,6 +1552,7 @@ impl Worker {
                 self.emit(Update::RestoredInputs(items)).await;
                 self.refresh().await?;
             }
+            (After::Directory(step), result) => self.directory_done(*step, result).await?,
             _ => {
                 return Err(TuiError::Message(
                     "daemon receipt does not match the requested operation".into(),
@@ -1571,6 +1606,11 @@ impl Worker {
 
     async fn attach(&mut self, id: SessionId) -> Result<(), TuiError> {
         self.pending_attach = Some(id);
+        let leaving_private = self.private_scope.is_some_and(|scope| scope != id);
+        if leaving_private && !self.directory_ready_before_bind(id).await {
+            self.pending_attach = None;
+            return Ok(());
+        }
         let response = self.ask(ClientAction::BindSession { session_id: id }).await;
         let (session, ephemeral) = match response {
             Ok(ServerResult::BoundSession { session, ephemeral }) if session.id == id => {
@@ -1597,6 +1637,10 @@ impl Worker {
             self.client = None;
             self.pending_attach = None;
             return Err(TuiError::Message("ephemeral session is unavailable".into()));
+        }
+        if !ephemeral && !leaving_private && !self.directory_ready(&session).await {
+            self.pending_attach = None;
+            return Ok(());
         }
         self.private_scope = ephemeral.then_some(id);
         // Before the chat is shown, so its first chat model state already
@@ -1628,6 +1672,7 @@ impl Worker {
             run: self.run.clone(),
         })
         .await;
+        self.directory_shown(id).await;
         if let Some(error) = setup_error {
             // As in Pi, the launch message goes only to the model the flags
             // chose. When they did not apply, it waits in the editor.

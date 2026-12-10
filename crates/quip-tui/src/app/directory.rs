@@ -1,0 +1,379 @@
+//! Pi's question for a chat whose working directory is missing. In a chat it
+//! replaces the editor dock, as `/import`'s questions do. At launch the
+//! client shows only the question, as Pi's startup selector does, and then
+//! nothing until the chosen chat is shown.
+
+use super::{
+    App, Screen,
+    dialog::{Selector, SelectorKey},
+};
+use crate::{
+    network::{Action, DirectoryChoice, DirectoryQuestion},
+    palette::role,
+    transcript::safe_text,
+};
+use crossterm::event::KeyEvent;
+use ratatui::text::Line;
+use std::time::Instant;
+use tokio::sync::mpsc;
+
+pub(super) struct Prompt {
+    question: Box<DirectoryQuestion>,
+    selector: Selector,
+}
+
+impl Prompt {
+    pub(super) fn rows(&self, width: u16) -> Vec<Line<'static>> {
+        self.selector.render(width)
+    }
+}
+
+impl App {
+    /// Whether the launch surface holds only the question, or nothing while
+    /// the chat chosen there opens.
+    pub(super) fn startup_surface(&self) -> bool {
+        self.directory_startup && self.session.is_none()
+    }
+
+    /// The startup surface: the question, else the worker's status while a
+    /// choice is retried.
+    pub(super) fn startup_rows(&self, width: u16) -> Vec<Line<'static>> {
+        match &self.directory_prompt {
+            Some(prompt) => prompt.rows(width),
+            None if super::render::visible_status(&self.status) => {
+                vec![Line::styled(safe_text(&self.status), role("muted"))]
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// The worker found the chat's directory missing. A question asked from
+    /// the session picker returns to the chat shown, with its draft.
+    pub(super) fn ask_directory(&mut self, question: Box<DirectoryQuestion>) {
+        self.leave_picker_for_question();
+        self.directory_startup = question.startup;
+        let selector = Selector::new(question.title.clone(), question.options());
+        self.directory_prompt = Some(Prompt { question, selector });
+    }
+
+    /// No choice could be made. At launch the client exits with the error;
+    /// in a chat it is the status, and the chat shown stays.
+    pub(super) fn directory_failed(&mut self, message: String, startup: bool) {
+        if startup {
+            self.failure = Some(message);
+            return;
+        }
+        self.leave_picker_for_question();
+        self.status = safe_text(&message);
+    }
+
+    fn leave_picker_for_question(&mut self) {
+        self.pending = false;
+        self.switching = false;
+        self.status.clear();
+        self.input.menu.close();
+        if self.screen == Screen::Picker {
+            if let Some(session) = &self.session {
+                let draft = self.drafts.remove(&session.id).unwrap_or_default();
+                let _ = self.editor.set_text(&draft);
+            }
+            self.screen = Screen::Chat;
+        }
+    }
+
+    /// Every key goes to the open question. Returns whether the client exits.
+    pub(super) fn directory_key(
+        &mut self,
+        key: KeyEvent,
+        ctrl_c: bool,
+        actions: &mpsc::Sender<Action>,
+    ) -> bool {
+        let Some(prompt) = self.directory_prompt.as_mut() else {
+            return false;
+        };
+        let startup = prompt.question.startup;
+        // In a chat, a second Ctrl+C quits, as it does in the import question.
+        if ctrl_c && !startup && self.input.press_ctrl_c(Instant::now()) {
+            return true;
+        }
+        match prompt.selector.key(key) {
+            SelectorKey::Confirm => match prompt.selector.selected_index() {
+                0 => self.answer_directory(DirectoryChoice::Continue, actions),
+                1 => self.answer_directory(DirectoryChoice::Fork, actions),
+                _ => return self.cancel_directory(),
+            },
+            SelectorKey::Cancel => return self.cancel_directory(),
+            SelectorKey::ToggleTools if !startup => self.toggle_tool_output(),
+            SelectorKey::ToggleTools | SelectorKey::Moved | SelectorKey::Ignored => {}
+        }
+        false
+    }
+
+    fn answer_directory(&mut self, choice: DirectoryChoice, actions: &mpsc::Sender<Action>) {
+        // The question stays open when the choice cannot be sent.
+        if actions.capacity() == 0 {
+            self.status = "Client queue is busy; try again shortly.".into();
+            return;
+        }
+        if !self.save_draft() {
+            return;
+        }
+        let Some(prompt) = self.directory_prompt.take() else {
+            return;
+        };
+        self.status.clear();
+        self.pending = self.send(
+            actions,
+            Action::AnswerDirectory {
+                question: prompt.question,
+                choice,
+            },
+        );
+    }
+
+    /// Pi exits 0 at launch and keeps the chat shown otherwise.
+    fn cancel_directory(&mut self) -> bool {
+        let Some(prompt) = self.directory_prompt.take() else {
+            return false;
+        };
+        if prompt.question.startup {
+            return true;
+        }
+        self.status.clear();
+        self.transcript.add_notice("Resume cancelled".into(), true);
+        self.scroll.scroll_to_end();
+        false
+    }
+
+    /// Pi's status after the chosen chat is shown.
+    pub(super) fn directory_notice(&mut self, message: String) {
+        self.status.clear();
+        self.transcript.add_notice(message, true);
+        self.scroll.scroll_to_end();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{attached, drawn_screen, key};
+    use super::*;
+    use crate::network::Update;
+    use crossterm::event::{Event, KeyCode, KeyModifiers};
+    use quip_types::SessionId;
+
+    fn question(startup: bool) -> Box<DirectoryQuestion> {
+        Box::new(DirectoryQuestion::for_tests(
+            SessionId::new(),
+            "/gone/project",
+            "/here",
+            startup,
+        ))
+    }
+
+    fn text(lines: &[Line<'_>]) -> Vec<String> {
+        lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn at_launch_only_the_question_is_shown_and_cancel_exits_quietly() {
+        let mut app = App {
+            screen: Screen::Picker,
+            ..App::default()
+        };
+        let (tx, mut rx) = mpsc::channel(4);
+        app.update(Update::DirectoryMissing(question(true)));
+        assert!(app.screen == Screen::Chat);
+        let expected = Selector::new(
+            "Session cwd does not exist: /gone/project",
+            vec![
+                "Continue in /here (asks again next time)".into(),
+                "Fork into /here (new session ID, original kept)".into(),
+                "Cancel".into(),
+            ],
+        )
+        .render(60);
+        assert_eq!(text(&app.inline_document(60, 30)), text(&expected));
+        let shown = drawn_screen(&mut app, 60, 20);
+        let rows: Vec<&str> = shown.lines().map(str::trim_end).collect();
+        assert_eq!(rows[0], "─".repeat(60));
+        assert_eq!(rows[2], " Session cwd does not exist: /gone/project");
+        assert_eq!(rows[4], " → Continue in /here (asks again next time)");
+        assert!(
+            rows[expected.len()..].iter().all(|row| row.is_empty()),
+            "{shown}"
+        );
+
+        // Ctrl+O and pastes do nothing at launch; Escape and Ctrl+C exit.
+        app.key(key(KeyCode::Char('o'), KeyModifiers::CONTROL), &tx);
+        app.event(Event::Paste("text".into()), &tx);
+        assert!(app.directory_prompt.is_some());
+        assert!(app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx));
+        app.update(Update::DirectoryMissing(question(true)));
+        assert!(app.key(key(KeyCode::Char('c'), KeyModifiers::CONTROL), &tx));
+        app.update(Update::DirectoryMissing(question(true)));
+        app.key(key(KeyCode::Up, KeyModifiers::NONE), &tx);
+        for _ in 0..3 {
+            app.key(key(KeyCode::Down, KeyModifiers::NONE), &tx);
+        }
+        assert!(app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx));
+        assert!(rx.try_recv().is_err());
+        assert!(app.failure.is_none());
+    }
+
+    #[test]
+    fn at_launch_a_choice_hides_the_question_until_the_chat_is_shown() {
+        let mut app = App::default();
+        let (tx, mut rx) = mpsc::channel(4);
+        app.update(Update::DirectoryMissing(question(true)));
+        app.key(key(KeyCode::Down, KeyModifiers::NONE), &tx);
+        assert!(!app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Action::AnswerDirectory { choice: DirectoryChoice::Fork, question } if question.startup
+        ));
+        assert!(app.pending && app.switching);
+        assert!(app.inline_document(60, 30).is_empty());
+        // A retried choice shows the worker's status alone.
+        app.update(Update::Status(
+            "daemon busy. Command receipt pending; reconnecting.".into(),
+        ));
+        assert_eq!(
+            text(&app.inline_document(60, 30)),
+            ["daemon busy. Command receipt pending; reconnecting."]
+        );
+        app.update(Update::DirectoryFailed {
+            message:
+                "Error: wait for the current response to finish before changing the session tree"
+                    .into(),
+            startup: true,
+        });
+        assert_eq!(
+            app.failure.as_deref(),
+            Some("Error: wait for the current response to finish before changing the session tree")
+        );
+
+        let mut app = attached();
+        app.update(Update::DirectoryMissing(question(true)));
+        assert!(!app.startup_surface(), "a chat is already shown");
+    }
+
+    #[test]
+    fn in_a_chat_the_question_replaces_the_editor_and_cancel_keeps_the_chat() {
+        let mut app = attached();
+        let shown_chat = app.session.as_ref().unwrap().id;
+        let (tx, mut rx) = mpsc::channel(4);
+        app.editor.set_text("half-written prompt").unwrap();
+        app.command("/resume", &tx);
+        assert!(matches!(rx.try_recv().unwrap(), Action::Picker));
+        app.update(Update::Picker(Vec::new()));
+        assert!(app.screen == Screen::Picker);
+        app.pending = true;
+        app.switching = true;
+        app.update(Update::DirectoryMissing(question(false)));
+        assert!(app.screen == Screen::Chat);
+        assert!(!app.pending && !app.switching);
+        assert_eq!(app.editor.text(), "half-written prompt");
+        let shown = drawn_screen(&mut app, 70, 24);
+        assert!(
+            shown.contains(" Session cwd does not exist: /gone/project"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains(" → Continue in /here (asks again next time)"),
+            "{shown}"
+        );
+        assert!(!shown.contains("half-written prompt"), "{shown}");
+
+        // Ctrl+O still toggles tool output, as in Pi's in-chat selector.
+        let tools = app.tools;
+        app.key(key(KeyCode::Char('o'), KeyModifiers::CONTROL), &tx);
+        assert_eq!(app.tools, !tools);
+        for _ in 0..2 {
+            app.key(key(KeyCode::Char('j'), KeyModifiers::NONE), &tx);
+        }
+        assert!(!app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx));
+        assert!(rx.try_recv().is_err());
+        assert!(app.directory_prompt.is_none());
+        assert_eq!(app.session.as_ref().unwrap().id, shown_chat);
+        assert_eq!(app.editor.text(), "half-written prompt");
+        assert!(drawn_screen(&mut app, 70, 24).contains("Resume cancelled"));
+
+        // Ctrl+C cancels, and a second one quits, as in the import question.
+        app.update(Update::DirectoryMissing(question(false)));
+        assert!(!app.key(key(KeyCode::Char('c'), KeyModifiers::CONTROL), &tx));
+        assert!(app.directory_prompt.is_none());
+        assert!(app.key(key(KeyCode::Char('c'), KeyModifiers::CONTROL), &tx));
+    }
+
+    #[test]
+    fn escape_closes_a_dock_question_before_the_transcript_search() {
+        let mut app = attached();
+        let (tx, _rx) = mpsc::channel(4);
+        app.fullscreen = true;
+        app.key(
+            key(KeyCode::Char('f'), KeyModifiers::CONTROL | KeyModifiers::SHIFT),
+            &tx,
+        );
+        assert!(app.search.is_some());
+        app.update(Update::DirectoryMissing(question(false)));
+        app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+        assert!(app.directory_prompt.is_none());
+        assert!(app.search.is_some());
+        app.command("/import saved.jsonl", &tx);
+        app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+        assert!(app.import_prompt.is_none());
+        assert!(app.search.is_some());
+        app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+        assert!(app.search.is_none());
+    }
+
+    #[test]
+    fn in_a_chat_a_choice_keeps_the_draft_and_its_outcome_is_the_status() {
+        let mut app = attached();
+        let shown_chat = app.session.as_ref().unwrap().id;
+        let (tx, mut rx) = mpsc::channel(4);
+        app.editor.set_text("keep me").unwrap();
+        app.update(Update::DirectoryMissing(question(false)));
+        assert!(!app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Action::AnswerDirectory { choice: DirectoryChoice::Continue, question } if !question.startup
+        ));
+        assert!(app.pending && app.switching);
+        assert_eq!(
+            app.drafts.get(&shown_chat).map(String::as_str),
+            Some("keep me")
+        );
+
+        app.update(Update::DirectoryFailed {
+            message: "branch contains unresolved read-only Pi history".into(),
+            startup: false,
+        });
+        assert!(app.failure.is_none());
+        assert!(!app.pending && !app.switching);
+        assert_eq!(
+            app.status,
+            "branch contains unresolved read-only Pi history"
+        );
+        assert_eq!(app.editor.text(), "keep me");
+
+        app.update(Update::StatusNotice("Resumed session in /here".into()));
+        assert!(drawn_screen(&mut app, 70, 24).contains("Resumed session in /here"));
+
+        // A full client queue keeps the question open.
+        let (full, _rx) = mpsc::channel(1);
+        full.try_send(Action::Picker).unwrap();
+        app.update(Update::DirectoryMissing(question(false)));
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &full);
+        assert!(app.directory_prompt.is_some());
+        assert_eq!(app.status, "Client queue is busy; try again shortly.");
+    }
+}
