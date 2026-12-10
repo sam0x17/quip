@@ -1554,7 +1554,8 @@ fn finished_chats_move_with_a_moved_state_directory_when_asked() {
     assert_eq!(
         change.next_steps,
         [format!(
-            "git -C {} worktree repair",
+            "git -C {} worktree repair {}",
+            shell_word(&project),
             shell_word(&moved.join("kept"))
         )]
     );
@@ -1587,6 +1588,112 @@ fn finished_chats_move_with_a_moved_state_directory_when_asked() {
     );
     drop(store);
     drop(StateGuard::acquire(&paths).unwrap());
+}
+
+/// Run `git` in `directory` without the user's or the system's Git config.
+fn git(directory: &Path, arguments: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(directory)
+        .args(arguments)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {arguments:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn the_listed_repairs_find_moved_worktrees_linked_by_absolute_or_relative_paths() {
+    let installations = Installations::new();
+    let old = installations.bound("old-state", "config");
+    let project = installations.root.join("project dir");
+    fs::create_dir(&project).unwrap();
+    git(&project, &["init", "-q", "-b", "main"]);
+    git(
+        &project,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "initial state",
+        ],
+    );
+    let mut store = quip_store::Store::open(old.database()).unwrap();
+    let root = create_chat(&mut store, &project);
+    let worktrees = old.state.join("agent-workspaces/worktrees");
+    fs::create_dir_all(&worktrees).unwrap();
+    // Git 2.48 and later write relative links when asked; older ones ignore
+    // the setting and write absolute ones.
+    for (name, relative) in [("absolute", "false"), ("relative", "true")] {
+        let directory = worktrees.join(name);
+        git(
+            &project,
+            &[
+                "-c",
+                &format!("worktree.useRelativePaths={relative}"),
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                &format!("quip/{name}"),
+                directory.to_str().unwrap(),
+            ],
+        );
+        spawn_worktree(&mut store, &old.state, root.id, &directory, true, 2);
+    }
+    drop(store);
+    fs::create_dir(installations.root.join("moved")).unwrap();
+    fs::rename(&old.state, installations.root.join("moved/new-state")).unwrap();
+    let paths = installations.paths("moved/new-state", "config");
+
+    let report = rebind(
+        &paths,
+        &RebindOptions {
+            rewrite_worktrees: true,
+            ..installations.options()
+        },
+    )
+    .unwrap();
+    let steps = report.change.unwrap().next_steps;
+    assert_eq!(steps.len(), 2, "{steps:?}");
+    for step in &steps {
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(step)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{step}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let listed = git(&project, &["worktree", "list", "--porcelain"]);
+    for name in ["absolute", "relative"] {
+        let directory = paths.state.join("agent-workspaces/worktrees").join(name);
+        assert!(
+            listed.contains(&format!("worktree {}\n", directory.display())),
+            "{listed}"
+        );
+        assert_eq!(
+            git(&directory, &["branch", "--show-current"]).trim(),
+            format!("quip/{name}")
+        );
+    }
+    assert!(!listed.contains("prunable"), "{listed}");
 }
 
 #[test]

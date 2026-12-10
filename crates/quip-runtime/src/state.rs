@@ -399,16 +399,10 @@ fn rebind_with(
             paths.state.display()
         ));
         change.rewritten_sessions = moved.sessions.len() as u64;
-        // Git finds a moved worktree again from inside it. A worktree that
-        // was cleaned up has nothing to repair.
-        change.next_steps.extend(
-            moved
-                .worktrees
-                .iter()
-                .map(Path::new)
-                .filter(|directory| directory.is_dir())
-                .map(|directory| format!("git -C {} worktree repair", shell_word(directory))),
-        );
+    }
+    if state_changed {
+        let repairs = worktree_repairs(&paths).map_err(|error| unfinished(&done, error))?;
+        change.next_steps.extend(repairs);
     }
     if change.removed_service.is_some() || change.service_set_aside.is_some() {
         let quip = format!(
@@ -930,6 +924,37 @@ fn move_chats(paths: &RuntimePaths, old: &Path) -> Result<quip_store::DirectoryR
                 paths.state.display(),
             ))
         })
+}
+
+/// The commands that let Git find the agent worktrees under this state
+/// directory again, each from the checkout it was created from: run inside a
+/// moved worktree, `git worktree repair` fails when Git linked it by relative
+/// paths. Every daemon so far ran on the previous state directory, so a
+/// worktree the journal places here was moved, in the journal by this rebind
+/// or by an interrupted one before it, which is how a rerun still lists it.
+/// A worktree that was cleaned up has nothing to repair.
+fn worktree_repairs(paths: &RuntimePaths) -> Result<Vec<String>> {
+    let worktrees =
+        quip_store::worktrees_under(&paths.database(), &paths.state).map_err(|error| {
+            RuntimeError::State(format!(
+                "the journal cannot be read to list the agent worktrees under {}: {error}",
+                paths.state.display()
+            ))
+        })?;
+    Ok(worktrees
+        .into_iter()
+        .filter(|worktree| Path::new(&worktree.directory).is_dir())
+        .map(|worktree| {
+            let directory = shell_word(Path::new(&worktree.directory));
+            match worktree.checkout {
+                Some(checkout) => format!(
+                    "git -C {} worktree repair {directory}",
+                    shell_word(Path::new(&checkout))
+                ),
+                None => format!("git -C {directory} worktree repair"),
+            }
+        })
+        .collect())
 }
 
 /// Drive `future` to completion on a runtime of its own, on a thread of its

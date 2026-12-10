@@ -71,20 +71,92 @@ pub struct DirectoryUse {
 /// the journal read-only and takes no schema step; a missing or empty journal
 /// has none. Deleted chats are included and never count as active.
 pub fn sessions_under(database: &Path, directory: &Path) -> Result<Vec<DirectoryUse>> {
+    match read_only(database)? {
+        Some((c, version)) => directory_uses(&c, version, directory),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// An agent's worktree assignment, and the checkout it was created from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentWorktree {
+    pub agent_id: AgentId,
+    pub directory: String,
+    /// The directory of the agent's nearest ancestor chat outside the
+    /// directory [`worktrees_under`] looked in. Git created the worktree
+    /// from that chat's repository, and `git -C CHECKOUT worktree repair
+    /// DIRECTORY` finds the worktree again after a move, whether Git linked
+    /// it by absolute or relative paths. `None` when every ancestor works
+    /// there too.
+    pub checkout: Option<String>,
+}
+
+/// The agent worktree assignments that are `directory` or lie under it, in
+/// agent ID order, deleted chats' agents included. Read-only, like
+/// [`sessions_under`].
+pub fn worktrees_under(database: &Path, directory: &Path) -> Result<Vec<AgentWorktree>> {
+    let Some((c, version)) = read_only(database)? else {
+        return Ok(Vec::new());
+    };
+    if version < schema::AGENT_SCHEMA_VERSION {
+        return Ok(Vec::new());
+    }
+    let agents: Vec<AgentRecord> = records(
+        &c,
+        "SELECT record FROM agents
+         WHERE json_extract(record, '$.workspace.kind') = 'worktree' ORDER BY id",
+        [],
+    )?;
+    let mut worktrees = Vec::new();
+    for agent in agents {
+        let AgentWorkspace::Worktree {
+            directory: worktree,
+            ..
+        } = agent.workspace
+        else {
+            continue;
+        };
+        if !Path::new(&worktree).starts_with(directory) {
+            continue;
+        }
+        // An agent's depth bounds its ancestors; this bounds a damaged chain.
+        let mut parent = Some(agent.parent_id);
+        let mut checkout = None;
+        for _ in 0..=u16::MAX {
+            let Some(id) = parent else { break };
+            let chat = session(&c, id)?;
+            if !Path::new(chat.effective_cwd()).starts_with(directory) {
+                checkout = Some(chat.effective_cwd().to_owned());
+                break;
+            }
+            parent = chat.parent_id;
+        }
+        worktrees.push(AgentWorktree {
+            agent_id: agent.id,
+            directory: worktree,
+            checkout,
+        });
+    }
+    Ok(worktrees)
+}
+
+/// The journal at `database` opened read-only with its schema version, or
+/// `None` for a missing or empty file.
+fn read_only(database: &Path) -> Result<Option<(Connection, u32)>> {
     match fs::symlink_metadata(database) {
         Ok(metadata) if !metadata.is_file() => {
             return Err(StoreError::Invalid(
                 "database must be a regular file".into(),
             ));
         }
-        Ok(metadata) if metadata.len() == 0 => return Ok(Vec::new()),
+        Ok(metadata) if metadata.len() == 0 => return Ok(None),
         Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     }
     let c = schema::read_only(database)?;
     let version = schema::validate(&c, schema::SCHEMA_VERSION)?;
-    directory_uses(&c, version, directory)
+    Ok(Some((c, version)))
 }
 
 /// What [`Store::rewrite_cwd_prefix`] moved.

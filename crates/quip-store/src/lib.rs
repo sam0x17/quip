@@ -29,7 +29,8 @@ pub use agents::{AgentActor, AgentExecution, AgentPolicy};
 pub use blobs::{BlobReader, BlobStore, MAX_BLOB_RANGE_BYTES};
 pub use branch_summary::BranchSummaryPlan;
 pub use environment_binding::{
-    DirectoryRewrite, DirectoryUse, EnvironmentReferences, sessions_under,
+    AgentWorktree, DirectoryRewrite, DirectoryUse, EnvironmentReferences, sessions_under,
+    worktrees_under,
 };
 pub use error::{Result, StoreError};
 pub use goals::{

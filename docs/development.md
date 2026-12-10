@@ -292,10 +292,13 @@ nothing; a new config directory is created only once the change is confirmed.
   worktrees. Finish or cancel running ones from the old location. Finished and
   deleted ones would keep pointing there. `--rewrite-worktrees` moves them,
   and their agents' worktree assignments, to the same places in the new state
-  directory after a journal backup; then run the `git -C DIR worktree repair`
-  commands that the report lists, so each repository finds its moved
-  worktree. Without the flag, move the state directory back to keep using
-  them. A copy whose chats work in the original's directories cannot become a
+  directory after a journal backup; then run the
+  `git -C CHECKOUT worktree repair DIR` commands that the report lists, so
+  each repository finds its moved worktree. Each runs in the directory of the
+  chat the worktree was created from, which works whether Git linked the
+  worktree by absolute paths or, with `worktree.useRelativePaths`, by
+  relative ones. Without the flag, move the state directory back to keep
+  using them. A copy whose chats work in the original's directories cannot become a
   separate installation, with or without the flag, because Git registers each
   worktree at one place.
 - The previous state directory still exists and is bound to itself, so the new

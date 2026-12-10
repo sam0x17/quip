@@ -1,7 +1,7 @@
 use quip_store::{
-    AgentActor, AgentPolicy, BlobStore, CommandDisposition, DirectoryRewrite, DirectoryUse,
-    EnvironmentReferences, GOAL_STATE_MEDIA_TYPE, PiImportRequest, PreparedImport, Store,
-    StoreError, sessions_under,
+    AgentActor, AgentPolicy, AgentWorktree, BlobStore, CommandDisposition, DirectoryRewrite,
+    DirectoryUse, EnvironmentReferences, GOAL_STATE_MEDIA_TYPE, PiImportRequest, PreparedImport,
+    Store, StoreError, sessions_under, worktrees_under,
 };
 use quip_types::*;
 use std::{
@@ -1770,5 +1770,74 @@ fn an_agent_whose_worktree_alone_lies_under_a_directory_is_listed_and_moved() {
         sessions_under(&fixture.path, Path::new("/state"))
             .unwrap()
             .is_empty()
+    );
+}
+
+#[test]
+fn worktrees_under_a_directory_name_the_checkout_they_were_created_from() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root.id;
+    let child = fixture.worktree(root);
+    // A worktree agent of a worktree agent was created from the same
+    // repository, which the nearest ancestor outside the directory names.
+    let nested = fixture.spawn(
+        child.id,
+        AgentWorkspace::Worktree {
+            directory: "/state/worktrees/nested".into(),
+            branch: "quip/nested".into(),
+            base_commit: "a".repeat(40),
+        },
+    );
+    // No ancestor outside the directory names no checkout.
+    let inside = chat_in(&mut fixture.store, "/state/scratch", 3);
+    let orphan = fixture.spawn(
+        inside.id,
+        AgentWorkspace::Worktree {
+            directory: "/state/worktrees/orphan".into(),
+            branch: "quip/orphan".into(),
+            base_commit: "a".repeat(40),
+        },
+    );
+    fixture.spawn(
+        root,
+        AgentWorkspace::Worktree {
+            directory: "/other/worktrees/elsewhere".into(),
+            branch: "quip/elsewhere".into(),
+            base_commit: "a".repeat(40),
+        },
+    );
+    fixture.spawn(root, AgentWorkspace::Research);
+    let before = fs::read(&fixture.path).unwrap();
+
+    let mut expected = vec![
+        AgentWorktree {
+            agent_id: child.id,
+            directory: WORKTREE.into(),
+            checkout: Some(PROJECT.into()),
+        },
+        AgentWorktree {
+            agent_id: nested.id,
+            directory: "/state/worktrees/nested".into(),
+            checkout: Some(PROJECT.into()),
+        },
+        AgentWorktree {
+            agent_id: orphan.id,
+            directory: "/state/worktrees/orphan".into(),
+            checkout: None,
+        },
+    ];
+    expected.sort_by_key(|worktree| worktree.agent_id);
+    assert_eq!(
+        worktrees_under(&fixture.path, Path::new("/state")).unwrap(),
+        expected
+    );
+    assert_eq!(fs::read(&fixture.path).unwrap(), before);
+    assert!(
+        worktrees_under(
+            &fixture.directory.path().join("missing.sqlite3"),
+            Path::new("/state")
+        )
+        .unwrap()
+        .is_empty()
     );
 }
