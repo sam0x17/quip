@@ -317,19 +317,24 @@ result records the refused capability and its source under
 A model whose permissions are narrower than full access cannot use `write` or
 `edit` on files in Quip's settings directory (`~/.quip`) or state directory
 (`~/.local/share/quip`), or in the directories `--config-dir` and `--state-dir`
-chose. Quip compares the directories by their identity on disk, not by path,
-so this holds however the path names them: through a symlink, a `~` path or
-`..`, in another case on a case-insensitive volume, or by another name macOS
-gives them, such as `/System/Volumes/Data/...`. It also holds for a file the
-call would create, before the directory exists. A change to `settings.toml`
+chose, or on the Lightpanda program `lightpanda_executable` names, which the
+daemon starts with its own rights for the browser tools. Quip compares the
+directories and the program by their identity on disk, not by path, so this
+holds however the path names them: through a symlink, a `~` path or `..`, in
+another case on a case-insensitive volume, or by another name macOS gives
+them, such as `/System/Volumes/Data/...`. It also holds for a file the call
+would create, before the directory exists. A change to `settings.toml`
 applies at the next check, so a restricted model could otherwise widen its
-own permissions. The model reads `Quip's settings and state cannot be changed
-by the agent while its permissions are restricted. Ask the user.` The call
-settles without starting and names no permission. A sub-agent still writes the
-Git worktree it works in, which Quip keeps in the state directory. The check
-matters only without shell commands; a model that may run commands can change
-any file you can. Under full access nothing is checked. You change the
-settings in `/settings` or an editor as usual.
+own permissions. The model reads `Quip's settings, state and browser cannot be
+changed by the agent while its permissions are restricted. Ask the user.` The
+call settles without starting and names no permission. A sub-agent still
+writes the Git worktree it works in, which Quip keeps in the state directory.
+The check matters only without shell commands; a model that may run commands
+can change any file you can. It is not a sandbox either: a model that may
+write files can still replace a program that Quip or you run later, such as an
+MCP server's or an extension's, a Git hook or a shell startup file. Under full
+access nothing is checked. You change the settings in `/settings` or an editor
+as usual.
 
 While the permissions are narrower than full access, the system prompt tells
 the model what they allow, what restricts the rest (a research workspace, its

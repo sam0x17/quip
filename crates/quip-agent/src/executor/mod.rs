@@ -190,10 +190,10 @@ pub struct Executor {
     /// immediately before each tool dispatch. While it is held, the turn
     /// waits without an inference slot until it is ready again.
     pub permission_ceiling: Option<Arc<dyn Fn() -> Ceiling + Send + Sync>>,
-    /// Quip's settings and state directories, which `write` and `edit`
-    /// refuse to change while the effective permissions are narrower than
-    /// full access, except the sub-agents' worktrees in the state. `None`
-    /// refuses nothing.
+    /// Quip's settings and state directories and the programs it starts
+    /// for tools, which `write` and `edit` refuse to change while the
+    /// effective permissions are narrower than full access, except the
+    /// sub-agents' worktrees in the state. `None` refuses nothing.
     pub quip_paths: Option<QuipPaths>,
     pub coordinated: Option<Arc<dyn CoordinatedTools>>,
 }

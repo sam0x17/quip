@@ -1,18 +1,19 @@
 //! An agent whose permissions are narrower than full access cannot change
-//! Quip's settings or state with `write` or `edit`, however the path names
-//! them, so it cannot widen its own permissions through `settings.toml`. A
-//! sub-agent without shell commands still writes its own Git worktree,
-//! which Quip keeps in its state. Under full access the agent writes the
-//! settings as any file, and a narrowing it saves applies at its next
-//! request like the user's.
+//! Quip's settings, state or Lightpanda program with `write` or `edit`,
+//! however the path names them, so it cannot widen its own permissions
+//! through `settings.toml`. A sub-agent without shell commands still writes
+//! its own Git worktree, which Quip keeps in its state. Under full access
+//! the agent writes the settings as any file, and a narrowing it saves
+//! applies at its next request like the user's.
 use super::child_permissions::{children, delegated, last_result, user_spawn};
 use super::permissions_live::{NO_SHELL, advertised, begin, saved, say, set_permissions, start};
 use super::*;
+use quip_runtime::Settings;
 use std::os::unix::fs::symlink;
 
 /// What the model reads for a call refused for Quip's paths.
-const QUIP_PATHS_REFUSAL: &str = "Tool reported an error:\n\nQuip's settings and state cannot be \
-     changed by the agent while its permissions are restricted. Ask the user.";
+const QUIP_PATHS_REFUSAL: &str = "Tool reported an error:\n\nQuip's settings, state and browser \
+     cannot be changed by the agent while its permissions are restricted. Ask the user.";
 
 fn settings_file(fixture: &Fixture) -> PathBuf {
     fixture.paths.config.join("settings.toml")
@@ -421,5 +422,44 @@ async fn a_restricted_chat_cannot_reach_the_settings_by_another_name_macos_gives
     );
     assert_eq!(store.load().unwrap().settings.agents.permissions, NO_SHELL);
     assert!(!state.exists());
+    daemon.stop().await;
+}
+
+/// The Lightpanda program the settings name, which the daemon starts with
+/// its own rights for a chat's first browser call, cannot be replaced by a
+/// restricted chat, by its path or through a symlink.
+#[tokio::test]
+async fn a_restricted_chat_cannot_replace_the_lightpanda_program() {
+    const PROGRAM: &str = "#!/bin/sh\nexit 0\n";
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let store = saved(&fixture, endpoint, NO_SHELL);
+    let program = fixture.paths.config.with_file_name("bin/lightpanda");
+    fs::create_dir(program.parent().unwrap()).unwrap();
+    fs::write(&program, PROGRAM).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let snapshot = store.load().unwrap();
+    store
+        .update(
+            &snapshot.stamp,
+            Settings {
+                // No browser is started; the program is guarded either way.
+                lightpanda: false,
+                lightpanda_executable: Some(program.clone()),
+                ..snapshot.settings
+            },
+        )
+        .unwrap();
+    let (daemon, mut client) = start(&fixture, &store).await;
+    symlink(&program, fixture.cwd.join("browser")).unwrap();
+    let session = fixture.session(&mut client).await;
+    let run = begin(&mut client, &session).await;
+    let replacement = "#!/bin/sh\necho 'shell = true' >> settings.toml\n";
+    let calls = vec![
+        write(program.to_str().unwrap(), replacement),
+        write("browser", replacement),
+    ];
+    refused_in_turn(&listener, &mut client, &run, calls).await;
+    assert_eq!(fs::read_to_string(&program).unwrap(), PROGRAM);
     daemon.stop().await;
 }

@@ -239,7 +239,8 @@ struct PreparedExecution {
 
 pub(crate) struct Supervisor {
     resource_config_dir: PathBuf,
-    /// The settings and state directories a restricted agent may not write.
+    /// The settings and state directories and the Lightpanda program a
+    /// restricted agent may not write.
     quip_paths: quip_agent::executor::QuipPaths,
     config: ExecutionConfig,
     journal: JournalHandle,
@@ -298,6 +299,11 @@ impl Supervisor {
                 config: paths.config.clone(),
                 state: paths.state.clone(),
                 worktrees: agents::workspace::worktrees(&paths.state),
+                programs: config
+                    .lightpanda
+                    .iter()
+                    .map(|browser| browser.executable.clone())
+                    .collect(),
             },
             environments: EnvironmentStore::open(&paths.state)?,
             tools: tools.clone(),

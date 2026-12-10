@@ -218,8 +218,9 @@ impl Executor {
     /// names the refusal (see [`Cause`]). The settings are consulted last,
     /// so while they cannot be read, only a call that nothing else refuses
     /// and that needs a permission is held. Under permissions narrower than
-    /// full access, a `write` or `edit` of Quip's settings or state is
-    /// refused last, without naming a permission (see [`super::QuipPaths`]).
+    /// full access, a `write` or `edit` of Quip's settings, state or
+    /// programs is refused last, without naming a permission (see
+    /// [`super::QuipPaths`]).
     pub(super) fn dispatch_check(&self, name: &str, arguments: &Value) -> Dispatch {
         let ceiling = self.permission_ceiling.as_ref().map(|current| current());
         if self.permissions.is_none() && !self.research_workspace && ceiling.is_none() {

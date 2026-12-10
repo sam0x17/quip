@@ -1,15 +1,21 @@
 //! An agent whose permissions are narrower than full access cannot write
-//! Quip's settings or state. The settings apply at the next check, so a
-//! write there would widen the agent's own permissions; the state holds its
-//! journal. Without shell commands, `write` and `edit` are the only file
-//! writers, so they are the ones checked; with shell commands the agent can
-//! run anything anyway. Under full access nothing is checked.
+//! Quip's settings or state, or the Lightpanda program its browser tools
+//! start. The settings apply at the next check, so a write there would widen
+//! the agent's own permissions; the state holds its journal; and Lightpanda
+//! runs with the daemon's rights, which can write the settings. Without
+//! shell commands, `write` and `edit` are the agent's only file writers, so
+//! they are the ones checked; with shell commands the agent can run anything
+//! anyway. Under full access nothing is checked.
 //!
-//! A target is compared by the device and inode of each existing directory
-//! that leads to it, not by its path: macOS also names a directory
-//! `/System/Volumes/Data/...`, `/.nofollow/...` or `/.resolve/1/...`, and
-//! canonicalizing keeps those names. Only the part of a guarded path that
-//! does not exist yet is compared by name.
+//! This is no sandbox: a write can still replace a program that Quip or the
+//! user runs later, such as an MCP server's or an extension's, a Git hook or
+//! a shell startup file.
+//!
+//! A target is compared by the device and inode of itself and of each
+//! directory that leads to it, where they exist, not by its path: macOS
+//! also names a directory `/System/Volumes/Data/...`, `/.nofollow/...` or
+//! `/.resolve/1/...`, and canonicalizing keeps those names. Only the part of
+//! a guarded path that does not exist yet is compared by name.
 
 use super::refusal::Dispatch;
 use super::{Executor, ExecutorError};
@@ -23,7 +29,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Quip's own directories, as the runtime names them.
+/// Quip's own directories and programs, as the runtime names them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuipPaths {
     /// Where `settings.toml` lives.
@@ -34,11 +40,15 @@ pub struct QuipPaths {
     /// one directory each. A sub-agent without shell commands still writes
     /// its own.
     pub worktrees: PathBuf,
+    /// Programs the daemon starts for a chat's tools from outside `config`
+    /// and `state`: the Lightpanda executable the browser tools run.
+    pub programs: Vec<PathBuf>,
 }
 
-/// What a restricted agent's write inside Quip's settings or state reads.
-pub const QUIP_PATHS_REFUSAL: &str = "Quip's settings and state cannot be changed by the agent \
-     while its permissions are restricted. Ask the user.";
+/// What a restricted agent's write inside Quip's settings, state or
+/// programs reads.
+pub const QUIP_PATHS_REFUSAL: &str = "Quip's settings, state and browser cannot be changed by \
+     the agent while its permissions are restricted. Ask the user.";
 
 /// A device and inode.
 type Identity = (u64, u64);
@@ -49,9 +59,9 @@ fn identity(path: &Path) -> Option<Identity> {
         .map(|metadata| (metadata.dev(), metadata.ino()))
 }
 
-/// A guarded directory as the file system identifies it: its deepest part
-/// that exists, and the names below that part that a write would create,
-/// folded (see [`fold`]). While the directory exists, `rest` is empty.
+/// A guarded directory or file as the file system identifies it: its
+/// deepest part that exists, and the names below that part that a write
+/// would create, folded (see [`fold`]). While it exists, `rest` is empty.
 struct Place {
     anchor: Identity,
     rest: Vec<String>,
@@ -102,12 +112,13 @@ fn fold(name: &OsStr) -> String {
 
 impl QuipPaths {
     /// Whether `target`, with every symlink followed, is at or inside
-    /// Quip's settings or state and not inside a checkout in
-    /// `worktrees`. Each directory that leads to the target and exists is
-    /// identified, nearest first.
+    /// Quip's settings, state or programs and not inside a checkout in
+    /// `worktrees`. The target and each directory that leads to it are
+    /// identified where they exist, nearest first.
     fn contain(&self, target: &Path) -> bool {
         let guarded: Vec<Place> = [&self.config, &self.state]
             .into_iter()
+            .chain(&self.programs)
             .filter_map(|path| Place::of(path))
             .collect();
         let worktrees = identity(&self.worktrees);
@@ -129,9 +140,9 @@ impl QuipPaths {
 
 impl Executor {
     /// Whether a call to `name` with `arguments` writes inside Quip's
-    /// settings or state while `permissions`, the effective ones, are
-    /// narrower than full access. A path the tool cannot resolve is left
-    /// to the tool, which refuses it.
+    /// settings, state or programs while `permissions`, the effective ones,
+    /// are narrower than full access. A path the tool cannot resolve is
+    /// left to the tool, which refuses it.
     pub(super) fn writes_quip_paths(
         &self,
         name: &str,

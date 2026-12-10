@@ -1,20 +1,23 @@
 //! While the effective permissions are narrower than full access, `write`
-//! and `edit` refuse to change Quip's settings or state, however the path
-//! names them and whether or not they exist yet, except the sub-agents'
-//! worktrees in the state. Under full access they write there as anywhere.
+//! and `edit` refuse to change Quip's settings, state or browser program,
+//! however the path names them and whether or not they exist yet, except
+//! the sub-agents' worktrees in the state. Under full access they write
+//! there as anywhere.
 use super::*;
 use quip_agent::executor::{QUIP_PATHS_REFUSAL, QuipPaths};
 use std::{
     fs,
-    os::unix::fs::symlink,
+    os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
 };
 
 const SETTINGS: &str = "schema_version = 1\n";
+const PROGRAM: &str = "#!/bin/sh\nexit 0\n";
 
-/// Quip's directories for a fixture, outside its working directory and
-/// named through the temporary directory's own path, which on macOS leads
-/// through a symlink, as the runtime's absolute paths may.
+/// Quip's directories and a Lightpanda program for a fixture, outside its
+/// working directory and named through the temporary directory's own path,
+/// which on macOS leads through a symlink, as the runtime's absolute paths
+/// may.
 struct Quip {
     _root: tempfile::TempDir,
     home: PathBuf,
@@ -28,10 +31,13 @@ impl Quip {
         fs::create_dir_all(paths.worktrees.join("child")).unwrap();
         fs::create_dir(&paths.config).unwrap();
         fs::write(paths.config.join("settings.toml"), SETTINGS).unwrap();
+        fs::create_dir(paths.programs[0].parent().unwrap()).unwrap();
+        fs::write(quip.program(), PROGRAM).unwrap();
+        fs::set_permissions(quip.program(), fs::Permissions::from_mode(0o755)).unwrap();
         quip
     }
 
-    /// Quip's paths before the settings and the state exist.
+    /// Quip's paths before the settings, the state and the program exist.
     fn missing() -> Self {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().to_owned();
@@ -39,6 +45,7 @@ impl Quip {
             config: home.join("config"),
             state: home.join("state"),
             worktrees: home.join("state/agent-workspaces/worktrees"),
+            programs: vec![home.join("bin/lightpanda")],
         };
         Self {
             _root: root,
@@ -49,6 +56,10 @@ impl Quip {
 
     fn settings(&self) -> PathBuf {
         self.paths.config.join("settings.toml")
+    }
+
+    fn program(&self) -> &Path {
+        &self.paths.programs[0]
     }
 
     /// A chat under `ceiling` and `cap` whose home holds Quip's
@@ -70,6 +81,7 @@ impl Quip {
         let cwd = &fixture.executor.tool_context.cwd;
         symlink(&self.paths.config, cwd.join("quip-config")).unwrap();
         symlink(self.settings(), cwd.join("settings-link.toml")).unwrap();
+        symlink(self.program(), cwd.join("browser-link")).unwrap();
         let ceiling = Ceiling::install(&mut fixture, ceiling);
         (fixture, ceiling)
     }
@@ -177,8 +189,8 @@ fn assert_ran(tool: &ToolInvocation) {
 }
 
 /// Under settings without shell commands, each way of naming the settings
-/// file, a file the write would create there and the state are refused,
-/// and nothing changes.
+/// file, a file the write would create there, the state and the Lightpanda
+/// program are refused, and nothing changes.
 #[tokio::test]
 async fn a_restricted_agent_cannot_change_quip_settings_or_state() {
     let mut model = ScriptedModel::start(false).await;
@@ -201,6 +213,8 @@ async fn a_restricted_agent_cannot_change_quip_settings_or_state() {
         )),
         write(&display(&quip.paths.worktrees.join("loose.txt"))),
         write(&display(&quip.paths.worktrees)),
+        write(&display(quip.program())),
+        write("browser-link"),
     ];
     for (name, arguments) in calls {
         let (fixture, _ceiling) = quip.fixture(&model, None, NO_SHELL);
@@ -211,6 +225,7 @@ async fn a_restricted_agent_cannot_change_quip_settings_or_state() {
             SETTINGS,
             "{arguments}"
         );
+        assert_eq!(fs::read_to_string(quip.program()).unwrap(), PROGRAM);
     }
     assert!(!config.join("new").exists());
     assert!(!state.join("sessions.sqlite3").exists());
@@ -269,6 +284,7 @@ async fn worktrees_and_full_access_are_written() {
         write(&display(&worktree)),
         write("output.txt"),
         write("~/notes.txt"),
+        write("~/bin/notes.txt"),
     ];
     for arguments in own {
         let (fixture, _ceiling) = quip.fixture(&model, None, NO_SHELL);
@@ -277,6 +293,7 @@ async fn worktrees_and_full_access_are_written() {
     }
     assert_eq!(fs::read_to_string(worktree).unwrap(), "[agents]\n");
     assert!(quip.home.join("notes.txt").is_file());
+    assert!(quip.home.join("bin/notes.txt").is_file());
 
     let (fixture, _ceiling) = quip.fixture(&model, None, AgentPermissions::FULL);
     let (tool, _) = call(&fixture, &mut model, edit("settings-link.toml")).await;
@@ -289,9 +306,9 @@ async fn worktrees_and_full_access_are_written() {
     assert_ran(&tool);
 }
 
-/// Before the settings and the state exist, a write that would create them
-/// is refused, whatever the case of the names still to be created, and a
-/// write beside them runs.
+/// Before the settings, the state and the program exist, a write that
+/// would create them is refused, whatever the case of the names still to be
+/// created, and a write beside them runs.
 #[tokio::test]
 async fn quip_paths_that_do_not_exist_yet_are_guarded() {
     let mut model = ScriptedModel::start(false).await;
@@ -303,19 +320,25 @@ async fn quip_paths_that_do_not_exist_yet_are_guarded() {
         write("~/config"),
         write("~/State/sessions.sqlite3"),
         write("~/state/agent-workspaces/worktrees/child/output.txt"),
+        write(&display(quip.program())),
+        write("~/BIN/LightPanda"),
     ];
     for (name, arguments) in refused {
         let (fixture, _ceiling) = quip.fixture(&model, None, NO_SHELL);
         let (tool, next) = call(&fixture, &mut model, (name, arguments.clone())).await;
         assert_refused(&tool, &next);
-        for created in ["config", "CONFIG", "state", "State"] {
+        for created in ["config", "CONFIG", "state", "State", "bin", "BIN"] {
             assert!(!quip.home.join(created).exists(), "{arguments}");
         }
     }
-    let (fixture, _ceiling) = quip.fixture(&model, None, NO_SHELL);
-    let (tool, _) = call(&fixture, &mut model, write("~/config-notes.txt")).await;
-    assert_ran(&tool);
+    for arguments in [write("~/config-notes.txt"), write("~/bin/notes.txt")] {
+        let (fixture, _ceiling) = quip.fixture(&model, None, NO_SHELL);
+        let (tool, _) = call(&fixture, &mut model, arguments).await;
+        assert_ran(&tool);
+    }
     assert!(quip.home.join("config-notes.txt").is_file());
+    assert!(quip.home.join("bin/notes.txt").is_file());
+    assert!(!quip.program().exists());
 }
 
 /// macOS also names a directory `/System/Volumes/Data/...`, and on recent
@@ -331,6 +354,7 @@ async fn other_names_macos_gives_quip_paths_are_refused() {
         quip.settings(),
         quip.paths.config.join("new.toml"),
         quip.paths.state.join("sessions.sqlite3"),
+        quip.program().to_owned(),
     ];
     let mut refused: Vec<_> = guarded
         .iter()
@@ -340,7 +364,7 @@ async fn other_names_macos_gives_quip_paths_are_refused() {
     refused.extend(other_names(&quip.settings()).iter().map(|name| edit(name)));
     // A case-insensitive volume, as macOS's is by default.
     if quip.home.join("CONFIG").exists() {
-        refused.push(write("~/CONFIG/SETTINGS.TOML"));
+        refused.extend([write("~/CONFIG/SETTINGS.TOML"), write("~/BIN/LightPanda")]);
     }
     for (name, arguments) in refused {
         let (fixture, _ceiling) = quip.fixture(&model, None, NO_SHELL);
@@ -351,6 +375,7 @@ async fn other_names_macos_gives_quip_paths_are_refused() {
             SETTINGS,
             "{arguments}"
         );
+        assert_eq!(fs::read_to_string(quip.program()).unwrap(), PROGRAM);
     }
     assert!(!guarded[1].exists() && !guarded[2].exists());
 
