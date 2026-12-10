@@ -769,6 +769,127 @@ async fn a_browser_allowed_during_compaction_reaches_the_next_request() {
     );
 }
 
+/// Lightpanda switched off in settings while its request is counted: the
+/// request is prepared and counted again without its tools, under the same
+/// permit, as one switched off while the request waited would be.
+#[tokio::test]
+async fn lightpanda_switched_off_during_token_counting_is_not_sent() {
+    let mut model = ScriptedModel::start(true).await;
+    let mut fixture = Fixture::new(model.endpoint.clone());
+    let gate = Arc::new(InferenceProbe::default());
+    fixture.executor.inference_gate = Some(gate.clone());
+    let _ceiling = Ceiling::install(&mut fixture, AgentPermissions::FULL);
+    let browser = with_browser(&mut fixture, &gate);
+    let goto = format!("{LIGHTPANDA_TOOL_PREFIX}goto");
+    let script = async {
+        let (stream, first) = model.next().await;
+        assert!(is_count(&first));
+        assert!(tool_names(&first).contains(&goto), "{first}");
+        browser.enabled.store(false, Ordering::SeqCst);
+        count(stream).await;
+        let (stream, second) = model.next().await;
+        assert!(is_count(&second), "the request is counted again");
+        assert!(!tool_names(&second).contains(&goto), "{second}");
+        count(stream).await;
+        let (stream, request) = model.next().await;
+        assert!(!is_count(&request));
+        say(stream, "Done.").await;
+        request
+    };
+    let (outcome, request) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            fixture
+                .executor
+                .execute(fixture.run.lease(), Cancellation::new()),
+            script
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(outcome.unwrap(), TurnOutcome::Completed);
+    assert!(!tool_names(&request).contains(&goto), "{request}");
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1, "it keeps its permit");
+    let last = system_patches(&fixture).pop().unwrap();
+    assert_eq!(last.tools_removed, [goto]);
+    assert!(last.tools_added.is_empty());
+}
+
+/// Lightpanda switched off while a threshold compaction holds the permit:
+/// the request after the compaction goes without its tools.
+#[tokio::test]
+async fn lightpanda_switched_off_during_compaction_is_not_in_the_request_after_it() {
+    let mut model = ScriptedModel::start(false).await;
+    let mut fixture = Fixture::new(model.endpoint.clone());
+    // About 54K estimated tokens, above a 64K chat ceiling's 49,152-token trigger.
+    fixture.append(NodePayload::Message(Message::text(
+        Role::Assistant,
+        "ceiling-padding|".repeat(3_000),
+    )));
+    fixture.append(NodePayload::Message(Message::text(
+        Role::User,
+        "Continue the report.",
+    )));
+    fixture.executor.inference_router = Some(Arc::new(SmallContext {
+        provider: fixture.executor.provider.clone(),
+        permit: fixture.executor.admission.clone(),
+    }));
+    let _ceiling = Ceiling::install(&mut fixture, AgentPermissions::FULL);
+    let browser = with_browser(&mut fixture, &Arc::new(InferenceProbe::default()));
+    let goto = format!("{LIGHTPANDA_TOOL_PREFIX}goto");
+    let script = async {
+        let (stream, summary) = model.next().await;
+        assert!(summary.get("tools").is_none(), "the summary request");
+        browser.enabled.store(false, Ordering::SeqCst);
+        say(
+            stream,
+            "The user asked for a report after a long padded exchange.",
+        )
+        .await;
+        let (stream, request) = model.next().await;
+        say(stream, "Done.").await;
+        request
+    };
+    let (outcome, request) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            fixture
+                .executor
+                .execute(fixture.run.lease(), Cancellation::new()),
+            script
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(outcome.unwrap(), TurnOutcome::Completed);
+    let tools = tool_names(&request);
+    assert!(
+        !tools.contains(&goto) && tools.contains("bash"),
+        "{tools:?}"
+    );
+    let history = fixture.history();
+    let compaction = history
+        .iter()
+        .position(|node| matches!(node.payload, NodePayload::Compaction { .. }))
+        .expect("a threshold compaction");
+    let before: Vec<_> = history[..compaction]
+        .iter()
+        .filter_map(|node| match &node.payload {
+            NodePayload::SystemPatch(patch) => Some(patch),
+            _ => None,
+        })
+        .collect();
+    assert!(before.iter().any(|patch| added(patch).contains(&goto)));
+    let after: Vec<_> = history[compaction..]
+        .iter()
+        .filter_map(|node| match &node.payload {
+            NodePayload::SystemPatch(patch) => Some(patch),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].tools_removed, [goto]);
+    assert!(after[0].tools_added.is_empty());
+}
+
 mod hold;
 mod notes;
 mod quip_paths;

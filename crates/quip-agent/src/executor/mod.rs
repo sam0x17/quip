@@ -528,21 +528,11 @@ impl Executor {
             // Tools of a browser, MCP server or extension allowed, enabled or
             // changed while the request waited are discovered at the loop
             // top, never under a permit, so the request then queues again.
+            // Removing those of one switched off needs no discovery: every
+            // pass below does it under the permit.
             if self.external_tools_changed(permissions, latest, &external_seen) {
                 drop(permit);
                 continue;
-            }
-            // Removing those of one switched off needs no discovery.
-            if let Some(patch) = self.switched_off_patch(&loaded.projection, latest) {
-                // One that reads as off because the settings broke since
-                // `latest` was read waits at the loop top instead.
-                if self.current_permissions().is_err() {
-                    drop(permit);
-                    continue;
-                }
-                self.append(lease, &loaded.branch, NodePayload::SystemPatch(patch))
-                    .await?;
-                loaded = self.load_context(run.branch_id).await?;
             }
             if let Some(gate) = gate {
                 let dispatch = tokio::select! {
@@ -811,7 +801,7 @@ impl Executor {
                         )
                         .await;
                 }
-                if self.current_permissions() != Ok(prepared_permissions) {
+                if !self.still_prepared(&loaded.projection, prepared_permissions) {
                     // They changed while the request was prepared or counted.
                     continue;
                 }

@@ -275,6 +275,9 @@ impl Executor {
     /// from `initialized`, the permissions the context's tools were last
     /// computed for, patch the tools in place. Any number of changes since
     /// then give one patch for the net state, or none when nothing differs.
+    /// The same patch removes the tools of Lightpanda, or of the only MCP
+    /// server or extension, switched off in settings since they were
+    /// discovered.
     ///
     /// The request holds its inference permit here, so the tools of a newly
     /// permitted browser, MCP server or extension are not discovered: the
@@ -292,21 +295,45 @@ impl Executor {
             Ok(latest) => latest,
             Err(keys) => return Ok(Recheck::Held(keys)),
         };
-        if *initialized == Some(latest) {
-            return Ok(Recheck::Ready(latest));
+        let off = self.switched_off_patch(&loaded.projection, latest);
+        // One that reads as off because the settings broke since `latest`
+        // was read waits for them instead.
+        if off.is_some()
+            && let Err(keys) = self.current_permissions()
+        {
+            return Ok(Recheck::Held(keys));
         }
         let mut patch = SystemPatch::default();
-        if let Err(error) = self.skill_index_patch(&loaded.projection, &mut patch, latest) {
-            return Ok(Recheck::Blocked(error.to_string()));
+        if *initialized != Some(latest) {
+            if let Err(error) = self.skill_index_patch(&loaded.projection, &mut patch, latest) {
+                return Ok(Recheck::Blocked(error.to_string()));
+            }
+            self.tool_scope_patch(&loaded.projection, &mut patch, latest);
+            *initialized = Some(latest);
         }
-        self.tool_scope_patch(&loaded.projection, &mut patch, latest);
-        *initialized = Some(latest);
+        for name in off.into_iter().flat_map(|off| off.tools_removed) {
+            if !patch.tools_removed.contains(&name) {
+                patch.tools_removed.push(name);
+            }
+        }
         if patch != SystemPatch::default() {
             self.append(lease, &loaded.branch, NodePayload::SystemPatch(patch))
                 .await?;
             *loaded = self.load_context(loaded.branch.id).await?;
         }
         Ok(Recheck::Ready(latest))
+    }
+
+    /// Whether a request prepared under `prepared` may still be sent: the
+    /// permissions are the same, and no external family with tools in
+    /// `projection` was switched off while it was prepared or counted.
+    pub(super) fn still_prepared(
+        &self,
+        projection: &NativeProjection,
+        prepared: Option<AgentPermissions>,
+    ) -> bool {
+        self.current_permissions() == Ok(prepared)
+            && self.switched_off_patch(projection, prepared).is_none()
     }
 
     /// The chat's cap within the global ceiling, or the settings keys that
