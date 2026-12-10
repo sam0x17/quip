@@ -308,6 +308,10 @@ impl EnvironmentStore {
     }
 }
 
+/// The error for a snapshot file or directory that another user could read
+/// or replace.
+pub(crate) const NOT_PRIVATE: &str = "environment storage must be private and owned by this user";
+
 fn check_private(path: &Path, directory: bool) -> Result<()> {
     let meta = fs::symlink_metadata(path)?;
     if meta.uid() != rustix::process::geteuid().as_raw()
@@ -315,9 +319,7 @@ fn check_private(path: &Path, directory: bool) -> Result<()> {
         || (directory && !meta.is_dir())
         || (!directory && !meta.is_file())
     {
-        return Err(RuntimeError::State(
-            "environment storage must be private and owned by this user".into(),
-        ));
+        return Err(RuntimeError::State(NOT_PRIVATE.into()));
     }
     Ok(())
 }

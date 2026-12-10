@@ -3,7 +3,7 @@
 //! snapshot file; its values are never read here.
 
 use crate::{
-    EnvironmentStore,
+    EnvironmentStore, RuntimeError,
     execution::{protocol, store_error},
     journal::JournalHandle,
 };
@@ -62,6 +62,65 @@ pub(crate) async fn check_command(
     })
     .await
     .map_err(|_| protocol(ErrorCode::Internal, "daemon worker stopped"))?
+}
+
+/// The refusal for a chat whose snapshot cannot be used. It names the
+/// recovery and never a variable or value.
+pub(crate) fn unavailable(session: &Session, problem: EnvironmentProblem) -> ProtocolError {
+    let id = session.id;
+    let message = match problem {
+        EnvironmentProblem::NotBound => format!(
+            "This chat has no captured environment. Run /env refresh in the TUI or `quip session refresh-env {id}`."
+        ),
+        EnvironmentProblem::InvalidShell => "The captured SHELL is not an existing absolute file. Run /env refresh from a terminal with a valid SHELL.".into(),
+        problem => {
+            let state = match problem {
+                EnvironmentProblem::Missing => "is missing",
+                EnvironmentProblem::Invalid => "is not a snapshot this build can read",
+                _ => "cannot be read",
+            };
+            format!(
+                "This chat's environment snapshot {state}. Run /env refresh in the TUI or `quip session refresh-env {id}`."
+            )
+        }
+    };
+    protocol(ErrorCode::InvalidRequest, message).with_detail(ErrorDetail::EnvironmentUnavailable {
+        session_id: id,
+        environment: session.environment,
+        problem,
+    })
+}
+
+/// The refusal for a chat whose directory is missing, in Pi's words for its
+/// prompt. The path is the override when the chat has one.
+pub(crate) fn missing_directory(session: &Session) -> ProtocolError {
+    let cwd_override = session
+        .binding
+        .as_ref()
+        .and_then(|binding| binding.cwd_override.clone());
+    protocol(
+        ErrorCode::InvalidRequest,
+        format!("Session cwd does not exist: {}", session.effective_cwd()),
+    )
+    .with_detail(ErrorDetail::MissingWorkingDirectory {
+        session_id: session.id,
+        cwd: session.cwd.clone(),
+        cwd_override,
+    })
+}
+
+/// What kept a snapshot from loading, from the store's error. The store's
+/// messages never hold a value.
+pub(crate) fn problem(error: &RuntimeError) -> EnvironmentProblem {
+    match error {
+        RuntimeError::Io(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            EnvironmentProblem::Missing
+        }
+        RuntimeError::State(message) if message != crate::environment::NOT_PRIVATE => {
+            EnvironmentProblem::Invalid
+        }
+        _ => EnvironmentProblem::Unreadable,
+    }
 }
 
 fn canonical_directory(cwd: &str) -> bool {

@@ -30,6 +30,8 @@ mod builtin_skills;
 mod chat_models;
 #[path = "turn_execution/chat_setup.rs"]
 mod chat_setup;
+#[path = "turn_execution/environment.rs"]
+mod environment;
 #[path = "turn_execution/extensions.rs"]
 mod extensions;
 #[path = "turn_execution/goals.rs"]

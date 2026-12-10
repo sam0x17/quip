@@ -260,7 +260,7 @@ impl Executor {
         }
         let session = self.journal.get_session(run.session_id).await?;
         if session.active_branch != run.branch_id
-            || self.tool_context.cwd != std::path::Path::new(&session.cwd)
+            || self.tool_context.cwd != std::path::Path::new(session.effective_cwd())
         {
             return self
                 .block(
