@@ -538,6 +538,8 @@ impl ChatInference {
     /// whole change; without a new map, the levels of models no longer in
     /// scope are dropped. A scoped level is any of Pi's, kept as requested:
     /// whoever applies it clamps it to its model, as Pi does when cycling.
+    /// A model change without a level in the same batch takes the level
+    /// saved for the new model, as Pi's model switch does.
     fn apply(
         &self,
         preferences: &mut ChatModelPreferences,
@@ -549,11 +551,14 @@ impl ChatInference {
                 if changes.is_empty() || changes.len() > MAX_CHAT_MODEL_BATCH {
                     return Err(batch_error());
                 }
+                let level = changes
+                    .iter()
+                    .any(|change| matches!(change, ChatModelChange::Thinking(_)));
                 for change in changes {
-                    self.apply_one(preferences, change, &mut scoped_thinking)?;
+                    self.apply_one(preferences, change, level, &mut scoped_thinking)?;
                 }
             }
-            change => self.apply_one(preferences, change, &mut scoped_thinking)?,
+            change => self.apply_one(preferences, change, false, &mut scoped_thinking)?,
         }
         let ChatModelPreferences {
             scoped_models,
@@ -571,19 +576,29 @@ impl ChatInference {
         Ok(())
     }
 
+    /// `level` says whether the change this belongs to sets a level.
     fn apply_one(
         &self,
         preferences: &mut ChatModelPreferences,
         change: ChatModelChange,
+        level: bool,
         scoped_thinking: &mut bool,
     ) -> std::result::Result<(), ProtocolError> {
         match change {
             ChatModelChange::Model(id) => {
-                if !self.models.iter().any(|model| model.id == id) {
+                let Some(model) = self.models.iter().find(|model| model.id == id) else {
                     return Err(protocol(
                         ErrorCode::InvalidRequest,
                         "model is unavailable on this inference backend",
                     ));
+                };
+                // Pi's `_getThinkingLevelForModelSwitch`: a level saved for
+                // the new model, or a saved default, replaces the chat's own
+                // level; otherwise the chat keeps it, clamped where it
+                // applies. Clearing it rather than saving the resolved level
+                // lets a later saved change reach the chat.
+                if !level && saved_level(model, &self.thinking).is_some() {
+                    preferences.thinking = None;
                 }
                 preferences.model = Some(id);
             }
@@ -1138,6 +1153,114 @@ mod tests {
         };
         assert_eq!(resolve(&first, "qwen", None), shown("off", Some(Off)));
         assert_eq!(resolve(&first, "two", Some(Xhigh)), shown("low", Some(Off)));
+    }
+
+    /// Pi's `_getThinkingLevelForModelSwitch`: a level saved for the new
+    /// model, or a saved default, replaces the chat's own level, unless the
+    /// same change sets one.
+    #[test]
+    fn a_model_switch_takes_the_saved_level_for_the_new_model() {
+        let models = vec![
+            chat_model("qwen", "oMLX", true),
+            chat_model("other", "oMLX", true),
+            chat_model("plain", "OpenAI-compatible", false),
+        ];
+        let saved = |thinking: ThinkingPreferences| ChatInference {
+            thinking: Arc::new(thinking),
+            ..inference(models.clone())
+        };
+        let own = ChatModelPreferences {
+            model: Some("qwen".into()),
+            thinking: Some(ReasoningLevel::Xhigh),
+            ..ChatModelPreferences::default()
+        };
+        let apply = |inference: &ChatInference, change| {
+            let mut preferences = own.clone();
+            inference.apply(&mut preferences, change).unwrap();
+            preferences
+        };
+        let switch = |id: &str| ChatModelChange::Model(id.into());
+
+        // Without saved levels the chat keeps its own.
+        let backend = saved(ThinkingPreferences::default());
+        assert_eq!(
+            apply(&backend, switch("other")).thinking,
+            Some(ReasoningLevel::Xhigh)
+        );
+
+        // A level saved for the new model replaces it; a model without one
+        // keeps it, and so does a value that is not one of Pi's levels.
+        let per_model = saved(ThinkingPreferences {
+            default: None,
+            models: BTreeMap::from([
+                ("other".into(), "low".into()),
+                ("qwen".into(), "turbo".into()),
+            ]),
+        });
+        let switched = apply(&per_model, switch("other"));
+        assert_eq!(
+            (switched.model.as_deref(), switched.thinking),
+            (Some("other"), None)
+        );
+        assert_eq!(
+            per_model.state(SessionId::new(), switched).display.thinking,
+            "low"
+        );
+        assert_eq!(
+            apply(&per_model, switch("qwen")).thinking,
+            Some(ReasoningLevel::Xhigh)
+        );
+
+        // A saved default replaces it on every model with levels, as Pi
+        // applies the default on every model change, but a model without
+        // levels keeps the chat's level for the next switch.
+        let default = saved(ThinkingPreferences {
+            default: Some(PiThinkingLevel::Low),
+            ..ThinkingPreferences::default()
+        });
+        assert_eq!(apply(&default, switch("qwen")).thinking, None);
+        assert_eq!(
+            apply(&default, switch("plain")).thinking,
+            Some(ReasoningLevel::Xhigh)
+        );
+
+        // A level in the same batch is kept, before or after the model.
+        assert_eq!(
+            apply(
+                &default,
+                ChatModelChange::Batch(vec![
+                    switch("other"),
+                    ChatModelChange::Thinking(ReasoningLevel::Off),
+                ])
+            )
+            .thinking,
+            Some(ReasoningLevel::Off)
+        );
+        assert_eq!(
+            apply(
+                &default,
+                ChatModelChange::Batch(vec![
+                    ChatModelChange::Thinking(ReasoningLevel::High),
+                    switch("other"),
+                ])
+            )
+            .thinking,
+            Some(ReasoningLevel::High)
+        );
+        // Other changes in the batch do not count as a level.
+        assert_eq!(
+            apply(
+                &default,
+                ChatModelChange::Batch(vec![switch("other"), ChatModelChange::Context(None)])
+            )
+            .thinking,
+            None
+        );
+        // Changes without a model leave the level alone.
+        assert_eq!(
+            apply(&default, ChatModelChange::Context(None)).thinking,
+            Some(ReasoningLevel::Xhigh)
+        );
     }
 
     #[test]

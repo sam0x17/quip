@@ -131,7 +131,9 @@ impl ModelChoice {
     /// The change that gives a chat this choice, or `None` when its saved
     /// preferences already match. The level is clamped to the chosen model,
     /// or to the chat's current one without a choice, as Pi clamps it; a
-    /// model without levels takes none.
+    /// model without levels takes none. A model change carries the level
+    /// even when the chat has it, because a model switch without one takes
+    /// the saved level for the new model, as in Pi.
     pub fn change(&self, state: &ChatModelState) -> Option<ChatModelChange> {
         let mut changes = Vec::new();
         if let Some(id) = &self.model
@@ -139,11 +141,12 @@ impl ModelChoice {
         {
             changes.push(ChatModelChange::Model(id.clone()));
         }
+        let switching = !changes.is_empty();
         let id = self.model.as_deref().unwrap_or(&state.display.model);
         let model = state.models.iter().find(|candidate| candidate.id == id);
         if let Some(change) = self
             .thinking
-            .and_then(|level| thinking_change(level, model, state))
+            .and_then(|level| thinking_change(level, model, state, switching))
         {
             changes.push(change);
         }
@@ -157,16 +160,18 @@ impl ModelChoice {
 
 /// The change that applies Pi's `level` to the chat once `model` is
 /// selected, clamped to the levels that model offers, or `None` when it
-/// offers none or the chat already has the clamped level.
+/// offers none or, without a model switch, the chat already has the
+/// clamped level.
 fn thinking_change(
     level: PiThinkingLevel,
     model: Option<&ChatModel>,
     state: &ChatModelState,
+    switching: bool,
 ) -> Option<ChatModelChange> {
     let offered = model.map_or(&[][..], |model| &model.thinking_levels[..]);
     level
         .clamp(offered)
-        .filter(|level| state.preferences.thinking != Some(*level))
+        .filter(|level| switching || state.preferences.thinking != Some(*level))
         .map(ChatModelChange::Thinking)
 }
 
@@ -493,6 +498,16 @@ mod tests {
         assert_eq!(
             choice(None, Some(PiThinkingLevel::High)).change(&state(off_only)),
             None
+        );
+        // A model switch carries the level the chat already has, so a level
+        // saved for the new model does not replace it.
+        assert_eq!(
+            choice(Some("qwen4-abliterated"), Some(PiThinkingLevel::High))
+                .change(&state(saved.clone())),
+            Some(ChatModelChange::Batch(vec![
+                ChatModelChange::Model("qwen4-abliterated".into()),
+                ChatModelChange::Thinking(ReasoningLevel::High),
+            ]))
         );
         // A chat following the daemon default still saves an explicit choice.
         assert_eq!(

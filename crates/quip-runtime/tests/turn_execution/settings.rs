@@ -735,3 +735,103 @@ async fn saved_thinking_levels_apply_from_the_next_turn_clamped_to_the_model() {
     drop(client);
     daemon.stop().await;
 }
+
+/// A model switch without a level takes the level saved for the new model,
+/// or the saved default, in place of the chat's own level, as Pi's model
+/// switch does. A switch that sets a level keeps it, and once the chat
+/// follows the saved levels a later save reaches it.
+#[tokio::test]
+async fn a_model_switch_takes_the_saved_level_for_the_new_model() {
+    use super::chat_models::{change, state};
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client, store) = thinking_daemon(&fixture, &endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let initial = state(&mut client, session.id).await;
+    let own = change(
+        &mut client,
+        &initial,
+        ChatModelChange::Thinking(ReasoningLevel::Low),
+    )
+    .await;
+
+    // Nothing saved applies, so the chat keeps its level.
+    let kept = change(
+        &mut client,
+        &own,
+        ChatModelChange::Model("alternate".into()),
+    )
+    .await;
+    assert_eq!(kept.preferences.thinking, Some(ReasoningLevel::Low));
+    assert_eq!(kept.display.thinking, "low");
+
+    save_thinking(
+        &store,
+        ThinkingPreferences {
+            default: None,
+            models: [("primary".to_owned(), "xhigh".to_owned())].into(),
+        },
+    );
+    // Saving changes no chat's own level.
+    assert_eq!(state(&mut client, session.id).await.display.thinking, "low");
+    let switched = change(&mut client, &kept, ChatModelChange::Model("primary".into())).await;
+    assert_eq!(switched.preferences.thinking, None);
+    assert_eq!(switched.display.thinking, "xhigh");
+    let run = turn(&mut client, &session, "first").await;
+    let (mut stream, body) = request(&listener).await;
+    assert_eq!(
+        (body["model"].as_str(), effort(&body)),
+        (Some("primary"), "xhigh")
+    );
+    reply(&mut stream, &stop()).await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+
+    // A level in the same change is kept.
+    let chosen = change(
+        &mut client,
+        &switched,
+        ChatModelChange::Batch(vec![
+            ChatModelChange::Model("alternate".into()),
+            ChatModelChange::Thinking(ReasoningLevel::Off),
+        ]),
+    )
+    .await;
+    assert_eq!(chosen.preferences.thinking, Some(ReasoningLevel::Off));
+    assert_eq!(chosen.display.thinking, "off");
+
+    // A saved default applies to a model without its own saved level.
+    save_thinking(
+        &store,
+        ThinkingPreferences {
+            default: Some(PiThinkingLevel::Minimal),
+            models: [("primary".to_owned(), "xhigh".to_owned())].into(),
+        },
+    );
+    let chosen = state(&mut client, session.id).await;
+    assert_eq!(chosen.display.thinking, "off");
+    let defaulted = change(
+        &mut client,
+        &chosen,
+        ChatModelChange::Model("alternate".into()),
+    )
+    .await;
+    assert_eq!(defaulted.preferences.thinking, None);
+    assert_eq!(defaulted.display.thinking, "low");
+    // The chat now follows the saved levels, so a later save reaches it.
+    save_thinking(
+        &store,
+        ThinkingPreferences {
+            default: Some(PiThinkingLevel::Max),
+            models: [("primary".to_owned(), "xhigh".to_owned())].into(),
+        },
+    );
+    assert_eq!(
+        state(&mut client, session.id).await.display.thinking,
+        "xhigh"
+    );
+    drop(client);
+    daemon.stop().await;
+}
