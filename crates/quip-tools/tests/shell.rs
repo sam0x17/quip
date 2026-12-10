@@ -1001,13 +1001,14 @@ async fn a_long_call_detaches_and_its_job_reports_the_exit() {
     assert_eq!(job.identity().pid, pid);
     assert_eq!(job.command(), command);
     assert!(job.remaining() <= job.timeout());
-    let end = tokio::spawn(job.finish(Cancellation::new()));
+    let end = tokio::spawn(job.finish(Cancellation::new(), Cancellation::new()));
     tokio::task::spawn_blocking(move || fs::write(gate, "go\n"))
         .await
         .unwrap()
         .unwrap();
     let end = tokio::time::timeout(Duration::from_secs(10), end)
         .await
+        .unwrap()
         .unwrap()
         .unwrap();
     assert_eq!(end.exit_code, Some(3));
@@ -1057,7 +1058,11 @@ async fn a_job_keeps_its_timeout_and_can_be_killed_or_released() {
         .await
         .unwrap();
     assert_eq!(result.structured_content["status"], "detached");
-    let end = jobs.take().finish(Cancellation::new()).await;
+    let end = jobs
+        .take()
+        .finish(Cancellation::new(), Cancellation::new())
+        .await
+        .unwrap();
     assert!(end.timed_out && !end.killed);
     assert_eq!(end.exit_code, Some(128 + 9));
     assert_eq!(end.tail.len(), 2048);
@@ -1072,9 +1077,9 @@ async fn a_job_keeps_its_timeout_and_can_be_killed_or_released() {
     let job = jobs.take();
     let identity = job.identity().clone();
     let kill = Cancellation::new();
-    let end = tokio::spawn(job.finish(kill.clone()));
+    let end = tokio::spawn(job.finish(kill.clone(), Cancellation::new()));
     kill.cancel();
-    let end = end.await.unwrap();
+    let end = end.await.unwrap().unwrap();
     assert!(end.killed && !end.timed_out);
     assert_eq!(
         quip_tools::process::liveness(&identity),
@@ -1089,7 +1094,10 @@ async fn a_job_keeps_its_timeout_and_can_be_killed_or_released() {
         .unwrap();
     let job = jobs.take();
     let identity = job.identity().clone();
-    job.release();
+    let release = Cancellation::new();
+    let watched = tokio::spawn(job.finish(Cancellation::new(), release.clone()));
+    release.cancel();
+    assert_eq!(watched.await.unwrap(), None);
     assert_eq!(
         quip_tools::process::liveness(&identity),
         quip_tools::process::Liveness::Running

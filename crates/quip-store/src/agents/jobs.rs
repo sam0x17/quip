@@ -13,6 +13,8 @@ pub struct NewJob {
     pub tool_id: ToolInvocationId,
     pub command: String,
     pub process: ProcessIdentity,
+    /// When its call started the command.
+    pub started_at: TimestampMs,
     pub timeout_at: TimestampMs,
 }
 
@@ -114,7 +116,7 @@ impl Store {
                 job.process.process_group,
                 job.process.start_identity,
                 job.process.boot_identity,
-                sql_integer(now)?,
+                sql_integer(job.started_at.min(now))?,
                 sql_integer(job.timeout_at.max(now))?,
             ],
         )?;
@@ -134,6 +136,24 @@ impl Store {
     /// A job of the session that is still running, if any.
     pub fn running_job(&self, session_id: SessionId) -> Result<Option<JobId>> {
         running_job(&self.connection, session_id)
+    }
+
+    /// Whether mail that needs a reply waits unread for the session: a
+    /// question, a redirect, or anything the user sent. It makes a long
+    /// `bash` call of the session detach.
+    pub fn reply_needed_mail(&self, session_id: SessionId) -> Result<bool> {
+        if !schema_available(&self.connection)? {
+            return Ok(false);
+        }
+        Ok(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM mail m JOIN agent_mail a ON a.id = m.id
+                 JOIN mailbox_cursors b ON b.session_id = m.recipient
+             WHERE m.recipient = ?1 AND m.sequence > b.consumed AND m.sender != m.recipient
+               AND (json_extract(m.record, '$.mail.kind') IN ('question','redirect')
+                    OR json_extract(a.record, '$.origin') = 'user'))",
+            [session_id.to_string()],
+            |row| row.get(0),
+        )?)
     }
 
     /// Running jobs whose chat was deleted or whose agent was cancelled.
@@ -389,13 +409,10 @@ fn exit_text(job: &JobRecord, by_user: bool, tail: &str, notes: &[String]) -> St
         text.push_str("\nIt printed nothing.");
     } else {
         text.push_str("\nThe end of its output:\n");
-        text.push_str(tail);
-        if !tail.ends_with('\n') {
-            text.push('\n');
-        }
+        text.push_str(tail.trim_end_matches('\n'));
     }
     if job.output.is_some() {
-        text.push_str("Its full output is attached.");
+        text.push_str("\nIts full output is attached.");
     }
     text
 }

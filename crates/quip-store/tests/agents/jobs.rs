@@ -43,7 +43,9 @@ fn job(fixture: &Fixture, lease: RunLease, tool: ToolInvocationId) -> NewJob {
             boot_identity: "boot".into(),
             process_group: Some(4123),
         },
-        timeout_at: 120_004,
+        // The call started its command a second before it detached.
+        started_at: 3,
+        timeout_at: 120_003,
     }
 }
 
@@ -87,7 +89,7 @@ fn jobs_detach_under_limits_and_their_end_wakes_the_chat_once() {
     assert_eq!(record.id, detached.id);
     assert_eq!(record.tool_id, first);
     assert_eq!(record.process, detached.process);
-    assert_eq!((record.started_at, record.timeout_at), (4, 120_004));
+    assert_eq!((record.started_at, record.timeout_at), (3, 120_003));
     assert_eq!(record.state, JobState::Running);
     assert_eq!(
         fixture.store.running_job(fixture.root).unwrap(),

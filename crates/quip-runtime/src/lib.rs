@@ -58,7 +58,7 @@ pub use browser::LightpandaConfig;
 pub use client::{Client, proxy_rpc, reconciliation};
 pub use environment::EnvironmentStore;
 #[cfg(feature = "server")]
-pub use execution::ExecutionConfig;
+pub use execution::{ExecutionConfig, JobConfig};
 pub use lifecycle::read_shutdown_receipt;
 #[cfg(feature = "client")]
 pub use lifecycle::{abort_shutdown, commit_shutdown, lifecycle_status, prepare_shutdown};

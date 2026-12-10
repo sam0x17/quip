@@ -1,0 +1,1055 @@
+//! Detached shell jobs, end to end: a long `bash` call that mail needing a
+//! reply detaches, the job's end as status mail, and the waits, limits,
+//! kills and restarts around it.
+
+use super::*;
+
+/// A stand-in for `quip __exec-gate`, which this test binary cannot serve
+/// because it has a harness. It takes the command from the gate's JSON
+/// frame, which these tests keep free of quotes and backslashes, and
+/// replaces itself with the shell, which keeps its process identity.
+const EXEC_HELPER: &str = r#"#!/bin/sh
+[ "$1" = "__exec-gate" ] || exit 64
+frame=$(/usr/bin/tail -c +5)
+command=${frame#*'"command":"'}
+command=${command%'"}'}
+exec /bin/sh -c "$command"
+"#;
+
+const NEWS: &str = "The fixture moved to the second directory.";
+const MORE_NEWS: &str = "The second directory has two fixtures.";
+
+/// The fixture's configuration with a real shell: `runs` active runs and
+/// `slots` inference slots, no spacing between mail-started turns, and a
+/// `bash` call that may detach after 200 ms.
+fn job_config(fixture: &Fixture, endpoint: &str, (runs, slots): (usize, usize)) -> ExecutionConfig {
+    let helper = fixture.paths.state.with_file_name("exec-helper");
+    fs::write(&helper, EXEC_HELPER).unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut config = ExecutionConfig::qwen(endpoint, "fixture-qwen", helper, 65_536, 4096).unwrap();
+    config.max_active_runs = runs;
+    config.inference_slots = slots;
+    config.mail_limits.spacing_ms = 0;
+    config.jobs.detach_after = Duration::from_millis(200);
+    config.jobs.poll = Duration::from_millis(50);
+    config
+}
+
+/// A FIFO that a command blocks on until the test opens it.
+struct Gate(PathBuf);
+
+impl Gate {
+    fn new(fixture: &Fixture, name: &str) -> Self {
+        let path = fixture.paths.state.with_file_name(name);
+        let made = std::process::Command::new("/usr/bin/mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        Self(path)
+    }
+
+    /// A build that prints, waits for the gate, prints again and exits with
+    /// `code`.
+    fn build(&self, code: i32) -> String {
+        format!(
+            "echo building; read go < {}; echo built; exit {code}",
+            self.0.display()
+        )
+    }
+
+    /// A build that stops writing once it starts, so it outlives the daemon
+    /// that started it, then waits for the gate.
+    fn quiet_build(&self) -> String {
+        format!(
+            "echo building; exec >/dev/null 2>&1; read go < {}; exit 0",
+            self.0.display()
+        )
+    }
+
+    /// Let the command waiting on the gate continue.
+    async fn open(&self) {
+        bounded(async {
+            loop {
+                match tokio::net::unix::pipe::OpenOptions::new().open_sender(&self.0) {
+                    Ok(mut sender) => {
+                        sender.write_all(b"go\n").await.unwrap();
+                        return;
+                    }
+                    // The command has not opened the gate yet.
+                    Err(error)
+                        if error.raw_os_error() == Some(rustix::io::Errno::NXIO.raw_os_error()) =>
+                    {
+                        sleep(Duration::from_millis(10)).await;
+                    }
+                    Err(error) => panic!("could not open the gate: {error}"),
+                }
+            }
+        })
+        .await;
+    }
+}
+
+/// Provider requests taken by sender, root or child, in whatever order they
+/// arrive. A request of the other side stays open until taken, so the
+/// configuration must let both be open together.
+struct Requests<'a> {
+    listener: &'a TcpListener,
+    held: Vec<(TcpStream, Value)>,
+}
+
+impl<'a> Requests<'a> {
+    fn new(listener: &'a TcpListener) -> Self {
+        Self {
+            listener,
+            held: Vec::new(),
+        }
+    }
+
+    async fn root(&mut self) -> (TcpStream, Value) {
+        self.next(false).await
+    }
+
+    async fn child(&mut self) -> (TcpStream, Value) {
+        self.next(true).await
+    }
+
+    async fn next(&mut self, child: bool) -> (TcpStream, Value) {
+        if let Some(index) = self
+            .held
+            .iter()
+            .position(|(_, body)| from_child(body) == child)
+        {
+            return self.held.remove(index);
+        }
+        loop {
+            let (stream, body) = request(self.listener).await;
+            if from_child(&body) == child {
+                return (stream, body);
+            }
+            self.held.push((stream, body));
+        }
+    }
+
+    /// No turn is waiting for the model or starts within `wait`.
+    async fn none(&mut self, wait: Duration) {
+        assert!(self.held.is_empty());
+        assert!(timeout(wait, self.listener.accept()).await.is_err());
+    }
+}
+
+fn bash(id: &str, command: &str) -> String {
+    tool(id, "bash", json!({"command": command}))
+}
+
+/// Several tool calls in one response.
+fn tools(calls: &[(&str, &str, Value)]) -> String {
+    let calls = calls
+        .iter()
+        .enumerate()
+        .map(|(index, (id, name, arguments))| {
+            json!({"index": index, "id": id, "type": "function",
+                "function": {"name": name, "arguments": arguments.to_string()}})
+        })
+        .collect::<Vec<_>>();
+    delta(json!({"tool_calls": calls}), json!("tool_calls")) + "data: [DONE]\n\n"
+}
+
+async fn spawn_shared_child(
+    client: &mut Client,
+    parent: SessionId,
+    objective: &str,
+) -> AgentRecord {
+    let spawn = AgentControlRequest {
+        id: CommandId::new(),
+        session_id: parent,
+        command: AgentUserCommand::Spawn(Box::new(AgentSpawnArgs {
+            name: None,
+            objective: objective.into(),
+            model: None,
+            workspace: Some(AgentWorkspaceChoice::Shared),
+            permissions: None,
+        })),
+    };
+    let AgentCommandResult::Agent(child) = control(client, &spawn).await.result else {
+        panic!("expected a child receipt");
+    };
+    *child
+}
+
+/// The session's `bash` call once its command runs, with the call's run.
+async fn running_bash(client: &mut Client, session: SessionId) -> (Run, ToolInvocation) {
+    bounded(async {
+        loop {
+            if let ServerResult::ActiveRun(Some(run)) = ask(
+                client,
+                ClientAction::GetActiveRun {
+                    session_id: session,
+                },
+            )
+            .await
+                && let Some(tool) = invocations(client, run.id).await.into_iter().find(|tool| {
+                    tool.name == "bash"
+                        && tool.state == ToolState::Started
+                        && tool.process.is_some()
+                })
+            {
+                return (run, tool);
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+}
+
+async fn tool_now(client: &mut Client, call: &ToolInvocation) -> ToolInvocation {
+    invocations(client, call.run_id)
+        .await
+        .into_iter()
+        .find(|tool| tool.id == call.id)
+        .unwrap()
+}
+
+async fn jobs(client: &mut Client, session_id: Option<SessionId>) -> Vec<JobRecord> {
+    let ServerResult::Jobs(jobs) = ask(client, ClientAction::ListJobs { session_id }).await else {
+        panic!("expected jobs");
+    };
+    jobs
+}
+
+/// Wait until none of the session's jobs runs.
+async fn no_jobs(client: &mut Client, session_id: Option<SessionId>) {
+    bounded(async {
+        while !jobs(client, session_id).await.is_empty() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
+/// The call settled with its provisional result, a known success that names
+/// the running job it detached into. Returns that job.
+async fn detached(client: &mut Client, call: &ToolInvocation) -> JobRecord {
+    let tool = tool_now(client, call).await;
+    assert_eq!(tool.state, ToolState::Settled, "{tool:?}");
+    let outcome = tool.outcome.unwrap();
+    assert!(!outcome.is_error, "{outcome:?}");
+    let shown = &outcome.structured_content;
+    assert_eq!(shown["status"], "detached", "{outcome:?}");
+    assert_eq!(shown["outcome_unknown"], false);
+    assert_eq!(shown["note"], JOB_DETACHED_NOTE);
+    let job = jobs(client, Some(tool.session_id))
+        .await
+        .into_iter()
+        .find(|job| job.tool_id == tool.id)
+        .expect("the detached call's job runs");
+    assert_eq!(shown["job"], job.id.to_string());
+    assert_eq!(shown["pid"], job.process.pid);
+    assert_eq!(job.state, JobState::Running);
+    assert_eq!(Some(&job.process), tool.process.as_ref());
+    job
+}
+
+/// The newest message of the session, which `body` read, is a job's end
+/// notice that Quip sent the session about itself. Returns its event and
+/// text.
+async fn job_notice(client: &mut Client, session: SessionId, body: &Value) -> (MailEvent, String) {
+    let item = newest_mail(client, session).await;
+    assert_eq!(item.item.mail.kind, MailKind::Status, "{item:?}");
+    assert_eq!((item.item.mail.from, item.item.mail.to), (session, session));
+    assert_model_mail(body, &item.item.mail.body, AgentMailOrigin::System);
+    let event = item.context.unwrap().event.unwrap();
+    (event, item.item.mail.body)
+}
+
+/// Ends the session's current turn with a short reply.
+async fn close(client: &mut Client, session: SessionId, mut call: TcpStream, text: &str) {
+    let run = active_run(client, session).await;
+    say(&mut call, text).await;
+    assert_eq!(
+        finished_run(client, run.id).await.state,
+        RunState::Completed
+    );
+}
+
+/// A question to a chat whose `bash` call has run for a while detaches the
+/// call: it settles with a provisional result, the chat's next request reads
+/// the question, and the command's exit arrives later as status mail.
+#[tokio::test]
+async fn question_detaches_a_long_bash_call() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(job_config(&fixture, &endpoint, (4, 4))))
+        .await;
+    let gate = Gate::new(&fixture, "gate");
+    let root = fixture.session(&mut client).await;
+    let mut requests = Requests::new(&listener);
+    let run = start_turn(&mut client, &root).await;
+    let (mut call, _) = requests.root().await;
+    reply(&mut call, &bash("build", &gate.build(3))).await;
+    let (_, build) = running_bash(&mut client, root.id).await;
+
+    // A child asks the root while the build runs.
+    let child = spawn_research_child(
+        &mut client,
+        root.id,
+        "Ask the parent which value to report, then report it.",
+    )
+    .await;
+    let (mut call, _) = requests.child().await;
+    ask_parent(&mut call, root.id).await;
+    let (mut call, _) = requests.child().await;
+    say(&mut call, "I will wait for the parent's answer.").await;
+
+    // The question detaches the build, and the root's next request reads
+    // both the provisional result and the question.
+    let (mut call, body) = requests.root().await;
+    assert_model_mail(&body, QUESTION, AgentMailOrigin::Agent);
+    let job = detached(&mut client, &build).await;
+    let text = body["messages"].to_string();
+    assert!(text.contains(JOB_DETACHED_NOTE), "{text}");
+    assert!(text.contains(&job.id.to_string()), "{text}");
+    let outcome = tool_now(&mut client, &build).await.outcome.unwrap();
+    assert!(
+        outcome.structured_content["output_so_far"]
+            .as_str()
+            .unwrap()
+            .contains("building"),
+        "{outcome:?}"
+    );
+    let question = inbox(&mut client, root.id)
+        .await
+        .into_iter()
+        .find(|item| item.item.mail.kind == MailKind::Question)
+        .unwrap()
+        .item
+        .mail
+        .id;
+    answer_child(&mut call, child.id, question).await;
+    let (call, _) = requests.root().await;
+    close(&mut client, root.id, call, "Answered. The build continues.").await;
+    assert_eq!(
+        get_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+
+    // The child reports, and its completion wakes the root.
+    let (mut call, body) = requests.child().await;
+    assert!(body["messages"].to_string().contains(ANSWER));
+    say(&mut call, RESULT).await;
+    child_at(&mut client, child.id, AgentState::Complete).await;
+    let (call, _) = requests.root().await;
+    close(&mut client, root.id, call, "Noted.").await;
+
+    // The build's exit wakes the root as status mail.
+    assert_eq!(jobs(&mut client, None).await, std::slice::from_ref(&job));
+    gate.open().await;
+    let (call, body) = requests.root().await;
+    let (event, text) = job_notice(&mut client, root.id, &body).await;
+    assert!(
+        matches!(
+            &event,
+            MailEvent::JobExited { job: id, exit_code: Some(3), timed_out: false, killed_by_user: false, tail, output: None }
+                if *id == job.id && tail.contains("building\nbuilt")
+        ),
+        "{event:?}"
+    );
+    assert!(
+        text.starts_with(&format!(
+            "Your background command `{}` (job {}) failed with exit code 3.",
+            gate.build(3),
+            job.id
+        )),
+        "{text}"
+    );
+    close(&mut client, root.id, call, "The build failed; I will look.").await;
+    assert!(jobs(&mut client, None).await.is_empty());
+    assert_no_unknown_effects(&mut client, &[root.id, child.id]).await;
+    daemon.stop().await;
+}
+
+/// Updates and status mail can wait for the end of a call, so they never
+/// detach one.
+#[tokio::test]
+async fn update_mail_never_detaches() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(job_config(&fixture, &endpoint, (4, 4))))
+        .await;
+    let gate = Gate::new(&fixture, "gate");
+    let root = fixture.session(&mut client).await;
+    let mut requests = Requests::new(&listener);
+    start_turn(&mut client, &root).await;
+    let (mut call, _) = requests.root().await;
+    reply(&mut call, &bash("build", &gate.build(0))).await;
+    let (_, build) = running_bash(&mut client, root.id).await;
+
+    // A child's update, then its completion, reach the root while it builds.
+    let child = spawn_research_child(&mut client, root.id, "Report the fixture value.").await;
+    let (mut call, _) = requests.child().await;
+    reply(
+        &mut call,
+        &send_call(
+            "news",
+            json!({"recipient": root.id, "kind": "update", "body": NEWS}),
+        ),
+    )
+    .await;
+    let (mut call, _) = requests.child().await;
+    say(&mut call, RESULT).await;
+    child_at(&mut client, child.id, AgentState::Complete).await;
+    sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        tool_now(&mut client, &build).await.state,
+        ToolState::Started
+    );
+    assert!(jobs(&mut client, None).await.is_empty());
+
+    // The build finishes in the foreground.
+    gate.open().await;
+    let (call, body) = requests.root().await;
+    assert_model_mail(&body, NEWS, AgentMailOrigin::Agent);
+    let outcome = tool_now(&mut client, &build).await.outcome.unwrap();
+    assert_eq!(outcome.structured_content["exit_code"], 0, "{outcome:?}");
+    assert!(outcome.structured_content.get("status").is_none());
+    let [ContentBlock::Text { text }] = &outcome.content[..] else {
+        panic!("expected one text block: {outcome:?}");
+    };
+    assert!(text.contains("built"), "{text}");
+    close(&mut client, root.id, call, "Built.").await;
+    assert_no_unknown_effects(&mut client, &[root.id, child.id]).await;
+    daemon.stop().await;
+}
+
+/// An agent whose turn ends while its command runs in the background waits
+/// for the command instead of completing, and the exit wakes it.
+#[tokio::test]
+async fn agent_with_a_running_job_settles_waiting_and_wakes_on_exit() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(job_config(&fixture, &endpoint, (4, 4))))
+        .await;
+    let gate = Gate::new(&fixture, "gate");
+    let root = fixture.session(&mut client).await;
+    let mut requests = Requests::new(&listener);
+    let child = spawn_shared_child(&mut client, root.id, "Build the project.").await;
+    let (mut call, _) = requests.child().await;
+    reply(&mut call, &bash("build", &gate.build(0))).await;
+    let (_, build) = running_bash(&mut client, child.id).await;
+
+    // The user's update detaches the build.
+    const CHANGELOG: &str = "Also update the changelog.";
+    user_mail(
+        &mut client,
+        (root.id, child.id),
+        MailKind::Update,
+        CHANGELOG,
+    )
+    .await;
+    let (mut call, body) = requests.child().await;
+    assert_model_mail(&body, CHANGELOG, AgentMailOrigin::User);
+    let job = detached(&mut client, &build).await;
+    say(&mut call, "The build runs in the background.").await;
+    let waiting = child_at(&mut client, child.id, AgentState::Waiting).await;
+    assert_eq!(
+        waiting.reason.as_deref(),
+        Some("background command running")
+    );
+    let ServerResult::MailboxSummary(summary) = ask(
+        &mut client,
+        ClientAction::GetMailboxSummary {
+            session_id: child.id,
+        },
+    )
+    .await
+    else {
+        panic!("expected a mailbox summary");
+    };
+    assert_eq!(summary.jobs.len(), 1);
+    assert_eq!(summary.jobs[0].id, job.id);
+    assert!(summary.jobs[0].label.starts_with("echo building"));
+    requests.none(Duration::from_millis(300)).await;
+
+    // The exit wakes the child, which then completes.
+    gate.open().await;
+    let (mut call, body) = requests.child().await;
+    let (event, text) = job_notice(&mut client, child.id, &body).await;
+    assert!(
+        matches!(event, MailEvent::JobExited { job: id, exit_code: Some(0), .. } if id == job.id),
+        "{event:?}"
+    );
+    assert!(
+        text.contains("finished successfully (exit code 0)."),
+        "{text}"
+    );
+    say(&mut call, RESULT).await;
+    let done = child_at(&mut client, child.id, AgentState::Complete).await;
+    assert_eq!(done.result.unwrap().summary, RESULT);
+    let (call, _) = requests.root().await;
+    close(&mut client, root.id, call, "Noted.").await;
+    assert_no_unknown_effects(&mut client, &[root.id, child.id]).await;
+    daemon.stop().await;
+}
+
+/// A root's turn completes while its command runs in the background, and the
+/// exit starts the root's next turn.
+#[tokio::test]
+async fn root_with_a_running_job_is_woken_by_its_exit() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(job_config(&fixture, &endpoint, (4, 4))))
+        .await;
+    let gate = Gate::new(&fixture, "gate");
+    let root = fixture.session(&mut client).await;
+    let child = super::answers::finished_child(&mut client, &listener, root.id).await;
+    let mut requests = Requests::new(&listener);
+    let run = start_turn(&mut client, &root).await;
+    let (mut call, _) = requests.root().await;
+    reply(&mut call, &bash("build", &gate.build(0))).await;
+    let (_, build) = running_bash(&mut client, root.id).await;
+
+    // The user, acting as the child, sends news; it detaches the build.
+    user_mail(&mut client, (child.id, root.id), MailKind::Update, NEWS).await;
+    let (call, body) = requests.root().await;
+    assert_model_mail(&body, NEWS, AgentMailOrigin::User);
+    let job = detached(&mut client, &build).await;
+    close(&mut client, root.id, call, "Noted. The build continues.").await;
+    assert_eq!(
+        get_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    requests.none(Duration::from_millis(300)).await;
+
+    // The exit starts a turn.
+    gate.open().await;
+    let (call, body) = requests.root().await;
+    let (event, _) = job_notice(&mut client, root.id, &body).await;
+    assert!(
+        matches!(event, MailEvent::JobExited { job: id, exit_code: Some(0), .. } if id == job.id),
+        "{event:?}"
+    );
+    let woken = active_run(&mut client, root.id).await;
+    assert_ne!(woken.id, run.id);
+    let started = run_origin(&mut client, woken.id).await.unwrap();
+    assert!(started.mail_started, "{started:?}");
+    close(&mut client, root.id, call, "Built.").await;
+    assert_no_unknown_effects(&mut client, &[root.id, child.id]).await;
+    daemon.stop().await;
+}
+
+/// A goal whose attempt leaves a command running waits for that job, and the
+/// exit readies its next attempt, which reads the exit.
+#[tokio::test]
+async fn goal_waits_on_its_running_job() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(job_config(&fixture, &endpoint, (4, 4))))
+        .await;
+    let gate = Gate::new(&fixture, "gate");
+    let root = fixture.session(&mut client).await;
+    let child = super::answers::finished_child(&mut client, &listener, root.id).await;
+    let mut requests = Requests::new(&listener);
+    let create = GoalRequest {
+        id: CommandId::new(),
+        session_id: root.id,
+        command: GoalUserCommand::Create {
+            spec: GoalSpec {
+                objective: "Build the project and report the result.".into(),
+                criteria: vec!["The build ran.".into()],
+            },
+        },
+    };
+    let goal = GoalId(create.id.0);
+    let ServerResult::GoalCommand(_) =
+        ask(&mut client, ClientAction::GoalCommand(Box::new(create))).await
+    else {
+        panic!("expected goal receipt");
+    };
+    let (mut call, _) = requests.root().await;
+    reply(&mut call, &bash("build", &gate.build(0))).await;
+    let (_, build) = running_bash(&mut client, root.id).await;
+    user_mail(&mut client, (child.id, root.id), MailKind::Update, NEWS).await;
+    let (mut call, body) = requests.root().await;
+    assert_model_mail(&body, NEWS, AgentMailOrigin::User);
+    let job = detached(&mut client, &build).await;
+    say(&mut call, "The build runs in the background.").await;
+
+    // The goal waits on the job, and no attempt starts meanwhile.
+    let view = bounded(async {
+        loop {
+            let ServerResult::Goal(Some(view)) = ask(
+                &mut client,
+                ClientAction::GetGoal {
+                    session_id: root.id,
+                    goal_id: Some(goal),
+                },
+            )
+            .await
+            else {
+                panic!("expected goal view");
+            };
+            if view.record.checkpoint.status == GoalStatusKind::Waiting
+                && view.record.checkpoint.attempt.is_none()
+            {
+                break view;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert_eq!(
+        view.reason.as_deref(),
+        Some(format!("Job {{ job: {:?} }}", job.id).as_str())
+    );
+    requests.none(Duration::from_millis(300)).await;
+
+    // The exit readies the next attempt, which reads it.
+    gate.open().await;
+    let (mut call, body) = requests.root().await;
+    let (event, _) = job_notice(&mut client, root.id, &body).await;
+    assert!(
+        matches!(event, MailEvent::JobExited { job: id, exit_code: Some(0), .. } if id == job.id),
+        "{event:?}"
+    );
+    assert!(body.to_string().contains("The build ran."));
+    say(&mut call, "The build finished.").await;
+    assert_no_unknown_effects(&mut client, &[root.id]).await;
+    daemon.stop().await;
+}
+
+/// A chat at its job limit keeps a long call in the foreground.
+#[tokio::test]
+async fn job_limit_prevents_detach() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let mut config = job_config(&fixture, &endpoint, (4, 4));
+    config.jobs.limits.per_session = 1;
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let (first, second) = (Gate::new(&fixture, "first"), Gate::new(&fixture, "second"));
+    let root = fixture.session(&mut client).await;
+    let child = super::answers::finished_child(&mut client, &listener, root.id).await;
+    let mut requests = Requests::new(&listener);
+    start_turn(&mut client, &root).await;
+    let (mut call, _) = requests.root().await;
+    reply(&mut call, &bash("first", &first.build(0))).await;
+    let (_, build) = running_bash(&mut client, root.id).await;
+    user_mail(&mut client, (child.id, root.id), MailKind::Update, NEWS).await;
+    let (mut call, _) = requests.root().await;
+    let job = detached(&mut client, &build).await;
+
+    // The second long call stays in the foreground despite the news.
+    reply(&mut call, &bash("second", &second.build(0))).await;
+    let (_, held) = running_bash(&mut client, root.id).await;
+    user_mail(
+        &mut client,
+        (child.id, root.id),
+        MailKind::Update,
+        MORE_NEWS,
+    )
+    .await;
+    sleep(Duration::from_millis(600)).await;
+    assert_eq!(tool_now(&mut client, &held).await.state, ToolState::Started);
+    assert_eq!(
+        jobs(&mut client, Some(root.id)).await,
+        std::slice::from_ref(&job)
+    );
+    second.open().await;
+    let (call, body) = requests.root().await;
+    assert_model_mail(&body, MORE_NEWS, AgentMailOrigin::User);
+    let outcome = tool_now(&mut client, &held).await.outcome.unwrap();
+    assert_eq!(outcome.structured_content["exit_code"], 0, "{outcome:?}");
+    close(&mut client, root.id, call, "One build remains.").await;
+
+    first.open().await;
+    let (call, body) = requests.root().await;
+    let (event, _) = job_notice(&mut client, root.id, &body).await;
+    assert!(
+        matches!(event, MailEvent::JobExited { job: id, .. } if id == job.id),
+        "{event:?}"
+    );
+    close(&mut client, root.id, call, "Both built.").await;
+    assert_no_unknown_effects(&mut client, &[root.id, child.id]).await;
+    daemon.stop().await;
+}
+
+/// A job keeps its call's timeout, and reaching it is a known failure.
+#[tokio::test]
+async fn detached_job_timeout_is_a_known_failure() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(job_config(&fixture, &endpoint, (4, 4))))
+        .await;
+    let root = fixture.session(&mut client).await;
+    let child = super::answers::finished_child(&mut client, &listener, root.id).await;
+    let mut requests = Requests::new(&listener);
+    start_turn(&mut client, &root).await;
+    let (mut call, _) = requests.root().await;
+    const SLOW: &str = "echo started; sleep 30";
+    reply(
+        &mut call,
+        &tool("slow", "bash", json!({"command": SLOW, "timeout": 2})),
+    )
+    .await;
+    let (_, build) = running_bash(&mut client, root.id).await;
+    user_mail(&mut client, (child.id, root.id), MailKind::Update, NEWS).await;
+    let (call, _) = requests.root().await;
+    let job = detached(&mut client, &build).await;
+    close(&mut client, root.id, call, "It runs.").await;
+
+    let (call, body) = requests.root().await;
+    let (event, text) = job_notice(&mut client, root.id, &body).await;
+    assert!(
+        matches!(
+            &event,
+            MailEvent::JobExited { job: id, timed_out: true, killed_by_user: false, tail, .. }
+                if *id == job.id && tail.contains("started")
+        ),
+        "{event:?}"
+    );
+    assert!(
+        text.starts_with(&format!(
+            "Your background command `{SLOW}` (job {}) reached its timeout and was stopped, a failure. Its call's 2-second limit still applied",
+            job.id
+        )),
+        "{text}"
+    );
+    assert_ne!(
+        quip_tools::process::liveness(&job.process),
+        quip_tools::process::Liveness::Running
+    );
+    close(&mut client, root.id, call, "It timed out.").await;
+    // The call's result stays the known, provisional one.
+    let outcome = tool_now(&mut client, &build).await.outcome.unwrap();
+    assert_eq!(outcome.structured_content["status"], "detached");
+    assert_no_unknown_effects(&mut client, &[root.id, child.id]).await;
+    daemon.stop().await;
+}
+
+/// Cancelling an agent, deleting a chat and the user's kill each stop the
+/// jobs they concern.
+#[tokio::test]
+async fn cancel_and_delete_kill_jobs() {
+    const SLOW: &str = "echo started; sleep 30";
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(job_config(&fixture, &endpoint, (4, 4))))
+        .await;
+    let root = fixture.session(&mut client).await;
+    let mut requests = Requests::new(&listener);
+
+    // The child's build detaches and the child waits for it.
+    let child = spawn_shared_child(&mut client, root.id, "Build the project.").await;
+    let (mut call, _) = requests.child().await;
+    reply(&mut call, &bash("child-build", SLOW)).await;
+    let (_, build) = running_bash(&mut client, child.id).await;
+    user_mail(&mut client, (root.id, child.id), MailKind::Update, NEWS).await;
+    let (mut call, _) = requests.child().await;
+    let child_job = detached(&mut client, &build).await;
+    say(&mut call, "The build runs.").await;
+    child_at(&mut client, child.id, AgentState::Waiting).await;
+
+    // The root detaches two builds.
+    start_turn(&mut client, &root).await;
+    let (mut call, _) = requests.root().await;
+    reply(&mut call, &bash("first", SLOW)).await;
+    let (_, build) = running_bash(&mut client, root.id).await;
+    user_mail(&mut client, (child.id, root.id), MailKind::Update, NEWS).await;
+    let (mut call, _) = requests.root().await;
+    let killed = detached(&mut client, &build).await;
+    reply(&mut call, &bash("second", SLOW)).await;
+    let (_, build) = running_bash(&mut client, root.id).await;
+    user_mail(
+        &mut client,
+        (child.id, root.id),
+        MailKind::Update,
+        MORE_NEWS,
+    )
+    .await;
+    let (call, _) = requests.root().await;
+    let deleted = detached(&mut client, &build).await;
+    close(&mut client, root.id, call, "Two builds run.").await;
+    assert_eq!(jobs(&mut client, None).await.len(), 3);
+
+    // The user kills the first; the root hears so.
+    let ServerResult::Jobs(ended) =
+        ask(&mut client, ClientAction::KillJob { job_id: killed.id }).await
+    else {
+        panic!("expected the killed job");
+    };
+    assert_eq!(ended.len(), 1);
+    assert_eq!((ended[0].id, ended[0].state), (killed.id, JobState::Killed));
+    let (call, body) = requests.root().await;
+    let (event, text) = job_notice(&mut client, root.id, &body).await;
+    assert!(
+        matches!(event, MailEvent::JobExited { job: id, killed_by_user: true, .. } if id == killed.id),
+        "{event:?}"
+    );
+    assert!(
+        text.starts_with(&format!(
+            "The user killed your background command `{SLOW}` (job {}).",
+            killed.id
+        )),
+        "{text}"
+    );
+    close(&mut client, root.id, call, "Noted.").await;
+
+    // Cancelling the child kills its job, and the root hears of the cancel.
+    let waiting = child_at(&mut client, child.id, AgentState::Waiting).await;
+    control(
+        &mut client,
+        &AgentControlRequest {
+            id: CommandId::new(),
+            session_id: root.id,
+            command: AgentUserCommand::Cancel {
+                agent_id: child.id,
+                expected_revision: waiting.revision,
+            },
+        },
+    )
+    .await;
+    child_at(&mut client, child.id, AgentState::Cancelled).await;
+    no_jobs(&mut client, Some(child.id)).await;
+    let (call, _) = requests.root().await;
+    close(&mut client, root.id, call, "Noted.").await;
+
+    // Deleting the root kills its last job.
+    assert!(archive(&mut client, &root).await.is_ok());
+    no_jobs(&mut client, None).await;
+    for job in [child_job, killed, deleted] {
+        assert_ne!(
+            quip_tools::process::liveness(&job.process),
+            quip_tools::process::Liveness::Running,
+            "{job:?}"
+        );
+    }
+    daemon.stop().await;
+}
+
+/// A graceful restart leaves jobs running. The next daemon re-attaches a job
+/// that still runs and reports one that ended meanwhile as lost, whose
+/// outcome is unknown; neither leaves the chat's mail waiting.
+#[tokio::test]
+async fn detached_job_survives_restart_or_is_reported_lost() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(job_config(&fixture, &endpoint, (4, 4))))
+        .await;
+    let gate = Gate::new(&fixture, "gate");
+    let root = fixture.session(&mut client).await;
+    let child = super::answers::finished_child(&mut client, &listener, root.id).await;
+    let mut requests = Requests::new(&listener);
+    start_turn(&mut client, &root).await;
+    let (mut call, _) = requests.root().await;
+    reply(&mut call, &bash("survives", &gate.quiet_build())).await;
+    let (_, build) = running_bash(&mut client, root.id).await;
+    user_mail(&mut client, (child.id, root.id), MailKind::Update, NEWS).await;
+    let (mut call, _) = requests.root().await;
+    let survives = detached(&mut client, &build).await;
+    const LOST: &str = "echo started; exec >/dev/null 2>&1; sleep 30";
+    reply(&mut call, &bash("lost", LOST)).await;
+    let (_, build) = running_bash(&mut client, root.id).await;
+    user_mail(
+        &mut client,
+        (child.id, root.id),
+        MailKind::Update,
+        MORE_NEWS,
+    )
+    .await;
+    let (call, _) = requests.root().await;
+    let lost = detached(&mut client, &build).await;
+    close(&mut client, root.id, call, "Both run.").await;
+
+    // Both outlive the daemon; one is killed while it is down.
+    drop(client);
+    daemon.stop().await;
+    use quip_tools::process::{Liveness, kill_group, liveness};
+    assert_eq!(liveness(&survives.process), Liveness::Running);
+    assert_eq!(liveness(&lost.process), Liveness::Running);
+    assert!(kill_group(&lost.process).unwrap());
+    bounded(async {
+        while liveness(&lost.process) == Liveness::Running {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+
+    let (daemon, mut client) = fixture
+        .start_config(Some(job_config(&fixture, &endpoint, (4, 4))))
+        .await;
+    let (call, body) = requests.root().await;
+    let (event, text) = job_notice(&mut client, root.id, &body).await;
+    assert_eq!(event, MailEvent::JobLost { job: lost.id });
+    assert_eq!(
+        text,
+        format!(
+            "Your background command `{LOST}` (job {}) was lost when Quip restarted: its process ended while Quip was stopped, so its outcome is unknown. Check what it changed before you rely on it.",
+            lost.id
+        )
+    );
+    close(&mut client, root.id, call, "Noted.").await;
+    let running = jobs(&mut client, None).await;
+    assert_eq!(running.len(), 1);
+    assert_eq!(running[0].id, survives.id);
+
+    // The re-attached job's exit is seen, without its exit code.
+    gate.open().await;
+    let (call, body) = requests.root().await;
+    let (event, text) = job_notice(&mut client, root.id, &body).await;
+    assert!(
+        matches!(event, MailEvent::JobExited { job: id, exit_code: None, timed_out: false, .. } if id == survives.id),
+        "{event:?}"
+    );
+    assert!(
+        text.contains("ended. Its exit code is unknown: Quip restarted while it ran."),
+        "{text}"
+    );
+    close(&mut client, root.id, call, "Noted.").await;
+    assert!(jobs(&mut client, None).await.is_empty());
+    assert_no_unknown_effects(&mut client, &[root.id, child.id]).await;
+    daemon.stop().await;
+}
+
+/// U1: a parent in a long build answers its child's question while the
+/// build runs, the child finishes, and the build's exit reaches the parent
+/// last.
+#[tokio::test]
+async fn parent_in_a_long_build_answers_its_child() {
+    for configuration in [(64, 1), (4, 2)] {
+        long_build_answers(configuration).await;
+    }
+}
+
+async fn long_build_answers(configuration: (usize, usize)) {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(job_config(&fixture, &endpoint, configuration)))
+        .await;
+    let gate = Gate::new(&fixture, "gate");
+    let root = fixture.session(&mut client).await;
+    let run = start_turn(&mut client, &root).await;
+    let (mut child, mut question, mut job) = (None, None, None);
+    let (mut root_turns, mut child_turns) = (Vec::new(), Vec::new());
+    let (mut completed, mut opened, mut built) = (false, false, false);
+    while !(built && child_turns.last() == Some(&"report")) {
+        let (mut stream, body) = request(&listener).await;
+        let text = body["messages"].to_string();
+        if from_child(&body) {
+            let child_id: AgentId = child.unwrap();
+            if child_turns.is_empty() {
+                child_turns.push("ask");
+                ask_parent(&mut stream, root.id).await;
+            } else if text.contains(ANSWER) {
+                child_turns.push("report");
+                say(&mut stream, RESULT).await;
+            } else if child_turns.len() == 1 {
+                child_turns.push("wait");
+                let asked = inbox(&mut client, root.id)
+                    .await
+                    .into_iter()
+                    .find(|item| item.item.mail.from == child_id)
+                    .unwrap();
+                wait_for_answer(&mut stream, asked.item.mail.id).await;
+            } else {
+                child_turns.push("promise");
+                say(&mut stream, "I will wait for the parent's answer.").await;
+            }
+        } else if root_turns.is_empty() {
+            root_turns.push("start");
+            reply(
+                &mut stream,
+                &tools(&[
+                    (
+                        "spawn",
+                        "agent_spawn",
+                        json!({"objective": "Ask the parent which value to report, then report it.", "workspace": "research"}),
+                    ),
+                    ("build", "bash", json!({"command": gate.build(0)})),
+                ]),
+            )
+            .await;
+            child = Some(
+                bounded(async {
+                    loop {
+                        if let Some(record) = list(&mut client, root.id).await.pop() {
+                            break record.id;
+                        }
+                        sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await,
+            );
+        } else if question.is_none() {
+            // The question detached the build, and this request reads both.
+            root_turns.push("answer");
+            assert_model_mail(&body, QUESTION, AgentMailOrigin::Agent);
+            let build = invocations(&mut client, run.id)
+                .await
+                .into_iter()
+                .find(|tool| tool.name == "bash")
+                .unwrap();
+            job = Some(detached(&mut client, &build).await);
+            let asked = inbox(&mut client, root.id)
+                .await
+                .into_iter()
+                .find(|item| item.item.mail.kind == MailKind::Question)
+                .unwrap()
+                .item
+                .mail
+                .id;
+            question = Some(asked);
+            answer_child(&mut stream, child.unwrap(), asked).await;
+        } else if text.contains("finished successfully (exit code 0).") {
+            root_turns.push("built");
+            let (event, _) = job_notice(&mut client, root.id, &body).await;
+            let job = job.as_ref().unwrap();
+            assert!(
+                matches!(event, MailEvent::JobExited { job: id, exit_code: Some(0), .. } if id == job.id),
+                "{configuration:?}: {event:?}"
+            );
+            built = true;
+            say(&mut stream, "The build finished.").await;
+        } else {
+            root_turns.push("note");
+            completed |= text.contains("completed its assignment");
+            say(&mut stream, "Noted. The build continues.").await;
+        }
+        if completed && !opened {
+            // The child finished while the build still ran.
+            assert_eq!(jobs(&mut client, Some(root.id)).await.len(), 1);
+            opened = true;
+            gate.open().await;
+        }
+    }
+    let child = child.unwrap();
+    assert_eq!(
+        child_turns.first().copied(),
+        Some("ask"),
+        "{configuration:?}"
+    );
+    assert_eq!(root_turns[..2], ["start", "answer"], "{configuration:?}");
+    assert_eq!(
+        root_turns.last().copied(),
+        Some("built"),
+        "{configuration:?}"
+    );
+    let done = child_at(&mut client, child, AgentState::Complete).await;
+    assert_eq!(done.result.unwrap().summary, RESULT, "{configuration:?}");
+    bounded(async {
+        while !client_idle(&mut client, root.id).await {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(jobs(&mut client, None).await.is_empty());
+    assert_no_unknown_effects(&mut client, &[root.id, child]).await;
+    daemon.stop().await;
+}

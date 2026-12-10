@@ -5,9 +5,11 @@ mod branch_summary;
 mod chat_models;
 mod extension_commands;
 pub(crate) mod goals;
+mod jobs;
 mod user_shell;
 pub(crate) use agents::MailViews;
 pub(crate) use branch_summary::SummaryHistory;
+pub use jobs::JobConfig;
 
 use crate::{
     EnvironmentStore, LightpandaConfig, Result, RuntimeError, RuntimePaths, browser::Browsers,
@@ -57,6 +59,9 @@ pub struct ExecutionConfig {
     /// Rate limits on turns that agent mail starts. They are constants, not
     /// settings; tests override them here.
     pub mail_limits: MailLimits,
+    /// When a long `bash` call detaches into a background job, and how many
+    /// jobs may run. Constants as well.
+    pub jobs: JobConfig,
     pub(crate) agents_from_settings: bool,
     /// The effective context ceiling. `policy.context_window` matches its limit.
     pub(crate) capacity: crate::capacity::ContextCapacity,
@@ -172,6 +177,7 @@ impl ExecutionConfig {
             chat_models: Arc::from([model]),
             agents: AgentSettings::default(),
             mail_limits: MailLimits::default(),
+            jobs: JobConfig::default(),
             agents_from_settings: false,
             capacity: crate::capacity::ContextCapacity::configured(context_tokens),
             capacity_target: None,
@@ -259,6 +265,7 @@ pub(crate) struct Supervisor {
     mcp: McpServers,
     extensions: Extensions,
     coordination: Arc<agents::Coordination>,
+    jobs: Arc<jobs::JobMonitor>,
     stopping: bool,
     active: HashMap<RunId, ActiveRun>,
     goal_wake_at: Option<TimestampMs>,
@@ -292,17 +299,19 @@ impl Supervisor {
                 .map_err(|error| RuntimeError::State(error.to_string()))?,
         );
         let tools = Arc::new(NativeTools::new());
+        let coordination = Arc::new(agents::Coordination::new(
+            journal.clone(),
+            blobs.clone(),
+            paths,
+            tools.clone(),
+            &config,
+        )?);
         Ok(Self {
             resource_config_dir: paths.config.clone(),
             environments: EnvironmentStore::open(&paths.state)?,
-            tools: tools.clone(),
-            coordination: Arc::new(agents::Coordination::new(
-                journal.clone(),
-                blobs.clone(),
-                paths,
-                tools,
-                &config,
-            )?),
+            tools,
+            jobs: jobs::JobMonitor::new(journal.clone(), config.jobs, coordination.signal_handle()),
+            coordination,
             blobs,
             stopping: false,
             admission: Arc::new(Semaphore::new(config.inference_slots)),
@@ -524,6 +533,12 @@ impl Supervisor {
             }
             ClientAction::UserShell(action) => self.user_shell(*action, control.ephemeral).await,
             ClientAction::Compact(action) => self.compaction(*action, control.ephemeral).await,
+            ClientAction::KillJob { job_id } => self
+                .jobs
+                .kill_by_user(job_id)
+                .await
+                .map(|job| ServerResult::Jobs(vec![job]))
+                .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string())),
             _ => Err(protocol(
                 ErrorCode::InvalidRequest,
                 "unsupported execution control",
@@ -602,6 +617,11 @@ impl Supervisor {
             .await
             .map_err(store_error)?;
         if ephemeral.is_none() {
+            // The deleted chats' background jobs stop with them.
+            self.jobs
+                .kill_orphans()
+                .await
+                .map_err(|error| protocol(ErrorCode::Internal, error.to_string()))?;
             self.refresh_goal_wake().await.map_err(store_error)?;
             self.notify_agent_scheduler();
         }
@@ -823,11 +843,16 @@ impl Supervisor {
     ) {
         let PreparedExecution {
             ephemeral,
-            tool_context,
+            mut tool_context,
             skill_paths,
             root_session,
             child,
         } = prepared;
+        // A long `bash` call of a persistent chat's work turn may detach into
+        // a background job. An answer run's single turn does not run one.
+        if ephemeral.is_none() && answer.is_none() {
+            tool_context.jobs = Some(self.jobs.host(run.session_id, run.id));
+        }
         let goal_id = goal.as_ref().map(|(id, _)| *id);
         let prompt = match (goal.map(|(_, prompt)| prompt), wake_prompt) {
             (Some(goal), Some(wake)) => Some(format!("{goal}\n\n{wake}")),
@@ -1037,6 +1062,8 @@ impl Supervisor {
                 failure.get_or_insert(error);
             }
         }
+        // Background jobs keep running; the next daemon re-attaches them.
+        self.jobs.shutdown().await;
         if let Some(browsers) = &mut self.browsers
             && let Err(error) = browsers.shutdown().await
         {
@@ -1060,6 +1087,7 @@ impl Drop for Supervisor {
         for active in self.active.values() {
             active.cancellation.cancel();
         }
+        self.jobs.release_all();
         // JoinSet aborts remaining async actors. Their durable started effects
         // remain recoverable as unknown; ordinary shutdown awaits cleanup above.
     }

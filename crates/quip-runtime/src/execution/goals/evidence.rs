@@ -116,6 +116,15 @@ pub(super) fn settle(
         };
         return Ok((progress, AttemptDirective::Wait(reason), None));
     }
+    // A command the attempt left running in the background decides what the
+    // attempt did, so the goal waits for its exit, which arrives as mail.
+    if let Some(job) = tx.running_job(run.session_id)? {
+        return Ok((
+            progress,
+            AttemptDirective::Wait(WaitReason::Job { job }),
+            None,
+        ));
+    }
     if run.state == RunState::Interrupted && !engine_available {
         return Ok((
             progress,

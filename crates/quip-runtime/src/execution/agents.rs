@@ -122,6 +122,11 @@ impl Coordination {
         self.signal.notify_one();
     }
 
+    /// What wakes the agent scheduler.
+    pub(super) fn signal_handle(&self) -> Arc<Notify> {
+        self.signal.clone()
+    }
+
     async fn apply(
         &self,
         actor: AgentActor,

@@ -35,6 +35,12 @@ impl Supervisor {
         }
     }
 
+    /// Re-attach the background jobs a previous daemon left running, or
+    /// report them lost.
+    pub(crate) async fn recover_jobs(&mut self) -> Result<()> {
+        self.jobs.recover().await
+    }
+
     pub(crate) async fn recover_agents(&mut self) -> Result<()> {
         let limits = self.config.mail_limits;
         self.journal
@@ -66,6 +72,8 @@ impl Supervisor {
     pub(crate) async fn schedule_agents(&mut self) -> Result<()> {
         // Every pass recomputes the earliest deferral it meets.
         self.agent_wake_at = None;
+        // Cancelled agents and deleted chats lose their background jobs.
+        self.jobs.kill_orphans().await?;
         // Due notices go out first, so the turns they start are claimed in
         // this pass.
         let now = crate::now_ms();
@@ -362,6 +370,13 @@ impl Supervisor {
                         {
                             (AgentState::Waiting, None, None)
                         }
+                        // A turn that ended while a command it detached
+                        // still runs waits for the command's exit notice.
+                        RunState::Completed if store.running_job(run.session_id)?.is_some() => (
+                            AgentState::Waiting,
+                            Some("background command running".into()),
+                            None,
+                        ),
                         RunState::Completed if store.has_pending_agent_children(child.id)? => (
                             AgentState::Waiting,
                             Some("awaiting delegated work".into()),
@@ -440,6 +455,7 @@ impl Supervisor {
                     || !matches!(child.workspace, AgentWorkspace::Worktree { .. })
                     || store.agent_wait(run.session_id)?.is_some()
                     || store.agent_wake_pending(run.session_id)?
+                    || store.running_job(run.session_id)?.is_some()
                     || store.has_pending_agent_children(child.id)?
                     || store.agent_awaits_answer(child.id)?
                 {

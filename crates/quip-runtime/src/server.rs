@@ -225,6 +225,7 @@ async fn serve_inner(
         let mut supervisor = execution.map(|config| Supervisor::new(config, &paths, journal.clone())).transpose()?;
         if let Some(supervisor) = &mut supervisor {
             supervisor.recover_agents().await?;
+            supervisor.recover_jobs().await?;
             supervisor.recover_goals().await?;
         }
         let agent_signal = supervisor.as_ref().map(Supervisor::agent_signal);
@@ -505,6 +506,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 | ClientAction::ResumeTurn(_)
                 | ClientAction::GoalCommand(_)
                 | ClientAction::AgentCommand(_)
+                | ClientAction::KillJob { .. }
                 | ClientAction::StoreImageBlob { .. }
                 | ClientAction::StoreTextBlob { .. }
                 | ClientAction::SetChatModels(_)
@@ -757,6 +759,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     | ClientAction::GetChatModels { .. }
                     | ClientAction::SetChatModels(_)
                     | ClientAction::AgentCommand(_)
+                    | ClientAction::KillJob { .. }
             ) || (control.is_some()
                 && (matches!(
                     &request.action,
@@ -931,6 +934,7 @@ fn unsupported_ephemeral(action: &ClientAction) -> bool {
     match action {
         ClientAction::GoalCommand(_)
         | ClientAction::AgentCommand(_)
+        | ClientAction::KillJob { .. }
         | ClientAction::ReconcileEphemeralEffect { .. }
         | ClientAction::ListUncertainEphemeralEffects { .. } => true,
         ClientAction::Execute(request) => matches!(
@@ -1046,7 +1050,8 @@ fn dispatch(
         | ClientAction::GetChatModels { .. }
         | ClientAction::SetChatModels(_)
         | ClientAction::GoalCommand(_)
-        | ClientAction::AgentCommand(_) => {
+        | ClientAction::AgentCommand(_)
+        | ClientAction::KillJob { .. } => {
             return Err(quip_store::StoreError::Invalid(
                 "execution control requires the supervisor".into(),
             ));
@@ -1138,6 +1143,9 @@ fn dispatch(
         ClientAction::GetMailboxSummary { session_id } => ServerResult::MailboxSummary(Box::new(
             store.mailbox_summary(session_id, view, now_ms())?,
         )),
+        ClientAction::ListJobs { session_id } => {
+            ServerResult::Jobs(store.running_jobs(session_id)?)
+        }
         ClientAction::GetActiveRun { session_id } => {
             ServerResult::ActiveRun(store.active_run(session_id)?)
         }

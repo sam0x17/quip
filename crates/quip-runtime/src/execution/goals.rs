@@ -299,6 +299,7 @@ impl Supervisor {
                 let mut goal = read_goal(&blobs, &record)?;
                 let mail_ready = store.agent_wake_pending(session)?;
                 let children = store.goal_child_states(record.id)?;
+                let running = store.running_jobs(Some(session))?;
                 let waiting = goal
                     .work()
                     .values()
@@ -314,6 +315,9 @@ impl Supervisor {
                         WorkAvailability::Waiting {
                             reason: WaitReason::AgentAnswer { .. } | WaitReason::UserAnswer { .. },
                         } => mail_ready,
+                        WorkAvailability::Waiting {
+                            reason: WaitReason::Job { job },
+                        } => mail_ready || !running.iter().any(|record| record.id == job),
                         _ => false,
                     })
                     .map(|item| (item.id, item.progress.clone()));

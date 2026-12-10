@@ -6,7 +6,7 @@ const NEWS: &str = "The child has news for the root.";
 
 /// A research child that completed its assignment, after its idle root
 /// acknowledged the completion.
-async fn finished_child(
+pub(super) async fn finished_child(
     client: &mut Client,
     listener: &TcpListener,
     root: SessionId,

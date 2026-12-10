@@ -782,10 +782,21 @@ impl BackgroundJob {
     }
 
     /// Run until the command exits, its timeout or output limit stops it, or
-    /// `kill` is cancelled; then stop its process group and report. Cleanup
-    /// can block this thread for about two seconds.
-    pub async fn finish(mut self, kill: Cancellation) -> JobEnd {
-        let stop = self.running.pump(&kill, self.deadline, None, None).await;
+    /// `kill` is cancelled; then stop its process group and report. When
+    /// `release` is cancelled first, leave the command running, as
+    /// [`BackgroundJob::release`] does, and report nothing. Cleanup can block
+    /// this thread for about two seconds.
+    pub async fn finish(mut self, kill: Cancellation, release: Cancellation) -> Option<JobEnd> {
+        let mut released: JobFuture<'_, ()> = Box::pin(release.cancelled_owned());
+        let stop = self
+            .running
+            .pump(&kill, self.deadline, None, Some(&mut released))
+            .await;
+        drop(released);
+        if stop == Stop::Detach {
+            self.release();
+            return None;
+        }
         let mut notes = Vec::new();
         let (exit_code, mut capture) = match self.running.settle(stop).await {
             Ok(settled) => {
@@ -832,14 +843,14 @@ impl BackgroundJob {
             },
             _ => None,
         };
-        JobEnd {
+        Some(JobEnd {
             exit_code,
             timed_out: stop == Stop::TimedOut,
             killed: stop == Stop::Cancelled,
             tail,
             output,
             notes,
-        }
+        })
     }
 
     /// Leave the command running without an owner, as when the daemon

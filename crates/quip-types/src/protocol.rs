@@ -497,6 +497,16 @@ pub enum ClientAction {
     GetMailboxSummary {
         session_id: SessionId,
     },
+    /// Background jobs still running: one chat's, or every chat's.
+    ListJobs {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<SessionId>,
+    },
+    /// Kill a running background job's process group. Its chat hears that
+    /// the user killed it. Answers with the ended job.
+    KillJob {
+        job_id: JobId,
+    },
     ListSessions {
         limit: u32,
     },
@@ -645,6 +655,7 @@ pub enum ServerResult {
     Agents(Vec<AgentRecord>),
     AgentInbox(Vec<AgentInboxItem>),
     MailboxSummary(Box<MailboxSummary>),
+    Jobs(Vec<JobRecord>),
     Sessions(Vec<Session>),
     BlobChunk {
         reference: BlobRef,
