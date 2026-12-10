@@ -172,13 +172,29 @@ fn move_entries(from: &Path, to: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+/// A command for `quip_perf` with this process's environment minus its
+/// `QUIP_*`, `STRAPON_*` and `QWEN*` variables, which could point it at a
+/// live installation or change what it does.
+pub fn harness_command(quip_perf: &Path) -> Command {
+    let mut command = Command::new(quip_perf);
+    for (name, _) in std::env::vars_os() {
+        let text = name.to_string_lossy();
+        if ["QUIP_", "STRAPON_", "QWEN"]
+            .iter()
+            .any(|prefix| text.starts_with(prefix))
+        {
+            command.env_remove(&name);
+        }
+    }
+    command
+}
+
 /// `quip-perf __daemon` serving a copy of a fixture's state, in a process of
 /// its own, until dropped.
 ///
 /// The copy lives in a private root under `/tmp`, which keeps the socket path
-/// within macOS's limit. The process inherits this process's environment
-/// without its `QUIP_*`, `STRAPON_*` and `QWEN*` variables, and stops when its
-/// standard input closes, so it never outlives the harness.
+/// within macOS's limit. The process starts from [`harness_command`] and
+/// stops when its standard input closes, so it never outlives the harness.
 pub struct DaemonProcess {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -193,7 +209,7 @@ impl DaemonProcess {
         let dirs = RuntimeDirs::new("perf");
         fixture.copy_state(&dirs.state)?;
         let paths = RuntimePaths::new(&dirs.state, &dirs.config)?;
-        let mut command = Command::new(quip_perf);
+        let mut command = harness_command(quip_perf);
         command
             .arg("__daemon")
             .arg("--state-dir")
@@ -204,15 +220,6 @@ impl DaemonProcess {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
-        for (name, _) in std::env::vars_os() {
-            let text = name.to_string_lossy();
-            if ["QUIP_", "STRAPON_", "QWEN"]
-                .iter()
-                .any(|prefix| text.starts_with(prefix))
-            {
-                command.env_remove(&name);
-            }
-        }
         let mut child = command.spawn()?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().expect("piped");

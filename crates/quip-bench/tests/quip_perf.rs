@@ -160,6 +160,44 @@ fn help_version_and_usage_errors() {
         &["__daemon"],
         &["__daemon", "--state-dir", "state"],
         &["__daemon", "--state-dir", "s", "--config-dir", "c", "extra"],
+        &["__alloc-probe"],
+        &["__alloc-probe", "render", "--state-dir", "s"],
+        &["__alloc-probe", "attach", "--state-dir", "s"],
+        &["__alloc-probe", "attach", "load_context"],
+        &[
+            "__alloc-probe",
+            "attach",
+            "--state-dir",
+            "s",
+            "--config-dir",
+            "c",
+            "--session",
+            "not-an-id",
+        ],
+        &[
+            "__alloc-probe",
+            "attach",
+            "--state-dir",
+            "s",
+            "--config-dir",
+            "c",
+            "--session",
+            "019a0000-0000-7000-8000-000000000000",
+            "--size",
+            "120",
+        ],
+        &[
+            "__alloc-probe",
+            "attach",
+            "--state-dir",
+            "s",
+            "--config-dir",
+            "c",
+            "--session",
+            "019a0000-0000-7000-8000-000000000000",
+            "--input",
+            "chat.jsonl",
+        ],
     ] {
         let output = sandbox.quip_perf(args);
         assert_eq!(output.status.code(), Some(2), "{args:?}\n{}", text(&output));
@@ -543,4 +581,29 @@ fn the_daemon_refuses_live_state_directories() {
     assert!(!live.exists() && !config.exists());
     let help = sandbox.quip_perf(&["help", "__daemon"]);
     assert!(stdout(&help).starts_with("Usage: quip-perf __daemon"));
+}
+
+#[test]
+fn the_allocation_probe_refuses_live_state_directories() {
+    let sandbox = Sandbox::new();
+    let live = sandbox.home.join(".quip");
+    let config = sandbox.base.join("config");
+    for scenario in ["attach", "load_context"] {
+        let refused = sandbox.quip_perf(&[
+            "__alloc-probe",
+            scenario,
+            "--state-dir",
+            live.to_str().unwrap(),
+            "--config-dir",
+            config.to_str().unwrap(),
+            "--session",
+            "019a0000-0000-7000-8000-000000000000",
+        ]);
+        assert_eq!(refused.status.code(), Some(1), "{}", text(&refused));
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("refused"));
+        assert!(refused.stdout.is_empty());
+    }
+    assert!(!live.exists() && !config.exists());
+    let help = sandbox.quip_perf(&["help", "__alloc-probe"]);
+    assert!(stdout(&help).starts_with("Usage: quip-perf __alloc-probe"));
 }

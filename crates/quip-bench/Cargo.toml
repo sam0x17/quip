@@ -44,6 +44,12 @@ quip-runtime = { workspace = true, features = ["client", "server", "bench"] }
 # The OpenAI stream builders the provider fakes share. A harness may depend on
 # the other harness by path of any kind; neither is ever packaged.
 quip-test-support = { path = "../quip-test-support" }
+# The headless terminal client the allocation probes and the tui and search
+# microbenchmarks drive (bench).
+quip-tui = { workspace = true, features = ["bench"] }
+# The allocation probes' counting allocator (performance design 4.8): MIT OR
+# Apache-2.0, no dependencies, edition 2018.
+cap = { version = "0.1.2", features = ["stats"] }
 # The per-key fixture lock.
 fs2.workspace = true
 serde.workspace = true
@@ -67,8 +73,6 @@ libproc = "0.15.0"
 sysctl = "0.7.1"
 
 [dev-dependencies]
-# The headless terminal client (bench).
-quip-tui = { workspace = true, features = ["bench"] }
 # The microbenchmark runner (performance design 4.1): Apache-2.0 OR MIT, Rust
 # 1.86, without its plots, Rayon or CSV output.
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support", "async_tokio"] }

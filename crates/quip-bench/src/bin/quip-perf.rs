@@ -6,7 +6,9 @@
 //! the scenarios.
 
 use quip_bench::{
-    Error, daemon,
+    Error,
+    alloc::{self, ProbeOptions, Scenario},
+    daemon,
     fixtures::{FixtureCache, admission},
     guard::Guard,
     report::{
@@ -19,6 +21,7 @@ use quip_bench::{
     synth::{DEFAULT_SEED, Profile},
 };
 use std::{
+    alloc::System,
     collections::{BTreeMap, BTreeSet},
     env,
     ffi::OsString,
@@ -27,6 +30,11 @@ use std::{
     process::ExitCode,
     time::{Duration, Instant},
 };
+
+/// Counts every allocation, for `__alloc-probe` (performance design 4.8).
+/// Without a limit it only adds a few atomic operations to each.
+#[global_allocator]
+static ALLOCATOR: cap::Cap<System> = cap::Cap::new(System, usize::MAX);
 
 const USAGE: &str = "\
 Usage: quip-perf <COMMAND> [OPTIONS]
@@ -121,6 +129,28 @@ Options:
       --until-stdin-closes    Also stop when standard input closes
   -h, --help                  Show this help";
 
+const ALLOC_PROBE_USAGE: &str = "\
+Usage: quip-perf __alloc-probe <SCENARIO> --state-dir <DIR> --config-dir <DIR> --session <ID> [OPTIONS]
+
+Internal: tests and scenarios start it. Runs one allocation scenario with a
+headless terminal client, counting this process's allocations, and prints the
+measurement as JSON. The window's peak is known only when the window raised
+the process's peak; otherwise the result is \"masked\" and the exit status 1.
+Scenarios: attach, render_append, render_resize, render_preview, tree_open,
+picker_open and export_html against a `quip-perf __daemon` serving the state
+directory; load_context on a fixture copy that no daemon serves.
+
+Options:
+      --state-dir <DIR>    The state directory
+      --config-dir <DIR>   The config directory
+      --session <ID>       The chat to attach to or load
+      --marker <TEXT>      Text on screen once the chat's tail is drawn
+                           [default: the fixture's tail marker]
+      --size <COLSxROWS>   The terminal size [default: 120x40]
+      --input <FILE>       For export_html, the chat's JSONL export [default:
+                           exported from the daemon before the window]
+  -h, --help               Show this help";
+
 enum Failure {
     /// Bad arguments: the message and the usage to show.
     Usage(String, &'static str),
@@ -164,12 +194,14 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, Failure> {
         Some("baseline") => baseline_command(rest),
         Some("fixtures") => fixtures_command(rest),
         Some("__daemon") => daemon_command(rest),
+        Some("__alloc-probe") => alloc_probe_command(rest),
         Some("help" | "-h" | "--help") => {
             let usage = match rest.first().and_then(|topic| topic.to_str()) {
                 Some("report") => REPORT_USAGE,
                 Some("baseline") => BASELINE_USAGE,
                 Some("fixtures") => FIXTURES_USAGE,
                 Some("__daemon") => DAEMON_USAGE,
+                Some("__alloc-probe") => ALLOC_PROBE_USAGE,
                 None => USAGE,
                 Some(other) => {
                     return Err(Failure::Usage(format!("no command {other:?}"), USAGE));
@@ -687,5 +719,90 @@ fn daemon_command(args: &[OsString]) -> Result<ExitCode, Failure> {
             .map_err(|error| Error::Fixture(error.to_string()))??;
         Ok::<_, Error>(())
     })?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn alloc_probe_command(args: &[OsString]) -> Result<ExitCode, Failure> {
+    let options = Options::parse(
+        args,
+        &[],
+        &[
+            "--state-dir",
+            "--config-dir",
+            "--session",
+            "--marker",
+            "--size",
+            "--input",
+        ],
+        ALLOC_PROBE_USAGE,
+    )?;
+    if options.help {
+        println!("{ALLOC_PROBE_USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let usage = |message: &str| Failure::Usage(message.into(), ALLOC_PROBE_USAGE);
+    let [scenario] = options.positionals.as_slice() else {
+        return Err(usage("give one scenario"));
+    };
+    let scenario: Scenario = scenario
+        .to_str()
+        .and_then(|name| name.parse().ok())
+        .ok_or_else(|| usage(&format!("no scenario {scenario:?}")))?;
+    let (Some(state), Some(config), Some(session)) = (
+        options.path("--state-dir"),
+        options.path("--config-dir"),
+        options.values.get("--session"),
+    ) else {
+        return Err(usage(
+            "--state-dir, --config-dir and --session are required",
+        ));
+    };
+    let session = session
+        .to_str()
+        .and_then(|session| session.parse().ok())
+        .ok_or_else(|| usage("--session takes a chat ID"))?;
+    let size = match options.values.get("--size") {
+        None => alloc::SIZE,
+        Some(size) => size
+            .to_str()
+            .and_then(|size| size.split_once('x'))
+            .and_then(|(columns, rows)| Some((columns.parse().ok()?, rows.parse().ok()?)))
+            .filter(|&(columns, rows): &(u16, u16)| columns >= 20 && rows >= 10)
+            .ok_or_else(|| usage("--size takes COLSxROWS, at least 20x10"))?,
+    };
+    let input = options.path("--input");
+    if input.is_some() && scenario != Scenario::ExportHtml {
+        return Err(usage("--input applies only to export_html"));
+    }
+    let marker = match options.values.get("--marker") {
+        Some(marker) => marker
+            .to_str()
+            .ok_or_else(|| usage("--marker must be UTF-8"))?
+            .to_owned(),
+        None => quip_bench::synth::tail_marker(),
+    };
+    let guard = Guard::from_environment()?;
+    let paths = alloc::check_paths(&guard, scenario, &state, &config)?;
+    let measurement = alloc::probe(
+        &ALLOCATOR,
+        scenario,
+        &ProbeOptions {
+            size,
+            input,
+            ..ProbeOptions::new(paths, session, marker)
+        },
+    )?;
+    println!(
+        "{}",
+        serde_json::to_string(&measurement).map_err(Error::from)?
+    );
+    if measurement.masked {
+        eprintln!(
+            "quip-perf: the {scenario} window did not raise the peak of {} bytes \
+             that setup reached, so its peak is unknown (masked)",
+            measurement.window.start.max_allocated
+        );
+        return Ok(ExitCode::FAILURE);
+    }
     Ok(ExitCode::SUCCESS)
 }

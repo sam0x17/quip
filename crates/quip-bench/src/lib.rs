@@ -10,11 +10,13 @@
 //! timestamps, and [`proxy`] records the same timestamps between a live run's
 //! daemon and a real engine. [`metrics`] measures the memory and CPU time of
 //! the processes a scenario runs, and [`micro`] holds the microbenchmark
-//! groups the `micro` criterion target runs. The scenario runner builds on
-//! them. This crate is a workspace
+//! groups the `micro` criterion target runs. [`daemon`] serves fixture
+//! copies, and [`alloc`] counts what a client allocates against one. The
+//! scenario runner builds on them. This crate is a workspace
 //! harness: it is never published, and product crates may use it only as a
 //! path-only development dependency.
 
+pub mod alloc;
 pub mod daemon;
 pub mod fake_backend;
 pub mod fixtures;
