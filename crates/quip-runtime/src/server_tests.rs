@@ -58,7 +58,7 @@ async fn disconnected_client_does_not_release_an_accepted_journal_jobs_admission
     let (lifecycle, _lifecycle_requests) = mpsc::channel(4);
     let admission = Admission::new();
     let services = ConnectionServices {
-        resources: crate::resources::SessionResources::new(&paths),
+        resources: crate::resources::SessionResources::new(&paths, None),
         ephemeral_chats: EphemeralChats::default(),
         journal: JournalHandle(sender, None),
         display_profile: None,
@@ -128,7 +128,7 @@ async fn queued_turn_holds_admission_until_control_dispatch_or_rejection() {
     let (control, mut controls) = mpsc::channel(4);
     let admission = Admission::new();
     let services = ConnectionServices {
-        resources: crate::resources::SessionResources::new(&paths),
+        resources: crate::resources::SessionResources::new(&paths, None),
         ephemeral_chats: EphemeralChats::default(),
         journal: JournalHandle(sender, None),
         display_profile: None,

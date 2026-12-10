@@ -1,31 +1,85 @@
 //! Session-scoped textual resources. Filesystem discovery runs outside the
 //! journal worker and does not inherit the daemon's process environment.
+
 use crate::{
-    EnvironmentStore, RuntimePaths, SettingsError, SettingsStore,
+    EnvironmentStore, ExecutionConfig, RuntimePaths, Settings, SettingsError, SettingsStore,
     ephemeral::EphemeralChat,
     execution::{protocol, store_error},
+    extensions::{self, ExtensionSource},
     journal::JournalHandle,
     preparation,
 };
-use quip_tools::{native::Cancellation, resources::ProjectResources};
+use quip_tools::{
+    native::Cancellation,
+    resources::ProjectResources,
+    skills::{self, DiscoveryLimits, SkillDiagnostic, SkillPaths, SkillSettings, SkillSource},
+};
 use quip_types::*;
 use std::{
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, atomic::AtomicBool},
 };
 use tokio::sync::Semaphore;
+
+/// The skill discovery a chat's turns run, so the inventory lists the
+/// skills the chat's next turn offers the model.
+#[derive(Clone)]
+pub(crate) struct TurnSkills {
+    settings: SkillSettings,
+    /// Explicit paths, which override the chat's captured `HOME`,
+    /// `CODEX_HOME` and `CLAUDE_CONFIG_DIR`.
+    paths: Option<SkillPaths>,
+    limits: DiscoveryLimits,
+}
+
+impl TurnSkills {
+    pub fn new(config: &ExecutionConfig) -> Self {
+        Self {
+            settings: config.skill_settings.clone(),
+            paths: config.skill_paths.clone(),
+            limits: config.skill_limits.clone(),
+        }
+    }
+
+    /// A daemon without inference runs no turns. Its inventory follows the
+    /// settings file's `[skills]` with the limits turns use by default.
+    fn from_settings(settings: Option<&Settings>) -> Self {
+        let settings = settings.map_or_else(SkillSettings::default, |settings| {
+            let skills = &settings.skills;
+            SkillSettings {
+                enabled: skills.enabled,
+                codex: skills.codex,
+                claude: skills.claude,
+                claude_plugins: skills.claude_plugins,
+                additional_dirs: skills.additional_dirs.clone(),
+                disabled_skills: skills.disabled_skills.clone(),
+            }
+        });
+        Self {
+            settings,
+            paths: None,
+            limits: DiscoveryLimits {
+                max_index_bytes: 64 * 1024,
+                ..DiscoveryLimits::default()
+            },
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct SessionResources {
     paths: RuntimePaths,
+    /// `None` without inference.
+    skills: Option<Arc<TurnSkills>>,
     admission: Arc<Semaphore>,
 }
 
 impl SessionResources {
-    pub fn new(paths: &RuntimePaths) -> Self {
+    pub fn new(paths: &RuntimePaths, skills: Option<TurnSkills>) -> Self {
         Self {
             paths: paths.clone(),
+            skills: skills.map(Arc::new),
             admission: Arc::new(Semaphore::new(4)),
         }
     }
@@ -34,6 +88,8 @@ impl SessionResources {
         &self.paths
     }
 
+    /// The chat's inventory without `input`, or the expansion of `input` as
+    /// a prompt template.
     pub async fn query(
         &self,
         journal: &JournalHandle,
@@ -46,41 +102,232 @@ impl SessionResources {
             .await
             .map_err(store_error)?;
         let paths = self.paths.clone();
+        let skills = self.skills.clone();
         let environment = chat.map(|chat| chat.environment.clone());
-        preparation::readonly(self.admission.clone(), &Cancellation::new(), move |_| {
-            let environment = match (environment, session.environment) {
-                (Some(environment), _) => environment,
-                (None, Some(id)) => EnvironmentStore::open(&paths.state)
-                    .and_then(|store| store.load(id))
-                    .map_err(|e| e.to_string())?,
-                (None, None) => Vec::new(),
-            };
-            let cwd = Path::new(&session.cwd);
-            let roots = ResourceRoots::new(&environment);
-            let extra = match SettingsStore::open(&paths.config).and_then(|store| store.load()) {
-                Ok(snapshot) => snapshot
-                    .settings
-                    .prompt_paths
-                    .into_iter()
-                    .map(|path| roots.expand(&path))
-                    .collect::<Vec<_>>(),
-                Err(SettingsError::Missing) => Vec::new(),
-                Err(error) => return Err(error.to_string()),
-            };
-            let resources = ProjectResources::load(cwd, &paths.config, roots.pi.as_deref(), &extra)
-                .map_err(|e| e.to_string())?;
-            match input {
-                Some(input) => resources
-                    .expand(&input)
-                    .map(ServerResult::ExpandedPrompt)
-                    .map_err(|e| e.to_string()),
-                None => Ok(ServerResult::SessionResources(resources.manifest())),
-            }
-        })
+        preparation::readonly(
+            self.admission.clone(),
+            &Cancellation::new(),
+            move |cancelled| {
+                let environment = match (environment, session.environment) {
+                    (Some(environment), _) => environment,
+                    (None, Some(id)) => EnvironmentStore::open(&paths.state)
+                        .and_then(|store| store.load(id))
+                        .map_err(|e| e.to_string())?,
+                    (None, None) => Vec::new(),
+                };
+                let cwd = Path::new(&session.cwd);
+                let settings =
+                    match SettingsStore::open(&paths.config).and_then(|store| store.load()) {
+                        Ok(snapshot) => Ok(Some(snapshot.settings)),
+                        Err(SettingsError::Missing) => Ok(None),
+                        Err(error) => Err(error.to_string()),
+                    };
+                match input {
+                    // Without its `prompt_paths` a template from them would go
+                    // to the model as plain text, so expansion still needs
+                    // valid settings.
+                    Some(input) => {
+                        let settings = settings?;
+                        let resources = load(cwd, &paths, &environment, settings.as_ref())?;
+                        resources
+                            .expand(&input)
+                            .map(ServerResult::ExpandedPrompt)
+                            .map_err(|e| e.to_string())
+                    }
+                    None => Inventory {
+                        cwd,
+                        paths: &paths,
+                        environment: &environment,
+                        settings,
+                        skills: skills.as_deref(),
+                        cancelled,
+                    }
+                    .build()
+                    .map(ServerResult::SessionResources),
+                }
+            },
+        )
         .await
         .map_err(|reason| protocol(ErrorCode::InvalidRequest, reason))?
         .ok_or_else(|| protocol(ErrorCode::Busy, "resource lookup cancelled"))
     }
+}
+
+/// Context files and prompt templates, with the global `prompt_paths` from
+/// `settings`.
+fn load(
+    cwd: &Path,
+    paths: &RuntimePaths,
+    environment: &[(OsString, OsString)],
+    settings: Option<&Settings>,
+) -> Result<ProjectResources, String> {
+    let roots = ResourceRoots::new(environment);
+    let extra: Vec<_> = settings
+        .map(|settings| {
+            settings
+                .prompt_paths
+                .iter()
+                .map(|path| roots.expand(path))
+                .collect()
+        })
+        .unwrap_or_default();
+    ProjectResources::load(cwd, &paths.config, roots.pi.as_deref(), &extra)
+        .map_err(|e| e.to_string())
+}
+
+/// One inventory query, on a resource worker.
+struct Inventory<'a> {
+    cwd: &'a Path,
+    paths: &'a RuntimePaths,
+    environment: &'a [(OsString, OsString)],
+    /// The global settings, `None` without a file, or why they could not be
+    /// read.
+    settings: Result<Option<Settings>, String>,
+    skills: Option<&'a TurnSkills>,
+    cancelled: &'a AtomicBool,
+}
+
+impl Inventory<'_> {
+    /// Invalid settings do not fail the inventory. The `prompt_paths`
+    /// templates and the extensions are left out, a daemon with inference
+    /// still lists the skills its turns use, and `[Resource diagnostics]`
+    /// names the error.
+    fn build(self) -> Result<ResourceInventory, String> {
+        let valid = self.settings.as_ref().ok().and_then(Option::as_ref);
+        let resources = load(self.cwd, self.paths, self.environment, valid)?;
+        let mut inventory = resources.manifest();
+        if let Err(error) = &self.settings {
+            let message = format!("settings.toml error: {error}");
+            inventory.diagnostics.insert(0, message.clone());
+            inventory.context_diagnostics.insert(
+                0,
+                ResourceDiagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    path: None,
+                    message,
+                    collision: None,
+                },
+            );
+        }
+        let turn = match (self.skills, &self.settings) {
+            (Some(turn), _) => Some(turn.clone()),
+            (None, Ok(settings)) => Some(TurnSkills::from_settings(settings.as_ref())),
+            (None, Err(_)) => None,
+        };
+        if let Some(turn) = turn {
+            self.list_skills(&turn, &mut inventory)?;
+        }
+        if let Some(settings) = valid {
+            inventory.extensions = extensions::discover(settings)
+                .into_iter()
+                .filter(extensions::may_launch)
+                .map(|extension| ExtensionInfo {
+                    path: extension.settings.command.to_string_lossy().into_owned(),
+                    scope: match extension.source {
+                        ExtensionSource::GlobalSettings => ResourceScope::User,
+                    },
+                    name: extension.name,
+                })
+                .collect();
+        }
+        Ok(inventory)
+    }
+
+    /// Lists the skills a turn would offer. A problem that stops discovery,
+    /// which blocks the chat's turns, is a skill error.
+    fn list_skills(
+        &self,
+        turn: &TurnSkills,
+        inventory: &mut ResourceInventory,
+    ) -> Result<(), String> {
+        let error = |message: String| ResourceDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            path: None,
+            message,
+            collision: None,
+        };
+        // Turns run no discovery when skills are off, and have no global
+        // sources without a captured HOME.
+        if !turn.settings.enabled {
+            return Ok(());
+        }
+        let paths = match &turn.paths {
+            Some(paths) => paths.clone(),
+            None => match SkillPaths::from_environment_snapshot(self.environment) {
+                Ok(Some(paths)) => paths,
+                Ok(None) => return Ok(()),
+                Err(problem) => {
+                    inventory.skill_diagnostics.push(error(problem.to_string()));
+                    return Ok(());
+                }
+            },
+        };
+        let catalog = match skills::discover_with_cancellation(
+            &paths,
+            &turn.settings,
+            &turn.limits,
+            self.cancelled,
+        ) {
+            Ok(catalog) => catalog,
+            Err(skills::SkillError::Cancelled) => {
+                return Err("skill discovery was cancelled".into());
+            }
+            Err(problem) => {
+                inventory.skill_diagnostics.push(error(problem.to_string()));
+                return Ok(());
+            }
+        };
+        inventory.skills = catalog
+            .skills
+            .iter()
+            .map(|skill| SkillInfo {
+                name: skill.name.clone(),
+                description: one_line(&skill.description),
+                path: skill.path.to_string_lossy().into_owned(),
+                // Every source is a user-wide one, which Pi lists as `user`.
+                scope: ResourceScope::User,
+                package: match &skill.source {
+                    SkillSource::ClaudePlugin { plugin } => Some(format!("plugin:{plugin}")),
+                    SkillSource::Additional | SkillSource::Codex | SkillSource::Claude => None,
+                },
+                model_invocable: !skill.disable_model_invocation,
+            })
+            .collect();
+        inventory
+            .skill_diagnostics
+            .extend(catalog.diagnostics.iter().map(skill_diagnostic));
+        Ok(())
+    }
+}
+
+/// A discovery warning as the listing draws it. A duplicate name becomes
+/// Pi's collision, `name "<name>" collision`, so the copies group.
+fn skill_diagnostic(diagnostic: &SkillDiagnostic) -> ResourceDiagnostic {
+    let path = diagnostic.path.to_string_lossy().into_owned();
+    match &diagnostic.collision {
+        Some(collision) => ResourceDiagnostic {
+            severity: DiagnosticSeverity::Warning,
+            message: format!("name \"{}\" collision", collision.name),
+            collision: Some(ResourceCollision {
+                name: collision.name.clone(),
+                winner_path: collision.winner.to_string_lossy().into_owned(),
+                loser_path: path.clone(),
+            }),
+            path: Some(path),
+        },
+        None => ResourceDiagnostic {
+            severity: DiagnosticSeverity::Warning,
+            path: Some(path),
+            message: diagnostic.message.clone(),
+            collision: None,
+        },
+    }
+}
+
+/// A skill description's first line, at most [`MAX_SKILL_DESCRIPTION_BYTES`].
+fn one_line(description: &str) -> String {
+    let line = description.trim().lines().next().unwrap_or_default().trim();
+    crate::mcp::view::cut(line, MAX_SKILL_DESCRIPTION_BYTES)
 }
 
 pub(crate) struct ResourceRoots {
@@ -119,5 +366,59 @@ impl ResourceRoots {
         ProjectResources::load_instructions(cwd, config, self.pi.as_deref())
             .map(|resources| resources.instruction_prompt())
             .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn a_description_lists_as_its_first_line_within_the_limit() {
+        assert_eq!(one_line("\n  Edit prose.\nMore detail.\n"), "Edit prose.");
+        let long = "é".repeat(MAX_SKILL_DESCRIPTION_BYTES);
+        let cut = one_line(&long);
+        assert_eq!(cut.len(), MAX_SKILL_DESCRIPTION_BYTES);
+        assert!(long.starts_with(&cut));
+    }
+
+    #[test]
+    fn a_duplicate_skill_is_drawn_as_a_collision_and_other_warnings_keep_their_text() {
+        let collided = SkillDiagnostic {
+            path: PathBuf::from("/home/u/.claude/skills/edit/SKILL.md"),
+            message: "duplicate skill name; the earlier source takes precedence".into(),
+            collision: Some(skills::SkillCollision {
+                name: "edit".into(),
+                winner: PathBuf::from("/home/u/.codex/skills/edit/SKILL.md"),
+            }),
+        };
+        assert_eq!(
+            skill_diagnostic(&collided),
+            ResourceDiagnostic {
+                severity: DiagnosticSeverity::Warning,
+                path: Some("/home/u/.claude/skills/edit/SKILL.md".into()),
+                message: "name \"edit\" collision".into(),
+                collision: Some(ResourceCollision {
+                    name: "edit".into(),
+                    winner_path: "/home/u/.codex/skills/edit/SKILL.md".into(),
+                    loser_path: "/home/u/.claude/skills/edit/SKILL.md".into(),
+                }),
+            }
+        );
+        let plain = SkillDiagnostic {
+            path: PathBuf::from("/opt/skills/x/SKILL.md"),
+            message: "skill description is missing".into(),
+            collision: None,
+        };
+        assert_eq!(
+            skill_diagnostic(&plain),
+            ResourceDiagnostic {
+                severity: DiagnosticSeverity::Warning,
+                path: Some("/opt/skills/x/SKILL.md".into()),
+                message: "skill description is missing".into(),
+                collision: None,
+            }
+        );
     }
 }

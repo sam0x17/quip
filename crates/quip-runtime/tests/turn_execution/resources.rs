@@ -1,5 +1,5 @@
 use super::*;
-use quip_runtime::{Settings, SettingsStore};
+use quip_runtime::{Settings, SettingsStore, settings::ExtensionSettings};
 
 fn write(path: &std::path::Path, body: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -383,5 +383,262 @@ async fn an_imported_chat_runs_under_the_local_system_prompt() {
         finished_run(&mut client, run.id).await.state,
         RunState::Completed
     );
+    daemon.stop().await;
+}
+
+/// A `SKILL.md` under `home` with `frontmatter`, and its canonical path.
+fn skill(home: &std::path::Path, directory: &str, frontmatter: &str) -> (PathBuf, String) {
+    let origin = home.join(directory).join("SKILL.md");
+    write(&origin, &format!("---\n{frontmatter}\n---\nbody"));
+    let canonical = fs::canonicalize(&origin).unwrap();
+    (origin, canonical.to_string_lossy().into_owned())
+}
+
+/// A daemon with inference whose chats run discovery under `home`.
+async fn inference_daemon(f: &Fixture) -> (Daemon, Client, TcpListener) {
+    let (listener, endpoint) = listener().await;
+    let config = ExecutionConfig::qwen(
+        &endpoint,
+        "fixture",
+        std::env::current_exe().unwrap(),
+        65_536,
+        4096,
+    )
+    .unwrap();
+    let (daemon, client) = f.start_config(Some(config)).await;
+    (daemon, client, listener)
+}
+
+fn settings_with_extensions(f: &Fixture, prompt_paths: Vec<PathBuf>) -> SettingsStore {
+    let mut on = ExtensionSettings::new("/opt/quip/bin/notes-extension");
+    on.enabled = true;
+    let mut settings = Settings {
+        prompt_paths,
+        ..Settings::default()
+    };
+    settings.extensions.insert("notes", on);
+    settings
+        .extensions
+        .insert("off", ExtensionSettings::new("/opt/quip/bin/off-extension"));
+    let store = SettingsStore::open(&f.paths.config).unwrap();
+    store.initialize(settings).unwrap();
+    store
+}
+
+fn break_settings(f: &Fixture) {
+    fs::write(f.paths.config.join("settings.toml"), "schema_version = [").unwrap();
+}
+
+#[tokio::test]
+async fn the_inventory_lists_the_skills_and_extensions_the_chat_offers() {
+    let f = Fixture::new();
+    let home = f.paths.config.parent().unwrap().join("home");
+    let (_, edit) = skill(
+        &home,
+        ".codex/skills/edit",
+        "name: edit\ndescription: |\n  Edit prose.\n  Keep it short.",
+    );
+    let (broken, _) = skill(&home, ".claude/skills/broken", "name: broken");
+    let (skipped, _) = skill(
+        &home,
+        ".claude/skills/edit",
+        "name: edit\ndescription: Another edit",
+    );
+    let (_, manual) = skill(
+        &home,
+        ".claude/skills/manual",
+        "name: manual\ndescription: By hand only\ndisable-model-invocation: true",
+    );
+    let (_, review) = skill(
+        &home,
+        "plugin/skills/review",
+        "name: review\ndescription: Review a change",
+    );
+    write(
+        &home.join(".claude/settings.json"),
+        &json!({"enabledPlugins": {"docs@example": true}}).to_string(),
+    );
+    write(
+        &home.join(".claude/plugins/installed_plugins.json"),
+        &json!({"version": 2, "plugins": {"docs@example": [
+            {"scope": "user", "installPath": home.join("plugin")}
+        ]}})
+        .to_string(),
+    );
+    settings_with_extensions(&f, Vec::new());
+    let (daemon, mut client, _listener) = inference_daemon(&f).await;
+    let session = f
+        .session_with_environment(&mut client, vec![("HOME".into(), home.into())])
+        .await;
+    let resources = inventory(&mut client, session.id).await;
+    let user = |name: &str, description: &str, path: &str| SkillInfo {
+        name: name.into(),
+        description: description.into(),
+        path: path.into(),
+        scope: ResourceScope::User,
+        package: None,
+        model_invocable: true,
+    };
+    assert_eq!(
+        resources.skills,
+        [
+            user("edit", "Edit prose.", &edit),
+            SkillInfo {
+                model_invocable: false,
+                ..user("manual", "By hand only", &manual)
+            },
+            SkillInfo {
+                package: Some("plugin:docs@example".into()),
+                ..user("review", "Review a change", &review)
+            },
+        ]
+    );
+    assert_eq!(
+        resources.skill_diagnostics,
+        [
+            ResourceDiagnostic {
+                severity: DiagnosticSeverity::Warning,
+                path: Some(broken.to_string_lossy().into_owned()),
+                message: "skill description is missing".into(),
+                collision: None,
+            },
+            ResourceDiagnostic {
+                severity: DiagnosticSeverity::Warning,
+                path: Some(skipped.to_string_lossy().into_owned()),
+                message: "name \"edit\" collision".into(),
+                collision: Some(ResourceCollision {
+                    name: "edit".into(),
+                    winner_path: edit.clone(),
+                    loser_path: skipped.to_string_lossy().into_owned(),
+                }),
+            },
+        ]
+    );
+    // Only an enabled extension may launch.
+    assert_eq!(
+        resources.extensions,
+        [ExtensionInfo {
+            name: "notes".into(),
+            path: "/opt/quip/bin/notes-extension".into(),
+            scope: ResourceScope::User,
+        }]
+    );
+
+    // A chat without a captured HOME has no global skill sources, as its
+    // turns have none.
+    let homeless = f.session(&mut client).await;
+    let resources = inventory(&mut client, homeless.id).await;
+    assert!(resources.skills.is_empty() && resources.skill_diagnostics.is_empty());
+    assert_eq!(resources.extensions.len(), 1);
+    drop(client);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn invalid_settings_leave_an_inventory_that_names_their_error() {
+    let f = Fixture::new();
+    let home = f.paths.config.parent().unwrap().join("home");
+    let (_, edit) = skill(&home, ".codex/skills/edit", "name: edit\ndescription: Edit");
+    write(&f.cwd.join(".quip/prompts/local.md"), "local body");
+    write(&home.join("extra prompts/extra.md"), "extra body");
+    settings_with_extensions(&f, vec!["~/extra prompts".into()]);
+    let (daemon, mut client, _listener) = inference_daemon(&f).await;
+    let session = f
+        .session_with_environment(&mut client, vec![("HOME".into(), home.into())])
+        .await;
+    let names = |inventory: &ResourceInventory| {
+        inventory
+            .templates
+            .iter()
+            .map(|template| (template.name.clone(), template.scope))
+            .collect::<Vec<_>>()
+    };
+    let valid = inventory(&mut client, session.id).await;
+    assert_eq!(
+        names(&valid),
+        [
+            ("extra".into(), Some(ResourceScope::User)),
+            ("local".into(), Some(ResourceScope::Project)),
+        ]
+    );
+    assert!(valid.context_diagnostics.is_empty() && valid.diagnostics.is_empty());
+    assert_eq!(valid.extensions.len(), 1);
+
+    break_settings(&f);
+    let broken = inventory(&mut client, session.id).await;
+    // The prompt_paths template and the extension go; the skills turns use stay.
+    assert_eq!(
+        names(&broken),
+        [("local".into(), Some(ResourceScope::Project))]
+    );
+    assert!(broken.extensions.is_empty());
+    assert_eq!(broken.skills.len(), 1);
+    assert_eq!(broken.skills[0].path, edit);
+    let [error] = &broken.context_diagnostics[..] else {
+        panic!("{:?}", broken.context_diagnostics);
+    };
+    assert_eq!(error.severity, DiagnosticSeverity::Error);
+    assert_eq!(error.path, None);
+    assert!(
+        error
+            .message
+            .starts_with("settings.toml error: invalid settings"),
+        "{}",
+        error.message
+    );
+    assert_eq!(broken.diagnostics, std::slice::from_ref(&error.message));
+    // Expansion still refuses, since a prompt_paths template would otherwise
+    // reach the model as plain text.
+    assert!(matches!(
+        client
+            .request(ClientAction::ExpandPromptTemplate {
+                session_id: session.id,
+                input: "/local".into(),
+            })
+            .await,
+        Err(RuntimeError::Remote(ProtocolError {
+            code: ErrorCode::InvalidRequest,
+            ..
+        }))
+    ));
+    drop(client);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_daemon_without_inference_lists_the_skills_its_settings_file_names() {
+    let f = Fixture::new();
+    let home = f.paths.config.parent().unwrap().join("home");
+    skill(&home, ".codex/skills/edit", "name: edit\ndescription: Edit");
+    let (_, review) = skill(
+        &home,
+        ".claude/skills/review",
+        "name: review\ndescription: Review",
+    );
+    let mut settings = Settings::default();
+    settings.skills.codex = false;
+    SettingsStore::open(&f.paths.config)
+        .unwrap()
+        .initialize(settings)
+        .unwrap();
+    let (daemon, mut client) = f.start_config(None).await;
+    let session = f
+        .session_with_environment(&mut client, vec![("HOME".into(), home.into())])
+        .await;
+    let resources = inventory(&mut client, session.id).await;
+    assert_eq!(
+        resources
+            .skills
+            .iter()
+            .map(|skill| (skill.name.as_str(), skill.path.as_str()))
+            .collect::<Vec<_>>(),
+        [("review", review.as_str())]
+    );
+    // Without inference there are no last valid values to fall back on.
+    break_settings(&f);
+    let resources = inventory(&mut client, session.id).await;
+    assert!(resources.skills.is_empty());
+    assert_eq!(resources.context_diagnostics.len(), 1);
+    drop(client);
     daemon.stop().await;
 }
