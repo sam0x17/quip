@@ -805,6 +805,26 @@ impl<'a> Builder<'a> {
     }
 
     fn finish(mut self, finish: Finish) -> Result<PreparedForeign, ImportError> {
+        // Everything the import carries besides its nodes (the title, the
+        // source's summary, goals and indexed prompts) is redacted too, so
+        // no later reader of the prepared import sees a secret.
+        let finish = Finish {
+            title: finish.title.map(|title| self.redact(&title)),
+            prior: finish.prior.map(|prior| PriorSummaryIr {
+                text: self.redact(&prior.text),
+                ..prior
+            }),
+            goals: finish.goals.iter().map(|goal| self.redact(goal)).collect(),
+            indexed: finish
+                .indexed
+                .into_iter()
+                .map(|prompt| IndexedPrompt {
+                    text: self.redact(&prompt.text),
+                    ..prompt
+                })
+                .collect(),
+            ..finish
+        };
         let agent = self.source.agent;
         let first_at = self
             .drafts
@@ -854,8 +874,7 @@ impl<'a> Builder<'a> {
         if let Some(prior) = &finish.prior {
             // The source's summary sits between the kept notices, so a line
             // in it cannot pose as one.
-            let redacted = self.options.secrets.redact(&prior.text);
-            let text = neutralize_notice_lines(&redacted);
+            let text = neutralize_notice_lines(&prior.text);
             let summary = with_import_notices(
                 std::slice::from_ref(&notice),
                 &format!("{}\n\n{text}", prior_label(prior)),

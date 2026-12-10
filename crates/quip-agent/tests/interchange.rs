@@ -423,6 +423,106 @@ fn a_known_secret_in_imported_tool_output_is_redacted() {
     assert!(journal.contains("GH=<redacted>"));
 }
 
+/// Every text field of `prepared` besides its nodes, for checking redaction.
+fn side_fields(prepared: &PreparedForeign) -> String {
+    let mut text = prepared.title.clone().unwrap_or_default();
+    if let Some(prior) = &prepared.prior {
+        text.push_str(&prior.text);
+    }
+    for goal in &prepared.goals {
+        text.push_str(goal);
+    }
+    for prompt in &prepared.indexed {
+        text.push_str(&prompt.text);
+    }
+    text
+}
+
+#[test]
+fn a_known_secret_reaches_no_field_of_a_prepared_import() {
+    let sentinel = "QUIP_SENTINEL_51c0de77aa";
+    let secrets = KnownSecrets::from_vars([("DEPLOY_TOKEN", sentinel)]);
+    // Claude Code: a title, a summary and a prompt before the compaction.
+    let mut claude_bytes = String::from_utf8(fixture("claude/compaction.input.jsonl"))
+        .unwrap()
+        .replace(
+            "Set up the project.",
+            &format!("Set up the project with {sentinel}."),
+        )
+        .replace("has a README.", &format!("has a README; token {sentinel}."));
+    claude_bytes.push_str(&format!(
+        "{}\n",
+        json!({"type": "custom-title", "customTitle": format!("Deploy {sentinel}"),
+               "sessionId": "5b0e8c1e-2f4a-4c1e-9a53-0d6f2c7e9b11"})
+    ));
+    let (prepared, _blobs) = import_claude(claude_bytes.as_bytes(), &secrets);
+    assert!(
+        prepared
+            .title
+            .as_deref()
+            .unwrap()
+            .contains("<redacted:DEPLOY_TOKEN>")
+    );
+    assert!(
+        prepared
+            .prior
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("<redacted:DEPLOY_TOKEN>")
+    );
+    assert!(prepared.indexed[0].text.contains("<redacted:DEPLOY_TOKEN>"));
+    assert!(!side_fields(&prepared).contains(sentinel));
+    // Codex: a goal, a summary and a prompt before the compaction.
+    let codex_bytes = String::from_utf8(fixture("codex/compacted-message.input.jsonl"))
+        .unwrap()
+        .replace("Set up CI.", &format!("Set up CI with {sentinel}."))
+        .replace(
+            "Here is the summary produced by the other language model",
+            &format!("Token {sentinel}. Here is the summary produced by the other language model"),
+        );
+    let goal = String::from_utf8(fixture("codex/goal.input.jsonl"))
+        .unwrap()
+        .lines()
+        .find(|line| line.contains("thread_goal_updated"))
+        .unwrap()
+        .replace("Make all tests pass", &format!("Ship with {sentinel}"));
+    let codex_bytes = format!("{codex_bytes}{goal}\n");
+    let rollout = codex::read(codex_bytes.as_bytes(), &codex::ReadOptions::default()).unwrap();
+    let prepared = prepare_codex(
+        &rollout,
+        source(ExternalAgent::Codex),
+        &BlobStore::in_memory(),
+        &ImportOptions::new(&secrets, 1),
+    )
+    .unwrap();
+    assert!(prepared.goals[0].contains("<redacted:DEPLOY_TOKEN>"));
+    assert!(
+        prepared
+            .prior
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("<redacted:DEPLOY_TOKEN>")
+    );
+    assert!(
+        prepared
+            .indexed
+            .iter()
+            .any(|prompt| prompt.text.contains("<redacted:DEPLOY_TOKEN>"))
+    );
+    assert!(!side_fields(&prepared).contains(sentinel));
+    let journal = serde_json::to_string(
+        &prepared
+            .entries
+            .iter()
+            .map(|entry| &entry.payload)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    assert!(!journal.contains(sentinel));
+}
+
 #[test]
 fn long_tool_output_uses_the_bounded_shape() {
     let long: String = (0..5_000).map(|line| format!("line {line}\n")).collect();
