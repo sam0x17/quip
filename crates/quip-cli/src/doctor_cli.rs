@@ -1,7 +1,7 @@
 use quip_runtime::{
     AppliedSettings, Client, CredentialMode, ExecutionSettings, RuntimeError, RuntimePaths,
     Settings, SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore,
-    capacity::{CapacityTarget, grouped, host::Eligibility},
+    capacity::{CapacityTarget, ContextCapacity, grouped, host::Eligibility},
     engine::omlx::{OmlxError, provision},
     lifecycle_status,
     service::{
@@ -30,7 +30,7 @@ impl std::fmt::Display for ChecksFailed {
 
 impl std::error::Error for ChecksFailed {}
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Status {
     Ok,
@@ -532,8 +532,6 @@ fn check_settings(
 }
 
 /// Report the requested and effective context ceilings and why they differ.
-/// The daemon resolves its ceiling when it starts, so a running daemon can
-/// still use an older value than the saved settings and receipts produce.
 fn check_context(
     report: &mut Report,
     settings: &Settings,
@@ -543,14 +541,29 @@ fn check_context(
     let Some(target) = CapacityTarget::for_installation(settings, &paths.config) else {
         return;
     };
-    let capacity = target.resolve(&paths.state);
+    let managed = !matches!(settings.execution, ExecutionSettings::ExternalQwen(_));
+    let (status, detail) = context_detail(&target.resolve(&paths.state), managed, live_context);
+    report.record("context", status, detail);
+}
+
+/// The context check for `capacity`, which the saved settings and receipts
+/// resolve to now, against `live`, the running daemon's ceiling. A managed
+/// engine resolves its ceiling each time it starts, and an external
+/// endpoint's when the daemon starts, so the running one can be older.
+fn context_detail(
+    capacity: &ContextCapacity,
+    managed: bool,
+    live: Option<u64>,
+) -> (Status, String) {
     let mut status = if capacity.ignored.is_some() {
         Status::Notice
     } else {
         Status::Ok
     };
-    let applies = if live_context == Some(capacity.limit) {
+    let applies = if live == Some(capacity.limit) {
         "the running daemon uses"
+    } else if managed {
+        "the next engine start uses"
     } else {
         "the next daemon start uses"
     };
@@ -560,15 +573,25 @@ fn check_context(
         grouped(capacity.limit),
         capacity.cause()
     );
-    if let Some(live) = live_context.filter(|live| *live != capacity.limit) {
+    if let Some(live) = live.filter(|live| *live != capacity.limit) {
         status = Status::Notice;
-        detail.push_str(&format!(
-            " The running daemon uses {} tokens; it reads settings and capacity receipts when it starts.",
-            grouped(live)
-        ));
+        detail.push_str(&if managed {
+            format!(
+                " The running engine uses {} tokens. The daemon reads capacity receipts each \
+                 time it starts the engine, so `quip engine restart` applies a new one; \
+                 settings apply when the daemon starts.",
+                grouped(live)
+            )
+        } else {
+            format!(
+                " The running daemon uses {} tokens; it reads settings and capacity receipts \
+                 when it starts.",
+                grouped(live)
+            )
+        });
     }
     detail.push_str(" Chats can choose a lower ceiling in /model.");
-    report.record("context", status, detail);
+    (status, detail)
 }
 
 fn check_lightpanda(report: &mut Report, settings: &Settings) {
@@ -821,6 +844,39 @@ mod tests {
                 ..LinuxFacts::default()
             }),
         }
+    }
+
+    #[test]
+    fn a_managed_engine_applies_a_new_context_at_its_next_start() {
+        let capacity = ContextCapacity::configured(65_536);
+        let resolved = "Requested 65,536 tokens; {} an effective ceiling of 65,536 tokens \
+                        (configured backend limit; not measured on this host).";
+        let choose = " Chats can choose a lower ceiling in /model.";
+        assert_eq!(
+            context_detail(&capacity, true, None),
+            (
+                Status::Ok,
+                resolved.replace("{}", "the next engine start uses") + choose
+            )
+        );
+        assert_eq!(
+            context_detail(&capacity, true, Some(65_536)),
+            (
+                Status::Ok,
+                resolved.replace("{}", "the running daemon uses") + choose
+            )
+        );
+        assert_eq!(
+            context_detail(&capacity, true, Some(32_768)),
+            (
+                Status::Notice,
+                resolved.replace("{}", "the next engine start uses")
+                    + " The running engine uses 32,768 tokens. The daemon reads capacity \
+                       receipts each time it starts the engine, so `quip engine restart` \
+                       applies a new one; settings apply when the daemon starts."
+                    + choose
+            )
+        );
     }
 
     #[test]
