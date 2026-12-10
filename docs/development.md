@@ -306,7 +306,7 @@ commit is available, Quip builds that revision with Cargo and the locked
 dependencies. It waits for active work to finish, starts the new daemon, then
 switches the installed command. Open a new terminal chat to use the new CLI.
 An open chat can reconnect to the daemon. To check immediately, run
-`quip update --wait`. To disable checks on launch, clear **Check for Quip
+`quip update --wait`. To disable checks on launch, clear **Automatic Quip
 updates** in `/settings` or set `auto_update = false` in `~/.quip/settings.toml`.
 Cargo installs pinned to a tag, commit, or another branch keep their selected
 source.
@@ -317,11 +317,12 @@ chat. It needs a bound state directory, the running version recorded in the
 install root's `.crates2.json`, and a writable `bin` directory. Its cache and
 locks live in `<state>/release-update/`. When a newer release is cached, the
 next terminal chat asks before it opens. **Update now** builds the release
-into a temporary root, switches the user service to it, installs it over the
-`quip` command and re-executes. `quip update` on such an install checks now and
-installs the newest release, ignoring a skipped version. The same setting turns
-it off, as do `QUIP_NO_UPDATE_CHECK=1` and `CI`. Path builds, development
-builds and other registries never check. See [the design](update-check.md).
+into a temporary root, switches the user service to it when the service runs
+this install's build, installs it over the `quip` command offline and
+re-executes. `quip update` on such an install checks now and installs the
+newest release, ignoring a skipped version. The same setting turns it off, as
+do `QUIP_NO_UPDATE_CHECK=1` and `CI`. Path builds, development builds and
+other registries never check. See [the design](update-check.md).
 
 On a development installation, `quip update --from-binary PATH --sha256 DIGEST
 --wait` stages an approved build and applies it when the service is idle. It

@@ -2,7 +2,8 @@
 
 Status: implemented on `work/update-check`. It answers the owner's request:
 "at launch check for updates and ask the user if they want to install,
-similar to what codex does". The design review's findings are applied; the
+similar to what codex does". The findings of the design review and of the
+implementation review are applied or answered; the
 [dispositions](#review-dispositions) are listed at the end.
 
 Quip 0.1.0 will be published as the crate `quip-cli` (binary `quip`) and
@@ -12,8 +13,9 @@ change a crates.io install had no updater: the source updater in
 repository. Now a crates.io install checks the index in the background at
 most once a day. When a newer release exists, the next interactive chat
 launch asks whether to install it. **Update now** builds the release with
-`cargo install`, moves the user service to it, installs it over the `quip`
-command and continues into the chat on the new binary.
+`cargo install`, moves the user service to it when the service runs this
+install's build, installs it over the `quip` command and continues into the
+chat on the new binary.
 
 Git installs keep the source updater exactly as it was. They never contact
 crates.io and never show the prompt. Path builds, development builds and
@@ -35,9 +37,10 @@ and tests derive "the next release" from it.
 4. **Update now** runs `cargo install --locked quip-cli@<version>`, with the
    flags of the original install, into a temporary root, with Cargo's own
    progress in the terminal. When the new binary starts, the user service
-   switches to it once no turn is active. Cargo then installs the same build
-   over the `quip` command, which takes seconds, and Quip replaces its own
-   process with the new binary, keeping its arguments.
+   switches to it once no turn is active, if the service runs this install's
+   build. Cargo then installs the same build over the `quip` command, offline,
+   which takes seconds, and Quip replaces its own process with the new
+   binary, keeping its arguments.
 5. **Not now** opens the chat and asks again at the next launch. **Skip this
    version** records the version and asks again only for a newer one.
 
@@ -125,7 +128,9 @@ every release is yanked lists none.
 
 The background check runs `rustc --version` in Quip's state directory with a
 5 second timeout, so a `rust-toolchain.toml` in the launch directory does not
-choose the compiler. The result is cached; if the probe fails, `rust_version`
+choose the compiler. It sets `RUSTUP_AUTO_INSTALL=0`, so a
+`rust-toolchain.toml` above the state directory that names a missing
+toolchain makes the probe fail instead of making rustup download it. The result is cached; if the probe fails, `rust_version`
 is not used for filtering and Cargo refuses an incompatible release at install
 time. The `rustc` recorded in `.crates2.json` is not used: it describes the
 compiler at install time.
@@ -216,7 +221,7 @@ run_chat (interactive TUI launch only)
      2. cache = Store::load(release-update/check.json)
      3. if cache.due(now): refresh on a detached thread     (network + rustc probe)
      4. offer = select(releases, current, rustc), unless <= skipped
-     5. if offer and the process was not started by Update now:
+     5. if offer and the process was not started by Update now (--updated-from):
           update_prompt::ask(&offer)
             Not now     -> continue
             Skip        -> record skipped; continue
@@ -235,7 +240,9 @@ process never joins. `reqwest` resolves names with `getaddrinfo` on a blocking
 thread that its timeout cannot cancel, and dropping a runtime waits for its
 blocking threads, so a check on the chat's runtime could hold up quitting on a
 network with slow DNS. If the chat exits or the process re-executes before
-the check finishes, the next launch retries after an hour.
+the check finishes, the next launch retries after an hour. The confirmation
+request of **Update now** and the request of `quip update` run the same way,
+and the caller awaits the answer over a channel.
 
 Gates, cheapest first:
 
@@ -247,11 +254,18 @@ Gates, cheapest first:
 | `<state>/binding.json` missing | no | no |
 | Not a crates.io install of the running version (table above) | no | no |
 | Settings say `auto_update = false`, or the settings file exists but cannot be read (a missing file means the default, on) | no | no |
-| `QUIP_UPDATED_FROM` set (this process was started by **Update now**) | yes | no |
+| `--updated-from <version>` given (this process was started by **Update now**) | yes | no |
 | No offer, or the offer is at or below `skipped` | yes | no |
 
 The existing PTY tests launch `target/debug/quip`, which does not end in
 `bin/quip`, so they never see the prompt.
+
+The marker is a hidden argument rather than an environment variable, because
+everything the chat starts would inherit a variable: the external editor,
+clipboard helpers, a shell opened from them, and the environment snapshot a
+new session records. A `quip` started from any of those would then never ask.
+The argument applies to the process it is given to. Every release must keep
+accepting it, because the release before it passes it.
 
 ## The prompt
 
@@ -306,15 +320,21 @@ own progress.
    holds it until it exits or re-executes. If another Quip holds it, Quip
    prints `Another Quip is installing an update. Opening the chat on Quip
    0.1.0.` and opens the chat.
-2. **Already updated?** If the tracker now records another version, an update
-   from another terminal finished first. Quip prints
-   `Quip 0.1.2 was installed from another terminal.` and re-executes the
-   launcher.
+2. **Already updated?** If the tracker no longer records a crates.io install
+   of the running version, an update from another terminal finished first.
+   Quip prints `Quip 0.1.2 was installed from another terminal.` and
+   re-executes the launcher without the marker, so that release decides for
+   itself whether to offer another.
 3. **Still published?** Quip asks the index again with `If-None-Match`, which
    costs a few seconds at most, and updates the cache. If the release is no
-   longer listed (yanked), it reports that and offers to open the chat. A
-   failed request leaves the question to Cargo.
-4. **Build.** Quip watches for SIGINT, then runs, with the flags from the
+   longer listed (yanked, or a 404 because the crate was removed), it reports
+   that and offers to open the chat. A failed request leaves the question to
+   Cargo.
+4. **Build.** Quip watches for SIGINT and reads who owns the user service
+   (step 6). Holding the install lock, it removes every `build-*` directory
+   in `release-update/`: no other install can be running, so each was left
+   by one that was killed, for example by the SIGHUP of a closed terminal,
+   SIGTERM, a crash or a power loss. Then it runs, with the flags from the
    tracker in the same order as the Git updater:
 
    ```
@@ -331,7 +351,9 @@ own progress.
    and errors appear as for a manual install. It stays in the terminal's
    foreground process group, so Ctrl-C reaches it; Quip's own handler keeps
    Quip running to report, and forwards SIGINT to Cargo in case it came from
-   elsewhere. The temporary root's `bin` directory is put first on Cargo's
+   elsewhere. A Cargo killed by SIGINT, or one that fails while a Ctrl-C is
+   pending, counts as cancelled, because Quip can see Cargo's exit before its
+   own signal. The temporary root's `bin` directory is put first on Cargo's
    `PATH`, which silences Cargo's "add this directory to your PATH" warning.
    When `CARGO_HOME` is unset and the root holds `config.toml`, `config` or
    `registry/`, Cargo runs with `CARGO_HOME=<root>`, so an install made with a
@@ -340,10 +362,21 @@ own progress.
 5. **Inspect and verify.** The temporary tracker must record `quip-cli
    <version>` from crates.io, and the built `quip --version` must print
    `quip <version>` within 30 seconds; the first run of a freshly linked
-   binary on macOS includes a security scan.
+   binary on macOS includes a security scan. The check runs in its own
+   process group, so a Ctrl-C reaches only Quip, which stops the check and
+   cancels. Quip checks once more for a pending Ctrl-C before step 6.
 6. **Hand over to the service.** Only when `<config>/service/owner.json`
-   exists. Quip builds a `ServiceManager` whose executable is the built
-   binary, never from `current_exe()`, and calls `ServiceManager::update`.
+   exists and the service runs this install's build. Before step 4, Quip
+   reads the service status and hashes the launcher: the service's current
+   or previous executable must be the generation
+   `<config>/service/bin/<SHA-256 of the launcher>/quip`. That holds after
+   `quip setup` from this install and after each update, because both Cargo
+   passes copy one build; the previous generation covers a retry after a
+   failed step 7. A service that runs another build, such as a Git install
+   sharing the state and configuration directories, is left alone, so two
+   installs never take the daemon from each other. Quip builds a
+   `ServiceManager` whose executable is the built binary, never from
+   `current_exe()`, and calls `ServiceManager::update`.
    It stages the binary in the generation store by its digest, drains the
    daemon, starts the new generation, checks readiness, and restores the
    previous generation if the new one fails. A busy daemon makes it remove
@@ -359,20 +392,25 @@ own progress.
    built binary's SHA-256. The update queue and the PATH publication of the
    Git updater are not used.
 7. **Install over the launcher.** The same `cargo install` runs again with
-   `--root <root>` and the same target directory and environment. Every
-   artifact is already built, so it takes seconds, writes `.crates2.json`,
-   and puts the same bytes on `PATH` as a regular file. The tracker must then
-   record the release.
+   `--offline`, `--root <root>` and the same target directory and
+   environment. Step 4 filled the registry cache with the index entries and
+   crates this needs, so a network failure after the service switched cannot
+   stop it. Every artifact is already built, so it takes seconds, writes
+   `.crates2.json`, and puts the same bytes on `PATH` as a regular file. The
+   tracker must then record the release.
 8. **Continue.** The build directory is removed. Quip prints
    `Quip 0.1.2 is ready.` and replaces its process (`CommandExt::exec`) with
-   `<root>/bin/quip`, passing the original `argv[0]` and arguments and
-   `QUIP_UPDATED_FROM=<old version>`, which keeps the new process from asking
-   even if something leaves an offer in the cache. The chat opens on the new
-   client and daemon.
+   `<root>/bin/quip`, passing the original `argv[0]`, then the hidden
+   `--updated-from <old version>`, then the original arguments. The marker
+   keeps the new process from asking even if something leaves an offer in
+   the cache. The chat opens on the new client and daemon.
 
 Without an owned service (a foreground daemon, or no `quip setup` yet), step
 6 is skipped, and step 8 prints
-`Quip 0.1.2 is installed. Restart your Quip daemon to use it.` instead.
+`Quip 0.1.2 is installed. Restart your Quip daemon to use it.` instead. With
+a service that runs another build, step 6 is skipped and step 8 prints
+`Quip 0.1.2 is installed. The Quip service runs a different Quip build, so it
+was not restarted.`
 
 ### Changes to `update_cli`
 
@@ -394,8 +432,9 @@ The daemon switches before the `quip` command, so for the seconds that step
 7 takes, a chat opened in another terminal runs the old client against the
 new daemon. A release that changes `PROTOCOL_VERSION` makes that chat fail
 with the existing message; opening it again after the update works. If step
-7 fails, the daemon runs the new release and the command the old one; Quip
-says so and names the `cargo install` command that finishes the update.
+7 fails, which offline means a local cause such as a full disk, the daemon
+runs the new release and the command the old one; Quip says so and names the
+`cargo install` command that finishes the update.
 Open chats are disconnected when the daemon restarts and reconnect, as after
 a Git update.
 
@@ -408,9 +447,10 @@ reported with what it changed, and Quip exits without opening the chat.
 |---|---|---|
 | Index unreachable, timeout, bad status or body (background) | none | Cache records `last_error`; retry in an hour |
 | `cargo` not on PATH | `Update failed: cargo was not found on PATH. Quip 0.1.0 is unchanged.` | `Press Enter to open the chat, or Ctrl-C to quit.` |
+| The service status or the launcher cannot be read | `Update failed: could not read the Quip service (<error>). Quip 0.1.0 is unchanged.` | Same |
 | `cargo install` fails (network, compile error, incompatible `rustc`) | `Update failed: cargo install exited with status 101. Quip 0.1.0 is unchanged.` | Same; Cargo's error is already on screen |
-| The release was yanked | `Quip 0.1.2 is no longer available on crates.io. Quip 0.1.0 is unchanged.` | Same |
-| Ctrl-C during the build or while waiting for active turns | `Update cancelled. Quip 0.1.0 is unchanged.` | Exit 130 |
+| The release was yanked, or the index answers 404 | `Quip 0.1.2 is no longer available on crates.io. Quip 0.1.0 is unchanged.` | Same |
+| Ctrl-C during the build, the check of the new binary, or while waiting for active turns | `Update cancelled. Quip 0.1.0 is unchanged.` | Exit 130 |
 | The temporary tracker records something else | `Update failed: Cargo recorded <package> instead of quip-cli 0.1.2. Quip 0.1.0 is unchanged.` | Enter opens the chat |
 | The new binary fails `--version` | `Update failed: Quip 0.1.2 did not start (<detail>). Quip 0.1.0 is unchanged.` | Enter opens the chat |
 | Service activation fails | `Update failed: the Quip daemon could not switch to 0.1.2: <error>` (the runtime's error says whether the previous generation was restored) | Exit 1 |
@@ -422,13 +462,21 @@ After a failure the prompt appears again at the next launch, because nothing
 was skipped. Running Update now again after a failed step 7 rebuilds, finds
 the service already on that binary, and finishes.
 
+A build directory survives only when Quip is killed during the update, by
+SIGHUP when its terminal closes, SIGTERM, a crash or a power loss. The next
+**Update now** or `quip update` removes it (step 4). Quip does not catch
+SIGHUP or SIGTERM to clean up at once: Tokio never removes a signal handler,
+so after a failed update the chat would open in a process that ignores both.
+
 ## Settings and opt-outs
 
 - **Setting.** The existing `auto_update` key (default `true`;
   `quip settings set auto_update false`) controls the check and the prompt for
   crates.io installs, as it controls the Git updater. Its checkbox in
-  `/settings` is now labelled **Check for Quip updates**, which fits both. Its
-  apply class stays `client`. A separate `[updates] check` key was rejected:
+  `/settings` keeps the label **Automatic Quip updates**: a Git install
+  installs updates without asking, and a crates.io install checks and asks.
+  A label that names only the check would understate the Git case. Its apply
+  class stays `client`. A separate `[updates] check` key was rejected:
   the settings schema refuses keys it does not know, so a file containing it
   would stop an older build's daemon after a rollback.
 - **Environment.** `QUIP_NO_UPDATE_CHECK=1` turns off the crates.io check and
@@ -445,14 +493,17 @@ Without `--from-binary`, with no update queued and a bound state directory,
 `quip update` on a crates.io install:
 
 1. Takes the install lock, or fails with "another Quip is installing an
-   update".
+   update". If the tracker no longer records the running version, it fails
+   with "Quip 0.1.2 was installed from another terminal; run quip update
+   again".
 2. Fetches the index now, ignoring the daily interval but sending
    `If-None-Match`, and updates the cache. A failed request is an error.
 3. If `select` finds a newer release, ignoring `skipped`, runs steps 4 to 7
    with Cargo's output on stderr, always waiting for active turns. Nothing is
    re-executed. stdout gets the service status as JSON,
-   `{"state":"installed","version":"0.1.2"}` without a service, or
-   `{"state":"up_to_date"}`.
+   `{"state":"installed","version":"0.1.2"}` without a service,
+   `{"state":"installed","version":"0.1.2","service":"unchanged"}` when the
+   service runs another build, or `{"state":"up_to_date"}`.
 
 `QUIP_NO_UPDATE_CHECK` and `CI` do not apply, since the user asked. The Git
 path and `--from-binary` are unchanged.
@@ -461,17 +512,16 @@ path and `--from-binary` are unchanged.
 
 | File | Contents |
 |---|---|
-| `crates/quip-cli/src/cargo_install.rs` | Tracker types and parsing moved from `source_update.rs`: `CargoInstall` and its `flags()`, `quip_owner(root)`, and `Origin::of(source)` |
+| `crates/quip-cli/src/cargo_install.rs` | Tracker types and parsing moved from `source_update.rs`: `CargoInstall` and its `flags()`, `quip_owner(root)`, `root_of(launcher)`, `Origin::of(source)`, and `Tracked::is_crates_io_release(version)` |
 | `crates/quip-cli/src/source_update.rs` | Uses `cargo_install`. The Git build's argv comes from a testable `build_command`. `follows_main` is detection's tracker half. `sha256` and `run` are `pub(crate)`. No behaviour change |
-| `crates/quip-cli/src/release_update.rs` | Detection, the launch gate, `before_chat`, the background refresh, and the `quip update` entry |
-| `crates/quip-cli/src/release_update/index.rs` | Index parsing, `select`, the `rustc` probe, and the HTTP request |
-| `crates/quip-cli/src/release_update/cache.rs` | `Cache` (freshness, offer, recording answers) and `Store` (the directory, locked merge-writes, refresh and install locks) |
-| `crates/quip-cli/src/release_update/install.rs` | The two-pass install, the service hand-over, re-execution, and the interactive and `quip update` drivers |
-| `crates/quip-cli/src/update_cli.rs` | `on_launch` checks Git installs only; the crates.io branch in `run`; `manager` and `busy` shared |
-| `crates/quip-cli/src/main.rs` | `mod cargo_install; mod release_update;` and one call in `run_chat` |
+| `crates/quip-cli/src/release_update.rs` | Detection, the launch gate, `before_chat`, the detached thread that runs index requests, the background refresh, and the `quip update` entry |
+| `crates/quip-cli/src/release_update/index.rs` | Index parsing, `select`, the `rustc` probe, and the HTTP request to an `Endpoint` |
+| `crates/quip-cli/src/release_update/cache.rs` | `Cache` (freshness, offer, recording answers) and `Store` (the directory, locked merge-writes, refresh and install locks, build directories) |
+| `crates/quip-cli/src/release_update/install.rs` | `Request::prepare` (lock, other terminal, confirmation) shared by both drivers, the service owner check, the two-pass install, the service hand-over, re-execution, and the interactive and `quip update` drivers |
+| `crates/quip-cli/src/update_cli.rs` | `on_launch` checks Git installs only; `may_install_release` routes `run` to the crates.io branch; `manager` and `busy` shared |
+| `crates/quip-cli/src/main.rs` | `mod cargo_install; mod release_update;`, the hidden `--updated-from` argument, and one call in `run_chat` |
 | `crates/quip-cli/Cargo.toml` | `reqwest` 0.12.28 (`rustls-tls`) and `semver` 1.0.28, both already in `Cargo.lock`; `termios` for the test pseudo-terminal |
 | `crates/quip-tui/src/update_prompt.rs` | `Offer`, `Choice`, `ask`, `pause`, and the pure `lines` and `key` they use. The TUI's dependency tree is unchanged |
-| `crates/quip-tui/src/app/settings.rs` | The checkbox label |
 
 ## Tests
 
@@ -481,7 +531,8 @@ state, config and Cargo roots, fixture trackers and index bodies, and derive
 
 - **Tracker** (`cargo_install`): each source in the install-kind table; no
   tracker, malformed JSON, no owner, two owners, another package owning
-  `quip`, and an ID without a source; the flag builder in order.
+  `quip`, and an ID without a source; the flag builder in order; `root_of`;
+  `is_crates_io_release` against version, build metadata, source and name.
 - **Git regression guard** (`source_update`): the Git build's argv and
   environment are exactly those from before the refactor; `follows_main` for
   the default branch, `?branch=main`, a pinned revision, a crates.io entry,
@@ -499,21 +550,36 @@ state, config and Cargo roots, fixture trackers and index bodies, and derive
   read as empty; `due` at 23 and 24 hours, in the future, and within an hour
   of an attempt; recording each answer; a merge keeps a skip written in
   between; skips suppress the skipped release and older ones; one refresh
-  and one install lock at a time.
+  and one install lock at a time; a new build directory removes those a
+  killed install left and keeps other files.
 - **Gate and refresh** (`release_update::tests`): every gate row against the
-  real `gate` with a fake environment, including `QUIP_UPDATED_FROM`,
-  unreadable settings, a development build of another version, a missing or
-  malformed tracker, a non-writable root, symlinked and dotted launchers, and
-  a launcher symlinked into the generation store. A due refresh records the
-  attempt, releases, `ETag` and compiler, and sends `If-None-Match` a day
-  later; a fresh cache, a held refresh lock, and an hour after a failed
-  attempt make no request; the background thread returns at once against a
-  stalled server and records the timeout.
+  real `gate` with a fake environment, including unreadable settings, a
+  development build of another version, a missing or malformed tracker, a
+  non-writable root, symlinked and dotted launchers, and a launcher
+  symlinked into the generation store. A due refresh records the attempt,
+  releases, `ETag` and compiler, and sends `If-None-Match` a day later; a
+  fresh cache, a held refresh lock, and an hour after a failed attempt make
+  no request; the background thread returns at once against a stalled
+  server, with a stub compiler probe, and records the timeout.
+- **Before the build** (`release_update::tests`, loopback index): **Update
+  now** builds the offer while it is listed and when the request fails, and
+  stops when it was yanked or the index answers 404; a held install lock and
+  an install from another terminal stop both drivers before any request;
+  `quip update` fails on a failed request, reports up to date for an older
+  list and a 404, and picks the newest release despite a skip.
 - **Install** (`release_update::install`): the full Cargo argv with every
-  flag; the `CARGO_HOME` rule; the busy retry loop, Ctrl-C while waiting, and
-  a non-busy failure, with the runtime's `ServiceStatus` and `ServiceError`;
-  and a service manager built from the candidate after the launcher was
-  renamed over and removed.
+  flag, and the offline second pass; the `CARGO_HOME` rule; a Cargo killed by
+  SIGINT, or failing with a Ctrl-C pending, is a cancel; the service follows
+  only when its current or previous generation is the launcher's digest; the
+  JSON result of `quip update`; the busy retry loop, Ctrl-C while waiting,
+  and a non-busy failure, with the runtime's `ServiceStatus` and
+  `ServiceError`; and a service manager built from the candidate after the
+  launcher was renamed over and removed.
+- **Routing** (`update_cli`): only a manual `quip update` with nothing queued
+  takes the crates.io branch; `--automatic`, `--from-binary`, a pending queue
+  and an unreadable queue do not.
+- **Arguments** (`main`): the hidden `--updated-from` parses before a new
+  chat, `resume`, `continue` with flags, chat flags with a prompt, and `--`.
 - **Prompt** (`quip-tui`): the exact text for each selection; Up and Down at
   both ends, Enter, `1` to `3`, Escape, Ctrl-C, Ctrl-D, Ctrl-Z, Alt and key
   releases; Enter and digits ignored before the prompt is armed.
@@ -523,14 +589,23 @@ state, config and Cargo roots, fixture trackers and index bodies, and derive
   offering "next". Every proxy variable names a local listener that records
   and drops requests. Cases: Enter typed before the prompt is ignored and `2`
   opens the chat with the cache unchanged; `3` records the skip and the next
-  launch does not ask; `QUIP_NO_UPDATE_CHECK`, `CI` and `QUIP_UPDATED_FROM`
-  do not ask, and an unbound state directory gets no update files; a fake
-  `cargo` that exits 101 leaves the tracker and launcher unchanged, removes
-  the build, and Enter opens the chat; a fake `cargo` that installs a script
-  answering `--version` as "next" runs twice with the expected argv and the
-  same target directory, updates the tracker and launcher, and the chat opens
-  on the script with `QUIP_UPDATED_FROM` set. Both **Update now** cases show
-  exactly one proxied `CONNECT index.crates.io:443`, the confirmation request.
+  launch does not ask; `QUIP_NO_UPDATE_CHECK`, `CI` and `--updated-from` do
+  not ask, and an unbound state directory gets no update files; `-p` in a
+  terminal and `-p` with piped input, against a due cache, neither ask nor
+  write the cache nor send a request while the client waits for the daemon;
+  `quip update --automatic` and `--from-binary` send no request, while
+  `quip update` sends one and fails without an answer; a fake `cargo` that
+  exits 101 leaves the tracker and launcher unchanged, removes the build and
+  one a killed install left, and Enter opens the chat; SIGINT to the process
+  group, as a terminal sends it, while Cargo stalls and while the new
+  binary's `--version` stalls, prints "Update cancelled", exits 130, and
+  leaves the tracker, the launcher and no build directory; a fake `cargo`
+  that installs a script answering `--version` as "next" runs twice with the
+  expected argv, the second offline with the same target directory, updates
+  the tracker and launcher, and the chat opens on the script, which receives
+  `--updated-from <version>` before the original arguments. The **Update
+  now** cases that reach the confirmation show exactly one proxied `CONNECT
+  index.crates.io:443` each.
 - **Live smoke**: an `#[ignore]` test gated on `QUIP_LIVE_INDEX=1` fetches the
   real index entry once and accepts a parsed list or a 404. Its result is in
   `docs/progress.md`.
@@ -575,11 +650,65 @@ The design review's findings, in its order:
     request before Cargo.
 14. **Test hygiene (low).** Applied: the HTTP endpoint takes its proxy policy
     and tests turn it off; PTY tests clear `QUIP_NO_UPDATE_CHECK`, `CI`,
-    `QUIP_UPDATED_FROM`, `NO_PROXY` and `CARGO_HOME`; `QUIP_UPDATED_FROM` is
-    covered in the gate test, not claimed by the PTY test; the hand-over loop
-    and manager construction have unit tests.
+    `NO_PROXY` and `CARGO_HOME`; the hand-over loop and manager construction
+    have unit tests. (The re-execution marker later became the hidden
+    `--updated-from` argument; the PTY tests pass it.)
 15. **Smaller points (nit).** Applied: 30 second verification, stdin from
     `/dev/null`, the checkbox label, no redirects, and the README disclosure.
+
+The implementation review of `cb24892f` (2026-12-10), in its order:
+
+1. **Build directories left by a killed install (medium).** Applied: under
+   the install lock, a new build removes every other `build-*` directory.
+   Catching SIGHUP and SIGTERM was not done: Tokio keeps a signal handler for
+   the life of the process, so the chat that opens after a failed update
+   would ignore both signals.
+2. **The second pass used the network after the service switched
+   (medium).** Applied: it runs with `--offline` from the registry cache the
+   first pass filled. Keeping the build directory after a failed step 7 was
+   not done: offline, that step fails only for local reasons, and a kept
+   directory would need its own reuse rule beside the sweep of finding 1.
+3. **The hand-over moved a service another install owns (low).** Applied:
+   before the build, the service's current or previous executable must be
+   the generation named by the launcher's SHA-256. Otherwise the update
+   installs over the launcher and leaves the service alone, and says so.
+4. **Ctrl-C during verification, and Cargo's exit seen first (low).**
+   Applied: Ctrl-C stops the check and cancels, a pending one is checked
+   before the hand-over, and a Cargo killed by SIGINT, or failing with a
+   Ctrl-C pending, is a cancel.
+5. **Test gaps (low).** Applied: both drivers take an `Endpoint`, and unit
+   tests against the loopback index cover the other terminal, the yanked and
+   removed release, lock contention, the digest check, `quip update`'s
+   answers and its JSON. Routing has a unit test; PTY tests cover `-p` in a
+   terminal and with piped input, `quip update --automatic`, `--from-binary`
+   and a manual `quip update`, and Ctrl-C during the build and the check.
+6. **Repeated launcher and tracker checks (nit).** Applied:
+   `cargo_install::root_of` and `Tracked::is_crates_io_release` replace the
+   three copies of the launcher-to-root step and the repeated tracker test.
+   In the Git updater, a launcher ending in `bin/quip` always has a
+   grandparent, so its unreachable error became "not an install".
+7. **Requests on the chat's runtime (nit).** Applied: the confirmation and
+   `quip update`'s request run on a detached thread like the refresh.
+8. **`QUIP_UPDATED_FROM` leaked into children (nit).** Applied: the marker is
+   the hidden `--updated-from` argument. Removing the variable at the top of
+   `main` needs `unsafe`, which the workspace forbids. A re-execution after
+   another terminal's update passes no marker, since that binary may be any
+   release.
+9. **The `rustc` probe could install a toolchain (nit).** Applied:
+   `RUSTUP_AUTO_INSTALL=0`, and `spawn_refresh` takes the probe, so the test
+   passes a stub.
+10. **`--target` equal to the host (nit).** Not changed. In the release
+    profile, `build-override` already compiles build scripts, proc macros
+    and their dependencies unoptimized, so a crate that is both a build and a
+    runtime dependency is compiled twice with or without `--target`, and
+    leaving the flag out would save little. With `--target`, `RUSTFLAGS`
+    do not reach build scripts, which matters only to users who set it.
+    Leaving it out would need a host probe beside the `rustc` one, and a
+    crates.io exception to the flag builder the Git updater shares, whose
+    argv must not change.
+11. **Checkbox label (nit).** Applied: the label is **Automatic Quip
+    updates** again, as on `main`.
+12. **Verification (info).** No change needed.
 
 ## Open questions for the owner
 
