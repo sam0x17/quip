@@ -285,6 +285,11 @@ load; an explicit user invocation can still load it. `disabled_skills` removes
 selected names entirely. The `enabled`, `codex`, `claude`, and `claude_plugins`
 settings control sources, with `claude = false` also disabling its plugins.
 
+The frontmatter starts and ends where Pi 1.8.0's does. After at most one byte
+order mark the first line is `---`, and the next line that starts with `---`
+closes it, whatever follows those dashes; a YAML `...` line does not. A lone CR
+ends a line. So `body` strips exactly the frontmatter that discovery read.
+
 Loading checks the original path and canonical file identity, size, mtime, ctime,
 and frontmatter SHA256 against discovery. Changed sources require rediscovery.
 The body is read only at load time, bounded to 2 MiB by default, and returned as

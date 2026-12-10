@@ -17,9 +17,10 @@ use std::{borrow::Cow, ops::Range, path::Path};
 /// line. Without that closing line, the whole text is the body. The body is
 /// trimmed as JavaScript trims.
 ///
-/// The frontmatter's YAML is not read here. Discovery refuses a file whose
-/// YAML is invalid, and loading refuses a file changed since discovery, which
-/// is where Pi's YAML error would surface.
+/// The frontmatter's YAML is not read here. Discovery ends the frontmatter at
+/// the same line and refuses a file whose YAML is invalid, and loading refuses
+/// a file changed since discovery, which is where Pi's YAML error would
+/// surface.
 pub fn body(markdown: &str) -> Cow<'_, str> {
     let text = markdown.strip_prefix('\u{feff}').unwrap_or(markdown);
     if !text.contains('\r') {

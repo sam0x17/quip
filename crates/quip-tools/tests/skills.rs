@@ -363,7 +363,7 @@ fn bom_crlf_quoted_and_folded_yaml_and_nested_metadata_work() {
     fixture.raw(".codex/skills/fallback", "\u{feff}---\r\ndescription: >-\r\n  Read \"quoted\" text\r\n  over lines.\r\nmetadata:\r\n  name: ignored\r\n  description: ignored\r\nallowed-tools: [bash, read]\r\n---\r\nbody");
     fixture.raw(
         ".codex/skills/quoted",
-        "---\nname: 'quote: name'\ndescription: !!str true\n...\nbody",
+        "---\nname: 'quote: name'\ndescription: !!str true\n...\n---\nbody",
     );
     let catalog = fixture.catalog();
     assert!(catalog.diagnostics.is_empty(), "{:?}", catalog.diagnostics);
@@ -374,6 +374,114 @@ fn bom_crlf_quoted_and_folded_yaml_and_nested_metadata_work() {
     );
     assert_eq!(catalog.skills[1].name, "quote: name");
     assert_eq!(catalog.skills[1].description, "true");
+}
+
+// Discovery ends the frontmatter where Pi 1.8.0's extractFrontmatter does, so
+// `body` strips exactly the frontmatter discovery read. Which files load, and
+// their bodies, are what Pi's own loadSkillsFromDir and stripFrontmatter gave
+// for the same files under Node.
+#[test]
+fn frontmatter_ends_at_the_line_where_pi_ends_it() {
+    let fixture = Fixture::new();
+    let cases = [
+        // A YAML document end does not close Pi's frontmatter, and nor does
+        // anything after a second byte order mark.
+        (
+            "dots",
+            "---\nname: dots\ndescription: closes with dots\n...\nBody text\n",
+            Err("skill frontmatter is unclosed"),
+        ),
+        (
+            "two-marks",
+            "\u{feff}\u{feff}---\nname: two-marks\ndescription: d\n---\nBody\n",
+            Err("skill needs YAML frontmatter"),
+        ),
+        (
+            "dots-then-text",
+            "---\nname: dots-then-text\ndescription: d\n...\n# Title\ntext\n---\nmore\n",
+            Err("multiple frontmatter documents"),
+        ),
+        (
+            "dots-then-dashes",
+            "---\nname: dots-then-dashes\ndescription: d\n...\n---\nBody\n",
+            Ok("Body"),
+        ),
+        (
+            "one-mark",
+            "\u{feff}---\nname: one-mark\ndescription: d\n---\nBody\n",
+            Ok("Body"),
+        ),
+        (
+            "spaces",
+            "--- \nname: spaces\ndescription: d\n---  \nBody\n",
+            Ok("Body"),
+        ),
+        // Any line that starts with three dashes closes it.
+        (
+            "dashes-then-text",
+            "---\nname: dashes-then-text\ndescription: d\n---trailing\nBody\n",
+            Ok("trailing\nBody"),
+        ),
+        (
+            "four-dashes",
+            "---\nname: four-dashes\ndescription: d\n----\nBody\n",
+            Ok("-\nBody"),
+        ),
+        (
+            "early-dashes",
+            "---\nname: early-dashes\ndescription: d\n---x\nmore: 1\n---\nBody",
+            Ok("x\nmore: 1\n---\nBody"),
+        ),
+        // A carriage return alone ends a line.
+        (
+            "lone-return",
+            "---\nname: lone-return\ndescription: d\r---\rBody\n---\nRest\n",
+            Ok("Body\n---\nRest"),
+        ),
+        (
+            "returns-only",
+            "---\rname: returns-only\rdescription: d\r---\rBody",
+            Ok("Body"),
+        ),
+        (
+            "mixed-returns",
+            "---\r\nname: mixed-returns\r\ndescription: d\r\r---\r\nBody\r\n",
+            Ok("Body"),
+        ),
+        // Pi also opens frontmatter on a first line that only starts with
+        // three dashes and reads the rest of that line as YAML. Discovery
+        // refuses it, as it refuses YAML that Pi accepts.
+        (
+            "four-dash-opening",
+            "----\nname: four-dash-opening\ndescription: d\n---\nBody\n",
+            Err("skill needs YAML frontmatter"),
+        ),
+    ];
+    for (name, text, _) in cases {
+        fixture.raw(&format!(".claude/skills/{name}"), text);
+    }
+    let catalog = fixture.catalog();
+    for (name, _, expected) in cases {
+        let origin = fixture.paths.claude.join(format!("skills/{name}/SKILL.md"));
+        let diagnostics = catalog
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.path == origin)
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect::<Vec<_>>();
+        match expected {
+            Ok(expected) => {
+                assert!(diagnostics.is_empty(), "{name}: {diagnostics:?}");
+                let loaded = catalog.load(name, Invocation::User).unwrap();
+                assert_eq!(loaded.skill.description, "d", "{name}");
+                assert_eq!(body(&loaded.markdown), expected, "{name}");
+            }
+            Err(message) => {
+                assert_eq!(diagnostics, [message], "{name}");
+                assert!(catalog.skills.iter().all(|skill| skill.name != name));
+            }
+        }
+    }
 }
 
 #[test]

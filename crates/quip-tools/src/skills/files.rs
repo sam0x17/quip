@@ -75,11 +75,11 @@ pub(super) fn inspect(
         .and_then(Path::file_name)
         .and_then(|name| name.to_str())
         .ok_or(SkillError::Invalid("skill directory name must be UTF-8"))?;
-    let metadata = metadata::parse(&header, fallback)?;
+    let metadata = metadata::parse(header.yaml(), fallback)?;
     if before != Fingerprint::new(&file.metadata()?) {
         return Err(SkillError::Changed);
     }
-    Ok((metadata, before, digest(&header)))
+    Ok((metadata, before, digest(&header.source)))
 }
 
 pub(super) fn load(
@@ -110,7 +110,7 @@ pub(super) fn load(
         return Err(SkillError::Changed);
     }
     let header = metadata::header(&mut bytes.as_slice(), limits.max_frontmatter_bytes)?;
-    if digest(&header) != skill.header_digest {
+    if digest(&header.source) != skill.header_digest {
         return Err(SkillError::Changed);
     }
     let sha256 = digest(&bytes);
