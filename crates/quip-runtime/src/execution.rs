@@ -7,7 +7,7 @@ mod extension_commands;
 pub(crate) mod goals;
 mod user_shell;
 pub(crate) use branch_summary::SummaryHistory;
-pub(crate) use chat_models::{BackendModels, ImportDestination};
+pub(crate) use chat_models::{BackendModels, DaemonDisplay, ImportDestination};
 
 use crate::{
     EnvironmentStore, LightpandaConfig, Result, RuntimeError, RuntimePaths, browser::Browsers,

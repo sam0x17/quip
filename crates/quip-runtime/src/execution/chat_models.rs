@@ -174,16 +174,48 @@ impl ExecutionConfig {
 
     /// What Claude Code and Codex imports are fitted to. `live` is the
     /// daemon's saved settings, as the supervisor gets them, so an import
-    /// is fitted to the custom prompt its chat's next turn would use.
+    /// is fitted to the custom prompt and `[context]` settings its chat's
+    /// next turn would use.
     pub(crate) fn import_destination(
         &self,
         live: Option<Arc<crate::settings::LiveSettings>>,
     ) -> ImportDestination {
         ImportDestination {
+            next_turn: self.next_turn_context(live),
+            image_tokens: self.provider.profile().image_tokens.unknown_image_tokens(),
+        }
+    }
+
+    /// What `GetDisplayProfile` answers with. `live` is the daemon's saved
+    /// settings, as the supervisor gets them.
+    pub(crate) fn daemon_display(
+        &self,
+        live: Option<Arc<crate::settings::LiveSettings>>,
+    ) -> DaemonDisplay {
+        DaemonDisplay {
+            profile: DisplayProfile {
+                model: self.provider.profile().model.clone(),
+                thinking: self
+                    .request_options
+                    .reasoning
+                    .map_or("off", ReasoningLevel::as_str)
+                    .to_owned(),
+                context_tokens: self.policy.context_window,
+                automatic_compaction: self.policy.automatic(),
+                context_policy: None,
+            },
+            next_turn: self.next_turn_context(live),
+        }
+    }
+
+    fn next_turn_context(
+        &self,
+        live: Option<Arc<crate::settings::LiveSettings>>,
+    ) -> NextTurnContext {
+        NextTurnContext {
             policy: self.policy,
             base_system_prompt: self.base_system_prompt.clone(),
             custom_system_prompt: self.custom_system_prompt.clone(),
-            image_tokens: self.provider.profile().image_tokens.unknown_image_tokens(),
             live,
         }
     }
@@ -204,33 +236,83 @@ fn fixed_context_costs(
     FixedContextCosts::from_system(&system, 0, 0)
 }
 
-/// The parts of a daemon's execution settings a Claude Code or Codex import
-/// is fitted to.
-pub(crate) struct ImportDestination {
+/// What a new chat's turn starting now gets at the daemon's ceiling: the
+/// compaction policy with the saved `[context]` settings, and the fixed
+/// costs of the base and custom prompts and the tool schemas.
+struct NextTurnContext {
+    /// The daemon's policy with the settings it started with.
     policy: CompactionPolicy,
     base_system_prompt: String,
     /// The prompt the daemon started with, used without saved settings.
     custom_system_prompt: String,
-    image_tokens: u64,
     live: Option<Arc<crate::settings::LiveSettings>>,
 }
 
-impl ImportDestination {
-    /// A new chat at the daemon's ceiling, with the fixed prompt and tool
-    /// costs of a turn starting now. Saved settings are read again, as a
-    /// turn reads them, so this can touch the settings file.
-    pub(crate) fn target(&self) -> crate::interchange::ImportTarget {
+impl NextTurnContext {
+    /// The policy, fitted to the fixed costs as a request fits it, and the
+    /// fixed costs. Saved settings are read again, as a turn reads them, so
+    /// this can touch the settings file.
+    fn current(&self) -> (CompactionPolicy, FixedContextCosts) {
         let hot = self.live.as_ref().map(|live| live.current());
-        let custom = hot
-            .as_ref()
-            .map_or(self.custom_system_prompt.as_str(), |hot| {
-                hot.custom_system_prompt.as_str()
-            });
-        crate::interchange::ImportTarget::new(
-            self.policy,
-            fixed_context_costs(&self.base_system_prompt, &NativeTools::new(), custom),
-            self.image_tokens,
-        )
+        let (policy, custom) = match &hot {
+            Some(hot) => (
+                self.policy.with_overrides(hot.context.into()),
+                hot.custom_system_prompt.as_str(),
+            ),
+            None => (self.policy, self.custom_system_prompt.as_str()),
+        };
+        let fixed = fixed_context_costs(&self.base_system_prompt, &NativeTools::new(), custom);
+        (policy.with_fixed_costs(fixed), fixed)
+    }
+}
+
+/// The parts of a daemon's execution settings a Claude Code or Codex import
+/// is fitted to.
+pub(crate) struct ImportDestination {
+    next_turn: NextTurnContext,
+    image_tokens: u64,
+}
+
+impl ImportDestination {
+    /// A new chat at the daemon's ceiling, with the compaction trigger and
+    /// the fixed prompt and tool costs of a turn starting now. Saved
+    /// settings are read again, as a turn reads them, so this can touch the
+    /// settings file.
+    pub(crate) fn target(&self) -> crate::interchange::ImportTarget {
+        let (policy, fixed) = self.next_turn.current();
+        crate::interchange::ImportTarget::new(policy, fixed, self.image_tokens)
+    }
+}
+
+/// The daemon's display profile: its default model and level and its
+/// ceiling, fixed at startup, with the compaction a turn starting now gets.
+pub(crate) struct DaemonDisplay {
+    /// The startup values, with automatic compaction as the daemon started.
+    profile: DisplayProfile,
+    next_turn: NextTurnContext,
+}
+
+impl DaemonDisplay {
+    /// The profile with the saved `[context]` settings, read again for each
+    /// answer as a turn starting now reads them. A read can take a parse, so
+    /// it runs on a blocking thread.
+    pub(crate) async fn current(self: Arc<Self>) -> DisplayProfile {
+        if self.next_turn.live.is_none() {
+            return self.now();
+        }
+        let display = Arc::clone(&self);
+        tokio::task::spawn_blocking(move || display.now())
+            .await
+            .unwrap_or_else(|_| self.profile.clone())
+    }
+
+    fn now(&self) -> DisplayProfile {
+        let (policy, _) = self.next_turn.current();
+        DisplayProfile {
+            automatic_compaction: policy.automatic(),
+            context_policy: Some(policy.view()),
+            ..self.profile.clone()
+        }
     }
 }
 

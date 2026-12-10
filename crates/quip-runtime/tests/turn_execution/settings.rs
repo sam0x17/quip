@@ -277,6 +277,15 @@ fn save_context(store: &SettingsStore, context: ContextPreferences) {
     store.update(&current.stamp, settings).unwrap();
 }
 
+async fn display_profile(client: &mut Client) -> DisplayProfile {
+    let ServerResult::DisplayProfile(Some(profile)) =
+        ask(client, ClientAction::GetDisplayProfile).await
+    else {
+        panic!("expected a display profile");
+    };
+    profile
+}
+
 /// About 45,000 estimated tokens. With Quip's prompt and tools a request
 /// that carries it is above the automatic 49,152-token trigger and leaves
 /// room for the output in a 65,536-token window.
@@ -286,7 +295,7 @@ fn long_answer() -> String {
 
 /// With `[context].auto_compaction` off, a request over the trigger is sent
 /// as it is. A save while a turn runs leaves that turn's policy alone, the
-/// next turn uses it, and the chat's display profile follows the saved value.
+/// next turn uses it, and the display profiles follow the saved value.
 #[tokio::test]
 async fn automatic_compaction_follows_the_saved_setting_from_the_next_turn() {
     use super::chat_models::state;
@@ -300,6 +309,7 @@ async fn automatic_compaction_follows_the_saved_setting_from_the_next_turn() {
         initial.display.context_policy.unwrap().trigger_tokens,
         49_152
     );
+    assert!(display_profile(&mut client).await.automatic_compaction);
 
     let first = turn(&mut client, &session, "first").await;
     let (mut stream, body) = request(&listener).await;
@@ -320,6 +330,9 @@ async fn automatic_compaction_follows_the_saved_setting_from_the_next_turn() {
     let off = state(&mut client, session.id).await.display;
     assert!(!off.automatic_compaction);
     assert!(!off.context_policy.unwrap().automatic);
+    let profile = display_profile(&mut client).await;
+    assert!(!profile.automatic_compaction);
+    assert!(!profile.context_policy.unwrap().automatic);
 
     let second = turn(&mut client, &session, "second").await;
     let (mut stream, body) = request(&listener).await;
@@ -345,6 +358,7 @@ async fn automatic_compaction_follows_the_saved_setting_from_the_next_turn() {
             .display
             .automatic_compaction
     );
+    assert!(display_profile(&mut client).await.automatic_compaction);
 
     let third = turn(&mut client, &session, "third").await;
     let (mut stream, body) = request(&listener).await;
@@ -396,6 +410,10 @@ async fn a_saved_reserve_moves_the_trigger_and_a_chat_ceiling_clamps_it() {
     let shown = state(&mut client, session.id).await;
     assert_eq!(shown.display.context_policy, Some(configured));
     assert_eq!(shown.context_choices, [16_384, 32_768, 65_536]);
+    assert_eq!(
+        display_profile(&mut client).await.context_policy,
+        Some(configured)
+    );
 
     for (text, answer_text) in [("first", long_answer()), ("second", "done".into())] {
         let run = turn(&mut client, &session, text).await;
@@ -464,6 +482,11 @@ async fn a_saved_reserve_moves_the_trigger_and_a_chat_ceiling_clamps_it() {
                 clamp: None,
             },
         })
+    );
+    // The daemon's profile stays at the daemon's ceiling.
+    assert_eq!(
+        display_profile(&mut client).await.context_policy,
+        Some(view)
     );
     drop(client);
     daemon.stop().await;
