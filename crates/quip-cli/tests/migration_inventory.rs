@@ -129,23 +129,26 @@ fn setup_preview_names_mapped_pi_preferences_and_the_values_quip_cannot_take() {
     .to_string();
     let pi = runtime.join("pi/settings.json");
     fs::write(&pi, &original).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_quip"))
-        .env_remove("HOME")
-        .arg("--state-dir")
-        .arg(&state)
-        .arg("--config-dir")
-        .arg(&quip_config)
-        .args([
-            "setup",
-            "--import-qwen-pi",
-            "--review-import",
-            "--source-runtime",
-        ])
-        .arg(&runtime)
-        .arg("--source-config")
-        .arg(&config)
-        .output()
-        .unwrap();
+    let review_import = || {
+        Command::new(env!("CARGO_BIN_EXE_quip"))
+            .env_remove("HOME")
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--config-dir")
+            .arg(&quip_config)
+            .args([
+                "setup",
+                "--import-qwen-pi",
+                "--review-import",
+                "--source-runtime",
+            ])
+            .arg(&runtime)
+            .arg("--source-config")
+            .arg(&config)
+            .output()
+            .unwrap()
+    };
+    let output = review_import();
     assert!(
         output.status.success(),
         "{}",
@@ -172,7 +175,24 @@ fn setup_preview_names_mapped_pi_preferences_and_the_values_quip_cannot_take() {
         ])
     );
     assert!(!stdout.contains("local private"));
-    assert_eq!(fs::read_to_string(pi).unwrap(), original);
+    assert_eq!(fs::read_to_string(&pi).unwrap(), original);
+    for path in [&state, &quip_config, &config] {
+        assert!(!path.exists());
+    }
+
+    // A value of the wrong type stops the review and names its key.
+    let mut wrong: Value = serde_json::from_str(&original).unwrap();
+    wrong["tuiMode"] = json!(1);
+    fs::write(&pi, wrong.to_string()).unwrap();
+    let output = review_import();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("quip: Pi settings.json: pi.tuiMode has the wrong JSON type"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("local private"));
     for path in [&state, &quip_config, &config] {
         assert!(!path.exists());
     }

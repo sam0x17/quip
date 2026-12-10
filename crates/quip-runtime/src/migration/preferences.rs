@@ -37,6 +37,10 @@ pub enum SettingsImportError {
     SourceModelDestination,
     #[error("{0:?} contains malformed settings or invalid preference types")]
     InvalidSettings(SettingsSourceKind),
+    /// A Pi `settings.json` value of the wrong JSON type, named as the
+    /// review names it, such as `pi.tuiMode`.
+    #[error("Pi settings.json: {0} has the wrong JSON type")]
+    WrongPiType(String),
     #[error("qwen-pi settings specify a model outside the Quip catalog")]
     UnknownModel,
 }
@@ -109,8 +113,7 @@ impl QwenPiSource {
                     let fields = value
                         .as_object()
                         .ok_or(SettingsImportError::InvalidSettings(kind))?;
-                    pi = PiPreferences::read(fields, &mut pi_fields, &mut unmapped_fields)
-                        .map_err(|WrongType| SettingsImportError::InvalidSettings(kind))?;
+                    pi = PiPreferences::read(fields, &mut pi_fields, &mut unmapped_fields)?;
                 }
             }
         }
@@ -297,8 +300,9 @@ struct PiPreferences {
 }
 
 /// A Pi value of the wrong JSON type, such as a string for
-/// `editorPaddingX`. The source is malformed, so the import stops, as it
-/// does for a source that is not JSON.
+/// `editorPaddingX`. The source is malformed, so the import stops with
+/// [`SettingsImportError::WrongPiType`] naming the key, as it stops for a
+/// source that is not JSON.
 struct WrongType;
 
 /// What the import does with one Pi value of the right type.
@@ -395,22 +399,28 @@ const PI_SETTINGS: &[(&str, PiReader)] = &[
 impl PiPreferences {
     /// Read Pi's settings through [`PI_SETTINGS`]. Each key Quip applies is
     /// added to `mapped`, and every other key to `unmapped`, with the reason
-    /// when Quip cannot take its value. A JSON `null` is an unset key.
+    /// when Quip cannot take its value. A JSON `null` is an unset key. A
+    /// value of the wrong type stops the read, naming the key as the review
+    /// would.
     fn read(
         fields: &Map<String, Value>,
         mapped: &mut Vec<String>,
         unmapped: &mut Vec<String>,
-    ) -> Result<Self, WrongType> {
+    ) -> Result<Self, SettingsImportError> {
         let mut pi = Self::default();
         // `None` is a key without a row.
-        let mut report = |name: String, mapping: Option<Mapping>| match mapping {
-            Some(Mapping::Mapped) => mapped.push(name),
-            Some(Mapping::Unmapped(reason)) => unmapped.push(format!("{name} ({reason})")),
-            None => unmapped.push(name),
+        let mut report = |name: String, mapping: Option<Result<Mapping, WrongType>>| {
+            match mapping {
+                Some(Ok(Mapping::Mapped)) => mapped.push(name),
+                Some(Ok(Mapping::Unmapped(reason))) => unmapped.push(format!("{name} ({reason})")),
+                Some(Err(WrongType)) => return Err(SettingsImportError::WrongPiType(name)),
+                None => unmapped.push(name),
+            }
+            Ok(())
         };
         for (key, value) in fields.iter().filter(|(_, value)| !value.is_null()) {
             if let Some(read) = pi_reader(None, key) {
-                report(format!("pi.{key}"), Some(read(key, value, &mut pi)?));
+                report(format!("pi.{key}"), Some(read(key, value, &mut pi)))?;
                 continue;
             }
             let object = PI_SETTINGS.iter().any(|(path, _)| {
@@ -418,22 +428,26 @@ impl PiPreferences {
                     .is_some_and(|(parent, _)| parent == key)
             });
             if !object {
-                report(report_name("pi", key), None);
+                report(report_name("pi", key), None)?;
                 continue;
             }
             let section = format!("pi.{key}");
-            let entries = value.as_object().ok_or(WrongType)?;
+            let Some(entries) = value.as_object() else {
+                return Err(SettingsImportError::WrongPiType(section));
+            };
             for (name, value) in entries.iter().filter(|(_, value)| !value.is_null()) {
                 if let Some(read) = pi_reader(Some(key), name) {
                     report(
                         format!("{section}.{name}"),
-                        Some(read(name, value, &mut pi)?),
-                    );
+                        Some(read(name, value, &mut pi)),
+                    )?;
                 } else if let Some(read) = pi_row(&format!("{key}.*")) {
-                    let mapping = read(name, value, &mut pi)?;
-                    report(report_model(&section, name), Some(mapping));
+                    report(
+                        report_model(&section, name),
+                        Some(read(name, value, &mut pi)),
+                    )?;
                 } else {
-                    report(report_name(&section, name), None);
+                    report(report_name(&section, name), None)?;
                 }
             }
         }

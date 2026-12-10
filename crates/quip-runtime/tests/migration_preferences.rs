@@ -591,28 +591,85 @@ fn dotted_pi_keys_reach_no_row_inside_an_object_as_pi_never_reads_them() {
 
 #[test]
 fn pi_values_of_the_wrong_type_stop_the_import_and_null_values_are_unset() {
-    for pi in [
-        json!({ "externalEditor": ["vim"] }),
-        json!({ "defaultThinkingLevel": 4 }),
-        json!({ "modelThinkingLevels": ["omlx/qwen4-standard"] }),
-        json!({ "modelThinkingLevels": { "omlx/local-qwen4": 3 } }),
-        json!({ "compaction": true }),
-        json!({ "compaction": { "enabled": "yes" } }),
-        json!({ "compaction": { "reserveTokens": "65536" } }),
-        json!({ "hideThinkingBlock": "true" }),
-        json!({ "quietStartup": 1 }),
-        json!({ "doubleEscapeAction": false }),
-        json!({ "treeFilterMode": ["default"] }),
-        json!({ "editorPaddingX": "2" }),
-        json!({ "autocompleteMaxVisible": true }),
-        json!({ "tuiMode": false }),
-        json!({ "images": "blocked" }),
-        json!({ "images": { "blockImages": 1 } }),
+    for (pi, name) in [
+        (json!({ "externalEditor": ["vim"] }), "pi.externalEditor"),
+        (
+            json!({ "defaultThinkingLevel": 4 }),
+            "pi.defaultThinkingLevel",
+        ),
+        (
+            json!({ "modelThinkingLevels": ["omlx/qwen4-standard"] }),
+            "pi.modelThinkingLevels",
+        ),
+        (
+            json!({ "modelThinkingLevels": { "omlx/local-qwen4": 3 } }),
+            "pi.modelThinkingLevels.omlx/local-qwen4",
+        ),
+        (
+            json!({ "modelThinkingLevels": { "corp/secret-model": 3 } }),
+            "pi.modelThinkingLevels.<model>",
+        ),
+        (json!({ "compaction": true }), "pi.compaction"),
+        (
+            json!({ "compaction": { "enabled": "yes" } }),
+            "pi.compaction.enabled",
+        ),
+        (
+            json!({ "compaction": { "reserveTokens": "65536" } }),
+            "pi.compaction.reserveTokens",
+        ),
+        (
+            json!({ "hideThinkingBlock": "true" }),
+            "pi.hideThinkingBlock",
+        ),
+        (json!({ "quietStartup": 1 }), "pi.quietStartup"),
+        (json!({ "quietStartup": 0 }), "pi.quietStartup"),
+        (
+            json!({ "doubleEscapeAction": false }),
+            "pi.doubleEscapeAction",
+        ),
+        (
+            json!({ "treeFilterMode": ["default"] }),
+            "pi.treeFilterMode",
+        ),
+        (json!({ "editorPaddingX": "2" }), "pi.editorPaddingX"),
+        (
+            json!({ "autocompleteMaxVisible": true }),
+            "pi.autocompleteMaxVisible",
+        ),
+        (json!({ "tuiMode": false }), "pi.tuiMode"),
+        (json!({ "tuiMode": 1 }), "pi.tuiMode"),
+        (json!({ "images": "blocked" }), "pi.images"),
+        (json!({ "images": [] }), "pi.images"),
+        (
+            json!({ "images": { "blockImages": 1 } }),
+            "pi.images.blockImages",
+        ),
     ] {
+        let root = tempfile::tempdir().unwrap();
+        // The other keys of a long file do not hide which one is wrong.
+        let mut file = json!({ "theme": "dark", "editorPaddingX": 1, "tuiMode": "regular" });
+        file.as_object_mut()
+            .unwrap()
+            .extend(pi.as_object().unwrap().clone());
+        let Err(error) = review_pi(root.path(), &file.to_string()) else {
+            panic!("{pi} was accepted");
+        };
+        assert!(
+            matches!(&error, SettingsImportError::WrongPiType(found) if found == name),
+            "{pi}: {error:?}"
+        );
+        assert_eq!(
+            error.to_string(),
+            format!("Pi settings.json: {name} has the wrong JSON type"),
+        );
+    }
+    // A file that is not a JSON object is still malformed as a whole.
+    for pi in ["{", "[]", "\"settings\""] {
         let root = tempfile::tempdir().unwrap();
         assert!(
             matches!(
-                review_pi(root.path(), &pi.to_string()),
+                review_pi(root.path(), pi),
                 Err(SettingsImportError::InvalidSettings(SettingsSourceKind::Pi))
             ),
             "{pi}"
