@@ -782,7 +782,7 @@ replay and print output.
 | Ctrl-Up / Ctrl-Down | Fullscreen only: move the previous or next prompt to the top. Ctrl-Shift-Up and Ctrl-Shift-Down do the same except on WSL |
 | Ctrl-Shift-F | Fullscreen only: search the transcript. On WSL, use Ctrl-F |
 | Click | Fullscreen only: show one more level of one item. A row of several calls opens into Pi's collapsed boxes under it, and a click on the row closes them again. A row of one call becomes its collapsed box, then its expanded box, then its row again; an edit's row and its diff box toggle. A settled tool box, thinking block, or skill, compaction or branch-summary card toggles as Pi's click does. A click is a left press and release on one cell without a drag; a box or card is clickable inside its padding. Ctrl-O resets the rows, boxes and cards, and Ctrl-T the thinking blocks |
-| Alt-O | Inspect items, the keyboard's click, in either mode. The newest item on screen takes the selection background; Up and Down move to the previous or next item, and Enter or Space shows one more level of it, as a click does. Esc or Alt-O leaves without interrupting a turn, and any other key leaves and is then handled as usual. In regular mode it reaches only the items the next frame can redraw. On macOS, the key is Option-O |
+| Alt-O | Inspect items, the keyboard's click, in either mode. The newest item on screen takes the selection background; Up and Down move to the previous or next item, and Enter or Space shows one more level of it, as a click does. Esc or Alt-O leaves without interrupting a turn, and any other key or a paste leaves and is then handled as usual. In regular mode it reaches only the items the next frame can redraw. On macOS, the key is Option-O |
 | Esc | Interrupt an active turn or return from the picker to an attached chat |
 | Ctrl-C | Clear the draft and show “Press Ctrl+C again to close” for 500 ms |
 | Ctrl-C twice, Ctrl-D on an empty draft, or `/quit` | Detach the client while accepted work continues |
@@ -910,10 +910,11 @@ in fullscreen the view scrolls to keep the focused one shown, its last row
 above the jump button. Enter or Space shows one more level of it, as a click
 does, and focus follows a row into the box it becomes and back to the row.
 Esc or a second Alt-O leaves and interrupts nothing, so a running turn goes
-on until the next Esc. Any other key leaves and is then handled as usual: a
-typed character reaches the editor, and Ctrl-O toggles every row. Opening a
-dialog, a selector or search, or switching chats also ends focus. Leaving
-keeps the view where focus scrolled it.
+on until the next Esc. Any other key, or a paste, leaves and is then handled
+as usual: typed or pasted text reaches the editor, so the next Enter sends it,
+and Ctrl-O toggles every row. Opening a dialog, a selector or search, or
+switching chats also ends focus. Leaving keeps the view where focus scrolled
+it.
 
 In regular mode, the rows above the ones the next frame can redraw are in
 scrollback, where any change takes a full reprint. So there Alt-O starts on,
@@ -1522,9 +1523,10 @@ Enter, and the failed command's box after Space. The tests in
 `crates/quip-tui/src/app/golden/focus.rs` also move focus through every item
 of a scrolled view, keeping each on screen, open a group into its boxes and
 move into them, leave with Esc during a turn and check that only the next Esc
-pauses it, leave on a typed character, Ctrl-O and Ctrl-Shift-F, find nothing
-to inspect, end focus when another chat attaches, and draw the focus in
-reverse video with the fallback palette. Unit tests in
+pauses it, leave on a typed character, Ctrl-O and Ctrl-Shift-F, leave on a
+paste so that the next Enter sends it, and on a pasted file path, find
+nothing to inspect, end focus when another chat attaches, and draw the focus
+in reverse video with the fallback palette. Unit tests in
 `crates/quip-tui/src/app/focus_tests.rs` cover which keys focus takes.
 
 Regular mode has its own model test. The inline renderer plans each update

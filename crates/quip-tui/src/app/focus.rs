@@ -8,8 +8,8 @@
 //! `selectedBg` background. Up and Down move to the previous or next item,
 //! and in fullscreen the view scrolls to keep the focused one shown. Enter
 //! or Space shows one more level of it, as a click does. Esc or Alt+O
-//! leaves, and neither aborts a turn. Any other key leaves and is then
-//! handled as usual, so a typed character reaches the editor.
+//! leaves, and neither aborts a turn. Any other key, or a paste, leaves and
+//! is then handled as usual, so typed or pasted text reaches the editor.
 //!
 //! In regular mode the rows above the rewind window are in scrollback,
 //! where any change takes a full reprint, so focus starts on and moves among

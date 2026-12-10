@@ -710,6 +710,9 @@ impl App {
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => (self.key(key, actions), true),
             Event::Paste(text) => {
+                // A paste is input other than a focus key, so it leaves
+                // Alt+O's item focus, as a typed character does.
+                self.focus = None;
                 let had_hint = self.input.close_hint_until.take().is_some();
                 if self.restoring_inputs {
                     return (false, had_hint);

@@ -320,6 +320,47 @@ fn any_other_key_leaves_item_focus_and_is_handled_as_usual() {
     assert!(app.search.is_some(), "Ctrl+Shift+F opened search");
 }
 
+/// A paste leaves focus as a typed character does: its text reaches the
+/// editor, the editor's cursor returns, and the next Enter sends the
+/// message instead of opening the item. A pasted path to a file leaves
+/// focus too, while the terminal reads the file.
+#[test]
+fn a_paste_leaves_item_focus_and_the_next_enter_sends_it() {
+    let _palette = TestPalette::Dark.install();
+    let (width, height) = (120, 40);
+    let (actions, mut sent) = mpsc::channel(16);
+    let mut app = attached(TURN);
+    let compact = transcript_text(&mut app, width);
+    screen_text(&mut app, width, height);
+
+    alt_o(&mut app, &actions);
+    assert!(app.focus.is_some());
+    app.event(Event::Paste("please continue".into()), &actions);
+    assert!(app.focus.is_none());
+    assert_eq!(app.editor.text(), "please continue");
+    assert!(highlighted(&mut app, width, height).is_empty());
+    assert!(cursor_shown(&mut app, width, height));
+    press(&mut app, &actions, KeyCode::Enter);
+    assert!(
+        matches!(sent.try_recv(), Ok(Action::Submit { text, .. }) if text == "please continue"),
+        "Enter sent the pasted text"
+    );
+    assert_eq!(transcript_text(&mut app, width), compact);
+
+    alt_o(&mut app, &actions);
+    assert!(app.focus.is_some());
+    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+    app.event(Event::Paste(file.into()), &actions);
+    assert!(app.focus.is_none());
+    assert!(
+        matches!(
+            app.attachments.paste,
+            Some(super::super::attachments::Paste::Drop { .. })
+        ),
+        "the path is read as a dropped file"
+    );
+}
+
 /// Alt+O says so when no item is on screen, and a chat opened in its place
 /// ends focus.
 #[test]
