@@ -1,6 +1,6 @@
 use super::{
     OMLX_VERSION, OmlxAdmission, OmlxConfig, OmlxEngine, OmlxError, check_python,
-    config::{check_capacity, maximum_instances_for_memory},
+    config::{Staging, check_capacity, maximum_instances_for_memory},
     verified_model_path,
 };
 use crate::{
@@ -9,7 +9,7 @@ use crate::{
         CapacityTarget, ContextCapacity,
         host::{HostFacts, ReadHostFacts},
     },
-    engine::generations,
+    engine::generations::{self, ProbeGenerations},
     settings::{ManagedOmlxSettings, Settings, SettingsError, SettingsResult},
 };
 use fs2::FileExt;
@@ -151,10 +151,12 @@ impl ManagedOmlxPlan {
             };
             let generation = root.join(format!("generation-{}", CommandId::new()));
             let prepared = config
-                .stage_with_cache(
+                .stage_as(
                     &generation,
                     self.host_memory_bytes,
-                    Some(&cache),
+                    Staging::Production {
+                        cache: Some(&cache),
+                    },
                     self.managed.qwen4_ple_ssd_offload,
                 )
                 .map_err(engine_error)?;
@@ -187,6 +189,66 @@ impl ManagedOmlxPlan {
             self.catalog.mac_profile.max_output_tokens,
         )?);
         Ok((execution, engine))
+    }
+
+    /// Take the oMLX engine lease for capacity probe `run` and create the
+    /// probe's directory under it. The production engine must have stopped,
+    /// since it holds the lease while it runs.
+    pub fn begin_probe(&self, paths: &RuntimePaths, run: &str) -> RuntimeResult<ProbeGenerations> {
+        if paths.config != self.config_dir {
+            return Err(RuntimeError::State(
+                "managed oMLX preflight belongs to another config directory".into(),
+            ));
+        }
+        let root = paths.state.join("managed-omlx");
+        owned_directory(&root).map_err(engine_error)?;
+        let lease = engine_lease(&root).map_err(engine_error)?;
+        ProbeGenerations::create(&root, lease, run).map_err(engine_error)
+    }
+
+    /// Stage and start one probe engine in `probe` with one instance at
+    /// `context_tokens`: oMLX's idle timeout and SSD cache are off, it listens
+    /// on an ephemeral port even when the settings pin one, and its key is
+    /// its own. Nothing routes chats to it. The engine inherits the probe's
+    /// engine lease.
+    pub async fn start_probe(
+        &self,
+        probe: &ProbeGenerations,
+        context_tokens: u32,
+    ) -> RuntimeResult<OmlxEngine> {
+        let weights = verified_model_path(&self.config_dir, self.catalog.id, &self.weights)
+            .map_err(engine_error)?;
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            let config = OmlxConfig {
+                model_id: self.managed.model.clone(),
+                weights: weights.clone(),
+                port: available_port().map_err(engine_error)?,
+                instances: NonZeroU32::MIN,
+                context_tokens,
+                idle_timeout_seconds: 0,
+            };
+            let generation = probe.next_generation();
+            let prepared = config
+                .stage_as(
+                    &generation,
+                    self.host_memory_bytes,
+                    Staging::Probe,
+                    self.managed.qwen4_ple_ssd_offload,
+                )
+                .map_err(engine_error)?;
+            match prepared
+                .launch_with_lease(&self.managed.python, Some(probe.lease()?))
+                .await
+            {
+                Ok(engine) => return Ok(engine),
+                Err(OmlxError::AddressInUse) if attempts < 5 => {
+                    let _ = fs::remove_dir_all(&generation);
+                }
+                Err(error) => return Err(engine_error(error)),
+            }
+        }
     }
 
     /// The execution profile without a generation. Its compaction policy is
@@ -524,6 +586,94 @@ mod tests {
         assert_eq!(maximum_instances_for_memory(96 << 30), 1);
         assert_eq!(maximum_instances_for_memory(128 << 30), 1);
         assert_eq!(maximum_instances_for_memory(256 << 30), 3);
+    }
+
+    /// A probe engine starts in the probe's directory under the production
+    /// lease, on its own port and key with no idle unload or SSD cache, and
+    /// the probe's directory goes when the probe ends.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[tokio::test]
+    async fn a_probe_engine_runs_under_the_engine_lease_on_its_own_port_and_key() {
+        use crate::{RuntimePaths, engine::omlx::tests::mock_python};
+        use std::{num::NonZeroU16, os::unix::fs::DirBuilderExt};
+
+        let root = tempfile::tempdir().unwrap();
+        let private = |name: &str| {
+            let path = root.path().join(name);
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            path.canonicalize().unwrap()
+        };
+        let (state, config) = (private("state with spaces"), private("config"));
+        let mut managed = ManagedOmlxSettings::new(mock_python(&private("python")));
+        managed.port = NonZeroU16::new(spare_port());
+        managed.qwen4_ple_ssd_offload = true;
+        let plan = ManagedOmlxPlan::fixture(managed.clone(), &config, 128 << 30);
+        let paths = RuntimePaths::new(&state, &config).unwrap();
+        let lease_directory = state.join("managed-omlx");
+
+        let probe = plan.begin_probe(&paths, "run-7").unwrap();
+        assert_eq!(probe.directory(), lease_directory.join("probe-run-7"));
+        let mut engine = plan.start_probe(&probe, 262_144).await.unwrap();
+        let generations: Vec<_> = fs::read_dir(probe.directory())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        let [generation] = generations.as_slice() else {
+            panic!("one probe generation: {generations:?}");
+        };
+        let read = |name: &str| -> serde_json::Value {
+            serde_json::from_slice(&fs::read(generation.join(name)).unwrap()).unwrap()
+        };
+        let settings = read("settings.json");
+        assert_ne!(
+            settings["server"]["port"],
+            managed.port.unwrap().get(),
+            "the probe listens on an ephemeral port"
+        );
+        assert!(settings["idle_timeout"]["idle_timeout_seconds"].is_null());
+        assert_eq!(settings["cache"]["enabled"], false);
+        assert_eq!(settings["memory"]["memory_guard_tier"], "aggressive");
+        assert_eq!(settings["sampling"]["max_context_window"], 262_144);
+        let models = read("model_settings.json");
+        let models = models["models"].as_object().unwrap();
+        assert_eq!(models.len(), 1);
+        assert!(
+            models
+                .values()
+                .all(|model| model["qwen4_ple_ssd_offload"] == true)
+        );
+        assert_eq!(engine.admission().aliases(), ["local-qwen4"]);
+        let status = engine.status().await.unwrap().unwrap();
+        assert_eq!(status.discovered_models, 1);
+
+        // Production cannot start beside the probe engine.
+        assert!(matches!(
+            engine_lease(&lease_directory),
+            Err(OmlxError::PreviousEngineAlive)
+        ));
+        assert!(plan.start(&paths).await.is_err());
+        assert!(
+            !fs::read_dir(&lease_directory).unwrap().any(|entry| entry
+                .unwrap()
+                .file_name()
+                .to_str()
+                .unwrap()
+                .starts_with("generation-")),
+            "no production generation was staged"
+        );
+
+        engine.stop(true).await.unwrap();
+        probe.finish().unwrap();
+        assert!(!lease_directory.join("probe-run-7").exists());
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn spare_port() -> u16 {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

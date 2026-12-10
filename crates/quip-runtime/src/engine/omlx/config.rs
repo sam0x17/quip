@@ -75,21 +75,45 @@ impl PreparedOmlx {
     }
 }
 
+/// What a staged generation is for.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Staging<'a> {
+    /// A production server: the configured idle timeout, and oMLX's SSD
+    /// cache in `cache`, or its default directory without one.
+    Production { cache: Option<&'a Path> },
+    /// A capacity probe's server. oMLX's idle timeout is off, so the model
+    /// cannot unload between probe steps, and the SSD cache is off, so prompts
+    /// near the model's limit neither write gigabytes to disk nor evict the
+    /// production cache. The memory guard, the hot cache size and everything
+    /// else that sets what oMLX allocates match production, so the probe
+    /// measures what production admits.
+    Probe,
+}
+
 impl OmlxConfig {
     /// Publish a fresh generation directory under an existing private state directory.
     /// The caller verifies the catalog revision's weights before staging. The
     /// instance directories point to those weights without modifying them.
     pub fn stage(&self, base: &Path, host_memory_bytes: u64) -> Result<PreparedOmlx, OmlxError> {
-        self.stage_with_cache(base, host_memory_bytes, None, false)
+        self.stage_as(
+            base,
+            host_memory_bytes,
+            Staging::Production { cache: None },
+            false,
+        )
     }
 
-    pub(super) fn stage_with_cache(
+    pub(super) fn stage_as(
         &self,
         base: &Path,
         host_memory_bytes: u64,
-        cache: Option<&Path>,
+        staging: Staging<'_>,
         qwen4_ple_ssd_offload: bool,
     ) -> Result<PreparedOmlx, OmlxError> {
+        let cache = match staging {
+            Staging::Production { cache } => cache,
+            Staging::Probe => None,
+        };
         let model = catalog_entry(&self.model_id).ok_or(OmlxError::Invalid(
             "unknown oMLX model from the Qwen catalog",
         ))?;
@@ -209,9 +233,15 @@ impl OmlxConfig {
                 "model_settings.json",
                 &json!({"version": 3, "models": options}),
             )?;
-            let timeout = NonZeroU32::new(self.idle_timeout_seconds);
             let mut cache_settings = capacity["cache"].clone();
             cache_settings["ssd_cache_dir"] = json!(cache);
+            let timeout = match staging {
+                Staging::Production { .. } => NonZeroU32::new(self.idle_timeout_seconds),
+                Staging::Probe => {
+                    cache_settings["enabled"] = json!(false);
+                    None
+                }
+            };
             write_json(
                 &stage,
                 "settings.json",
@@ -560,7 +590,12 @@ mod tests {
         let mut config = fixture(root.path());
         config.instances = NonZeroU32::new(2).unwrap();
         let prepared = config
-            .stage_with_cache(&state.join("offload"), 256 * GIB, None, true)
+            .stage_as(
+                &state.join("offload"),
+                256 * GIB,
+                Staging::Production { cache: None },
+                true,
+            )
             .unwrap();
         let settings = read_json(prepared.base.join("model_settings.json"));
         let models = settings["models"].as_object().unwrap();
@@ -619,6 +654,70 @@ mod tests {
         ));
         assert!(fs::read_dir(state).unwrap().next().is_none());
         assert!(fs::read_dir(public).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn a_probe_generation_never_idles_or_caches_to_disk_and_keeps_the_production_guard() {
+        let root = tempfile::tempdir().unwrap();
+        let state = private_state(root.path());
+        let cache = root.path().join("production cache");
+        let mut config = fixture(root.path());
+        config.context_tokens = 524_288;
+        let production = config
+            .stage_as(
+                &state.join("production"),
+                128 * GIB,
+                Staging::Production {
+                    cache: Some(&cache),
+                },
+                true,
+            )
+            .unwrap();
+        let probe = config
+            .stage_as(&state.join("probe"), 128 * GIB, Staging::Probe, true)
+            .unwrap();
+        let production_settings = read_json(production.base.join("settings.json"));
+        let probe_settings = read_json(probe.base.join("settings.json"));
+
+        assert_eq!(
+            production_settings["idle_timeout"]["idle_timeout_seconds"],
+            900
+        );
+        assert!(probe_settings["idle_timeout"]["idle_timeout_seconds"].is_null());
+        assert_eq!(production_settings["cache"]["enabled"], true);
+        assert_eq!(
+            production_settings["cache"]["ssd_cache_dir"],
+            cache.to_str().unwrap()
+        );
+        assert_eq!(
+            probe_settings["cache"],
+            json!({
+                "enabled": false,
+                "hot_cache_max_size": "0",
+                "ssd_cache_max_size": "64GB",
+                "ssd_cache_dir": null,
+            })
+        );
+        // The guard, the scheduler, the context and every model setting are
+        // production's.
+        assert_eq!(
+            probe_settings["memory"],
+            json!({"prefill_memory_guard": true, "memory_guard_tier": "aggressive"})
+        );
+        for key in ["memory", "scheduler", "sampling", "huggingface"] {
+            assert_eq!(probe_settings[key], production_settings[key], "{key}");
+        }
+        assert_eq!(probe_settings["sampling"]["max_context_window"], 524_288);
+        assert_eq!(
+            read_json(probe.base.join("model_settings.json"))["models"],
+            read_json(production.base.join("model_settings.json"))["models"]
+        );
+        // Each generation has its own key.
+        assert_ne!(probe.api_key, production.api_key);
+        assert_eq!(
+            probe_settings["auth"]["api_key"].as_str(),
+            Some(probe.api_key.as_str())
+        );
     }
 
     #[test]
