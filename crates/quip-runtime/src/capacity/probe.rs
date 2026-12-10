@@ -25,6 +25,7 @@ pub mod cost;
 mod image;
 mod recall;
 pub mod sample;
+pub mod search;
 #[cfg(test)]
 mod tests;
 
