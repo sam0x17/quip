@@ -8,51 +8,15 @@
 //! the Fable models. Messages shown are scrubbed and at most 500
 //! characters; codes are scrubbed too, and at most 64.
 
+pub use crate::wire::common::ProviderScrub;
 use crate::{
     ErrorKind, ModelError, TransientCause,
     external::http::{MAX_ERROR_MESSAGE_CHARS, ResponseSignals, bound_chars, provider_code},
+    wire::common::{duration_words, now_ms, timestamp},
 };
 use quip_types::TimestampMs;
 use serde_json::{Map, Value};
-use std::{
-    fmt,
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
-};
-
-/// Scrubs provider text before it is cut or shown. The direct provider's
-/// scrubber knows the endpoint's secrets
-/// ([`crate::external::http::HttpClient::scrub`]); [`ProviderScrub::patterns`]
-/// knows only the credential shapes.
-#[derive(Clone)]
-pub struct ProviderScrub(Arc<dyn Fn(&str) -> String + Send + Sync>);
-
-impl ProviderScrub {
-    pub fn new(scrub: impl Fn(&str) -> String + Send + Sync + 'static) -> Self {
-        Self(Arc::new(scrub))
-    }
-
-    /// The credential-shape patterns alone.
-    pub fn patterns() -> Self {
-        Self::new(|text| quip_external_config::scrub::scrub(text, &[]))
-    }
-
-    pub fn scrub(&self, text: &str) -> String {
-        (self.0)(text)
-    }
-}
-
-impl Default for ProviderScrub {
-    fn default() -> Self {
-        Self::patterns()
-    }
-}
-
-impl fmt::Debug for ProviderScrub {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("ProviderScrub")
-    }
-}
+use std::fmt;
 
 /// An error the API reported, reduced to what Quip reads. Its `Debug`
 /// leaves the unscrubbed message out.
@@ -376,35 +340,6 @@ impl ApiError {
             // `error.code`.
             provider_code: self.code().and_then(|code| provider_code(&scrub(code))),
         }
-    }
-}
-
-/// A `resets_at` value: Unix seconds, or milliseconds when it is that large.
-fn timestamp(value: &Value) -> Option<TimestampMs> {
-    let number = value
-        .as_u64()
-        .or_else(|| value.as_str()?.trim().parse().ok())?;
-    Some(if number > 100_000_000_000 {
-        number
-    } else {
-        number.saturating_mul(1_000)
-    })
-}
-
-fn now_ms() -> TimestampMs {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_millis() as u64)
-}
-
-/// "2 h 5 min", "40 min", "under a minute".
-fn duration_words(ms: u64) -> String {
-    let minutes = ms.div_ceil(60_000);
-    match (minutes / 60, minutes % 60) {
-        (0, 0) => "under a minute".into(),
-        (0, minutes) => format!("{minutes} min"),
-        (hours, 0) => format!("{hours} h"),
-        (hours, minutes) => format!("{hours} h {minutes} min"),
     }
 }
 

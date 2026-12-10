@@ -26,6 +26,7 @@ use crate::{
     PartialResponse, PartialToolCall, Result, StreamLimits, ToolCall, TransientCause,
     external::http::{EndpointKey, provider_code},
     types::{valid_tool_call_id, valid_tool_name},
+    wire::stream::StreamMapper,
 };
 use quip_types::{ReasoningSeal, SealFamily, SealKind, TokenUsage};
 use serde_json::{Map, Value};
@@ -673,6 +674,32 @@ impl EventMapper {
     /// The usage reported so far.
     pub fn usage(&self) -> &TokenUsage {
         &self.partial.usage
+    }
+}
+
+impl StreamMapper for EventMapper {
+    fn on_event(&mut self, event: &Value) -> Result<Vec<ModelEvent>> {
+        EventMapper::on_event(self, event)
+    }
+
+    fn is_complete(&self) -> bool {
+        EventMapper::is_complete(self)
+    }
+
+    fn finish(&self) -> Result<AssistantResponse> {
+        EventMapper::finish(self)
+    }
+
+    fn partial(&self) -> &PartialResponse {
+        EventMapper::partial(self)
+    }
+
+    fn served_model(&self) -> Option<&str> {
+        EventMapper::served_model(self)
+    }
+
+    fn ended_early(&self) -> &'static str {
+        "the stream ended before message_stop"
     }
 }
 
