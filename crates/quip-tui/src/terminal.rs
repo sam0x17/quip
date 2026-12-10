@@ -97,16 +97,26 @@ pub(crate) enum InlinePlan {
     From { rewind: usize, from: usize },
 }
 
-/// The document regular mode last printed, and the width it printed it at.
+/// The document regular mode last printed, the width it printed it at, and
+/// how many of its last rows are still on the screen above the cursor.
 #[derive(Default)]
 pub(crate) struct Inline {
     previous: Vec<Line<'static>>,
     width: u16,
+    on_screen: usize,
 }
 
 impl Inline {
-    /// Plan the update to `lines` on a `width` x `height` terminal. The cursor
-    /// can rewind at most `height - 1` rows; rows above that are scrollback.
+    /// The rows the cursor can rewind over on a terminal `height` rows tall:
+    /// the document's last rows still on the screen. That is at most
+    /// `height - 1`, and fewer after the document shrinks, because the rows
+    /// above have already scrolled into scrollback.
+    fn window(&self, height: u16) -> usize {
+        self.on_screen.min(usize::from(height.saturating_sub(1)))
+    }
+
+    /// Plan the update to `lines` on a `width` x `height` terminal. Only rows
+    /// inside the window can be rewritten; a change above it is not drawn.
     pub(crate) fn plan(&self, width: u16, height: u16, lines: &[Line<'static>]) -> InlinePlan {
         let same_width = width == self.width;
         if same_width && lines == self.previous.as_slice() {
@@ -121,18 +131,18 @@ impl Inline {
         } else {
             0
         };
-        let maximum_rewind = usize::from(height.saturating_sub(1));
+        let window = self.window(height);
         // For in-place changes (including header animation), repaint only
         // changed visible rows. Leave the shell cursor below the document.
         if same_width && self.previous.len() == lines.len() {
-            let start = prefix.max(lines.len().saturating_sub(maximum_rewind));
+            let start = prefix.max(lines.len().saturating_sub(window));
             return InlinePlan::InPlace(
                 (start..lines.len())
                     .filter(|&index| self.previous[index] != lines[index])
                     .collect(),
             );
         }
-        let rewind = (self.previous.len() - prefix).min(maximum_rewind);
+        let rewind = (self.previous.len() - prefix).min(window);
         let from = (self.previous.len() - rewind).min(lines.len());
         InlinePlan::From { rewind, from }
     }
@@ -147,6 +157,15 @@ impl Inline {
     ) -> io::Result<InlinePlan> {
         let plan = self.plan(width, height, &lines);
         write_plan(output, &plan, width, &lines)?;
+        let window = self.window(height);
+        self.on_screen = match plan {
+            InlinePlan::Unchanged | InlinePlan::InPlace(_) => window,
+            // The rows left above the cursor, then the printed rows, of which
+            // the screen keeps at most `height - 1` above the cursor.
+            InlinePlan::From { rewind, from } => {
+                (window - rewind + (lines.len() - from)).min(usize::from(height.saturating_sub(1)))
+            }
+        };
         if plan != InlinePlan::Unchanged {
             self.previous = lines;
             self.width = width;
