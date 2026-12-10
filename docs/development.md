@@ -758,9 +758,119 @@ fresh, empty directory. Like the real one, the fake `codex` prints a catalog
 larger than 64 KiB, which is why the bundled query may print up to 16 MiB while
 a version query may print 64 KiB.
 
+#### Importing a session
+
+```sh
+quip session import --from claude --latest --dry-run       # preview the newest session here
+quip session import --from claude --session-id ID --yes
+quip session import --from codex --session-id THREAD_ID --use-recorded-cwd --yes
+quip session import path/to/rollout-….jsonl.zst --yes --json
+```
+
+`--from claude|codex` takes one source: `--session-id` (the newest copy of a
+Claude session id under `projects/`, or a Codex thread id under `sessions/`
+or `archived_sessions/`), `--latest` (the newest session recorded in the
+current folder, subagents left out) or a FILE. A FILE without `--from` is
+sniffed: a `.zst` name, a first line of type `session_meta` or a rollout file
+name is Codex; a first line with a `sessionId`, or a `<uuid>.jsonl` name whose
+first line is not a Quip or Pi header, is Claude Code; anything else goes to
+the Quip and Pi importers exactly as before, which refuse the options below
+that only apply to Claude Code and Codex (exit 2).
+
+The client reads a snapshot of the file up to its last newline (a compressed
+rollout whole). A file over 256 MiB is refused before it is read, and one over
+1,000,000 lines before anything is sent (exit 3). The chat's folder is
+`--cwd`; else the recorded folder when it is the current folder, directly or
+through `realpath` (`recorded_match`); else the current folder, with a notice
+(`client`). `--use-recorded-cwd` uses the recorded folder
+(`recorded_explicit`). It must exist here, and a Claude Code session must be
+stored under that folder's slug, or the import stops with "the recorded folder
+does not match where the transcript is stored" (exit 3). Only the daemon
+reads a compressed rollout, so for one the client inspects again with the
+folder the daemon reported. The daemon parses the recorded folder itself and
+stops with "The file changed during import; try again." when it differs from
+the client's report. No import grants folder trust.
+
+For a Claude Code session the client also uploads the tool-result sidecars
+the transcript mentions. Ids come only from each result's `tool_use_id` and
+from `tool-results/<id>.txt` basenames in its text, and must be 1 to 128
+characters of `[A-Za-z0-9_-]`. Files are opened from the session's own
+layout, `<transcript dir>/<session id>/tool-results/<id>.txt`, through
+directory handles that do not follow links, and must be regular files with one
+link. At most 2,048 files and 64 MiB are read, newest mention first. Files
+skipped for being links, not regular files or past the limits are counted in a
+notice, and the daemon counts results that name a file that did not arrive as
+lossy. An attached sidecar becomes a text `Resource` next to its result.
+
+Everything travels as one bundle over the existing transfer protocol: JSON
+header lines framing the raw bytes and a trailing SHA-256, with each file's
+own SHA-256 (`quip_external_session::bundle`). No path is uploaded, only the
+basename and the SHA-256 of the transcript's canonical path. A bundle whose
+digests do not match is refused with "The upload was corrupted; nothing was
+imported."
+
+The daemon decodes the bundle, decompresses a `.jsonl.zst` rollout with the
+pure-Rust `ruzstd` decoder (every frame, at most 256 MiB, cut at its last
+complete line), reads and converts it, and fits it to a new chat at the
+daemon's context ceiling: its compaction trigger, its fixed prompt and tool
+costs and 8,000 tokens for the first turn. A daemon without inference fits to
+a 64 Ki-token chat. `--fill` (0.2 to 0.95, default 0.5) and `--budget-tokens`
+set the budget; `--fit none` imports without a checkpoint and leaves the first
+turn to native compaction. Before inspecting, the client captures the
+environment snapshot the new chat will bind, so the values of its credential
+variables are redacted from the history; `--dry-run` captures none and
+redacts token shapes only. Lines over 8 MiB are skipped with a notice, and a
+session over 250,000 entries or 64 MiB of lines imports its newest whole turns
+with a notice and lists the older prompts in the summary.
+
+`InspectForeign` converts once and caches the result on the connection under
+a prepared key covering the upload, the bundle digest, the converter version,
+the folder, the environment, the fit settings and the destination capacity.
+`CommitForeign` reuses it when it names that key and changes none of those;
+anything else converts again. Staging belongs to the connection, so a
+restarted daemon needs a new upload. Without a TTY an import needs `--yes`
+(exit 6), and a declined import discards the snapshot it captured.
+
+The first foreign import migrates the journal to version 12 (after a backup,
+as other migrations do); journals that never import one stay at 11. The
+import ledger (`foreign_import_sources`, `_revisions`, `_entries` and
+`_receipts`) is append-only through triggers, and one transaction writes the
+chat, its nodes, both notices, any checkpoint and the ledger rows. Each entry
+records its source key, parent key, line number and SHA-256. The same bytes
+from the same file return the chat that holds them (`applied: false`); a grown
+or changed session creates a new chat whose notices name the earlier one
+(incremental re-import comes later); and a repeated command returns its
+receipt. Any structural finding makes the chat read-only, and a turn on a
+read-only branch is refused. A call the source never answered has a synthetic
+result, so the next turn never runs it. The source is kept locally as a blob
+after dropping Claude Code `session-owner` lines and Codex
+`session_meta.payload.account_scoped` and `creator_*` fields, and it is never
+exported. A Quip export of the chat carries a `foreign_import` record with
+metadata only: format, external id, revision, consumed digest and size,
+stored digest, converter version, first materialized turn, read-only flag,
+entries and checkpoint.
+
+`--json` prints one object:
+
+```json
+{"type":"import_result","applied":true,"chat_id":"…",
+ "source":{"agent":"claude_code","session_id":"…","file":"….jsonl","status":"new",
+           "turns":12,"entries":40,"materialized_from_turn":1,"sidecars":2},
+ "cwd":{"path":"/…","source":"recorded_match","recorded":"/…","folder_trusted":false},
+ "fit":{"budget_tokens":60620,"estimated_tokens":18311,"counter":"quip_conservative",
+        "outcome":{"kind":"verbatim"}},
+ "read_only":false,"findings":{"info":3,"lossy":0,"structural":0},"redactions":1,
+ "notices":["…"],"resume":["quip","--session","…"]}
+```
+
+A dry run adds `"dry_run": true`, never applies, and names a chat only when
+the same bytes were imported before. `status` is `new`, `unchanged` or
+`earlier_import_exists`. Exit codes: 3 when the import is refused, 6 when a
+choice is needed, 7 when the store, session or file is not found.
+
 #### Reading, converting and fitting transcripts
 
-These pieces are libraries only so far; no command imports or exports a
+`quip session import --from` uses these libraries; nothing exports a
 conversation yet.
 
 **Readers** (`quip_external_session::{claude,codex}::read`) take a

@@ -180,13 +180,7 @@ fn a_session_imports_by_id_with_a_dry_run_first_and_repeats_into_one_chat() {
     assert_eq!(fixture.sessions(), before, "a dry run creates nothing");
 
     let imported = fixture.json(&[
-        "session",
-        "import",
-        "--from",
-        "claude",
-        "--latest",
-        "--yes",
-        "--json",
+        "session", "import", "--from", "claude", "--latest", "--yes", "--json",
     ]);
     assert_eq!(imported["applied"], true);
     let chat = imported["chat_id"].as_str().unwrap().to_owned();
