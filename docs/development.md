@@ -840,7 +840,9 @@ import ledger (`foreign_import_sources`, `_revisions`, `_entries` and
 `_receipts`) is append-only through triggers, and one transaction writes the
 chat, its nodes, both notices, any checkpoint and the ledger rows. Each entry
 records its source key, parent key, line number and SHA-256. The same bytes
-from the same file return the chat that holds them (`applied: false`); a grown
+from the same file return the chat that holds them (`applied: false`), and the
+preview shows the folder that chat runs in, with a notice when another folder
+was asked for, since an existing chat keeps its folder; a grown
 or changed session creates a new chat whose notices name the earlier one
 (incremental re-import comes later); and a repeated command returns its
 receipt. Any structural finding makes the chat read-only, and a turn on a

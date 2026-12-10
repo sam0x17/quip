@@ -307,6 +307,7 @@ fn secrets(services: &ForeignServices, environment: Option<EnvironmentId>) -> Re
 }
 
 /// The preview of bytes that were imported before; nothing is converted.
+/// It shows the existing chat's folder, which the import does not change.
 fn unchanged(
     key: String,
     bundle: &DecodedBundle,
@@ -315,14 +316,24 @@ fn unchanged(
 ) -> Reply<Converted> {
     check_cwd(inspect, revision.source_cwd.as_deref())?;
     let details = &revision.details;
+    let mut notices = vec![format!(
+        "These bytes were already imported as chat {}; no new chat is created.",
+        revision.session_id
+    )];
+    if revision.cwd != inspect.cwd {
+        notices.push(format!(
+            "Chat {} runs in {}, not in {}: an existing chat keeps its folder.",
+            revision.session_id, revision.cwd, inspect.cwd
+        ));
+    }
     let preview = ForeignImportPreview {
         agent: agent_of(bundle.header.agent),
         external_session_id: bundle.header.external_session_id.clone(),
         source_file: bundle.transcript.source.source_file.clone(),
         title: revision.title.clone(),
         recorded_cwd: revision.source_cwd.clone(),
-        cwd: inspect.cwd.clone(),
-        cwd_source: inspect.cwd_source,
+        cwd: revision.cwd.clone(),
+        cwd_source: revision.cwd_source,
         folder_trusted: false,
         turns: details.turns,
         entries: revision.entry_count,
@@ -335,10 +346,7 @@ fn unchanged(
             session: revision.session_id,
         },
         fit: None,
-        notices: vec![format!(
-            "These bytes were already imported as chat {}; no new chat is created.",
-            revision.session_id
-        )],
+        notices,
         prepared_key: key.clone(),
     };
     Ok(Converted {
@@ -694,6 +702,14 @@ pub(crate) async fn conversion_for_commit(
         return Err(invalid(
             "an import requires an absolute bounded working directory",
         ));
+    }
+    // Bytes imported before open their chat as it is, whatever folder the
+    // commit names; its preview shows that chat's folder.
+    if let Some(converted) = stage
+        .converted
+        .take_if(|converted| converted.parts.is_none() && converted.key == commit.prepared_key)
+    {
+        return Ok(converted);
     }
     let effective = ForeignInspect {
         cwd: commit.cwd.clone(),

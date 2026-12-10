@@ -427,10 +427,30 @@ async fn the_folder_follows_the_flag_the_recording_or_this_folder() {
         (upload.cwd.as_str(), upload.cwd_source),
         (other.as_str(), CwdSource::RecordedExplicit)
     );
+    // These bytes are already a chat, which keeps the folder it runs in.
     let preview = bounded(stage_foreign_import(&mut client, &upload, None))
         .await
         .unwrap();
-    assert_eq!(preview.cwd_source, CwdSource::RecordedExplicit);
+    assert_eq!(
+        preview.status,
+        ReimportStatus::Unchanged {
+            session: receipt.session.id
+        }
+    );
+    assert_eq!(
+        (preview.cwd.as_str(), preview.cwd_source),
+        (work.as_str(), CwdSource::Client)
+    );
+    assert!(
+        preview
+            .notices
+            .iter()
+            .any(|notice| notice.contains(&format!("runs in {work}, not in {other}"))),
+        "{:?}",
+        preview.notices
+    );
+    let report = import_report(&upload, &preview, None);
+    assert_eq!(report["cwd"]["path"], work.as_str());
 
     // ... and refuses when it is stored under another folder's slug.
     let mismatched = fixture.claude_session(&fixture.work, &claude(&other, &conversation()));

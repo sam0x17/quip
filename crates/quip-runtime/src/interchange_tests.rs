@@ -327,6 +327,31 @@ async fn a_commit_reuses_its_inspection_and_a_repeat_creates_nothing() {
     assert_eq!(repeat.revision, receipt.revision);
     let sessions = fixture.call(|store| store.list_sessions(10)).await;
     assert_eq!(sessions.len(), 1);
+
+    // Asked for another folder, the preview shows the folder the existing
+    // chat runs in and says the request does not apply.
+    let mut transfer = Transfer::default();
+    fixture.upload(&mut transfer, &bytes).await;
+    let mut elsewhere = inspect_at("/sandbox/other", None);
+    elsewhere.cwd_source = CwdSource::Client;
+    let moved = fixture.inspect(&mut transfer, elsewhere).await.unwrap();
+    assert_eq!(moved.cwd, WORK);
+    assert_eq!(moved.cwd_source, CwdSource::Flag);
+    assert!(
+        moved
+            .notices
+            .iter()
+            .any(|notice| notice.contains(&format!("runs in {WORK}, not in /sandbox/other"))),
+        "{:?}",
+        moved.notices
+    );
+    let opened = fixture
+        .commit(&mut transfer, commit_for(&moved, None))
+        .await
+        .unwrap();
+    assert_eq!(opened.session.id, receipt.session.id);
+    assert_eq!(opened.session.cwd, WORK);
+    assert_eq!(fixture.conversions(), 1, "nothing was converted again");
 }
 
 #[tokio::test]
