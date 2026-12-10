@@ -125,25 +125,25 @@ async fn refusals_name_the_capability_and_its_source() {
             NO_SHELL,
             ("bash", json!({"command": "touch ran"})),
             "shell",
-            "Shell commands are turned off in Quip's agent permissions. The user can turn them \
-             on at any time in /settings, under Agent permissions and coordination; bash then \
-             appears in your tool list.",
+            "Shell commands are turned off in Quip's agent permissions. The user can turn them on \
+             at any time with /permissions or in /settings, under Agent permissions and \
+             coordination; bash then appears in your tool list.",
         ),
         settings(
             READ_ONLY,
             ("bash", json!({"command": "touch ran"})),
             "shell",
-            "Shell commands and file writes are turned off in Quip's agent permissions. The \
-             user can turn them on at any time in /settings, under Agent permissions and \
-             coordination; bash then appears in your tool list.",
+            "Shell commands and file writes are turned off in Quip's agent permissions. The user \
+             can turn them on at any time with /permissions or in /settings, under Agent \
+             permissions and coordination; bash then appears in your tool list.",
         ),
         settings(
             NO_SPAWN,
             ("agent_spawn", json!({"objective": "Inspect the fixture."})),
             "spawn",
-            "Starting sub-agents is turned off in Quip's agent permissions. The user can turn \
-             it on at any time in /settings, under Agent permissions and coordination; \
-             agent_spawn then appears in your tool list.",
+            "Starting sub-agents is turned off in Quip's agent permissions. The user can turn it \
+             on at any time with /permissions or in /settings, under Agent permissions and \
+             coordination; agent_spawn then appears in your tool list.",
         ),
         Case {
             external: Some(browser),
@@ -151,9 +151,9 @@ async fn refusals_name_the_capability_and_its_source() {
                 NO_BROWSER,
                 (browser, json!({})),
                 "browser",
-                "Browser tools are turned off in Quip's agent permissions. The user can turn \
-                 them on at any time in /settings, under Agent permissions and coordination; \
-                 mcp__lightpanda__goto then appears in your tool list.",
+                "Browser tools are turned off in Quip's agent permissions. The user can turn them \
+                 on at any time with /permissions or in /settings, under Agent permissions and \
+                 coordination; mcp__lightpanda__goto then appears in your tool list.",
             )
         },
         Case {
@@ -163,7 +163,8 @@ async fn refusals_name_the_capability_and_its_source() {
                 (NOTE_TOOL, json!({})),
                 "full_access",
                 "MCP tools need full agent permissions in Quip settings. The user can allow \
-                 everything in /settings, under Agent permissions and coordination.",
+                 everything with /permissions or in /settings, under Agent permissions and \
+                 coordination.",
             )
         },
         Case {
@@ -172,8 +173,9 @@ async fn refusals_name_the_capability_and_its_source() {
                 NO_SHELL,
                 ("ext__hello__greet", json!({})),
                 "full_access",
-                "Extension tools need full agent permissions in Quip settings. The user can \
-                 allow everything in /settings, under Agent permissions and coordination.",
+                "Extension tools need full agent permissions in Quip settings. The user can allow \
+                 everything with /permissions or in /settings, under Agent permissions and \
+                 coordination.",
             )
         },
         Case {
@@ -276,11 +278,11 @@ async fn a_refusal_under_settings_read_in_part_says_a_widening_waits() {
     .await;
     assert_eq!(
         refusal_text(&tool),
-        "Shell commands are turned off in Quip's agent permissions. The user can turn them on \
-         at any time in /settings, under Agent permissions and coordination; bash then appears \
-         in your tool list. Part of Quip's settings file cannot be read (settings.toml: \
-         agents.permission is unknown), so a change that allows more waits until the user \
-         fixes it; quip doctor shows the problem."
+        "Shell commands are turned off in Quip's agent permissions. The user can turn them on at \
+         any time with /permissions or in /settings, under Agent permissions and coordination; \
+         bash then appears in your tool list. Part of Quip's settings file cannot be read \
+         (settings.toml: agents.permission is unknown), so a change that allows more waits until \
+         the user fixes it; quip doctor shows the problem."
     );
     assert_eq!(
         denied(&tool),

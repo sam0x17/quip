@@ -33,7 +33,7 @@ const STALLS: [AgentCapability; 3] = [
 ];
 
 /// Where the user turns a permission on.
-const WHERE: &str = "in /settings, under Agent permissions and coordination";
+const WHERE: &str = "with /permissions or in /settings, under Agent permissions and coordination";
 
 /// What the daemon reads of the settings when it settles or wakes goal work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -506,10 +506,11 @@ mod tests {
             view.needs(&keys(&["browser", "shell", "file_write", "shell"])),
             Some(BlockReason::Permission {
                 permission: "shell".into(),
-                next_action: "Needs shell commands and file writes. Turn them on in /settings, \
-                              under Agent permissions and coordination, and the goal resumes by \
-                              itself."
-                    .into(),
+                next_action:
+                    "Needs shell commands and file writes. Turn them on with /permissions \
+                              or in /settings, under Agent permissions and coordination, and the \
+                              goal resumes by itself."
+                        .into(),
             })
         );
         let files_off = AgentPermissions {
@@ -522,8 +523,9 @@ mod tests {
                 .needs(&keys(&["file_read"])),
             Some(BlockReason::Permission {
                 permission: "file_read".into(),
-                next_action: "Needs reading files. Turn it on in /settings, under Agent \
-                              permissions and coordination, and the goal resumes by itself."
+                next_action: "Needs reading files. Turn it on with /permissions or in /settings, \
+                              under Agent permissions and coordination, and the goal resumes by \
+                              itself."
                     .into(),
             })
         );
@@ -531,9 +533,10 @@ mod tests {
             view.no_progress(&[AgentCapability::Shell, AgentCapability::FileWrite]),
             BlockReason::Permission {
                 permission: "shell,file_write".into(),
-                next_action: "No progress while shell commands and file writes are off. Turn \
-                              them on in /settings, under Agent permissions and coordination, \
-                              and the goal resumes by itself, or use /goal resume to retry as is."
+                next_action: "No progress while shell commands and file writes are off. Turn them \
+                              on with /permissions or in /settings, under Agent permissions and \
+                              coordination, and the goal resumes by itself, or use /goal resume to \
+                              retry as is."
                     .into(),
             }
         );
@@ -569,8 +572,9 @@ mod tests {
             ..AgentPermissions::FULL
         };
         let view = PermissionView::new(AgentPermissions::FULL, read_only, true);
-        let shell = "Needs file writes for shell commands. Turn them on in /settings, under \
-                     Agent permissions and coordination, and the goal resumes by itself.";
+        let shell = "Needs file writes for shell commands. Turn them on with /permissions or in \
+                     /settings, under Agent permissions and coordination, and the goal resumes by \
+                     itself.";
         let needs_shell = Some(BlockReason::Permission {
             permission: "shell".into(),
             next_action: shell.into(),
@@ -581,9 +585,10 @@ mod tests {
             view.no_progress(&view.restricted()),
             BlockReason::Permission {
                 permission: "shell,file_write".into(),
-                next_action: "No progress while file writes are off. Turn them on in /settings, \
-                              under Agent permissions and coordination, and the goal resumes \
-                              by itself, or use /goal resume to retry as is."
+                next_action: "No progress while file writes are off. Turn them on with \
+                              /permissions or in /settings, under Agent permissions and \
+                              coordination, and the goal resumes by itself, or use /goal resume to \
+                              retry as is."
                     .into(),
             }
         );
@@ -603,8 +608,8 @@ mod tests {
             Some(BlockReason::Permission {
                 permission: "full_access".into(),
                 next_action: "Needs shell commands and sub-agents for MCP and extension tools. \
-                              Turn them on in /settings, under Agent permissions and \
-                              coordination, and the goal resumes by itself."
+                              Turn them on with /permissions or in /settings, under Agent \
+                              permissions and coordination, and the goal resumes by itself."
                     .into(),
             })
         );

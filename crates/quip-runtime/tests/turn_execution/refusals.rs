@@ -194,15 +194,16 @@ async fn sub_agents_off_refuse_a_redirect_and_a_follow_up_but_send_an_update() {
     };
     assert_spawn_refused(
         follow_up,
-        "Starting sub-agents is turned off in Quip's agent permissions. The user can turn it on \
-         at any time in /settings, under Agent permissions and coordination; agent_follow_up \
-         then appears in your tool list.",
+        "Starting sub-agents is turned off in Quip's agent permissions. The user can turn it on at \
+         any time with /permissions or in /settings, under Agent permissions and coordination; \
+         agent_follow_up then appears in your tool list.",
     );
     assert_spawn_refused(
         redirect,
-        "Redirecting a child can restart it, and starting sub-agents is turned off in Quip's \
-         agent permissions. Use kind update to message a running child, or ask the user to turn \
-         sub-agents on in /settings, under Agent permissions and coordination.",
+        "Redirecting a child can restart it, and starting sub-agents is turned off in Quip's agent \
+         permissions. Use kind update to message a running child, or ask the user to turn \
+         sub-agents on with /permissions or in /settings, under Agent permissions and \
+         coordination.",
     );
     assert_eq!(update.state, ToolState::Settled);
     assert!(!update.outcome.as_ref().unwrap().is_error, "{update:?}");
@@ -254,8 +255,9 @@ async fn user_spawn_refusals_say_why_nothing_started() {
         .await;
     assert_eq!(
         refused(off),
-        "Starting sub-agents is turned off in Quip's agent permissions. Turn it on in \
-         /settings, under Agent permissions and coordination. Nothing was started."
+        "Starting sub-agents is turned off in Quip's agent permissions. Turn it on with \
+         /permissions or in /settings, under Agent permissions and coordination. Nothing was \
+         started."
     );
     set_permissions(&store, AgentPermissions::FULL);
     let research = client
@@ -314,9 +316,9 @@ async fn an_ephemeral_chat_reads_a_refusal_made_before_the_call_started() {
             NO_SHELL,
             "bash",
             json!({"command": "touch ran"}),
-            "Shell commands are turned off in Quip's agent permissions. The user can turn them \
-             on at any time in /settings, under Agent permissions and coordination; bash then \
-             appears in your tool list.",
+            "Shell commands are turned off in Quip's agent permissions. The user can turn them on \
+             at any time with /permissions or in /settings, under Agent permissions and \
+             coordination; bash then appears in your tool list.",
         ),
         (
             AgentPermissions::FULL,

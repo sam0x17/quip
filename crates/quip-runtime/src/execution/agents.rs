@@ -1186,11 +1186,14 @@ pub(super) fn child_instruction(child: &AgentRecord) -> String {
 /// `user`, or the model, through the user.
 fn turn_on(user: bool, pronoun: &str) -> String {
     if user {
-        format!("Turn {pronoun} on in /settings, under Agent permissions and coordination.")
+        format!(
+            "Turn {pronoun} on with /permissions or in /settings, under Agent permissions and \
+             coordination."
+        )
     } else {
         format!(
-            "The user can turn {pronoun} on at any time in /settings, under Agent permissions \
-             and coordination."
+            "The user can turn {pronoun} on at any time with /permissions or in /settings, under \
+             Agent permissions and coordination."
         )
     }
 }
@@ -1390,8 +1393,8 @@ mod tests {
                     Spawn,
                     Cause::Settings,
                     "Starting sub-agents is turned off in Quip's agent permissions. The user can \
-                     turn it on at any time in /settings, under Agent permissions and \
-                     coordination. Nothing was started.",
+                     turn it on at any time with /permissions or in /settings, under Agent \
+                     permissions and coordination. Nothing was started.",
                 )),
             ),
         ] {
@@ -1436,8 +1439,9 @@ mod tests {
         assert_eq!(
             text(full, no_spawn, full).as_deref(),
             Some(
-                "Starting sub-agents is turned off in Quip's agent permissions. Turn it on in \
-                 /settings, under Agent permissions and coordination. Nothing was started."
+                "Starting sub-agents is turned off in Quip's agent permissions. Turn it on with \
+                 /permissions or in /settings, under Agent permissions and coordination. Nothing \
+                 was started."
             )
         );
     }
@@ -1457,8 +1461,8 @@ mod tests {
                 cause: Cause::Settings,
                 text: "Creating a Git worktree needs file writes and shell commands, which are \
                        turned off in Quip's agent permissions. The user can turn them on at any \
-                       time in /settings, under Agent permissions and coordination. Nothing was \
-                       started."
+                       time with /permissions or in /settings, under Agent permissions and \
+                       coordination. Nothing was started."
                     .into(),
             })
         );
@@ -1488,8 +1492,8 @@ mod tests {
             refusal(true, AgentPermissions::FULL, NO_SHELL).map(|denied| denied.text),
             Some(
                 "Creating a Git worktree needs file writes and shell commands, which are turned \
-                 off in Quip's agent permissions. Turn them on in /settings, under Agent \
-                 permissions and coordination. Nothing was started."
+                 off in Quip's agent permissions. Turn them on with /permissions or in /settings, \
+                 under Agent permissions and coordination. Nothing was started."
                     .into()
             )
         );

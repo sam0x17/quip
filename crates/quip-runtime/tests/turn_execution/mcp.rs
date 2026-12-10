@@ -309,8 +309,8 @@ async fn restricted_chat_never_starts_an_enabled_external_server() {
         let (mut stream, second) = request(&provider).await;
         assert!(model_saw(
             &second,
-            "MCP tools need full agent permissions in Quip settings. The user can allow \
-             everything in /settings, under Agent permissions and coordination."
+            "MCP tools need full agent permissions in Quip settings. The user can allow everything \
+             with /permissions or in /settings, under Agent permissions and coordination."
         ));
         reply(
             &mut stream,

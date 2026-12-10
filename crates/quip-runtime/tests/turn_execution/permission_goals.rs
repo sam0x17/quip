@@ -8,8 +8,9 @@ use super::permissions_live::{NO_SHELL, advertised, saved, say, set_permissions}
 use super::*;
 use quip_runtime::{CredentialMode, SettingsStore};
 
-const NEEDS_SHELL: &str = "Needs shell commands. Turn them on in /settings, under Agent \
-                           permissions and coordination, and the goal resumes by itself.";
+const NEEDS_SHELL: &str = "Needs shell commands. Turn them on with /permissions or in /settings, \
+                           under Agent permissions and coordination, and the goal resumes by \
+                           itself.";
 
 /// Starts the daemon with a shell helper that runs nothing and succeeds, so
 /// a granted `bash` call can verify work.
@@ -169,9 +170,9 @@ async fn a_goal_that_ignores_the_permissions_blocks_on_them_instead_of_stalling(
     assert_eq!(
         view.reason.as_deref(),
         Some(
-            "No progress while shell commands and file writes are off. Turn them on in \
-             /settings, under Agent permissions and coordination, and the goal resumes by \
-             itself, or use /goal resume to retry as is."
+            "No progress while shell commands and file writes are off. Turn them on with \
+             /permissions or in /settings, under Agent permissions and coordination, and the goal \
+             resumes by itself, or use /goal resume to retry as is."
         )
     );
     assert_eq!(view.work_items[0].consecutive_unchanged, 2);
@@ -213,8 +214,8 @@ async fn a_write_refused_by_a_narrowing_blocks_on_file_writes() {
         &mut client,
         &session,
         goal,
-        "Needs file writes. Turn them on in /settings, under Agent permissions and \
-         coordination, and the goal resumes by itself.",
+        "Needs file writes. Turn them on with /permissions or in /settings, under Agent \
+         permissions and coordination, and the goal resumes by itself.",
     )
     .await;
     assert!(!fixture.cwd.join("summary.txt").exists());

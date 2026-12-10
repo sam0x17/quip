@@ -588,10 +588,10 @@ otherwise be its third in a row without progress while file or shell access
 is off, so a model that never names what it needs blocks on the file and
 shell access the settings keep from it. Browser tools and sub-agents turned
 off by choice do not count for that third attempt. `/goal status` then shows
-`Needs shell commands. Turn them on in /settings, under Agent permissions and
-coordination, and the goal resumes by itself.` or `No progress while shell
-commands and file writes are off. ...`, and the footer shows `goal blocked:
-needs shell commands`. The message names the switches that are off:
+`Needs shell commands. Turn them on with /permissions or in /settings, under
+Agent permissions and coordination, and the goal resumes by itself.` or `No
+progress while shell commands and file writes are off. ...`, and the footer
+shows `goal blocked: needs shell commands`. The message names the switches that are off:
 shell commands also need file writes, so with the shell switch on and file
 writes off it says `Needs file writes for shell commands.` Only what a
 settings change can give back counts: a key that names something the chat

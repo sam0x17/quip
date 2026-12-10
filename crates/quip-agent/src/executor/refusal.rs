@@ -83,7 +83,7 @@ fn not_started(text: String, denied: Value) -> ToolResult {
 }
 
 /// Where the user changes the agent permissions.
-const WHERE: &str = "in /settings, under Agent permissions and coordination";
+const WHERE: &str = "with /permissions or in /settings, under Agent permissions and coordination";
 
 /// The words for a call to `tool` refused for `cause`, which excludes the
 /// call's `excluded` needs, at least one. It names them all, so turning on
@@ -306,15 +306,15 @@ mod tests {
         let text = |tool, capability, cause| refusal_text(tool, &[capability], &cause);
         assert_eq!(
             text("bash", AgentCapability::Shell, Cause::Settings),
-            "Shell commands are turned off in Quip's agent permissions. The user can turn them \
-             on at any time in /settings, under Agent permissions and coordination; bash then \
-             appears in your tool list."
+            "Shell commands are turned off in Quip's agent permissions. The user can turn them on \
+             at any time with /permissions or in /settings, under Agent permissions and \
+             coordination; bash then appears in your tool list."
         );
         assert_eq!(
             text("read", AgentCapability::FileRead, Cause::Settings),
-            "Reading files is turned off in Quip's agent permissions. The user can turn it on \
-             at any time in /settings, under Agent permissions and coordination; read then \
-             appears in your tool list."
+            "Reading files is turned off in Quip's agent permissions. The user can turn it on at \
+             any time with /permissions or in /settings, under Agent permissions and coordination; \
+             read then appears in your tool list."
         );
         assert_eq!(
             text("bash", AgentCapability::Shell, Cause::Assignment),
@@ -332,8 +332,8 @@ mod tests {
                 AgentCapability::FullAccess,
                 Cause::Settings
             ),
-            "MCP tools need full agent permissions in Quip settings. The user can allow \
-             everything in /settings, under Agent permissions and coordination."
+            "MCP tools need full agent permissions in Quip settings. The user can allow everything \
+             with /permissions or in /settings, under Agent permissions and coordination."
         );
         assert_eq!(
             text(
@@ -342,13 +342,15 @@ mod tests {
                 Cause::Settings
             ),
             "Extension tools need full agent permissions in Quip settings. The user can allow \
-             everything in /settings, under Agent permissions and coordination."
+             everything with /permissions or in /settings, under Agent permissions and \
+             coordination."
         );
         assert_eq!(
             text("agent_send", AgentCapability::Spawn, Cause::Settings),
-            "Redirecting a child can restart it, and starting sub-agents is turned off in \
-             Quip's agent permissions. Use kind update to message a running child, or ask the \
-             user to turn sub-agents on in /settings, under Agent permissions and coordination."
+            "Redirecting a child can restart it, and starting sub-agents is turned off in Quip's \
+             agent permissions. Use kind update to message a running child, or ask the user to \
+             turn sub-agents on with /permissions or in /settings, under Agent permissions and \
+             coordination."
         );
         assert_eq!(
             text(
@@ -372,9 +374,9 @@ mod tests {
         let both = [AgentCapability::Shell, AgentCapability::FileWrite];
         assert_eq!(
             refusal_text("bash", &both, &Cause::Settings),
-            "Shell commands and file writes are turned off in Quip's agent permissions. The \
-             user can turn them on at any time in /settings, under Agent permissions and \
-             coordination; bash then appears in your tool list."
+            "Shell commands and file writes are turned off in Quip's agent permissions. The user \
+             can turn them on at any time with /permissions or in /settings, under Agent \
+             permissions and coordination; bash then appears in your tool list."
         );
         assert_eq!(
             refusal_text("git_worktree", &both, &Cause::Assignment),
@@ -396,9 +398,9 @@ mod tests {
                 ],
                 &Cause::Settings
             ),
-            "Reading files, shell commands and starting sub-agents are turned off in Quip's \
-             agent permissions. The user can turn them on at any time in /settings, under Agent \
-             permissions and coordination; bash then appears in your tool list."
+            "Reading files, shell commands and starting sub-agents are turned off in Quip's agent \
+             permissions. The user can turn them on at any time with /permissions or in /settings, \
+             under Agent permissions and coordination; bash then appears in your tool list."
         );
     }
 

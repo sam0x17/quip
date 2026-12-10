@@ -409,8 +409,8 @@ fn a_call_the_settings_refused_blocks_on_it_without_a_charge() {
     assert_eq!(
         view.reason.as_deref(),
         Some(
-            "Needs file writes. Turn them on in /settings, under Agent permissions and \
-             coordination, and the goal resumes by itself."
+            "Needs file writes. Turn them on with /permissions or in /settings, under Agent \
+             permissions and coordination, and the goal resumes by itself."
         )
     );
     assert_eq!(fixture.store.next_goal_wake().unwrap(), None);
