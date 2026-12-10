@@ -164,8 +164,13 @@ fn a_run_is_ingested_compared_published_and_checked() {
     let sandbox = Sandbox::new();
     let docs = sandbox.docs();
     let baselines = docs.join("baselines");
+    // A path under another home is redacted by `report` and again by the
+    // publication, and must come out the same.
     let run = sandbox.run("2026-12-15T18-02-11Z-mac-m5max-128g-b34ec43", |report| {
-        report.notes = format!("Measured under {}.", sandbox.home.join("x").display());
+        report.notes = format!(
+            "Measured under {}. Binary at /home/runner/work/quip/target/release/quip.",
+            sandbox.home.join("x").display()
+        );
     });
     let criterion = sandbox.base.join("target/perf/criterion");
     criterion_run(&criterion, "stream/sse_decode", 2_000.0);
@@ -191,7 +196,10 @@ fn a_run_is_ingested_compared_published_and_checked() {
         "{printed}"
     );
     let report = Report::load(&run.join("report.json")).unwrap();
-    assert_eq!(report.notes, "Measured under ~/x.");
+    assert_eq!(
+        report.notes,
+        "Measured under ~/x. Binary at /home/<user>/work/quip/target/release/quip."
+    );
     let micro: Vec<&str> = report
         .results
         .iter()

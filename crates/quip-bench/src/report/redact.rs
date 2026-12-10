@@ -293,11 +293,20 @@ fn other_homes(text: &str) -> String {
         if before.is_some_and(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-')) {
             continue;
         }
+        // Already redacted. `>` ends a name, so the token would otherwise
+        // read as the name `<user` and gain a `>` on every pass.
+        if let Some(after) = rest.strip_prefix(USER)
+            && path_ends(after.chars().next())
+        {
+            output.push_str(USER);
+            rest = after;
+            continue;
+        }
         let end = rest
             .find(|c: char| path_ends(Some(c)))
             .unwrap_or(rest.len());
         let name = &rest[..end];
-        if name.is_empty() || name == USER || (prefix == "/Users/" && name == "Shared") {
+        if name.is_empty() || (prefix == "/Users/" && name == "Shared") {
             continue;
         }
         output.push_str(USER);
@@ -561,14 +570,32 @@ mod tests {
 
     #[test]
     fn redaction_is_idempotent() {
-        let redactor = redactor();
+        // The home itself, another home, and a sandbox home that makes every
+        // `/Users/<name>` someone else's.
+        let redactors = [
+            redactor(),
+            Redactor::structural(),
+            Redactor::new(Some(Path::new("/tmp/sandbox/home")), ["ci-box"], ["runner"]),
+        ];
         for text in [
             "/Users/sam/x http://10.0.0.1:8/y sam Sams-MacBook-Pro",
             "<user> <host> <ip> <mac> <remote> ~",
+            "/Users/<user>/x",
+            "/Users/<user>",
+            "/home/runner",
+            "Binary at /home/runner/work/quip/target/release/quip",
+            "/Users/sam/workspace and /Users/samuel/x",
         ] {
-            let once = redactor.text(text);
-            assert_eq!(redactor.text(&once), once);
-            assert_eq!(Redactor::structural().text(&once), once);
+            for redactor in &redactors {
+                let once = redactor.text(text);
+                assert_eq!(redactor.text(&once), once, "{text:?}");
+                assert_eq!(Redactor::structural().text(&once), once, "{text:?}");
+            }
         }
+        let sandboxed = &redactors[2];
+        assert_eq!(
+            sandboxed.text("/Users/sam/x and /home/runner/y"),
+            "/Users/<user>/x and /home/<user>/y"
+        );
     }
 }
