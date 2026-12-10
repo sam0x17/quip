@@ -127,6 +127,10 @@ pub(crate) struct ProbeArgs {
     /// --probe --json` keeps standard output for its JSON report.
     #[arg(skip)]
     lines_on_stderr: bool,
+    /// The probe `quip setup` runs after activation, which the daemon does
+    /// not run while `quip engine stop` keeps the engine stopped.
+    #[arg(skip)]
+    setup: bool,
 }
 
 /// `90`, `90s`, `10m` or `1h`, in seconds, at most an hour.
@@ -570,7 +574,11 @@ fn start_command(args: &ProbeArgs) -> CapacityCommand {
             dry_run: args.dry_run,
             wait_seconds: args.wait,
             include_offload: args.include_offload,
-            trigger: CapacityTrigger::Explicit,
+            trigger: if args.setup {
+                CapacityTrigger::Setup
+            } else {
+                CapacityTrigger::Explicit
+            },
         }),
     }
 }
@@ -783,6 +791,16 @@ impl Output {
                 Some(spinner) => spinner.suspend(|| writeln!(self.writer, "{text}")),
                 None => writeln!(self.writer, "{text}"),
             },
+        }
+    }
+
+    /// A line of the command that runs the probe, such as setup's, which
+    /// `probe:` lines would misattribute; JSON output leaves it out.
+    fn plain(&mut self, text: &str) -> io::Result<()> {
+        match (self.mode, &self.spinner) {
+            (Mode::Json, _) => Ok(()),
+            (_, Some(spinner)) => spinner.suspend(|| writeln!(self.writer, "{text}")),
+            (_, None) => writeln!(self.writer, "{text}"),
         }
     }
 
@@ -1364,6 +1382,9 @@ fn clock_text(duration: Duration) -> String {
         format!("{seconds}s")
     }
 }
+
+mod setup;
+pub(crate) use setup::{SetupProbe, after_setup};
 
 #[cfg(test)]
 mod tests;

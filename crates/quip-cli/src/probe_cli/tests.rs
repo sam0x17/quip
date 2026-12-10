@@ -843,4 +843,5 @@ fn unpin_names_only_pins_earlier_setups_wrote() {
     assert_eq!(managed.instances, None);
 }
 
+mod setup;
 mod unpin;

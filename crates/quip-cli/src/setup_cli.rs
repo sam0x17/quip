@@ -4,6 +4,7 @@ use crate::{
     model_cli::{
         check_model_destination, model_name, platform_manifest, platform_weights, verify_model,
     },
+    probe_cli,
 };
 use clap::{
     Args,
@@ -67,6 +68,14 @@ pub(crate) struct SetupArgs {
     /// is unqualified.
     #[arg(long, requires = "linux_candidate")]
     allow_unqualified_gpu: bool,
+    /// Skip the capacity probe after activation. Quip uses a conservative
+    /// context limit until `quip probe` measures this hardware.
+    #[arg(long, conflicts_with = "reprobe")]
+    skip_probe: bool,
+    /// Measure capacity after activation even when a measurement of this
+    /// hardware and profile already applies.
+    #[arg(long)]
+    reprobe: bool,
     /// Prepare and activate this model. Defaults to the saved model.
     #[arg(long, value_parser = PossibleValuesParser::new(MODEL_CATALOG.map(|entry| entry.id)))]
     model: Option<String>,
@@ -453,9 +462,32 @@ pub(crate) async fn run(paths: RuntimePaths, args: SetupArgs) -> Result<()> {
         model: args.model,
         allow_unqualified_gpu: args.allow_unqualified_gpu,
     };
-    let result = run_setup(paths, choices, &source, imported, &token).await;
+    let result = run_setup(paths.clone(), choices, &source, imported, &token).await;
+    // From here Ctrl-C cancels only the probe.
     signal.abort();
-    result
+    let end = result?;
+    if let SetupEnd::Imported(report) = &end {
+        finish_chat_import(report)?;
+    }
+    probe_cli::after_setup(
+        &paths,
+        probe_cli::SetupProbe {
+            skip: args.skip_probe,
+            reprobe: args.reprobe,
+        },
+    )
+    .await;
+    if let SetupEnd::Activated = end {
+        println!("{}", finish_line(read_engine_intent(&paths.state)));
+    }
+    Ok(())
+}
+
+/// How setup ended once the new daemon runs.
+enum SetupEnd {
+    Activated,
+    /// The reviewed chats were imported, as the report says.
+    Imported(ChatImportReport),
 }
 
 fn review_import(
@@ -519,7 +551,7 @@ async fn run_setup(
     source: &QwenPiSource,
     import: Option<ReviewedImport>,
     token: &DownloadCancellation,
-) -> Result<()> {
+) -> Result<SetupEnd> {
     let executable = std::env::current_exe()?;
     let service = user_service(paths.clone(), executable.clone())?;
     let imported = import.as_ref().map(|import| &import.preferences);
@@ -631,10 +663,9 @@ async fn run_setup(
         check_cancelled(token)?;
         eprintln!("Importing the reviewed chats");
         let report = service.import_reviewed_chats(&activated, chats).await?;
-        return finish_chat_import(&report);
+        return Ok(SetupEnd::Imported(report));
     }
-    println!("{}", finish_line(read_engine_intent(&paths.state)));
-    Ok(())
+    Ok(SetupEnd::Activated)
 }
 
 /// Setup's last line, which says whether chats can use the model. Setup
@@ -1375,7 +1406,7 @@ mod preflight_tests {
     }
 
     #[test]
-    fn allowing_an_unqualified_gpu_needs_the_linux_candidate() {
+    fn setup_flags_parse_and_conflicting_ones_are_refused() {
         use clap::Parser;
         #[derive(Parser)]
         struct Command {
@@ -1387,6 +1418,13 @@ mod preflight_tests {
             Command::try_parse_from(["setup", "--linux-candidate", "--allow-unqualified-gpu"])
                 .unwrap();
         assert!(parsed.setup.allow_unqualified_gpu);
+
+        // The probe after activation can be skipped or forced, not both.
+        let skip = Command::try_parse_from(["setup", "--skip-probe"]).unwrap();
+        assert!(skip.setup.skip_probe && !skip.setup.reprobe);
+        let reprobe = Command::try_parse_from(["setup", "--reprobe"]).unwrap();
+        assert!(reprobe.setup.reprobe && !reprobe.setup.skip_probe);
+        assert!(Command::try_parse_from(["setup", "--skip-probe", "--reprobe"]).is_err());
     }
 
     #[test]
