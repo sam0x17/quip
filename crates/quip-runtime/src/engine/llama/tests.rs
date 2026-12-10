@@ -818,14 +818,15 @@ mod linux {
         assert!(!generation.join("model-state").exists());
         foreign.store(false, Ordering::Release);
 
-        // A spilled load is unloaded, and the dispatch waits.
+        // A spilled load is unloaded. With no record of a full load and no
+        // other compute process, the context does not fit, so the dispatch
+        // fails instead of waiting for a GPU change.
         assert_eq!(
-            waiting_dispatch(&engine, gate.as_ref()).await,
+            gate.check_dispatch().await.unwrap_err(),
             "llama.cpp loaded local-qwen4 with part of it on the CPU instead of the GPU (the \
              router reports 16,032 MiB of weights on the GPU; full offload puts at least 16,198 \
              MiB there), so Quip unloaded it. The weights and the 4,096-token context must fit \
-             in free GPU memory; free GPU memory or lower context_tokens. Waiting for GPU \
-             memory; Quip loads it again at most once every 5 minutes."
+             in free GPU memory; free GPU memory or lower context_tokens"
         );
         let first = model_pid(&generation);
         assert_eq!(unloads(&generation), 1);
