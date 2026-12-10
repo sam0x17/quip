@@ -168,3 +168,66 @@ async fn sub_agents_off_refuse_a_redirect_and_a_follow_up_but_send_an_update() {
     );
     daemon.stop().await;
 }
+
+/// The user's spawn under settings that turn sub-agents off, and a research
+/// child that would write, are refused with texts that say why.
+#[tokio::test]
+async fn user_spawn_refusals_say_why_nothing_started() {
+    let fixture = Fixture::new();
+    let (_listener, endpoint) = listener().await;
+    let store = saved(&fixture, endpoint, NO_SPAWN);
+    let (daemon, mut client) = start(&fixture, &store).await;
+    let parent = fixture.session(&mut client).await;
+    let spawn = |workspace, permissions| AgentControlRequest {
+        id: CommandId::new(),
+        session_id: parent.id,
+        command: AgentUserCommand::Spawn(Box::new(AgentSpawnArgs {
+            objective: "Check the fixture.".into(),
+            model: None,
+            name: None,
+            permissions,
+            workspace: Some(workspace),
+        })),
+    };
+    let refused = |result: Result<ServerResult, RuntimeError>| match result {
+        Err(RuntimeError::Remote(error)) => error.message,
+        other => panic!("expected a refusal: {other:?}"),
+    };
+    let off = client
+        .request(ClientAction::AgentCommand(Box::new(spawn(
+            AgentWorkspaceChoice::Shared,
+            None,
+        ))))
+        .await;
+    assert_eq!(
+        refused(off),
+        "Starting sub-agents is turned off in Quip's agent permissions. The user can turn it on \
+         with /permissions or in /settings."
+    );
+    set_permissions(&store, AgentPermissions::FULL);
+    let research = client
+        .request(ClientAction::AgentCommand(Box::new(spawn(
+            AgentWorkspaceChoice::Research,
+            Some(AgentPermissions::FULL),
+        ))))
+        .await;
+    assert_eq!(
+        refused(research),
+        "A research workspace is read-only. Use a worktree or shared workspace for a child that \
+         writes. Nothing was started."
+    );
+    let ServerResult::Agents(children) = ask(
+        &mut client,
+        ClientAction::ListAgents {
+            parent_id: parent.id,
+            after: None,
+            limit: 10,
+        },
+    )
+    .await
+    else {
+        panic!("expected the children");
+    };
+    assert!(children.is_empty());
+    daemon.stop().await;
+}

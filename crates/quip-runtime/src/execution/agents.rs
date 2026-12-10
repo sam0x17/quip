@@ -193,7 +193,6 @@ impl Coordination {
             .await
             .map_err(tool_error)?
             .map_or(AgentPermissions::FULL, |record| record.permissions);
-        let ceiling = cap.intersect(settings.permissions);
         let limit = if workspace_choice == AgentWorkspaceChoice::Research {
             cap.intersect(AgentPermissions::RESEARCH)
         } else {
@@ -242,10 +241,8 @@ impl Coordination {
         {
             return Ok(outcome);
         }
-        if !limit.spawn || !limit.allows(permissions) {
-            return Err(ToolError::Refused(
-                "child permissions exceed the parent or workspace policy".into(),
-            ));
+        if let Some(refused) = spawn_refusal(cap, settings.permissions, limit, permissions) {
+            return Err(ToolError::Refused(refused));
         }
         let check = spec.clone();
         let policy = self.policy(settings);
@@ -255,8 +252,8 @@ impl Coordination {
             .await
             .map_err(|error| ToolError::Refused(error.to_string()))?;
         if workspace_choice == AgentWorkspaceChoice::Worktree {
-            if !ceiling.shell || ceiling.files != AgentFileAccess::ReadWrite {
-                return Err(ToolError::Refused("Git worktree creation requires write and process access in the parent checkout".into()));
+            if let Some(refused) = worktree_refusal(cap, settings.permissions) {
+                return Err(ToolError::Refused(refused));
             }
             spec.workspace = self
                 .workspaces
@@ -700,4 +697,176 @@ pub(super) fn child_instruction(child: &AgentRecord) -> String {
         },
         serde_json::Value::String(child.objective.clone()),
     )
+}
+
+/// Why a spawn of a child with `requested` permissions may not start, most
+/// deliberate cause first: the spawner's `cap`, then the child's workspace
+/// `limit` (the cap, within `RESEARCH` for a research workspace), then the
+/// live `settings`.
+fn spawn_refusal(
+    cap: AgentPermissions,
+    settings: AgentPermissions,
+    limit: AgentPermissions,
+    requested: AgentPermissions,
+) -> Option<String> {
+    if !cap.spawn {
+        return Some(
+            "Starting sub-agents is outside the permissions your parent gave you. Nothing was \
+             started."
+                .into(),
+        );
+    }
+    let exceeded = if requested.files > cap.files {
+        Some(match cap.files {
+            AgentFileAccess::None => "file access: none",
+            _ => "file access: read only",
+        })
+    } else if requested.shell && !cap.shell {
+        Some("shell commands: off")
+    } else if requested.browser && !cap.browser {
+        Some("browser tools: off")
+    } else {
+        None
+    };
+    if let Some(exceeded) = exceeded {
+        return Some(format!(
+            "The requested permissions exceed yours ({exceeded}, assigned by your parent). \
+             Nothing was started."
+        ));
+    }
+    if !limit.allows(requested) {
+        return Some(
+            "A research workspace is read-only. Use a worktree or shared workspace for a child \
+             that writes. Nothing was started."
+                .into(),
+        );
+    }
+    (!settings.spawn).then(|| {
+        "Starting sub-agents is turned off in Quip's agent permissions. The user can turn it on \
+         with /permissions or in /settings."
+            .into()
+    })
+}
+
+/// Why the spawner cannot create a Git worktree for a child: it needs file
+/// writes and shell commands, which its `cap` or the live `settings` exclude.
+fn worktree_refusal(cap: AgentPermissions, settings: AgentPermissions) -> Option<String> {
+    let writes = |permissions: AgentPermissions| {
+        permissions.shell && permissions.files == AgentFileAccess::ReadWrite
+    };
+    let source = if !writes(cap) {
+        "outside the permissions your parent gave you"
+    } else if !writes(settings) {
+        "turned off in Quip's agent permissions"
+    } else {
+        return None;
+    };
+    Some(format!(
+        "Creating a Git worktree needs file writes and shell commands, which are {source}. \
+         Nothing was started."
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NO_SHELL: AgentPermissions = AgentPermissions {
+        shell: false,
+        ..AgentPermissions::FULL
+    };
+
+    #[test]
+    fn spawn_refusals_name_the_most_deliberate_cause() {
+        let full = AgentPermissions::FULL;
+        let research = full.intersect(AgentPermissions::RESEARCH);
+        let no_spawn = AgentPermissions {
+            spawn: false,
+            ..full
+        };
+        let read_only = AgentPermissions {
+            files: AgentFileAccess::Read,
+            ..research
+        };
+        for (cap, settings, limit, requested, expected) in [
+            (full, full, full, full, None),
+            (
+                no_spawn,
+                no_spawn,
+                no_spawn,
+                AgentPermissions::RESEARCH,
+                Some(
+                    "Starting sub-agents is outside the permissions your parent gave you. \
+                     Nothing was started.",
+                ),
+            ),
+            (
+                read_only,
+                no_spawn,
+                research,
+                full,
+                Some(
+                    "The requested permissions exceed yours (file access: read only, assigned \
+                     by your parent). Nothing was started.",
+                ),
+            ),
+            (
+                NO_SHELL,
+                full,
+                NO_SHELL,
+                full,
+                Some(
+                    "The requested permissions exceed yours (shell commands: off, assigned by \
+                     your parent). Nothing was started.",
+                ),
+            ),
+            (
+                full,
+                no_spawn,
+                research,
+                full,
+                Some(
+                    "A research workspace is read-only. Use a worktree or shared workspace for a \
+                     child that writes. Nothing was started.",
+                ),
+            ),
+            (
+                full,
+                no_spawn,
+                full,
+                full,
+                Some(
+                    "Starting sub-agents is turned off in Quip's agent permissions. The user \
+                     can turn it on with /permissions or in /settings.",
+                ),
+            ),
+        ] {
+            assert_eq!(
+                spawn_refusal(cap, settings, limit, requested).as_deref(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn worktree_refusals_say_which_permissions_exclude_writes() {
+        assert_eq!(
+            worktree_refusal(AgentPermissions::FULL, AgentPermissions::FULL),
+            None
+        );
+        assert_eq!(
+            worktree_refusal(AgentPermissions::FULL, NO_SHELL).as_deref(),
+            Some(
+                "Creating a Git worktree needs file writes and shell commands, which are \
+                 turned off in Quip's agent permissions. Nothing was started."
+            )
+        );
+        assert_eq!(
+            worktree_refusal(NO_SHELL, NO_SHELL).as_deref(),
+            Some(
+                "Creating a Git worktree needs file writes and shell commands, which are \
+                 outside the permissions your parent gave you. Nothing was started."
+            )
+        );
+    }
 }
