@@ -220,15 +220,8 @@ impl Supervisor {
                 "daemon is busy; retry the shell command",
             ));
         }
-        let coordination = self.coordination.clone();
-        let shell_allowed = move || {
-            let permissions = coordination.settings().permissions;
-            permissions.shell && permissions.files == AgentFileAccess::ReadWrite
-        };
-        const DENIED: &str = "shell commands require write and process access in settings";
-        if !shell_allowed() {
-            return Err(protocol(ErrorCode::InvalidRequest, DENIED));
-        }
+        // The user's own commands run whatever the agent permissions allow,
+        // as in Pi: the user is the one acting.
         let session = journal
             .get_session(scope.session_id)
             .await
@@ -301,9 +294,6 @@ impl Supervisor {
             .user_shells
             .tasks
             .spawn(async move {
-                if !shell_allowed() {
-                    return ShellOutcome::empty(UserShellStatus::Failed(DENIED.into()), false);
-                }
                 ShellOutcome::from_native(tools.user_shell(command, &context, worker_cancel).await)
             })
             .id();

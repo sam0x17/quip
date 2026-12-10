@@ -489,18 +489,6 @@ async fn settings_revoke_an_advertised_write_and_resume_restores_access() {
     assert_research_tools(&restricted);
     assert_refused(&mut client, run.id, "write", ("file_write", "settings")).await;
     assert!(!fixture.cwd.join("output.txt").exists());
-    let shell = UserShellRequest {
-        id: CommandId::new(),
-        session_id: session.id,
-        branch_id: session.active_branch,
-        command: ":".into(),
-        exclude_from_context: true,
-    };
-    assert!(matches!(
-        client.request(ClientAction::UserShell(Box::new(UserShellAction::Start(shell)))).await,
-        Err(RuntimeError::Remote(ProtocolError { code: ErrorCode::InvalidRequest, message, .. }))
-            if message.contains("shell")
-    ));
     ask(
         &mut client,
         ClientAction::CancelTurn(Box::new(CommandRequest::new(Command::RequestRunPause {
