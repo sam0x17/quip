@@ -22,6 +22,14 @@ pub(crate) struct SettingsSource;
 /// another writer saved first.
 const PREFERENCE_RETRIES: usize = 3;
 
+/// The end of the queue of preference writes: it closes when the newest
+/// write so far has finished or was dropped. Each write waits for the one
+/// made before it, as Pi's `enqueueWrite` chains its settings writes, so
+/// two Ctrl+S presses save the second level even when the first write
+/// waits for the settings lock.
+static PREFERENCE_QUEUE: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>> =
+    std::sync::Mutex::new(None);
+
 impl Source for SettingsSource {
     fn set_preference(
         &self,
@@ -32,8 +40,19 @@ impl Source for SettingsSource {
         let config = paths.config.clone();
         let path = path.to_owned();
         let value = value.map(str::to_owned);
+        let (finished, next) = tokio::sync::oneshot::channel::<()>();
+        let previous = PREFERENCE_QUEUE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(next);
         Box::pin(async move {
+            if let Some(previous) = previous {
+                // Only the sender's drop matters, never a value.
+                let _ = previous.await;
+            }
             tokio::task::spawn_blocking(move || {
+                // Dropped when this write ends, which lets the next one run.
+                let _finished = finished;
                 let store = SettingsStore::open(&config)?;
                 write_preference(&store, &path, value.as_deref(), || {})
             })
@@ -674,6 +693,44 @@ mod tests {
         );
         assert!(!root.path().join("config").exists());
         assert!(!root.path().join("state").exists());
+    }
+
+    /// Preference writes land in the order they were made, as Pi queues
+    /// its settings writes: a later write that runs first waits for the
+    /// earlier one, so the later value is the one kept.
+    #[tokio::test]
+    async fn preference_writes_land_in_the_order_they_were_made() {
+        use quip_types::PiThinkingLevel;
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        store.initialize(Settings::default()).unwrap();
+
+        let first = SettingsSource.set_preference(&paths, "thinking.default", Some("xhigh"));
+        let second =
+            tokio::spawn(SettingsSource.set_preference(&paths, "thinking.default", Some("low")));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!second.is_finished(), "the later write ran first");
+        assert_eq!(store.load().unwrap().settings.thinking.default, None);
+
+        first.await.unwrap();
+        second.await.unwrap().unwrap();
+        assert_eq!(
+            store.load().unwrap().settings.thinking.default,
+            Some(PiThinkingLevel::Low)
+        );
+
+        // A write dropped before it ran does not hold up the next one.
+        drop(SettingsSource.set_preference(&paths, "thinking.default", Some("high")));
+        SettingsSource
+            .set_preference(&paths, "thinking.default", Some("xhigh"))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.load().unwrap().settings.thinking.default,
+            Some(PiThinkingLevel::Xhigh)
+        );
     }
 
     /// A save from another writer between the read and the write makes the

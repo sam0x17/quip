@@ -52,8 +52,10 @@ pub trait Source: Send + Sync {
     /// a draft. `path` is a dotted TOML key, such as `thinking.default`;
     /// `value` is read as the settings read a TOML literal, else as text,
     /// and `None` removes the key. The write goes to the newest saved
-    /// revision, so it never needs a reload first. It never creates the
-    /// settings file, and a source that cannot save settings refuses.
+    /// revision, so it never needs a reload first. Writes land in the order
+    /// of the calls, as Pi queues its settings writes, even when a later
+    /// future runs first. It never creates the settings file, and a source
+    /// that cannot save settings refuses.
     fn set_preference(
         &self,
         _paths: &RuntimePaths,
