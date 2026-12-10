@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::engine::llama::{
-    fake_router::{FakeRouter, RouterState, alive},
+    fake_router::{FakeRouter, MetricsScript, RouterState, alive},
     model_activity,
 };
 use quip_types::EngineActivity;
@@ -106,6 +106,98 @@ async fn router_activity_outside_quip_leases_keeps_the_model_loaded() {
 
     router.with(|state| (state.status, state.processing, state.deferred) = ("loaded", 0, 0));
     let _controller = control(&activity, &router);
+    router.wait_for("unloaded").await;
+    assert_eq!(router.unload_requests(), 1);
+    assert!(!alive(model));
+}
+
+/// Requests sent straight to the router, as a benchmark holding the
+/// router's key would, every third of an idle period for `periods` periods.
+async fn direct_requests(router: &FakeRouter, periods: u32) {
+    for _ in 0..periods * 3 {
+        router.request().await;
+        sleep(IDLE / 3).await;
+    }
+}
+
+#[tokio::test]
+async fn direct_requests_that_advance_the_token_counters_keep_the_model_loaded() {
+    let router = FakeRouter::start().await;
+    let activity = Activity::new();
+    let _controller = control(&activity, &router);
+    drop(infer(&activity, &router).await);
+    let model = router.model_pid().unwrap();
+    // Each request finishes at once, so the router never reports one in
+    // progress at a check. Only the counters show the work.
+    direct_requests(&router, 4).await;
+    assert_eq!(router.unload_requests(), 0);
+    assert!(alive(model));
+
+    // Once the direct client stops, the counters stay put and the idle
+    // period runs out.
+    let stopped = Instant::now();
+    router.wait_for("unloaded").await;
+    assert!(stopped.elapsed() >= IDLE / 2, "{:?}", stopped.elapsed());
+    assert_eq!(router.unload_requests(), 1);
+    assert!(!alive(model));
+}
+
+#[tokio::test]
+async fn a_load_quip_did_not_request_restarts_the_idle_period() {
+    let idle = Duration::from_millis(500);
+    let router = FakeRouter::start().await;
+    let activity = Activity::new();
+    let _controller = Controller(tokio::spawn(run(
+        activity.clone(),
+        Arc::default(),
+        router.router(true),
+        idle,
+    )));
+    // A direct client loads the model without any Quip lease, so Quip's own
+    // activity says the router has been idle since the controller started
+    // and read the router.
+    sleep(idle / 5).await;
+    let loaded = Instant::now();
+    router.load().await;
+    let model = router.model_pid().unwrap();
+    router.wait_for("unloaded").await;
+    // The first check saw the new worker and restarted the idle period; the
+    // second found nothing new.
+    assert!(loaded.elapsed() >= idle * 3 / 2, "{:?}", loaded.elapsed());
+    assert_eq!(router.unload_requests(), 1);
+    assert!(!alive(model));
+}
+
+#[tokio::test]
+async fn unchanged_token_counters_let_the_idle_period_run_out() {
+    let router = FakeRouter::start().await;
+    let activity = Activity::new();
+    let _controller = control(&activity, &router);
+    let lease = infer(&activity, &router).await;
+    let model = router.model_pid().unwrap();
+    // Quip's own request advanced the counters while its lease was held.
+    assert!(router.with(|state| state.prompt_tokens) > 0);
+    drop(lease);
+    router.wait_for("unloaded").await;
+    assert_eq!(router.unload_requests(), 1);
+    assert!(!alive(model));
+}
+
+#[tokio::test]
+async fn an_unreadable_metrics_page_keeps_the_model_loaded_as_before() {
+    let router = FakeRouter::start().await;
+    let activity = Activity::new();
+    drop(infer(&activity, &router).await);
+    let model = router.model_pid().unwrap();
+    router.with(|state| state.metrics = MetricsScript::Unreadable);
+    let _controller = control(&activity, &router);
+    // The busy check cannot read the router, so nothing is unloaded.
+    sleep(IDLE * 3).await;
+    assert_eq!(router.unload_requests(), 0);
+    assert!(alive(model));
+
+    // A server without token counters is idle once its gauges say so.
+    router.with(|state| state.metrics = MetricsScript::RequestsOnly);
     router.wait_for("unloaded").await;
     assert_eq!(router.unload_requests(), 1);
     assert!(!alive(model));

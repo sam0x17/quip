@@ -7,11 +7,18 @@
 //! configured period and the router reports no processing or deferred work,
 //! it asks the router to unload the model. The router stops the child process,
 //! and the next request loads the model again.
+//!
+//! Clients can also send requests to the router directly, for example a
+//! benchmark with the router's key. Their work holds no Quip lease, so the
+//! controller compares what the router reports at each check with what it
+//! reported when the idle period began: a change in the worker's prompt or
+//! generated token totals, or a load Quip did not request, restarts the idle
+//! period instead of unloading a model in use.
 
 #[cfg(test)]
 mod tests;
 
-use super::{LlamaError, ModelState, Router};
+use super::{LlamaError, ModelState, Router, TokenCounters};
 use std::{sync::Arc, time::Duration};
 use tokio::{
     sync::{OwnedRwLockReadGuard, RwLock, watch},
@@ -25,7 +32,9 @@ const UNLOAD_POLL: Duration = Duration::from_millis(100);
 #[derive(Clone, Copy)]
 struct ActivityState {
     leases: usize,
-    last_release: Instant,
+    /// When the last lease ended or the router last showed work outside
+    /// Quip's leases.
+    last_activity: Instant,
     unloading: bool,
 }
 
@@ -38,7 +47,7 @@ impl Activity {
     pub fn new() -> Arc<Self> {
         let state = ActivityState {
             leases: 0,
-            last_release: Instant::now(),
+            last_activity: Instant::now(),
             unloading: false,
         };
         Arc::new(Self(watch::channel(state).0))
@@ -62,6 +71,12 @@ impl Activity {
         self.0.borrow().leases
     }
 
+    /// Router work outside Quip's leases restarts the idle period.
+    fn touch(&self) {
+        self.0
+            .send_modify(|state| state.last_activity = Instant::now());
+    }
+
     fn begin_unload(
         self: &Arc<Self>,
         idle: Duration,
@@ -72,7 +87,7 @@ impl Activity {
             .send_if_modified(|state| {
                 let ready = state.leases == 0
                     && !state.unloading
-                    && now.saturating_duration_since(state.last_release) >= idle;
+                    && now.saturating_duration_since(state.last_activity) >= idle;
                 state.unloading |= ready;
                 ready
             })
@@ -89,7 +104,7 @@ impl Drop for ActivityLease {
     fn drop(&mut self) {
         self.0.0.send_modify(|state| {
             state.leases -= 1;
-            state.last_release = Instant::now();
+            state.last_activity = Instant::now();
         });
     }
 }
@@ -117,7 +132,50 @@ pub(super) enum Release {
     Busy,
 }
 
+/// What the router reported at one check, for telling its own activity apart
+/// from Quip's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Observation {
+    /// A worker was loaded, loading or sleeping.
+    running: bool,
+    /// The loaded worker's token totals, when `/metrics` reported them.
+    tokens: Option<TokenCounters>,
+}
+
+impl Observation {
+    /// Whether the router did work between two checks with no Quip lease in
+    /// between: a worker appeared, which only a load Quip did not request can
+    /// start, or the worker's token totals changed. Unknown readings, such as
+    /// an unreadable `/metrics`, show nothing.
+    pub fn shows_activity_since(&self, before: &Self) -> bool {
+        (!before.running && self.running)
+            || matches!((before.tokens, self.tokens), (Some(before), Some(after)) if before != after)
+    }
+}
+
 impl Router {
+    /// The model's state and the loaded worker's token totals, or `None`
+    /// when the router cannot be read.
+    pub async fn observe(&self) -> Option<Observation> {
+        let state = self.state().await.ok()?;
+        let tokens = if state == ModelState::Loaded && self.verify().is_ok() {
+            self.control
+                .metrics(&self.model_id)
+                .await
+                .ok()
+                .and_then(|metrics| metrics.tokens)
+        } else {
+            None
+        };
+        Some(Observation {
+            running: matches!(
+                state,
+                ModelState::Loaded | ModelState::Loading | ModelState::Sleeping
+            ),
+            tokens,
+        })
+    }
+
     /// Unload the model when the router confirms it has no work, then wait
     /// until the router reports that the child process has exited.
     pub async fn release(&self) -> Result<Release, LlamaError> {
@@ -156,8 +214,8 @@ impl Router {
 }
 
 /// Run until aborted. Each check happens one idle period after the later of
-/// the last released lease and the end of the previous check. A release holds
-/// a shared transition guard, so it never overlaps a prepared engine stop.
+/// the last activity and the end of the previous check. A release holds a
+/// shared transition guard, so it never overlaps a prepared engine stop.
 pub(super) async fn run(
     activity: Arc<Activity>,
     transition: Arc<RwLock<()>>,
@@ -166,6 +224,10 @@ pub(super) async fn run(
 ) {
     let mut changes = activity.0.subscribe();
     let mut last_check = Instant::now();
+    // The router's state when the current idle period began, and when that
+    // was. Quip's own loads and requests happen under leases, which end
+    // before this is read, so a later change is work outside Quip.
+    let mut baseline: Option<(Instant, Option<Observation>)> = None;
     loop {
         let state = *changes.borrow_and_update();
         if state.leases > 0 || state.unloading {
@@ -174,7 +236,15 @@ pub(super) async fn run(
             }
             continue;
         }
-        let due = state.last_release.max(last_check) + idle;
+        if baseline
+            .as_ref()
+            .is_none_or(|(since, _)| *since != state.last_activity)
+        {
+            baseline = Some((state.last_activity, router.observe().await));
+            // A lease may have started while the router was read.
+            continue;
+        }
+        let due = state.last_activity.max(last_check) + idle;
         tokio::select! {
             () = sleep_until(due) => {}
             changed = changes.changed() => {
@@ -185,6 +255,13 @@ pub(super) async fn run(
             }
         }
         last_check = Instant::now();
+        if let (Some((_, Some(before))), Some(now)) = (&baseline, router.observe().await)
+            && now.shows_activity_since(before)
+        {
+            // The baseline follows the new idle period.
+            activity.touch();
+            continue;
+        }
         let Ok(held) = transition.clone().try_read_owned() else {
             continue;
         };
@@ -192,6 +269,7 @@ pub(super) async fn run(
             // A failed check leaves the model as it is. The next period retries.
             let _ = router.release().await;
             last_check = Instant::now();
+            baseline = None;
         }
     }
 }

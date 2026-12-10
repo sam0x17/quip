@@ -119,11 +119,13 @@ fn busy_or_ambiguous_router_status_never_authorizes_shutdown() {
     let active = b"llamacpp:requests_processing 1\nllamacpp:requests_deferred 0\n";
     let queued = b"llamacpp:requests_processing 0\nllamacpp:requests_deferred 1\n";
     let idle = b"llamacpp:requests_processing 0\nllamacpp:requests_deferred 0\n";
-    assert_eq!(metrics_requests(active).unwrap(), (1, 0));
-    assert_eq!(metrics_requests(queued).unwrap(), (0, 1));
-    assert_eq!(metrics_requests(idle).unwrap(), (0, 0));
-    assert!(metrics_requests(b"llamacpp:requests_processing 0\n").is_err());
-    assert!(metrics_requests(&[&idle[..], &idle[..]].concat()).is_err());
+    let requests =
+        |bytes: &[u8]| parse_metrics(bytes).map(|metrics| (metrics.processing, metrics.deferred));
+    assert_eq!(requests(active).unwrap(), (1, 0));
+    assert_eq!(requests(queued).unwrap(), (0, 1));
+    assert_eq!(requests(idle).unwrap(), (0, 0));
+    assert!(requests(b"llamacpp:requests_processing 0\n").is_err());
+    assert!(requests(&[&idle[..], &idle[..]].concat()).is_err());
     assert!(model_state(br#"{"data":[]}"#, "local-qwen4").is_err());
     assert!(
         model_state(
@@ -132,6 +134,46 @@ fn busy_or_ambiguous_router_status_never_authorizes_shutdown() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn metrics_read_the_token_counters_in_the_pinned_server_format() {
+    // The pinned server prints every metric as a double after its HELP and
+    // TYPE lines, so totals from a million up use exponent notation.
+    let metrics = b"# HELP llamacpp:prompt_tokens_total Number of prompt tokens processed.\n\
+        # TYPE llamacpp:prompt_tokens_total counter\n\
+        llamacpp:prompt_tokens_total 1.23457e+06\n\
+        # HELP llamacpp:tokens_predicted_total Number of generation tokens processed.\n\
+        # TYPE llamacpp:tokens_predicted_total counter\n\
+        llamacpp:tokens_predicted_total 4096\n\
+        llamacpp:requests_processing 0\n\
+        llamacpp:requests_deferred 0\n";
+    assert_eq!(
+        parse_metrics(metrics).unwrap(),
+        Metrics {
+            processing: 0,
+            deferred: 0,
+            tokens: Some(TokenCounters {
+                prompt: 1_234_570.0,
+                predicted: 4_096.0,
+            }),
+        }
+    );
+    // Missing, repeated or malformed counters leave the request counts
+    // usable and the token counters unknown.
+    let requests = "llamacpp:requests_processing 1\nllamacpp:requests_deferred 2\n";
+    for counters in [
+        "",
+        "llamacpp:prompt_tokens_total 12\n",
+        "llamacpp:prompt_tokens_total 12\nllamacpp:tokens_predicted_total nan\n",
+        "llamacpp:prompt_tokens_total -1\nllamacpp:tokens_predicted_total 3\n",
+        "llamacpp:prompt_tokens_total 1\nllamacpp:prompt_tokens_total 2\n\
+         llamacpp:tokens_predicted_total 3\n",
+    ] {
+        let metrics = parse_metrics(format!("{counters}{requests}").as_bytes()).unwrap();
+        assert_eq!((metrics.processing, metrics.deferred), (1, 2), "{counters}");
+        assert_eq!(metrics.tokens, None, "{counters}");
+    }
 }
 
 #[test]

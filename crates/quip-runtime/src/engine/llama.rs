@@ -740,12 +740,17 @@ impl Control {
     }
 
     async fn requests(&self, model_id: &str) -> Result<(u64, u64), LlamaError> {
+        let metrics = self.metrics(model_id).await?;
+        Ok((metrics.processing, metrics.deferred))
+    }
+
+    async fn metrics(&self, model_id: &str) -> Result<Metrics, LlamaError> {
         // Metrics do not wake a sleeping worker. The autoload override
         // also prevents a teardown check from starting a missing worker.
         let bytes = self
             .get(&format!("/metrics?model={model_id}&autoload=false"))
             .await?;
-        metrics_requests(&bytes)
+        parse_metrics(&bytes)
     }
 }
 
@@ -824,10 +829,28 @@ fn model_state(bytes: &[u8], model_id: &str) -> Result<ModelState, LlamaError> {
     }
 }
 
-fn metrics_requests(bytes: &[u8]) -> Result<(u64, u64), LlamaError> {
+/// The worker metrics Quip reads from the router.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Metrics {
+    processing: u64,
+    deferred: u64,
+    /// `None` when the worker does not report both token counters.
+    tokens: Option<TokenCounters>,
+}
+
+/// The worker's running totals of processed prompt tokens and generated
+/// tokens. Requests sent to the router directly advance them too.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TokenCounters {
+    prompt: f64,
+    predicted: f64,
+}
+
+fn parse_metrics(bytes: &[u8]) -> Result<Metrics, LlamaError> {
     let metrics = std::str::from_utf8(bytes).map_err(|_| LlamaError::InvalidStatus)?;
     let mut processing = None;
     let mut queued = None;
+    let (mut prompt, mut predicted) = (Counter::Missing, Counter::Missing);
     for line in metrics.lines() {
         let Some((name, value)) = line.split_once(' ') else {
             continue;
@@ -835,6 +858,14 @@ fn metrics_requests(bytes: &[u8]) -> Result<(u64, u64), LlamaError> {
         let target = match name {
             "llamacpp:requests_processing" => &mut processing,
             "llamacpp:requests_deferred" => &mut queued,
+            "llamacpp:prompt_tokens_total" => {
+                prompt.read(value);
+                continue;
+            }
+            "llamacpp:tokens_predicted_total" => {
+                predicted.read(value);
+                continue;
+            }
             _ => continue,
         };
         let value: u64 = value
@@ -846,8 +877,36 @@ fn metrics_requests(bytes: &[u8]) -> Result<(u64, u64), LlamaError> {
         }
     }
     match (processing, queued) {
-        (Some(processing), Some(queued)) => Ok((processing, queued)),
+        (Some(processing), Some(deferred)) => Ok(Metrics {
+            processing,
+            deferred,
+            tokens: match (prompt, predicted) {
+                (Counter::Value(prompt), Counter::Value(predicted)) => {
+                    Some(TokenCounters { prompt, predicted })
+                }
+                _ => None,
+            },
+        }),
         _ => Err(LlamaError::InvalidStatus),
+    }
+}
+
+/// A token counter line. The pinned server prints counters as `double`
+/// values, so totals from a million up arrive in exponent notation.
+#[derive(Clone, Copy)]
+enum Counter {
+    Missing,
+    Value(f64),
+    /// Repeated or not a finite, non-negative number.
+    Invalid,
+}
+
+impl Counter {
+    fn read(&mut self, value: &str) {
+        *self = match (*self, value.trim().parse::<f64>()) {
+            (Self::Missing, Ok(value)) if value.is_finite() && value >= 0.0 => Self::Value(value),
+            _ => Self::Invalid,
+        };
     }
 }
 

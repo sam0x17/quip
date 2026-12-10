@@ -43,6 +43,19 @@ pub(super) enum LoadScript {
     Refuse(&'static str),
 }
 
+/// What `GET /metrics` returns for the model.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum MetricsScript {
+    /// Request gauges and the worker's token counters, in the pinned server's
+    /// format.
+    #[default]
+    Counters,
+    /// Request gauges only, as an older server reports them.
+    RequestsOnly,
+    /// A response Quip cannot read.
+    Unreadable,
+}
+
 /// Loading progress the fake worker reports while a load runs, after the
 /// router's first 0% report.
 #[derive(Clone, Copy, Debug)]
@@ -66,6 +79,11 @@ pub(super) struct RouterState {
     pub failed_exit: Option<i32>,
     pub processing: u64,
     pub deferred: u64,
+    pub metrics: MetricsScript,
+    /// The worker's token counters. A new worker starts at zero, and each
+    /// request it answers adds to both.
+    pub prompt_tokens: u64,
+    pub predicted_tokens: u64,
     pub unload_requests: usize,
     pub unload_delay: Duration,
     pub load_requests: usize,
@@ -90,6 +108,9 @@ impl Default for RouterState {
             failed_exit: None,
             processing: 0,
             deferred: 0,
+            metrics: MetricsScript::Counters,
+            prompt_tokens: 0,
+            predicted_tokens: 0,
             unload_requests: 0,
             unload_delay: Duration::ZERO,
             load_requests: 0,
@@ -337,13 +358,30 @@ impl FakeRouter {
                         .to_string(),
                 )
             }
-            ("GET", "/metrics?model=local-qwen4&autoload=false") => (
-                "200 OK",
-                format!(
+            ("GET", "/metrics?model=local-qwen4&autoload=false") => {
+                let requests = format!(
                     "llamacpp:requests_processing {}\nllamacpp:requests_deferred {}\n",
                     state.processing, state.deferred
-                ),
-            ),
+                );
+                match state.metrics {
+                    MetricsScript::Counters => (
+                        "200 OK",
+                        format!(
+                            "# HELP llamacpp:prompt_tokens_total Number of prompt tokens processed.\n\
+                             # TYPE llamacpp:prompt_tokens_total counter\n\
+                             llamacpp:prompt_tokens_total {}\n\
+                             # HELP llamacpp:tokens_predicted_total Number of generation tokens processed.\n\
+                             # TYPE llamacpp:tokens_predicted_total counter\n\
+                             llamacpp:tokens_predicted_total {}\n{requests}",
+                            state.prompt_tokens, state.predicted_tokens
+                        ),
+                    ),
+                    MetricsScript::RequestsOnly => ("200 OK", requests),
+                    MetricsScript::Unreadable => {
+                        ("500 Internal Server Error", r#"{"error":"busy"}"#.into())
+                    }
+                }
+            }
             ("POST", "/models/load") => {
                 assert_eq!(
                     serde_json::from_slice::<Value>(body).unwrap(),
@@ -404,7 +442,11 @@ impl FakeRouter {
                     .to_string(),
                 ),
                 "loading" => ("503 Service Unavailable", "{}".into()),
-                _ => ("200 OK", "{}".into()),
+                _ => {
+                    state.prompt_tokens += 12;
+                    state.predicted_tokens += 3;
+                    ("200 OK", "{}".into())
+                }
             },
             _ => ("404 Not Found", "{}".into()),
         }
@@ -447,6 +489,7 @@ impl FakeRouter {
                         state.workers.push(pid);
                         state.model = Some(model);
                         state.status = "loaded";
+                        (state.prompt_tokens, state.predicted_tokens) = (0, 0);
                     });
                     let mut data = json!({
                         "status": "loaded",
