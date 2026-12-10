@@ -37,10 +37,12 @@ fn control_with(
     )))
 }
 
-/// One gated inference request, the way the executor admits and dispatches it.
+/// One gated inference request, the way the executor admits and dispatches
+/// it: the dispatch check loads an unloaded model before the request.
 async fn infer(activity: &Arc<Activity>, router: &FakeRouter) -> ActivityLease {
     let lease = activity.lease();
     activity.settled().await;
+    router.load().await;
     router.request().await;
     lease
 }
@@ -171,6 +173,7 @@ async fn a_request_admitted_during_an_unload_waits_for_the_child_to_exit() {
     activity.settled().await;
     assert_eq!(router.status(), "unloaded");
     assert!(!alive(first));
+    router.load().await;
     router.request().await;
     assert!(alive(router.model_pid().unwrap()));
     drop(lease);

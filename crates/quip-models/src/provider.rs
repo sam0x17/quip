@@ -221,6 +221,23 @@ impl OpenAiProvider {
         &self.profile
     }
 
+    fn http_error(&self, status: u16, bytes: &[u8], redactor: &Redactor) -> ModelError {
+        let error = backend_error(Some(status), bytes, redactor);
+        if self.profile.protocol == ProviderProtocol::LlamaCpp
+            && status == 400
+            && error.message == LLAMA_MODEL_NOT_LOADED
+        {
+            return ModelError {
+                kind: ErrorKind::Backend,
+                message: "llama.cpp no longer has the model loaded; resume the run so Quip loads \
+                          and checks it again"
+                    .into(),
+                status: Some(status),
+            };
+        }
+        error
+    }
+
     pub fn supports_token_counting(&self) -> bool {
         self.config.tokenizer_endpoint.is_some()
     }
@@ -274,11 +291,7 @@ impl OpenAiProvider {
         if !response.status().is_success() {
             let status = response.status().as_u16();
             let bytes = read_diagnostic(&mut response, self.config.read_timeout).await;
-            return Err(backend_error(
-                Some(status),
-                &bytes,
-                &Redactor::new(&self.config),
-            ));
+            return Err(self.http_error(status, &bytes, &Redactor::new(&self.config)));
         }
         let mut bytes = Vec::new();
         if response
@@ -346,7 +359,7 @@ impl OpenAiProvider {
         if !response.status().is_success() {
             let status = response.status().as_u16();
             let bytes = read_diagnostic(&mut response, self.config.read_timeout).await;
-            return Err(backend_error(Some(status), &bytes, &redactor));
+            return Err(self.http_error(status, &bytes, &redactor));
         }
         let sse = response
             .headers()
@@ -721,6 +734,11 @@ fn add_raw_query_secrets(secrets: &mut Vec<String>, url: &Url) {
         );
     }
 }
+
+/// The managed llama.cpp router runs without autoload, so it loads the model
+/// only when Quip asks before dispatch and checks the load. It refuses a
+/// request for a model whose worker has stopped since with this message.
+const LLAMA_MODEL_NOT_LOADED: &str = "model is not loaded";
 
 fn backend_error(status: Option<u16>, bytes: &[u8], redactor: &Redactor) -> ModelError {
     let value = serde_json::from_slice::<serde_json::Value>(bytes).ok();

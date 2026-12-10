@@ -678,6 +678,74 @@ fn llama_replay() -> CompletionRequest {
     }
 }
 
+/// The b13085 router's answer, with autoload off, to a request for a model
+/// that is not loaded.
+const LLAMA_NOT_LOADED: &[u8] =
+    br#"{"error":{"code":400,"message":"model is not loaded","type":"invalid_request_error"}}"#;
+
+#[tokio::test]
+async fn llama_requests_for_an_unloaded_model_name_the_unload() {
+    let named = "llama.cpp no longer has the model loaded; resume the run so Quip loads and \
+                 checks it again";
+    let (config, server) = fake_server_route(
+        400,
+        "application/json",
+        vec![LLAMA_NOT_LOADED.to_vec()],
+        Some(LLAMA_COUNT_PATH),
+    )
+    .await;
+    let error = llama_provider(config)
+        .count_tokens(&llama_replay())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (error.kind, error.message.as_str(), error.status),
+        (ErrorKind::Backend, named, Some(400))
+    );
+    server.await.unwrap();
+
+    let (config, server) =
+        fake_server(400, "application/json", vec![LLAMA_NOT_LOADED.to_vec()]).await;
+    let error = llama_provider(config)
+        .stream(llama_replay())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        (error.kind, error.message.as_str(), error.status),
+        (ErrorKind::Backend, named, Some(400))
+    );
+    assert_eq!(error.to_string(), format!("Backend: {named}"));
+    server.await.unwrap();
+
+    // Other endpoints keep the backend's own message, and so does any other
+    // llama.cpp refusal.
+    let (config, server) =
+        fake_server(400, "application/json", vec![LLAMA_NOT_LOADED.to_vec()]).await;
+    let error = provider(config).stream(request()).await.err().unwrap();
+    assert_eq!(
+        (error.kind, error.message.as_str()),
+        (ErrorKind::InvalidRequest, "model is not loaded")
+    );
+    server.await.unwrap();
+    let (config, server) = fake_server(
+        400,
+        "application/json",
+        vec![br#"{"error":{"code":400,"message":"model is loading"}}"#.to_vec()],
+    )
+    .await;
+    let error = llama_provider(config)
+        .stream(llama_replay())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        (error.kind, error.message.as_str()),
+        (ErrorKind::InvalidRequest, "model is loading")
+    );
+    server.await.unwrap();
+}
+
 #[tokio::test]
 async fn llama_native_count_replays_the_generation_wire_for_all_reasoning_levels() {
     for level in [

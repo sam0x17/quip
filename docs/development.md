@@ -220,8 +220,11 @@ memory, the load fails and the run is blocked with the worker's exit code and
 the GPU's free memory. If a load puts part of the model on the CPU, or Quip
 cannot confirm where it went, Quip unloads it and blocks the run with the
 reason. Free GPU memory or lower `context_tokens`, then retry the turn with
-`/run-resume`. Each engine start removes the previous generation directories
-under `managed-llama/` once the new router is healthy.
+`/run-resume`. llama.cpp never loads the model on its own: if its process stops
+during a turn, the next request is refused and the run is blocked until you
+resume it, when Quip loads and checks the model again. Each engine start
+removes the previous generation directories under `managed-llama/` once the
+new router is healthy.
 
 `quip engine status` reports the inference backend, automatic loading status,
 and available activity. For managed llama.cpp, `loaded_models` counts a model

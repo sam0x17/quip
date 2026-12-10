@@ -3,7 +3,8 @@
 //! observe that an unload ends a process rather than only changing a status
 //! string. Model states, `/models/load` failures, the `/models/sse` stream
 //! and the worker's `/proc` entries follow the b13085 router as recorded on
-//! the RTX 4090 qualification host.
+//! the RTX 4090 qualification host. Like the managed router, it runs without
+//! autoload: only `/models/load` starts a worker.
 
 use super::{Control, Router};
 use serde_json::{Value, json};
@@ -224,6 +225,14 @@ impl FakeRouter {
         self.disconnect.send_modify(|generation| *generation += 1);
     }
 
+    /// Load the model as the dispatch check would, unless it is loaded.
+    pub async fn load(&self) {
+        if self.status() == "unloaded" {
+            self.control().load(MODEL).await.unwrap();
+        }
+        self.wait_for("loaded").await;
+    }
+
     /// Send an inference request directly, as the provider would after dispatch.
     pub async fn request(&self) {
         let response = reqwest::Client::new()
@@ -382,15 +391,21 @@ impl FakeRouter {
                 });
                 ("200 OK", r#"{"success":true}"#.into())
             }
-            ("POST", "/v1/chat/completions") => {
-                // The router loads an unloaded model for the request.
-                if state.status == "unloaded" {
-                    state.model = Some(spawn_model());
-                    state.status = "loaded";
-                    state.failed_exit = None;
-                }
-                ("200 OK", "{}".into())
-            }
+            // Without autoload the router refuses a request for a model that
+            // is not running, and a loading worker is not ready yet.
+            ("POST", "/v1/chat/completions") => match state.status {
+                "unloaded" => (
+                    "400 Bad Request",
+                    json!({"error": {
+                        "code": 400,
+                        "message": "model is not loaded",
+                        "type": "invalid_request_error",
+                    }})
+                    .to_string(),
+                ),
+                "loading" => ("503 Service Unavailable", "{}".into()),
+                _ => ("200 OK", "{}".into()),
+            },
             _ => ("404 Not Found", "{}".into()),
         }
     }

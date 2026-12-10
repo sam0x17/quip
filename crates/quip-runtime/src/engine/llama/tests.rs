@@ -77,6 +77,8 @@ fn staged_preset_is_private_and_does_not_map_download_paths_into_ini() {
     }
     assert!(!root.join("llama.log").exists());
     assert!(!format!("{command:?}").contains(&key));
+    // Only Quip's explicit load starts a worker.
+    assert!(format!("{command:?}").contains("\"--no-models-autoload\""));
     let state = root.parent().unwrap();
     assert!(matches!(
         engine_lease(state),
@@ -246,17 +248,15 @@ mod linux {
                     ("200 OK", r#"{"success":true}"#.into())
                 }
             } else if method == "POST" && path == "/v1/chat/completions" {
-                // The router loads an unloaded model in a new child process.
+                // Without autoload the router refuses an unloaded model.
                 if state == "unloaded" {
-                    let child = std::process::Command::new("/bin/sleep")
-                        .arg("600")
-                        .spawn()
-                        .unwrap();
-                    fs::write("model-pid", child.id().to_string()).unwrap();
-                    fs::write("model-state", "loaded").unwrap();
-                    model = Some(child);
+                    (
+                        "400 Bad Request",
+                        r#"{"error":{"code":400,"message":"model is not loaded"}}"#.into(),
+                    )
+                } else {
+                    ("200 OK", "{}".into())
                 }
-                ("200 OK", "{}".into())
             } else if method == "POST" && path == "/models/unload" {
                 let body: serde_json::Value = serde_json::from_slice(&payload).unwrap();
                 if body != serde_json::json!({"model": "local-qwen4"}) {
@@ -543,7 +543,8 @@ mod linux {
 
     #[tokio::test]
     #[ignore = "requires an extracted pinned native llama-server and its system libraries"]
-    async fn pinned_router_boots_unloaded_and_reports_a_failed_load_with_its_exit_code() {
+    async fn pinned_router_refuses_unloaded_requests_and_reports_a_failed_load_with_its_exit_code()
+    {
         let artifact = PathBuf::from(std::env::var_os("QUIP_TEST_LLAMA_APP").unwrap());
         let root = private_temp();
         let config = fixture(root.path());
@@ -571,6 +572,40 @@ mod linux {
             engine.control.model_state("local-qwen4").await.unwrap(),
             ModelState::Unloaded
         ));
+        // Without autoload a request does not start a worker.
+        let refused = async || {
+            let response = engine
+                .control
+                .client
+                .post(format!("http://{address}/v1/chat/completions"))
+                .bearer_auth(&engine.control.api_key)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(r#"{"model":"local-qwen4","messages":[{"role":"user","content":"hi"}]}"#)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let body: serde_json::Value =
+                serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+            assert_eq!(body["error"]["message"], "model is not loaded");
+        };
+        refused().await;
+        assert!(matches!(
+            engine.control.model_state("local-qwen4").await.unwrap(),
+            ModelState::Unloaded
+        ));
+        // The event stream carries the worker's loading progress.
+        let reports = placement::MemoryReports::new();
+        let pid = engine.pid();
+        let _stream = placement::watch_memory_reports(
+            Router {
+                control: engine.control.clone(),
+                model_id: "local-qwen4".into(),
+                owned: Arc::new(move || owns_listener(pid, address).unwrap_or(false)),
+            },
+            reports.clone(),
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
         let gate = engine.gate();
         let lease = gate.acquire().unwrap();
         // The fixture weights are only a GGUF header, so the explicit load
@@ -586,6 +621,9 @@ mod linux {
             engine.control.model_state("local-qwen4").await.unwrap(),
             ModelState::Failed { .. }
         ));
+        // The worker reported its first 0% sample before it failed.
+        assert!(reports.advances() >= 1);
+        refused().await;
         drop(lease);
         engine.stop(false).await.unwrap();
         assert!(engine_lease(generation.parent().unwrap()).is_ok());

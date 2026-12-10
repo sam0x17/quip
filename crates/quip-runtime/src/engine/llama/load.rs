@@ -4,6 +4,8 @@
 //! reach a worker whose placement nobody had checked. Dispatch now asks the
 //! router to load an unloaded model, waits until it is loaded or has failed,
 //! and checks placement before any token count or generation request is sent.
+//! The router runs without autoload, so it refuses a request for a model
+//! whose worker stopped after this check instead of starting a new one.
 
 #[cfg(test)]
 mod tests;

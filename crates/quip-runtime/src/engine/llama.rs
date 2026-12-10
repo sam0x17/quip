@@ -175,8 +175,9 @@ impl InferenceGate for LlamaGate {
             tokio::task::spawn_blocking(move || check_gpu(pid))
                 .await
                 .map_err(|_| "could not verify NVIDIA GPU admission".to_owned())??;
-            // Token counts and generation both follow this check, so no
-            // request reaches a worker whose placement is unchecked.
+            // Token counts and generation both follow this check, and the
+            // router never loads the model on its own, so no request reaches
+            // a worker whose placement is unchecked.
             self.loader
                 .ensure_loaded()
                 .await
@@ -560,12 +561,16 @@ impl LlamaConfig {
         let mut command = Command::new(executable);
         // The router strips API-key options from child presets. The private key
         // file environment variable survives spawning and authenticates both.
+        // Without autoload only the dispatch check's explicit load starts a
+        // worker, so a request after a worker exits is refused instead of
+        // loading a model whose placement nobody checked.
         command
             .args([
                 "--host",
                 "127.0.0.1",
                 "--models-preset",
                 "models.ini",
+                "--no-models-autoload",
                 "--models-max",
                 "1",
                 "--parallel",

@@ -404,7 +404,7 @@ impl MemoryReports {
         state.loaded.then_some(state.report).flatten()
     }
 
-    fn advances(&self) -> u64 {
+    pub fn advances(&self) -> u64 {
         self.0.borrow().advances
     }
 

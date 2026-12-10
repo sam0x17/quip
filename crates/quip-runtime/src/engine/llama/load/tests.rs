@@ -126,12 +126,38 @@ async fn an_unloaded_model_is_loaded_before_dispatch_and_only_once() {
 }
 
 #[tokio::test]
-async fn a_model_the_router_already_loaded_gets_no_load_request() {
+async fn a_model_another_client_loaded_gets_no_second_load_request() {
     let harness = Harness::cpu().await;
-    // A request that reached the router directly loaded the model.
-    harness.fake.request().await;
+    harness.fake.load().await;
     harness.dispatch().await.unwrap();
-    assert_eq!(harness.fake.load_requests(), 0);
+    assert_eq!(harness.fake.load_requests(), 1);
+}
+
+#[tokio::test]
+async fn a_worker_that_exits_after_dispatch_is_not_reloaded_by_a_request() {
+    let harness = Harness::cpu().await;
+    harness.dispatch().await.unwrap();
+    let worker = harness.fake.model_pid().unwrap();
+    // The worker exits between the dispatch check and the turn's requests.
+    harness.fake.control().unload(MODEL).await.unwrap();
+    harness.fake.wait_for("unloaded").await;
+    assert!(!alive(worker));
+    let response = reqwest::Client::new()
+        .post(format!(
+            "http://{}/v1/chat/completions",
+            harness.fake.address
+        ))
+        .bearer_auth(crate::engine::llama::fake_router::KEY)
+        .body(serde_json::json!({"model": MODEL}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(harness.fake.model_pid(), None);
+    // The next dispatch loads and checks it again.
+    harness.dispatch().await.unwrap();
+    assert_eq!(harness.fake.load_requests(), 2);
+    assert!(alive(harness.fake.model_pid().unwrap()));
 }
 
 #[tokio::test]
