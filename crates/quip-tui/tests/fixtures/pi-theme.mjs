@@ -110,10 +110,12 @@ const resolve = (path) => {
 };
 const builtins = Object.fromEntries(
   ["dark", "light"].map((name) => {
-    const resolved = resolve(join(themeDir, `${name}.json`));
+    const path = join(themeDir, `${name}.json`);
+    const resolved = resolve(path);
     return [
       name,
       {
+        source: readFileSync(path, "utf8"),
         ...resolved,
         hex: themes.getResolvedThemeColors(name),
         export: themes.getThemeExportColors(name),
@@ -219,6 +221,19 @@ const documents = [
   ["color-foreground-first", json(withColors({ userMessageBg: "#bad", accent: "#xyz", selectedBg: "#qqq" }))],
   ["color-background", json(withColors({ userMessageBg: "#bad", selectedBg: "#qqq" }))],
   ["color-fallback-order", json(withColors({ thinkingMax: "#xyz", searchMatchBg: "#qqq" }))],
+  // HTML export colors: hex and oklch() pass through verbatim, okhsl() and palette indexes become
+  // hex, "" is unset, and any failure drops all three.
+  ["export-literals", json({ ...base, export: { pageBg: "#abc", cardBg: "oklch(0.5 0.1 120)", infoBg: "#xyz" } })],
+  ["export-indexes", json({ ...base, export: { pageBg: 0, cardBg: 15, infoBg: 255 } })],
+  ["export-okhsl", json({ ...base, export: { pageBg: "okhsl(20 99% 63%)", cardBg: "OKHSL(83 88% 67%)", infoBg: "OKLCH(50% 0.1 120deg)" } })],
+  ["export-vars", json({ ...base, vars: { page: "bg", bg: "#101010", card: 52, info: "okhsl(229 6% 67%)" }, export: { pageBg: "page", cardBg: "card", infoBg: "info" } })],
+  ["export-partial", json({ ...base, vars: { none: "" }, export: { cardBg: "none", infoBg: "#123456" } })],
+  ["export-empty", json({ ...base, export: {} })],
+  ["export-missing-var", json({ ...base, export: { pageBg: "#fff", cardBg: "nope" } })],
+  ["export-circular", json({ ...base, vars: { a: "b", b: "a" }, export: { pageBg: "#fff", infoBg: "a" } })],
+  ["export-okhsl-range", json({ ...base, export: { pageBg: "#fff", infoBg: "okhsl(10 200% 50%)" } })],
+  ["export-proto", json({ ...base, export: { pageBg: "#fff", cardBg: "toString" } })],
+  ["export-unchecked-index", `{"name":"x","vars":{"a\\nb":300},"colors":${json(base.colors)},"export":{"pageBg":"#fff","cardBg":"a\\nb"}}`],
   ["parse-trailing-comma", `{"name":"x",}`],
   ["parse-truncated", `{"name":"x","colors":{`],
   ["parse-empty", ""],
@@ -231,7 +246,12 @@ const documentResults = documents.map(([label, source]) => {
   const path = join(tmp, file);
   writeFileSync(path, source);
   try {
-    return { label: file, source, ok: resolve(path) };
+    const ok = resolve(path);
+    // getThemeExportColors finds a theme by name, so register this one while it is read.
+    themes.setRegisteredThemes([themes.loadThemeFromPath(path, "truecolor")]);
+    ok.export = themes.getThemeExportColors(ok.name);
+    themes.setRegisteredThemes([]);
+    return { label: file, source, ok };
   } catch (error) {
     return { label: file, source, error: message(error).split(`${tmp}/`).join("") };
   }

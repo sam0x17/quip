@@ -995,6 +995,7 @@
  ],
  "builtins": {
   "dark": {
+   "source": "{\n\t\"$schema\": \"https://pi.dev/schemas/theme.schema.json\",\n\t\"name\": \"dark\",\n\t\"appearance\": \"dark\",\n\t\"vars\": {\n\t\t\"text\": \"okhsl(234 3% 89%)\",\n\t\t\"muted\": \"okhsl(229 6% 67%)\",\n\t\t\"violet\": \"okhsl(295 50% 67%)\",\n\t\t\"blue\": \"okhsl(232 54% 67%)\",\n\t\t\"green\": \"okhsl(159 59% 67%)\",\n\t\t\"red\": \"okhsl(20 72% 67%)\",\n\t\t\"yellow\": \"okhsl(83 88% 67%)\",\n\t\t\"blueBg\": \"okhsl(233 41% 24%)\"\n\t},\n\t\"colors\": {\n\t\t\"accent\": \"violet\",\n\t\t\"border\": \"okhsl(231 57% 65%)\",\n\t\t\"borderAccent\": \"okhsl(295 53% 64%)\",\n\t\t\"borderMuted\": \"okhsl(229 8% 53%)\",\n\t\t\"success\": \"green\",\n\t\t\"error\": \"red\",\n\t\t\"warning\": \"yellow\",\n\t\t\"muted\": \"muted\",\n\t\t\"dim\": \"okhsl(229 8% 56%)\",\n\t\t\"text\": \"text\",\n\t\t\"thinkingText\": \"okhsl(226 7% 65%)\",\n\t\t\"selectedBg\": \"blueBg\",\n\t\t\"scrollbarTrack\": \"okhsl(237 7% 33%)\",\n\t\t\"scrollbarThumb\": \"okhsl(232 7% 65%)\",\n\t\t\"searchMatchBg\": \"okhsl(53 51% 24%)\",\n\t\t\"searchMatchText\": \"muted\",\n\t\t\"userMessageBg\": \"blueBg\",\n\t\t\"userMessageText\": \"text\",\n\t\t\"customMessageBg\": \"okhsl(295 42% 24%)\",\n\t\t\"customMessageText\": \"muted\",\n\t\t\"customMessageLabel\": \"violet\",\n\t\t\"toolPendingBg\": \"okhsl(229 5% 24%)\",\n\t\t\"toolSuccessBg\": \"okhsl(158 46% 25%)\",\n\t\t\"toolErrorBg\": \"okhsl(19 54% 25%)\",\n\t\t\"toolTitle\": \"text\",\n\t\t\"toolOutput\": \"muted\",\n\t\t\"mdHeading\": \"yellow\",\n\t\t\"mdLink\": \"blue\",\n\t\t\"mdLinkUrl\": \"muted\",\n\t\t\"mdCode\": \"violet\",\n\t\t\"mdCodeBlock\": \"green\",\n\t\t\"mdCodeBlockBorder\": \"muted\",\n\t\t\"mdQuote\": \"muted\",\n\t\t\"mdQuoteBorder\": \"muted\",\n\t\t\"mdHr\": \"muted\",\n\t\t\"mdListBullet\": \"violet\",\n\t\t\"toolDiffAdded\": \"green\",\n\t\t\"toolDiffRemoved\": \"red\",\n\t\t\"toolDiffContext\": \"muted\",\n\t\t\"syntaxComment\": \"muted\",\n\t\t\"syntaxKeyword\": \"blue\",\n\t\t\"syntaxFunction\": \"yellow\",\n\t\t\"syntaxVariable\": \"okhsl(202 58% 67%)\",\n\t\t\"syntaxString\": \"okhsl(52 67% 67%)\",\n\t\t\"syntaxNumber\": \"green\",\n\t\t\"syntaxType\": \"violet\",\n\t\t\"syntaxOperator\": \"muted\",\n\t\t\"syntaxPunctuation\": \"muted\",\n\t\t\"thinkingOff\": \"okhsl(229 8% 49%)\",\n\t\t\"thinkingMinimal\": \"okhsl(232 20% 52%)\",\n\t\t\"thinkingLow\": \"okhsl(232 45% 54%)\",\n\t\t\"thinkingMedium\": \"okhsl(263 59% 56%)\",\n\t\t\"thinkingHigh\": \"okhsl(295 73% 59%)\",\n\t\t\"thinkingXhigh\": \"okhsl(337 81% 61%)\",\n\t\t\"thinkingMax\": \"okhsl(20 99% 63%)\",\n\t\t\"bashMode\": \"okhsl(159 64% 65%)\"\n\t},\n\t\"export\": {\n\t\t\"pageBg\": \"okhsl(262 14% 16%)\",\n\t\t\"cardBg\": \"okhsl(264 13% 19%)\",\n\t\t\"infoBg\": \"okhsl(53 51% 24%)\"\n\t}\n}\n",
    "name": "dark",
    "appearance": "dark",
    "tokens": {
@@ -1288,6 +1289,7 @@
    }
   },
   "light": {
+   "source": "{\n\t\"$schema\": \"https://pi.dev/schemas/theme.schema.json\",\n\t\"name\": \"light\",\n\t\"appearance\": \"light\",\n\t\"vars\": {\n\t\t\"text\": \"okhsl(225 5% 27%)\",\n\t\t\"muted\": \"okhsl(229 8% 47%)\",\n\t\t\"violet\": \"okhsl(295 60% 46%)\",\n\t\t\"blue\": \"okhsl(231 68% 47%)\",\n\t\t\"green\": \"okhsl(159 75% 46%)\",\n\t\t\"red\": \"okhsl(20 91% 47%)\",\n\t\t\"yellow\": \"okhsl(83 99% 47%)\",\n\t\t\"blueBg\": \"okhsl(235 19% 91%)\"\n\t},\n\t\"colors\": {\n\t\t\"accent\": \"violet\",\n\t\t\"border\": \"okhsl(231 67% 55%)\",\n\t\t\"borderAccent\": \"okhsl(295 59% 55%)\",\n\t\t\"borderMuted\": \"okhsl(235 7% 66%)\",\n\t\t\"success\": \"green\",\n\t\t\"error\": \"red\",\n\t\t\"warning\": \"yellow\",\n\t\t\"muted\": \"muted\",\n\t\t\"dim\": \"okhsl(229 7% 59%)\",\n\t\t\"text\": \"text\",\n\t\t\"thinkingText\": \"okhsl(234 8% 55%)\",\n\t\t\"selectedBg\": \"blueBg\",\n\t\t\"scrollbarTrack\": \"okhsl(248 3% 90%)\",\n\t\t\"scrollbarThumb\": \"okhsl(226 7% 65%)\",\n\t\t\"searchMatchBg\": \"okhsl(56 22% 91%)\",\n\t\t\"searchMatchText\": \"muted\",\n\t\t\"userMessageBg\": \"blueBg\",\n\t\t\"userMessageText\": \"text\",\n\t\t\"customMessageBg\": \"okhsl(295 25% 91%)\",\n\t\t\"customMessageText\": \"muted\",\n\t\t\"customMessageLabel\": \"violet\",\n\t\t\"toolPendingBg\": \"okhsl(248 3% 91%)\",\n\t\t\"toolSuccessBg\": \"okhsl(156 21% 91%)\",\n\t\t\"toolErrorBg\": \"okhsl(24 23% 91%)\",\n\t\t\"toolTitle\": \"text\",\n\t\t\"toolOutput\": \"muted\",\n\t\t\"mdHeading\": \"yellow\",\n\t\t\"mdLink\": \"blue\",\n\t\t\"mdLinkUrl\": \"muted\",\n\t\t\"mdCode\": \"violet\",\n\t\t\"mdCodeBlock\": \"green\",\n\t\t\"mdCodeBlockBorder\": \"muted\",\n\t\t\"mdQuote\": \"muted\",\n\t\t\"mdQuoteBorder\": \"muted\",\n\t\t\"mdHr\": \"muted\",\n\t\t\"mdListBullet\": \"violet\",\n\t\t\"toolDiffAdded\": \"green\",\n\t\t\"toolDiffRemoved\": \"red\",\n\t\t\"toolDiffContext\": \"muted\",\n\t\t\"syntaxComment\": \"muted\",\n\t\t\"syntaxKeyword\": \"blue\",\n\t\t\"syntaxFunction\": \"yellow\",\n\t\t\"syntaxVariable\": \"okhsl(203 73% 46%)\",\n\t\t\"syntaxString\": \"okhsl(52 84% 46%)\",\n\t\t\"syntaxNumber\": \"green\",\n\t\t\"syntaxType\": \"violet\",\n\t\t\"syntaxOperator\": \"muted\",\n\t\t\"syntaxPunctuation\": \"muted\",\n\t\t\"thinkingOff\": \"okhsl(223 5% 80%)\",\n\t\t\"thinkingMinimal\": \"okhsl(229 14% 78%)\",\n\t\t\"thinkingLow\": \"okhsl(232 33% 76%)\",\n\t\t\"thinkingMedium\": \"okhsl(264 48% 74%)\",\n\t\t\"thinkingHigh\": \"okhsl(295 62% 72%)\",\n\t\t\"thinkingXhigh\": \"okhsl(337 74% 70%)\",\n\t\t\"thinkingMax\": \"okhsl(20 98% 68%)\",\n\t\t\"bashMode\": \"okhsl(159 74% 55%)\"\n\t},\n\t\"export\": {\n\t\t\"pageBg\": \"okhsl(17 3% 94%)\",\n\t\t\"cardBg\": \"okhsl(17 5% 97%)\",\n\t\t\"infoBg\": \"okhsl(56 22% 91%)\"\n\t}\n}\n",
    "name": "light",
    "appearance": "light",
    "tokens": {
@@ -1813,7 +1815,8 @@
       66,
       66
      ]
-    }
+    },
+    "export": {}
    }
   },
   {
@@ -2047,7 +2050,8 @@
       66,
       66
      ]
-    }
+    },
+    "export": {}
    }
   },
   {
@@ -2281,7 +2285,8 @@
       66,
       66
      ]
-    }
+    },
+    "export": {}
    }
   },
   {
@@ -2515,7 +2520,8 @@
       66,
       66
      ]
-    }
+    },
+    "export": {}
    }
   },
   {
@@ -2754,7 +2760,8 @@
       66,
       66
      ]
-    }
+    },
+    "export": {}
    }
   },
   {
@@ -2988,7 +2995,8 @@
       66,
       66
      ]
-    }
+    },
+    "export": {}
    }
   },
   {
@@ -3222,7 +3230,8 @@
       2,
       2
      ]
-    }
+    },
+    "export": {}
    }
   },
   {
@@ -3456,7 +3465,8 @@
       "default",
       "default"
      ]
-    }
+    },
+    "export": {}
    }
   },
   {
@@ -3690,7 +3700,8 @@
       188,
       "#d4dfeb"
      ]
-    }
+    },
+    "export": {}
    }
   },
   {
@@ -3924,7 +3935,8 @@
       66,
       66
      ]
-    }
+    },
+    "export": {}
    }
   },
   {
@@ -4158,7 +4170,8 @@
       66,
       66
      ]
-    }
+    },
+    "export": {}
    }
   },
   {
@@ -4392,7 +4405,8 @@
       66,
       66
      ]
-    }
+    },
+    "export": {}
    }
   },
   {
@@ -4626,7 +4640,8 @@
       66,
       66
      ]
-    }
+    },
+    "export": {}
    }
   },
   {
@@ -4860,7 +4875,8 @@
       66,
       66
      ]
-    }
+    },
+    "export": {}
    }
   },
   {
@@ -5094,7 +5110,8 @@
       66,
       66
      ]
-    }
+    },
+    "export": {}
    }
   },
   {
@@ -5383,7 +5400,8 @@
       66,
       66
      ]
-    }
+    },
+    "export": {}
    }
   },
   {
@@ -5617,7 +5635,8 @@
       66,
       66
      ]
-    }
+    },
+    "export": {}
    }
   },
   {
@@ -5851,7 +5870,8 @@
       66,
       66
      ]
-    }
+    },
+    "export": {}
    }
   },
   {
@@ -6290,7 +6310,8 @@
       66,
       66
      ]
-    }
+    },
+    "export": {}
    }
   },
   {
@@ -6332,6 +6353,2609 @@
    "label": "color-fallback-order.json",
    "source": "{\"name\":\"fixture\",\"colors\":{\"accent\":16,\"border\":17,\"borderAccent\":18,\"borderMuted\":19,\"success\":20,\"error\":21,\"warning\":22,\"muted\":23,\"dim\":24,\"text\":25,\"thinkingText\":26,\"selectedBg\":27,\"userMessageBg\":28,\"userMessageText\":29,\"customMessageBg\":30,\"customMessageText\":31,\"customMessageLabel\":32,\"toolPendingBg\":33,\"toolSuccessBg\":34,\"toolErrorBg\":35,\"toolTitle\":36,\"toolOutput\":37,\"mdHeading\":38,\"mdLink\":39,\"mdLinkUrl\":40,\"mdCode\":41,\"mdCodeBlock\":42,\"mdCodeBlockBorder\":43,\"mdQuote\":44,\"mdQuoteBorder\":45,\"mdHr\":46,\"mdListBullet\":47,\"toolDiffAdded\":48,\"toolDiffRemoved\":49,\"toolDiffContext\":50,\"syntaxComment\":51,\"syntaxKeyword\":52,\"syntaxFunction\":53,\"syntaxVariable\":54,\"syntaxString\":55,\"syntaxNumber\":56,\"syntaxType\":57,\"syntaxOperator\":58,\"syntaxPunctuation\":59,\"thinkingOff\":60,\"thinkingMinimal\":61,\"thinkingLow\":62,\"thinkingMedium\":63,\"thinkingHigh\":64,\"thinkingXhigh\":65,\"bashMode\":66,\"thinkingMax\":\"#xyz\",\"searchMatchBg\":\"#qqq\"}}",
    "error": "Invalid color value: #xyz"
+  },
+  {
+   "label": "export-literals.json",
+   "source": "{\"name\":\"fixture\",\"colors\":{\"accent\":16,\"border\":17,\"borderAccent\":18,\"borderMuted\":19,\"success\":20,\"error\":21,\"warning\":22,\"muted\":23,\"dim\":24,\"text\":25,\"thinkingText\":26,\"selectedBg\":27,\"userMessageBg\":28,\"userMessageText\":29,\"customMessageBg\":30,\"customMessageText\":31,\"customMessageLabel\":32,\"toolPendingBg\":33,\"toolSuccessBg\":34,\"toolErrorBg\":35,\"toolTitle\":36,\"toolOutput\":37,\"mdHeading\":38,\"mdLink\":39,\"mdLinkUrl\":40,\"mdCode\":41,\"mdCodeBlock\":42,\"mdCodeBlockBorder\":43,\"mdQuote\":44,\"mdQuoteBorder\":45,\"mdHr\":46,\"mdListBullet\":47,\"toolDiffAdded\":48,\"toolDiffRemoved\":49,\"toolDiffContext\":50,\"syntaxComment\":51,\"syntaxKeyword\":52,\"syntaxFunction\":53,\"syntaxVariable\":54,\"syntaxString\":55,\"syntaxNumber\":56,\"syntaxType\":57,\"syntaxOperator\":58,\"syntaxPunctuation\":59,\"thinkingOff\":60,\"thinkingMinimal\":61,\"thinkingLow\":62,\"thinkingMedium\":63,\"thinkingHigh\":64,\"thinkingXhigh\":65,\"bashMode\":66},\"export\":{\"pageBg\":\"#abc\",\"cardBg\":\"oklch(0.5 0.1 120)\",\"infoBg\":\"#xyz\"}}",
+   "ok": {
+    "name": "fixture",
+    "appearance": "light",
+    "tokens": {
+     "accent": [
+      16,
+      16
+     ],
+     "border": [
+      17,
+      17
+     ],
+     "borderAccent": [
+      18,
+      18
+     ],
+     "borderMuted": [
+      19,
+      19
+     ],
+     "success": [
+      20,
+      20
+     ],
+     "error": [
+      21,
+      21
+     ],
+     "warning": [
+      22,
+      22
+     ],
+     "muted": [
+      23,
+      23
+     ],
+     "dim": [
+      24,
+      24
+     ],
+     "text": [
+      25,
+      25
+     ],
+     "thinkingText": [
+      26,
+      26
+     ],
+     "scrollbarTrack": [
+      23,
+      23
+     ],
+     "scrollbarThumb": [
+      25,
+      25
+     ],
+     "selectedBg": [
+      27,
+      27
+     ],
+     "searchMatchBg": [
+      27,
+      27
+     ],
+     "searchMatchText": [
+      25,
+      25
+     ],
+     "userMessageBg": [
+      28,
+      28
+     ],
+     "userMessageText": [
+      29,
+      29
+     ],
+     "customMessageBg": [
+      30,
+      30
+     ],
+     "customMessageText": [
+      31,
+      31
+     ],
+     "customMessageLabel": [
+      32,
+      32
+     ],
+     "toolPendingBg": [
+      33,
+      33
+     ],
+     "toolSuccessBg": [
+      34,
+      34
+     ],
+     "toolErrorBg": [
+      35,
+      35
+     ],
+     "toolTitle": [
+      36,
+      36
+     ],
+     "toolOutput": [
+      37,
+      37
+     ],
+     "mdHeading": [
+      38,
+      38
+     ],
+     "mdLink": [
+      39,
+      39
+     ],
+     "mdLinkUrl": [
+      40,
+      40
+     ],
+     "mdCode": [
+      41,
+      41
+     ],
+     "mdCodeBlock": [
+      42,
+      42
+     ],
+     "mdCodeBlockBorder": [
+      43,
+      43
+     ],
+     "mdQuote": [
+      44,
+      44
+     ],
+     "mdQuoteBorder": [
+      45,
+      45
+     ],
+     "mdHr": [
+      46,
+      46
+     ],
+     "mdListBullet": [
+      47,
+      47
+     ],
+     "toolDiffAdded": [
+      48,
+      48
+     ],
+     "toolDiffRemoved": [
+      49,
+      49
+     ],
+     "toolDiffContext": [
+      50,
+      50
+     ],
+     "syntaxComment": [
+      51,
+      51
+     ],
+     "syntaxKeyword": [
+      52,
+      52
+     ],
+     "syntaxFunction": [
+      53,
+      53
+     ],
+     "syntaxVariable": [
+      54,
+      54
+     ],
+     "syntaxString": [
+      55,
+      55
+     ],
+     "syntaxNumber": [
+      56,
+      56
+     ],
+     "syntaxType": [
+      57,
+      57
+     ],
+     "syntaxOperator": [
+      58,
+      58
+     ],
+     "syntaxPunctuation": [
+      59,
+      59
+     ],
+     "thinkingOff": [
+      60,
+      60
+     ],
+     "thinkingMinimal": [
+      61,
+      61
+     ],
+     "thinkingLow": [
+      62,
+      62
+     ],
+     "thinkingMedium": [
+      63,
+      63
+     ],
+     "thinkingHigh": [
+      64,
+      64
+     ],
+     "thinkingXhigh": [
+      65,
+      65
+     ],
+     "thinkingMax": [
+      65,
+      65
+     ],
+     "bashMode": [
+      66,
+      66
+     ]
+    },
+    "export": {
+     "pageBg": "#abc",
+     "cardBg": "oklch(0.5 0.1 120)",
+     "infoBg": "#xyz"
+    }
+   }
+  },
+  {
+   "label": "export-indexes.json",
+   "source": "{\"name\":\"fixture\",\"colors\":{\"accent\":16,\"border\":17,\"borderAccent\":18,\"borderMuted\":19,\"success\":20,\"error\":21,\"warning\":22,\"muted\":23,\"dim\":24,\"text\":25,\"thinkingText\":26,\"selectedBg\":27,\"userMessageBg\":28,\"userMessageText\":29,\"customMessageBg\":30,\"customMessageText\":31,\"customMessageLabel\":32,\"toolPendingBg\":33,\"toolSuccessBg\":34,\"toolErrorBg\":35,\"toolTitle\":36,\"toolOutput\":37,\"mdHeading\":38,\"mdLink\":39,\"mdLinkUrl\":40,\"mdCode\":41,\"mdCodeBlock\":42,\"mdCodeBlockBorder\":43,\"mdQuote\":44,\"mdQuoteBorder\":45,\"mdHr\":46,\"mdListBullet\":47,\"toolDiffAdded\":48,\"toolDiffRemoved\":49,\"toolDiffContext\":50,\"syntaxComment\":51,\"syntaxKeyword\":52,\"syntaxFunction\":53,\"syntaxVariable\":54,\"syntaxString\":55,\"syntaxNumber\":56,\"syntaxType\":57,\"syntaxOperator\":58,\"syntaxPunctuation\":59,\"thinkingOff\":60,\"thinkingMinimal\":61,\"thinkingLow\":62,\"thinkingMedium\":63,\"thinkingHigh\":64,\"thinkingXhigh\":65,\"bashMode\":66},\"export\":{\"pageBg\":0,\"cardBg\":15,\"infoBg\":255}}",
+   "ok": {
+    "name": "fixture",
+    "appearance": "light",
+    "tokens": {
+     "accent": [
+      16,
+      16
+     ],
+     "border": [
+      17,
+      17
+     ],
+     "borderAccent": [
+      18,
+      18
+     ],
+     "borderMuted": [
+      19,
+      19
+     ],
+     "success": [
+      20,
+      20
+     ],
+     "error": [
+      21,
+      21
+     ],
+     "warning": [
+      22,
+      22
+     ],
+     "muted": [
+      23,
+      23
+     ],
+     "dim": [
+      24,
+      24
+     ],
+     "text": [
+      25,
+      25
+     ],
+     "thinkingText": [
+      26,
+      26
+     ],
+     "scrollbarTrack": [
+      23,
+      23
+     ],
+     "scrollbarThumb": [
+      25,
+      25
+     ],
+     "selectedBg": [
+      27,
+      27
+     ],
+     "searchMatchBg": [
+      27,
+      27
+     ],
+     "searchMatchText": [
+      25,
+      25
+     ],
+     "userMessageBg": [
+      28,
+      28
+     ],
+     "userMessageText": [
+      29,
+      29
+     ],
+     "customMessageBg": [
+      30,
+      30
+     ],
+     "customMessageText": [
+      31,
+      31
+     ],
+     "customMessageLabel": [
+      32,
+      32
+     ],
+     "toolPendingBg": [
+      33,
+      33
+     ],
+     "toolSuccessBg": [
+      34,
+      34
+     ],
+     "toolErrorBg": [
+      35,
+      35
+     ],
+     "toolTitle": [
+      36,
+      36
+     ],
+     "toolOutput": [
+      37,
+      37
+     ],
+     "mdHeading": [
+      38,
+      38
+     ],
+     "mdLink": [
+      39,
+      39
+     ],
+     "mdLinkUrl": [
+      40,
+      40
+     ],
+     "mdCode": [
+      41,
+      41
+     ],
+     "mdCodeBlock": [
+      42,
+      42
+     ],
+     "mdCodeBlockBorder": [
+      43,
+      43
+     ],
+     "mdQuote": [
+      44,
+      44
+     ],
+     "mdQuoteBorder": [
+      45,
+      45
+     ],
+     "mdHr": [
+      46,
+      46
+     ],
+     "mdListBullet": [
+      47,
+      47
+     ],
+     "toolDiffAdded": [
+      48,
+      48
+     ],
+     "toolDiffRemoved": [
+      49,
+      49
+     ],
+     "toolDiffContext": [
+      50,
+      50
+     ],
+     "syntaxComment": [
+      51,
+      51
+     ],
+     "syntaxKeyword": [
+      52,
+      52
+     ],
+     "syntaxFunction": [
+      53,
+      53
+     ],
+     "syntaxVariable": [
+      54,
+      54
+     ],
+     "syntaxString": [
+      55,
+      55
+     ],
+     "syntaxNumber": [
+      56,
+      56
+     ],
+     "syntaxType": [
+      57,
+      57
+     ],
+     "syntaxOperator": [
+      58,
+      58
+     ],
+     "syntaxPunctuation": [
+      59,
+      59
+     ],
+     "thinkingOff": [
+      60,
+      60
+     ],
+     "thinkingMinimal": [
+      61,
+      61
+     ],
+     "thinkingLow": [
+      62,
+      62
+     ],
+     "thinkingMedium": [
+      63,
+      63
+     ],
+     "thinkingHigh": [
+      64,
+      64
+     ],
+     "thinkingXhigh": [
+      65,
+      65
+     ],
+     "thinkingMax": [
+      65,
+      65
+     ],
+     "bashMode": [
+      66,
+      66
+     ]
+    },
+    "export": {
+     "pageBg": "#000000",
+     "cardBg": "#ffffff",
+     "infoBg": "#eeeeee"
+    }
+   }
+  },
+  {
+   "label": "export-okhsl.json",
+   "source": "{\"name\":\"fixture\",\"colors\":{\"accent\":16,\"border\":17,\"borderAccent\":18,\"borderMuted\":19,\"success\":20,\"error\":21,\"warning\":22,\"muted\":23,\"dim\":24,\"text\":25,\"thinkingText\":26,\"selectedBg\":27,\"userMessageBg\":28,\"userMessageText\":29,\"customMessageBg\":30,\"customMessageText\":31,\"customMessageLabel\":32,\"toolPendingBg\":33,\"toolSuccessBg\":34,\"toolErrorBg\":35,\"toolTitle\":36,\"toolOutput\":37,\"mdHeading\":38,\"mdLink\":39,\"mdLinkUrl\":40,\"mdCode\":41,\"mdCodeBlock\":42,\"mdCodeBlockBorder\":43,\"mdQuote\":44,\"mdQuoteBorder\":45,\"mdHr\":46,\"mdListBullet\":47,\"toolDiffAdded\":48,\"toolDiffRemoved\":49,\"toolDiffContext\":50,\"syntaxComment\":51,\"syntaxKeyword\":52,\"syntaxFunction\":53,\"syntaxVariable\":54,\"syntaxString\":55,\"syntaxNumber\":56,\"syntaxType\":57,\"syntaxOperator\":58,\"syntaxPunctuation\":59,\"thinkingOff\":60,\"thinkingMinimal\":61,\"thinkingLow\":62,\"thinkingMedium\":63,\"thinkingHigh\":64,\"thinkingXhigh\":65,\"bashMode\":66},\"export\":{\"pageBg\":\"okhsl(20 99% 63%)\",\"cardBg\":\"OKHSL(83 88% 67%)\",\"infoBg\":\"OKLCH(50% 0.1 120deg)\"}}",
+   "ok": {
+    "name": "fixture",
+    "appearance": "light",
+    "tokens": {
+     "accent": [
+      16,
+      16
+     ],
+     "border": [
+      17,
+      17
+     ],
+     "borderAccent": [
+      18,
+      18
+     ],
+     "borderMuted": [
+      19,
+      19
+     ],
+     "success": [
+      20,
+      20
+     ],
+     "error": [
+      21,
+      21
+     ],
+     "warning": [
+      22,
+      22
+     ],
+     "muted": [
+      23,
+      23
+     ],
+     "dim": [
+      24,
+      24
+     ],
+     "text": [
+      25,
+      25
+     ],
+     "thinkingText": [
+      26,
+      26
+     ],
+     "scrollbarTrack": [
+      23,
+      23
+     ],
+     "scrollbarThumb": [
+      25,
+      25
+     ],
+     "selectedBg": [
+      27,
+      27
+     ],
+     "searchMatchBg": [
+      27,
+      27
+     ],
+     "searchMatchText": [
+      25,
+      25
+     ],
+     "userMessageBg": [
+      28,
+      28
+     ],
+     "userMessageText": [
+      29,
+      29
+     ],
+     "customMessageBg": [
+      30,
+      30
+     ],
+     "customMessageText": [
+      31,
+      31
+     ],
+     "customMessageLabel": [
+      32,
+      32
+     ],
+     "toolPendingBg": [
+      33,
+      33
+     ],
+     "toolSuccessBg": [
+      34,
+      34
+     ],
+     "toolErrorBg": [
+      35,
+      35
+     ],
+     "toolTitle": [
+      36,
+      36
+     ],
+     "toolOutput": [
+      37,
+      37
+     ],
+     "mdHeading": [
+      38,
+      38
+     ],
+     "mdLink": [
+      39,
+      39
+     ],
+     "mdLinkUrl": [
+      40,
+      40
+     ],
+     "mdCode": [
+      41,
+      41
+     ],
+     "mdCodeBlock": [
+      42,
+      42
+     ],
+     "mdCodeBlockBorder": [
+      43,
+      43
+     ],
+     "mdQuote": [
+      44,
+      44
+     ],
+     "mdQuoteBorder": [
+      45,
+      45
+     ],
+     "mdHr": [
+      46,
+      46
+     ],
+     "mdListBullet": [
+      47,
+      47
+     ],
+     "toolDiffAdded": [
+      48,
+      48
+     ],
+     "toolDiffRemoved": [
+      49,
+      49
+     ],
+     "toolDiffContext": [
+      50,
+      50
+     ],
+     "syntaxComment": [
+      51,
+      51
+     ],
+     "syntaxKeyword": [
+      52,
+      52
+     ],
+     "syntaxFunction": [
+      53,
+      53
+     ],
+     "syntaxVariable": [
+      54,
+      54
+     ],
+     "syntaxString": [
+      55,
+      55
+     ],
+     "syntaxNumber": [
+      56,
+      56
+     ],
+     "syntaxType": [
+      57,
+      57
+     ],
+     "syntaxOperator": [
+      58,
+      58
+     ],
+     "syntaxPunctuation": [
+      59,
+      59
+     ],
+     "thinkingOff": [
+      60,
+      60
+     ],
+     "thinkingMinimal": [
+      61,
+      61
+     ],
+     "thinkingLow": [
+      62,
+      62
+     ],
+     "thinkingMedium": [
+      63,
+      63
+     ],
+     "thinkingHigh": [
+      64,
+      64
+     ],
+     "thinkingXhigh": [
+      65,
+      65
+     ],
+     "thinkingMax": [
+      65,
+      65
+     ],
+     "bashMode": [
+      66,
+      66
+     ]
+    },
+    "export": {
+     "pageBg": "#fe5462",
+     "cardBg": "#cd9a22",
+     "infoBg": "OKLCH(50% 0.1 120deg)"
+    }
+   }
+  },
+  {
+   "label": "export-vars.json",
+   "source": "{\"name\":\"fixture\",\"colors\":{\"accent\":16,\"border\":17,\"borderAccent\":18,\"borderMuted\":19,\"success\":20,\"error\":21,\"warning\":22,\"muted\":23,\"dim\":24,\"text\":25,\"thinkingText\":26,\"selectedBg\":27,\"userMessageBg\":28,\"userMessageText\":29,\"customMessageBg\":30,\"customMessageText\":31,\"customMessageLabel\":32,\"toolPendingBg\":33,\"toolSuccessBg\":34,\"toolErrorBg\":35,\"toolTitle\":36,\"toolOutput\":37,\"mdHeading\":38,\"mdLink\":39,\"mdLinkUrl\":40,\"mdCode\":41,\"mdCodeBlock\":42,\"mdCodeBlockBorder\":43,\"mdQuote\":44,\"mdQuoteBorder\":45,\"mdHr\":46,\"mdListBullet\":47,\"toolDiffAdded\":48,\"toolDiffRemoved\":49,\"toolDiffContext\":50,\"syntaxComment\":51,\"syntaxKeyword\":52,\"syntaxFunction\":53,\"syntaxVariable\":54,\"syntaxString\":55,\"syntaxNumber\":56,\"syntaxType\":57,\"syntaxOperator\":58,\"syntaxPunctuation\":59,\"thinkingOff\":60,\"thinkingMinimal\":61,\"thinkingLow\":62,\"thinkingMedium\":63,\"thinkingHigh\":64,\"thinkingXhigh\":65,\"bashMode\":66},\"vars\":{\"page\":\"bg\",\"bg\":\"#101010\",\"card\":52,\"info\":\"okhsl(229 6% 67%)\"},\"export\":{\"pageBg\":\"page\",\"cardBg\":\"card\",\"infoBg\":\"info\"}}",
+   "ok": {
+    "name": "fixture",
+    "appearance": "light",
+    "tokens": {
+     "accent": [
+      16,
+      16
+     ],
+     "border": [
+      17,
+      17
+     ],
+     "borderAccent": [
+      18,
+      18
+     ],
+     "borderMuted": [
+      19,
+      19
+     ],
+     "success": [
+      20,
+      20
+     ],
+     "error": [
+      21,
+      21
+     ],
+     "warning": [
+      22,
+      22
+     ],
+     "muted": [
+      23,
+      23
+     ],
+     "dim": [
+      24,
+      24
+     ],
+     "text": [
+      25,
+      25
+     ],
+     "thinkingText": [
+      26,
+      26
+     ],
+     "scrollbarTrack": [
+      23,
+      23
+     ],
+     "scrollbarThumb": [
+      25,
+      25
+     ],
+     "selectedBg": [
+      27,
+      27
+     ],
+     "searchMatchBg": [
+      27,
+      27
+     ],
+     "searchMatchText": [
+      25,
+      25
+     ],
+     "userMessageBg": [
+      28,
+      28
+     ],
+     "userMessageText": [
+      29,
+      29
+     ],
+     "customMessageBg": [
+      30,
+      30
+     ],
+     "customMessageText": [
+      31,
+      31
+     ],
+     "customMessageLabel": [
+      32,
+      32
+     ],
+     "toolPendingBg": [
+      33,
+      33
+     ],
+     "toolSuccessBg": [
+      34,
+      34
+     ],
+     "toolErrorBg": [
+      35,
+      35
+     ],
+     "toolTitle": [
+      36,
+      36
+     ],
+     "toolOutput": [
+      37,
+      37
+     ],
+     "mdHeading": [
+      38,
+      38
+     ],
+     "mdLink": [
+      39,
+      39
+     ],
+     "mdLinkUrl": [
+      40,
+      40
+     ],
+     "mdCode": [
+      41,
+      41
+     ],
+     "mdCodeBlock": [
+      42,
+      42
+     ],
+     "mdCodeBlockBorder": [
+      43,
+      43
+     ],
+     "mdQuote": [
+      44,
+      44
+     ],
+     "mdQuoteBorder": [
+      45,
+      45
+     ],
+     "mdHr": [
+      46,
+      46
+     ],
+     "mdListBullet": [
+      47,
+      47
+     ],
+     "toolDiffAdded": [
+      48,
+      48
+     ],
+     "toolDiffRemoved": [
+      49,
+      49
+     ],
+     "toolDiffContext": [
+      50,
+      50
+     ],
+     "syntaxComment": [
+      51,
+      51
+     ],
+     "syntaxKeyword": [
+      52,
+      52
+     ],
+     "syntaxFunction": [
+      53,
+      53
+     ],
+     "syntaxVariable": [
+      54,
+      54
+     ],
+     "syntaxString": [
+      55,
+      55
+     ],
+     "syntaxNumber": [
+      56,
+      56
+     ],
+     "syntaxType": [
+      57,
+      57
+     ],
+     "syntaxOperator": [
+      58,
+      58
+     ],
+     "syntaxPunctuation": [
+      59,
+      59
+     ],
+     "thinkingOff": [
+      60,
+      60
+     ],
+     "thinkingMinimal": [
+      61,
+      61
+     ],
+     "thinkingLow": [
+      62,
+      62
+     ],
+     "thinkingMedium": [
+      63,
+      63
+     ],
+     "thinkingHigh": [
+      64,
+      64
+     ],
+     "thinkingXhigh": [
+      65,
+      65
+     ],
+     "thinkingMax": [
+      65,
+      65
+     ],
+     "bashMode": [
+      66,
+      66
+     ]
+    },
+    "export": {
+     "pageBg": "#101010",
+     "cardBg": "#5f0000",
+     "infoBg": "#9da5a9"
+    }
+   }
+  },
+  {
+   "label": "export-partial.json",
+   "source": "{\"name\":\"fixture\",\"colors\":{\"accent\":16,\"border\":17,\"borderAccent\":18,\"borderMuted\":19,\"success\":20,\"error\":21,\"warning\":22,\"muted\":23,\"dim\":24,\"text\":25,\"thinkingText\":26,\"selectedBg\":27,\"userMessageBg\":28,\"userMessageText\":29,\"customMessageBg\":30,\"customMessageText\":31,\"customMessageLabel\":32,\"toolPendingBg\":33,\"toolSuccessBg\":34,\"toolErrorBg\":35,\"toolTitle\":36,\"toolOutput\":37,\"mdHeading\":38,\"mdLink\":39,\"mdLinkUrl\":40,\"mdCode\":41,\"mdCodeBlock\":42,\"mdCodeBlockBorder\":43,\"mdQuote\":44,\"mdQuoteBorder\":45,\"mdHr\":46,\"mdListBullet\":47,\"toolDiffAdded\":48,\"toolDiffRemoved\":49,\"toolDiffContext\":50,\"syntaxComment\":51,\"syntaxKeyword\":52,\"syntaxFunction\":53,\"syntaxVariable\":54,\"syntaxString\":55,\"syntaxNumber\":56,\"syntaxType\":57,\"syntaxOperator\":58,\"syntaxPunctuation\":59,\"thinkingOff\":60,\"thinkingMinimal\":61,\"thinkingLow\":62,\"thinkingMedium\":63,\"thinkingHigh\":64,\"thinkingXhigh\":65,\"bashMode\":66},\"vars\":{\"none\":\"\"},\"export\":{\"cardBg\":\"none\",\"infoBg\":\"#123456\"}}",
+   "ok": {
+    "name": "fixture",
+    "appearance": "light",
+    "tokens": {
+     "accent": [
+      16,
+      16
+     ],
+     "border": [
+      17,
+      17
+     ],
+     "borderAccent": [
+      18,
+      18
+     ],
+     "borderMuted": [
+      19,
+      19
+     ],
+     "success": [
+      20,
+      20
+     ],
+     "error": [
+      21,
+      21
+     ],
+     "warning": [
+      22,
+      22
+     ],
+     "muted": [
+      23,
+      23
+     ],
+     "dim": [
+      24,
+      24
+     ],
+     "text": [
+      25,
+      25
+     ],
+     "thinkingText": [
+      26,
+      26
+     ],
+     "scrollbarTrack": [
+      23,
+      23
+     ],
+     "scrollbarThumb": [
+      25,
+      25
+     ],
+     "selectedBg": [
+      27,
+      27
+     ],
+     "searchMatchBg": [
+      27,
+      27
+     ],
+     "searchMatchText": [
+      25,
+      25
+     ],
+     "userMessageBg": [
+      28,
+      28
+     ],
+     "userMessageText": [
+      29,
+      29
+     ],
+     "customMessageBg": [
+      30,
+      30
+     ],
+     "customMessageText": [
+      31,
+      31
+     ],
+     "customMessageLabel": [
+      32,
+      32
+     ],
+     "toolPendingBg": [
+      33,
+      33
+     ],
+     "toolSuccessBg": [
+      34,
+      34
+     ],
+     "toolErrorBg": [
+      35,
+      35
+     ],
+     "toolTitle": [
+      36,
+      36
+     ],
+     "toolOutput": [
+      37,
+      37
+     ],
+     "mdHeading": [
+      38,
+      38
+     ],
+     "mdLink": [
+      39,
+      39
+     ],
+     "mdLinkUrl": [
+      40,
+      40
+     ],
+     "mdCode": [
+      41,
+      41
+     ],
+     "mdCodeBlock": [
+      42,
+      42
+     ],
+     "mdCodeBlockBorder": [
+      43,
+      43
+     ],
+     "mdQuote": [
+      44,
+      44
+     ],
+     "mdQuoteBorder": [
+      45,
+      45
+     ],
+     "mdHr": [
+      46,
+      46
+     ],
+     "mdListBullet": [
+      47,
+      47
+     ],
+     "toolDiffAdded": [
+      48,
+      48
+     ],
+     "toolDiffRemoved": [
+      49,
+      49
+     ],
+     "toolDiffContext": [
+      50,
+      50
+     ],
+     "syntaxComment": [
+      51,
+      51
+     ],
+     "syntaxKeyword": [
+      52,
+      52
+     ],
+     "syntaxFunction": [
+      53,
+      53
+     ],
+     "syntaxVariable": [
+      54,
+      54
+     ],
+     "syntaxString": [
+      55,
+      55
+     ],
+     "syntaxNumber": [
+      56,
+      56
+     ],
+     "syntaxType": [
+      57,
+      57
+     ],
+     "syntaxOperator": [
+      58,
+      58
+     ],
+     "syntaxPunctuation": [
+      59,
+      59
+     ],
+     "thinkingOff": [
+      60,
+      60
+     ],
+     "thinkingMinimal": [
+      61,
+      61
+     ],
+     "thinkingLow": [
+      62,
+      62
+     ],
+     "thinkingMedium": [
+      63,
+      63
+     ],
+     "thinkingHigh": [
+      64,
+      64
+     ],
+     "thinkingXhigh": [
+      65,
+      65
+     ],
+     "thinkingMax": [
+      65,
+      65
+     ],
+     "bashMode": [
+      66,
+      66
+     ]
+    },
+    "export": {
+     "infoBg": "#123456"
+    }
+   }
+  },
+  {
+   "label": "export-empty.json",
+   "source": "{\"name\":\"fixture\",\"colors\":{\"accent\":16,\"border\":17,\"borderAccent\":18,\"borderMuted\":19,\"success\":20,\"error\":21,\"warning\":22,\"muted\":23,\"dim\":24,\"text\":25,\"thinkingText\":26,\"selectedBg\":27,\"userMessageBg\":28,\"userMessageText\":29,\"customMessageBg\":30,\"customMessageText\":31,\"customMessageLabel\":32,\"toolPendingBg\":33,\"toolSuccessBg\":34,\"toolErrorBg\":35,\"toolTitle\":36,\"toolOutput\":37,\"mdHeading\":38,\"mdLink\":39,\"mdLinkUrl\":40,\"mdCode\":41,\"mdCodeBlock\":42,\"mdCodeBlockBorder\":43,\"mdQuote\":44,\"mdQuoteBorder\":45,\"mdHr\":46,\"mdListBullet\":47,\"toolDiffAdded\":48,\"toolDiffRemoved\":49,\"toolDiffContext\":50,\"syntaxComment\":51,\"syntaxKeyword\":52,\"syntaxFunction\":53,\"syntaxVariable\":54,\"syntaxString\":55,\"syntaxNumber\":56,\"syntaxType\":57,\"syntaxOperator\":58,\"syntaxPunctuation\":59,\"thinkingOff\":60,\"thinkingMinimal\":61,\"thinkingLow\":62,\"thinkingMedium\":63,\"thinkingHigh\":64,\"thinkingXhigh\":65,\"bashMode\":66},\"export\":{}}",
+   "ok": {
+    "name": "fixture",
+    "appearance": "light",
+    "tokens": {
+     "accent": [
+      16,
+      16
+     ],
+     "border": [
+      17,
+      17
+     ],
+     "borderAccent": [
+      18,
+      18
+     ],
+     "borderMuted": [
+      19,
+      19
+     ],
+     "success": [
+      20,
+      20
+     ],
+     "error": [
+      21,
+      21
+     ],
+     "warning": [
+      22,
+      22
+     ],
+     "muted": [
+      23,
+      23
+     ],
+     "dim": [
+      24,
+      24
+     ],
+     "text": [
+      25,
+      25
+     ],
+     "thinkingText": [
+      26,
+      26
+     ],
+     "scrollbarTrack": [
+      23,
+      23
+     ],
+     "scrollbarThumb": [
+      25,
+      25
+     ],
+     "selectedBg": [
+      27,
+      27
+     ],
+     "searchMatchBg": [
+      27,
+      27
+     ],
+     "searchMatchText": [
+      25,
+      25
+     ],
+     "userMessageBg": [
+      28,
+      28
+     ],
+     "userMessageText": [
+      29,
+      29
+     ],
+     "customMessageBg": [
+      30,
+      30
+     ],
+     "customMessageText": [
+      31,
+      31
+     ],
+     "customMessageLabel": [
+      32,
+      32
+     ],
+     "toolPendingBg": [
+      33,
+      33
+     ],
+     "toolSuccessBg": [
+      34,
+      34
+     ],
+     "toolErrorBg": [
+      35,
+      35
+     ],
+     "toolTitle": [
+      36,
+      36
+     ],
+     "toolOutput": [
+      37,
+      37
+     ],
+     "mdHeading": [
+      38,
+      38
+     ],
+     "mdLink": [
+      39,
+      39
+     ],
+     "mdLinkUrl": [
+      40,
+      40
+     ],
+     "mdCode": [
+      41,
+      41
+     ],
+     "mdCodeBlock": [
+      42,
+      42
+     ],
+     "mdCodeBlockBorder": [
+      43,
+      43
+     ],
+     "mdQuote": [
+      44,
+      44
+     ],
+     "mdQuoteBorder": [
+      45,
+      45
+     ],
+     "mdHr": [
+      46,
+      46
+     ],
+     "mdListBullet": [
+      47,
+      47
+     ],
+     "toolDiffAdded": [
+      48,
+      48
+     ],
+     "toolDiffRemoved": [
+      49,
+      49
+     ],
+     "toolDiffContext": [
+      50,
+      50
+     ],
+     "syntaxComment": [
+      51,
+      51
+     ],
+     "syntaxKeyword": [
+      52,
+      52
+     ],
+     "syntaxFunction": [
+      53,
+      53
+     ],
+     "syntaxVariable": [
+      54,
+      54
+     ],
+     "syntaxString": [
+      55,
+      55
+     ],
+     "syntaxNumber": [
+      56,
+      56
+     ],
+     "syntaxType": [
+      57,
+      57
+     ],
+     "syntaxOperator": [
+      58,
+      58
+     ],
+     "syntaxPunctuation": [
+      59,
+      59
+     ],
+     "thinkingOff": [
+      60,
+      60
+     ],
+     "thinkingMinimal": [
+      61,
+      61
+     ],
+     "thinkingLow": [
+      62,
+      62
+     ],
+     "thinkingMedium": [
+      63,
+      63
+     ],
+     "thinkingHigh": [
+      64,
+      64
+     ],
+     "thinkingXhigh": [
+      65,
+      65
+     ],
+     "thinkingMax": [
+      65,
+      65
+     ],
+     "bashMode": [
+      66,
+      66
+     ]
+    },
+    "export": {}
+   }
+  },
+  {
+   "label": "export-missing-var.json",
+   "source": "{\"name\":\"fixture\",\"colors\":{\"accent\":16,\"border\":17,\"borderAccent\":18,\"borderMuted\":19,\"success\":20,\"error\":21,\"warning\":22,\"muted\":23,\"dim\":24,\"text\":25,\"thinkingText\":26,\"selectedBg\":27,\"userMessageBg\":28,\"userMessageText\":29,\"customMessageBg\":30,\"customMessageText\":31,\"customMessageLabel\":32,\"toolPendingBg\":33,\"toolSuccessBg\":34,\"toolErrorBg\":35,\"toolTitle\":36,\"toolOutput\":37,\"mdHeading\":38,\"mdLink\":39,\"mdLinkUrl\":40,\"mdCode\":41,\"mdCodeBlock\":42,\"mdCodeBlockBorder\":43,\"mdQuote\":44,\"mdQuoteBorder\":45,\"mdHr\":46,\"mdListBullet\":47,\"toolDiffAdded\":48,\"toolDiffRemoved\":49,\"toolDiffContext\":50,\"syntaxComment\":51,\"syntaxKeyword\":52,\"syntaxFunction\":53,\"syntaxVariable\":54,\"syntaxString\":55,\"syntaxNumber\":56,\"syntaxType\":57,\"syntaxOperator\":58,\"syntaxPunctuation\":59,\"thinkingOff\":60,\"thinkingMinimal\":61,\"thinkingLow\":62,\"thinkingMedium\":63,\"thinkingHigh\":64,\"thinkingXhigh\":65,\"bashMode\":66},\"export\":{\"pageBg\":\"#fff\",\"cardBg\":\"nope\"}}",
+   "ok": {
+    "name": "fixture",
+    "appearance": "light",
+    "tokens": {
+     "accent": [
+      16,
+      16
+     ],
+     "border": [
+      17,
+      17
+     ],
+     "borderAccent": [
+      18,
+      18
+     ],
+     "borderMuted": [
+      19,
+      19
+     ],
+     "success": [
+      20,
+      20
+     ],
+     "error": [
+      21,
+      21
+     ],
+     "warning": [
+      22,
+      22
+     ],
+     "muted": [
+      23,
+      23
+     ],
+     "dim": [
+      24,
+      24
+     ],
+     "text": [
+      25,
+      25
+     ],
+     "thinkingText": [
+      26,
+      26
+     ],
+     "scrollbarTrack": [
+      23,
+      23
+     ],
+     "scrollbarThumb": [
+      25,
+      25
+     ],
+     "selectedBg": [
+      27,
+      27
+     ],
+     "searchMatchBg": [
+      27,
+      27
+     ],
+     "searchMatchText": [
+      25,
+      25
+     ],
+     "userMessageBg": [
+      28,
+      28
+     ],
+     "userMessageText": [
+      29,
+      29
+     ],
+     "customMessageBg": [
+      30,
+      30
+     ],
+     "customMessageText": [
+      31,
+      31
+     ],
+     "customMessageLabel": [
+      32,
+      32
+     ],
+     "toolPendingBg": [
+      33,
+      33
+     ],
+     "toolSuccessBg": [
+      34,
+      34
+     ],
+     "toolErrorBg": [
+      35,
+      35
+     ],
+     "toolTitle": [
+      36,
+      36
+     ],
+     "toolOutput": [
+      37,
+      37
+     ],
+     "mdHeading": [
+      38,
+      38
+     ],
+     "mdLink": [
+      39,
+      39
+     ],
+     "mdLinkUrl": [
+      40,
+      40
+     ],
+     "mdCode": [
+      41,
+      41
+     ],
+     "mdCodeBlock": [
+      42,
+      42
+     ],
+     "mdCodeBlockBorder": [
+      43,
+      43
+     ],
+     "mdQuote": [
+      44,
+      44
+     ],
+     "mdQuoteBorder": [
+      45,
+      45
+     ],
+     "mdHr": [
+      46,
+      46
+     ],
+     "mdListBullet": [
+      47,
+      47
+     ],
+     "toolDiffAdded": [
+      48,
+      48
+     ],
+     "toolDiffRemoved": [
+      49,
+      49
+     ],
+     "toolDiffContext": [
+      50,
+      50
+     ],
+     "syntaxComment": [
+      51,
+      51
+     ],
+     "syntaxKeyword": [
+      52,
+      52
+     ],
+     "syntaxFunction": [
+      53,
+      53
+     ],
+     "syntaxVariable": [
+      54,
+      54
+     ],
+     "syntaxString": [
+      55,
+      55
+     ],
+     "syntaxNumber": [
+      56,
+      56
+     ],
+     "syntaxType": [
+      57,
+      57
+     ],
+     "syntaxOperator": [
+      58,
+      58
+     ],
+     "syntaxPunctuation": [
+      59,
+      59
+     ],
+     "thinkingOff": [
+      60,
+      60
+     ],
+     "thinkingMinimal": [
+      61,
+      61
+     ],
+     "thinkingLow": [
+      62,
+      62
+     ],
+     "thinkingMedium": [
+      63,
+      63
+     ],
+     "thinkingHigh": [
+      64,
+      64
+     ],
+     "thinkingXhigh": [
+      65,
+      65
+     ],
+     "thinkingMax": [
+      65,
+      65
+     ],
+     "bashMode": [
+      66,
+      66
+     ]
+    },
+    "export": {}
+   }
+  },
+  {
+   "label": "export-circular.json",
+   "source": "{\"name\":\"fixture\",\"colors\":{\"accent\":16,\"border\":17,\"borderAccent\":18,\"borderMuted\":19,\"success\":20,\"error\":21,\"warning\":22,\"muted\":23,\"dim\":24,\"text\":25,\"thinkingText\":26,\"selectedBg\":27,\"userMessageBg\":28,\"userMessageText\":29,\"customMessageBg\":30,\"customMessageText\":31,\"customMessageLabel\":32,\"toolPendingBg\":33,\"toolSuccessBg\":34,\"toolErrorBg\":35,\"toolTitle\":36,\"toolOutput\":37,\"mdHeading\":38,\"mdLink\":39,\"mdLinkUrl\":40,\"mdCode\":41,\"mdCodeBlock\":42,\"mdCodeBlockBorder\":43,\"mdQuote\":44,\"mdQuoteBorder\":45,\"mdHr\":46,\"mdListBullet\":47,\"toolDiffAdded\":48,\"toolDiffRemoved\":49,\"toolDiffContext\":50,\"syntaxComment\":51,\"syntaxKeyword\":52,\"syntaxFunction\":53,\"syntaxVariable\":54,\"syntaxString\":55,\"syntaxNumber\":56,\"syntaxType\":57,\"syntaxOperator\":58,\"syntaxPunctuation\":59,\"thinkingOff\":60,\"thinkingMinimal\":61,\"thinkingLow\":62,\"thinkingMedium\":63,\"thinkingHigh\":64,\"thinkingXhigh\":65,\"bashMode\":66},\"vars\":{\"a\":\"b\",\"b\":\"a\"},\"export\":{\"pageBg\":\"#fff\",\"infoBg\":\"a\"}}",
+   "ok": {
+    "name": "fixture",
+    "appearance": "light",
+    "tokens": {
+     "accent": [
+      16,
+      16
+     ],
+     "border": [
+      17,
+      17
+     ],
+     "borderAccent": [
+      18,
+      18
+     ],
+     "borderMuted": [
+      19,
+      19
+     ],
+     "success": [
+      20,
+      20
+     ],
+     "error": [
+      21,
+      21
+     ],
+     "warning": [
+      22,
+      22
+     ],
+     "muted": [
+      23,
+      23
+     ],
+     "dim": [
+      24,
+      24
+     ],
+     "text": [
+      25,
+      25
+     ],
+     "thinkingText": [
+      26,
+      26
+     ],
+     "scrollbarTrack": [
+      23,
+      23
+     ],
+     "scrollbarThumb": [
+      25,
+      25
+     ],
+     "selectedBg": [
+      27,
+      27
+     ],
+     "searchMatchBg": [
+      27,
+      27
+     ],
+     "searchMatchText": [
+      25,
+      25
+     ],
+     "userMessageBg": [
+      28,
+      28
+     ],
+     "userMessageText": [
+      29,
+      29
+     ],
+     "customMessageBg": [
+      30,
+      30
+     ],
+     "customMessageText": [
+      31,
+      31
+     ],
+     "customMessageLabel": [
+      32,
+      32
+     ],
+     "toolPendingBg": [
+      33,
+      33
+     ],
+     "toolSuccessBg": [
+      34,
+      34
+     ],
+     "toolErrorBg": [
+      35,
+      35
+     ],
+     "toolTitle": [
+      36,
+      36
+     ],
+     "toolOutput": [
+      37,
+      37
+     ],
+     "mdHeading": [
+      38,
+      38
+     ],
+     "mdLink": [
+      39,
+      39
+     ],
+     "mdLinkUrl": [
+      40,
+      40
+     ],
+     "mdCode": [
+      41,
+      41
+     ],
+     "mdCodeBlock": [
+      42,
+      42
+     ],
+     "mdCodeBlockBorder": [
+      43,
+      43
+     ],
+     "mdQuote": [
+      44,
+      44
+     ],
+     "mdQuoteBorder": [
+      45,
+      45
+     ],
+     "mdHr": [
+      46,
+      46
+     ],
+     "mdListBullet": [
+      47,
+      47
+     ],
+     "toolDiffAdded": [
+      48,
+      48
+     ],
+     "toolDiffRemoved": [
+      49,
+      49
+     ],
+     "toolDiffContext": [
+      50,
+      50
+     ],
+     "syntaxComment": [
+      51,
+      51
+     ],
+     "syntaxKeyword": [
+      52,
+      52
+     ],
+     "syntaxFunction": [
+      53,
+      53
+     ],
+     "syntaxVariable": [
+      54,
+      54
+     ],
+     "syntaxString": [
+      55,
+      55
+     ],
+     "syntaxNumber": [
+      56,
+      56
+     ],
+     "syntaxType": [
+      57,
+      57
+     ],
+     "syntaxOperator": [
+      58,
+      58
+     ],
+     "syntaxPunctuation": [
+      59,
+      59
+     ],
+     "thinkingOff": [
+      60,
+      60
+     ],
+     "thinkingMinimal": [
+      61,
+      61
+     ],
+     "thinkingLow": [
+      62,
+      62
+     ],
+     "thinkingMedium": [
+      63,
+      63
+     ],
+     "thinkingHigh": [
+      64,
+      64
+     ],
+     "thinkingXhigh": [
+      65,
+      65
+     ],
+     "thinkingMax": [
+      65,
+      65
+     ],
+     "bashMode": [
+      66,
+      66
+     ]
+    },
+    "export": {}
+   }
+  },
+  {
+   "label": "export-okhsl-range.json",
+   "source": "{\"name\":\"fixture\",\"colors\":{\"accent\":16,\"border\":17,\"borderAccent\":18,\"borderMuted\":19,\"success\":20,\"error\":21,\"warning\":22,\"muted\":23,\"dim\":24,\"text\":25,\"thinkingText\":26,\"selectedBg\":27,\"userMessageBg\":28,\"userMessageText\":29,\"customMessageBg\":30,\"customMessageText\":31,\"customMessageLabel\":32,\"toolPendingBg\":33,\"toolSuccessBg\":34,\"toolErrorBg\":35,\"toolTitle\":36,\"toolOutput\":37,\"mdHeading\":38,\"mdLink\":39,\"mdLinkUrl\":40,\"mdCode\":41,\"mdCodeBlock\":42,\"mdCodeBlockBorder\":43,\"mdQuote\":44,\"mdQuoteBorder\":45,\"mdHr\":46,\"mdListBullet\":47,\"toolDiffAdded\":48,\"toolDiffRemoved\":49,\"toolDiffContext\":50,\"syntaxComment\":51,\"syntaxKeyword\":52,\"syntaxFunction\":53,\"syntaxVariable\":54,\"syntaxString\":55,\"syntaxNumber\":56,\"syntaxType\":57,\"syntaxOperator\":58,\"syntaxPunctuation\":59,\"thinkingOff\":60,\"thinkingMinimal\":61,\"thinkingLow\":62,\"thinkingMedium\":63,\"thinkingHigh\":64,\"thinkingXhigh\":65,\"bashMode\":66},\"export\":{\"pageBg\":\"#fff\",\"infoBg\":\"okhsl(10 200% 50%)\"}}",
+   "ok": {
+    "name": "fixture",
+    "appearance": "light",
+    "tokens": {
+     "accent": [
+      16,
+      16
+     ],
+     "border": [
+      17,
+      17
+     ],
+     "borderAccent": [
+      18,
+      18
+     ],
+     "borderMuted": [
+      19,
+      19
+     ],
+     "success": [
+      20,
+      20
+     ],
+     "error": [
+      21,
+      21
+     ],
+     "warning": [
+      22,
+      22
+     ],
+     "muted": [
+      23,
+      23
+     ],
+     "dim": [
+      24,
+      24
+     ],
+     "text": [
+      25,
+      25
+     ],
+     "thinkingText": [
+      26,
+      26
+     ],
+     "scrollbarTrack": [
+      23,
+      23
+     ],
+     "scrollbarThumb": [
+      25,
+      25
+     ],
+     "selectedBg": [
+      27,
+      27
+     ],
+     "searchMatchBg": [
+      27,
+      27
+     ],
+     "searchMatchText": [
+      25,
+      25
+     ],
+     "userMessageBg": [
+      28,
+      28
+     ],
+     "userMessageText": [
+      29,
+      29
+     ],
+     "customMessageBg": [
+      30,
+      30
+     ],
+     "customMessageText": [
+      31,
+      31
+     ],
+     "customMessageLabel": [
+      32,
+      32
+     ],
+     "toolPendingBg": [
+      33,
+      33
+     ],
+     "toolSuccessBg": [
+      34,
+      34
+     ],
+     "toolErrorBg": [
+      35,
+      35
+     ],
+     "toolTitle": [
+      36,
+      36
+     ],
+     "toolOutput": [
+      37,
+      37
+     ],
+     "mdHeading": [
+      38,
+      38
+     ],
+     "mdLink": [
+      39,
+      39
+     ],
+     "mdLinkUrl": [
+      40,
+      40
+     ],
+     "mdCode": [
+      41,
+      41
+     ],
+     "mdCodeBlock": [
+      42,
+      42
+     ],
+     "mdCodeBlockBorder": [
+      43,
+      43
+     ],
+     "mdQuote": [
+      44,
+      44
+     ],
+     "mdQuoteBorder": [
+      45,
+      45
+     ],
+     "mdHr": [
+      46,
+      46
+     ],
+     "mdListBullet": [
+      47,
+      47
+     ],
+     "toolDiffAdded": [
+      48,
+      48
+     ],
+     "toolDiffRemoved": [
+      49,
+      49
+     ],
+     "toolDiffContext": [
+      50,
+      50
+     ],
+     "syntaxComment": [
+      51,
+      51
+     ],
+     "syntaxKeyword": [
+      52,
+      52
+     ],
+     "syntaxFunction": [
+      53,
+      53
+     ],
+     "syntaxVariable": [
+      54,
+      54
+     ],
+     "syntaxString": [
+      55,
+      55
+     ],
+     "syntaxNumber": [
+      56,
+      56
+     ],
+     "syntaxType": [
+      57,
+      57
+     ],
+     "syntaxOperator": [
+      58,
+      58
+     ],
+     "syntaxPunctuation": [
+      59,
+      59
+     ],
+     "thinkingOff": [
+      60,
+      60
+     ],
+     "thinkingMinimal": [
+      61,
+      61
+     ],
+     "thinkingLow": [
+      62,
+      62
+     ],
+     "thinkingMedium": [
+      63,
+      63
+     ],
+     "thinkingHigh": [
+      64,
+      64
+     ],
+     "thinkingXhigh": [
+      65,
+      65
+     ],
+     "thinkingMax": [
+      65,
+      65
+     ],
+     "bashMode": [
+      66,
+      66
+     ]
+    },
+    "export": {}
+   }
+  },
+  {
+   "label": "export-proto.json",
+   "source": "{\"name\":\"fixture\",\"colors\":{\"accent\":16,\"border\":17,\"borderAccent\":18,\"borderMuted\":19,\"success\":20,\"error\":21,\"warning\":22,\"muted\":23,\"dim\":24,\"text\":25,\"thinkingText\":26,\"selectedBg\":27,\"userMessageBg\":28,\"userMessageText\":29,\"customMessageBg\":30,\"customMessageText\":31,\"customMessageLabel\":32,\"toolPendingBg\":33,\"toolSuccessBg\":34,\"toolErrorBg\":35,\"toolTitle\":36,\"toolOutput\":37,\"mdHeading\":38,\"mdLink\":39,\"mdLinkUrl\":40,\"mdCode\":41,\"mdCodeBlock\":42,\"mdCodeBlockBorder\":43,\"mdQuote\":44,\"mdQuoteBorder\":45,\"mdHr\":46,\"mdListBullet\":47,\"toolDiffAdded\":48,\"toolDiffRemoved\":49,\"toolDiffContext\":50,\"syntaxComment\":51,\"syntaxKeyword\":52,\"syntaxFunction\":53,\"syntaxVariable\":54,\"syntaxString\":55,\"syntaxNumber\":56,\"syntaxType\":57,\"syntaxOperator\":58,\"syntaxPunctuation\":59,\"thinkingOff\":60,\"thinkingMinimal\":61,\"thinkingLow\":62,\"thinkingMedium\":63,\"thinkingHigh\":64,\"thinkingXhigh\":65,\"bashMode\":66},\"export\":{\"pageBg\":\"#fff\",\"cardBg\":\"toString\"}}",
+   "ok": {
+    "name": "fixture",
+    "appearance": "light",
+    "tokens": {
+     "accent": [
+      16,
+      16
+     ],
+     "border": [
+      17,
+      17
+     ],
+     "borderAccent": [
+      18,
+      18
+     ],
+     "borderMuted": [
+      19,
+      19
+     ],
+     "success": [
+      20,
+      20
+     ],
+     "error": [
+      21,
+      21
+     ],
+     "warning": [
+      22,
+      22
+     ],
+     "muted": [
+      23,
+      23
+     ],
+     "dim": [
+      24,
+      24
+     ],
+     "text": [
+      25,
+      25
+     ],
+     "thinkingText": [
+      26,
+      26
+     ],
+     "scrollbarTrack": [
+      23,
+      23
+     ],
+     "scrollbarThumb": [
+      25,
+      25
+     ],
+     "selectedBg": [
+      27,
+      27
+     ],
+     "searchMatchBg": [
+      27,
+      27
+     ],
+     "searchMatchText": [
+      25,
+      25
+     ],
+     "userMessageBg": [
+      28,
+      28
+     ],
+     "userMessageText": [
+      29,
+      29
+     ],
+     "customMessageBg": [
+      30,
+      30
+     ],
+     "customMessageText": [
+      31,
+      31
+     ],
+     "customMessageLabel": [
+      32,
+      32
+     ],
+     "toolPendingBg": [
+      33,
+      33
+     ],
+     "toolSuccessBg": [
+      34,
+      34
+     ],
+     "toolErrorBg": [
+      35,
+      35
+     ],
+     "toolTitle": [
+      36,
+      36
+     ],
+     "toolOutput": [
+      37,
+      37
+     ],
+     "mdHeading": [
+      38,
+      38
+     ],
+     "mdLink": [
+      39,
+      39
+     ],
+     "mdLinkUrl": [
+      40,
+      40
+     ],
+     "mdCode": [
+      41,
+      41
+     ],
+     "mdCodeBlock": [
+      42,
+      42
+     ],
+     "mdCodeBlockBorder": [
+      43,
+      43
+     ],
+     "mdQuote": [
+      44,
+      44
+     ],
+     "mdQuoteBorder": [
+      45,
+      45
+     ],
+     "mdHr": [
+      46,
+      46
+     ],
+     "mdListBullet": [
+      47,
+      47
+     ],
+     "toolDiffAdded": [
+      48,
+      48
+     ],
+     "toolDiffRemoved": [
+      49,
+      49
+     ],
+     "toolDiffContext": [
+      50,
+      50
+     ],
+     "syntaxComment": [
+      51,
+      51
+     ],
+     "syntaxKeyword": [
+      52,
+      52
+     ],
+     "syntaxFunction": [
+      53,
+      53
+     ],
+     "syntaxVariable": [
+      54,
+      54
+     ],
+     "syntaxString": [
+      55,
+      55
+     ],
+     "syntaxNumber": [
+      56,
+      56
+     ],
+     "syntaxType": [
+      57,
+      57
+     ],
+     "syntaxOperator": [
+      58,
+      58
+     ],
+     "syntaxPunctuation": [
+      59,
+      59
+     ],
+     "thinkingOff": [
+      60,
+      60
+     ],
+     "thinkingMinimal": [
+      61,
+      61
+     ],
+     "thinkingLow": [
+      62,
+      62
+     ],
+     "thinkingMedium": [
+      63,
+      63
+     ],
+     "thinkingHigh": [
+      64,
+      64
+     ],
+     "thinkingXhigh": [
+      65,
+      65
+     ],
+     "thinkingMax": [
+      65,
+      65
+     ],
+     "bashMode": [
+      66,
+      66
+     ]
+    },
+    "export": {}
+   }
+  },
+  {
+   "label": "export-unchecked-index.json",
+   "source": "{\"name\":\"x\",\"vars\":{\"a\\nb\":300},\"colors\":{\"accent\":16,\"border\":17,\"borderAccent\":18,\"borderMuted\":19,\"success\":20,\"error\":21,\"warning\":22,\"muted\":23,\"dim\":24,\"text\":25,\"thinkingText\":26,\"selectedBg\":27,\"userMessageBg\":28,\"userMessageText\":29,\"customMessageBg\":30,\"customMessageText\":31,\"customMessageLabel\":32,\"toolPendingBg\":33,\"toolSuccessBg\":34,\"toolErrorBg\":35,\"toolTitle\":36,\"toolOutput\":37,\"mdHeading\":38,\"mdLink\":39,\"mdLinkUrl\":40,\"mdCode\":41,\"mdCodeBlock\":42,\"mdCodeBlockBorder\":43,\"mdQuote\":44,\"mdQuoteBorder\":45,\"mdHr\":46,\"mdListBullet\":47,\"toolDiffAdded\":48,\"toolDiffRemoved\":49,\"toolDiffContext\":50,\"syntaxComment\":51,\"syntaxKeyword\":52,\"syntaxFunction\":53,\"syntaxVariable\":54,\"syntaxString\":55,\"syntaxNumber\":56,\"syntaxType\":57,\"syntaxOperator\":58,\"syntaxPunctuation\":59,\"thinkingOff\":60,\"thinkingMinimal\":61,\"thinkingLow\":62,\"thinkingMedium\":63,\"thinkingHigh\":64,\"thinkingXhigh\":65,\"bashMode\":66},\"export\":{\"pageBg\":\"#fff\",\"cardBg\":\"a\\nb\"}}",
+   "ok": {
+    "name": "x",
+    "appearance": "light",
+    "tokens": {
+     "accent": [
+      16,
+      16
+     ],
+     "border": [
+      17,
+      17
+     ],
+     "borderAccent": [
+      18,
+      18
+     ],
+     "borderMuted": [
+      19,
+      19
+     ],
+     "success": [
+      20,
+      20
+     ],
+     "error": [
+      21,
+      21
+     ],
+     "warning": [
+      22,
+      22
+     ],
+     "muted": [
+      23,
+      23
+     ],
+     "dim": [
+      24,
+      24
+     ],
+     "text": [
+      25,
+      25
+     ],
+     "thinkingText": [
+      26,
+      26
+     ],
+     "scrollbarTrack": [
+      23,
+      23
+     ],
+     "scrollbarThumb": [
+      25,
+      25
+     ],
+     "selectedBg": [
+      27,
+      27
+     ],
+     "searchMatchBg": [
+      27,
+      27
+     ],
+     "searchMatchText": [
+      25,
+      25
+     ],
+     "userMessageBg": [
+      28,
+      28
+     ],
+     "userMessageText": [
+      29,
+      29
+     ],
+     "customMessageBg": [
+      30,
+      30
+     ],
+     "customMessageText": [
+      31,
+      31
+     ],
+     "customMessageLabel": [
+      32,
+      32
+     ],
+     "toolPendingBg": [
+      33,
+      33
+     ],
+     "toolSuccessBg": [
+      34,
+      34
+     ],
+     "toolErrorBg": [
+      35,
+      35
+     ],
+     "toolTitle": [
+      36,
+      36
+     ],
+     "toolOutput": [
+      37,
+      37
+     ],
+     "mdHeading": [
+      38,
+      38
+     ],
+     "mdLink": [
+      39,
+      39
+     ],
+     "mdLinkUrl": [
+      40,
+      40
+     ],
+     "mdCode": [
+      41,
+      41
+     ],
+     "mdCodeBlock": [
+      42,
+      42
+     ],
+     "mdCodeBlockBorder": [
+      43,
+      43
+     ],
+     "mdQuote": [
+      44,
+      44
+     ],
+     "mdQuoteBorder": [
+      45,
+      45
+     ],
+     "mdHr": [
+      46,
+      46
+     ],
+     "mdListBullet": [
+      47,
+      47
+     ],
+     "toolDiffAdded": [
+      48,
+      48
+     ],
+     "toolDiffRemoved": [
+      49,
+      49
+     ],
+     "toolDiffContext": [
+      50,
+      50
+     ],
+     "syntaxComment": [
+      51,
+      51
+     ],
+     "syntaxKeyword": [
+      52,
+      52
+     ],
+     "syntaxFunction": [
+      53,
+      53
+     ],
+     "syntaxVariable": [
+      54,
+      54
+     ],
+     "syntaxString": [
+      55,
+      55
+     ],
+     "syntaxNumber": [
+      56,
+      56
+     ],
+     "syntaxType": [
+      57,
+      57
+     ],
+     "syntaxOperator": [
+      58,
+      58
+     ],
+     "syntaxPunctuation": [
+      59,
+      59
+     ],
+     "thinkingOff": [
+      60,
+      60
+     ],
+     "thinkingMinimal": [
+      61,
+      61
+     ],
+     "thinkingLow": [
+      62,
+      62
+     ],
+     "thinkingMedium": [
+      63,
+      63
+     ],
+     "thinkingHigh": [
+      64,
+      64
+     ],
+     "thinkingXhigh": [
+      65,
+      65
+     ],
+     "thinkingMax": [
+      65,
+      65
+     ],
+     "bashMode": [
+      66,
+      66
+     ]
+    },
+    "export": {}
+   }
   },
   {
    "label": "parse-trailing-comma.json",

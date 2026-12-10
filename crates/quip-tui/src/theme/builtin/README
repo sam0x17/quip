@@ -8,3 +8,4 @@ light.json  dist/modes/interactive/theme/light.json
 
 To update them, copy both files from the new Pi release, record their hashes here, and
 regenerate ../../../tests/fixtures/pi-theme.json with pi-theme.mjs from the same release.
+The oracle tests fail if either file differs from the text Pi loaded or its hash is missing here.

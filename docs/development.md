@@ -1113,14 +1113,17 @@ The terminal's theme reader follows Pi 1.8.0's theme code, recorded in
 it produced that file by running the installed Pi on synthetic input. The file
 holds:
 
+- Pi's 56 theme tokens;
 - 90 colors in hex, 256-color and truecolor form;
-- Pi's built-in `dark` and `light` themes per token;
-- the result or exact error for 85 theme documents loaded through Pi's own file
-  loader;
+- the text of Pi's built-in `dark` and `light` themes, with their colors per token
+  and their HTML export colors;
+- the result or exact error for 96 theme documents loaded through Pi's own file
+  loader, with the HTML export colors of each one that loads;
 - 21 theme settings and 28 `COLORFGBG` values;
 - the SHA-256 of every Pi module that ran.
 
-Unit tests compare the Rust reader with it. Recapture it with the pinned Pi:
+Unit tests compare the Rust reader with it and check these counts, so a
+truncated recapture fails. Recapture it with the pinned Pi:
 
 ```bash
 HOME="$(mktemp -d)" node crates/quip-tui/tests/fixtures/pi-theme.mjs \

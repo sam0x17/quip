@@ -63,6 +63,44 @@ fn assert_tokens(label: &str, theme: &file::ResolvedTheme, expected: &Value) {
     }
 }
 
+/// Pi's `getThemeExportColors`, where an unset color is absent.
+fn assert_export(label: &str, export: &file::ExportColors, expected: &Value) {
+    let expected = expected
+        .as_object()
+        .unwrap_or_else(|| panic!("{label}: no export colors in the oracle"));
+    for (actual, key) in [
+        (&export.page_bg, "pageBg"),
+        (&export.card_bg, "cardBg"),
+        (&export.info_bg, "infoBg"),
+    ] {
+        assert_eq!(
+            actual.as_deref(),
+            expected.get(key).map(|value| value.as_str().unwrap()),
+            "{label} export {key}"
+        );
+    }
+}
+
+#[test]
+fn oracle_holds_every_documented_case() {
+    // The counts in docs/development.md; a truncated recapture fails here.
+    let count = |key: &str| oracle()[key].as_array().unwrap().len();
+    assert_eq!(count("tokens"), 56);
+    assert_eq!(count("colors"), 90);
+    assert_eq!(count("documents"), 96);
+    assert_eq!(count("settings"), 21);
+    assert_eq!(count("colorfgbg"), 28);
+    let documents = oracle()["documents"].as_array().unwrap();
+    let loaded = documents.iter().filter(|case| case.get("ok").is_some());
+    assert_eq!(loaded.clone().count(), 30);
+    let exported = loaded.filter(|case| {
+        case["ok"]["export"]
+            .as_object()
+            .is_some_and(|export| !export.is_empty())
+    });
+    assert_eq!(exported.count(), 5);
+}
+
 #[test]
 fn oracle_was_captured_from_pi_1_8_0() {
     let oracle = oracle();
@@ -77,7 +115,11 @@ fn oracle_was_captured_from_pi_1_8_0() {
         assert!(oracle["sources"][path].is_string(), "{path}");
     }
     let readme = include_str!("builtin/README");
-    for (name, _) in BUILTINS {
+    for (name, source) in BUILTINS {
+        assert_eq!(
+            source, oracle["builtins"][name]["source"],
+            "builtin/{name}.json differs from the file Pi loaded"
+        );
         let hash = oracle["sources"][format!("dist/modes/interactive/theme/{name}.json")]
             .as_str()
             .unwrap();
@@ -160,19 +202,7 @@ fn builtins_match_pi() {
                 token.name
             );
         }
-        let export = theme.export();
-        assert_eq!(
-            export.page_bg.as_deref(),
-            expected["export"]["pageBg"].as_str()
-        );
-        assert_eq!(
-            export.card_bg.as_deref(),
-            expected["export"]["cardBg"].as_str()
-        );
-        assert_eq!(
-            export.info_bg.as_deref(),
-            expected["export"]["infoBg"].as_str()
-        );
+        assert_export(name, theme.export(), &expected["export"]);
     }
     assert_eq!(builtin("system"), None);
 }
@@ -204,6 +234,7 @@ fn theme_documents_load_or_fail_as_pi_does() {
             "{label}"
         );
         assert_tokens(label, &theme, &expected["tokens"]);
+        assert_export(label, theme.export(), &expected["export"]);
     }
 }
 
