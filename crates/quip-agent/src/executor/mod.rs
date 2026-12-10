@@ -837,12 +837,6 @@ impl Executor {
                     delay_ms,
                 } => (attempt, max_attempts, delay_ms),
             };
-            // Calls are minted only for an accepted response, and each one
-            // settles before the next request.
-            debug_assert!(
-                prior_tools.pending.is_empty(),
-                "a model retry must not follow accepted tool calls"
-            );
             // Journal the schedule first, so the failed attempt names only a
             // retry that the journal accepted.
             let scheduled = self

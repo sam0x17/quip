@@ -626,6 +626,48 @@ async fn a_schedule_refused_by_a_pause_records_no_retry_on_the_attempt() {
 }
 
 #[tokio::test]
+async fn a_schedule_refused_for_an_unsettled_tool_blocks_with_a_reason() {
+    let server = FakeServer::start(vec![unavailable()]).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let clock = Arc::new(TestClock::default());
+    enable_retry(&mut fixture, clock.clone());
+    // No executor path prepares a tool here; the hook breaks R2 on purpose
+    // so the journal's refusal is exercised.
+    *fixture.journal.before_retry_schedule.lock().unwrap() = Some(Box::new(|store, lease| {
+        store
+            .execute(
+                &CommandRequest::new(Command::PrepareTool {
+                    lease,
+                    id: ToolInvocationId::new(),
+                    call_id: "call_unsettled".into(),
+                    name: "write".into(),
+                    arguments: json!({}),
+                    effect: EffectKind::Mutating,
+                }),
+                1_000,
+            )
+            .unwrap();
+    }));
+    let TurnOutcome::Blocked { reason } = run(&fixture, Cancellation::new()).await else {
+        panic!("a refused schedule must block");
+    };
+    assert_eq!(
+        reason,
+        "a model retry cannot be scheduled while a tool of this run is unsettled"
+    );
+    assert!(clock.delays().is_empty());
+    let run = fixture.saved_run();
+    assert_eq!(run.state, RunState::Blocked);
+    assert_eq!(run.reason.as_deref(), Some(reason.as_str()));
+    assert_eq!(run.model_retry, None);
+    assert_eq!(
+        failures(&fixture),
+        [Some((Some(TransientCause::ServerError), None))]
+    );
+    assert_eq!(server.finish().await.len(), 1);
+}
+
+#[tokio::test]
 async fn a_transient_token_count_failure_uses_the_same_budget() {
     let server = FakeServer::start(vec![
         unavailable(),

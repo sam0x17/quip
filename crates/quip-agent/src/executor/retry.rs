@@ -14,6 +14,11 @@ use std::time::Duration;
 /// The reason a run pauses when its backoff is cancelled (Pi's `finalError`).
 pub const RETRY_CANCELLED_REASON: &str = "Retry cancelled";
 
+/// The reason a run blocks when the journal refuses a retry because a tool of
+/// the run is unsettled.
+const UNSETTLED_TOOL_REASON: &str =
+    "a model retry cannot be scheduled while a tool of this run is unsettled";
+
 /// Pi's agent-level `retry.*` settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RetryPolicy {
@@ -154,6 +159,12 @@ impl Executor {
         {
             Ok(_) => Ok(None),
             Err(_) if self.pause_pending(lease).await? => Ok(Some(Refusal::Pause)),
+            // Calls are minted only for an accepted response, and each one
+            // settles before the next request, so the journal's R2 check
+            // should never refuse. If it does, the run blocks with a reason.
+            Err(_) if self.has_unsettled_tool(lease.run_id).await? => {
+                Ok(Some(Refusal::UnsettledTool))
+            }
             Err(error) => Err(error),
         }
     }
@@ -237,6 +248,23 @@ impl Executor {
             && matches!(run.state, RunState::Running | RunState::Waiting)
             && run.pause_requested)
     }
+
+    async fn has_unsettled_tool(&self, run: RunId) -> Result<bool, ExecutorError> {
+        let mut after = None;
+        loop {
+            let page = self
+                .journal
+                .list_run_tools(run, after, MAX_QUERY_ITEMS)
+                .await?;
+            let Some(last) = page.last() else {
+                return Ok(false);
+            };
+            if page.iter().any(|tool| tool.state != ToolState::Settled) {
+                return Ok(true);
+            }
+            after = Some(last.id);
+        }
+    }
 }
 
 /// A journal refusal of a retry that stops the run.
@@ -244,6 +272,8 @@ impl Executor {
 pub(super) enum Refusal {
     /// A pause request is pending.
     Pause,
+    /// A tool of the run is unsettled, which R2 forbids before a retry.
+    UnsettledTool,
 }
 
 impl Refusal {
@@ -254,6 +284,7 @@ impl Refusal {
     ) -> Result<TurnOutcome, ExecutorError> {
         match self {
             Self::Pause => executor.pause(lease, "user requested pause").await,
+            Self::UnsettledTool => executor.block(lease, UNSETTLED_TOOL_REASON).await,
         }
     }
 }
