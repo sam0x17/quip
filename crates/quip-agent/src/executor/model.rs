@@ -120,6 +120,33 @@ impl Executor {
         Ok(Compacted::Committed)
     }
 
+    /// Whether the compaction a request limit starts would bring the request
+    /// within its limits. It summarizes everything before the newest message
+    /// or tool group, so a limit that group exceeds on its own remains.
+    pub(super) fn compaction_clears_limit(
+        &self,
+        loaded: &LoadedContext,
+        policy: CompactionPolicy,
+        costs: &ContextCosts,
+        options: &RequestOptions,
+    ) -> bool {
+        let projection = &loaded.projection;
+        let Ok(Some(plan)) = compaction::plan_compaction(
+            projection,
+            loaded.branch.context_revision,
+            policy,
+            costs.clone(),
+            CompactionReason::RequestLimit,
+        ) else {
+            return false;
+        };
+        let kept = plan
+            .first_kept
+            .and_then(|kept| projection.message_source_ids().position(|id| id == kept))
+            .unwrap_or(projection.messages.len());
+        bridge::prepare_request_from(projection, kept, &self.blobs, options).is_ok()
+    }
+
     pub(super) async fn compaction_failure(
         &self,
         lease: RunLease,

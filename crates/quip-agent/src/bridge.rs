@@ -71,10 +71,23 @@ pub fn prepare_request(
     blobs: &BlobStore,
     options: &RequestOptions,
 ) -> Result<CompletionRequest, BridgeError> {
+    prepare_request_from(projection, 0, blobs, options)
+}
+
+/// [`prepare_request`] with only the projection's messages from index
+/// `first` on, as a compaction that keeps them would leave the request
+/// before its summary is added.
+pub fn prepare_request_from(
+    projection: &NativeProjection,
+    first: usize,
+    blobs: &BlobStore,
+    options: &RequestOptions,
+) -> Result<CompletionRequest, BridgeError> {
     if !projection.issues.is_empty() {
         return Err(BridgeError::UnresolvedContext(projection.issues.len()));
     }
-    if projection.messages.len() >= options.max_messages {
+    let conversation = projection.messages.get(first..).unwrap_or_default();
+    if conversation.len() >= options.max_messages {
         return Err(BridgeError::Limit("message count"));
     }
     let mut budget = Budget {
@@ -88,18 +101,12 @@ pub fn prepare_request(
         budget.text(text.len().saturating_add(2))?;
     }
     let prompt = projection.system.render_prompt();
-    budget.text(
-        projection
-            .messages
-            .len()
-            .saturating_add(1)
-            .saturating_mul(128),
-    )?;
-    let mut messages = Vec::with_capacity(projection.messages.len() + 1);
+    budget.text(conversation.len().saturating_add(1).saturating_mul(128))?;
+    let mut messages = Vec::with_capacity(conversation.len() + 1);
     if !prompt.is_empty() {
         messages.push(RequestMessage::system(prompt));
     }
-    for message in &projection.messages {
+    for message in conversation {
         let mut text = String::new();
         let mut thinking = String::new();
         let mut tool_text_seen = false;

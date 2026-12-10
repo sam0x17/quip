@@ -583,7 +583,18 @@ impl Executor {
                             {
                                 if !policy.automatic() {
                                     drop(permit);
-                                    return self.block(lease, AUTO_COMPACTION_OFF_REASON).await;
+                                    // Compaction is the advice only where it
+                                    // would remove the excess; a newest
+                                    // message over the limit blocks with the
+                                    // limit, as it does after compaction.
+                                    let reason = if self
+                                        .compaction_clears_limit(&loaded, policy, &costs, &options)
+                                    {
+                                        AUTO_COMPACTION_OFF_REASON.to_owned()
+                                    } else {
+                                        error.to_string()
+                                    };
+                                    return self.block(lease, reason).await;
                                 }
                                 progress.phase(TurnPhase::Compacting);
                                 match self

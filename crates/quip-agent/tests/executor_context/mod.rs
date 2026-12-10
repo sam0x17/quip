@@ -112,15 +112,9 @@ async fn with_auto_compaction_off_a_counted_capacity_error_blocks() {
     assert!(requests[0].get("add_generation_prompt").is_some());
 }
 
-#[tokio::test]
-async fn with_auto_compaction_off_a_request_limit_blocks() {
-    let server = FakeServer::start(Vec::new()).await;
-    let mut fixture = Fixture::new(server.endpoint.clone());
-    auto_compaction_off(&mut fixture);
-    // Two images in a request that allows one: compaction would otherwise
-    // summarize everything before the newest message.
-    let mut message = Message::text(Role::User, "Compare these screenshots.");
-    for seed in 0..2_u8 {
+fn screenshot(fixture: &Fixture, text: &str, seeds: std::ops::Range<u8>) -> NodePayload {
+    let mut message = Message::text(Role::User, text);
+    for seed in seeds {
         let source = fixture
             .executor
             .blobs
@@ -128,15 +122,95 @@ async fn with_auto_compaction_off_a_request_limit_blocks() {
             .unwrap();
         message.content.push(ContentBlock::Image { source });
     }
-    fixture.append(NodePayload::Message(Message::text(
-        Role::Assistant,
-        "Send the screenshots.",
-    )));
-    fixture.append(NodePayload::Message(message));
-    fixture.executor.request_options.max_images = 1;
-    let outcome = run(&fixture).await;
-    blocked_without_compaction(&fixture, outcome);
-    assert!(server.finish().await.is_empty(), "no model request is sent");
+    NodePayload::Message(message)
+}
+
+#[tokio::test]
+async fn with_auto_compaction_off_a_request_limit_compaction_clears_blocks() {
+    // Two images in a request that allows one. Automatic compaction
+    // summarizes the earlier one and keeps the newest message with its
+    // image; with it off the run blocks and says to compact.
+    for automatic in [true, false] {
+        let server = FakeServer::start(if automatic {
+            vec![answer("The user sent a screenshot."), answer("Compared.")]
+        } else {
+            Vec::new()
+        })
+        .await;
+        let mut fixture = Fixture::new(server.endpoint.clone());
+        if !automatic {
+            auto_compaction_off(&mut fixture);
+        }
+        fixture.append(NodePayload::Message(Message::text(
+            Role::Assistant,
+            "Send the first screenshot.",
+        )));
+        fixture.append(screenshot(&fixture, "Here is the first one.", 0..1));
+        fixture.append(NodePayload::Message(Message::text(
+            Role::Assistant,
+            "Send the second one.",
+        )));
+        fixture.append(screenshot(&fixture, "Compare it with this one.", 1..2));
+        fixture.executor.request_options.max_images = 1;
+        let outcome = run(&fixture).await;
+        let requests = server.finish().await;
+        if automatic {
+            assert_eq!(outcome, TurnOutcome::Completed);
+            assert_eq!(checkpoints(&fixture), 1);
+            assert_eq!(requests.len(), 2, "a summary and the request");
+            let images = requests[1]["messages"]
+                .to_string()
+                .matches("\"type\":\"image_url\"")
+                .count();
+            assert_eq!(images, 1, "the newest image reaches the model");
+        } else {
+            blocked_without_compaction(&fixture, outcome);
+            assert!(requests.is_empty(), "no model request is sent");
+        }
+    }
+}
+
+#[tokio::test]
+async fn with_auto_compaction_off_a_newest_message_over_a_request_limit_blocks_with_the_limit() {
+    // Both images are in the newest message, which compaction keeps.
+    // Automatic compaction summarizes the rest and still blocks with the
+    // limit; with it off the run blocks with the limit at once, since
+    // /compact would not help either.
+    let reason = "request exceeds the image byte/count limit";
+    for automatic in [true, false] {
+        let server = FakeServer::start(if automatic {
+            vec![answer("The user asked for screenshots.")]
+        } else {
+            Vec::new()
+        })
+        .await;
+        let mut fixture = Fixture::new(server.endpoint.clone());
+        if !automatic {
+            auto_compaction_off(&mut fixture);
+        }
+        fixture.append(NodePayload::Message(Message::text(
+            Role::Assistant,
+            "Send the screenshots.",
+        )));
+        fixture.append(screenshot(&fixture, "Compare these screenshots.", 0..2));
+        fixture.executor.request_options.max_images = 1;
+        assert_eq!(
+            run(&fixture).await,
+            TurnOutcome::Blocked {
+                reason: reason.into()
+            }
+        );
+        let run = fixture.saved_run();
+        assert_eq!(run.state, RunState::Blocked);
+        assert_eq!(run.reason.as_deref(), Some(reason));
+        let requests = server.finish().await;
+        if automatic {
+            assert_eq!((checkpoints(&fixture), requests.len()), (1, 1));
+        } else {
+            assert_eq!(checkpoints(&fixture), 0, "nothing may compact on its own");
+            assert!(requests.is_empty(), "no model request is sent");
+        }
+    }
 }
 
 #[tokio::test]
