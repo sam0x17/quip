@@ -612,13 +612,6 @@ pub(crate) struct Selector {
     selected: usize,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "/mcp reconnect's server choice is the selector's first user"
-    )
-)]
 impl Selector {
     pub(crate) fn new(title: impl Into<String>, options: Vec<String>) -> Self {
         Self {
@@ -631,6 +624,13 @@ impl Selector {
 
     /// Pi's `opts.description`: a blank row and this text, wrapped, between
     /// the title and the options. An empty description shows nothing.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "kept for the questions that reuse the selector, such as the trust prompt"
+        )
+    )]
     pub(crate) fn with_description(mut self, description: impl Into<String>) -> Self {
         self.description = description.into();
         self
@@ -640,6 +640,13 @@ impl Selector {
         self.selected
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "kept for the questions that reuse the selector, such as the trust prompt"
+        )
+    )]
     pub(crate) fn selected_option(&self) -> Option<&str> {
         self.options.get(self.selected).map(String::as_str)
     }

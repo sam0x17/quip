@@ -881,31 +881,429 @@ fn the_dock_leaves_the_transcript_five_rows_and_the_wheel_scrolls_the_transcript
 }
 
 #[test]
-fn mcp_needs_a_chat_and_answers_arguments_with_pi_usage() {
+fn mcp_needs_a_chat_and_answers_other_arguments_with_pi_usage() {
     let mut app = App::default();
     let (actions, mut messages) = mpsc::channel(8);
-    app.editor.set_text("/mcp").unwrap();
-    assert!(!app.command("/mcp", &actions));
-    assert_eq!(app.status, "Open a chat before using /mcp.");
-    assert_eq!(app.editor.text(), "/mcp");
-    assert!(messages.try_recv().is_err());
+    for draft in ["/mcp", "/mcp reconnect notes"] {
+        app.editor.set_text(draft).unwrap();
+        assert!(!app.command(draft, &actions));
+        assert_eq!(app.status, "Open a chat before using /mcp.");
+        assert_eq!(app.editor.text(), draft);
+        assert!(messages.try_recv().is_err());
+    }
 
+    let usage =
+        " Warning: Usage: /mcp, /mcp login [server], /mcp logout [server], /mcp reconnect [server]";
+    // Pi's handler: an unknown action, or a word after the server.
+    for draft in [
+        "/mcp foo",
+        "/mcp foo bar",
+        "/mcp reconnect notes now",
+        "/mcp login a b",
+    ] {
+        let mut app = attached();
+        app.editor.set_text(draft).unwrap();
+        app.command(draft, &actions);
+        assert!(app.mcp.panel.is_none());
+        assert!(app.editor.is_empty());
+        assert!(messages.try_recv().is_err());
+        assert_eq!(transcript(&mut app, 100), ["", usage], "{draft}");
+    }
+}
+
+#[test]
+fn mcp_subcommands_ask_the_worker_for_the_chats_view() {
     let mut app = attached();
-    app.editor.set_text("/mcp reconnect notes").unwrap();
-    app.command("/mcp reconnect notes", &actions);
+    let session_id = app.session.as_ref().unwrap().id;
+    let (actions, mut messages) = mpsc::channel(8);
+    for (draft, command) in [
+        ("/mcp reconnect", McpCommand::Reconnect(None)),
+        (
+            "/mcp  reconnect   notes ",
+            McpCommand::Reconnect(Some("notes".into())),
+        ),
+        ("/mcp login", McpCommand::Login(None)),
+        (
+            "/mcp logout lightpanda",
+            McpCommand::Logout(Some("lightpanda".into())),
+        ),
+    ] {
+        app.editor.set_text(draft).unwrap();
+        app.status = "earlier".into();
+        assert!(!app.command(draft, &actions));
+        assert!(app.editor.is_empty());
+        assert!(app.status.is_empty());
+        match messages.try_recv() {
+            Ok(Action::McpCommand {
+                session_id: id,
+                command: sent,
+            }) => assert_eq!((id, sent), (session_id, command), "{draft}"),
+            _ => panic!("{draft} sent nothing"),
+        }
+    }
     assert!(app.mcp.panel.is_none());
-    assert!(app.editor.is_empty());
+    assert!(transcript(&mut app, 100).is_empty());
+}
+
+/// The servers of `view` with only the named ones kept, in this order.
+fn only(session_id: SessionId, names: &[&str]) -> McpSessionView {
+    let mut view = view(session_id);
+    view.servers
+        .retain(|row| names.contains(&row.name.as_str()));
+    view
+}
+
+fn target(view: &McpSessionView, name: &str) -> McpReconnect {
+    let row = view.servers.iter().find(|row| row.name == name).unwrap();
+    McpReconnect {
+        session_id: view.session_id,
+        name: name.into(),
+        server: row.server.clone(),
+        expected_attempt: row.attempt,
+    }
+}
+
+#[test]
+fn subcommands_pick_servers_as_pi_does() {
+    let id = SessionId::new();
+    let all = view(id);
+    let reconnect = |name: Option<&str>| McpCommand::Reconnect(name.map(Into::into));
+    let none = Picked::Status("No enabled MCP server to reconnect.".into());
+    let sign_in =
+        "MCP sign-in is not supported. Configure a bearer credential with auth in settings.toml.";
+    // A named server must exist and have a connection to reconnect.
+    assert_eq!(
+        pick(id, &reconnect(Some("nope")), &all),
+        Picked::Error("No MCP server named \"nope\".".into())
+    );
+    assert_eq!(
+        pick(id, &reconnect(Some("off")), &all),
+        Picked::Error("No enabled MCP server to reconnect.".into())
+    );
+    for name in ["notes", "broken", "lightpanda", "Zed_1"] {
+        assert_eq!(
+            pick(id, &reconnect(Some(name)), &all),
+            Picked::Reconnect(target(&all, name))
+        );
+    }
+    assert_eq!(target(&all, "notes").expected_attempt, 2);
+    assert_eq!(target(&all, "lightpanda").server, McpServerRef::Lightpanda);
+    // Without a name: the only candidate, or the only failed or
+    // disconnected one, or else a question over every candidate in the
+    // view's order.
+    assert_eq!(
+        pick(id, &reconnect(None), &all),
+        Picked::Choose(
+            ["notes", "broken", "lightpanda", "Zed_1", "zed-2"]
+                .map(|name| target(&all, name))
+                .to_vec()
+        )
+    );
+    let mixed = only(id, &["notes", "broken", "lightpanda"]);
+    assert_eq!(
+        pick(id, &reconnect(None), &mixed),
+        Picked::Reconnect(target(&mixed, "broken"))
+    );
+    let single = only(id, &["off", "notes"]);
+    assert_eq!(
+        pick(id, &reconnect(None), &single),
+        Picked::Reconnect(target(&single, "notes"))
+    );
+    let healthy = only(id, &["notes", "lightpanda"]);
+    assert!(
+        matches!(pick(id, &reconnect(None), &healthy), Picked::Choose(servers) if servers.len() == 2)
+    );
+    // Disabled, starting and unavailable servers have no connection.
+    let mut idle = only(id, &["off", "notes"]);
+    idle.servers[0].state = McpConnectionState::Starting;
+    idle.servers.push(server(
+        "far",
+        McpConnectionState::Unavailable {
+            reason: "Restart the Quip daemon to start Lightpanda.".into(),
+        },
+    ));
+    idle.servers
+        .push(server("off", McpConnectionState::Disabled));
+    assert_eq!(pick(id, &reconnect(None), &idle), none);
+    assert_eq!(
+        pick(id, &reconnect(Some("far")), &idle),
+        Picked::Error("No enabled MCP server to reconnect.".into())
+    );
+    // No server signs in with OAuth.
+    for command in [McpCommand::Login(None), McpCommand::Logout(None)] {
+        assert_eq!(pick(id, &command, &all), Picked::Status(sign_in.into()));
+    }
+    for command in [
+        McpCommand::Login(Some("notes".into())),
+        McpCommand::Logout(Some("off".into())),
+    ] {
+        assert_eq!(pick(id, &command, &all), Picked::Error(sign_in.into()));
+    }
+    assert_eq!(
+        pick(id, &McpCommand::Logout(Some("nope".into())), &all),
+        Picked::Error("No MCP server named \"nope\".".into())
+    );
+}
+
+fn command(session_id: SessionId, command: McpCommand, view: McpSessionView) -> Update {
+    Update::McpSession {
+        session_id,
+        update: McpUpdate::Command {
+            command,
+            view: Ok(Box::new(view)),
+        },
+    }
+}
+
+#[test]
+fn a_picked_server_is_reconnected_and_its_outcome_reported() {
+    let mut app = attached();
+    let session_id = app.session.as_ref().unwrap().id;
+    let (actions, mut messages) = mpsc::channel(8);
+    let mixed = only(session_id, &["notes", "broken"]);
+    app.update(command(
+        session_id,
+        McpCommand::Reconnect(None),
+        mixed.clone(),
+    ));
+    assert!(messages.try_recv().is_err(), "sent after the update");
+    app.send_mcp_reconnects(&actions);
+    match messages.try_recv() {
+        Ok(Action::McpReconnect(request)) => assert_eq!(request, target(&mixed, "broken")),
+        _ => panic!("nothing reconnected"),
+    }
     assert!(messages.try_recv().is_err());
-    let rows: Vec<_> = app
-        .inline_document(100, 40)
+    assert!(!app.mcp.is_open());
+    // Pi's status with the server's state, or the failure's first line.
+    let reconnected = |state, view: Result<McpSessionView, String>| Update::McpSession {
+        session_id,
+        update: McpUpdate::Reconnected {
+            name: "broken".into(),
+            server: McpServerRef::Configured("broken".into()),
+            view: view.map(|mut view| {
+                view.servers[1].state = state;
+                Box::new(view)
+            }),
+        },
+    };
+    let mut many = mixed.clone();
+    many.servers[1].tools = vec![
+        McpToolView {
+            name: "a".into(),
+            description: String::new(),
+        };
+        2
+    ];
+    app.update(reconnected(McpConnectionState::Connected, Ok(many)));
+    app.update(reconnected(
+        McpConnectionState::Failed {
+            error: "spawn /nope ENOENT\nmore".into(),
+        },
+        Ok(mixed.clone()),
+    ));
+    app.update(reconnected(McpConnectionState::Disabled, Ok(mixed.clone())));
+    app.update(reconnected(
+        McpConnectionState::Connecting,
+        Ok(mixed.clone()),
+    ));
+    app.update(reconnected(
+        McpConnectionState::Connected,
+        Err("Lost connection to the Quip daemon.".into()),
+    ));
+    let mut gone = mixed.clone();
+    gone.servers.truncate(1);
+    app.update(Update::McpSession {
+        session_id,
+        update: McpUpdate::Reconnected {
+            name: "broken".into(),
+            server: McpServerRef::Configured("broken".into()),
+            view: Ok(Box::new(gone)),
+        },
+    });
+    // Another chat's outcome is not this chat's.
+    app.update(Update::McpSession {
+        session_id: SessionId::new(),
+        update: McpUpdate::Reconnected {
+            name: "broken".into(),
+            server: McpServerRef::Configured("broken".into()),
+            view: Err("elsewhere".into()),
+        },
+    });
+    assert_eq!(
+        transcript(&mut app, 100),
+        [
+            "",
+            " Reconnected to MCP server \"broken\" (connected · 2 tools).",
+            "",
+            " Error: spawn /nope ENOENT",
+            "",
+            " Error: MCP server \"broken\" is disabled.",
+            "",
+            " Error: MCP server \"broken\" is still connecting.",
+            "",
+            " Error: Lost connection to the Quip daemon.",
+            "",
+            " Error: No MCP server named \"broken\".",
+        ]
+    );
+}
+
+#[test]
+fn subcommand_answers_show_as_pi_notices() {
+    let mut app = attached();
+    let session_id = app.session.as_ref().unwrap().id;
+    let (actions, mut messages) = mpsc::channel(8);
+    let all = view(session_id);
+    app.update(command(session_id, McpCommand::Login(None), all.clone()));
+    app.update(command(
+        session_id,
+        McpCommand::Reconnect(Some("nope".into())),
+        all.clone(),
+    ));
+    app.update(command(
+        session_id,
+        McpCommand::Reconnect(None),
+        only(session_id, &["off"]),
+    ));
+    app.update(Update::McpSession {
+        session_id,
+        update: McpUpdate::Command {
+            command: McpCommand::Logout(None),
+            view: Err("Lost connection to the Quip daemon.".into()),
+        },
+    });
+    // Another chat's answer is dropped.
+    app.update(command(SessionId::new(), McpCommand::Login(None), all));
+    app.send_mcp_reconnects(&actions);
+    assert!(messages.try_recv().is_err());
+    assert_eq!(
+        transcript(&mut app, 100),
+        [
+            "",
+            " MCP sign-in is not supported. Configure a bearer credential with auth in settings.toml.",
+            "",
+            " Error: No MCP server named \"nope\".",
+            "",
+            " No enabled MCP server to reconnect.",
+            "",
+            " Error: Lost connection to the Quip daemon.",
+        ]
+    );
+}
+
+/// The dock's last `rows` lines at `width`, trimmed.
+fn dock(app: &mut App, width: u16, rows: usize) -> Vec<String> {
+    let screen: Vec<_> = app
+        .inline_document(width, 40)
         .iter()
         .map(|line| line.to_string().trim_end().to_owned())
         .collect();
-    assert!(
-        rows.iter().any(|row| row
-            == " Warning: Usage: /mcp, /mcp login [server], /mcp logout [server], /mcp reconnect [server]"),
-        "{rows:#?}"
+    screen[screen.len() - rows..].to_vec()
+}
+
+#[test]
+fn an_unclear_reconnect_asks_with_pis_selector_in_the_editors_place() {
+    let (mut app, _root) = hosted();
+    let session_id = app.session.as_ref().unwrap().id;
+    let (actions, mut messages) = mpsc::channel(8);
+    app.editor.set_text("draft").unwrap();
+    let all = view(session_id);
+    app.update(command(
+        session_id,
+        McpCommand::Reconnect(None),
+        all.clone(),
+    ));
+    app.send_mcp_reconnects(&actions);
+    assert!(messages.try_recv().is_err());
+    assert!(app.mcp.is_open());
+    // Pi's extension selector replaces the editor; the footer stays.
+    let rows = dock(&mut app, 60, 20);
+    let footer = rows.len() - rows.iter().rposition(|row| row == &rule(60)).unwrap() - 1;
+    assert_eq!(
+        rows[..rows.len() - footer][rows.len() - footer - 14..],
+        [
+            "",
+            &rule(60),
+            "",
+            " MCP server",
+            "",
+            " → notes",
+            "   broken",
+            "   lightpanda",
+            "   Zed_1",
+            "   zed-2",
+            "",
+            " ↑↓ navigate  enter select  escape/ctrl+c cancel",
+            "",
+            &rule(60),
+        ][..]
     );
+    // Typing and pasting reach nothing; Ctrl+O still toggles tool output.
+    app.key(key(KeyCode::Char('x'), KeyModifiers::NONE), &actions);
+    app.event(Event::Paste("pasted".into()), &actions);
+    assert_eq!(app.editor.text(), "draft");
+    let tools = app.tools;
+    app.key(key(KeyCode::Char('o'), KeyModifiers::CONTROL), &actions);
+    assert_eq!(app.tools, !tools);
+    assert!(messages.try_recv().is_err());
+    // Enter reconnects the chosen server, with the attempt the view showed.
+    app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+    match messages.try_recv() {
+        Ok(Action::McpReconnect(request)) => assert_eq!(request, target(&all, "broken")),
+        _ => panic!("nothing reconnected"),
+    }
+    assert!(!app.mcp.is_open());
+    assert_eq!(app.editor.text(), "draft");
+    // Escape or Ctrl+C cancels without reconnecting anything.
+    for cancel in [
+        key(KeyCode::Esc, KeyModifiers::NONE),
+        key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+    ] {
+        app.update(command(
+            session_id,
+            McpCommand::Reconnect(None),
+            all.clone(),
+        ));
+        app.key(cancel, &actions);
+        assert!(!app.mcp.is_open());
+        assert!(messages.try_recv().is_err());
+    }
+    // Over an open manager, the question shows first, and the manager
+    // again once it is answered.
+    let _closed = opened(&mut app, &mut messages, &actions);
+    app.update(command(
+        session_id,
+        McpCommand::Reconnect(None),
+        all.clone(),
+    ));
+    assert_eq!(
+        dock(&mut app, 60, 40)
+            .iter()
+            .filter(|row| *row == " MCP server")
+            .count(),
+        1
+    );
+    app.key(key(KeyCode::Esc, KeyModifiers::NONE), &actions);
+    assert!(app.mcp.panel.is_some());
+    assert!(
+        dock(&mut app, 60, 40)
+            .iter()
+            .any(|row| row == " MCP servers")
+    );
+    // Attaching another chat drops the question.
+    app.update(command(session_id, McpCommand::Reconnect(None), all));
+    let mut another = app.session.clone().unwrap();
+    another.id = SessionId::new();
+    another.root_id = another.id;
+    app.update(Update::Attached {
+        ephemeral: false,
+        session: Box::new(another),
+        branch: app.branch.clone().unwrap(),
+        nodes: Vec::new(),
+        run: None,
+    });
+    assert!(!app.mcp.is_open());
 }
 
 #[test]

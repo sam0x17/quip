@@ -1,14 +1,17 @@
-//! Pi 1.8.0's `/mcp` manager (`extensions/mcp/index.js` and `ui.js`) over a
-//! chat's MCP view from the daemon. The manager replaces the editor in the
-//! dock while the network worker polls the view; its controls go to the
-//! daemon on the same side connection and never wait for a chat command.
+//! Pi 1.8.0's `/mcp` manager and subcommands (`extensions/mcp/index.js`
+//! and `ui.js`) over a chat's MCP view from the daemon. The manager replaces
+//! the editor in the dock while the network worker polls the view; its
+//! controls go to the daemon on the same side connection and never wait for
+//! a chat command. `/mcp login`, `logout` and `reconnect` pick a server from
+//! a view as Pi's `pickServer` does, asking with Pi's selector when it is
+//! not clear which.
 //! See ../PI-LICENSE for the upstream MIT notice.
 
 use super::{
     App,
-    dialog::{Frame, ListKey, SelectItem, SelectList},
+    dialog::{Frame, ListKey, SelectItem, SelectList, Selector, SelectorKey},
 };
-use crate::network::{Action, McpSwitch, McpUpdate};
+use crate::network::{Action, McpCommand, McpReconnect, McpSwitch, McpUpdate};
 use crossterm::event::KeyEvent;
 use quip_types::{
     McpConnectionState, McpServerRef, McpServerScope, McpServerView, McpSessionAction,
@@ -45,17 +48,26 @@ const REMOVED: &str = "This server is no longer configured.";
 /// server's menu is without a settings host.
 const NOTHING: &str = "Nothing to show.";
 const NO_TOOLS: &str = "The server offers no tools.";
+/// Pi's `oauthPick.none` and sign-in refusal in one: Quip's servers sign in
+/// with a bearer credential from the settings, never with OAuth.
+const NO_SIGN_IN: &str =
+    "MCP sign-in is not supported. Configure a bearer credential with auth in settings.toml.";
+/// Pi's `none` text for `/mcp reconnect`.
+const NONE_TO_RECONNECT: &str = "No enabled MCP server to reconnect.";
+/// Pi's title for `/mcp reconnect`'s question.
+const CHOOSE: &str = "MCP server";
+
+/// The first line of an error, as Pi's `firstLine`.
+fn first_line(text: &str) -> &str {
+    text.lines()
+        .next()
+        .filter(|line| !line.is_empty())
+        .unwrap_or("unknown error")
+}
 
 /// Pi's `describeState` for a view row, with Quip's `unavailable` rows.
 /// `with_error` adds the first line of a failure or of the reason.
 pub(super) fn state_text(row: &McpServerView, with_error: bool) -> String {
-    let first_line = |text: &str| {
-        text.lines()
-            .next()
-            .filter(|line| !line.is_empty())
-            .unwrap_or("unknown error")
-            .to_owned()
-    };
     match &row.state {
         McpConnectionState::Disabled => "disabled".into(),
         McpConnectionState::Starting => "starting".into(),
@@ -105,6 +117,106 @@ pub(super) fn attention(view: &McpSessionView) -> Option<String> {
             lines.join("\n")
         )
     })
+}
+
+/// Whether `/mcp reconnect` can reconnect the server: Pi's servers with a
+/// connection, which are enabled and have had a connect attempt here.
+fn reconnectable(row: &McpServerView) -> bool {
+    matches!(
+        row.state,
+        McpConnectionState::Connecting
+            | McpConnectionState::Connected
+            | McpConnectionState::Disconnected
+            | McpConnectionState::Failed { .. }
+    )
+}
+
+/// What a subcommand does once it has the chat's view.
+#[derive(Debug, PartialEq, Eq)]
+enum Picked {
+    /// Pi's info notice, a status line.
+    Status(String),
+    Error(String),
+    Reconnect(McpReconnect),
+    /// Ask which server, as Pi's `ui.select("MCP server", names)` does.
+    Choose(Vec<McpReconnect>),
+}
+
+/// Pi's `pickServer` for a subcommand. A named server must exist and be
+/// eligible; without a name, the only eligible server, or the only one that
+/// failed or disconnected, is picked, and otherwise the user chooses. No
+/// server is eligible to sign in or out.
+fn pick(session_id: SessionId, command: &McpCommand, view: &McpSessionView) -> Picked {
+    let (name, reconnect) = match command {
+        McpCommand::Login(name) | McpCommand::Logout(name) => (name, false),
+        McpCommand::Reconnect(name) => (name, true),
+    };
+    let target = |row: &McpServerView| McpReconnect {
+        session_id,
+        name: row.name.clone(),
+        server: row.server.clone(),
+        expected_attempt: row.attempt,
+    };
+    if let Some(name) = name {
+        return match view.servers.iter().find(|row| row.name == *name) {
+            None => Picked::Error(format!("No MCP server named \"{name}\".")),
+            Some(row) if reconnect && reconnectable(row) => Picked::Reconnect(target(row)),
+            Some(_) if reconnect => Picked::Error(NONE_TO_RECONNECT.into()),
+            Some(_) => Picked::Error(NO_SIGN_IN.into()),
+        };
+    }
+    if !reconnect {
+        return Picked::Status(NO_SIGN_IN.into());
+    }
+    let candidates: Vec<_> = view
+        .servers
+        .iter()
+        .filter(|row| reconnectable(row))
+        .collect();
+    let preferred: Vec<_> = candidates
+        .iter()
+        .copied()
+        .filter(|row| {
+            matches!(
+                row.state,
+                McpConnectionState::Failed { .. } | McpConnectionState::Disconnected
+            )
+        })
+        .collect();
+    match (candidates.as_slice(), preferred.as_slice()) {
+        ([], _) => Picked::Status(NONE_TO_RECONNECT.into()),
+        ([only], _) | (_, [only]) => Picked::Reconnect(target(only)),
+        _ => Picked::Choose(candidates.into_iter().map(target).collect()),
+    }
+}
+
+/// Pi's report once `/mcp reconnect`'s attempt settled: a status line with
+/// the server's state, or the error.
+fn reconnected(
+    name: &str,
+    server: &McpServerRef,
+    view: Result<&McpSessionView, &str>,
+) -> Result<String, String> {
+    let row = view?
+        .servers
+        .iter()
+        .find(|row| row.server == *server)
+        .ok_or_else(|| format!("No MCP server named \"{name}\"."))?;
+    match &row.state {
+        McpConnectionState::Failed { error } => Err(first_line(error).into()),
+        McpConnectionState::Unavailable { reason } => Err(first_line(reason).into()),
+        McpConnectionState::Disabled => Err(format!("MCP server \"{name}\" is disabled.")),
+        // The daemon gives up on a connect before the terminal does.
+        McpConnectionState::Connecting => {
+            Err(format!("MCP server \"{name}\" is still connecting."))
+        }
+        McpConnectionState::Starting
+        | McpConnectionState::Connected
+        | McpConnectionState::Disconnected => Ok(format!(
+            "Reconnected to MCP server \"{name}\" ({}).",
+            state_text(row, true)
+        )),
+    }
 }
 
 /// Pi's `attentionRank`: servers that need the user first.
@@ -552,23 +664,62 @@ pub(super) struct Manager {
     /// server's message with the server for the session, so the manager
     /// shows it again when it reopens.
     kept: Option<(SessionId, BTreeMap<String, String>)>,
+    /// `/mcp reconnect`'s question, which Pi's selector asks in the
+    /// editor's place, over the manager when it is open.
+    choice: Option<Choice>,
+    /// Reconnects that subcommands picked from an update, which the app
+    /// sends after it.
+    reconnects: Vec<McpReconnect>,
+}
+
+impl Manager {
+    /// Whether the manager or the server question takes the editor's place.
+    pub(super) fn is_open(&self) -> bool {
+        self.panel.is_some() || self.choice.is_some()
+    }
+}
+
+/// `/mcp reconnect`'s server question.
+struct Choice {
+    selector: Selector,
+    /// The servers in the selector's order.
+    servers: Vec<McpReconnect>,
 }
 
 impl App {
     /// `/mcp` opens the manager for the attached chat, also while a turn
-    /// runs. Arguments get Pi's usage warning until the subcommands exist.
-    /// Returns false when the command did not run.
+    /// runs. `login`, `logout` and `reconnect` with at most a server name
+    /// ask the worker for the chat's view; other arguments get Pi's usage
+    /// warning. Returns false when the command did not run.
     pub(super) fn open_mcp(&mut self, argument: &str, actions: &mpsc::Sender<Action>) -> bool {
-        if !argument.is_empty() {
-            self.status.clear();
-            self.transcript.add_warning(USAGE.into());
-            self.scroll.scroll_to_end();
-            return true;
-        }
+        let mut words = argument.split_whitespace();
+        let (action, name, extra) = (words.next(), words.next(), words.next());
+        let name = name.map(str::to_owned);
+        let command = match action {
+            None => None,
+            Some(_) if extra.is_some() => return self.mcp_usage(),
+            Some("login") => Some(McpCommand::Login(name)),
+            Some("logout") => Some(McpCommand::Logout(name)),
+            Some("reconnect") => Some(McpCommand::Reconnect(name)),
+            Some(_) => return self.mcp_usage(),
+        };
         let Some(session_id) = self.session.as_ref().map(|session| session.id) else {
             self.status = "Open a chat before using /mcp.".into();
             return false;
         };
+        if let Some(command) = command {
+            if !self.send(
+                actions,
+                Action::McpCommand {
+                    session_id,
+                    command,
+                },
+            ) {
+                return false;
+            }
+            self.status.clear();
+            return true;
+        }
         let (open, closed) = oneshot::channel();
         if !self.send(actions, Action::McpPanel { session_id, closed }) {
             return false;
@@ -585,25 +736,54 @@ impl App {
         true
     }
 
-    /// The manager's rows for the dock, under `above` rows of blank line and
-    /// loader, or `None` while it is closed. The dock leaves at least five
-    /// rows for the transcript, unless the list is down to one row. The tree
-    /// draws before the manager, but the two never show together: each takes
-    /// every key, and a branch summary holds commands until it ends.
+    fn mcp_usage(&mut self) -> bool {
+        self.status.clear();
+        self.transcript.add_warning(USAGE.into());
+        self.scroll.scroll_to_end();
+        true
+    }
+
+    /// A subcommand's outcome: Pi's info notice as a status line, or an
+    /// error.
+    fn mcp_said(&mut self, said: Result<String, String>) {
+        match said {
+            Ok(status) => self.transcript.add_notice(status, true),
+            Err(error) => self.transcript.add_error(format!("Error: {error}")),
+        }
+        self.scroll.scroll_to_end();
+    }
+
+    /// Sends the reconnects that subcommands picked while updates arrived.
+    pub(super) fn send_mcp_reconnects(&mut self, actions: &mpsc::Sender<Action>) {
+        for request in std::mem::take(&mut self.mcp.reconnects) {
+            self.send(actions, Action::McpReconnect(request));
+        }
+    }
+
+    /// The rows of the server question or the manager for the dock, under
+    /// `above` rows of blank line and loader, or `None` while both are
+    /// closed. The question shows over an open manager, as Pi shows its
+    /// newest dialog. The manager's dock leaves at least five rows for the
+    /// transcript, unless the list is down to one row. The tree draws before
+    /// the manager, but the two never show together: each takes every key,
+    /// and a branch summary holds commands until it ends.
     pub(super) fn mcp_rows(
         &self,
         width: u16,
         height: u16,
         above: usize,
     ) -> Option<Vec<Line<'static>>> {
+        if let Some(choice) = &self.mcp.choice {
+            return Some(choice.selector.render(width));
+        }
         let rows = usize::from(height).saturating_sub(5 + above + 2);
         Some(self.mcp.panel.as_ref()?.rows(width, rows))
     }
 
-    /// Whether the manager ignores pasted text, as Pi's does, so the editor
-    /// behind it does not take it either.
+    /// Whether the manager or the server question ignores pasted text, as
+    /// Pi's do, so the editor behind them does not take it either.
     pub(super) fn mcp_takes_paste(&self) -> bool {
-        self.mcp.panel.is_some() && self.screen != super::Screen::Picker
+        self.mcp.is_open() && self.screen != super::Screen::Picker
     }
 
     /// Closes the manager, which stops its polling, and keeps its messages.
@@ -614,9 +794,9 @@ impl App {
     }
 
     /// A view for the manager, a switch that was not saved, which shows on
-    /// the server's menu, also when the manager opens again later, or the
-    /// view once attaching the chat connected its servers, which warns
-    /// about the ones that need attention.
+    /// the server's menu, also when the manager opens again later, the view
+    /// once attaching the chat connected its servers, which warns about the
+    /// ones that need attention, or a subcommand's view or outcome.
     pub(super) fn mcp_update(&mut self, session_id: SessionId, update: McpUpdate) {
         let attached = self
             .session
@@ -631,6 +811,19 @@ impl App {
             (McpUpdate::Settled(view), _) => {
                 if attached && let Some(warning) = attention(&view) {
                     self.transcript.add_warning(warning);
+                }
+                return;
+            }
+            (McpUpdate::Command { command, view }, _) => {
+                if attached {
+                    self.mcp_picked(session_id, &command, view);
+                }
+                return;
+            }
+            (McpUpdate::Reconnected { name, server, view }, _) => {
+                if attached {
+                    let view = view.as_deref().map_err(String::as_str);
+                    self.mcp_said(reconnected(&name, &server, view));
                 }
                 return;
             }
@@ -652,7 +845,50 @@ impl App {
         }
     }
 
+    /// Acts on a subcommand once the chat's view arrived.
+    fn mcp_picked(
+        &mut self,
+        session_id: SessionId,
+        command: &McpCommand,
+        view: Result<Box<McpSessionView>, String>,
+    ) {
+        let view = match view {
+            Ok(view) => view,
+            Err(error) => return self.mcp_said(Err(error)),
+        };
+        match pick(session_id, command, &view) {
+            Picked::Status(status) => self.mcp_said(Ok(status)),
+            Picked::Error(error) => self.mcp_said(Err(error)),
+            Picked::Reconnect(request) => self.mcp.reconnects.push(request),
+            Picked::Choose(servers) => {
+                let names = servers.iter().map(|server| server.name.clone()).collect();
+                self.mcp.choice = Some(Choice {
+                    selector: Selector::new(CHOOSE, names),
+                    servers,
+                });
+                self.input.menu.close();
+            }
+        }
+    }
+
     pub(super) fn mcp_key(&mut self, key: KeyEvent, actions: &mpsc::Sender<Action>) {
+        if let Some(choice) = self.mcp.choice.as_mut() {
+            match choice.selector.key(key) {
+                SelectorKey::Ignored | SelectorKey::Moved => {}
+                SelectorKey::ToggleTools => self.toggle_tool_output(),
+                // Pi's `pickServer` does nothing when the question is
+                // cancelled.
+                SelectorKey::Cancel => self.mcp.choice = None,
+                SelectorKey::Confirm => {
+                    let Choice { selector, servers } =
+                        self.mcp.choice.take().expect("an open question");
+                    if let Some(request) = servers.into_iter().nth(selector.selected_index()) {
+                        self.send(actions, Action::McpReconnect(request));
+                    }
+                }
+            }
+            return;
+        }
         let Some(panel) = self.mcp.panel.as_mut() else {
             return;
         };

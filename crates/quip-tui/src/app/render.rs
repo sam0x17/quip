@@ -308,7 +308,8 @@ impl App {
             ));
             dock.push(Line::raw(""));
         }
-        // Pi's `/mcp` manager replaces the editor and keeps the loader above.
+        // Pi's `/mcp` manager and selector replace the editor and keep the
+        // loader above.
         if let Some(manager) = self.mcp_rows(width, height, dock.len()) {
             dock.extend(manager);
             dock.extend(self.footer(width));
@@ -412,7 +413,7 @@ impl App {
             && self.tree.is_none()
             && self.rename_dialog.is_none()
             && self.import_prompt.is_none()
-            && self.mcp.panel.is_none()
+            && !self.mcp.is_open()
             && width >= 7
             && first_visible < if wide_logo(width, self.tools) { 5 } else { 3 }
     }

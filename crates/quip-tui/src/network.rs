@@ -10,7 +10,7 @@ mod tree;
 
 #[cfg(test)]
 pub(crate) use mcp::LOST as MCP_LOST;
-pub(crate) use mcp::{McpSwitch, McpUpdate};
+pub(crate) use mcp::{McpCommand, McpReconnect, McpSwitch, McpUpdate};
 pub(crate) use picker::PickerRow;
 
 use crate::{LaunchMode, TuiError, goal};
@@ -52,6 +52,15 @@ pub(crate) enum Action {
     /// An `/mcp` Enable or Disable, saved after the switches before it and
     /// then applied to the chat.
     McpSwitch(McpSwitch),
+    /// A `/mcp` subcommand, which the chat's view answers once the
+    /// connects that attaching it started settled.
+    McpCommand {
+        session_id: SessionId,
+        command: McpCommand,
+    },
+    /// `/mcp reconnect`'s server; the view after its attempt settled
+    /// arrives as an update.
+    McpReconnect(McpReconnect),
     ReadChatModels(SessionId),
     SetChatModels(ChatModelUpdate),
     ReadTree {
@@ -816,6 +825,18 @@ impl Worker {
             self.mcp_switch(switch);
             return Ok(());
         }
+        if let Action::McpCommand {
+            session_id,
+            command,
+        } = action
+        {
+            self.mcp_command(session_id, command);
+            return Ok(());
+        }
+        if let Action::McpReconnect(request) = action {
+            self.mcp_reconnect(request);
+            return Ok(());
+        }
         let model_session = match &action {
             Action::ReadChatModels(session_id) => Some(*session_id),
             Action::SetChatModels(update) => Some(update.session_id),
@@ -974,7 +995,9 @@ impl Worker {
             | Action::CancelExtensionCommand(_)
             | Action::McpPanel { .. }
             | Action::McpControl(_)
-            | Action::McpSwitch(_) => {
+            | Action::McpSwitch(_)
+            | Action::McpCommand { .. }
+            | Action::McpReconnect(_) => {
                 unreachable!("handled before action admission")
             }
             Action::ReloadResources(id) => {

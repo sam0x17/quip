@@ -2408,6 +2408,7 @@ fn the_mcp_watch_keeps_pi_cadences() {
             idle: Duration::from_secs(2),
             keepalive: Duration::from_secs(20),
             settle: Duration::from_secs(30),
+            reconnect: Duration::from_secs(35),
         }
     );
 }
@@ -2560,6 +2561,216 @@ async fn the_attach_report_connects_until_a_view_succeeds_and_waits_at_most_its_
         worker.leave_mcp(None);
         assert_eq!(seen.recv().await, Some(None));
         server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn mcp_subcommands_wait_for_the_attach_connects_and_reconnects_for_their_attempt() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let id = session.id;
+        let notes = McpServerRef::Configured("notes".into());
+        let failed = move |attempt| {
+            mcp_row(
+                id,
+                McpConnectionState::Failed {
+                    error: "spawn ENOENT".into(),
+                },
+                attempt,
+            )
+        };
+        let (server, mut seen) = mcp_daemon(listener, move |index, _| match index {
+            0 => Ok(mcp_row(id, McpConnectionState::Connecting, 1)),
+            1 => Ok(failed(1)),
+            2 => Ok(mcp_row(id, McpConnectionState::Connecting, 2)),
+            3 | 4 => Ok(mcp_row(id, McpConnectionState::Connected, 2)),
+            5 => Err(ProtocolError {
+                code: ErrorCode::Busy,
+                message: "busy: the daemon is stopping".into(),
+            }),
+            6 => Ok(failed(3)),
+            _ => Ok(mcp_row(id, McpConnectionState::Connecting, 4)),
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(16);
+        worker.updates = updates;
+        worker.mcp.set_cadence(mcp::Cadence {
+            keepalive: Duration::from_secs(60),
+            reconnect: Duration::from_millis(800),
+            ..Default::default()
+        });
+        worker.attached = Some(session.clone());
+        let reconnect = |expected_attempt| McpReconnect {
+            session_id: id,
+            name: "notes".into(),
+            server: notes.clone(),
+            expected_attempt,
+        };
+        let reconnected = |view| McpUpdate::Reconnected {
+            name: "notes".into(),
+            server: notes.clone(),
+            view,
+        };
+        let view = |update| match update {
+            McpUpdate::View(Ok(view)) => view,
+            _ => panic!("expected a view"),
+        };
+
+        // A subcommand right after attaching waits for its connects, as
+        // Pi's commands wait for the startup connections.
+        worker.mcp_attached(id);
+        worker.mcp_command(id, McpCommand::Reconnect(None));
+        assert_eq!(seen.recv().await.unwrap().unwrap().0, CONNECT);
+        assert_eq!(seen.recv().await.unwrap().unwrap().0, POLL);
+        view(mcp_next(&mut rx, id).await);
+        let settled = view(mcp_next(&mut rx, id).await);
+        assert_eq!(
+            mcp_next(&mut rx, id).await,
+            McpUpdate::Settled(settled.clone())
+        );
+        assert_eq!(
+            mcp_next(&mut rx, id).await,
+            McpUpdate::Command {
+                command: McpCommand::Reconnect(None),
+                view: Ok(settled),
+            }
+        );
+
+        // A reconnect names the attempt it saw and is answered once its
+        // server stops connecting.
+        worker.mcp_reconnect(reconnect(1));
+        let (action, sent_at) = seen.recv().await.unwrap().unwrap();
+        assert_eq!(
+            action,
+            McpSessionAction::Reconnect {
+                server: notes.clone(),
+                expected_attempt: Some(1),
+            }
+        );
+        let (poll, polled_at) = seen.recv().await.unwrap().unwrap();
+        assert_eq!(poll, POLL);
+        let interval = polled_at - sent_at;
+        assert!(
+            (Duration::from_millis(200)..Duration::from_millis(1500)).contains(&interval),
+            "{interval:?}"
+        );
+        view(mcp_next(&mut rx, id).await);
+        let connected = view(mcp_next(&mut rx, id).await);
+        assert_eq!(connected.servers[0].state, McpConnectionState::Connected);
+        assert_eq!(
+            mcp_next(&mut rx, id).await,
+            reconnected(Ok(connected.clone()))
+        );
+
+        // Once the connects settled, a subcommand gets a fresh view.
+        worker.mcp_command(id, McpCommand::Login(Some("notes".into())));
+        assert_eq!(seen.recv().await.unwrap().unwrap().0, POLL);
+        view(mcp_next(&mut rx, id).await);
+        assert_eq!(
+            mcp_next(&mut rx, id).await,
+            McpUpdate::Command {
+                command: McpCommand::Login(Some("notes".into())),
+                view: Ok(connected),
+            }
+        );
+
+        // A refused reconnect says why, and one whose server fails at once
+        // is answered at once.
+        worker.mcp_reconnect(reconnect(2));
+        seen.recv().await.unwrap().unwrap();
+        assert_eq!(
+            mcp_next(&mut rx, id).await,
+            McpUpdate::View(Err("the daemon is stopping".into()))
+        );
+        assert_eq!(
+            mcp_next(&mut rx, id).await,
+            reconnected(Err("the daemon is stopping".into()))
+        );
+        worker.mcp_reconnect(reconnect(2));
+        seen.recv().await.unwrap().unwrap();
+        view(mcp_next(&mut rx, id).await);
+        assert_eq!(mcp_next(&mut rx, id).await, reconnected(Ok(failed(3))));
+
+        // A server that keeps connecting is reported as it is when the wait
+        // ends.
+        let started = Instant::now();
+        worker.mcp_reconnect(reconnect(3));
+        let still = loop {
+            match mcp_next(&mut rx, id).await {
+                McpUpdate::View(view) => assert_eq!(
+                    view.unwrap().servers[0].state,
+                    McpConnectionState::Connecting
+                ),
+                McpUpdate::Reconnected { view, .. } => break view.unwrap(),
+                _ => panic!("unexpected update"),
+            }
+        };
+        let waited = started.elapsed();
+        assert!(
+            (Duration::from_millis(750)..Duration::from_secs(3)).contains(&waited),
+            "{waited:?}"
+        );
+        assert_eq!(still.servers[0].state, McpConnectionState::Connecting);
+        worker.leave_mcp(None);
+        while let Some(Some(_)) = seen.recv().await {}
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn mcp_subcommands_say_when_the_daemon_is_gone() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        drop(listener);
+        let (session, _) = session();
+        let id = session.id;
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(session.clone());
+        // The manager's line promises a retry; a subcommand's answer does not.
+        worker.mcp_command(id, McpCommand::Logout(None));
+        assert_eq!(
+            mcp_next(&mut rx, id).await,
+            McpUpdate::View(Err(MCP_LOST.into()))
+        );
+        assert_eq!(
+            mcp_next(&mut rx, id).await,
+            McpUpdate::Command {
+                command: McpCommand::Logout(None),
+                view: Err("Lost connection to the Quip daemon.".into()),
+            }
+        );
+        worker.mcp_reconnect(McpReconnect {
+            session_id: id,
+            name: "notes".into(),
+            server: McpServerRef::Configured("notes".into()),
+            expected_attempt: 1,
+        });
+        assert_eq!(
+            mcp_next(&mut rx, id).await,
+            McpUpdate::View(Err(MCP_LOST.into()))
+        );
+        assert_eq!(
+            mcp_next(&mut rx, id).await,
+            McpUpdate::Reconnected {
+                name: "notes".into(),
+                server: McpServerRef::Configured("notes".into()),
+                view: Err("Lost connection to the Quip daemon.".into()),
+            }
+        );
+        // Commands for a chat that is not attached are dropped.
+        worker.mcp_command(SessionId::new(), McpCommand::Login(None));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), rx.recv())
+                .await
+                .is_err()
+        );
     })
     .await
     .unwrap();

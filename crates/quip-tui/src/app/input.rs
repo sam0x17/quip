@@ -100,9 +100,9 @@ impl App {
             }
             return false;
         }
-        // Pi's manager replaces the editor and takes every key; Ctrl+C goes
-        // back or closes it, as Escape does.
-        if self.mcp.panel.is_some() && !picker {
+        // Pi's manager and selector replace the editor and take every key;
+        // Ctrl+C goes back or closes them, as Escape does.
+        if self.mcp.is_open() && !picker {
             self.mcp_key(key, actions);
             return false;
         }
@@ -276,13 +276,7 @@ impl App {
                     true,
                 );
             }
-            KeyCode::Char('o') if control && !alt => {
-                self.tools = !self.tools;
-                self.transcript.set_visibility(self.thinking, self.tools);
-                let state = if self.tools { "expanded" } else { "collapsed" };
-                self.transcript
-                    .add_notice(format!("Tool output: {state}"), true);
-            }
+            KeyCode::Char('o') if control && !alt => self.toggle_tool_output(),
             KeyCode::PageUp if !control => self.scroll.scroll_by(-REGULAR_PAGE),
             KeyCode::PageDown if !control => self.scroll.scroll_by(REGULAR_PAGE),
             KeyCode::PageUp | KeyCode::PageDown => {
@@ -360,6 +354,15 @@ impl App {
             self.refresh_completion();
         }
         false
+    }
+
+    /// Pi's Ctrl+O, which its extension selector passes on as well.
+    pub(super) fn toggle_tool_output(&mut self) {
+        self.tools = !self.tools;
+        self.transcript.set_visibility(self.thinking, self.tools);
+        let state = if self.tools { "expanded" } else { "collapsed" };
+        self.transcript
+            .add_notice(format!("Tool output: {state}"), true);
     }
 
     /// The transcript is on screen unless the standalone picker owns it.

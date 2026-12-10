@@ -14,7 +14,10 @@
 //!   server connects, and every 2 seconds otherwise. The manager holds the
 //!   sender of a channel while it is open, so it stops the polling by
 //!   dropping it, without a message that a full action queue could lose.
-//! - It sends the manager's controls.
+//! - It sends the manager's controls, answers each `/mcp` subcommand with a
+//!   view once the attach-time connects settled, as Pi's commands wait for
+//!   the startup connections, and waits for a `/mcp reconnect` attempt to
+//!   settle.
 //!
 //! Leaving the chat ends the task and closes its connection.
 //!
@@ -32,13 +35,15 @@ use tokio::{sync::oneshot, time::Instant};
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 /// The manager's error line while requests fail for want of a daemon.
 pub(crate) const LOST: &str = "Lost connection to the Quip daemon; retrying…";
+/// A subcommand's error when the daemon could not be reached.
+pub(crate) const UNREACHABLE: &str = "Lost connection to the Quip daemon.";
 
 /// How often the watch asks for the chat's view, and how long it waits for
 /// connects to settle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Cadence {
-    /// While a server connects in the open manager, or the attach-time
-    /// connects settle.
+    /// While a server connects in the open manager, the attach-time
+    /// connects settle or a reconnect is waited for.
     pub(super) connecting: Duration,
     /// While the manager is open otherwise.
     pub(super) idle: Duration,
@@ -47,6 +52,9 @@ pub(super) struct Cadence {
     /// The longest wait for the attach-time connects, the daemon's own
     /// bound on a client's connect.
     pub(super) settle: Duration,
+    /// The longest wait for a reconnect, a little past the daemon's bound,
+    /// so its timeout shows as the server's failure.
+    pub(super) reconnect: Duration,
 }
 
 impl Default for Cadence {
@@ -56,6 +64,7 @@ impl Default for Cadence {
             idle: Duration::from_secs(2),
             keepalive: Duration::from_secs(20),
             settle: Duration::from_secs(30),
+            reconnect: Duration::from_secs(35),
         }
     }
 }
@@ -72,6 +81,24 @@ pub(crate) struct McpSwitch {
     pub(crate) source: Arc<dyn crate::settings::Source>,
 }
 
+/// A `/mcp` subcommand, with the server it names, if any.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum McpCommand {
+    Login(Option<String>),
+    Logout(Option<String>),
+    Reconnect(Option<String>),
+}
+
+/// The server that `/mcp reconnect` reconnects, with the attempt its view
+/// showed, so the daemon ignores the request when a newer attempt started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct McpReconnect {
+    pub(crate) session_id: SessionId,
+    pub(crate) name: String,
+    pub(crate) server: McpServerRef,
+    pub(crate) expected_attempt: u64,
+}
+
 /// What the terminal learns about the attached chat's MCP servers.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum McpUpdate {
@@ -83,6 +110,18 @@ pub(crate) enum McpUpdate {
     /// or 30 seconds passed, for the warning about servers that need
     /// attention.
     Settled(Box<McpSessionView>),
+    /// A `/mcp` subcommand with the chat's view, or why it could not be read.
+    Command {
+        command: McpCommand,
+        view: Result<Box<McpSessionView>, String>,
+    },
+    /// The view once `/mcp reconnect`'s attempt settled, or why the request
+    /// failed.
+    Reconnected {
+        name: String,
+        server: McpServerRef,
+        view: Result<Box<McpSessionView>, String>,
+    },
 }
 
 #[derive(Default)]
@@ -127,6 +166,11 @@ enum Command {
     /// The manager opened; it is open until `closed` ends.
     Open(oneshot::Receiver<()>),
     Control(McpSessionAction),
+    /// A subcommand, answered with a view once the attach-time connects
+    /// settled.
+    Ask(McpCommand),
+    /// `/mcp reconnect`'s server, whose attempt is waited for.
+    Reconnect(McpReconnect),
 }
 
 impl Worker {
@@ -186,6 +230,21 @@ impl Worker {
     pub(super) fn mcp_control(&mut self, request: McpSessionRequest) {
         if let Some(task) = self.mcp_task(request.session_id) {
             let _ = task.commands.send(Command::Control(request.action));
+        }
+    }
+
+    /// Answers a subcommand with the chat's view once the attach-time
+    /// connects settled.
+    pub(super) fn mcp_command(&mut self, session_id: SessionId, command: McpCommand) {
+        if let Some(task) = self.mcp_task(session_id) {
+            let _ = task.commands.send(Command::Ask(command));
+        }
+    }
+
+    /// Reconnects a server and reports the view once its attempt settled.
+    pub(super) fn mcp_reconnect(&mut self, request: McpReconnect) {
+        if let Some(task) = self.mcp_task(request.session_id) {
+            let _ = task.commands.send(Command::Reconnect(request));
         }
     }
 
@@ -251,13 +310,47 @@ impl Worker {
     }
 }
 
-type Viewed = Result<Box<McpSessionView>, String>;
+/// Why a request for the view failed.
+#[derive(Clone, Debug)]
+enum Failure {
+    /// The connection failed or the daemon took too long.
+    Lost,
+    /// The daemon refused the request, or answered something else.
+    Said(String),
+}
+
+impl Failure {
+    /// The manager's error line, which the next view clears.
+    fn polled(&self) -> String {
+        match self {
+            Self::Lost => LOST.into(),
+            Self::Said(message) => message.clone(),
+        }
+    }
+
+    /// The answer to a subcommand, which is not retried.
+    fn answered(&self) -> String {
+        match self {
+            Self::Lost => UNREACHABLE.into(),
+            Self::Said(message) => message.clone(),
+        }
+    }
+}
+
+type Viewed = Result<Box<McpSessionView>, Failure>;
 
 /// The attach-time connects, until none is running or `until` passes.
 struct Settling {
     until: Instant,
     /// Whether a view that connects succeeded; until then, polls connect.
     connected: bool,
+}
+
+/// A `/mcp reconnect` waiting for its server's attempt.
+struct Waiting {
+    name: String,
+    server: McpServerRef,
+    until: Instant,
 }
 
 /// What the watch is doing for the chat.
@@ -268,6 +361,9 @@ struct State {
     /// Whether the chat was attached, which keeps its sessions open.
     attached: bool,
     settling: Option<Settling>,
+    /// Subcommands waiting for the attach-time connects.
+    asks: Vec<McpCommand>,
+    reconnects: Vec<Waiting>,
     /// Whether the last view showed a server connecting.
     connecting: bool,
     /// When the last request finished.
@@ -277,7 +373,10 @@ struct State {
 impl State {
     /// When to ask for the view next, if at all.
     fn next(&self) -> Option<Instant> {
-        let wait = if self.settling.is_some() || (self.open.is_some() && self.connecting) {
+        let wait = if self.settling.is_some()
+            || !self.reconnects.is_empty()
+            || (self.open.is_some() && self.connecting)
+        {
             self.cadence.connecting
         } else if self.open.is_some() {
             self.cadence.idle
@@ -300,9 +399,14 @@ impl State {
         }
     }
 
-    /// The updates for one answer: the view for the manager, then the
-    /// settled view when the attach-time connects end with it.
-    fn answer(&mut self, connect: bool, result: &Viewed) -> Vec<McpUpdate> {
+    /// The updates for one answer: the view for the manager, then whatever
+    /// waited for it. `reconnect` is the subcommand's reconnect that asked.
+    fn answer(
+        &mut self,
+        connect: bool,
+        result: &Viewed,
+        reconnect: Option<McpReconnect>,
+    ) -> Vec<McpUpdate> {
         let now = Instant::now();
         self.last = now;
         self.connecting = result.as_ref().is_ok_and(|view| {
@@ -310,7 +414,43 @@ impl State {
                 .iter()
                 .any(|row| row.state == McpConnectionState::Connecting)
         });
-        let mut updates = vec![McpUpdate::View(result.clone())];
+        let answered = || result.clone().map_err(|failure| failure.answered());
+        let mut updates = vec![McpUpdate::View(
+            result.clone().map_err(|failure| failure.polled()),
+        )];
+        if let Some(McpReconnect { name, server, .. }) = reconnect {
+            match result {
+                Err(failure) => updates.push(McpUpdate::Reconnected {
+                    name,
+                    server,
+                    view: Err(failure.answered()),
+                }),
+                Ok(_) => self.reconnects.push(Waiting {
+                    name,
+                    server,
+                    until: now + self.cadence.reconnect,
+                }),
+            }
+        }
+        for waiting in std::mem::take(&mut self.reconnects) {
+            // An attempt that never started, such as for a credential that
+            // is gone, leaves the server failed rather than connecting.
+            let settled = result.as_ref().is_ok_and(|view| {
+                view.servers
+                    .iter()
+                    .find(|row| row.server == waiting.server)
+                    .is_none_or(|row| row.state != McpConnectionState::Connecting)
+            });
+            if settled || now >= waiting.until {
+                updates.push(McpUpdate::Reconnected {
+                    name: waiting.name,
+                    server: waiting.server,
+                    view: answered(),
+                });
+            } else {
+                self.reconnects.push(waiting);
+            }
+        }
         if let Some(settling) = &mut self.settling {
             settling.connected |= connect && result.is_ok();
             if (settling.connected && result.is_ok() && !self.connecting) || now >= settling.until {
@@ -319,6 +459,12 @@ impl State {
                     updates.push(McpUpdate::Settled(view.clone()));
                 }
             }
+        }
+        if self.settling.is_none() {
+            updates.extend(self.asks.drain(..).map(|command| McpUpdate::Command {
+                command,
+                view: answered(),
+            }));
         }
         updates
     }
@@ -342,11 +488,14 @@ async fn watch(
         open: None,
         attached: false,
         settling: None,
+        asks: Vec::new(),
+        reconnects: Vec::new(),
         connecting: false,
         last: Instant::now(),
     };
     loop {
         let next = state.next();
+        let mut reconnect = None;
         let action = tokio::select! {
             command = commands.recv() => match command {
                 None => return,
@@ -363,6 +512,22 @@ async fn watch(
                     CONNECT
                 }
                 Some(Command::Control(action)) => action,
+                Some(Command::Ask(command)) => {
+                    state.asks.push(command);
+                    // Pi's commands wait for the startup connections.
+                    if state.settling.is_some() {
+                        continue;
+                    }
+                    McpSessionAction::View { connect: false, keepalive: true }
+                }
+                Some(Command::Reconnect(request)) => {
+                    let action = McpSessionAction::Reconnect {
+                        server: request.server.clone(),
+                        expected_attempt: Some(request.expected_attempt),
+                    };
+                    reconnect = Some(request);
+                    action
+                }
             },
             () = closing(&mut state.open) => {
                 state.open = None;
@@ -372,7 +537,7 @@ async fn watch(
         };
         let connect = action == CONNECT;
         let result = view(&paths, &mut client, session_id, private, action).await;
-        for update in state.answer(connect, &result) {
+        for update in state.answer(connect, &result, reconnect) {
             if updates
                 .send(Update::McpSession { session_id, update })
                 .await
@@ -431,12 +596,14 @@ async fn view(
         Ok(ServerResult::McpSession(view)) if view.session_id == session_id => Ok(view),
         Ok(_) => {
             *client = None;
-            Err("Unexpected MCP response from the Quip daemon.".into())
+            Err(Failure::Said(
+                "Unexpected MCP response from the Quip daemon.".into(),
+            ))
         }
-        Err(Some(message)) => Err(message),
+        Err(Some(message)) => Err(Failure::Said(message)),
         Err(None) => {
             *client = None;
-            Err(LOST.into())
+            Err(Failure::Lost)
         }
     }
 }
