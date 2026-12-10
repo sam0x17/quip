@@ -1108,6 +1108,32 @@ test at a live installation's state directory. The
 projection behavior. Its committed fixtures can be consumed without installing
 Pi; recapturing them requires the pinned Pi and Node versions recorded there.
 
+The terminal's theme reader follows Pi 1.8.0's theme code, recorded in
+`crates/quip-tui/tests/fixtures/pi-theme.json`. The `pi-theme.mjs` script next to
+it produced that file by running the installed Pi on synthetic input. The file
+holds:
+
+- 90 colors in hex, 256-color and truecolor form;
+- Pi's built-in `dark` and `light` themes per token;
+- the result or exact error for 80 theme documents loaded through Pi's own file
+  loader;
+- 21 theme settings and 28 `COLORFGBG` values;
+- the SHA-256 of every Pi module that ran.
+
+Unit tests compare the Rust reader with it. Recapture it with the pinned Pi:
+
+```bash
+HOME="$(mktemp -d)" node crates/quip-tui/tests/fixtures/pi-theme.mjs \
+  ~/.local/lib/node_modules/@earendil-works/pi-coding-agent \
+  > crates/quip-tui/tests/fixtures/pi-theme.json
+```
+
+The script fails unless Pi is 1.8.0. Copy `dark.json` and `light.json` from the
+same release into `crates/quip-tui/src/theme/builtin/` and record their hashes in
+the README there. JSON syntax errors keep Pi's `Failed to parse theme <path>: `
+prefix, and the rest of the message is serde_json's. Quip also skips theme files
+over 256 KiB and rejects names over 1024 bytes, which Pi does not.
+
 Model downloads, backend installation, live browser checks, long-context tests,
 memory measurements, and NVIDIA qualification run separately from this workflow.
 Passing CPU-only CI makes no claim about the Mac's 1M-token profile or Linux

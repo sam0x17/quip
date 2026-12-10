@@ -260,7 +260,7 @@ macro_rules! system_roles {
             Count,
         }
 
-        const ROLE_COUNT: usize = Token::Count as usize;
+        pub(super) const ROLE_COUNT: usize = Token::Count as usize;
         const ROLES: [Role; ROLE_COUNT - 1] = [
             $(Role::new($family, $slot, $effect, $rules),)+
         ];

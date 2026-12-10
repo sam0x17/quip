@@ -1,7 +1,12 @@
 //! Parity with Pi 1.8.0, checked against `tests/fixtures/pi-theme.json`, which
 //! `tests/fixtures/pi-theme.mjs` captures from Pi's own theme code.
 
-use super::{Appearance, color, setting};
+use super::{
+    Appearance, BUILTINS, builtin,
+    color::{self, ColorValue},
+    file, setting,
+    tokens::{Slot, TOKENS},
+};
 use ratatui::style::Color;
 use serde_json::Value;
 use std::sync::OnceLock;
@@ -35,6 +40,29 @@ fn emitted(value: &Value) -> Color {
     Color::Rgb(channel(1..3), channel(3..5), channel(5..7))
 }
 
+fn assert_tokens(label: &str, theme: &file::ResolvedTheme, expected: &Value) {
+    let expected = expected.as_object().unwrap();
+    assert_eq!(expected.len(), TOKENS.len(), "{label}");
+    for (index, token) in TOKENS.iter().enumerate() {
+        let [indexed, truecolor] = expected[token.name].as_array().unwrap().as_slice() else {
+            panic!("{label}: malformed oracle row for {}", token.name);
+        };
+        let color = theme.color(index);
+        assert_eq!(
+            color.terminal(false),
+            emitted(indexed),
+            "{label} {}",
+            token.name
+        );
+        assert_eq!(
+            color.terminal(true),
+            emitted(truecolor),
+            "{label} {}",
+            token.name
+        );
+    }
+}
+
 #[test]
 fn oracle_was_captured_from_pi_1_8_0() {
     let oracle = oracle();
@@ -47,6 +75,37 @@ fn oracle_was_captured_from_pi_1_8_0() {
         "node_modules/@earendil-works/pi-tui/dist/oklab.js",
     ] {
         assert!(oracle["sources"][path].is_string(), "{path}");
+    }
+    let readme = include_str!("builtin/README");
+    for (name, _) in BUILTINS {
+        let hash = oracle["sources"][format!("dist/modes/interactive/theme/{name}.json")]
+            .as_str()
+            .unwrap();
+        assert!(
+            readme.contains(hash),
+            "{name}.json hash is missing from builtin/README"
+        );
+    }
+}
+
+#[test]
+fn tokens_match_pi() {
+    let expected = oracle()["tokens"].as_array().unwrap();
+    assert_eq!(expected.len(), TOKENS.len());
+    for (token, expected) in TOKENS.iter().zip(expected) {
+        assert_eq!(expected["name"], token.name);
+        let slot = match token.slot {
+            Slot::Foreground => "foreground",
+            Slot::Background => "background",
+        };
+        assert_eq!(expected["slot"], slot, "{}", token.name);
+        assert_eq!(
+            expected["fallback"].as_str(),
+            token.fallback,
+            "{}",
+            token.name
+        );
+        assert_eq!(expected["description"], token.description, "{}", token.name);
     }
 }
 
@@ -81,6 +140,74 @@ fn colors_match_pi_in_hex_and_both_color_modes() {
 }
 
 #[test]
+fn builtins_match_pi() {
+    for (name, _) in BUILTINS {
+        let expected = &oracle()["builtins"][name];
+        let theme = builtin(name).unwrap();
+        assert_eq!(theme.name, name);
+        assert_eq!(theme.name, expected["name"]);
+        assert_eq!(
+            theme.appearance,
+            appearance(&expected["appearance"]),
+            "{name}"
+        );
+        assert_tokens(name, &theme, &expected["tokens"]);
+        for (index, token) in TOKENS.iter().enumerate() {
+            assert_eq!(
+                theme.color(index).hex().as_deref(),
+                expected["hex"][token.name].as_str(),
+                "{name} {}",
+                token.name
+            );
+        }
+        let export = theme.export();
+        assert_eq!(
+            export.page_bg.as_deref(),
+            expected["export"]["pageBg"].as_str()
+        );
+        assert_eq!(
+            export.card_bg.as_deref(),
+            expected["export"]["cardBg"].as_str()
+        );
+        assert_eq!(
+            export.info_bg.as_deref(),
+            expected["export"]["infoBg"].as_str()
+        );
+    }
+    assert_eq!(builtin("system"), None);
+}
+
+#[test]
+fn theme_documents_load_or_fail_as_pi_does() {
+    for case in oracle()["documents"].as_array().unwrap() {
+        let label = case["label"].as_str().unwrap();
+        let source = case["source"].as_str().unwrap();
+        let result = file::parse(label, source.as_bytes());
+        if let Some(error) = case["error"].as_str() {
+            let actual = result.unwrap_err();
+            if label.starts_with("parse-") {
+                // The text after Pi's prefix is V8's, which Quip does not reproduce.
+                let prefix = format!("Failed to parse theme {label}: ");
+                assert!(error.starts_with(&prefix), "{label}: {error}");
+                assert!(actual.starts_with(&prefix), "{label}: {actual}");
+            } else {
+                assert_eq!(actual, error, "{label}");
+            }
+            continue;
+        }
+        let theme = result.unwrap_or_else(|error| panic!("{label}: {error}"));
+        let expected = &case["ok"];
+        assert_eq!(theme.name, expected["name"], "{label}");
+        assert_eq!(
+            theme.appearance,
+            appearance(&expected["appearance"]),
+            "{label}"
+        );
+        assert_tokens(label, &theme, &expected["tokens"]);
+    }
+}
+
+#[test]
 fn theme_settings_resolve_as_pi_does() {
     for case in oracle()["settings"].as_array().unwrap() {
         let value = case["value"].as_str().unwrap();
@@ -109,4 +236,15 @@ fn theme_settings_resolve_as_pi_does() {
             "COLORFGBG={value:?}"
         );
     }
+}
+
+#[test]
+fn file_themes_render_without_dim_text() {
+    // Only Pi's generated system theme renders faint text; file themes carry plain colors.
+    let theme = builtin("dark").unwrap();
+    for style in theme.style_table(true).iter().skip(1) {
+        assert!(style.add_modifier.is_empty());
+        assert!(style.fg.is_some() ^ style.bg.is_some());
+    }
+    assert_ne!(theme.color(0), ColorValue::Default);
 }

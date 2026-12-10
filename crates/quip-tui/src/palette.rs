@@ -12,6 +12,9 @@ use std::{
 };
 
 pub(super) type Rgb = [u8; 3];
+/// One style per Pi theme token, indexed by [`role_index`]. Slot 0 is unused.
+pub(crate) type StyleTable = [Style; ROLE_COUNT];
+pub(crate) const ROLE_COUNT: usize = system::ROLE_COUNT;
 static STYLES: RwLock<Option<TerminalStyles>> = RwLock::new(None);
 
 const INITIAL_WAIT: Duration = Duration::from_millis(100);
@@ -28,6 +31,11 @@ pub(crate) fn role(name: &str) -> Style {
         .ok()
         .and_then(|styles| styles.as_ref()?.theme.as_ref().map(|theme| theme[index]))
         .unwrap_or_else(|| system::fallback(index))
+}
+
+/// The slot of a Pi theme token in a [`StyleTable`].
+pub(crate) fn role_index(name: &str) -> Option<usize> {
+    system::index(name)
 }
 
 #[derive(PartialEq, Eq)]
