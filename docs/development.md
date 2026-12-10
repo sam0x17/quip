@@ -1662,8 +1662,20 @@ panel stays open with the refreshed values. Rows you did not change,
 including the model, follow the other client's save, and Enter applies only
 your changes. `/model ID` switches directly when the ID matches one model.
 `/effort` opens the same panel on the effort row, and `/effort LEVEL` sets the
-level directly. `/thinking` keeps Pi's thinking selector. Ctrl+P and
-Shift+Tab still cycle models and levels.
+level directly. `/thinking` keeps Pi's thinking selector, with Pi's
+"Shift+Tab cycles thinking levels in-session" line and key hint, and it marks
+the default level, the chat model state's `thinking_default`, with ` · default`.
+Enter sets the chat's level. Ctrl+S, as in Pi, also saves the selected level
+as `[thinking].default`: Quip writes the default first, as Pi does, and then
+sets the chat's level, so the receipt already carries the new default. The
+status reads `Default thinking level: LEVEL`, or `Thinking level: LEVEL ·
+default not saved: REASON` when the write fails; the chat's level is set either
+way. Ctrl+S never writes `[thinking.models]`. The write changes only that key
+in the settings file, keeping comments, and goes to the newest saved revision:
+when another writer saves between its read and its write, it reads again, up
+to three more times. Without a settings file the write is refused and creates
+none; a save from `/settings` or `quip settings init` creates the file. Ctrl+P
+and Shift+Tab still cycle models and levels.
 
 A chat without a level of its own uses the level saved for its model in
 `[thinking.models]`, when that is one of Pi's levels, else `[thinking].default`,
@@ -1690,10 +1702,10 @@ model without its own, and `thinking_default`, the saved default as saved, or
 the backend's default, which Pi's selector marks. Its `switch_thinking` gives
 the level a switch to each other model with levels would leave the chat,
 which `/model` shows. `GetDisplayProfile` reports the level a new chat gets on
-the daemon's default model. Until the settings panels edit them, save them in
-the settings file or with `quip settings set thinking.default medium` and
+the daemon's default model. Besides Ctrl+S in `/thinking`, save them in the
+settings file or with `quip settings set thinking.default medium` and
 `quip settings set thinking.models.ID LEVEL`, quoting an ID that contains a
-dot.
+dot, until `/pi-settings` edits the levels saved per model.
 
 The launch flags choose a model and level before the chat's first turn, as
 Pi's do. `--model PATTERN` takes an exact model ID, `provider/ID` or a pattern
