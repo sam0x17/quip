@@ -12,8 +12,13 @@
 //! child works. In regular mode the walk draws after every update and key, as
 //! the run loop does, and the named screens only label the draws.
 
-use super::{super::*, Goldens};
-use crate::{app::render::Clock, network::SummaryUpdate, terminal::model::Replay};
+use super::{super::*, Goldens, apply_theme, color_name};
+use crate::{
+    app::render::Clock,
+    network::SummaryUpdate,
+    palette::{InstalledPalette, TestPalette},
+    terminal::model::Replay,
+};
 use crossterm::event::KeyEvent;
 use std::cell::{Cell, RefCell};
 
@@ -21,6 +26,35 @@ const PROJECT: &str = "/work/fixture/project";
 const OBJECTIVE: &str = "Survey notes.txt and report the fixture value.";
 const BUILD: &str = "cat .gates/build >/dev/null; seq 1 60 | sed 's/^/build step /'";
 const SIZES: [(u16, u16); 2] = [(120, 40), (80, 24)];
+/// Background roles that screens must show with the dark palette, so the
+/// goldens cannot lose their backgrounds unnoticed.
+const BACKGROUNDS: [(&str, (u16, u16), &[&str]); 5] = [
+    (
+        "01b-bash-running",
+        (120, 40),
+        &["toolPendingBg", "toolSuccessBg"],
+    ),
+    (
+        "01b-bash-running",
+        (80, 24),
+        &["toolPendingBg", "toolSuccessBg"],
+    ),
+    (
+        "04-finished",
+        (120, 40),
+        &["toolSuccessBg", "customMessageBg"],
+    ),
+    (
+        "04-finished",
+        (80, 24),
+        &["toolSuccessBg", "customMessageBg"],
+    ),
+    (
+        "04-finished",
+        (120, 160),
+        &["userMessageBg", "toolSuccessBg", "customMessageBg"],
+    ),
+];
 /// The screens the scenario captured on a tall terminal, and their sizes.
 const TALL: [(&str, (u16, u16)); 4] = [
     ("04-finished", (120, 160)),
@@ -126,6 +160,7 @@ struct Walk<F> {
     actions: mpsc::Sender<Action>,
     received: mpsc::Receiver<Action>,
     visit: F,
+    _palette: InstalledPalette,
 }
 
 impl<F: FnMut(Visit<'_>, &mut App)> Walk<F> {
@@ -180,15 +215,17 @@ impl<F: FnMut(Visit<'_>, &mut App)> Walk<F> {
 }
 
 /// The fixture's sessions and a walk over a fullscreen or regular-mode `App`
-/// drawn with the golden palette.
+/// drawn with `palette`, which stays installed until the walk ends.
 fn start<F: FnMut(Visit<'_>, &mut App)>(
+    palette: TestPalette,
     fullscreen: bool,
     visit: F,
 ) -> (Fixture, Session, Session, Walk<F>) {
+    let installed = palette.install();
     let fixture = Fixture::load();
     let (root, child) = (fixture.session(false), fixture.session(true));
     let (actions, received) = mpsc::channel(64);
-    let walk = Walk {
+    let mut walk = Walk {
         app: App {
             fullscreen,
             launch_cwd: PROJECT.into(),
@@ -207,7 +244,9 @@ fn start<F: FnMut(Visit<'_>, &mut App)>(
         actions,
         received,
         visit,
+        _palette: installed,
     };
+    apply_theme(&mut walk.app, palette);
     (fixture, root, child, walk)
 }
 
@@ -224,10 +263,11 @@ fn picker_row(session: &Session, first_prompt: Option<&str>, message_count: u64)
     }
 }
 
-/// Replay the scenario on a fullscreen or regular-mode `App`, visiting the
-/// app after every update and key and at each named screen.
-fn walk(fullscreen: bool, visit: impl FnMut(Visit<'_>, &mut App)) {
-    let (fixture, root, child, mut walk) = start(fullscreen, visit);
+/// Replay the scenario on a fullscreen or regular-mode `App` drawn with
+/// `palette`, visiting the app after every update and key and at each named
+/// screen.
+fn walk(palette: TestPalette, fullscreen: bool, visit: impl FnMut(Visit<'_>, &mut App)) {
+    let (fixture, root, child, mut walk) = start(palette, fullscreen, visit);
 
     walk.attach(&root, &[]);
     walk.check("01-startup");
@@ -324,21 +364,57 @@ fn walk(fullscreen: bool, visit: impl FnMut(Visit<'_>, &mut App)) {
     walk.check("14-compacted");
 }
 
+/// Assert that `styles`, the dark golden of screen `name` at `size`, has a
+/// run in each background `BACKGROUNDS` lists for it. Returns how many
+/// entries applied.
+fn assert_backgrounds(name: &str, size: (u16, u16), styles: &str) -> usize {
+    let entries = BACKGROUNDS
+        .iter()
+        .filter(|(screen, at, _)| *screen == name && *at == size);
+    let mut applied = 0;
+    for (_, _, roles) in entries {
+        for background in *roles {
+            let color = crate::palette::role(background)
+                .bg
+                .expect("a background role");
+            let run = format!(" bg={}", color_name(color));
+            assert!(
+                styles.contains(&run),
+                "{name} at {size:?} has no {background} run ({run}):\n{styles}"
+            );
+        }
+        applied += 1;
+    }
+    applied
+}
+
+/// Every screen with the dark palette at each size, and with the fallback
+/// palette at the first.
 #[test]
 fn baseline_screens_match_their_goldens() {
     let mut goldens = Goldens::new();
+    let mut painted = 0;
     for (width, height) in SIZES {
-        walk(true, |visit, app| {
+        walk(TestPalette::Dark, true, |visit, app| {
             if let Visit::Screen(name) = visit {
-                goldens.check(&format!("baseline-{name}"), app, width, height);
+                let styles = goldens.check(&format!("baseline-{name}"), app, width, height);
+                painted += assert_backgrounds(name, (width, height), &styles);
             }
         });
     }
-    walk(true, |visit, app| {
+    walk(TestPalette::Dark, true, |visit, app| {
         if let Visit::Screen(name) = visit
             && let Some((_, (width, height))) = TALL.iter().find(|(tall, _)| *tall == name)
         {
-            goldens.check(&format!("baseline-{name}"), app, *width, *height);
+            let styles = goldens.check(&format!("baseline-{name}"), app, *width, *height);
+            painted += assert_backgrounds(name, (*width, *height), &styles);
+        }
+    });
+    assert_eq!(painted, BACKGROUNDS.len());
+    let (width, height) = SIZES[0];
+    walk(TestPalette::Fallback, true, |visit, app| {
+        if let Visit::Screen(name) = visit {
+            goldens.check(&format!("baseline-{name}"), app, width, height);
         }
     });
     goldens.finish("baseline-");
@@ -360,7 +436,7 @@ fn regular_mode_shows_the_document_until_a_change_above_the_window() {
     ] {
         let mut replay = Replay::new(width, height);
         let (mut draws, mut differs, mut first_difference) = (0, false, None);
-        walk(false, |visit, app| match visit {
+        walk(TestPalette::Dark, false, |visit, app| match visit {
             Visit::Step => {
                 let lines = app.inline_document(width, height);
                 replay.draw(lines.clone());
@@ -390,7 +466,7 @@ fn regular_mode_redraws_the_rows_left_on_screen_after_the_picker_closes() {
     let (width, height) = (80, 24);
     let replay = RefCell::new(Replay::new(width, height));
     let exact = Cell::new(true);
-    let (fixture, root, child, mut walk) = start(false, |visit, app| {
+    let (fixture, root, child, mut walk) = start(TestPalette::Dark, false, |visit, app| {
         let Visit::Step = visit else {
             return;
         };

@@ -1107,20 +1107,29 @@ clock and compares the screen with two files in
 `crates/quip-tui/src/app/goldens/`: `<name>.<width>x<height>.txt` holds the
 row text, and `.styles` holds the cursor and every run of cells with a
 non-default foreground, background or modifier. The header's version is
-written as `v<version>`. A failure lists every golden that differs with its
-first changed line, and every golden that no test checks. Review the new
-screens, then accept them; blessing also removes goldens no test checks:
+written as `v<version>`. A test installs a palette on its thread before it
+draws, so no golden depends on a terminal probe or on which tests ran first.
+The dark palette is solved from the colors the PTY harness's terminal reports:
+a dark background, xterm's 16 colors and truecolor. Its goldens show the
+backgrounds of tool, message and selected rows. The fallback palette is what a
+terminal that reports no colors gets, and its goldens are named
+`<name>.fallback.<width>x<height>`. A failure lists every golden that differs
+with its first changed line, and every golden that no test checks. Review the
+new screens, then accept them; blessing also removes goldens no test checks:
 
 ```sh
 QUIP_BLESS_GOLDENS=1 cargo test -p quip-tui --lib golden
 git diff crates/quip-tui/src/app/goldens
 ```
 
-The `baseline-*` goldens draw the transcript fixture `goldens/baseline.json`,
-a root chat with a child agent, through the screens of the local baseline
-scenario below, at 120x40 and 80x24 and at a tall size for the long screens.
-They record the transcript as it is before the transcript-ui work, including a
-running tool call shown twice while its message is still the preview.
+The `baseline-*` goldens draw the transcript fixture `goldens/baseline.json`, a
+root chat with a child agent, through the screens of the local baseline
+scenario below. They use the dark palette at 120x40 and 80x24 and at a tall
+size for the long screens, and the fallback palette at 120x40. The test also
+checks that the pending, success, custom message and user message backgrounds
+appear on given screens, so the goldens cannot lose them unnoticed. They record
+the transcript as it is before the transcript-ui work, including a running tool
+call shown twice while its message is still the preview.
 
 Regular mode has its own model test. The inline renderer plans each update
 (unchanged, rows repainted in place, or a reprint from a row) and then writes

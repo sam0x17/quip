@@ -1,13 +1,28 @@
 cursor hidden
-1 1..79 dim
-2 1..19 dim
-6 1..15 fg=magenta bold
-8 1..55 fg=magenta bold
-13 1..12 dim italic
+0 0..80 bg=#1b3119
+1 0..1 bg=#1b3119
+1 1..79 fg=#9d9d9d bg=#1b3119
+1 79..80 bg=#1b3119
+2 0..1 bg=#1b3119
+2 1..19 fg=#9d9d9d bg=#1b3119
+2 19..80 bg=#1b3119
+3 0..80 bg=#1b3119
+5 0..80 fg=#9d9d9d bg=#3f1a3e
+6 0..1 fg=#9d9d9d bg=#3f1a3e
+6 1..15 fg=#e45be2 bg=#3f1a3e bold
+6 15..80 fg=#9d9d9d bg=#3f1a3e
+7 0..80 fg=#9d9d9d bg=#3f1a3e
+8 0..1 fg=#9d9d9d bg=#3f1a3e
+8 1..55 fg=#e45be2 bg=#3f1a3e bold
+8 55..80 fg=#9d9d9d bg=#3f1a3e
+9 0..80 fg=#9d9d9d bg=#3f1a3e
+10 0..80 fg=#9d9d9d bg=#3f1a3e
+11 0..80 fg=#9d9d9d bg=#3f1a3e
+13 1..12 fg=#969696 italic
 15 47..55 bold
-17 1..24 dim
-19 0..80 fg=i5
+17 1..24 fg=#7f7f7f
+19 0..80 fg=#d51dd4
 20 0..1 reversed
-21 0..80 fg=i5
-22 0..80 dim
-23 0..80 dim
+21 0..80 fg=#d51dd4
+22 0..80 fg=#7f7f7f
+23 0..80 fg=#7f7f7f

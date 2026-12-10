@@ -9,13 +9,19 @@
 //!
 //! `QUIP_BLESS_GOLDENS=1 cargo test -p quip-tui --lib golden` rewrites them
 //! and removes goldens no check produces. The version in the header is
-//! written as `v<version>`, so a release does not touch them. Goldens see the
-//! fallback palette because no test probes the terminal's colors, and the
-//! time a state shows comes from `render::Clock::Fixed`.
+//! written as `v<version>`, so a release does not touch them. The time a
+//! state shows comes from `render::Clock::Fixed`.
+//!
+//! A check draws with the `TestPalette` the test installed on its thread,
+//! never the probed one, and gives the app the transcript theme that palette
+//! brings. `Dark` goldens show the colors and backgrounds a terminal that
+//! reports its palette gets; `Fallback` goldens, for a terminal that reports
+//! none, have `.fallback` before the size: `<name>.fallback.<width>x<height>`.
 
 mod baseline;
 
 use super::App;
+use crate::{palette::TestPalette, transcript::TranscriptTheme};
 use ratatui::{
     Terminal,
     backend::TestBackend,
@@ -51,12 +57,20 @@ impl Goldens {
         }
     }
 
-    /// Draw `app` at `width` x `height` and compare the screen with the
-    /// goldens for `name`, or write them when blessing.
-    pub(super) fn check(&mut self, name: &str, app: &mut App, width: u16, height: u16) {
-        let stem = format!("{name}.{width}x{height}");
+    /// Draw `app` at `width` x `height` with the installed test palette and
+    /// compare the screen with the goldens for `name`, or write them when
+    /// blessing. Returns the styles file's text.
+    pub(super) fn check(&mut self, name: &str, app: &mut App, width: u16, height: u16) -> String {
+        let palette = TestPalette::installed()
+            .expect("install a TestPalette for the walk before checking goldens");
+        let stem = match palette {
+            TestPalette::Dark => format!("{name}.{width}x{height}"),
+            TestPalette::Fallback => format!("{name}.fallback.{width}x{height}"),
+        };
         assert!(self.checked.insert(stem.clone()), "{stem} is checked twice");
+        apply_theme(app, palette);
         let (text, styles) = snapshot(app, width, height);
+        let result = styles.clone();
         for (extension, shown) in [("txt", text), ("styles", styles)] {
             let path = self.directory.join(format!("{stem}.{extension}"));
             let recorded = fs::read_to_string(&path).ok();
@@ -77,6 +91,7 @@ impl Goldens {
                 self.failures.push(format!("{} is missing", path.display()));
             }
         }
+        result
     }
 
     /// Fail with every difference, and with each golden starting with
@@ -115,6 +130,16 @@ impl Goldens {
             self.failures.len(),
             self.failures.join("\n")
         );
+    }
+}
+
+/// Give `app` the transcript theme that `palette` brings: the one the run
+/// loop sets once the probe solves a palette, or the default one it keeps
+/// when the terminal reports none.
+pub(super) fn apply_theme(app: &mut App, palette: TestPalette) {
+    match palette {
+        TestPalette::Dark => app.update_theme(),
+        TestPalette::Fallback => app.transcript.set_theme(TranscriptTheme::default()),
     }
 }
 
@@ -255,6 +280,7 @@ mod tests {
     fn goldens_are_blessed_then_compared_and_orphans_are_reported() {
         let directory = tempfile::tempdir().unwrap();
         let at = |bless| Goldens::at(directory.path().to_owned(), bless);
+        let _palette = TestPalette::Dark.install();
         let mut app = attached();
         app.fullscreen = true;
         app.git_branch = Some("main".into());
@@ -301,6 +327,47 @@ mod tests {
             .collect();
         left.sort();
         assert_eq!(left, ["demo-chat.60x20.styles", "demo-chat.60x20.txt"]);
+    }
+
+    /// Each palette has its own goldens, and a check needs one installed.
+    #[test]
+    fn goldens_name_their_palette_and_need_one_installed() {
+        use quip_types::{
+            BranchId, ConversationNode, Message, NodeId, NodePayload, Role, SessionId,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = attached();
+        app.fullscreen = true;
+        app.transcript.append(&ConversationNode {
+            id: NodeId::new(),
+            session_id: SessionId::new(),
+            branch_id: BranchId::new(),
+            parent: None,
+            payload: NodePayload::Message(Message::text(Role::User, "hello")),
+            created_at: 1,
+        });
+        let mut goldens = Goldens::at(directory.path().to_owned(), true);
+        let missing = catch_unwind(AssertUnwindSafe(|| {
+            goldens.check("demo", &mut app, 40, 12);
+        }));
+        assert!(missing.is_err());
+
+        let mut goldens = Goldens::at(directory.path().to_owned(), true);
+        let dark = {
+            let _palette = TestPalette::Dark.install();
+            goldens.check("demo", &mut app, 40, 12)
+        };
+        let fallback = {
+            let _palette = TestPalette::Fallback.install();
+            goldens.check("demo", &mut app, 40, 12)
+        };
+        assert_eq!(problems(goldens, "demo"), None);
+        assert!(directory.path().join("demo.40x12.styles").exists());
+        assert!(directory.path().join("demo.fallback.40x12.styles").exists());
+        // The dark palette paints the user's message box; the fallback has
+        // no backgrounds at all.
+        assert!(dark.contains(" bg=#"), "{dark}");
+        assert!(!fallback.contains(" bg="), "{fallback}");
     }
 
     #[test]

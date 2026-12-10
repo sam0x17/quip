@@ -23,6 +23,15 @@ pub(crate) fn role(name: &str) -> Style {
     let Some(index) = system::index(name) else {
         return Style::default();
     };
+    #[cfg(test)]
+    if let Some(style) = TestPalette::read(|styles| {
+        styles
+            .theme
+            .as_ref()
+            .map_or_else(|| system::fallback(index), |theme| theme[index])
+    }) {
+        return style;
+    }
     STYLES
         .read()
         .ok()
@@ -37,11 +46,92 @@ struct TerminalStyles {
 }
 
 pub(crate) fn logo() -> [Style; 2] {
+    #[cfg(test)]
+    if let Some(logo) = TestPalette::read(|styles| styles.logo) {
+        return logo;
+    }
     STYLES
         .read()
         .ok()
         .and_then(|styles| styles.as_ref().map(|styles| styles.logo))
         .unwrap_or_else(|| logo_styles(None, false))
+}
+
+/// xterm's 16 colors, which the PTY harness's terminal reports.
+#[cfg(test)]
+const XTERM_COLORS: [u32; 16] = [
+    0x000000, 0xcd0000, 0x00cd00, 0xcdcd00, 0x0000ee, 0xcd00cd, 0x00cdcd, 0xe5e5e5, 0x7f7f7f,
+    0xff0000, 0x00ff00, 0xffff00, 0x5c5cff, 0xff00ff, 0x00ffff, 0xffffff,
+];
+
+/// A palette for screen tests. It is installed on the test's thread, ahead
+/// of the global probed palette, so a screen never depends on a probe or on
+/// which tests ran before it.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TestPalette {
+    /// Solved from the color replies of the PTY harness's terminal: a dark
+    /// background, xterm's 16 colors and truecolor.
+    Dark,
+    /// A terminal that answers no color query: Pi's ANSI fallback.
+    Fallback,
+}
+
+#[cfg(test)]
+thread_local! {
+    static INSTALLED: std::cell::RefCell<Option<(TestPalette, TerminalStyles)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+impl TestPalette {
+    /// Install this palette on the current thread until the guard drops.
+    pub(crate) fn install(self) -> InstalledPalette {
+        let styles = match self {
+            Self::Dark => {
+                let rgb = |value: u32| Some([(value >> 16) as u8, (value >> 8) as u8, value as u8]);
+                let reports = Reports {
+                    foreground: rgb(0xe5e5e7),
+                    background: rgb(0x101015),
+                    palette: XTERM_COLORS.map(rgb),
+                };
+                TerminalStyles {
+                    theme: Some(system::solve(&reports, true).expect("the dark palette solves")),
+                    logo: logo_styles(reports.background, true),
+                }
+            }
+            Self::Fallback => TerminalStyles {
+                theme: None,
+                logo: logo_styles(None, false),
+            },
+        };
+        InstalledPalette {
+            previous: INSTALLED.replace(Some((self, styles))),
+        }
+    }
+
+    /// The palette installed on the current thread.
+    pub(crate) fn installed() -> Option<Self> {
+        INSTALLED.with_borrow(|installed| installed.as_ref().map(|(palette, _)| *palette))
+    }
+
+    fn read<T>(read: impl FnOnce(&TerminalStyles) -> T) -> Option<T> {
+        INSTALLED.with_borrow(|installed| installed.as_ref().map(|(_, styles)| read(styles)))
+    }
+}
+
+/// Restores the previously installed test palette when dropped.
+#[cfg(test)]
+#[must_use = "the palette is uninstalled when the guard drops"]
+pub(crate) struct InstalledPalette {
+    previous: Option<(TestPalette, TerminalStyles)>,
+}
+
+#[cfg(test)]
+impl Drop for InstalledPalette {
+    fn drop(&mut self) {
+        INSTALLED.set(self.previous.take());
+    }
 }
 
 fn logo_styles(background: Option<Rgb>, truecolor: bool) -> [Style; 2] {
@@ -460,11 +550,7 @@ mod tests {
     #[test]
     fn colors_match_pi_system_theme_for_dark_light_and_relaxed_surfaces() {
         // These values come from Pi 1.8.0 generateSystemThemeColors.
-        let palette = [
-            0x000000, 0xcd0000, 0x00cd00, 0xcdcd00, 0x0000ee, 0xcd00cd, 0x00cdcd, 0xe5e5e5,
-            0x7f7f7f, 0xff0000, 0x00ff00, 0xffff00, 0x5c5cff, 0xff00ff, 0x00ffff, 0xffffff,
-        ]
-        .map(|value| parse_color(&format!("#{value:06x}")));
+        let palette = XTERM_COLORS.map(|value| parse_color(&format!("#{value:06x}")));
         let dark = Reports {
             foreground: Some([229, 229, 231]),
             background: Some([16, 16, 21]),
@@ -500,6 +586,27 @@ mod tests {
         assert_style(&midpoint, "accent", Some([230, 197, 228]), None);
         assert_style(&midpoint, "toolPendingBg", None, Some([118; 3]));
         assert_style(&midpoint, "text", Some([255; 3]), None);
+    }
+
+    #[test]
+    fn test_palettes_stay_on_their_thread_and_nest() {
+        assert_eq!(TestPalette::installed(), None);
+        let dark = TestPalette::Dark.install();
+        assert_eq!(TestPalette::installed(), Some(TestPalette::Dark));
+        assert_eq!(role("toolSuccessBg").bg, Some(Color::Rgb(27, 49, 25)));
+        assert_eq!(logo()[0].fg, Some(Color::Rgb(0xa1, 0x78, 0xff)));
+        std::thread::spawn(|| assert_eq!(TestPalette::installed(), None))
+            .join()
+            .unwrap();
+        {
+            let _fallback = TestPalette::Fallback.install();
+            assert_eq!(role("toolSuccessBg").bg, None);
+            assert_eq!(role("thinkingText").add_modifier, Modifier::DIM);
+            assert_eq!(logo(), logo_styles(None, false));
+        }
+        assert_eq!(TestPalette::installed(), Some(TestPalette::Dark));
+        drop(dark);
+        assert_eq!(TestPalette::installed(), None);
     }
 
     #[test]
