@@ -498,3 +498,32 @@ async fn a_turn_keeps_a_process_another_scope_started_with_the_same_launch() {
     drop(turn);
     fixture.extensions.shutdown().await.unwrap();
 }
+
+#[test]
+fn a_chat_uses_its_newest_running_turns_placement_until_its_last_turn_ends() {
+    let pins = Pins::default();
+    let (session, other) = (SessionId::new(), SessionId::new());
+    let placement = |cwd: &str| {
+        Arc::new(Placement {
+            cwd: PathBuf::from(cwd),
+            environment: Vec::new(),
+        })
+    };
+    let (older, newer) = (placement("/older"), placement("/newer"));
+    pins.pin(session, older.clone());
+    pins.pin(session, newer.clone());
+    assert!(Arc::ptr_eq(&pins.newest(session).unwrap(), &newer));
+    assert!(pins.newest(other).is_none());
+
+    pins.unpin(session, &newer);
+    assert!(Arc::ptr_eq(&pins.newest(session).unwrap(), &older));
+    // Another chat's turn, or a placement this chat never pinned, changes
+    // nothing.
+    pins.unpin(other, &older);
+    pins.unpin(session, &newer);
+    assert!(Arc::ptr_eq(&pins.newest(session).unwrap(), &older));
+
+    pins.unpin(session, &older);
+    assert!(pins.newest(session).is_none());
+    assert!(pins.lock().is_empty());
+}

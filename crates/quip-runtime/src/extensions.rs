@@ -40,7 +40,10 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     ffi::OsString,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex as SyncMutex},
+    sync::{
+        Arc, Mutex as SyncMutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::{
@@ -103,6 +106,7 @@ pub(crate) struct Extensions {
     settings: SettingsStore,
     agents_from_settings: bool,
     chats: HashMap<SessionId, Arc<Chat>>,
+    pins: Pins,
     admission: Arc<Semaphore>,
     cleanup: Option<JoinHandle<()>>,
     commands: JoinSet<()>,
@@ -116,24 +120,42 @@ struct Chat {
     /// process, so a slow command never delays another extension.
     slots: SyncMutex<BTreeMap<String, Arc<Slot>>>,
     health: SyncMutex<BTreeMap<String, Health>>,
-    /// The placements of the turns holding this chat's tool adapter, oldest
-    /// first. Their processes stay open, and requests from outside a turn use
-    /// the newest one's placement.
-    turns: SyncMutex<Vec<Arc<Placement>>>,
+    /// Turns holding this chat's tool adapter. Their processes stay open.
+    turns: AtomicUsize,
 }
 
-impl Chat {
-    fn turns(&self) -> std::sync::MutexGuard<'_, Vec<Arc<Placement>>> {
-        self.turns.lock().expect("extension turns lock")
+/// The placements of each chat's running turns, oldest first. Requests from
+/// outside a turn use the newest one's, so they never replace the process a
+/// turn is using. A turn pins its placement whether or not its chat has an
+/// entry in the chat table yet.
+#[derive(Clone, Default)]
+struct Pins(Arc<SyncMutex<HashMap<SessionId, Vec<Arc<Placement>>>>>);
+
+impl Pins {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, Vec<Arc<Placement>>>> {
+        self.0.lock().expect("extension pins lock")
     }
 
-    fn turn_running(&self) -> bool {
-        !self.turns().is_empty()
+    fn pin(&self, session: SessionId, placement: Arc<Placement>) {
+        self.lock().entry(session).or_default().push(placement);
     }
 
-    /// The placement of the newest running turn.
-    fn pinned(&self) -> Option<Arc<Placement>> {
-        self.turns().last().cloned()
+    fn unpin(&self, session: SessionId, placement: &Arc<Placement>) {
+        let mut pins = self.lock();
+        let Some(turns) = pins.get_mut(&session) else {
+            return;
+        };
+        if let Some(index) = turns.iter().position(|pin| Arc::ptr_eq(pin, placement)) {
+            turns.remove(index);
+        }
+        if turns.is_empty() {
+            pins.remove(&session);
+        }
+    }
+
+    /// The placement of the chat's newest running turn.
+    fn newest(&self, session: SessionId) -> Option<Arc<Placement>> {
+        self.lock().get(&session)?.last().cloned()
     }
 }
 
@@ -300,7 +322,9 @@ pub(crate) struct ChatScope {
     ephemeral: bool,
     settings: SettingsStore,
     agents_from_settings: bool,
+    session: SessionId,
     chat: Arc<Chat>,
+    pins: Pins,
     placement: Arc<Placement>,
     /// A turn's own scope starts processes with its own placement. Any other
     /// scope uses the placement of the chat's running turn while one runs.
@@ -329,20 +353,18 @@ impl TurnExtensions {
     /// Pins the chat's processes to this turn's placement until it drops.
     fn new(mut scope: ChatScope, lease: RunLease) -> Self {
         scope.turn = true;
-        scope.chat.turns().push(scope.placement.clone());
+        scope.chat.turns.fetch_add(1, Ordering::AcqRel);
+        scope.pins.pin(scope.session, scope.placement.clone());
         Self { scope, lease }
     }
 }
 
 impl Drop for TurnExtensions {
     fn drop(&mut self) {
-        let mut turns = self.scope.chat.turns();
-        if let Some(index) = turns
-            .iter()
-            .position(|placement| Arc::ptr_eq(placement, &self.scope.placement))
-        {
-            turns.remove(index);
-        }
+        self.scope.chat.turns.fetch_sub(1, Ordering::AcqRel);
+        self.scope
+            .pins
+            .unpin(self.scope.session, &self.scope.placement);
     }
 }
 
@@ -353,6 +375,7 @@ impl Extensions {
                 .map_err(|error| RuntimeError::State(error.to_string()))?,
             agents_from_settings,
             chats: HashMap::new(),
+            pins: Pins::default(),
             admission: Arc::new(Semaphore::new(MAX_OPEN_PROCESSES)),
             cleanup: None,
             commands: JoinSet::new(),
@@ -391,7 +414,7 @@ impl Extensions {
         session: SessionId,
         ephemeral: bool,
     ) -> Option<ChatScope> {
-        let placement = self.chats.get(&session)?.pinned()?;
+        let placement = self.pins.newest(session)?;
         self.scope_at(session, placement, ephemeral)
     }
 
@@ -414,7 +437,9 @@ impl Extensions {
             ephemeral,
             settings: self.settings.clone(),
             agents_from_settings: self.agents_from_settings,
+            session,
             chat: self.chats.entry(session).or_default().clone(),
+            pins: self.pins.clone(),
             placement,
             turn: false,
             admission: self.admission.clone(),
@@ -534,7 +559,7 @@ impl Extensions {
             .collect();
         let mut closed = Vec::new();
         self.chats.retain(|_, chat| {
-            let turn_running = chat.turn_running();
+            let turn_running = chat.turns.load(Ordering::Acquire) > 0;
             let mut slots = chat.slots.lock().expect("extension slots lock");
             let mut health = chat.health.lock().expect("extension health lock");
             slots.retain(|name, slot| {
@@ -656,7 +681,9 @@ impl ChatScope {
         if self.turn {
             return self.placement.clone();
         }
-        self.chat.pinned().unwrap_or_else(|| self.placement.clone())
+        self.pins
+            .newest(self.session)
+            .unwrap_or_else(|| self.placement.clone())
     }
 
     fn record(
@@ -893,7 +920,7 @@ impl ChatScope {
                 return list;
             }
         };
-        let turn_running = self.chat.turn_running();
+        let turn_running = self.chat.turns.load(Ordering::Acquire) > 0;
         let mut restart = reload;
         if reload && turn_running && extensions.iter().any(may_launch) {
             restart = false;
