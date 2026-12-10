@@ -117,8 +117,8 @@ impl AnthropicStream {
     }
 
     fn fail(&mut self, mut error: ModelError) {
-        // The mapper scrubs credential shapes; the endpoint's own secrets are
-        // known only here.
+        // The mapper scrubbed provider text before cutting it; this pass
+        // covers every other message too.
         error.message = self.client.scrub(&error.message);
         self.body = None;
         self.chunk = Bytes::new();

@@ -2,7 +2,7 @@
 
 use super::{
     discovery::{DiscoveredModel, MAX_MODELS_BODY_BYTES, parse_models},
-    error::{ApiError, ErrorContext},
+    error::{ApiError, ErrorContext, ProviderScrub},
     memory::{BetaQuery, CountTokensSupport, EndpointMemory},
     model::{ModelTraits, Thinking, ThinkingDisplay},
     request::{ANTHROPIC_VERSION, MessagesRequest, RequestPlan, build},
@@ -492,11 +492,13 @@ impl AnthropicProvider {
                 ),
             ));
         }
+        let client = self.shared.client.clone();
         let mapper = EventMapper::new(
             &self.settings.model,
             self.endpoint_key().clone(),
             self.settings.limits.clone(),
-        );
+        )
+        .with_scrub(ProviderScrub::new(move |text| client.scrub(text)));
         Ok(AnthropicStream::new(
             response.into_body(),
             mapper,

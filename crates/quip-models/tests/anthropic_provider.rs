@@ -1216,6 +1216,50 @@ async fn credentials_appear_only_in_their_headers_and_never_in_errors() {
     }
 }
 
+/// A gateway secret that straddles the 500-character cut of a provider
+/// message is scrubbed before the cut, in an HTTP error body and in an SSE
+/// `error` event alike.
+#[tokio::test]
+async fn a_secret_across_the_message_cut_never_survives_in_part() {
+    let fake = FakeAnthropic::start().await;
+    let gateway = Sentinel::new();
+    let provider = AnthropicProvider::new(
+        endpoint(
+            &fake.base_url(),
+            api_key("test-api-key-not-a-secret"),
+            vec![CustomHeader {
+                name: "x-gateway-key".into(),
+                value: Secret::new(gateway.as_str()),
+            }],
+        ),
+        settings(OPUS),
+    )
+    .unwrap();
+    let echo = format!("{} {} trailing", "a".repeat(480), gateway.as_str());
+    fake.push(anthropic::error(500, "api_error", &echo));
+    let http = provider.stream(simple()).await.unwrap_err();
+    let mut frames = anthropic::text(OPUS, "x").frames().to_vec();
+    frames.truncate(1);
+    frames.push(SseFrame::event(
+        "error",
+        json!({"type": "error", "error": {"type": "api_error", "message": echo}}),
+    ));
+    fake.push(Scripted::sse(frames));
+    let mut stream = provider.stream(simple()).await.unwrap();
+    let (_, streamed) = drain(&mut stream).await;
+    let streamed = streamed.expect("the stream fails");
+    for (what, error) in [("HTTP 500", &http), ("SSE error", &streamed)] {
+        assert_eq!(error.kind, ErrorKind::Backend, "{what}");
+        assert!(
+            error.message.contains("<redacted>"),
+            "{what}: {}",
+            error.message
+        );
+        gateway.assert_absent(what, &error.message);
+        gateway.assert_absent(what, format!("{error:?}"));
+    }
+}
+
 #[tokio::test]
 async fn a_silent_stream_fails_after_the_idle_timeout() {
     let fake = FakeAnthropic::start().await;

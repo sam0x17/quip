@@ -14,7 +14,45 @@ use crate::{
 };
 use quip_types::TimestampMs;
 use serde_json::{Map, Value};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    fmt,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+/// Scrubs provider text before it is cut or shown. The direct provider's
+/// scrubber knows the endpoint's secrets
+/// ([`crate::external::http::HttpClient::scrub`]); [`ProviderScrub::patterns`]
+/// knows only the credential shapes.
+#[derive(Clone)]
+pub struct ProviderScrub(Arc<dyn Fn(&str) -> String + Send + Sync>);
+
+impl ProviderScrub {
+    pub fn new(scrub: impl Fn(&str) -> String + Send + Sync + 'static) -> Self {
+        Self(Arc::new(scrub))
+    }
+
+    /// The credential-shape patterns alone.
+    pub fn patterns() -> Self {
+        Self::new(|text| quip_external_config::scrub::scrub(text, &[]))
+    }
+
+    pub fn scrub(&self, text: &str) -> String {
+        (self.0)(text)
+    }
+}
+
+impl Default for ProviderScrub {
+    fn default() -> Self {
+        Self::patterns()
+    }
+}
+
+impl fmt::Debug for ProviderScrub {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ProviderScrub")
+    }
+}
 
 /// An error the API reported, reduced to what Quip reads.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -142,9 +180,11 @@ impl ApiError {
     }
 
     /// The error for a failed stream: an SSE `error` event, after output
-    /// began (`started`) or before.
-    pub fn stream_error(&self, started: bool) -> ModelError {
-        let mut error = self.classify(&ResponseSignals::default(), None);
+    /// began (`started`) or before. `scrub` runs over the whole provider
+    /// message before it is cut to 500 characters, so a secret across the
+    /// cut is never left in part.
+    pub fn stream_error(&self, started: bool, scrub: &ProviderScrub) -> ModelError {
+        let mut error = self.classify(&ResponseSignals::default(), &|text| scrub.scrub(text), None);
         if started && error.kind == ErrorKind::Transport {
             error.kind = ErrorKind::UncertainResponse;
         }
@@ -154,21 +194,17 @@ impl ApiError {
     /// The model error for this API error, with the response's signals
     /// applied and provider text scrubbed.
     pub fn model_error(&self, signals: &ResponseSignals, context: &ErrorContext<'_>) -> ModelError {
-        self.classify(signals, Some(context))
+        self.classify(signals, context.scrub, Some(context))
     }
 
+    /// Classifies the error. Provider text is scrubbed whole, then cut.
     fn classify(
         &self,
         signals: &ResponseSignals,
+        scrub: &dyn Fn(&str) -> String,
         context: Option<&ErrorContext<'_>>,
     ) -> ModelError {
-        let scrubbed = || {
-            let text = match context {
-                Some(context) => (context.scrub)(&self.message),
-                None => quip_external_config::scrub::scrub(&self.message, &[]),
-            };
-            bound_chars(&text, MAX_ERROR_MESSAGE_CHARS)
-        };
+        let scrubbed = || bound_chars(&scrub(&self.message), MAX_ERROR_MESSAGE_CHARS);
         let with_detail = |summary: &str| {
             let detail = scrubbed();
             if detail.is_empty() {

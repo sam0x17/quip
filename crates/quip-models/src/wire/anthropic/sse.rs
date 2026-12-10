@@ -20,7 +20,7 @@
 //! | `error` | an error (EP §9.1) |
 //! | anything else | nothing; counted |
 
-use super::error::ApiError;
+use super::error::{ApiError, ProviderScrub};
 use crate::{
     AssistantPart, AssistantResponse, BlockKind, ErrorKind, FinishReason, ModelError, ModelEvent,
     PartialResponse, PartialToolCall, Result, StreamLimits, ToolCall, TransientCause,
@@ -128,11 +128,14 @@ pub struct EventMapper {
     complete: bool,
     unknown_events: usize,
     retained: usize,
+    scrub: ProviderScrub,
 }
 
 impl EventMapper {
     /// A mapper for a response from `model` at `endpoint`, whose seals carry
-    /// the served model and the endpoint's key.
+    /// the served model and the endpoint's key. Provider text is scrubbed of
+    /// credential shapes only until [`Self::with_scrub`] gives it the
+    /// endpoint's secrets.
     pub fn new(model: &str, endpoint: EndpointKey, limits: StreamLimits) -> Self {
         Self {
             requested_model: model.to_owned(),
@@ -147,7 +150,15 @@ impl EventMapper {
             complete: false,
             unknown_events: 0,
             retained: 0,
+            scrub: ProviderScrub::patterns(),
         }
+    }
+
+    /// Scrubs provider text, such as an `error` event's message, with
+    /// `scrub` before it is cut.
+    pub fn with_scrub(mut self, scrub: ProviderScrub) -> Self {
+        self.scrub = scrub;
+        self
     }
 
     /// What streamed so far. Never executable.
@@ -183,8 +194,8 @@ impl EventMapper {
 
     /// Maps one parsed event. An `error` event, or a malformed one, fails
     /// the stream; the partial response stays readable. An error's message
-    /// is scrubbed of credential shapes only: the caller, which holds the
-    /// endpoint's secrets, scrubs it again before showing it.
+    /// is scrubbed with the mapper's scrubber before it is cut to 500
+    /// characters.
     pub fn on_event(&mut self, event: &Value) -> Result<Vec<ModelEvent>> {
         let event = event
             .as_object()
@@ -207,7 +218,11 @@ impl EventMapper {
                 self.complete = true;
             }
             "ping" => {}
-            "error" => return Err(ApiError::from_event(event).stream_error(self.has_output())),
+            "error" => {
+                return Err(
+                    ApiError::from_event(event).stream_error(self.has_output(), &self.scrub)
+                );
+            }
             _ => self.unknown_events = self.unknown_events.saturating_add(1),
         }
         Ok(events)

@@ -236,21 +236,52 @@ fn stream_errors_classify_by_type_without_a_status() {
         let value = json!({"type": "error", "error": {"type": kind, "message": "m"}});
         ApiError::from_event(value.as_object().unwrap())
     };
-    let overloaded = event("overloaded_error").stream_error(true);
+    let overloaded = event("overloaded_error").stream_error(true, &ProviderScrub::patterns());
     assert_eq!(
         (overloaded.kind, overloaded.transient, overloaded.status),
         (ErrorKind::Backend, Some(TransientCause::Overloaded), None)
     );
     assert_eq!(
-        event("api_error").stream_error(false).transient,
+        event("api_error")
+            .stream_error(false, &ProviderScrub::patterns())
+            .transient,
         Some(TransientCause::ServerError)
     );
     assert_eq!(
-        event("rate_limit_error").stream_error(false).kind,
+        event("rate_limit_error")
+            .stream_error(false, &ProviderScrub::patterns())
+            .kind,
         ErrorKind::RateLimited
     );
     let untyped = ApiError::from_event(json!({"type": "error"}).as_object().unwrap());
-    assert_eq!(untyped.stream_error(false).kind, ErrorKind::Protocol);
+    assert_eq!(
+        untyped.stream_error(false, &ProviderScrub::patterns()).kind,
+        ErrorKind::Protocol
+    );
+}
+
+#[test]
+fn a_stream_error_is_scrubbed_before_it_is_cut() {
+    // The secret starts at character 481 and the cut falls inside it.
+    let message = format!("{} {SECRET} trailing", "a".repeat(480));
+    let value = json!({"type": "error", "error": {"type": "api_error", "message": message}});
+    let api = ApiError::from_event(value.as_object().unwrap());
+    let known = ProviderScrub::new(|text| quip_external_config::scrub::scrub(text, &[SECRET]));
+    let error = api.stream_error(true, &known);
+    assert!(
+        error.message.ends_with("<redacted> trailing"),
+        "{}",
+        error.message
+    );
+    assert!(!error.message.contains("QUIP-UNI"), "{}", error.message);
+    // With only the patterns, the cut keeps the secret's start: the reason
+    // the mapper takes the endpoint's scrubber.
+    let patterns = api.stream_error(true, &ProviderScrub::patterns());
+    assert!(
+        patterns.message.contains("QUIP-UNI"),
+        "{}",
+        patterns.message
+    );
 }
 
 #[test]
