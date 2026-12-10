@@ -4,6 +4,7 @@
 
 mod api;
 mod bencode;
+mod fetch;
 mod plan;
 mod storage;
 mod swarm;

@@ -14,7 +14,7 @@ pub(crate) use cache::Cache;
 pub(crate) use cache::MAX_REJECTED;
 #[cfg(feature = "mirror")]
 pub(crate) use cache::{RejectedTorrent, SwarmSlot};
-use http::Network;
+pub(crate) use http::Network;
 #[cfg(feature = "mirror")]
 pub(crate) use http::{classify_body_error, classify_request_error};
 use reqwest::{Url, header::HeaderValue};

@@ -197,8 +197,8 @@ impl Cache {
     /// length and SHA-256, as the HTTP path checks it before each transfer.
     /// Creates no directory or partial and touches no network.
     #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the Pirate Face fetch is the first caller")
+        not(any(test, feature = "mirror")),
+        expect(dead_code, reason = "only the Pirate Face fetch calls it")
     )]
     pub(crate) fn verify_final(
         &self,

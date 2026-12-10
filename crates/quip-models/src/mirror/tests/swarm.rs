@@ -46,7 +46,7 @@ const CHILD_MARKER: &str = "QUIP_SWARM_ISOLATION_CHILD";
 
 /// Swarm runs one at a time: the timers stay meaningful on a busy machine,
 /// and the descriptor count is the run's own.
-static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(super) static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn private_directory() -> tempfile::TempDir {
     tempfile::Builder::new()

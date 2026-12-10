@@ -8,16 +8,24 @@
 //! checked against the same pinned size and SHA-256 as an HTTP download before
 //! it is installed.
 //!
-//! [`plan`] finds and checks the torrents; [`swarm`] fetches their files into
-//! the destination's partial slots through [`storage`] and publishes each file
-//! once it matches its pin.
+//! [`fetch_model`] is the entry point: it downloads from Hugging Face, decides
+//! whether the run may fall back, asks the caller's notice gate, and only then
+//! joins the swarm. [`plan`] finds and checks the torrents; [`swarm`] fetches
+//! their files into the destination's partial slots through [`storage`] and
+//! publishes each file once it matches its pin.
 
 pub mod api;
 pub mod bencode;
+pub mod fetch;
 pub mod plan;
 pub mod storage;
 pub mod swarm;
 pub mod torrent;
+
+pub use fetch::{
+    Fallback, FetchError, FetchNotice, FetchOptions, FetchSummary, FetchUpdate, NoGate,
+    NoticeDecision, NoticeTorrent, SwarmNotice, fetch_model,
+};
 
 #[cfg(test)]
 mod tests;

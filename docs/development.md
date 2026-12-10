@@ -543,16 +543,65 @@ that failed the same way as the last one. After a timeout and then two DNS
 failures, it says the DNS lookup "failed twice", while the error itself says
 "3 attempts".
 
-Nothing calls the Pirate Face lookup or the swarm transfer yet. The `mirror`
-feature of `quip-models`, which `quip-cli` enables, holds its client, planner,
-torrent checks and the swarm transfer below.
+The `mirror` feature of `quip-models`, which `quip-cli` enables, holds the
+Pirate Face client, planner, torrent checks, the swarm transfer and the fetch
+below that joins them to the HTTP downloader. The CLI does not call the fetch
+yet; the `pirate_face_fallback` setting, the notice prompt and the commands
+come with batch MM4.
+
+#### Fetch with the Pirate Face fallback
+
+`mirror::fetch_model` downloads a manifest from Hugging Face and continues
+from the Pirate Face swarm when the fallback is on and Hugging Face failed in
+a way that allows it. It opens the destination's cache once and holds the
+lock through both phases. When the HTTP phase ends, its report decides, in
+this order:
+
+1. A file that failed its pinned size or SHA-256 ends the run with that
+   error, followed by "This is an integrity failure; Quip does not fall back
+   to a mirror for it." It wins even when another worker failed DNS first.
+2. Any other failure without a `fallback_reason` (404, 410, 429, an invalid
+   response, local I/O, a busy or unsafe destination) ends the run unchanged.
+3. A cancelled run ends as cancelled, and a run that verified every file
+   never contacts Pirate Face.
+4. With `Fallback::Off`, the Hugging Face failure ends the run, followed by
+   "Pirate Face fallback is off (pirate_face_fallback = false)."
+5. Otherwise the final file of every pin the HTTP phase did not verify is
+   checked on disk; pins it verified are not hashed again. Only the pins that
+   still fail go to the planner, so a 28-file model with 27 files on disk
+   sends one hash to the index.
+
+The planner's errors (not mirrored, licence required, Pirate Face
+unavailable, duplicate content) all come before any swarm traffic. The
+caller's gate, `Fallback::On(gate)`, is then called once per run with a
+`SwarmNotice`, whose text is the privacy notice. No BitTorrent session exists
+until it returns `NoticeDecision::Proceed`; `Cancel`, or the caller's
+cancellation while it waits, ends the run as cancelled. `FetchUpdate` carries
+progress over the whole manifest and `FetchNotice`s: the lookup starting,
+what was found, and each torrent rejected and replaced.
+
+A torrent rejected during the transfer is replaced within the run when the
+planner finds other torrents for the files it had not published. The planner
+reuses the run's lookups, so no listing, index query or torrent is requested
+twice, and it excludes the rejected torrent and every torrent the run used.
+The replacements join the same session with fresh slots, and if no byte was
+verified since the rejection, the first-data timer starts again when their
+check ends. A run replaces at most two torrents and holds at most eight; past
+that, or when nothing else holds the files, the rejection's integrity error
+ends the run. Replacements share what the running torrents leave of the
+64-peer budget, at least 8 each, so a run can briefly reach 80 peer sockets
+(four torrents left at 16 and four replacements at 8).
+
+The Pirate Face client sends `quip/<version>` as its user agent and no
+cookie or credential; a Hugging Face token on the manifest's artifacts never
+reaches it.
 
 #### Pirate Face swarm transfer
 
-`mirror::swarm::transfer` fetches the pins of a plan from the BitTorrent
-swarm with `librqbit` 9.1.0 (no default features, `rust-tls`). It runs one
-session for the whole plan, rooted in the destination's staging directory and
-holding its cache lock:
+`mirror::swarm::transfer`, which only the fetch calls, fetches the pins of a
+plan from the BitTorrent swarm with `librqbit` 9.1.0 (no default features,
+`rust-tls`). It runs one session for the whole plan, rooted in the
+destination's staging directory and holding its cache lock:
 
 - The DHT keeps its routing table in memory. There is no session persistence
   and no fast resume, so nothing is written outside the destination.
@@ -628,9 +677,10 @@ ring and aws-lc-rs. `quip` installs ring as the process-default rustls
 provider at start; without a default, a `ClientConfig::builder()` call in any
 dependency would panic. Quip's own clients still name ring explicitly.
 
-The swarm tests run in-process seeders on `127.0.0.1` with the DHT, trackers
-and blocklist off unless a test turns one on, and never leave the machine.
-They take about a minute and a half and run one at a time. One of them
+The swarm and fetch tests run in-process seeders on `127.0.0.1` with the
+DHT, trackers and blocklist off unless a test turns one on, and scripted
+Hugging Face and Pirate Face servers, and never leave the machine. They take
+about two minutes and run one at a time. One of them
 re-runs the test binary with empty `HOME`, `XDG_*` and `TMPDIR` directories
 and checks that a transfer with the DHT on writes nothing into them.
 

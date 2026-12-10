@@ -1,6 +1,6 @@
 //! Fetch planned torrent files from the Pirate Face BitTorrent swarm.
 //!
-//! [`transfer`] runs one librqbit session for a [`MirrorPlan`]. Each torrent
+//! `transfer` runs one librqbit session for a [`MirrorPlan`]. Each torrent
 //! fetches only its assigned files, through [`super::storage`], into the
 //! same partial slots the HTTP path uses. A file is published once librqbit has
 //! every piece of it: the slot is sealed, re-hashed from disk and checked
@@ -10,7 +10,11 @@
 //! seeded after the download.
 //!
 //! A torrent whose file fails its pin, or whose storage refused a write, is
-//! added to the destination's reject list and never planned again.
+//! added to the destination's reject list and never planned again. The
+//! caller may name other torrents for its unpublished files, which join the
+//! running session; otherwise the transfer ends.
+//!
+//! Only [`super::fetch`] starts a transfer, after its notice gate allowed it.
 
 use super::{
     plan::{MAX_TORRENTS, MirrorPlan, PlannedTorrent},
@@ -27,10 +31,11 @@ use librqbit::{
     api::TorrentIdOrHash, storage::StorageFactoryExt,
 };
 use std::{
-    collections::{BTreeSet, HashSet, VecDeque},
+    collections::{HashSet, VecDeque},
     fmt,
     net::Ipv6Addr,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -61,7 +66,7 @@ pub fn peer_limit(torrents: usize) -> usize {
 
 /// The destination's staging directory, held under its exclusive lock, and
 /// the pins a swarm transfer fetches. The plan's pin indices refer to `pins`.
-pub struct SwarmSlots {
+pub(crate) struct SwarmSlots {
     cache: Arc<Cache>,
     pins: Vec<Artifact>,
 }
@@ -78,7 +83,11 @@ impl SwarmSlots {
     /// Lock the destination's staging directory for `pins`, whose final files
     /// the caller found missing or wrong. Pins must have distinct paths, as
     /// in an [`crate::download::ArtifactManifest`].
-    pub async fn open(destination: &Path, pins: Vec<Artifact>) -> Result<Self, DownloadError> {
+    #[cfg(test)]
+    pub(crate) async fn open(
+        destination: &Path,
+        pins: Vec<Artifact>,
+    ) -> Result<Self, DownloadError> {
         let destination = destination.to_path_buf();
         let cache = blocking(move || Cache::open(&destination).map(Arc::new)).await?;
         Self::with_cache(cache, pins)
@@ -96,14 +105,18 @@ impl SwarmSlots {
         Ok(Self { cache, pins })
     }
 
-    pub fn pins(&self) -> &[Artifact] {
+    #[cfg(test)]
+    pub(crate) fn pins(&self) -> &[Artifact] {
         &self.pins
     }
 
     /// Infohashes of torrents that delivered wrong bytes or wrote outside
     /// their pins in an earlier transfer into this destination. A planner
     /// must never choose them again.
-    pub async fn rejected(&self) -> Result<BTreeSet<String>, DownloadError> {
+    #[cfg(test)]
+    pub(crate) async fn rejected(
+        &self,
+    ) -> Result<std::collections::BTreeSet<String>, DownloadError> {
         let cache = Arc::clone(&self.cache);
         let rejected = blocking(move || cache.rejected()).await?;
         Ok(rejected.into_iter().map(|entry| entry.infohash).collect())
@@ -131,7 +144,7 @@ pub enum NoPeersDetail {
     NoneSentData { connected: u32 },
 }
 
-fn peers(count: u32) -> String {
+pub(crate) fn peers(count: u32) -> String {
     if count == 1 {
         "1 peer".into()
     } else {
@@ -162,7 +175,7 @@ pub enum IntegrityCause {
     Storage(StorageAbort),
 }
 
-fn span(duration: Duration) -> String {
+pub(crate) fn span(duration: Duration) -> String {
     let seconds = duration.as_secs();
     match seconds {
         60 => "1 minute".into(),
@@ -172,7 +185,7 @@ fn span(duration: Duration) -> String {
     }
 }
 
-fn integrity_message(
+pub(crate) fn integrity_message(
     path: &str,
     repository: &str,
     infohash: &str,
@@ -280,6 +293,95 @@ impl From<DownloadError> for SwarmError {
             DownloadError::Cancelled => Self::Cancelled,
             error => Self::Download(error),
         }
+    }
+}
+
+/// A torrent the transfer dropped: it delivered a file that fails its pin, or
+/// its storage refused a write. It is on the reject list unless `unlisted`
+/// says why not, and it left the session before this was reported.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Rejection {
+    /// The pinned file that failed, or the first one still pending.
+    pub path: String,
+    pub repository: String,
+    pub infohash: String,
+    pub cause: IntegrityCause,
+    /// Files from the torrent published earlier in the run.
+    pub kept: usize,
+    pub unlisted: Option<String>,
+    /// The pins, as indices into the transfer's slots, that the torrent was
+    /// assigned and had not published, the failed one included.
+    pub pending: Vec<usize>,
+}
+
+impl Rejection {
+    /// The error that ends the transfer when nothing replaces the torrent.
+    pub(crate) fn into_error(self) -> SwarmError {
+        SwarmError::Integrity {
+            path: self.path,
+            repository: self.repository,
+            infohash: self.infohash,
+            cause: self.cause,
+            kept: self.kept,
+            unlisted: self.unlisted,
+        }
+    }
+}
+
+/// What a transfer reports while it runs.
+#[derive(Debug)]
+pub(crate) enum SwarmEvent {
+    Progress(DownloadProgress),
+    /// A torrent was dropped, and the torrents in `by`, given as repository
+    /// and infohash, now fetch its pending pins in the same session.
+    Replaced {
+        rejection: Rejection,
+        by: Vec<(String, String)>,
+    },
+}
+
+/// The answer to a rejection: the torrents for exactly the rejection's
+/// pending pins, or `None` to end the transfer with the rejection's integrity
+/// error.
+pub(crate) type Replacement = Result<Option<Vec<PlannedTorrent>>, SwarmError>;
+
+/// The future of one [`Replace::replace`] call. It is boxed and `Send`, so the
+/// transfer's future stays `Send` whatever the replacer borrows: an async
+/// closure here would make the compiler check `Send` for every lifetime of its
+/// borrows, which it cannot prove.
+pub(crate) type ReplaceFuture<'a> = Pin<Box<dyn Future<Output = Replacement> + Send + 'a>>;
+
+/// How [`transfer`] asks for torrents to replace a rejected one.
+pub(crate) trait Replace {
+    fn replace<'a>(&'a mut self, rejection: &'a Rejection) -> ReplaceFuture<'a>;
+}
+
+/// Replaces nothing: a rejected torrent ends the transfer.
+#[cfg(test)]
+pub(crate) struct NoReplacement;
+
+#[cfg(test)]
+impl Replace for NoReplacement {
+    fn replace<'a>(&'a mut self, _: &'a Rejection) -> ReplaceFuture<'a> {
+        Box::pin(std::future::ready(Ok(None)))
+    }
+}
+
+/// Why a step of the transfer stopped.
+enum Interrupt {
+    Rejected(Box<Rejection>),
+    Failed(SwarmError),
+}
+
+impl From<SwarmError> for Interrupt {
+    fn from(error: SwarmError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<DownloadError> for Interrupt {
+    fn from(error: DownloadError) -> Self {
+        Self::Failed(error.into())
     }
 }
 
@@ -467,30 +569,22 @@ pub(crate) fn session_options(
 /// the swarm never wrote to stays as the HTTP path left it, resumable over
 /// HTTP; one it wrote to resumes only in a later swarm transfer.
 ///
+/// When a torrent is rejected, `replace` is asked for torrents that hold its
+/// pending pins. They join the running session, with fresh slots for those
+/// pins, and [`SwarmEvent::Replaced`] reports them. If no byte was verified
+/// since the rejection, the first-data timer starts again when their check
+/// ends. `None` ends the run with the rejection's [`SwarmError::Integrity`].
+/// The run holds at most [`MAX_TORRENTS`] torrents, rejected ones included.
+///
 /// Every librqbit task of the run stops when the future completes or is
 /// dropped, so the session never outlives the call.
-pub async fn transfer(
-    plan: &MirrorPlan,
-    slots: &SwarmSlots,
-    cancellation: &DownloadCancellation,
-    on_progress: impl FnMut(DownloadProgress),
-) -> Result<SwarmSummary, SwarmError> {
-    transfer_with(
-        &SwarmConfig::default(),
-        plan,
-        slots,
-        cancellation,
-        on_progress,
-    )
-    .await
-}
-
-pub(crate) async fn transfer_with(
+pub(crate) async fn transfer(
     config: &SwarmConfig,
     plan: &MirrorPlan,
     slots: &SwarmSlots,
     cancellation: &DownloadCancellation,
-    mut on_progress: impl FnMut(DownloadProgress),
+    mut on_event: impl FnMut(SwarmEvent),
+    replace: &mut impl Replace,
 ) -> Result<SwarmSummary, SwarmError> {
     check_plan(plan, &slots.pins)?;
     if cancellation.is_cancelled() {
@@ -504,7 +598,9 @@ pub(crate) async fn transfer_with(
     let session_token = CancellationToken::new();
     let _stop_on_drop = session_token.clone().drop_guard();
     let mut meter = Meter::new(plan, &slots.pins);
-    on_progress(meter.progress(&[], SwarmPhase::Checking));
+    on_event(SwarmEvent::Progress(
+        meter.progress(&[], SwarmPhase::Checking),
+    ));
 
     let cache = Arc::clone(&slots.cache);
     let pins = slots.pins.clone();
@@ -561,10 +657,42 @@ pub(crate) async fn transfer_with(
         staging,
     };
     let result = swarm
-        .run(config, plan, cancellation, &mut meter, &mut on_progress)
+        .run(
+            config,
+            plan,
+            cancellation,
+            &mut meter,
+            &mut on_event,
+            replace,
+        )
         .await;
     swarm.shutdown().await;
     result
+}
+
+/// [`transfer`] with progress only and no replacement: a rejected torrent
+/// ends the run.
+#[cfg(test)]
+pub(crate) async fn transfer_with(
+    config: &SwarmConfig,
+    plan: &MirrorPlan,
+    slots: &SwarmSlots,
+    cancellation: &DownloadCancellation,
+    mut on_progress: impl FnMut(DownloadProgress),
+) -> Result<SwarmSummary, SwarmError> {
+    transfer(
+        config,
+        plan,
+        slots,
+        cancellation,
+        |event| {
+            if let SwarmEvent::Progress(progress) = event {
+                on_progress(progress);
+            }
+        },
+        &mut NoReplacement,
+    )
+    .await
 }
 
 /// A file in staging that one transfer writes and removes again, on every
@@ -596,9 +724,49 @@ fn check_plan(plan: &MirrorPlan, pins: &[Artifact]) -> Result<(), SwarmError> {
             "a plan needs one to eight torrents",
         ));
     }
+    check_torrents(&plan.torrents, pins, &vec![true; pins.len()])
+}
+
+/// Check torrents that replace a rejected one: new to the run, within the
+/// run's torrent limit, and covering exactly its pending pins.
+fn check_replacement(
+    torrents: &[PlannedTorrent],
+    pins: &[Artifact],
+    pending: &[usize],
+    running: &[Running],
+) -> Result<(), SwarmError> {
+    if torrents.is_empty() || running.len() + torrents.len() > MAX_TORRENTS {
+        return Err(SwarmError::InvalidPlan("a run holds one to eight torrents"));
+    }
+    if torrents.iter().any(|planned| {
+        running
+            .iter()
+            .any(|torrent| torrent.infohash == planned.infohash)
+    }) {
+        return Err(SwarmError::InvalidPlan(
+            "a replacement torrent is already in the run",
+        ));
+    }
+    let mut wanted = vec![false; pins.len()];
+    for &pin in pending {
+        *wanted
+            .get_mut(pin)
+            .ok_or(SwarmError::InvalidPlan("a pin index is out of range"))? = true;
+    }
+    check_torrents(torrents, pins, &wanted)
+}
+
+/// Check that `torrents` assign every pin marked in `wanted`, and no other,
+/// to one fitting file of one torrent, and that every metainfo still passes
+/// Quip's torrent limits.
+fn check_torrents(
+    torrents: &[PlannedTorrent],
+    pins: &[Artifact],
+    wanted: &[bool],
+) -> Result<(), SwarmError> {
     let mut infohashes = HashSet::new();
     let mut assigned = vec![false; pins.len()];
-    for planned in &plan.torrents {
+    for planned in torrents {
         let torrent = Torrent::parse(&planned.metainfo)
             .map_err(|_| SwarmError::InvalidPlan("metainfo fails the torrent limits"))?;
         if torrent.infohash() != planned.infohash || planned.torrent.infohash() != planned.infohash
@@ -613,7 +781,7 @@ fn check_plan(plan: &MirrorPlan, pins: &[Artifact]) -> Result<(), SwarmError> {
         }
         let mut files = HashSet::new();
         for &(pin, file) in &planned.files {
-            let Some(artifact) = pins.get(pin) else {
+            let Some(artifact) = pins.get(pin).filter(|_| wanted[pin]) else {
                 return Err(SwarmError::InvalidPlan("a pin index is out of range"));
             };
             if std::mem::replace(&mut assigned[pin], true) || !files.insert(file) {
@@ -624,7 +792,7 @@ fn check_plan(plan: &MirrorPlan, pins: &[Artifact]) -> Result<(), SwarmError> {
                 .map_err(SwarmError::InvalidPlan)?;
         }
     }
-    if assigned.contains(&false) {
+    if assigned != wanted {
         return Err(SwarmError::InvalidPlan("the plan does not cover every pin"));
     }
     Ok(())
@@ -653,11 +821,25 @@ struct Running {
     /// The assigned pins' total size. Checked bytes count whole pieces,
     /// pad bytes included, so they are capped at this.
     payload: u64,
+    /// The peer limit librqbit was given for the torrent.
+    peer_limit: usize,
+    listed_seeders: u64,
+    /// Dropped from the run; its unpublished files went to other torrents.
+    rejected: bool,
 }
 
 impl Running {
+    /// Whether nothing more is expected from the torrent.
     fn done(&self) -> bool {
-        self.files.iter().all(|file| file.published)
+        self.rejected || self.files.iter().all(|file| file.published)
+    }
+
+    /// Files whose bytes count for this run: all of them, or only those
+    /// published before the torrent was rejected.
+    fn counted(&self) -> impl Iterator<Item = &Assigned> {
+        self.files
+            .iter()
+            .filter(|file| file.published || !self.rejected)
     }
 
     /// Read librqbit's verified-payload counter while the torrent is live.
@@ -685,7 +867,8 @@ impl Swarm<'_> {
         plan: &MirrorPlan,
         cancellation: &DownloadCancellation,
         meter: &mut Meter,
-        on_progress: &mut impl FnMut(DownloadProgress),
+        on_event: &mut impl FnMut(SwarmEvent),
+        replace: &mut impl Replace,
     ) -> Result<SwarmSummary, SwarmError> {
         let limit = peer_limit(plan.torrents.len());
         for planned in &plan.torrents {
@@ -694,18 +877,31 @@ impl Swarm<'_> {
         let mut tick = tokio::time::interval(config.tick);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            let published = self.step(cancellation).await?;
+            let changed = match self.step(cancellation).await {
+                Ok(published) => published,
+                Err(Interrupt::Failed(error)) => return Err(error),
+                Err(Interrupt::Rejected(rejection)) => {
+                    self.replace(config, *rejection, cancellation, meter, on_event, replace)
+                        .await?;
+                    true
+                }
+            };
             let snapshot = self.session.stats_snapshot();
             meter.observe(&self.torrents, &snapshot);
             if self.torrents.iter().all(Running::done) {
                 let summary = meter.summary(&self.torrents);
-                on_progress(meter.progress(&self.torrents, SwarmPhase::Downloading));
+                on_event(SwarmEvent::Progress(
+                    meter.progress(&self.torrents, SwarmPhase::Downloading),
+                ));
                 return Ok(summary);
             }
-            let checking = self.torrents.iter().any(|torrent| torrent.checking);
+            let checking = self
+                .torrents
+                .iter()
+                .any(|torrent| torrent.id.is_some() && torrent.checking);
             let phase = meter.timers(config, checking, &self.torrents)?;
-            if published || meter.due() {
-                on_progress(meter.progress(&self.torrents, phase));
+            if changed || meter.due() {
+                on_event(SwarmEvent::Progress(meter.progress(&self.torrents, phase)));
             }
             tokio::select! {
                 biased;
@@ -790,6 +986,9 @@ impl Swarm<'_> {
             checking: true,
             checked_bytes: 0,
             payload: planned.files.iter().map(|&(pin, _)| pins[pin].size()).sum(),
+            peer_limit,
+            listed_seeders: planned.listed_seeders,
+            rejected: false,
         });
         #[cfg(test)]
         if let SwarmNetwork::Loopback(LoopbackNetwork {
@@ -808,7 +1007,7 @@ impl Swarm<'_> {
     /// Sample every torrent, reject a misbehaving one, publish ready files
     /// and delete torrents whose files are all published. Returns whether a
     /// file was published.
-    async fn step(&mut self, cancellation: &DownloadCancellation) -> Result<bool, SwarmError> {
+    async fn step(&mut self, cancellation: &DownloadCancellation) -> Result<bool, Interrupt> {
         let mut published = false;
         for index in 0..self.torrents.len() {
             if self.torrents[index].id.is_none() {
@@ -824,9 +1023,10 @@ impl Swarm<'_> {
             // Checked after sampling: a write the storage refused can also be
             // what moved the torrent into librqbit's error state.
             if let Some((abort, file)) = self.torrents[index].storage.aborted() {
-                return Err(self
-                    .reject(index, IntegrityCause::Storage(abort), file)
-                    .await);
+                return Err(Interrupt::Rejected(Box::new(
+                    self.reject(index, IntegrityCause::Storage(abort), file)
+                        .await,
+                )));
             }
             let torrent = &mut self.torrents[index];
             match stats.state {
@@ -855,7 +1055,8 @@ impl Swarm<'_> {
                     return Err(SwarmError::Torrent {
                         infohash: torrent.infohash.clone(),
                         reason: stats.error.unwrap_or_else(|| "unknown error".into()),
-                    });
+                    }
+                    .into());
                 }
             }
             if self.torrents[index].checking {
@@ -895,30 +1096,35 @@ impl Swarm<'_> {
         pin: usize,
         file_index: usize,
         cancellation: &DownloadCancellation,
-    ) -> Result<(), SwarmError> {
+    ) -> Result<(), Interrupt> {
         self.torrents[index].storage.seal(file_index);
         let slot = Arc::clone(&self.slots[pin]);
         let artifact = self.pins[pin].clone();
         let token = cancellation.clone();
         match blocking(move || slot.publish(&artifact, &token)).await {
             Ok(()) => Ok(()),
-            Err(DownloadError::DigestMismatch) => Err(self
-                .reject(index, IntegrityCause::DigestMismatch, Some(file_index))
-                .await),
+            Err(DownloadError::DigestMismatch) => Err(Interrupt::Rejected(Box::new(
+                self.reject(index, IntegrityCause::DigestMismatch, Some(file_index))
+                    .await,
+            ))),
             Err(error) => Err(error.into()),
         }
     }
 
-    /// Delete the torrent from the session, add it to the reject list and
-    /// return the error that ends the run.
+    /// Delete the torrent from the session, refuse every later write through
+    /// its storage, and add it to the reject list.
     async fn reject(
         &mut self,
         index: usize,
         cause: IntegrityCause,
         file_index: Option<usize>,
-    ) -> SwarmError {
+    ) -> Rejection {
         self.delete(index).await;
-        let torrent = &self.torrents[index];
+        let torrent = &mut self.torrents[index];
+        torrent.rejected = true;
+        // A peer task that outlived the deletion can no longer write into the
+        // slots, which a replacement takes over.
+        torrent.storage.seal_all();
         let pin = file_index
             .and_then(|file| torrent.storage.mapped(file))
             .map(|mapped| mapped.pin)
@@ -946,14 +1152,81 @@ impl Swarm<'_> {
             .await
             .err()
             .map(|error| error.to_string());
-        SwarmError::Integrity {
+        let torrent = &self.torrents[index];
+        Rejection {
             path: artifact.path().to_owned(),
             repository: torrent.repository.clone(),
             infohash: torrent.infohash.clone(),
             cause,
             kept: torrent.files.iter().filter(|file| file.published).count(),
             unlisted,
+            pending: torrent
+                .files
+                .iter()
+                .filter(|file| !file.published)
+                .map(|file| file.pin)
+                .collect(),
         }
+    }
+
+    /// Ask for torrents that replace a rejected one and add them to the
+    /// session, or end the run with the rejection when there are none.
+    async fn replace(
+        &mut self,
+        config: &SwarmConfig,
+        rejection: Rejection,
+        cancellation: &DownloadCancellation,
+        meter: &mut Meter,
+        on_event: &mut impl FnMut(SwarmEvent),
+        replace: &mut impl Replace,
+    ) -> Result<(), SwarmError> {
+        let replaced = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return Err(SwarmError::Cancelled),
+            replaced = replace.replace(&rejection) => replaced?,
+        };
+        let Some(torrents) = replaced else {
+            return Err(rejection.into_error());
+        };
+        check_replacement(&torrents, self.pins, &rejection.pending, &self.torrents)?;
+        // Fresh slots for the pending pins: the rejected torrent's storage
+        // still holds the old ones, and a discarded part file is gone.
+        let cache = Arc::clone(self.cache);
+        let pending: Vec<(usize, Artifact)> = rejection
+            .pending
+            .iter()
+            .map(|&pin| (pin, self.pins[pin].clone()))
+            .collect();
+        let opened = blocking(move || {
+            pending
+                .iter()
+                .map(|(pin, artifact)| Ok((*pin, Arc::new(cache.swarm_slot(artifact)?))))
+                .collect::<Result<Vec<_>, DownloadError>>()
+        })
+        .await?;
+        for (pin, slot) in opened {
+            self.slots[pin] = slot;
+        }
+        // The rest of the peer budget, split across the new torrents.
+        let live: usize = self
+            .torrents
+            .iter()
+            .filter(|torrent| torrent.id.is_some())
+            .map(|torrent| torrent.peer_limit)
+            .sum();
+        let limit = (PEER_BUDGET.saturating_sub(live) / torrents.len()).max(MIN_PEERS_PER_TORRENT);
+        for planned in &torrents {
+            self.add(config, planned, limit, cancellation).await?;
+        }
+        meter.replaced(&self.torrents);
+        on_event(SwarmEvent::Replaced {
+            rejection,
+            by: torrents
+                .iter()
+                .map(|planned| (planned.repository.clone(), planned.infohash.clone()))
+                .collect(),
+        });
+        Ok(())
     }
 
     /// Keep the partial files, delete every torrent and stop the session,
@@ -983,12 +1256,21 @@ struct Meter {
     seeders_live: u32,
     peers_seen_max: u32,
     peers_connected_max: u32,
+    /// Outgoing connections established in the session so far.
+    connections: u64,
+    /// Connections established before the first-data timer last started
+    /// again, which no longer count.
+    connections_before: u64,
     fetched_bytes: u64,
     /// When the last torrent finished checking existing partial files.
     checked_at: Option<Instant>,
     verified_payload: u64,
     /// When the verified payload last grew.
     data_at: Option<Instant>,
+    /// The verified payload when a rejected torrent was replaced. If it has
+    /// not grown when the replacement's check ends, the first-data timer
+    /// starts again.
+    restart: Option<u64>,
     speed: VecDeque<(Instant, u64)>,
     emitted_at: Option<Instant>,
 }
@@ -998,23 +1280,32 @@ impl Meter {
         Self {
             total_bytes: pins.iter().map(Artifact::size).sum(),
             total_files: pins.len(),
-            listed_seeders: plan
-                .torrents
-                .iter()
-                .map(|torrent| torrent.listed_seeders)
-                .sum::<u64>()
-                .min(u64::from(u32::MAX)) as u32,
+            listed_seeders: seeders(plan.torrents.iter().map(|torrent| torrent.listed_seeders)),
             peers_live: 0,
             seeders_live: 0,
             peers_seen_max: 0,
             peers_connected_max: 0,
+            connections: 0,
+            connections_before: 0,
             fetched_bytes: 0,
             checked_at: None,
             verified_payload: 0,
             data_at: None,
+            restart: None,
             speed: VecDeque::new(),
             emitted_at: None,
         }
+    }
+
+    /// Torrents replaced a rejected one.
+    fn replaced(&mut self, torrents: &[Running]) {
+        self.listed_seeders = seeders(
+            torrents
+                .iter()
+                .filter(|torrent| !torrent.rejected)
+                .map(|torrent| torrent.listed_seeders),
+        );
+        self.restart = Some(self.verified_payload);
     }
 
     fn observe(
@@ -1024,7 +1315,7 @@ impl Meter {
     ) {
         let peers = &snapshot.peers;
         let connections = &snapshot.connections;
-        let connected: u64 = [&connections.tcp, &connections.utp, &connections.socks]
+        self.connections = [&connections.tcp, &connections.utp, &connections.socks]
             .iter()
             .map(|kind| kind.v4.successes + kind.v6.successes)
             .sum();
@@ -1033,7 +1324,10 @@ impl Meter {
         self.peers_seen_max = self.peers_seen_max.max(peers.seen);
         // An outgoing connection counts once it is established, even if the
         // peer dropped it again before a sample saw it live.
-        let established = connected.min(u64::from(peers.seen)) as u32;
+        let established = self
+            .connections
+            .saturating_sub(self.connections_before)
+            .min(u64::from(peers.seen)) as u32;
         self.peers_connected_max = self.peers_connected_max.max(peers.live).max(established);
         self.fetched_bytes = snapshot.counters.fetched_bytes;
         let now = Instant::now();
@@ -1065,6 +1359,17 @@ impl Meter {
             return Ok(SwarmPhase::Checking);
         }
         let now = Instant::now();
+        if let Some(payload) = self.restart.take()
+            && payload == self.verified_payload
+        {
+            // Nothing arrived since the rejection: the replacement gets its
+            // own wait for first data, and its own peer counts for the message.
+            self.checked_at = Some(now);
+            self.data_at = None;
+            self.peers_seen_max = 0;
+            self.peers_connected_max = 0;
+            self.connections_before = self.connections;
+        }
         let checked_at = *self.checked_at.get_or_insert(now);
         match self.data_at {
             None => {
@@ -1127,7 +1432,7 @@ impl Meter {
 
     fn progress(&mut self, torrents: &[Running], phase: SwarmPhase) -> DownloadProgress {
         self.emitted_at = Some(Instant::now());
-        let files = torrents.iter().flat_map(|torrent| &torrent.files);
+        let files = torrents.iter().flat_map(Running::counted);
         let mut available_bytes = 0;
         let mut verified_bytes = 0;
         let mut verified_files = 0;
@@ -1186,11 +1491,17 @@ impl Meter {
     }
 }
 
-/// Bytes of every pin in pieces that passed their hash, published files whole.
+/// Listed seeders summed for progress, which counts them in a `u32`.
+fn seeders(listed: impl Iterator<Item = u64>) -> u32 {
+    listed.sum::<u64>().min(u64::from(u32::MAX)) as u32
+}
+
+/// Bytes of every pin in pieces that passed their hash, published files
+/// whole. A rejected torrent's unpublished files belong to its replacement.
 fn available_bytes(torrents: &[Running]) -> u64 {
     torrents
         .iter()
-        .flat_map(|torrent| &torrent.files)
+        .flat_map(Running::counted)
         .map(|file| {
             if file.published {
                 file.size

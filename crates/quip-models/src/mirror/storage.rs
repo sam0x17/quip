@@ -117,6 +117,14 @@ impl PinnedShared {
         }
     }
 
+    /// Seal every selected file, when the torrent is dropped: no write
+    /// through this storage can reach a slot afterwards.
+    pub(crate) fn seal_all(&self) {
+        for file_index in 0..self.files.len() {
+            self.seal(file_index);
+        }
+    }
+
     pub(crate) fn mapped(&self, file_index: usize) -> Option<&Mapped> {
         self.files.get(file_index).and_then(Option::as_ref)
     }
