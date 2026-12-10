@@ -28,6 +28,12 @@ pub(crate) fn pending(summary: &MailboxSummary, now: TimestampMs) -> Vec<String>
         _ => lines.push("↳ /agents reply <agent|id> <answer>".into()),
     }
     for line in &summary.unread {
+        // A note Quip wrote the chat about itself, such as a background
+        // job's end, has no agent to name.
+        if line.from == line.to {
+            lines.push(format!("Quip: {}", line.preview));
+            continue;
+        }
         lines.push(format!(
             "Agent {} ({}): {}",
             kind_label(line.kind),
@@ -389,6 +395,40 @@ mod tests {
         assert_eq!(
             pending(&three, 0)[2],
             "↳ 3 open questions, listed by /agents inbox; /agents reply <agent|id> <answer>"
+        );
+    }
+
+    #[test]
+    fn a_held_note_about_the_chat_itself_names_quip_and_the_resume() {
+        let chat = SessionId::new();
+        let note = MailLine {
+            kind: MailKind::Status,
+            origin: AgentMailOrigin::System,
+            from: chat,
+            from_name: "Parent chat".into(),
+            to: chat,
+            ..line(
+                MailKind::Status,
+                "Parent chat",
+                "Your background command `make` (job 1) failed with exit code 7.",
+            )
+        };
+        let summary = MailboxSummary {
+            unread: vec![note],
+            unread_count: 1,
+            held: Some(MailHold {
+                reason: HoldReason::UserPaused,
+                messages: 1,
+                detail: None,
+            }),
+            ..MailboxSummary::default()
+        };
+        assert_eq!(
+            pending(&summary, 0),
+            [
+                "Quip: Your background command `make` (job 1) failed with exit code 7.",
+                "Held: chat paused. Resume to deliver 1 message.",
+            ]
         );
     }
 

@@ -458,16 +458,7 @@ async fn agent_with_a_running_job_settles_waiting_and_wakes_on_exit() {
         waiting.reason.as_deref(),
         Some("background command running")
     );
-    let ServerResult::MailboxSummary(summary) = ask(
-        &mut client,
-        ClientAction::GetMailboxSummary {
-            session_id: child.id,
-        },
-    )
-    .await
-    else {
-        panic!("expected a mailbox summary");
-    };
+    let summary = summary(&mut client, child.id).await;
     assert_eq!(summary.jobs.len(), 1);
     assert_eq!(summary.jobs[0].id, job.id);
     assert!(summary.jobs[0].label.starts_with("echo building"));
@@ -490,6 +481,97 @@ async fn agent_with_a_running_job_settles_waiting_and_wakes_on_exit() {
     assert_eq!(done.result.unwrap().summary, RESULT);
     let (call, _) = requests.root().await;
     close(&mut client, root.id, call, "Noted.").await;
+    assert_no_unknown_effects(&mut client, &[root.id, child.id]).await;
+    daemon.stop().await;
+}
+
+/// The summary of `session`'s agent mail that its pending area shows.
+async fn summary(client: &mut Client, session: SessionId) -> MailboxSummary {
+    let ServerResult::MailboxSummary(summary) = ask(
+        client,
+        ClientAction::GetMailboxSummary {
+            session_id: session,
+        },
+    )
+    .await
+    else {
+        panic!("expected a mailbox summary");
+    };
+    *summary
+}
+
+/// Esc stops the turn, not its background command. The command's end then
+/// waits with the paused chat's held mail, where the pending area shows it
+/// with the resume that delivers it.
+#[tokio::test]
+async fn a_paused_chat_shows_its_held_job_exit() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(job_config(&fixture, &endpoint, (4, 4))))
+        .await;
+    let gate = Gate::new(&fixture, "gate");
+    let root = fixture.session(&mut client).await;
+    let child = super::answers::finished_child(&mut client, &listener, root.id).await;
+    let mut requests = Requests::new(&listener);
+    let run = start_turn(&mut client, &root).await;
+    let (mut call, _) = requests.root().await;
+    reply(&mut call, &bash("build", &gate.build(7))).await;
+    let (_, build) = running_bash(&mut client, root.id).await;
+    user_mail(&mut client, (child.id, root.id), MailKind::Update, NEWS).await;
+    let (_call, body) = requests.root().await;
+    assert_model_mail(&body, NEWS, AgentMailOrigin::User);
+    let job = detached(&mut client, &build).await;
+
+    // Esc pauses the turn while its model request is open; the job runs on.
+    super::answers::pause_run(&mut client, &run).await;
+    let paused = finished_run(&mut client, run.id).await;
+    assert_eq!(paused.state, RunState::Paused);
+    let shown = summary(&mut client, root.id).await;
+    assert_eq!(shown.jobs.len(), 1, "{shown:?}");
+    assert_eq!(shown.jobs[0].id, job.id);
+    assert_eq!(shown.held, None);
+
+    // Its end is held, and the summary shows it.
+    gate.open().await;
+    no_jobs(&mut client, Some(root.id)).await;
+    let shown = summary(&mut client, root.id).await;
+    assert!(shown.jobs.is_empty(), "{shown:?}");
+    assert_eq!(
+        shown.held,
+        Some(MailHold {
+            reason: HoldReason::UserPaused,
+            messages: 1,
+            detail: None,
+        })
+    );
+    // The news the paused request showed is unread too, until a reply.
+    assert_eq!(shown.unread_count, 2);
+    assert_eq!(shown.unread.len(), 1, "{shown:?}");
+    let note = &shown.unread[0];
+    assert_eq!((note.from, note.to), (root.id, root.id));
+    assert_eq!(note.origin, AgentMailOrigin::System);
+    let short = job.id.to_string().chars().take(8).collect::<String>();
+    assert!(
+        note.preview.starts_with(&format!(
+            "Background job {short} failed with exit code 7: echo building;"
+        )),
+        "{}",
+        note.preview
+    );
+    requests.none(Duration::from_millis(300)).await;
+
+    // Resume delivers it.
+    super::answers::resume_run(&mut client, &paused).await;
+    let (call, body) = requests.root().await;
+    let (event, text) = job_notice(&mut client, root.id, &body).await;
+    assert!(
+        matches!(event, MailEvent::JobExited { job: id, exit_code: Some(7), .. } if id == job.id),
+        "{event:?}"
+    );
+    assert!(text.contains("failed with exit code 7."), "{text}");
+    close(&mut client, root.id, call, "The build failed.").await;
+    assert!(summary(&mut client, root.id).await.unread.is_empty());
     assert_no_unknown_effects(&mut client, &[root.id, child.id]).await;
     daemon.stop().await;
 }

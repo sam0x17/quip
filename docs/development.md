@@ -1056,7 +1056,10 @@ background. Quip does not stop a model's response or a started call to deliver
 mail; only `bash` moves aside.
 
 The pending area shows each of the chat's running jobs as `Background: cargo
-build (job 3c4d5e6f, 3 min)`. `/jobs` lists the running jobs of every chat,
+build (job 3c4d5e6f, 3 min)`, and a job's end as `Quip: Background job
+3c4d5e6f failed with exit code 101: cargo build` until the chat reads it. A
+chat you paused with Escape holds that notice with its other mail, under
+`Held: chat paused. Resume to deliver 1 message.` `/jobs` lists the running jobs of every chat,
 and `/jobs kill JOB` stops one, named by those 8 characters or the whole ID;
 its chat hears that you killed it. `quip run jobs [--session SESSION_ID]` and
 `quip run jobs --kill JOB` do the same from the CLI. Escape does not stop a

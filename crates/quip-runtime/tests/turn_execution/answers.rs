@@ -34,7 +34,7 @@ async fn paused_root(client: &mut Client, listener: &TcpListener, root: &Session
     paused
 }
 
-async fn pause_run(client: &mut Client, run: &Run) {
+pub(super) async fn pause_run(client: &mut Client, run: &Run) {
     ask(
         client,
         ClientAction::CancelTurn(Box::new(CommandRequest::new(Command::RequestRunPause {
@@ -44,7 +44,7 @@ async fn pause_run(client: &mut Client, run: &Run) {
     .await;
 }
 
-async fn resume_run(client: &mut Client, run: &Run) {
+pub(super) async fn resume_run(client: &mut Client, run: &Run) {
     ask(
         client,
         ClientAction::ResumeTurn(Box::new(CommandRequest::new(Command::ResumeRun {

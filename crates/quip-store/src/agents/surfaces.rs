@@ -5,6 +5,18 @@
 use super::*;
 use std::collections::HashSet;
 
+/// Mail `m` (with context `a`, if any) is not a quiet note its recipient
+/// wrote to itself. A session's notes to itself wait for its next turn and
+/// are not shown as unread or held, but those that wake it, such as a
+/// background job's end or a wait's timeout, are: they need its attention
+/// as mail from others does.
+macro_rules! not_a_quiet_note {
+    () => {
+        "(m.sender != m.recipient
+          OR (a.id IS NOT NULL AND coalesce(json_extract(a.record, '$.quiet'), 0) = 0))"
+    };
+}
+
 /// What reads of agent mail need from the daemon: whether the engine admits
 /// turns, and what child mail does to a root chat the user paused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,7 +132,11 @@ impl Store {
             unread.extend(line(c, mail)?);
         }
         let unread_count: u32 = c.query_row(
-            "SELECT count(*) FROM mail WHERE recipient = ?1 AND sequence > ?2 AND sender != recipient",
+            concat!(
+                "SELECT count(*) FROM mail m LEFT JOIN agent_mail a ON a.id = m.id
+                 WHERE m.recipient = ?1 AND m.sequence > ?2 AND ",
+                not_a_quiet_note!()
+            ),
             params![id.to_string(), sql_integer(cursor.read)?],
             |row| row.get(0),
         )?;
@@ -228,13 +244,16 @@ const INBOX_OLDEST: &str = inbox_page!("ASC");
 
 pub(super) const INBOX_NEWEST: &str = inbox_page!("DESC");
 
-/// Unread mail to `?1` after `?2` from others, other than questions and
-/// what the user wrote, newest first.
-const UNREAD_LINES: &str = "SELECT m.id FROM mail m JOIN agent_mail a ON a.id = m.id
-     WHERE m.recipient = ?1 AND m.sequence > ?2 AND m.sender != m.recipient
-       AND json_extract(m.record, '$.mail.kind') != 'question'
+/// Unread mail to `?1` after `?2`, other than questions, what the user
+/// wrote and quiet notes to itself, newest first.
+const UNREAD_LINES: &str = concat!(
+    "SELECT m.id FROM mail m JOIN agent_mail a ON a.id = m.id
+     WHERE m.recipient = ?1 AND m.sequence > ?2 AND ",
+    not_a_quiet_note!(),
+    " AND json_extract(m.record, '$.mail.kind') != 'question'
        AND json_extract(a.record, '$.origin') != 'user'
-     ORDER BY m.sequence DESC LIMIT ?3";
+     ORDER BY m.sequence DESC LIMIT ?3"
+);
 
 /// What the user wrote on `?1`'s edges since `?2`, or that is still unread,
 /// newest first. Unread mail whose recipient was cancelled or deleted is
@@ -276,22 +295,39 @@ fn ids(c: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<Vec<M
 
 /// One message as a summary line, with its parties named.
 fn line(c: &Connection, id: MailId) -> Result<Option<MailLine>> {
-    let row: Option<(String, Option<String>, Option<i64>, bool)> = c
+    type Row = (String, Option<String>, Option<i64>, bool, Option<String>);
+    let row: Option<Row> = c
         .query_row(
             "SELECT m.record, json_extract(a.record, '$.origin'), a.accepted_at,
-                    m.sequence <= coalesce(b.read, 0)
+                    m.sequence <= coalesce(b.read, 0), json_extract(a.record, '$.event')
              FROM mail m LEFT JOIN agent_mail a ON a.id = m.id
                  LEFT JOIN mailbox_cursors b ON b.session_id = m.recipient
              WHERE m.id = ?1",
             [id.to_string()],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )
         .optional()?;
-    let Some((record, origin, accepted_at, read)) = row else {
+    let Some((record, origin, accepted_at, read, event)) = row else {
         return Ok(None);
     };
     check_record(&record)?;
     let mail = serde_json::from_str::<MailItem>(&record)?.mail;
+    // A job's end leads with its command; its line leads with the outcome.
+    let job_line = match event {
+        Some(event) if mail.from == mail.to => {
+            let event = serde_json::from_str::<MailEvent>(&event)?;
+            jobs::notice_preview(c, &event, MailboxSummary::PREVIEW)?
+        }
+        _ => None,
+    };
     let origin = origin
         .map(|origin| serde_json::from_value(serde_json::Value::String(origin)))
         .transpose()?
@@ -304,7 +340,7 @@ fn line(c: &Connection, id: MailId) -> Result<Option<MailLine>> {
         from_name: session_label(c, mail.from)?,
         to: mail.to,
         to_name: session_label(c, mail.to)?,
-        preview: preview(&mail.body, MailboxSummary::PREVIEW),
+        preview: job_line.unwrap_or_else(|| preview(&mail.body, MailboxSummary::PREVIEW)),
         accepted_at: accepted_at.map(|at| at.max(0) as u64),
         read,
         undelivered: if read { None } else { ended(c, mail.to)? },
@@ -469,8 +505,8 @@ impl Unread {
         })
     }
 
-    /// The hold on `id`'s unconsumed mail from others, with what would
-    /// release it.
+    /// The hold on `id`'s unconsumed mail, other than quiet notes to itself,
+    /// with what would release it.
     fn hold(&self, c: &Connection, id: SessionId) -> Result<Option<MailHold>> {
         if self.live || self.ended.is_some() {
             return Ok(None);
@@ -479,8 +515,12 @@ impl Unread {
             Some(reason) => (
                 reason.clone(),
                 c.query_row(
-                    "SELECT count(*) FROM mail m JOIN mailbox_cursors b ON b.session_id = m.recipient
-                     WHERE m.recipient = ?1 AND m.sequence > b.consumed AND m.sender != m.recipient",
+                    concat!(
+                        "SELECT count(*) FROM mail m LEFT JOIN agent_mail a ON a.id = m.id
+                             JOIN mailbox_cursors b ON b.session_id = m.recipient
+                         WHERE m.recipient = ?1 AND m.sequence > b.consumed AND ",
+                        not_a_quiet_note!()
+                    ),
                     [id.to_string()],
                     |row| row.get(0),
                 )?,

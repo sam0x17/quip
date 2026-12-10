@@ -377,6 +377,42 @@ fn parse_job_id(raw: &str) -> Result<JobId> {
         .map_err(|_| StoreError::Corrupt("invalid job ID".into()))
 }
 
+/// A job's end notice as one line, outcome first, at most `chars`
+/// characters: what a summary line shows of it. `None` for other mail.
+pub(crate) fn notice_preview(
+    c: &Connection,
+    event: &MailEvent,
+    chars: usize,
+) -> Result<Option<String>> {
+    let (id, outcome) = match event {
+        MailEvent::JobExited {
+            job,
+            exit_code,
+            timed_out,
+            killed_by_user,
+            ..
+        } => {
+            let killed = get_job(c, *job)?.is_some_and(|job| job.state == JobState::Killed);
+            let outcome = match exit_code {
+                _ if *timed_out => "timed out".to_owned(),
+                _ if *killed_by_user => "was killed by you".to_owned(),
+                _ if killed => "was stopped".to_owned(),
+                Some(0) => "finished".to_owned(),
+                Some(code) => format!("failed with exit code {code}"),
+                None => "ended, exit code unknown".to_owned(),
+            };
+            (*job, outcome)
+        }
+        MailEvent::JobLost { job } => (*job, "was lost when Quip restarted".to_owned()),
+        _ => return Ok(None),
+    };
+    let command = get_job(c, id)?.map(|job| job.command).unwrap_or_default();
+    Ok(Some(preview(
+        &format!("Background job {} {outcome}: {command}", short_id(id)),
+        chars,
+    )))
+}
+
 fn quoted(command: &str) -> String {
     format!("`{}`", preview(command, COMMAND_CHARS))
 }
