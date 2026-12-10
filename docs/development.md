@@ -917,7 +917,8 @@ restarted daemon needs a new upload. Without a TTY an import needs `--yes`
 (exit 6), and a declined import discards the snapshot it captured.
 
 The first foreign import migrates the journal to version 12 (after a backup,
-as other migrations do); journals that never import one stay at 11. The
+as other migrations do), through any earlier versions it has not reached;
+journals that never import one keep their current schema, at most 11. The
 import ledger (`foreign_import_sources`, `_revisions`, `_entries` and
 `_receipts`) is append-only through triggers, and one transaction writes the
 chat, its nodes, both notices, any checkpoint and the ledger rows, 64 rows per
