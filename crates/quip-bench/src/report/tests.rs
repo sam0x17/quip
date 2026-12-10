@@ -435,7 +435,7 @@ fn reports_are_redacted_throughout() {
     report
         .ipc
         .insert("/Users/sam/window".into(), IpcWindow::default());
-    let redacted = redactor().report(&report).unwrap();
+    let redacted = redactor().report(&report);
     assert_eq!(
         redacted.command[3..],
         [
@@ -469,7 +469,71 @@ fn reports_are_redacted_throughout() {
         redacted.hardware.host_fingerprint,
         report.hardware.host_fingerprint
     );
-    assert_eq!(redactor().report(&redacted).unwrap(), redacted);
+    assert_eq!(redactor().report(&redacted), redacted);
+}
+
+#[test]
+fn names_that_spell_fields_and_values_leave_them_alone() {
+    // A host called `build`, `live` or `mac` and a user called `max` or
+    // `full` must not rename a field, an enum value or an ID.
+    let redactor = redact::Redactor::new(
+        Some(Path::new("/Users/max")),
+        ["build", "live", "mac", "pass"],
+        ["max", "full", "p95", "ms"],
+    );
+    let mut report = sample();
+    report.live = Some(Live {
+        engines: vec![EngineVersion {
+            name: "omlx".into(),
+            version: "0.3.1 serving /Users/max/models/q.gguf on build".into(),
+        }],
+        context_limit: Some(32_768),
+        context_reason: Some("the live receipt raised it for max".into()),
+        receipt: Some("live".into()),
+        capacity_plan: Some(serde_json::json!({"host": "build", "slots": 2})),
+        cold_samples: 1,
+    });
+    report.notes = "Run by max on build, a mac.".into();
+    let redacted = redactor.report(&report);
+    assert_eq!(redacted.schema, report.schema);
+    assert_eq!(redacted.id, report.id);
+    assert_eq!(redacted.mode, Mode::Full);
+    assert_eq!(redacted.build, report.build);
+    assert_eq!(redacted.hardware, report.hardware);
+    assert_eq!(redacted.hardware.cpu.as_deref(), Some("Apple M5 Max"));
+    assert_eq!(redacted.budgets, report.budgets);
+    assert_eq!(redacted.results, report.results);
+    assert_eq!(redacted.regressions, report.regressions);
+    assert_eq!(redacted.timings, report.timings);
+    assert_eq!(redacted.notes, "Run by <user> on <host>, a <host>.");
+    let live = redacted.live.as_ref().unwrap();
+    assert_eq!(
+        live.engines[0].version,
+        "0.3.1 serving ~/models/q.gguf on <host>"
+    );
+    assert_eq!(
+        live.context_reason.as_deref(),
+        Some("the <host> receipt raised it for <user>")
+    );
+    assert_eq!(live.receipt.as_deref(), Some("<host>"));
+    assert_eq!(
+        live.capacity_plan,
+        Some(serde_json::json!({"host": "<host>", "slots": 2}))
+    );
+    // The command is free text.
+    assert!(redacted.command.contains(&"<user>".to_owned()));
+    assert_eq!(redactor.report(&redacted), redacted);
+
+    // It still reads back, publishes and becomes a baseline.
+    let json = redacted.to_json().unwrap();
+    assert_eq!(serde_json::from_str::<Report>(&json).unwrap(), redacted);
+    assert!(redacted.published_stem().is_ok());
+    let baseline = baseline::Baseline::accept(&redacted, false).unwrap();
+    assert_eq!(baseline.metrics.len(), 7);
+    let root = tempfile::tempdir().unwrap();
+    let published = publish(&report, &redactor, &root.path().join("reports"), false).unwrap();
+    let problems = check_published(&published.sidecar, &redactor);
+    assert!(problems.is_empty(), "{problems:?}");
 }
 
 fn readme(directory: &Path) -> PathBuf {

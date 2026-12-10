@@ -218,7 +218,9 @@ values rounded to six decimal places so that a report reads back identically.
 
 - `redact::Redactor` removes remote endpoint hosts, the home directory, other
   users' home paths, IP and MAC addresses, and the host's and user's names
-  from every string and map key.
+  from a report's free text and map keys. Field names, enum values, IDs,
+  units, hashes and fingerprints are left alone, and the hardware model
+  strings lose only paths and addresses.
 - `criterion::ingest` reads criterion's `new/` estimates, benchmark and sample
   files into `micro.<group>/<name>` results.
 - `build_info` fills the `build` section: commit, dirty state, `Cargo.lock`

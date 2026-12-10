@@ -3,8 +3,9 @@
 //! than loopback lose their host. Reports hold no environment values; the
 //! harness never records them.
 //!
-//! Every string in a report, and every map key, passes through
-//! [`Redactor::text`], which applies in order:
+//! [`Redactor::report`] redacts a report's free text and the keys of its
+//! maps (see there), never its field names, enum values, IDs, units, hashes
+//! or fingerprints. [`Redactor::text`] applies in order:
 //!
 //! 1. URL authorities (`scheme://user@host:port`) that are not loopback, or
 //!    that carry user information, become `<remote>`.
@@ -19,9 +20,9 @@
 //!    kept.
 
 use super::Report;
-use crate::Error;
 use serde_json::Value;
 use std::{
+    collections::BTreeMap,
     net::{Ipv4Addr, Ipv6Addr},
     path::Path,
     process::Command,
@@ -118,21 +119,116 @@ impl Redactor {
 
     /// Redacts one string.
     pub fn text(&self, text: &str) -> String {
-        let text = urls(text);
-        let text = self.home_paths(&text);
-        let text = other_homes(&text);
-        let text = addresses(&text);
+        let text = self.paths_and_addresses(text);
         let text = words(&text, &self.hosts, HOST);
         words(&text, &self.users, USER)
     }
 
-    /// Redacts every string and map key of `report`.
-    pub fn report(&self, report: &Report) -> Result<Report, Error> {
-        let mut value = serde_json::to_value(report)?;
-        self.value(&mut value);
-        Ok(serde_json::from_value(value)?)
+    /// Steps 1-4 of [`text`](Self::text): everything but host and user
+    /// names.
+    fn paths_and_addresses(&self, text: &str) -> String {
+        let text = urls(text);
+        let text = self.home_paths(&text);
+        let text = other_homes(&text);
+        addresses(&text)
     }
 
+    /// `report` with its free text redacted: the command, the unqualified
+    /// reasons and notes, the Rust flags, the command names of neighbouring
+    /// and excluded processes, the live section's strings and capacity plan,
+    /// and the keys of the IPC, terminal key, breakdown and timing maps.
+    ///
+    /// Field names, the mode and statuses, the report, metric, profile and
+    /// scenario IDs, units, hashes and fingerprints are identifiers the
+    /// harness chose, so they are never touched: a host or user named
+    /// `build`, `live` or `max` cannot rename or empty a field. The
+    /// hardware descriptions (OS, kernel, CPU, storage and GPU) are the
+    /// system's model strings, which name no host or user but hold ordinary
+    /// words (`Apple M5 Max`), so they lose paths and addresses only.
+    ///
+    /// A field added to [`Report`] that can hold text from outside the
+    /// harness, a path or an endpoint must be added here.
+    pub fn report(&self, report: &Report) -> Report {
+        let mut report = report.clone();
+        let text = |text: &mut String| *text = self.text(text);
+        let fact = |text: &mut Option<String>| {
+            if let Some(text) = text {
+                *text = self.paths_and_addresses(text);
+            }
+        };
+        report.unqualified_reasons.iter_mut().for_each(text);
+        report.command.iter_mut().for_each(text);
+        text(&mut report.build.rustflags);
+        let hardware = &mut report.hardware;
+        for field in [
+            &mut hardware.os,
+            &mut hardware.kernel,
+            &mut hardware.cpu,
+            &mut hardware.storage,
+            &mut hardware.gpu,
+            &mut hardware.gpu_driver,
+        ] {
+            fact(field);
+        }
+        if let Some(pty) = &mut report.environment.pty {
+            self.keys(&mut pty.keys);
+        }
+        for engine in &mut report.environment.neighbors.engines {
+            text(&mut engine.command);
+        }
+        for result in &mut report.results {
+            self.keys(&mut result.breakdown);
+        }
+        self.keys(&mut report.ipc);
+        for window in report.ipc.values_mut() {
+            self.keys(&mut window.actions);
+        }
+        let resources = &mut report.resources;
+        for footprint in [
+            &mut resources.idle_fresh,
+            &mut resources.idle_after_activity,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for process in &mut footprint.excluded {
+                text(&mut process.command);
+            }
+        }
+        for timing in &mut report.timings {
+            for spans in [
+                &mut timing.harness_ms,
+                &mut timing.backend_ms,
+                &mut timing.queue_ms,
+                &mut timing.retry_ms,
+                &mut timing.tool_ms,
+            ] {
+                self.keys(spans);
+            }
+        }
+        if let Some(live) = &mut report.live {
+            for engine in &mut live.engines {
+                text(&mut engine.name);
+                text(&mut engine.version);
+            }
+            live.context_reason.iter_mut().for_each(text);
+            live.receipt.iter_mut().for_each(text);
+            if let Some(plan) = &mut live.capacity_plan {
+                self.value(plan);
+            }
+        }
+        text(&mut report.notes);
+        report
+    }
+
+    fn keys<V>(&self, map: &mut BTreeMap<String, V>) {
+        *map = std::mem::take(map)
+            .into_iter()
+            .map(|(key, value)| (self.text(&key), value))
+            .collect();
+    }
+
+    /// Every string and key of a JSON value that the harness does not read.
     fn value(&self, value: &mut Value) {
         match value {
             Value::String(text) => *text = self.text(text),

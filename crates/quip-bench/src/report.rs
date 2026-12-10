@@ -756,7 +756,7 @@ pub fn publish(
     destination: &Path,
     replace: bool,
 ) -> Result<Published, Error> {
-    let report = redactor.report(report)?;
+    let report = redactor.report(report);
     let stem = report.published_stem()?;
     let markdown = destination.join(format!("{stem}.md"));
     let sidecar = destination.join(format!("{stem}.json"));
@@ -895,10 +895,8 @@ pub fn check_published(sidecar: &Path, redactor: &redact::Redactor) -> Vec<Strin
             "{name}: not as quip-perf writes it; publish it again"
         ));
     }
-    match redactor.report(&report) {
-        Ok(redacted) if redacted == report => {}
-        Ok(_) => problems.push(format!("{name}: holds unredacted host or path details")),
-        Err(error) => problems.push(format!("{name}: {error}")),
+    if redactor.report(&report) != report {
+        problems.push(format!("{name}: holds unredacted host or path details"));
     }
     let markdown = sidecar.with_extension("md");
     match fs::read_to_string(&markdown) {

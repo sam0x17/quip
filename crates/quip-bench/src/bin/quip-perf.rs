@@ -318,7 +318,7 @@ fn report_command(args: &[OsString]) -> Result<ExitCode, Failure> {
             println!("not compared: no baselines directory; pass --baselines");
         }
     }
-    let report = redactor.report(&report)?;
+    let report = redactor.report(&report);
     if path.file_name().is_some_and(|name| name == "report.json") {
         let directory = path
             .parent()

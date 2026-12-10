@@ -216,8 +216,16 @@ metric with its samples' summary, budget, status and breakdown; `ipc`;
 `live`; `regressions`; and `notes`. The Markdown page shows the same sections
 as tables in a fixed order.
 
-**Redaction.** Before a report is written, every string in it and every map
-key is redacted, in this order:
+**Redaction.** Before a report is written, its free text is redacted: the
+command, the unqualified reasons and notes, the Rust flags, the command names
+of neighbouring and excluded processes, the live section's engine versions,
+reasons and capacity plan, and the keys of its maps. Field names, the mode and
+statuses, report, metric, profile and scenario IDs, units, hashes and
+fingerprints are never touched, so a host or user named `build` or `max`
+cannot change what a report says. The hardware descriptions (OS, kernel, CPU,
+storage and GPU) are the system's model strings, which name no host or user,
+so they lose paths and addresses but keep their words (`Apple M5 Max`). Free
+text is redacted in this order:
 
 1. URLs to a host other than loopback, or with user information, lose their
    authority (`https://<remote>/v1`).

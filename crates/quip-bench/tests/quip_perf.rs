@@ -30,12 +30,18 @@ impl Sandbox {
     }
 
     fn quip_perf(&self, args: &[&str]) -> Output {
+        self.quip_perf_as(args, &[])
+    }
+
+    /// `quip-perf` with `variables` set as well, such as `USER`.
+    fn quip_perf_as(&self, args: &[&str], variables: &[(&str, &str)]) -> Output {
         let mut command = Command::new(env!("CARGO_BIN_EXE_quip-perf"));
         command
             .args(args)
             .env_clear()
             .env("HOME", &self.home)
             .env("TMPDIR", &self.base)
+            .envs(variables.iter().copied())
             .current_dir(&self.base);
         if let Some(path) = std::env::var_os("PATH") {
             command.env("PATH", path);
@@ -327,6 +333,50 @@ fn a_run_is_ingested_compared_published_and_checked() {
         problems.contains("stray.json: neither a report nor a baseline"),
         "{problems}"
     );
+}
+
+#[test]
+fn a_user_named_like_a_field_leaves_the_report_intact() {
+    let sandbox = Sandbox::new();
+    let docs = sandbox.docs();
+    let baselines = docs.join("baselines");
+    let run = sandbox.run("max", |report| {
+        report.notes = "Run by max.".into();
+    });
+    let user = [("USER", "max"), ("LOGNAME", "max")];
+    let output = sandbox.quip_perf_as(
+        &[
+            "report",
+            "--baselines",
+            baselines.to_str().unwrap(),
+            "--publish",
+            run.to_str().unwrap(),
+            docs.join("reports").to_str().unwrap(),
+        ],
+        &user,
+    );
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(stdout(&output).contains("0 fail"), "{}", text(&output));
+    let report = Report::load(&run.join("report.json")).unwrap();
+    assert_eq!(report.notes, "Run by <user>.");
+    assert_eq!(report.hardware.cpu.as_deref(), Some("Apple M5 Max"));
+    let sample = Report::load(&data("report.json")).unwrap();
+    for (redacted, original) in report.results.iter().zip(&sample.results) {
+        assert_eq!(redacted.max, original.max, "{}", original.id);
+    }
+    let check = sandbox.quip_perf_as(&["report", "--check", docs.to_str().unwrap()], &user);
+    assert!(check.status.success(), "{}", text(&check));
+    let accept = sandbox.quip_perf_as(
+        &[
+            "baseline",
+            "--accept",
+            run.to_str().unwrap(),
+            "--baselines",
+            baselines.to_str().unwrap(),
+        ],
+        &user,
+    );
+    assert!(accept.status.success(), "{}", text(&accept));
 }
 
 #[test]
