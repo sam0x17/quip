@@ -259,6 +259,11 @@ fn the_skill_drives_listing_importing_and_exporting_with_the_documented_exit_cod
     for field in ["full_turns", "conversation_turns", "elided_turns"] {
         number(outcome, &format!("/{field}"));
     }
+    // "When `fit.outcome.over_budget` is true, say that the history is over
+    // its budget `fit.budget_tokens` (estimated `fit.estimated_tokens`)."
+    assert!(outcome["over_budget"].is_boolean(), "{tiered}");
+    number(&tiered, "/fit/budget_tokens");
+    number(&tiered, "/fit/estimated_tokens");
     // Neither --dry-run nor --yes, and no terminal: a choice is needed (6).
     let choice = expect(&mut fixture.shell(&import.replace(" --dry-run", "")), 6);
     assert!(stderr(&choice).contains("--yes"), "{}", stderr(&choice));
@@ -304,9 +309,13 @@ fn the_skill_drives_listing_importing_and_exporting_with_the_documented_exit_cod
     assert_eq!(plan["dry_run"], true);
     assert_eq!(plan["resume"], Value::Null);
     assert!(plan["capacity"]["model"].is_string(), "{plan}");
-    let window = number(&plan, "/capacity/limit_tokens");
+    // The working window, and the compaction point the budget is a share of.
+    let working = number(&plan, "/capacity/window/working");
+    let limit = number(&plan, "/capacity/limit_tokens");
     let budget = number(&plan, "/fit/budget_tokens");
-    assert!(budget > 0 && budget < window, "{budget} of {window}");
+    assert!(budget > 0 && budget < limit && limit <= working, "{plan}");
+    assert!(plan["fit"]["over_budget"].is_boolean(), "{plan}");
+    number(&plan, "/fit/estimated_tokens");
     let kept = number(&plan, "/fit/verbatim_turns")
         + number(&plan, "/fit/condensed_turns")
         + number(&plan, "/fit/summarized_turns");
@@ -346,6 +355,10 @@ fn the_skill_drives_listing_importing_and_exporting_with_the_documented_exit_cod
     let plan = json_of(&expect(&mut in_chat(&codex), 0));
     assert_eq!(plan["provider"]["id"], "lb");
     assert!(plan["capacity"]["model"].is_string());
+    assert!(
+        number(&plan, "/capacity/limit_tokens") <= number(&plan, "/capacity/window/working"),
+        "{plan}"
+    );
     let written = json_of(&expect(&mut in_chat(&confirmed(&codex)), 0));
     let thread = written["external_session_id"].as_str().unwrap();
     assert_eq!(written["resume"], json!(["codex", "resume", thread]));

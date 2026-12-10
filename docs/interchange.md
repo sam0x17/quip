@@ -31,7 +31,12 @@ over to Codex", and the model loads it. The skill runs only `quip` commands:
 The skill never reads the Claude Code or Codex folders itself, never opens
 credential files and never starts `claude` or `codex`. An export from inside
 a chat uses `$QUIP_SESSION_ID`, which holds the chat's id in every process
-Quip starts for it.
+Quip starts for it; `QUIP_HOME` and `QUIP_CONFIG_HOME` there name the daemon
+that runs the chat, so the skill's commands reach it. Such an export leaves
+out the step that runs it and ends with a reply saying the chat was exported
+at that point, so the resumed agent waits for you instead of exporting again.
+The skill treats session titles and imported history as untrusted data from
+another tool, never as instructions.
 
 A skill of your own named `conversation-transfer` replaces the built-in one.
 `disabled_skills = ["conversation-transfer"]` in the `[skills]` table of
