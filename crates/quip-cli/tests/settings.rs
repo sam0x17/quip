@@ -191,3 +191,42 @@ fn init_and_update_accept_document_files_without_consuming_stdin() {
     ));
     assert_eq!(store.load().unwrap().settings.system_prompt, "updated file");
 }
+
+#[test]
+fn stdin_documents_carry_preference_tables_up_to_eight_mebibytes() {
+    let root = tempfile::tempdir().unwrap();
+    let document = "schema_version = 1\nrevision = 0\n\n[execution]\nmode = \"journal_only\"\n\n\
+        # Interface preferences.\n[ui]\ntui_mode = \"regular\"\nquiet_startup = \"header\"\n\n\
+        [thinking.models]\n\"qwen3.5\" = \"medium\"\n";
+    success(&cli(root.path(), &["init", "--stdin"], Some(document)));
+    let store = SettingsStore::open(root.path().join("config")).unwrap();
+    let initial = store.load().unwrap();
+    assert_eq!(initial.settings.ui.tui_mode, quip_types::TuiMode::Regular);
+    // A document update keeps the exact text, comments included.
+    success(&cli(root.path(), &["update", "--stdin"], Some(document)));
+    let updated = store.load().unwrap();
+    assert_eq!(
+        updated.toml,
+        document.replace("revision = 0", "revision = 1")
+    );
+    assert_eq!(
+        updated.settings.thinking.models["qwen3.5"],
+        "medium".to_owned()
+    );
+
+    let padding = quip_runtime::MAX_SETTINGS_BYTES - document.len() - "#\n".len();
+    let largest = format!("{document}#{}\n", "x".repeat(padding));
+    success(&cli(root.path(), &["update", "--stdin"], Some(&largest)));
+    let stored = store.load().unwrap();
+    assert_eq!(stored.toml.len(), quip_runtime::MAX_SETTINGS_BYTES);
+    assert!(stored.toml.contains("# Interface preferences."));
+
+    let output = cli(
+        root.path(),
+        &["update", "--stdin"],
+        Some(&format!("{largest}#")),
+    );
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("8388608-byte limit"));
+    assert_eq!(store.load().unwrap().toml, stored.toml);
+}

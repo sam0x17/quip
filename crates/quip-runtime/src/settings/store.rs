@@ -1,5 +1,5 @@
 use super::{
-    AppliedSettings, MAX_SETTINGS_BYTES, SETTINGS_SCHEMA_VERSION, Settings, SettingsError,
+    APPLIED_RECORD_VERSION, AppliedSettings, MAX_SETTINGS_BYTES, Settings, SettingsError,
     SettingsResult, SettingsSnapshot, SettingsStamp, digest, filesystem::Directory, valid_digest,
 };
 use quip_types::DaemonIdentity;
@@ -172,7 +172,7 @@ impl SettingsStore {
         let effective_digest = digest(effective.to_toml()?.as_bytes());
         let record = AppliedSettings {
             application: "strapon".into(),
-            schema_version: SETTINGS_SCHEMA_VERSION,
+            schema_version: APPLIED_RECORD_VERSION,
             state_dir: state.path().to_path_buf(),
             config_dir: config.path().to_path_buf(),
             daemon: identity.clone(),
@@ -376,16 +376,56 @@ fn merge_settings(current: &SettingsSnapshot, mut settings: Settings) -> Setting
     Ok(document.to_string())
 }
 
+/// The serializer omits tables equal to their defaults and empty nested maps.
+/// Comparing their effective values instead means that crossing that boundary
+/// changes individual leaves in the user's TOML: a table is neither replaced
+/// nor removed as a whole, so the comments in it survive.
 fn settings_for_merge(settings: &Settings) -> SettingsResult<DocumentMut> {
     let mut document = parse_document(&settings.to_toml()?)?;
-    // The serializer omits default agents. Compare their effective values so
-    // crossing that boundary still updates individual leaves in the user's TOML.
-    if !document.contains_key("agents") {
-        let agents = toml_edit::ser::to_string_pretty(&settings.agents)
-            .map_err(|_| SettingsError::Invalid("settings cannot be encoded"))?;
-        document["agents"] = parse_document(&agents)?.into_item();
-    }
+    insert_table(&mut document, &["appearance"], &settings.appearance)?;
+    insert_table(&mut document, &["agents"], &settings.agents)?;
+    insert_table(&mut document, &["model_storage"], &settings.model_storage)?;
+    insert_table(
+        &mut document,
+        &["model_storage", "locations"],
+        &settings.model_storage.locations,
+    )?;
+    insert_table(&mut document, &["mcp"], &settings.mcp)?;
+    insert_table(&mut document, &["extensions"], &settings.extensions)?;
+    insert_table(&mut document, &["context"], &settings.context)?;
+    insert_table(&mut document, &["thinking"], &settings.thinking)?;
+    insert_table(
+        &mut document,
+        &["thinking", "models"],
+        &settings.thinking.models,
+    )?;
+    insert_table(&mut document, &["goals"], &settings.goals)?;
+    insert_table(&mut document, &["ui"], &settings.ui)?;
+    insert_table(&mut document, &["images"], &settings.images)?;
     Ok(document)
+}
+
+/// Insert `value` as the table at `path` unless the document already has it.
+/// Parents are inserted first, by earlier calls.
+fn insert_table(
+    document: &mut DocumentMut,
+    path: &[&str],
+    value: &impl Serialize,
+) -> SettingsResult<()> {
+    let (name, parents) = path.split_last().expect("a table path names its table");
+    let mut table = document.as_table_mut();
+    for parent in parents {
+        match table.get_mut(parent).and_then(Item::as_table_mut) {
+            Some(child) => table = child,
+            None => return Ok(()),
+        }
+    }
+    if !table.contains_key(name) {
+        let encoded = toml_edit::ser::to_string_pretty(value)
+            .map_err(|_| SettingsError::Invalid("settings cannot be encoded"))?;
+        table.insert(name, parse_document(&encoded)?.into_item());
+    }
+    Ok(())
 }
 
 fn absolute(path: &Path) -> SettingsResult<PathBuf> {
@@ -520,7 +560,7 @@ fn read_applied(state: &Directory, config: &Path) -> SettingsResult<Option<Appli
 
 fn validate_applied(record: &AppliedSettings, state: &Path, config: &Path) -> SettingsResult<()> {
     if record.application != "strapon"
-        || record.schema_version != SETTINGS_SCHEMA_VERSION
+        || record.schema_version != APPLIED_RECORD_VERSION
         || record.state_dir != state
         || record.config_dir != config
         || record.daemon.state_dir != state

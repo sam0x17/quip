@@ -206,7 +206,20 @@ The settings file keeps schema 1 while new tables are added to it, and a build
 refuses a file with a table it does not know. Before rolling back to a build
 without native extensions, remove every `[extensions.NAME]` table, even a
 disabled one, or that build's daemon will not start. Builds from this one on
-name the unknown table in the error.
+name the unknown table in the error. A settings document may be up to 8 MiB.
+
+Settings also accept the preference tables `[context]` (`auto_compaction`,
+`reserve_tokens`, `keep_recent_tokens`), `[thinking]` (`default` and a
+`[thinking.models]` map of model IDs to levels), `[goals]`
+(`resume_after_restart`), `[ui]` (`tui_mode`, `double_escape_action`,
+`tree_filter_mode`, `quiet_startup`, `editor_padding_x`,
+`autocomplete_max_visible`, with Pi's values) and `[images]` (`auto_resize`,
+`block_images`). They are validated and saved, but no behavior reads them yet;
+the features that use them will. Defaults are never written. The same rollback
+limit applies: a build from before these tables refuses a file that contains
+one, even an empty one, and names it, so remove them before rolling back.
+`applied-settings.json` keeps its own record format, version 1, so a rolled-back
+daemon still reads it.
 
 `quip engine stop` stops the managed inference backend while the daemon stays
 running. The stop inhibits automatic loading across daemon restarts.

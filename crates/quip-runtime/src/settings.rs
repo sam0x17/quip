@@ -13,6 +13,9 @@ pub(crate) use store::{SettingsActivation, SetupSettings};
 
 use crate::{AgentSettings, ExecutionConfig};
 use quip_models::EndpointConfig;
+pub use quip_types::{
+    ContextPreferences, GoalPreferences, ImagePreferences, ThinkingPreferences, UiPreferences,
+};
 use quip_types::{DaemonIdentity, TimestampMs};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -23,8 +26,15 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+/// New tables are added to schema 1. A build refuses a document with a table
+/// or key it does not know, without changing the file, so an older build fails
+/// clearly on settings from a newer one.
 pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
-pub const MAX_SETTINGS_BYTES: usize = 256 * 1024;
+/// The format of `applied-settings.json`, independent of the settings schema.
+pub const APPLIED_RECORD_VERSION: u32 = 1;
+/// qwen-pi's configuration limit: eight times its 1 MiB prompt limit, which
+/// leaves room for TOML escaping of a long prompt.
+pub const MAX_SETTINGS_BYTES: usize = 8 * 1024 * 1024;
 /// Interim preview ceiling; larger custom prompts are rejected before saving.
 // Interim preview limit. TODO: restore qwen-pi's 1 MiB prompt capacity with
 // blob-backed system sections that preserve compaction and replay before
@@ -89,6 +99,16 @@ pub struct Settings {
     pub mcp: McpSettings,
     #[serde(default, skip_serializing_if = "ExtensionsSettings::is_empty")]
     pub extensions: ExtensionsSettings,
+    #[serde(default, skip_serializing_if = "ContextPreferences::is_default")]
+    pub context: ContextPreferences,
+    #[serde(default, skip_serializing_if = "ThinkingPreferences::is_default")]
+    pub thinking: ThinkingPreferences,
+    #[serde(default, skip_serializing_if = "GoalPreferences::is_default")]
+    pub goals: GoalPreferences,
+    #[serde(default, skip_serializing_if = "UiPreferences::is_default")]
+    pub ui: UiPreferences,
+    #[serde(default, skip_serializing_if = "ImagePreferences::is_default")]
+    pub images: ImagePreferences,
     #[serde(default = "enabled_by_default", skip_serializing_if = "is_enabled")]
     pub lightpanda: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -116,6 +136,11 @@ impl Default for Settings {
             model_storage: ModelStorage::default(),
             mcp: McpSettings::default(),
             extensions: ExtensionsSettings::default(),
+            context: ContextPreferences::default(),
+            thinking: ThinkingPreferences::default(),
+            goals: GoalPreferences::default(),
+            ui: UiPreferences::default(),
+            images: ImagePreferences::default(),
             lightpanda: enabled_by_default(),
             lightpanda_executable: None,
             lightpanda_idle_timeout_seconds: lightpanda_idle_seconds(),
@@ -502,6 +527,7 @@ pub struct SettingsSnapshot {
 #[serde(deny_unknown_fields)]
 pub struct AppliedSettings {
     pub application: String,
+    /// The record format, `APPLIED_RECORD_VERSION`; not the settings schema.
     pub schema_version: u32,
     pub state_dir: PathBuf,
     pub config_dir: PathBuf,
@@ -588,6 +614,9 @@ impl Settings {
         self.model_storage.validate()?;
         self.mcp.validate()?;
         self.extensions.validate()?;
+        self.context.validate().map_err(SettingsError::Invalid)?;
+        self.thinking.validate().map_err(SettingsError::Invalid)?;
+        self.ui.validate().map_err(SettingsError::Invalid)?;
         if !self.agents.valid() {
             return Err(SettingsError::Invalid(
                 "agent limits or permissions are inconsistent",
