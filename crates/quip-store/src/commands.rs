@@ -583,6 +583,12 @@ fn apply_with_waiting(
                     tool.state = ToolState::Settled;
                     tool.outcome = Some(outcome.clone());
                 }
+                // A refusal decided before the start settles the call
+                // directly, so a crash never leaves it started.
+                ToolState::Prepared if outcome.not_started() => {
+                    tool.state = ToolState::Settled;
+                    tool.outcome = Some(outcome.clone());
+                }
                 ToolState::Settled if tool.outcome.as_ref() == Some(outcome) => {}
                 ToolState::Settled => {
                     return Err(StoreError::Conflict(
@@ -590,7 +596,8 @@ fn apply_with_waiting(
                     ));
                 }
                 _ => return Err(StoreError::Conflict(
-                    "only a started invocation can settle; unknown effects require reconciliation"
+                    "only a started invocation, or a prepared one refused before it started, can \
+                     settle; unknown effects require reconciliation"
                         .into(),
                 )),
             }

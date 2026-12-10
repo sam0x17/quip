@@ -98,6 +98,10 @@ impl App {
             self.model_key(key, actions);
             return false;
         }
+        if self.permissions.selector.is_some() && !picker {
+            self.permissions_key(key);
+            return false;
+        }
         if let Some(modal) = self.settings.as_mut().filter(|_| !picker) {
             match modal.key(key) {
                 super::settings::Effect::Stay => {}
@@ -427,8 +431,12 @@ impl App {
     fn refresh_completion_mode(&mut self, explicit_tab: bool) {
         let before = &self.editor.text()[..self.editor.cursor()];
         let forced = explicit_tab || self.input.menu.forced_paths();
+        let opening = !self.input.menu.open();
         self.input.menu.refresh(before);
-        if !self.input.menu.open() {
+        if opening && self.input.menu.open() {
+            // The menu lists extension commands, which the permissions decide.
+            self.watch_permissions();
+        } else if !self.input.menu.open() {
             let cwd = self
                 .session
                 .as_ref()

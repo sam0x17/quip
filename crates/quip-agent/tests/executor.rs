@@ -33,6 +33,9 @@ use tokio::{
 #[path = "executor_skills/mod.rs"]
 mod skill_execution;
 
+#[path = "executor_permissions/mod.rs"]
+mod permission_execution;
+
 #[path = "executor_prompts/mod.rs"]
 mod prompt_execution;
 
@@ -483,7 +486,9 @@ impl Fixture {
             mcp: None,
             extensions: None,
             permissions: None,
+            research_workspace: false,
             permission_ceiling: None,
+            quip_paths: None,
             coordinated: None,
             retry_policy: None,
             retry_clock: None,

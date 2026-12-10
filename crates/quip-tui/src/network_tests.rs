@@ -790,6 +790,104 @@ async fn goal_busy_rejection_returns_the_unchanged_draft() {
     .expect("busy goal rejection must reach the terminal");
 }
 
+/// `/agents list` shows what each child can use now: its cap within the
+/// settings read for the list, marked when the settings hold it below its
+/// cap. Without the settings, it shows the cap. A child with full access,
+/// as almost every child has, shows nothing more.
+#[tokio::test]
+async fn agent_list_shows_effective_permissions_and_when_settings_limit_them() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (chat, _) = session();
+        let (name, _) = session();
+        let parent = chat.id;
+        let record = |objective: &str, permissions| {
+            let mut record = child_record(parent, AgentState::Running);
+            record.objective = objective.into();
+            record.permissions = permissions;
+            record.workspace = AgentWorkspace::Shared;
+            record
+        };
+        let records = vec![
+            record("Fix the fixture.", AgentPermissions::FULL),
+            record("Read the fixture.", AgentPermissions::RESEARCH),
+        ];
+        let listed = records.clone();
+        // Each list reads the children, the chat's inbox, and each child's
+        // name, inbox and live run.
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let mut lists = 0;
+            loop {
+                let mut line = String::new();
+                if stream.read_line(&mut line).await.unwrap() == 0 {
+                    break;
+                }
+                let request: ClientRequest = serde_json::from_str(&line).unwrap();
+                let result = match &request.action {
+                    ClientAction::ListAgents { parent_id, .. } => {
+                        assert_eq!(*parent_id, parent);
+                        lists += 1;
+                        ServerResult::Agents(listed.clone())
+                    }
+                    ClientAction::ReadAgentInbox { .. } => ServerResult::AgentInbox(Vec::new()),
+                    ClientAction::GetSession { session_id } => {
+                        let mut child = name.clone();
+                        child.id = *session_id;
+                        child.name = "Fixer".into();
+                        ServerResult::Session(child)
+                    }
+                    ClientAction::GetActiveRun { .. } => ServerResult::ActiveRun(None),
+                    other => panic!("unexpected request: {other:?}"),
+                };
+                reply(&mut stream, &request, result).await;
+            }
+            assert_eq!(lists, 3);
+        });
+        let (updates, mut received) = mpsc::channel(8);
+        let mut worker = worker(paths);
+        worker.attached = Some(chat.clone());
+        worker.updates = updates;
+        let mut list = async |ceiling| {
+            worker
+                .handle(Action::AgentActivity {
+                    session: chat.clone(),
+                    action: crate::agents::Action::parse("list").unwrap(),
+                    draft: "/agents list".into(),
+                    ceiling,
+                })
+                .await
+                .unwrap();
+            let Some(Update::AgentNotice(rows)) = received.recv().await else {
+                panic!("expected the list");
+            };
+            rows
+        };
+        let rows = list(Some(AgentPermissions::RESEARCH)).await;
+        assert_eq!(
+            rows,
+            format!(
+                "Fixer · {} · running · read files, no shell commands (limited by settings)\n\
+                 Fix the fixture.\n\
+                 Fixer · {} · running · read files, no shell commands\nRead the fixture.",
+                records[0].id, records[1].id
+            )
+        );
+        let expected = format!(
+            "Fixer · {} · running\nFix the fixture.\n\
+             Fixer · {} · running · read files, no shell commands\nRead the fixture.",
+            records[0].id, records[1].id
+        );
+        assert_eq!(list(None).await, expected);
+        assert_eq!(list(Some(AgentPermissions::FULL)).await, expected);
+        drop(worker);
+        server.await.unwrap();
+    })
+    .await
+    .expect("the agent list must reach the terminal");
+}
+
 #[tokio::test]
 async fn initial_template_with_files_survives_reconnect_and_rejected_expansion() {
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -1647,6 +1745,103 @@ async fn cancelling_an_extension_command_closes_its_connection() {
     .unwrap();
 }
 
+/// T26: after the agent permissions change, the chat's extension commands
+/// are listed again without a reload and reported as a refresh. A listing
+/// still in flight for opening the chat starts again as it was, so the chat
+/// gets its report, now under the new permissions.
+#[tokio::test]
+async fn a_permission_change_lists_extension_commands_again_without_a_reload() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let id = session.id;
+        let list = ExtensionCommandList {
+            commands: vec![ExtensionCommandInfo {
+                extension: "hello".into(),
+                name: "hello".into(),
+                description: "Greet someone".into(),
+                argument_hint: None,
+            }],
+            diagnostics: Vec::new(),
+        };
+        let (held, held_ready) = oneshot::channel();
+        let server = {
+            let list = list.clone();
+            tokio::spawn(async move {
+                async fn next(
+                    listener: &UnixListener,
+                    id: SessionId,
+                ) -> (BufReader<tokio::net::UnixStream>, ClientRequest, bool) {
+                    let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+                    let request = read_request(&mut stream).await;
+                    let ClientAction::ListExtensionCommands { session_id, reload } = request.action
+                    else {
+                        panic!("expected an extension command list");
+                    };
+                    assert_eq!(session_id, id);
+                    (stream, request, reload)
+                }
+                // A refresh on its own lists without a reload.
+                let (mut stream, request, reload) = next(&listener, id).await;
+                assert!(!reload);
+                reply(
+                    &mut stream,
+                    &request,
+                    ServerResult::ExtensionCommands(list.clone()),
+                )
+                .await;
+                // A reload listing is held, then replaced by the refresh.
+                let (mut first, _, reload) = next(&listener, id).await;
+                assert!(reload);
+                held.send(()).unwrap();
+                let (mut stream, request, reload) = next(&listener, id).await;
+                assert!(reload);
+                let mut rest = Vec::new();
+                first.read_to_end(&mut rest).await.unwrap();
+                reply(&mut stream, &request, ServerResult::ExtensionCommands(list)).await;
+            })
+        };
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        // Another chat's refresh is ignored.
+        worker
+            .handle(Action::RefreshExtensionCommands(id))
+            .await
+            .unwrap();
+        worker.attached = Some(session.clone());
+        // The chat worker is not blocked by an unrelated pending receipt.
+        worker.pending = Some(Pending {
+            action: ClientAction::GetDisplayProfile,
+            after: After::RunControl,
+        });
+        worker
+            .handle(Action::RefreshExtensionCommands(id))
+            .await
+            .unwrap();
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::ExtensionCommandsRefreshed { session_id, result: Ok(received) })
+                if session_id == id && received == list
+        ));
+        worker.list_extension_commands(id, true);
+        held_ready.await.unwrap();
+        worker
+            .handle(Action::RefreshExtensionCommands(id))
+            .await
+            .unwrap();
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::ExtensionCommands { session_id, result: Ok(received) })
+                if session_id == id && received == list
+        ));
+        server.await.unwrap();
+        assert!(rx.try_recv().is_err());
+    })
+    .await
+    .unwrap();
+}
+
 /// Serves the requests a worker makes while attaching any of `chats`. Each
 /// extension command reports its chat when it starts and again when its
 /// connection closes, which is how the daemon learns to cancel it.
@@ -2102,6 +2297,7 @@ async fn reconcile_command_settles_the_attached_chats_unknown_tool() {
                 session: chat,
                 action,
                 draft: "/reconcile succeeded".into(),
+                ceiling: None,
             })
             .await
             .unwrap();
@@ -2187,6 +2383,7 @@ async fn jobs_command_lists_and_kills_a_background_job() {
                     session: chat.clone(),
                     action: crate::agents::parse_jobs(input).unwrap(),
                     draft: format!("/jobs {input}"),
+                    ceiling: None,
                 })
                 .await
                 .unwrap();
@@ -2293,6 +2490,7 @@ async fn agents_command(worker: &mut Worker, chat: Session, input: &str) {
             session: chat,
             action,
             draft: format!("/agents {input}"),
+            ceiling: None,
         })
         .await
         .unwrap();

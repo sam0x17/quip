@@ -269,6 +269,163 @@ fn managed_registration_is_atomic_lazy_and_replays_the_pinned_child() {
 }
 
 #[test]
+fn a_child_is_bounded_by_its_parent_and_not_by_the_settings_ceiling() {
+    fn full(parent: SessionId) -> AgentRequest {
+        let mut request = child_request(parent);
+        let AgentCommand::Spawn(spec) = &mut request.command else {
+            panic!("expected spawn");
+        };
+        spec.permissions = AgentPermissions::FULL;
+        spec.workspace = AgentWorkspace::Shared;
+        request
+    }
+    fn started(fixture: &mut Fixture, request: &AgentRequest) -> AgentRecord {
+        let outcome = fixture
+            .operation(AgentActor::User, request)
+            .unwrap()
+            .outcome;
+        let AgentCommandResult::Agent(agent) = outcome.result else {
+            panic!("expected agent receipt");
+        };
+        *agent
+    }
+    let mut fixture = Fixture::new();
+    // Settings without the shell, which the runtime applies live.
+    fixture.policy.root_permissions.shell = false;
+    let root = fixture.root;
+    let child = started(&mut fixture, &full(root));
+    assert_eq!(child.permissions, AgentPermissions::FULL);
+    let grandchild = started(&mut fixture, &full(child.id));
+    assert_eq!(grandchild.permissions, AgentPermissions::FULL);
+    // A research parent's cap still bounds its children.
+    let research = fixture.spawn(root);
+    assert!(matches!(
+        fixture.operation(AgentActor::User, &full(research.id)),
+        Err(StoreError::Invalid(_))
+    ));
+    fixture.policy.root_permissions.spawn = false;
+    assert!(matches!(
+        fixture.operation(AgentActor::User, &child_request(root)),
+        Err(StoreError::Invalid(_))
+    ));
+}
+
+/// The preflight a spawn makes before it prepares a worktree compares the
+/// child's cap with its parent's, or full access under a root chat, never
+/// with the settings, and still refuses any child while the settings turn
+/// sub-agents off. It registers nothing.
+#[test]
+fn spawn_preflight_compares_with_the_parents_cap_and_refuses_while_spawn_is_off() {
+    fn spec(parent: SessionId, permissions: AgentPermissions) -> SpawnAgent {
+        let AgentCommand::Spawn(mut spec) = child_request(parent).command else {
+            panic!("expected spawn");
+        };
+        spec.permissions = permissions;
+        spec.workspace = AgentWorkspace::Shared;
+        *spec
+    }
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    // Read-only settings, which the runtime applies live.
+    fixture.policy.root_permissions = RESEARCH;
+    let preflight = |fixture: &Fixture, spec: &SpawnAgent| {
+        fixture
+            .store
+            .preflight_agent_spawn(AgentActor::User, &fixture.policy, spec)
+    };
+    let full = spec(root, AgentPermissions::FULL);
+    preflight(&fixture, &full).unwrap();
+    assert!(matches!(
+        fixture.store.get_agent(full.id),
+        Err(StoreError::NotFound { .. })
+    ));
+
+    let research = fixture.spawn(root);
+    assert_eq!(research.permissions, RESEARCH);
+    preflight(&fixture, &spec(research.id, RESEARCH)).unwrap();
+    let wider = preflight(&fixture, &spec(research.id, AgentPermissions::FULL));
+    assert!(
+        matches!(&wider, Err(StoreError::Invalid(reason)) if reason == "child permissions must be within the parent's"),
+        "{wider:?}"
+    );
+
+    fixture.policy.root_permissions.spawn = false;
+    let off = preflight(&fixture, &full);
+    assert!(
+        matches!(&off, Err(StoreError::Invalid(reason)) if reason == "sub-agents are turned off in the agent permissions"),
+        "{off:?}"
+    );
+    fixture.policy.root_permissions = AgentPermissions::FULL;
+    preflight(&fixture, &full).unwrap();
+}
+
+/// A spawn that named only some permissions is recovered after a restart
+/// like a complete one when the child has each field it named, or more,
+/// as a request that repeated the settings stores, and its result is the
+/// receipt. One whose child lacks a field it named stays unknown.
+#[test]
+fn restart_recovers_a_spawn_that_named_only_some_permissions() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let lease = fixture.run(root, fixture.branch);
+    let no_shell = AgentPermissions {
+        shell: false,
+        ..AgentPermissions::FULL
+    };
+    let spawn = |fixture: &mut Fixture, named: serde_json::Value| {
+        let objective = format!("Edit the fixture without {named}.");
+        let id = tool_call(
+            fixture,
+            lease,
+            "agent_spawn",
+            serde_json::json!({"objective": objective, "workspace": "shared",
+                "permissions": named}),
+            EffectKind::Mutating,
+        );
+        let receipt = fixture
+            .operation(
+                AgentActor::Session { id: root, lease },
+                &AgentRequest {
+                    id: CommandId(id.0),
+                    command: AgentCommand::Spawn(Box::new(SpawnAgent {
+                        id: SessionId(id.0),
+                        parent_id: root,
+                        branch_id: BranchId(id.0),
+                        parent_goal: None,
+                        name: "Agent".into(),
+                        objective,
+                        model: None,
+                        permissions: no_shell,
+                        workspace: AgentWorkspace::Shared,
+                    })),
+                },
+            )
+            .unwrap()
+            .outcome;
+        (id, receipt)
+    };
+    let named = spawn(&mut fixture, serde_json::json!({"shell": false}));
+    let repeated = spawn(&mut fixture, serde_json::json!({"browser": false}));
+    let contradicted = spawn(&mut fixture, serde_json::json!({"shell": true}));
+
+    fixture.reopen();
+    fixture.store.recover_interrupted(13).unwrap();
+    for (id, receipt) in [named, repeated] {
+        let recovered = fixture.store.get_tool(id).unwrap();
+        assert_eq!(recovered.state, ToolState::Settled);
+        let outcome = recovered.outcome.unwrap();
+        assert!(!outcome.is_error);
+        let receipt = serde_json::to_value(receipt).unwrap();
+        assert_eq!(outcome.structured_content, receipt);
+        assert_eq!(outcome.content, [ContentBlock::text(receipt.to_string())]);
+    }
+    assert_eq!(
+        fixture.store.get_tool(contradicted.0).unwrap().state,
+        ToolState::OutcomeUnknown
+    );
+}
+
+#[test]
 fn active_children_respect_fan_out_depth_and_inherited_permissions() {
     let mut fixture = Fixture::new();
     fixture.policy.max_fan_out = NonZeroU16::new(1).unwrap();

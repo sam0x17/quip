@@ -662,3 +662,196 @@ fn only_user_edits_root_criteria_and_stale_attempts_cannot_complete_new_revision
     assert!(matches!(accepted.verdict, AttemptVerdict::Complete { .. }));
     assert_eq!(restart(&goal).completion().unwrap().criteria_revision(), 2);
 }
+
+fn permission(permission: &str) -> BlockReason {
+    BlockReason::Permission {
+        permission: permission.into(),
+        next_action: "Turn it on in /settings.".into(),
+    }
+}
+
+/// The runtime asks how a settlement would charge the attempt before it
+/// settles it, so that a missing permission can block the item instead.
+/// Only an attempt counted without progress is charged, and the answer is
+/// what settling would leave.
+#[test]
+fn an_unchanged_charge_predicts_what_settling_would_charge() {
+    let mut goal = goal();
+    for (attempt, now) in [(1, 0), (2, 1_000), (3, 6_000)] {
+        let lease = claim(&mut goal, ROOT, now);
+        let progress = goal.work()[&ROOT].progress.clone();
+        let charge = goal
+            .unchanged_charge(lease, &progress, &AttemptDirective::Continue, now)
+            .unwrap()
+            .expect("an attempt without progress is charged");
+        assert_eq!(charge.consecutive_unchanged(), attempt);
+        assert_eq!(charge.exhausted(), attempt == 3);
+        // A proposal the controller rejects is charged the same way.
+        let mut rejected = completion(1);
+        if let AttemptDirective::ProposeCompletion { proposal, .. } = &mut rejected {
+            proposal.criteria.clear();
+        }
+        assert_eq!(
+            goal.unchanged_charge(lease, &progress, &rejected, now)
+                .unwrap(),
+            Some(charge.clone())
+        );
+        // A wait, a block or a completion is not.
+        for directive in [
+            AttemptDirective::Wait(WaitReason::ModelQueue),
+            AttemptDirective::ObserveBlocked(permission("shell")),
+            completion(1),
+        ] {
+            assert_eq!(
+                goal.unchanged_charge(lease, &progress, &directive, now)
+                    .unwrap(),
+                None,
+                "{directive:?}"
+            );
+        }
+        let mut observed = progress.clone();
+        observed
+            .tool_observations
+            .insert(ToolObservation::Fact(Digest([attempt; 32])));
+        assert_eq!(
+            goal.unchanged_charge(lease, &observed, &AttemptDirective::Continue, now)
+                .unwrap(),
+            None,
+            "progress is never charged"
+        );
+        let (_, settlement) = settle(&mut goal, lease, AttemptDirective::Continue, now);
+        assert_eq!(settlement.retry, charge);
+        goal = restart(&goal);
+    }
+    assert!(matches!(
+        goal.unchanged_charge(
+            lease(),
+            &goal.work()[&ROOT].progress,
+            &AttemptDirective::Continue,
+            9_000
+        ),
+        Err(GoalError::StaleLease)
+    ));
+}
+
+/// A goal blocked on a missing permission is not charged, and `/goal
+/// resume` retries it as it is: the item is ready again with a fresh retry
+/// state, while an uncertain effect still needs reconciliation.
+#[test]
+fn resume_retries_work_blocked_on_a_permission_as_it_is() {
+    let mut goal = goal();
+    no_effect(&mut goal, ROOT, 0);
+    let lease = claim(&mut goal, ROOT, 1_000);
+    let (status, settlement) = settle(
+        &mut goal,
+        lease,
+        AttemptDirective::ObserveBlocked(permission("shell")),
+        1_000,
+    );
+    assert_eq!(
+        status,
+        GoalStatus::Blocked {
+            block: GoalBlock::Work {
+                item: ROOT,
+                reason: permission("shell"),
+            }
+        }
+    );
+    assert_eq!(settlement.retry.consecutive_unchanged(), 1);
+    assert_eq!(goal.next_runnable(99_000), None);
+    // A pause keeps it blocked, and resuming retries it.
+    apply(
+        &mut goal,
+        Authority::User,
+        GoalCommand::Pause(PauseReason::UserRequested),
+        2_000,
+    );
+    let mut goal = restart(&goal);
+    let resumed = apply(
+        &mut goal,
+        Authority::User,
+        GoalCommand::Resume { retry_item: None },
+        2_001,
+    );
+    assert_eq!(
+        resumed.event,
+        GoalEvent::Resumed {
+            retry_item: Some(ROOT)
+        }
+    );
+    assert_eq!(resumed.status, GoalStatus::Running);
+    let item = &goal.work()[&ROOT];
+    assert_eq!(item.availability, WorkAvailability::Ready);
+    assert_eq!(item.retry.consecutive_unchanged(), 0);
+    assert_eq!(item.retry.last_reset(), Some(&WorkReset::UserRecovery));
+    assert_eq!(goal.next_runnable(2_001), Some(ROOT));
+
+    // Naming the item clears its permission block too.
+    let lease = claim(&mut goal, ROOT, 3_000);
+    settle(
+        &mut goal,
+        lease,
+        AttemptDirective::ObserveBlocked(permission("shell,file_write")),
+        3_000,
+    );
+    apply(
+        &mut goal,
+        Authority::User,
+        GoalCommand::Resume {
+            retry_item: Some(ROOT),
+        },
+        3_001,
+    );
+    assert_eq!(goal.next_runnable(3_001), Some(ROOT));
+
+    // Only the user resumes.
+    let lease = claim(&mut goal, ROOT, 4_000);
+    settle(
+        &mut goal,
+        lease,
+        AttemptDirective::ObserveBlocked(permission("shell")),
+        4_000,
+    );
+    assert!(matches!(
+        goal.apply(
+            Authority::Agent,
+            goal.revision(),
+            GoalCommand::Resume { retry_item: None },
+            4_001
+        ),
+        Err(GoalError::Unauthorized)
+    ));
+
+    // An uncertain effect elsewhere keeps the goal from resuming.
+    controller(
+        &mut goal,
+        GoalCommand::Register(registration(2, "Run the deploy")),
+        4_002,
+    );
+    let lease = claim(&mut goal, SECOND, 4_002);
+    settle(
+        &mut goal,
+        lease,
+        AttemptDirective::ObserveBlocked(BlockReason::UncertainEffect {
+            invocation: ToolInvocationId::new(),
+        }),
+        4_002,
+    );
+    assert!(matches!(
+        goal.apply(
+            Authority::User,
+            goal.revision(),
+            GoalCommand::Resume { retry_item: None },
+            4_003
+        ),
+        Err(GoalError::RecoveryBlocked(
+            BlockReason::UncertainEffect { .. }
+        ))
+    ));
+    assert_eq!(
+        goal.work()[&ROOT].availability,
+        WorkAvailability::Blocked {
+            reason: permission("shell")
+        }
+    );
+}

@@ -8,6 +8,7 @@ mod delete;
 mod extensions;
 mod input;
 mod models;
+mod permissions;
 mod picker;
 pub(crate) mod render;
 mod scroll;
@@ -149,6 +150,10 @@ pub(crate) async fn run(
     draw.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut expiry = tokio::time::interval(Duration::from_secs(1));
     expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Saved agent permissions another terminal changed reach this chat's
+    // extension commands within a second, also while it is idle.
+    let mut settings_watch = tokio::time::interval(Duration::from_secs(1));
+    settings_watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut dirty = true;
     let mut paste_read: Option<attachments::Read> = None;
     'ui: loop {
@@ -199,6 +204,9 @@ pub(crate) async fn run(
             }
             _ = expiry.tick(), if app.screen == Screen::Picker && !app.pending && !app.switching && app.rows.iter().any(|row| row.ephemeral) => {
                 let _ = actions.try_send(Action::CheckEphemeral);
+            }
+            _ = settings_watch.tick(), if app.screen == Screen::Chat && !app.switching => {
+                dirty |= app.watch_permissions();
             }
             event = events.next() => match event {
                 Some(Ok(event)) => {
@@ -402,6 +410,7 @@ struct App {
     settings_source: Option<Arc<dyn crate::settings::Source>>,
     settings: Option<settings::Modal>,
     models: models::Controls,
+    permissions: permissions::Permissions,
     tree: Option<tree::Picker>,
     compaction: Option<compaction::State>,
     shells: Vec<UserShellRecord>,
@@ -506,6 +515,7 @@ impl Default for App {
             settings_source: None,
             settings: None,
             models: models::Controls::default(),
+            permissions: permissions::Permissions::default(),
             tree: None,
             compaction: None,
             shells: Vec::new(),
@@ -617,15 +627,22 @@ impl App {
     }
 
     fn settings_pending(&self) -> bool {
-        self.settings.as_ref().is_some_and(settings::Modal::pending)
+        self.settings.as_ref().is_some_and(settings::Modal::pending) || self.permissions_pending()
     }
 
     fn poll_settings(&mut self, actions: &mpsc::Sender<Action>) -> bool {
+        let permissions = self.poll_permissions(actions);
         let Some(modal) = self.settings.as_mut() else {
-            return false;
+            return permissions;
         };
         let Some(outcome) = modal.take_outcome() else {
-            return modal.progress_changed();
+            return modal.progress_changed() || permissions;
+        };
+        // A partial save keeps the modal open and shows what it saved now.
+        let appearance = if outcome.close {
+            modal.changed_appearance()
+        } else {
+            outcome.appearance
         };
         if let Some(profile) = outcome.profile {
             self.profile = Some(profile);
@@ -634,11 +651,14 @@ impl App {
             }
         }
         if outcome.close {
-            let appearance = modal.changed_appearance();
             self.settings = None;
-            if let Some(appearance) = appearance {
-                self.apply_appearance(appearance);
-            }
+        }
+        // The save may have changed the agent permissions.
+        self.check_permissions();
+        if let Some(appearance) = appearance {
+            self.apply_appearance(appearance);
+        }
+        if outcome.close {
             self.notice(safe_text(&outcome.message));
         }
         true
@@ -657,6 +677,16 @@ impl App {
             }
             Err(error) => self.status = safe_text(&error),
         }
+    }
+
+    /// The agent permissions the settings allow now, read from the saved
+    /// file each time, as the daemon reads them.
+    fn agent_permissions(&self) -> Option<AgentPermissions> {
+        let (Some(paths), Some(source)) = (self.paths.as_ref(), self.settings_source.as_deref())
+        else {
+            return None;
+        };
+        source.agent_permissions(paths)
     }
 
     fn prepare_external_editor(&self) -> Result<external_editor::Edit, String> {
@@ -772,6 +802,8 @@ impl App {
                     }
                 } else if self.models.modal.is_some() && self.screen != Screen::Picker {
                     self.paste_model_search(&text);
+                } else if self.permissions.selector.is_some() && self.screen != Screen::Picker {
+                    self.paste_permissions_search(&text);
                 } else if let Some(modal) = self
                     .settings
                     .as_mut()
@@ -951,6 +983,7 @@ impl App {
                 self.scroll.scroll_to_end();
                 self.older = false;
                 self.pending = false;
+                self.permissions_attached();
                 self.status = "Attached. /quit detaches; Esc pauses active work.".into();
                 self.switching = false;
             }
@@ -1054,6 +1087,7 @@ impl App {
             }
             Update::Branch(branch) => self.branch = Some(branch),
             Update::Run(run) => {
+                self.permissions_after_run(run.as_ref());
                 if run
                     .as_ref()
                     .is_none_or(|run| !matches!(run.state, RunState::Running | RunState::Waiting))
@@ -1128,6 +1162,15 @@ impl App {
                     .is_some_and(|session| session.id == session_id)
                 {
                     self.set_extension_commands(result);
+                }
+            }
+            Update::ExtensionCommandsRefreshed { session_id, result } => {
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.id == session_id)
+                {
+                    self.refresh_extension_commands(result);
                 }
             }
             Update::ExtensionCommandCancelled {
@@ -1665,8 +1708,14 @@ impl App {
             return false;
         }
         if self.pending {
-            if self.compaction.is_some() && self.editor.text().trim() == "/quit" {
+            let input = self.editor.text().trim();
+            if self.compaction.is_some() && input == "/quit" {
                 return true;
+            }
+            // `/permissions` writes the settings itself, without the daemon.
+            if input.split(char::is_whitespace).next() == Some("/permissions") {
+                let input = input.to_owned();
+                return self.command(&input, actions);
             }
             self.status = "Waiting for the command receipt; your draft is preserved.".into();
             return false;
@@ -1806,12 +1855,17 @@ impl App {
                     self.status = format!("Open a chat before using {command}.");
                     return false;
                 };
+                let ceiling = match action {
+                    agents::Action::List(_) => self.agent_permissions(),
+                    _ => None,
+                };
                 if !self.send(
                     actions,
                     Action::AgentActivity {
                         session,
                         action,
                         draft: text.into(),
+                        ceiling,
                     },
                 ) {
                     return false;
@@ -1856,6 +1910,7 @@ impl App {
             "/thinking" => {
                 self.request_chat_model(actions, models::Request::Thinking(argument.into()))
             }
+            "/permissions" => self.permissions_command(argument),
             "/scoped-models" if argument.is_empty() => {
                 self.request_chat_model(actions, models::Request::Scope);
             }
@@ -2032,6 +2087,12 @@ impl App {
             {
                 self.status = format!("{command} is unavailable in this build.");
             }
+            _ if self.relisting_extension_commands(actions) => {
+                self.status = format!(
+                    "Agent permissions changed; listing extension commands again. Try {command} again in a moment."
+                );
+                return false;
+            }
             _ => {
                 self.status = format!("Unknown command {command}. Type / for commands.");
                 return false;
@@ -2176,7 +2237,7 @@ mod tests {
         KeyEvent::new(code, modifiers)
     }
 
-    fn model_state(app: &App) -> ChatModelState {
+    pub(super) fn model_state(app: &App) -> ChatModelState {
         use ReasoningLevel::*;
         ChatModelState {
             session_id: app.session.as_ref().unwrap().id,
@@ -3047,6 +3108,7 @@ mod tests {
             goal: Some(GoalCard {
                 objective: "Fix the λ parser".into(),
                 status: GoalStatusKind::Waiting,
+                blocked_on: None,
             }),
             first_prompt: None,
             message_count: 0,
@@ -4435,6 +4497,47 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_waiting_for_settings_names_what_cannot_be_read() {
+        let (mut app, mut terminal) = fullscreen_chat(2, 100, 20);
+        let run = running(&app);
+        app.run = Some(run.clone());
+        app.preview = Some(TurnPreview {
+            lease: run.lease(),
+            stream_id: "held".into(),
+            revision: 1,
+            phase: TurnPhase::WaitingForSettings,
+            text: String::new(),
+            thinking: String::new(),
+            tools: Vec::new(),
+            usage: TokenUsage::default(),
+            truncated: false,
+            text_offset: 0,
+            thinking_offset: 0,
+            settings_keys: Some("invalid TOML at line 3".into()),
+        });
+        redraw(&mut app, &mut terminal);
+        assert!(
+            screen(&terminal).iter().any(|row| row.contains(
+                "Waiting for settings.toml (invalid TOML at line 3). quip doctor shows the problem."
+            )),
+            "{:#?}",
+            screen(&terminal)
+        );
+        // A file read in part: the turn works, and says what waits.
+        let preview = app.preview.as_mut().unwrap();
+        preview.phase = TurnPhase::Generating;
+        preview.settings_keys = Some("agents.permission is unknown".into());
+        redraw(&mut app, &mut terminal);
+        assert!(
+            screen(&terminal).iter().any(|row| row.contains(
+                "Working. settings.toml (agents.permission is unknown): wider permissions wait until it is fixed."
+            )),
+            "{:#?}",
+            screen(&terminal)
+        );
+    }
+
+    #[test]
     fn prompt_jumps_stop_at_a_streaming_reply_without_tool_calls() {
         let (mut app, mut terminal) = fullscreen_chat(12, 60, 20);
         let (tx, _rx) = mpsc::channel(4);
@@ -4456,6 +4559,7 @@ mod tests {
             truncated: false,
             text_offset: 0,
             thinking_offset: 0,
+            settings_keys: None,
         };
         app.preview = Some(preview.clone());
         redraw(&mut app, &mut terminal);
@@ -4628,6 +4732,7 @@ mod tests {
             truncated: false,
             text_offset: 0,
             thinking_offset: 0,
+            settings_keys: None,
         }));
         assert!(app.preview.is_none());
     }
