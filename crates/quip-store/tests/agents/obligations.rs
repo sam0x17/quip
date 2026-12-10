@@ -453,6 +453,102 @@ fn wait_timeout_is_due_at_its_deadline() {
     assert!(!candidates(&fixture).contains(&root));
 }
 
+/// An answer wait that timed out lets its asker give up on the question: it
+/// no longer awaits that answer, so the turn it ends next settles with its
+/// result. The question stays open, a new wait on it holds again, and the
+/// answer still reaches the asker.
+#[test]
+fn a_timed_out_answer_wait_releases_its_question() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let (child, actor) = running_child(&mut fixture, root);
+    let AgentActor::Session { lease, .. } = actor else {
+        unreachable!()
+    };
+    let question = ask(&mut fixture, actor, child.id, root);
+    assert!(fixture.store.agent_awaits_answer(child.id).unwrap());
+    let wait = AgentWait::Answer {
+        correlation_id: question,
+        timeout_seconds: Some(1),
+    };
+    let invocation = tool_call(
+        &mut fixture,
+        lease,
+        "agent_wait",
+        serde_json::to_value(wait).unwrap(),
+        EffectKind::Mutating,
+    );
+    assert!(
+        fixture
+            .store
+            .register_agent_wait(lease, invocation, &wait, 1_000)
+            .unwrap()
+    );
+    settle_wait(&mut fixture, lease, invocation);
+    assert_eq!(fixture.store.send_due_agent_notices(5_000).unwrap(), None);
+    let notice = newest(&fixture, child.id);
+    assert_eq!(
+        notice.context.as_ref().unwrap().event,
+        Some(MailEvent::WaitTimedOut { wait })
+    );
+    let short: String = question.to_string().chars().take(8).collect();
+    assert_eq!(
+        notice.item.mail.body,
+        format!(
+            "Your wait for the answer to question {short} from Parent chat timed out after 1 second. You no longer wait for it: carry on without it, and you can end your turn and report before it comes. The question stays open, and an answer still reaches you as mail. To wait again, call agent_wait."
+        )
+    );
+    assert!(!fixture.store.agent_awaits_answer(child.id).unwrap());
+    // The root still owes the answer, though nobody waits for it.
+    let notes = fixture.store.checkpoint_notes(root).unwrap().unwrap();
+    assert!(
+        notes.contains(&format!(
+            "- {question} from Research child (your child agent): "
+        )),
+        "{notes}"
+    );
+
+    // A new wait on the question holds until the answer.
+    let woken = fixture
+        .store
+        .claim_agent_turn(child.id, "fixture-qwen", 6_000)
+        .unwrap()
+        .unwrap();
+    let wait = AgentWait::Answer {
+        correlation_id: question,
+        timeout_seconds: None,
+    };
+    let invocation = tool_call(
+        &mut fixture,
+        woken.run.lease(),
+        "agent_wait",
+        serde_json::to_value(wait).unwrap(),
+        EffectKind::Mutating,
+    );
+    assert!(
+        fixture
+            .store
+            .register_agent_wait(woken.run.lease(), invocation, &wait, 6_001)
+            .unwrap()
+    );
+    let answer = accepted(
+        fixture
+            .operation(
+                AgentActor::User,
+                &send(root, child.id, MailKind::Answer, Some(question), "Yes."),
+            )
+            .unwrap(),
+    );
+    assert_eq!(answer.item.mail.reply_to, Some(question));
+    assert_eq!(
+        fixture
+            .store
+            .registered_agent_wait(woken.run.lease(), invocation)
+            .unwrap(),
+        Some(false)
+    );
+}
+
 /// A middle agent `a` with a child `b` that asks it a question, waits for
 /// the answer with agent_wait, and settles. `a` reads the question and ends
 /// its turn awaiting delegated work without answering.

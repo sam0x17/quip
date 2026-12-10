@@ -35,6 +35,25 @@ macro_rules! unreplied {
     };
 }
 
+/// The asker of `q` stopped waiting for its answer: an answer wait it
+/// registered on `q` timed out, as the notice that ended it records, at or
+/// after the SQL time `$since`. The question stays open and its answer still
+/// reaches the asker, but the asker no longer waits for it unless it
+/// registers another wait.
+macro_rules! wait_timed_out {
+    ($since:literal) => {
+        concat!(
+            "EXISTS(SELECT 1 FROM mail qt JOIN agent_mail qta ON qta.id = qt.id
+                WHERE qt.sender = q.sender AND qt.recipient = q.sender
+                  AND json_extract(qta.record, '$.event.kind') = 'wait_timed_out'
+                  AND json_extract(qta.record, '$.event.wait.correlation_id') = q.id
+                  AND qta.accepted_at >= ",
+            $since,
+            ")"
+        )
+    };
+}
+
 /// The question's recipient can still answer: its chat is not deleted and it
 /// is not a cancelled agent. A finished agent answers in a one-turn answer
 /// run.
@@ -47,8 +66,9 @@ macro_rules! answerable {
 }
 
 /// The asking agent still waits for an answer to `q`. The wait ends with an
-/// answer, with a reply in another form that the asker has read, or when the
-/// recipient can no longer answer. `agent_wait {kind: answer}` stays strict.
+/// answer, with a reply in another form that the asker has read, when the
+/// recipient can no longer answer, or when an answer wait on `q` timed out.
+/// `agent_wait {kind: answer}` stays strict.
 macro_rules! awaited {
     () => {
         concat!(
@@ -58,20 +78,26 @@ macro_rules! awaited {
             " AND ",
             unanswered!(),
             " AND ",
-            unreplied!()
+            unreplied!(),
+            " AND NOT ",
+            wait_timed_out!("0")
         )
     };
 }
 
 /// The asker of `q` waits for its answer: through a registered answer wait,
-/// which a goal's wait also registers, or as an agent waiting for an answer
-/// to `q` that has read no reply in another form.
+/// which a goal's wait also registers, until it times out, or as an agent
+/// waiting for an answer to `q` that has read no reply in another form and
+/// gave up no wait on `q`.
 macro_rules! asker_waiting {
     () => {
         concat!(
             "(EXISTS(SELECT 1 FROM agent_waits qw WHERE qw.session_id = q.sender
                      AND qw.retired = 0 AND json_extract(qw.wait, '$.kind') = 'answer'
-                     AND json_extract(qw.wait, '$.correlation_id') = q.id)
+                     AND json_extract(qw.wait, '$.correlation_id') = q.id
+                     AND NOT (qw.timeout_at IS NOT NULL AND ",
+            wait_timed_out!("qw.timeout_at"),
+            "))
               OR (EXISTS(SELECT 1 FROM agents qx WHERE qx.id = q.sender
                          AND qx.state = 'waiting'
                          AND json_extract(qx.record, '$.reason') = 'awaiting answer')
@@ -79,6 +105,8 @@ macro_rules! asker_waiting {
             agent_question!(),
             " AND ",
             unreplied!(),
+            " AND NOT ",
+            wait_timed_out!("0"),
             "))"
         )
     };

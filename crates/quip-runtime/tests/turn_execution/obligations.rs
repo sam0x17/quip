@@ -768,3 +768,46 @@ async fn reply_capture_marks_an_answer_it_cut() {
         )
     );
 }
+
+/// A child whose wait for its parent's answer timed out may carry on and
+/// report: the turn it ends completes its assignment rather than waiting for
+/// that answer again.
+#[tokio::test]
+async fn a_timed_out_answer_wait_lets_the_child_finish() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start_config(Some(wide_config(&endpoint))).await;
+    let root = fixture.session(&mut client).await;
+    let child = spawn_research_child(&mut client, root.id, "Ask for the fixture value.").await;
+    let (mut call, _) = request(&listener).await;
+    ask_parent(&mut call, root.id).await;
+    let mut turns = turns_of(&listener, &[child.id, root.id]).await.into_iter();
+    let (mut child_call, _) = turns.next().unwrap();
+    let question = inbox(&mut client, root.id)
+        .await
+        .into_iter()
+        .find(|item| item.item.mail.kind == MailKind::Question)
+        .unwrap()
+        .item
+        .mail
+        .id;
+    let wait = json!({"kind": "answer", "correlation_id": question, "timeout_seconds": 1});
+    reply(&mut child_call, &tool("wait", "agent_wait", wait)).await;
+    let (mut root_call, _) = turns.next().unwrap();
+    say(&mut root_call, "Thinking about it.").await;
+    child_at(&mut client, child.id, AgentState::Waiting).await;
+
+    let (mut call, body) = request(&listener).await;
+    assert!(turn_of(&body, child.id));
+    let text = texts(&body);
+    assert!(text.contains("You no longer wait for it"), "{text}");
+    say(&mut call, RESULT).await;
+    let done = child_at(&mut client, child.id, AgentState::Complete).await;
+    assert_eq!(done.result.unwrap().summary, RESULT);
+    let (call, body) = request(&listener).await;
+    assert!(!from_child(&body));
+    assert!(texts(&body).contains("completed its assignment"));
+    let run = active_run(&mut client, root.id).await;
+    acknowledge(&mut client, call, &run).await;
+    daemon.stop().await;
+}

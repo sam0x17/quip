@@ -248,6 +248,8 @@ pub(super) const ADMIT_CHILD_WAIT: &str = concat!(
                        AND json_extract(x.record, '$.reason') = 'awaiting answer')
                 AND ",
     unreplied!(),
+    " AND NOT ",
+    wait_timed_out!("0"),
     "))
      ORDER BY q.sequence LIMIT 1"
 );
@@ -465,7 +467,7 @@ pub(in crate::agents) fn time_out_waits(
                 "Your wait for {name} timed out after {seconds}; it has not finished. Wait again with agent_wait, or carry on without it."
             ),
             AgentWait::Answer { correlation_id, .. } => format!(
-                "Your wait for the answer to question {} from {name} timed out after {seconds}. The question stays open, and an answer still reaches you.",
+                "Your wait for the answer to question {} from {name} timed out after {seconds}. You no longer wait for it: carry on without it, and you can end your turn and report before it comes. The question stays open, and an answer still reaches you as mail. To wait again, call agent_wait.",
                 short_id(correlation_id)
             ),
         };
