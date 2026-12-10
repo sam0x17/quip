@@ -32,7 +32,7 @@ fn stopping_kills_a_hung_helper_and_refuses_new_runs() {
     // A helper that never prints, under the real 60-second timeout and three
     // attempts.
     let hung = helper(&format!(
-        "echo $$ > '{}'; sleep 120 & wait",
+        "sleep 120 & echo $$ > '{}'; wait",
         pid_file.display()
     ));
     let cache = CredentialCache::new();

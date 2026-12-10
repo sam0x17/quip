@@ -209,6 +209,13 @@ pub fn run(spec: &CommandSpec) -> Result<Secret, CommandFailure> {
             }
         }
     };
+    if running(|running| running.stopped) {
+        // `stop_all` killed it. A child it forked as the group was killed
+        // can miss the signal and hold the pipes: kill the group again
+        // rather than wait for them.
+        kill_group(group);
+        return Err(stopped());
+    }
     // A child the command left running can hold the pipes open; the wait
     // for them ends at the same deadline, which then stops the group.
     let left = |now: Instant| deadline.saturating_duration_since(now);
@@ -222,9 +229,6 @@ pub fn run(spec: &CommandSpec) -> Result<Secret, CommandFailure> {
     let text = std::str::from_utf8(&output).ok().map(str::trim);
     let line = || stderr_line(&window, cut, spec, text);
     if !status.success() {
-        if running(|running| running.stopped) {
-            return Err(stopped());
-        }
         let kind = status.code().map_or(FailureKind::Signal, FailureKind::Exit);
         return Err(CommandFailure::new(kind, line()));
     }
