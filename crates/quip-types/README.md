@@ -13,8 +13,9 @@ assistant text separate from reasoning when clients retrieve saved output.
 A thinking block, or a reasoning blob, may carry a `ReasoningSeal`: the opaque
 signature or encrypted reasoning a hosted provider returned with it, with the
 provider family, endpoint key and model that produced it. Seals are never
-shown, are left out of HTML exports, and are omitted from stored JSON when
-absent, so older records and their digests are unchanged. An older Quip ignores
+shown and are left out of HTML exports; Quip's own JSONL export copies them
+with the rest of the journal. They are omitted from stored JSON when absent,
+so older records and their digests are unchanged. An older Quip ignores
 the field. A seal this build cannot decode loads as `ReasoningSeal::unreadable`
 instead of failing its message; its block stays sealed, so no model receives
 it, and its text is still shown.

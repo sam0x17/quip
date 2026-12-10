@@ -1535,7 +1535,7 @@ fn sentinel_seal(kind: SealKind) -> Option<Box<ReasoningSeal>> {
 }
 
 #[test]
-fn sealed_reasoning_round_trips_through_the_journal_and_stays_out_of_html() {
+fn sealed_reasoning_round_trips_through_jsonl_and_stays_out_of_html() {
     let mut source = journal();
     let chat = create(&mut source.store, "Sealed", EnvironmentId::new());
     append(
@@ -1580,20 +1580,39 @@ fn sealed_reasoning_round_trips_through_the_journal_and_stays_out_of_html() {
     };
     assert_eq!(message.content, content);
 
-    let page = html(&source, chat.id);
-    assert!(page.contains("visible reasoning"));
-    assert!(page.contains("saved reasoning"));
-    assert!(page.contains("the answer"));
-    for sentinel in [
+    let sentinels = [
         "SEAL-PAYLOAD-SENTINEL",
         "SEAL-SUMMARY-SENTINEL",
         "rs_seal_item_sentinel",
         "5ea15ea15ea15ea1",
         "seal-model-sentinel",
         "\"seal\"",
-    ] {
+    ];
+    let page = html(&source, chat.id);
+    assert!(page.contains("visible reasoning"));
+    assert!(page.contains("saved reasoning"));
+    assert!(page.contains("the answer"));
+    for sentinel in sentinels {
         assert!(!page.contains(sentinel), "{sentinel} in the HTML export");
     }
+
+    // Quip's own JSONL export copies the journal, seals included, and an
+    // import keeps them byte for byte.
+    let bytes = export(&source, chat.id);
+    let file = std::str::from_utf8(&bytes).unwrap();
+    for sentinel in sentinels {
+        assert!(file.contains(sentinel), "{sentinel} missing from JSONL");
+    }
+    let mut target = journal();
+    let (imported, _) = import(&mut target, &bytes, EnvironmentId::new()).unwrap();
+    let nodes = target
+        .store
+        .read_branch(imported.active_branch, None, 10)
+        .unwrap();
+    assert!(nodes.iter().any(|node| matches!(
+        &node.payload,
+        NodePayload::Message(imported) if imported.content == content
+    )));
 }
 
 /// Each way a seal can break the journal's rules, with the error it gives.

@@ -120,6 +120,10 @@ pub const MAX_SEAL_PAYLOAD_BYTES: usize = 512 * 1024;
 /// target leaves it out, and a local model receives no sealed block at all.
 /// Local models never produce one.
 ///
+/// HTML exports leave seals out. Quip's own JSONL export copies the journal,
+/// seals included, so a chat imported for the same account and endpoint can
+/// still replay them.
+///
 /// A seal is optional history. An older Quip ignores the field. A seal this
 /// build cannot read, such as one of a newer family, loads as
 /// [`ReasoningSeal::unreadable`] instead of making its message unreadable;
