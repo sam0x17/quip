@@ -729,6 +729,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                                 patch: text.patch,
                                 truncated: text.truncated,
                                 blob: text.blob,
+                                display: text.display,
                             })
                         })
                         .await

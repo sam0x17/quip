@@ -117,7 +117,12 @@ fn an_inline_patch_is_returned_without_the_calls_arguments() {
         "edit",
         false,
         vec![ContentBlock::text("Replaced 1 block(s) in src/lib.rs.")],
-        json!({"patch": PATCH, "display_truncated": false, "changes": [{"line": 1}]}),
+        json!({
+            "patch": PATCH,
+            "display_truncated": false,
+            "changes": [{"line": 1}],
+            "display": {"added": 1, "removed": 1, "hunks": 1, "file_lines": 1, "final_newline": true},
+        }),
     );
     assert_eq!(
         read(&store, &blobs, &edit, 1024),
@@ -125,6 +130,14 @@ fn an_inline_patch_is_returned_without_the_calls_arguments() {
             patch: Some(PATCH.into()),
             truncated: false,
             blob: None,
+            display: Some(ToolDisplay {
+                added: Some(1),
+                removed: Some(1),
+                hunks: Some(1),
+                file_lines: Some(1),
+                final_newline: Some(true),
+                ..ToolDisplay::default()
+            }),
         }
     );
 }
@@ -177,6 +190,12 @@ fn a_moved_patch_is_read_from_the_blob_of_its_structured_content() {
             patch: Some(PATCH.into()),
             truncated: true,
             blob: Some(full),
+            display: Some(ToolDisplay {
+                added: Some(1),
+                removed: Some(1),
+                hunks: Some(1),
+                ..ToolDisplay::default()
+            }),
         }
     );
 }
@@ -201,6 +220,8 @@ fn a_patch_over_max_bytes_ends_at_its_last_whole_line() {
             patch: Some(PATCH[..PATCH.len() - "+new\n".len()].into()),
             truncated: true,
             blob: None,
+            // An edit recorded before display facts.
+            display: None,
         }
     );
 }
@@ -214,6 +235,7 @@ fn other_tools_failed_edits_and_unsettled_edits_have_no_patch() {
         patch: None,
         truncated: false,
         blob: None,
+        display: None,
     };
     let write = settled(
         &mut store,
@@ -229,7 +251,7 @@ fn other_tools_failed_edits_and_unsettled_edits_have_no_patch() {
         "edit",
         true,
         vec![ContentBlock::text("No match.")],
-        json!({"patch": PATCH}),
+        json!({"patch": PATCH, "display": {"file_lines": 1}}),
     );
     let pending = prepare(&mut store, &run, "call-pending", "edit");
     for tool in [&write, &failed, &pending] {

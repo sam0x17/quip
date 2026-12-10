@@ -98,7 +98,7 @@ fn an_edit_shows_that_its_diff_is_loading_until_the_patch_arrives() {
 
     app.update(Update::ToolPatch {
         tool_id,
-        view: Some(Arc::new(DiffView::new(PATCH, false, None))),
+        view: Some(Arc::new(DiffView::new(PATCH, false, None, None))),
         serial: 1,
     });
     app.sync_patches(&actions);
@@ -164,8 +164,9 @@ fn a_window_of_large_diffs_is_fetched_once_and_keeps_the_edits_on_screen() {
         &format!("@@ -1,1000 +1,0 @@\n{}", line.repeat(1000)),
         false,
         None,
+        None,
     ));
-    let small = Arc::new(DiffView::new(PATCH, false, None));
+    let small = Arc::new(DiffView::new(PATCH, false, None, None));
     let newest = [summaries[28].tool_id, summaries[29].tool_id];
     draw(&mut app, 80, 24);
     app.sync_patches(&actions);
@@ -218,7 +219,7 @@ fn a_list_carries_the_serial_of_the_last_patch_taken_in() {
     assert_eq!(seen(&mut received), [(vec![tool_id], 0)]);
     app.update(Update::ToolPatch {
         tool_id,
-        view: Some(Arc::new(DiffView::new(PATCH, false, None))),
+        view: Some(Arc::new(DiffView::new(PATCH, false, None, None))),
         serial: 7,
     });
     app.sync_patches(&actions);
@@ -278,7 +279,7 @@ fn the_cache_stays_under_its_bound_and_asks_again_only_for_evicted_edits_on_scre
     // Each patch is about 600 KiB once converted.
     let line = format!("-{}\n", "x".repeat(600));
     let patch = format!("@@ -1,1000 +1,0 @@\n{}", line.repeat(1000));
-    let large = DiffView::new(&patch, false, None);
+    let large = DiffView::new(&patch, false, None, None);
     assert!(large.bytes() > 512 * 1024, "{}", large.bytes());
     let large = Arc::new(large);
     for summary in &summaries {
@@ -299,7 +300,7 @@ fn the_cache_stays_under_its_bound_and_asks_again_only_for_evicted_edits_on_scre
         .collect::<Vec<_>>();
     assert_eq!(evicted.len(), 30 - MAX_PATCH_CACHE_BYTES / large.bytes());
     assert!(evicted.contains(&summaries[0].tool_id));
-    let small = Arc::new(DiffView::new(PATCH, false, None));
+    let small = Arc::new(DiffView::new(PATCH, false, None, None));
     for summary in &summaries[evicted.len()..] {
         app.update(Update::ToolPatch {
             tool_id: summary.tool_id,

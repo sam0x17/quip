@@ -98,6 +98,7 @@ fn patch(_: ToolInvocationId) -> Result<ServerResult, ProtocolError> {
         patch: Some(PATCH.into()),
         truncated: false,
         blob: None,
+        display: None,
     })
 }
 

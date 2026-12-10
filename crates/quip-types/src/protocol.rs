@@ -661,10 +661,15 @@ pub enum ServerResult {
     /// edit, or one still running. `truncated` is set when the edit displayed
     /// only the head of its patch or the reply was cut at `max_bytes`; `blob`
     /// is the artifact holding the edit's whole patch, when it saved one.
+    /// `display` holds the edit's display facts, sent with a patch so a
+    /// client can number its lines as Pi numbers an edit's diff; an older
+    /// daemon or edit has none.
     ToolPatch {
         patch: Option<String>,
         truncated: bool,
         blob: Option<BlobRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display: Option<ToolDisplay>,
     },
     Nodes(Vec<ConversationNode>),
     Events(Vec<JournalEvent>),

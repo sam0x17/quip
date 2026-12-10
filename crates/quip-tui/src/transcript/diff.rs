@@ -2,9 +2,12 @@
 //! `generateDiffString` lines (`-12 old`, `+12 new`, ` 13 same`, and `...`
 //! where lines are skipped) with `renderDiff`'s colors and word highlights.
 //! The daemon's patch is a unified diff with Pi's four lines of context, so
-//! its hunks become Pi's lines one for one.
+//! its hunks become Pi's lines one for one. The edit's display facts say
+//! what the patch does not: how many lines the file has, which sets the
+//! width of the line numbers and whether lines follow the last hunk.
 
 use super::word_diff::{self, is_space};
+use quip_types::ToolDisplay;
 use std::ops::Range;
 
 /// Lines of context around each change, in Quip's patch and Pi's diff.
@@ -25,6 +28,30 @@ pub(crate) struct DiffLine {
     pub(crate) inverse: Vec<Range<usize>>,
 }
 
+/// What an edit recorded about its file, which its patch does not carry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EditFile {
+    /// Lines in the file after the edit, as `str::lines` counts them.
+    pub(crate) lines: u64,
+    /// Whether the file ends with a line break after the edit.
+    pub(crate) final_newline: bool,
+    /// Lines the whole patch added and removed.
+    pub(crate) added: u64,
+    pub(crate) removed: u64,
+}
+
+impl EditFile {
+    /// The facts, when the edit recorded all of them. Older edits did not.
+    pub(crate) fn from_display(display: &ToolDisplay) -> Option<Self> {
+        Some(Self {
+            lines: display.file_lines?,
+            final_newline: display.final_newline?,
+            added: display.added?.into(),
+            removed: display.removed?.into(),
+        })
+    }
+}
+
 /// A patch converted for display once, when it arrives.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct DiffView {
@@ -36,10 +63,16 @@ pub(crate) struct DiffView {
 
 impl DiffView {
     /// `patch` is the head of the whole patch when `truncated`; `blob` names
-    /// the artifact that holds all of it.
-    pub(crate) fn new(patch: &str, truncated: bool, blob: Option<&str>) -> Self {
+    /// the artifact that holds all of it. `file` is what the edit recorded
+    /// about its file, if it did.
+    pub(crate) fn new(
+        patch: &str,
+        truncated: bool,
+        blob: Option<&str>,
+        file: Option<EditFile>,
+    ) -> Self {
         Self {
-            lines: display_lines(patch),
+            lines: display_lines(patch, file),
             truncated: truncated.then(|| match blob {
                 Some(sha) => format!(
                     "... (diff truncated; the full patch is saved as blob {})",
@@ -74,15 +107,21 @@ enum Mark {
 
 /// A unified diff as Pi's display lines. Lines Pi has no form for (file
 /// headers, `\ No newline at end of file`) are dropped, and a hunk header
-/// that cannot be read ends the diff.
-pub(crate) fn display_lines(patch: &str) -> Vec<DiffLine> {
+/// that cannot be read ends the diff. With `file`, line numbers and the
+/// final `...` are Pi's; without it, as for an edit recorded before the
+/// file facts, they are inferred from the patch.
+pub(crate) fn display_lines(patch: &str, file: Option<EditFile>) -> Vec<DiffLine> {
     let mut numbered: Vec<(Mark, usize, String)> = Vec::new();
     let (mut old, mut new) = (0, 0);
     let mut in_hunk = false;
     let mut trailing_context = 0;
-    let mut ends_at_file_end = false;
-    // Pi pads numbers to the longer file's line count, which the patch does
-    // not carry. The last line a hunk covers is the nearest known bound.
+    // The last line the last hunk covers in the new file.
+    let mut new_end = 0;
+    // `\ No newline at end of file` after a line of the old or new file.
+    let mut previous = Mark::Skip;
+    let (mut old_unterminated, mut new_unterminated) = (false, false);
+    // Without the file facts, the last line a hunk covers is the nearest
+    // known bound on the file's length.
     let mut largest = 0;
     for line in patch.split('\n') {
         if let Some(header) = line.strip_prefix("@@ ") {
@@ -90,13 +129,14 @@ pub(crate) fn display_lines(patch: &str) -> Vec<DiffLine> {
                 break;
             };
             largest = largest.max(old_last).max(new_last);
+            new_end = new_last;
             if in_hunk || old_start > 1 {
                 numbered.push((Mark::Skip, 0, String::new()));
             }
             (old, new) = (old_start, new_start);
             in_hunk = true;
             trailing_context = 0;
-            ends_at_file_end = false;
+            previous = Mark::Skip;
             continue;
         }
         if !in_hunk {
@@ -108,11 +148,13 @@ pub(crate) fn display_lines(patch: &str) -> Vec<DiffLine> {
             Some('-') => Mark::Removed,
             Some('+') => Mark::Added,
             Some('\\') => {
-                ends_at_file_end = true;
+                old_unterminated |= matches!(previous, Mark::Removed | Mark::Context);
+                new_unterminated |= matches!(previous, Mark::Added | Mark::Context);
                 continue;
             }
             _ => continue,
         };
+        previous = mark;
         let text = clean(characters.as_str());
         match mark {
             Mark::Context => {
@@ -133,18 +175,48 @@ pub(crate) fn display_lines(patch: &str) -> Vec<DiffLine> {
             }
         }
     }
-    // A hunk ends with fewer than four lines of context only at the end of
-    // the file. With all four, Pi shows `...` unless the file ends there,
-    // which the patch does not say.
-    if in_hunk && trailing_context >= CONTEXT && !ends_at_file_end {
+    // Pi shows a final `...` when lines follow the last change's context.
+    let follows = match file {
+        Some(file) => (new_end as u64) < file.lines,
+        // A hunk ends with fewer than four lines of context, or before a
+        // missing final line break, only at the end of the file. With all
+        // four, the file may end there or go on.
+        None => trailing_context >= CONTEXT && !old_unterminated && !new_unterminated,
+    };
+    if in_hunk && follows {
         numbered.push((Mark::Skip, 0, String::new()));
     }
-    let width = numbered
-        .iter()
-        .map(|(_, number, _)| *number)
-        .fold(largest, usize::max)
-        .to_string()
-        .len();
+    let width = match file {
+        Some(file) => {
+            // The old file ends without a break only where the patch says so;
+            // a patch that does not reach the end left it as it was.
+            let old_final = if old_unterminated {
+                false
+            } else {
+                new_unterminated || file.final_newline
+            };
+            let old_lines = (file.lines + file.removed).saturating_sub(file.added);
+            // Pi counts a file's lines as its line breaks plus one, and pads
+            // numbers to the longer file's count.
+            let count = |lines: u64, final_newline: bool| {
+                if lines == 0 {
+                    1
+                } else {
+                    lines + u64::from(final_newline)
+                }
+            };
+            count(old_lines, old_final)
+                .max(count(file.lines, file.final_newline))
+                .to_string()
+                .len()
+        }
+        None => numbered
+            .iter()
+            .map(|(_, number, _)| *number)
+            .fold(largest, usize::max)
+            .to_string()
+            .len(),
+    };
     let mut lines = Vec::with_capacity(numbered.len());
     let mut index = 0;
     while index < numbered.len() {

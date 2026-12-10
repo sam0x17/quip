@@ -34,6 +34,15 @@ pub struct ToolDisplay {
     /// Whether a `write` created its file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created: Option<bool>,
+    /// Lines in an `edit`'s file after the edit, counted as [`str::lines`]
+    /// counts them. With [`ToolDisplay::final_newline`] and the added and
+    /// removed lines, a client numbers the patch as Pi numbers its diff and
+    /// knows whether lines follow the last hunk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_lines: Option<u64>,
+    /// Whether an `edit`'s file ends with a line break after the edit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_newline: Option<bool>,
 }
 
 impl ToolDisplay {
@@ -47,6 +56,8 @@ impl ToolDisplay {
             removed: small("removed"),
             hunks: small("hunks"),
             created: value.get("created").and_then(Value::as_bool),
+            file_lines: count("file_lines"),
+            final_newline: value.get("final_newline").and_then(Value::as_bool),
         }
     }
 
@@ -185,7 +196,11 @@ mod tests {
         assert_eq!(display.removed, None);
         assert_eq!(display.diff(), None);
         assert_eq!(display.created, Some(true));
-        let edit = ToolDisplay::from_value(&json!({"added": 6, "removed": 4, "hunks": 2}));
+        let edit = ToolDisplay::from_value(
+            &json!({"added": 6, "removed": 4, "hunks": 2, "file_lines": 61, "final_newline": false}),
+        );
+        assert_eq!(edit.file_lines, Some(61));
+        assert_eq!(edit.final_newline, Some(false));
         assert_eq!(
             edit.diff(),
             Some(DiffStat {

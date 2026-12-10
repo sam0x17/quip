@@ -5,7 +5,9 @@
 // PI_PACKAGE_DIR is an installed @earendil-works/pi-coding-agent 1.8, which
 // bundles jsdiff 8.0.4. It writes word_diff.json (jsdiff's diffWords) and
 // render.json (Pi's edit diff lines with their roles and inverse ranges,
-// beside the unified patch Quip's edit tool would record for the same edit).
+// beside the unified patch Quip's edit tool would record for the same edit
+// and the file facts it would record in its display). Every generated case
+// is kept: there is no case Quip is excused from.
 import { writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -135,8 +137,22 @@ const unified = (old, now) => {
   }
   return { text, hunks: patch.hunks };
 };
-const countLines = (text) => text.split("\n").length;
+// The edit's display facts: the file's lines after the edit as Rust's
+// `str::lines` counts them, whether it ends with a line break, and the lines
+// the patch added and removed.
+const facts = (text, hunks) => {
+  const changed = (sign) => hunks.flatMap((h) => h.lines).filter((line) => line.startsWith(sign)).length;
+  return {
+    lines: text === "" ? 0 : text.split("\n").length - (text.endsWith("\n") ? 1 : 0),
+    final_newline: text.endsWith("\n"),
+    added: changed("+"),
+    removed: changed("-"),
+  };
+};
 
+// The generator's low bits repeat with a short period; the choices below
+// use its high bits.
+const draw = (n) => Math.floor(random(2147483648) / 65536) % n;
 const files = [];
 const file = (lines) => Array.from({ length: lines }, (_, i) => `line ${i + 1} ${phrase(1 + random(6))}`);
 const edits = [
@@ -145,29 +161,27 @@ const edits = [
   (lines) => { lines.splice(random(lines.length), 1 + random(3)); },
   (lines) => { lines.splice(random(lines.length), 0, ...file(1 + random(3))); },
   (lines) => { const at = random(lines.length); lines.splice(at, 2, mutate(lines[at] ?? ""), "inserted"); },
+  // Near the end, so the last hunk ends with fewer, exactly or more than
+  // four lines of context before the end of the file.
+  (lines) => { const at = Math.max(0, lines.length - 1 - draw(8)); lines[at] = mutate(lines[at]); },
 ];
-for (let i = 0; i < 300 && files.length < 60; i++) {
-  const old = file(10 + random(40));
+// Lengths on both sides of 9, 99 and 999 lines, where Pi's line numbers,
+// padded to the longer file's line breaks plus one, grow a digit.
+const sizes = [8, 9, 10, 98, 99, 100, 998, 999];
+while (files.length < 160) {
+  const old = file(draw(3) === 0 ? sizes[draw(sizes.length)] : 10 + draw(40));
   const now = old.slice();
-  for (let n = 0, count = 1 + random(3); n < count; n++) pick(edits)(now);
-  const oldText = `${old.join("\n")}\n`;
-  const newText = `${now.join("\n")}\n`;
+  for (let n = 0, count = 1 + draw(3); n < count; n++) edits[draw(edits.length)](now);
+  if (now.length === 0) continue;
+  // Most files end with a line break; some lose or gain one in the edit.
+  const oldBreak = draw(5) !== 0;
+  const newBreak = draw(8) === 0 ? !oldBreak : oldBreak;
+  const oldText = `${old.join("\n")}${oldBreak ? "\n" : ""}`;
+  const newText = `${now.join("\n")}${newBreak ? "\n" : ""}`;
   if (oldText === newText) continue;
   const { text, hunks } = unified(oldText, newText);
   const pi = renderDiff(generateDiffString(oldText, newText).diff).split("\n").map(parse);
-  // Leave out the edits that meet the two recorded exceptions: Pi pads line
-  // numbers to the longer file's line count, where Quip pads them to the last
-  // line a hunk covers, and shows a final `...` only when more than four
-  // lines follow the last change.
-  const shown = hunks.flatMap((h) => [h.oldStart + h.oldLines - 1, h.newStart + h.newLines - 1]);
-  const width = String(Math.max(countLines(oldText), countLines(newText))).length;
-  if (String(Math.max(...shown)).length !== width) continue;
-  const last = hunks[hunks.length - 1].lines;
-  let trailing = 0;
-  while (trailing < last.length && last[last.length - 1 - trailing].startsWith(" ")) trailing++;
-  if ((trailing >= 4) !== (pi[pi.length - 1].text.trim() === "...")) continue;
-  files.push({ patch: text, pi });
+  files.push({ patch: text, file: facts(newText, hunks), pi });
 }
-if (files.length < 40) throw new Error(`only ${files.length} render cases`);
 writeFileSync(join(here, "render.json"), JSON.stringify(files, null, 1) + "\n");
 console.log(`${words.length} word cases, ${files.length} render cases`);

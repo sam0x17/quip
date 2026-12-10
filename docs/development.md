@@ -792,12 +792,16 @@ recorded, which the terminal fetches with `GetToolPatch` once the call's
 display facts say it has one. Until it arrives, the box shows `Loading diff…`.
 A daemon too old to send patches shows `Diff unavailable from this daemon; quip
 restart to update`. A patch the edit displayed only in part ends with `...
-(diff truncated; the full patch is saved as blob <sha12>)`. Line numbers are
-padded to the last line a hunk covers, where Pi pads them to the file's line
-count, and a final `...` is shown when the last hunk ends with four lines of
-context, which Pi shows only when more lines follow. Pi also draws the pending
-edit's diff from the file before the tool runs; Quip's terminal does not read
-your files, so a pending edit shows only its title.
+(diff truncated; the full patch is saved as blob <sha12>)`. The patch arrives
+with the edit's display facts, which give the file's length after the edit, so
+line numbers are padded to the longer file's line breaks plus one and a final
+`...` is shown only when lines follow the last change, as in Pi. An edit
+recorded before those facts, or one sent by an older daemon, pads to the last
+line a hunk covers and shows a final `...` after four lines of context. Two
+differences from Pi remain open. `similar`, which produces Quip's patch, and
+jsdiff, which produces Pi's, can choose different hunks around repeated lines.
+Pi also draws a pending edit's diff before the tool runs; Quip shows only the
+pending edit's title until the pending tool previews are built (batch T3b).
 
 Patches are fetched by a task of their own, on separate connections, so the
 250 ms refresh never waits for them. At most two are fetched at a time: edits
@@ -1003,7 +1007,9 @@ line, including lines cut from what the model sees. `read` counts the lines the
 model received, `grep` and `find` their matches, `ls` its entries, and `write`
 the lines written, with `created` when the file did not exist. `edit` counts
 the added and removed lines and the hunks of its whole diff, even when the
-diff's text is cut. When a result's structured content moves to a blob, the
+diff's text is cut, and the edited file's lines afterwards (`file_lines`, as
+`str::lines` counts them) and whether it ends with a line break
+(`final_newline`). When a result's structured content moves to a blob, the
 journal keeps `display` (at most 512 bytes), `exit_code`, `wall_time_seconds`
 and `outcome_unknown` beside the blob reference. `quip_types::tool_target`
 names what a call works on, such as a path or a command, in at most 120
@@ -1045,12 +1051,16 @@ as an artifact; the reply sets `truncated` and names that artifact in `blob`.
 When the call's structured content was moved to a blob, the daemon reads the
 patch from it, off the connection task, and holds only the patch while it
 parses. `max_bytes` is 1 to 1 MiB; a longer patch is cut after its last whole
-line, and `truncated` is set. The scope is that of `GetTool`: an ephemeral
+line, and `truncated` is set. With a patch, `display` carries the edit's
+display facts, so the terminal can number the patch's lines as Pi numbers an
+edit's diff; it is absent for an edit recorded before them and from an older
+daemon. The scope is that of `GetTool`: an ephemeral
 chat's patches are read only on its bound connection. The tests are in
 `crates/quip-store/tests/tool_patch.rs` and
 `crates/quip-runtime/tests/turn_execution/tool_patch.rs`. The terminal's side
-is tested in `crates/quip-tui/src/transcript/diff_tests.rs` (against fixtures
-generated from Pi's own modules by `diff_fixtures/generate.mjs`),
+is tested in `crates/quip-tui/src/transcript/diff_tests.rs` (against 160
+fixtures generated from Pi's own modules by `diff_fixtures/generate.mjs`, none
+left out, with jsdiff's patch standing in for `similar`'s),
 `crates/quip-tui/src/app/patches_tests.rs` and
 `crates/quip-tui/src/network/patches_tests.rs`.
 

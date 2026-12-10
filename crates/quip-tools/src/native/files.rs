@@ -401,6 +401,8 @@ pub(crate) fn edit(
         added: Some(stat.added),
         removed: Some(stat.removed),
         hunks: Some(stat.hunks),
+        file_lines: Some(new_normalized.lines().count() as u64),
+        final_newline: Some(new_normalized.ends_with('\n')),
         ..ToolDisplay::default()
     });
     let mut result = capture.finish(json!({"changes":changes,"bytes_written":revised.len(),"first_changed_line":first_changed_line,"display":facts}), false)?;

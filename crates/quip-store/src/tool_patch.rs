@@ -17,7 +17,8 @@ const PATCH: &str = "SELECT record ->> '$.name',
         (SELECT value -> '$.source'
            FROM json_each(record, '$.outcome.content')
           WHERE value ->> '$.type' = 'resource'
-          LIMIT 1)
+          LIMIT 1),
+        record -> '$.outcome.structured_content.display'
    FROM tools WHERE id = ?1";
 
 /// Structured content moved to a blob larger than this is not read for its
@@ -45,6 +46,9 @@ pub struct ToolPatchRecord {
     pub truncated: bool,
     /// The artifact with the whole patch, saved when its display was cut.
     pub full: Option<BlobRef>,
+    /// The edit's display facts, kept in the record even when its
+    /// structured content moved.
+    pub display: Option<ToolDisplay>,
 }
 
 /// A patch as sent to a client.
@@ -53,6 +57,8 @@ pub struct ToolPatchText {
     pub patch: Option<String>,
     pub truncated: bool,
     pub blob: Option<BlobRef>,
+    /// The edit's display facts, sent with its patch.
+    pub display: Option<ToolDisplay>,
 }
 
 impl Store {
@@ -69,10 +75,11 @@ impl Store {
                 let moved: Option<String> = row.get(4)?;
                 let truncated = matches!(row.get_ref(5)?, ValueRef::Integer(1));
                 let full: Option<String> = row.get(6)?;
-                Ok((name, failed, kind, inline, moved, truncated, full))
+                let display: Option<String> = row.get(7)?;
+                Ok((name, failed, kind, inline, moved, truncated, full, display))
             })
             .optional()?;
-        let Some((name, failed, kind, inline, moved, truncated, full)) = found else {
+        let Some((name, failed, kind, inline, moved, truncated, full, display)) = found else {
             return Err(StoreError::NotFound {
                 kind: "tool invocation",
                 id: id.to_string(),
@@ -82,6 +89,7 @@ impl Store {
             source: PatchSource::None,
             truncated: false,
             full: None,
+            display: None,
         };
         if name.as_deref() != Some("edit") || failed {
             return Ok(none);
@@ -94,10 +102,15 @@ impl Store {
             (_, _, Some(blob)) => PatchSource::Moved(blob),
             _ => return Ok(none),
         };
+        let display = display
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .filter(Value::is_object)
+            .map(|value| ToolDisplay::from_value(&value));
         Ok(ToolPatchRecord {
             source,
             truncated,
             full: reference(full),
+            display,
         })
     }
 }
@@ -122,6 +135,7 @@ impl ToolPatchRecord {
         Ok(ToolPatchText {
             truncated: patch.is_some() && (truncated || cut),
             blob: patch.as_ref().and(self.full),
+            display: patch.as_ref().and(self.display),
             patch,
         })
     }

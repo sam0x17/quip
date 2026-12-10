@@ -24,7 +24,7 @@ use std::{
 };
 use tool::{call_details, render_tool, tool_argument_preview};
 
-pub(crate) use diff::DiffView;
+pub(crate) use diff::{DiffView, EditFile};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 

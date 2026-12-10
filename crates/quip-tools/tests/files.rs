@@ -539,9 +539,10 @@ async fn edit_display_counts_the_whole_patch_when_its_text_is_cut() {
         .unwrap();
     let details = &result.structured_content;
     assert_eq!(details["display_truncated"], true);
+    // 200 lines, one removed and three more added; still ending in a break.
     assert_eq!(
         details["display"],
-        json!({"added": 6, "removed": 4, "hunks": 3})
+        json!({"added": 6, "removed": 4, "hunks": 3, "file_lines": 202, "final_newline": true})
     );
     let full = fixture
         .artifacts
@@ -557,6 +558,31 @@ async fn edit_display_counts_the_whole_patch_when_its_text_is_cut() {
     );
     let shown = DiffStat::of_patch(details["patch"].as_str().unwrap());
     assert!(shown.added + shown.removed < 10, "{shown:?}");
+}
+
+/// The file facts count lines as `str::lines` does, after the edit and its
+/// line-ending normalization, so a client can number the patch as Pi does.
+#[tokio::test]
+async fn edit_display_records_the_files_lines_and_final_break() {
+    let fixture = Fixture::new();
+    for (original, edit, lines, final_newline) in [
+        ("a\nb\nc\n", ("b\n", "x\ny\n"), 4, true),
+        ("a\r\nb\r\nc", ("c", "d"), 3, false),
+        ("a\nb", ("b", "b\n"), 2, true),
+        ("only\n", ("only\n", ""), 0, false),
+    ] {
+        fs::write(fixture.root.path().join("facts.txt"), original).unwrap();
+        let result = fixture
+            .call(
+                "edit",
+                json!({"path":"facts.txt","edits":[{"oldText":edit.0,"newText":edit.1}]}),
+            )
+            .await
+            .unwrap();
+        let display = &result.structured_content["display"];
+        assert_eq!(display["file_lines"], lines, "{original:?}");
+        assert_eq!(display["final_newline"], final_newline, "{original:?}");
+    }
 }
 
 #[tokio::test]

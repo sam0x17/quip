@@ -6,7 +6,10 @@
 //! keeps showing that its diff is loading, and is asked for again.
 
 use super::{Update, Worker, connect, exchange};
-use crate::{TuiError, transcript::DiffView};
+use crate::{
+    TuiError,
+    transcript::{DiffView, EditFile},
+};
 use quip_runtime::{Client, RuntimeError, RuntimePaths};
 use quip_types::{ClientAction, ErrorCode, ServerResult, SessionId, ToolInvocationId};
 use std::{
@@ -191,11 +194,12 @@ async fn fetch(
                     idle.push(client);
                 }
                 let view = match result {
-                    Ok(ServerResult::ToolPatch { patch, truncated, blob }) => patch.map(|patch| {
+                    Ok(ServerResult::ToolPatch { patch, truncated, blob, display }) => patch.map(|patch| {
                         Arc::new(DiffView::new(
                             &patch,
                             truncated,
                             blob.as_ref().map(|blob| blob.sha256.as_str()),
+                            display.as_ref().and_then(EditFile::from_display),
                         ))
                     }),
                     Err(TuiError::Runtime(RuntimeError::Remote(error)))

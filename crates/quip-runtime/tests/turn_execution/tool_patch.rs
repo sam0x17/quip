@@ -14,7 +14,16 @@ fn patch(result: Result<ServerResult, RuntimeError>) -> (Option<String>, bool, O
             patch,
             truncated,
             blob,
+            ..
         }) => (patch, truncated, blob),
+        other => panic!("expected a tool patch, got {other:?}"),
+    }
+}
+
+/// The display facts sent with a patch.
+fn facts(result: Result<ServerResult, RuntimeError>) -> Option<ToolDisplay> {
+    match result {
+        Ok(ServerResult::ToolPatch { display, .. }) => display,
         other => panic!("expected a tool patch, got {other:?}"),
     }
 }
@@ -103,6 +112,20 @@ async fn edit_patches_are_read_inline_or_from_their_moved_details_without_argume
         !text.contains("oldText") && !text.contains("edits"),
         "{text}"
     );
+    // With the edit's display facts, which say how long the file is.
+    let display = facts(ask_patch(&mut client, small, MAX_TOOL_PATCH_BYTES).await).unwrap();
+    assert_eq!(
+        (display.diff(), display.file_lines, display.final_newline),
+        (
+            Some(DiffStat {
+                added: 1,
+                removed: 1,
+                hunks: 1
+            }),
+            Some(2),
+            Some(true)
+        )
+    );
 
     // A long patch is displayed only in part, and the structured content
     // holding that part is moved to a blob, which the daemon reads.
@@ -114,6 +137,12 @@ async fn edit_patches_are_read_inline_or_from_their_moved_details_without_argume
     assert!(head.starts_with(
         "--- a/large.txt\n+++ b/large.txt\n@@ -1,1500 +1,1500 @@\n-original line 0000"
     ));
+    // The record keeps the display facts beside the moved content.
+    let display = facts(ask_patch(&mut client, large, MAX_TOOL_PATCH_BYTES).await).unwrap();
+    assert_eq!(
+        (display.added, display.file_lines, display.final_newline),
+        (Some(1500), Some(1500), Some(true))
+    );
     // The edit displayed its first 50 KiB, which may end inside a line.
     assert_eq!(head.len(), 50 * 1024);
     assert!(truncated);
@@ -144,6 +173,7 @@ async fn edit_patches_are_read_inline_or_from_their_moved_details_without_argume
         patch(ask_patch(&mut client, write, 1024).await),
         (None, false, None)
     );
+    assert_eq!(facts(ask_patch(&mut client, write, 1024).await), None);
     refused(
         ask_patch(&mut client, ToolInvocationId::new(), 1024).await,
         ErrorCode::NotFound,

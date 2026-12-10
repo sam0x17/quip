@@ -1256,7 +1256,13 @@ async fn moved_edit_details_keep_their_display_facts_beside_the_blob() {
     let details = &tools[0].outcome.as_ref().unwrap().structured_content;
     assert_eq!(
         details["display"],
-        json!({"added": 1500, "removed": 1500, "hunks": 1})
+        json!({
+            "added": 1500,
+            "removed": 1500,
+            "hunks": 1,
+            "file_lines": 1500,
+            "final_newline": true
+        })
     );
     let reference: BlobRef = serde_json::from_value(details["details_blob"].clone()).unwrap();
     assert!(details.get("patch").is_none());

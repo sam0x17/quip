@@ -13,7 +13,7 @@
 //! the run loop does, and the named screens only label the draws.
 
 use super::{super::*, Goldens, apply_theme, color_name};
-use crate::transcript::DiffView;
+use crate::transcript::{DiffView, EditFile};
 use crate::{
     app::render::Clock,
     network::SummaryUpdate,
@@ -30,6 +30,13 @@ const BUILD: &str = "cat .gates/build >/dev/null; seq 1 60 | sed 's/^/build step
 const BUILD_CALL: &str = "call_01a25f00-cda3-71dc-a7a5-94098fcd2ba7";
 const EDIT_CALL: &str = "call_01a25f00-ccdf-7167-a7c3-ca38c77776a7";
 const EDIT_TOOL: &str = "01a25f00-ccdf-7167-a7c3-ca38c77776a8";
+/// `src/app.py` after the edit: ten handlers of three lines, plus three.
+const EDIT_FILE: EditFile = EditFile {
+    lines: 33,
+    final_newline: true,
+    added: 4,
+    removed: 1,
+};
 const EDIT_PATCH: &str = "--- a/src/app.py\n+++ b/src/app.py\n@@ -4,8 +4,11 @@\n def handler_2(request):\n     return \"value 2\"\n \n def handler_3(request):\n+    \"\"\"Return the third value, now validated.\"\"\"\n+    if request is None:\n+        raise ValueError(\"missing request\")\n     return \"value 3\"\n \n def handler_4(request):\n     return \"value 4\"\n@@ -19,9 +22,9 @@\n def handler_7(request):\n     return \"value 7\"\n \n def handler_8(request):\n-    return \"value 8\"\n+    return \"value eight\"\n \n def handler_9(request):\n     return \"value 9\"\n \n";
 const SIZES: [(u16, u16); 2] = [(120, 40), (80, 24)];
 /// Background roles that screens must show with the dark palette, so the
@@ -227,7 +234,12 @@ impl<F: FnMut(Visit<'_>, &mut App)> Walk<F> {
                     self.served += 1;
                     self.app.update(Update::ToolPatch {
                         tool_id,
-                        view: Some(Arc::new(DiffView::new(EDIT_PATCH, false, None))),
+                        view: Some(Arc::new(DiffView::new(
+                            EDIT_PATCH,
+                            false,
+                            None,
+                            Some(EDIT_FILE),
+                        ))),
                         serial: self.served,
                     });
                     answered = true;

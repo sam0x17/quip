@@ -38,15 +38,25 @@ fn word_diffs_match_jsdiff() {
 }
 
 /// Pi's `renderDiff` of its own diff of two files, against the lines drawn
-/// from the unified patch of the same edit.
+/// from the unified patch of the same edit and the file facts the edit
+/// records. Every generated case is checked, including files of 9, 99 and
+/// 999 lines, files without a final line break, and changes four lines or
+/// fewer before the end.
 #[test]
 fn patches_draw_as_pi_draws_the_same_edit() {
     let cases: Vec<Value> =
         serde_json::from_str(include_str!("diff_fixtures/render.json")).unwrap();
-    assert!(cases.len() >= 40);
+    assert!(cases.len() >= 160);
     let mut highlighted = 0;
     for case in cases {
         let patch = case["patch"].as_str().unwrap();
+        let facts = &case["file"];
+        let file = EditFile {
+            lines: facts["lines"].as_u64().unwrap(),
+            final_newline: facts["final_newline"].as_bool().unwrap(),
+            added: facts["added"].as_u64().unwrap(),
+            removed: facts["removed"].as_u64().unwrap(),
+        };
         let expected = case["pi"]
             .as_array()
             .unwrap()
@@ -66,7 +76,7 @@ fn patches_draw_as_pi_draws_the_same_edit() {
                 )
             })
             .collect::<Vec<_>>();
-        let lines = display_lines(patch)
+        let lines = display_lines(patch, Some(file))
             .into_iter()
             .map(|line| (role_name(line.role).to_owned(), line.text, line.inverse))
             .collect::<Vec<_>>();
@@ -77,16 +87,41 @@ fn patches_draw_as_pi_draws_the_same_edit() {
 }
 
 fn texts(patch: &str) -> Vec<String> {
-    display_lines(patch)
+    texts_of(patch, None)
+}
+
+fn texts_of(patch: &str, file: Option<EditFile>) -> Vec<String> {
+    display_lines(patch, file)
         .into_iter()
         .map(|line| line.text)
         .collect()
 }
 
+/// The file facts of an edit that replaced one line with one line.
+fn file(lines: u64, final_newline: bool) -> Option<EditFile> {
+    Some(EditFile {
+        lines,
+        final_newline,
+        added: 1,
+        removed: 1,
+    })
+}
+
 #[test]
-fn line_numbers_are_padded_to_the_last_line_a_hunk_covers() {
-    // Pi pads to the longer file's line count, which the patch does not
-    // carry: a recorded exception.
+fn line_numbers_are_padded_to_the_longer_files_line_breaks_plus_one() {
+    let patch = "--- a/f\n+++ b/f\n@@ -1,5 +1,5 @@\n l1\n l2\n-l3\n+L3\n l4\n l5\n";
+    // Nine lines and a final break count as ten for Pi.
+    assert_eq!(
+        texts_of(patch, file(9, true))[..3],
+        ["  1 l1", "  2 l2", "- 3 l3"]
+    );
+    assert_eq!(texts_of(patch, file(9, false))[2], "-3 l3");
+    // A removed final break counts for the old file.
+    let broken = "@@ -8,2 +8,2 @@\n l8\n-l9\n+l9\n\\ No newline at end of file\n";
+    assert_eq!(texts_of(broken, file(9, false))[0], "    ...");
+    assert_eq!(texts_of(broken, file(9, false))[1], "  8 l8");
+    // Without the facts, as from an older daemon, numbers are padded to the
+    // last line a hunk covers.
     let patch = "--- a/f\n+++ b/f\n@@ -6,7 +6,7 @@\n l6\n l7\n l8\n l9\n-l10\n+L10\n l11\n l12\n";
     assert_eq!(
         texts(patch),
@@ -98,9 +133,24 @@ fn line_numbers_are_padded_to_the_last_line_a_hunk_covers() {
 }
 
 #[test]
-fn the_end_of_a_file_is_known_only_from_short_context_or_a_missing_newline() {
-    // Four lines of context may or may not end the file; Quip shows `...`,
-    // as Pi does when more lines follow.
+fn a_final_skip_row_follows_the_last_hunk_only_when_lines_follow() {
+    // Line 6 of l1..l10 changed: four lines of context end the file.
+    let patch = "@@ -2,9 +2,9 @@\n l2\n l3\n l4\n l5\n-l6\n+L6\n l7\n l8\n l9\n l10\n";
+    assert_eq!(texts_of(patch, file(10, true)).last().unwrap(), " 10 l10");
+    assert_eq!(texts_of(patch, file(11, true)).last().unwrap(), "    ...");
+    // One more line without a final break follows.
+    assert_eq!(texts_of(patch, file(11, false)).last().unwrap(), "    ...");
+    let unterminated = "@@ -1,5 +1,5 @@\n-a\n+b\n c\n d\n e\n f\n\\ No newline at end of file\n";
+    assert_eq!(
+        texts_of(unterminated, file(5, false)).last().unwrap(),
+        " 5 f"
+    );
+}
+
+#[test]
+fn without_file_facts_the_end_of_a_file_is_inferred_from_the_patch() {
+    // Four lines of context may or may not end the file; `...` is shown, as
+    // Pi does when more lines follow.
     let full = "@@ -1,5 +1,5 @@\n-a\n+b\n c\n d\n e\n f\n";
     assert_eq!(texts(full).last().unwrap(), "   ...");
     let short = "@@ -1,4 +1,4 @@\n-a\n+b\n c\n d\n e\n";
@@ -132,8 +182,10 @@ fn file_text_cannot_reach_the_terminal_as_controls() {
 
 #[test]
 fn only_one_removed_line_beside_one_added_line_is_highlighted() {
-    let lines =
-        display_lines("@@ -1,3 +1,2 @@\n-    let x = 1;\n+    let y = 1;\n ctx\n-a\n-b\n+c\n");
+    let lines = display_lines(
+        "@@ -1,3 +1,2 @@\n-    let x = 1;\n+    let y = 1;\n ctx\n-a\n-b\n+c\n",
+        None,
+    );
     assert_eq!(lines[0].text, "-1     let x = 1;");
     assert_eq!(&lines[0].text[lines[0].inverse[0].clone()], "x");
     assert_eq!(&lines[1].text[lines[1].inverse[0].clone()], "y");
@@ -145,18 +197,18 @@ fn lines_with_too_many_tokens_are_shown_without_highlights() {
     let long = "w ".repeat(MAX_TOKENS + 1);
     assert!(diff_words(&long, "w").is_none());
     let patch = format!("@@ -1 +1 @@\n-{long}\n+w\n");
-    let lines = display_lines(&patch);
+    let lines = display_lines(&patch, None);
     assert_eq!(lines.len(), 2);
     assert!(lines.iter().all(|line| line.inverse.is_empty()));
 }
 
 #[test]
 fn a_truncated_view_names_the_saved_patch() {
-    let view = DiffView::new("@@ -1 +1 @@\n-a\n+b\n", true, Some(&"ab".repeat(32)));
+    let view = DiffView::new("@@ -1 +1 @@\n-a\n+b\n", true, Some(&"ab".repeat(32)), None);
     assert_eq!(
         view.truncated.as_deref(),
         Some("... (diff truncated; the full patch is saved as blob abababababab)")
     );
     assert!(view.bytes() > 0);
-    assert_eq!(DiffView::new("", false, None).truncated, None);
+    assert_eq!(DiffView::new("", false, None, None).truncated, None);
 }
