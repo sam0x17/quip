@@ -1100,27 +1100,40 @@ impl Builder {
     }
 
     fn content(&mut self, blocks: &[ContentBlock], markdown: bool, tone: Tone, interrupted: bool) {
+        let text_kind = || {
+            if markdown {
+                Kind::Markdown
+            } else {
+                Kind::Plain
+            }
+        };
         let mut pending_calls = blocks
             .iter()
             .take(MAX_BLOCKS)
             .filter(|block| matches!(block, ContentBlock::ToolCall { .. }))
             .count();
+        // Pi's getTextOutput lists a tool result's images after all of its text, so their lines go
+        // right after the last text. Lines Pi lacks, such as resource references, keep their place.
+        let images: Vec<&BlobRef> = blocks
+            .iter()
+            .take(MAX_BLOCKS)
+            .filter_map(|block| match block {
+                ContentBlock::Image { source } if self.tool_result => Some(source),
+                _ => None,
+            })
+            .collect();
+        let mut text_end = self.sections.len();
         for block in blocks.iter().take(MAX_BLOCKS) {
-            let kind = if markdown {
-                Kind::Markdown
-            } else {
-                Kind::Plain
-            };
-
+            let kind = text_kind();
             if self.remaining() < 64 || self.scan_remaining == 0 {
                 self.omitted = true;
                 break;
             }
-            // Retain request metadata even when a preceding answer is large.
-            let reserved = pending_calls.min(8) * 256;
+            // Retain request metadata and image lines even when a preceding answer is large.
+            let reserved = (pending_calls.min(8) + images.len().min(8)) * 256;
             let scan_limit = self
                 .scan_remaining
-                .saturating_sub(pending_calls.min(8) * 512);
+                .saturating_sub(pending_calls.min(8) * 512 + images.len().min(8) * 128);
             match block {
                 ContentBlock::Text { text } => self.limited_section(
                     "",
@@ -1208,14 +1221,7 @@ impl Builder {
                         ),
                     );
                 }
-                ContentBlock::Image { source } if self.tool_result => {
-                    let sections = self.sections.len();
-                    self.section("", &image_fallback(&source.media_type, None), kind, tone);
-                    if let Some(section) = self.sections.get_mut(sections) {
-                        section.image = Some(source.clone());
-                        self.bytes += source.sha256.len() + source.media_type.len();
-                    }
-                }
+                ContentBlock::Image { .. } if self.tool_result => {}
                 ContentBlock::Image { source } => {
                     let body = format!(
                         "[Image: {}, {} bytes, blob {}]",
@@ -1252,7 +1258,29 @@ impl Builder {
                     self.section(&fragment(name), &body, Kind::Skill, tone);
                 }
             }
+            if matches!(
+                block,
+                ContentBlock::Text { .. } | ContentBlock::TextBlob { .. }
+            ) {
+                text_end = self.sections.len();
+            }
         }
+        let first_image = self.sections.len();
+        for source in images {
+            let sections = self.sections.len();
+            self.section(
+                "",
+                &image_fallback(&source.media_type, None),
+                text_kind(),
+                tone,
+            );
+            if let Some(section) = self.sections.get_mut(sections) {
+                section.image = Some(source.clone());
+                self.bytes += source.sha256.len() + source.media_type.len();
+            }
+        }
+        let image_lines = self.sections.len() - first_image;
+        self.sections[text_end..].rotate_right(image_lines);
         self.omitted |= blocks.len() > MAX_BLOCKS;
     }
 
@@ -2217,6 +2245,82 @@ mod tests {
         assert!(transcript.image_reads(8).is_empty());
         let bytes: usize = transcript.entries.iter().map(|entry| entry.bytes).sum();
         assert_eq!(transcript.bytes, bytes);
+    }
+
+    #[test]
+    fn tool_result_images_follow_all_of_the_result_text_as_in_pi() {
+        let first = image('a', "image/png");
+        let second = image('b', "image/gif");
+        let nodes = [
+            read_calls(&["native.png", "chart.png", "long.png"]),
+            // Quip's native read: the image and its full-output reference, with no text.
+            tool_result(
+                "native.png",
+                vec![
+                    ContentBlock::Image {
+                        source: second.clone(),
+                    },
+                    ContentBlock::Resource {
+                        source: second.clone(),
+                        description: "Full tool output".into(),
+                    },
+                ],
+            ),
+            tool_result(
+                "chart.png",
+                vec![
+                    ContentBlock::Image {
+                        source: first.clone(),
+                    },
+                    ContentBlock::text("caption"),
+                    ContentBlock::Image {
+                        source: second.clone(),
+                    },
+                    ContentBlock::text("notes"),
+                    ContentBlock::Resource {
+                        source: first.clone(),
+                        description: "Full tool output".into(),
+                    },
+                ],
+            ),
+            // Text longer than the preview keeps room for the image lines after it.
+            tool_result(
+                "long.png",
+                vec![
+                    ContentBlock::Image {
+                        source: first.clone(),
+                    },
+                    ContentBlock::text("x".repeat(2 * MAX_NODE_BYTES)),
+                ],
+            ),
+        ];
+        let mut transcript = Transcript::new();
+        transcript.replace(&nodes);
+        transcript.set_visibility(true, true);
+        let shown = lines(&mut transcript, 160);
+        assert!(
+            shown.contains(&format!(
+                "read native.png\n \n [Image: [image/gif]]\n [Resource: Full tool output; image/gif, 120 bytes; blob {}]\n",
+                "b".repeat(64)
+            )),
+            "{shown}"
+        );
+        assert!(
+            shown.contains(&format!(
+                "read chart.png\n \n caption\n notes\n [Image: [image/png]]\n [Image: [image/gif]]\n [Resource: Full tool output; image/png, 120 bytes; blob {}]\n",
+                "a".repeat(64)
+            )),
+            "{shown}"
+        );
+        assert!(
+            shown.contains(&format!(
+                "x\n [Image: [image/png]]\n {}\n",
+                TRUNCATED.trim_start_matches('\n')
+            )),
+            "{shown}"
+        );
+        // Newest first, then content order within a result.
+        assert_eq!(transcript.image_reads(8), [first, second]);
     }
 
     #[test]
