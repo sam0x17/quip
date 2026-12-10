@@ -1586,14 +1586,26 @@ max_concurrent_requests = 4
 - **Per chat.** A chat resolves from its own captured environment and
   working directory, as a `codex` started there would: `CODEX_HOME` (or
   `~/.codex`), the system, user, profile and managed layers, the provider
-  (a `requirements.toml` pin, `model_provider`, else `openai`) and its table:
+  (a `requirements.toml` pin, `model_provider`, else `openai`) and its table
+  (a table of that id in `requirements.toml` replaces the layers' whole):
   `base_url` (or `openai_base_url` for `openai`), `http_headers`,
   `env_http_headers`, `query_params`, `wire_api`, `requires_openai_auth`,
-  and the credential: `env_key`, `experimental_bearer_token`, none when
-  `requires_openai_auth = false`, Quip's `credential_env`, then
-  `CODEX_API_KEY`. Values are read into memory only.
-- **Guards.** `chatgpt.com` and its subdomains, `chat.openai.com` and the
-  host of the resolved `chatgpt_base_url`, compared after IDNA mapping and
+  and the credential: `env_key`, `experimental_bearer_token` (even empty),
+  none when `requires_openai_auth = false`, Quip's `credential_env`, then
+  `CODEX_API_KEY`. A FedRAMP key (`sk-proj-fedramp-` or
+  `sk-svcacct-fedramp-`) adds `X-OpenAI-Fedramp: true` and, for a provider
+  named `OpenAI` without its own base URL, goes to
+  `https://gov.api.openai.com/v1`, as in Codex. Values are read into memory
+  only, and each value's source names the layer that set it.
+- **Refusals.** What makes Codex 0.175 refuse to start makes Quip use
+  nothing from the configuration: a layer, trusted project layer or
+  `requirements.toml` it can't read or parse, or a key of the wrong type
+  (`codex.config_error`), and an invalid table under any provider id, such
+  as a reserved id, an empty name or an `openai` table that changes more
+  than `model_catalog_url` (`codex.provider_invalid`).
+- **Guards.** `chatgpt.com`, `chatgpt-staging.com` and their subdomains,
+  `chat.openai.com` and the host of the resolved `chatgpt_base_url`,
+  compared after IDNA mapping and
   without a trailing dot, are refused before any byte is sent
   (`codex.chatgpt_backend`), as is any credential, header or query value
   that holds a ChatGPT access token (`codex.chatgpt_token`). There is no path
@@ -1602,8 +1614,11 @@ max_concurrent_requests = 4
   provider that needs it is `codex.needs_codex_login`. A legacy top-level
   `profile =` is `codex.legacy_profile`, as Codex refuses it.
 - **Rows.** The catalog is `model_catalog_json`, else `models_cache.json`,
-  else `codex debug models --bundled` (cached per binary path, size and
-  modification time in the daemon), else none. A provider named `OpenAI`,
+  else `codex debug models --bundled`, else none. The daemon keeps the
+  answers of `codex --version` and `codex debug models --bundled` per binary
+  path, size and modification time; a timeout or failed start is retried
+  after 30 seconds, concurrent first calls share one run, and the run
+  leaves the runtime worker free. A provider named `OpenAI`,
   as Codex decides it, lists the catalog's API models by priority; any other
   lists its `model`, the extra `models` and Codex's default. Listed models
   are `codex/<slug>` with `display_id` set to the slug, the badge `Codex`,
@@ -1648,7 +1663,8 @@ quip provider check [claude|codex] [--cwd DIR]
 
 - `list` prints one row per provider: `enabled`, a status (`ready`,
   `disabled` or `unavailable`) and a detail, which is the credential and
-  host when ready and otherwise the reason with its code.
+  host when ready and otherwise the reason with its code. It runs no Codex
+  command while Codex is off.
 - `show claude` names the Claude Code version, the status and reason, the
   config directory, the endpoint and the variable and layer that set it,
   each credential slot ("Bearer token  (ANTHROPIC_AUTH_TOKEN, user settings
