@@ -427,7 +427,6 @@ mod tests {
         assert_eq!(maximum_instances_for_memory(256 << 30), 3);
     }
 
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     /// A client without a daemon lists the managed model from the settings
     /// with the limits the daemon would give it, receipt included.
     #[test]
@@ -471,6 +470,7 @@ mod tests {
         }
     }
 
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
     fn reads_native_unified_memory() {
         assert!(host_memory().unwrap() >= 1 << 30);
