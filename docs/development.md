@@ -1237,6 +1237,36 @@ a live daemon answers on. Run the harness's tests with:
 cargo test -p quip-bench --all-targets --locked
 ```
 
+### Performance reports
+
+[Performance](performance/README.md) holds the budgets, how they are measured,
+the threshold policy, the calibration table, the hardware requirements and the
+index of published reports. `quip-bench` writes reports in the
+`quip-perf-report/1` format: each metric's sample statistics and status,
+the build (commit, compiler, Cargo profile, binary and feature hashes) and the
+host (OS, CPU, memory, storage, power, thermal state and a fingerprint, never
+its name), with home paths, host and user names, remote endpoints and
+addresses redacted. Build the `quip-perf` binary into its own target
+directory:
+
+```sh
+cargo build --release --locked -p quip-bench --target-dir target/perf
+target/perf/release/quip-perf report --ingest-criterion target/perf/criterion \
+  --publish .local/perf/<run> docs/performance/reports
+target/perf/release/quip-perf baseline --accept .local/perf/<run>
+target/perf/release/quip-perf report --check docs/performance
+target/perf/release/quip-perf fixtures tiny tail small
+```
+
+`report` settles each result against its budget, compares a qualified full run
+with `docs/performance/baselines/<profile-id>.json`, and with `--publish`
+writes the dated Markdown page and JSON sidecar and refreshes the index.
+`baseline --accept` takes only a full run, and an unqualified one only with
+`--force`; commit the new baseline in a reviewed change. `report --check` fails on a publication
+that is renamed, edited, unredacted or missing from the index. `fixtures`
+builds or verifies cached fixture stores. The measuring commands (`smoke`,
+`run` and `live`) come with the terminal scenarios.
+
 ### Fault injection
 
 `quip_types::fault` marks places in production code where a test may pause,

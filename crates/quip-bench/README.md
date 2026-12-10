@@ -1,8 +1,10 @@
 # quip-bench
 
-Quip's performance harness: deterministic synthetic histories now, and the
-fixture cache, fake backend, terminal harness and reports of the performance
-design as they land.
+Quip's performance harness: deterministic synthetic histories, cached
+fixture stores, sample statistics, reports and baselines now, and the fake
+backend, terminal harness and scenarios of the performance design as they
+land. Budgets, methods and the threshold policy are in
+[docs/performance](../../docs/performance/README.md).
 
 This package is a workspace harness like `quip-test-support`. It is never
 published and the package rehearsal leaves it out. A product crate may use it
@@ -191,3 +193,70 @@ Before the harness creates, writes or copies into a directory it asks a
 
 Paths are judged after resolving symbolic links in their nearest existing
 ancestor, and a missing remainder may not climb with `..`.
+
+## Statistics (`stats`)
+
+`summarize(samples)` gives `n`, timeouts, `p50` (the median), nearest-rank
+`p95` and `p99`, `max`, `mean`, the sample standard deviation, a 95%
+confidence interval for the mean from Student's t, and the unscaled median
+absolute deviation. Timeouts and `NaN` count as `+inf`, so a percentile that
+reaches one is infinite. `MetricClass::of(id)` classifies a result by its ID's
+first segment (`attach`, `keystroke`, `frame` and `rss` are budgets, `cpu` is
+idle CPU, `micro` criterion, `alloc` allocation, `ipc` deterministic, anything
+else informational), and `Statistic::of(id)` picks the statistic its budget
+and baseline judge. `compare` applies the regression table with the
+`Tolerances` a baseline was accepted with; a difference within one part in
+10^9 is rounding.
+
+## Reports (`report`)
+
+`Report` is the `quip-perf-report/1` format. `Measurement::from_samples`
+summarizes a metric, `Report::settle` sets each result's status from its
+class, the mode and the run's qualification, and `Report::to_json` writes
+values rounded to six decimal places so that a report reads back identically.
+`render_markdown` writes the deterministic Markdown page.
+
+- `redact::Redactor` removes remote endpoint hosts, the home directory, other
+  users' home paths, IP and MAC addresses, and the host's and user's names
+  from every string and map key.
+- `criterion::ingest` reads criterion's `new/` estimates, benchmark and sample
+  files into `micro.<group>/<name>` results.
+- `build_info` fills the `build` section: commit, dirty state, `Cargo.lock`
+  and binary hashes, compiler, profile settings and the feature digest.
+- `baseline::Baseline` is the `quip-perf-baseline/1` file: `accept` takes a
+  qualified full run, and `apply` compares a report with its profile's
+  baseline when the profile ID and host fingerprint match.
+- `publish` writes `<date>-<profile-id>-<git short>.{md,json}` and refreshes the
+  index between the `quip-perf:reports` markers of the README beside the
+  destination; `check_published` verifies a publication.
+
+`tests/data/report.json` and `report.md` pin the format with a sample that
+fills every section. `QUIP_PERF_BLESS=1 cargo test -p quip-bench --lib`
+rewrites them after an intended change.
+
+## Host information (`hostinfo`)
+
+`collect(profile_id, storage)` describes the host without naming it: OS and
+kernel, CPU, physical and performance cores, memory, the storage holding
+`storage`, power source, thermal state, Low Power Mode, virtualization, GPU
+and driver, the Linux CPU governor and cpuset, and `host_fingerprint()` from
+Quip's capacity code. macOS facts come from `sysctl`, `pmset`, `df` and
+`diskutil`; Linux facts from `/proc`, `/sys` and `df`. `pressure()` reads
+macOS memory pressure or Linux PSI, and `unqualified_reasons` lists the
+qualification preconditions a host misses. `suggested_profile_id` gives
+`mac-<chip>-<GiB>g` or `linux-<arch>-<cpu class>-<GiB>g`. Every parser
+compiles on every platform and is tested on captured output.
+
+## `quip-perf`
+
+```text
+quip-perf report [--ingest-criterion DIR] [--baselines DIR] RUN
+quip-perf report ... --publish [--replace] RUN DESTINATION
+quip-perf report --check PATH...
+quip-perf baseline --accept REPORT [--baselines DIR] [--force]
+quip-perf fixtures [--fixture-cache DIR] [--seed N] [--rebuild] [PROFILE]...
+```
+
+`quip-perf help <command>` describes each. Exit status 0 is success, 1 an
+error or a failed check, 2 a usage error. `tests/quip_perf.rs` drives the
+binary with a temporary `HOME` and no inherited environment.

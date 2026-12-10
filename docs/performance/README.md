@@ -1,0 +1,314 @@
+# Performance
+
+This directory holds Quip's performance budgets, how they are measured and
+judged, the published reports and the accepted baselines. The harness is the
+workspace package `crates/quip-bench`; its `quip-perf` binary renders,
+compares, checks and publishes reports. Raw runs stay in `.local/perf/`, which
+Git ignores.
+
+Status: nothing has been measured yet. `quip-perf` has the `report`,
+`baseline` and `fixtures` commands; the measuring commands (`smoke`, `run` and
+`live`) come with the terminal scenarios, and the first qualified baselines
+fill the calibration table and the hardware requirements below.
+
+## Budgets
+
+Gated latency and memory numbers come from a release build of `quip-cli`
+built on its own, so the measured binary is the shipped artifact. Each report
+records that binary's hash and its feature digest.
+
+| ID | Metric | Budget | Definition |
+| --- | --- | --- | --- |
+| B1 | `attach.resume_direct` p95 | < 500 ms | Daemon running and idle; the fixture was attached once before (page cache and dynamic loader warm). t0 = the harness spawns `quip resume <ID>` (fullscreen, 120x40 PTY). t1 = arrival of the PTY chunk after which the emulated screen shows the target session's tail marker and the editor's top border. 3 warm-ups, then 30 samples. Tracing off |
+| B1a | `attach.resume_regular` p95 | < 500 ms | The same with `--tui-mode=regular` |
+| B1b | `attach.continue` p95 | < 500 ms | `quip continue` in the fixture's project directory on a 20-session host. The predicate is the target's own marker, so attaching any other chat, or a new one, times out and fails |
+| B1b-deep | `attach.continue_deep` p95 | < 500 ms | The same on `host-heavy`, where 4,000 newer sessions in other directories precede the target |
+| B1c | `attach.picker_open` p95 | < 500 ms | `quip resume`: t1 is the frame listing the newest session's name |
+| B1d | `attach.picker_select` p95 | < 500 ms | In the open picker, type part of a name and press Enter: t0 = Enter written, t1 = tail marker visible |
+| B1e | `attach.in_tui_switch` p95 | < 500 ms | `/resume <ID>` Enter inside an attached TUI, until the new tail marker is visible |
+| B2 | `keystroke.<scenario>` p95 | < 50 ms | t0 = just before the key is written to the PTY; t1 = arrival of the chunk after which the editor row shows the expected draft. Closed loop with 20-80 ms of random think time, so the draw tick's phase is sampled uniformly. 500 samples per scenario. Timeouts count as +inf. Tracing off |
+| B2f | `frame.build` p95 | < 50 ms in full mode; informational in smoke; the Pi-parity target of 16 ms is reported | Event receipt to the return of the frame's draw, for every frame cause: `key`, `mouse`, `paste`, `resize`, `update`, `tick`, `palette`, `logo`. From the traced pass, per scenario and per cause |
+| B2s | `stream.delta_to_screen` p95 | informational | Fake-backend delta written, until its glyph is visible. Not gated until the TUI stops polling for output |
+| B3 | `rss.idle_fresh` | < 150 MiB | Sum over the daemon and TUI processes only; engines, Lightpanda, MCP servers and extension children are excluded and reported. macOS physical footprint; Linux `Pss` from `/proc/<pid>/smaps_rollup`. RSS and the anonymous/file split are also reported. Attached to `long` (logo out of view), sampled at 1 Hz for 30 s after 2 s with no frames. Gated on the median, maximum reported |
+| B3a | `rss.idle_after_activity` | < 150 MiB | The same after 3 fake-backend turns with tool calls, picker open and close, `/tree` open and close and `/session`, then 5 s idle. Catches retention and allocator fragmentation |
+| B3c | `cpu.idle` | regression against the baseline (full); informational (smoke) | Daemon and TUI CPU over the B3 window. Not zero by design: the worker polls about 12 requests per second at idle |
+| B4 | `alloc.attach_client_peak` | L ≤ S + 1 MiB | Peak live bytes of the client process in the attach window, with the daemon out of process. `S` and `L` share a byte-identical 320-node tail, so a difference can only come from history-length work. CI: `tail` against `small`; full: `medium` against `long` against `xl` |
+| B4i | `ipc.attach_independence` | deterministic | For every action seen during attach and the following 2 s idle, the largest response in `L` ≤ that in `S` + 1 KiB. Requests sent before the attach is done ≤ 16, and their responses ≤ 2.5 MiB. Journal record bytes the daemon read per attach-path action: `L` ≤ `S` + 64 KiB (`GetSessionStats` reported separately) |
+| B4t | `alloc.attach_client_total` | informational (CI); `L/S` ≤ 1.10 (full) | Total bytes allocated by the client in the attach window |
+| B4a | `alloc.render_scaling` | L ≤ S + 1 MiB | Client peak in the window of a frame after an append, after a resize, and over 2,000 preview updates |
+
+"Idle" means no frames. Every idle scenario attaches a fixture whose window
+is full and scrolled to the end, so the logo is out of view, and the traced
+pass checks that the window drew no frames. A scenario where the logo is
+visible (a new or short chat) may only see frames whose cause is `logo`.
+
+"Nominal tokens" are UTF-8 content bytes divided by four. Live runs report
+real tokenizer counts separately.
+
+Total allocation is not a CI gate. The requirement is "no full-transcript
+allocation", which is about live memory: bounded streaming work such as
+session statistics allocates in proportion to history without holding it.
+Peak live bytes is the literal requirement and is stable across runs; totals
+pick up poll traffic that lands in the window and are noisier.
+
+## Methodology
+
+**Builds.** A gated run measures `quip` from
+`cargo build --release --locked -p quip-cli`, so the binary carries none of
+the harness's features, and builds the harness into its own target directory
+(`--target-dir target/perf`). The report's `build` section records the commit
+and whether the checkout was dirty, the SHA-256 of `Cargo.lock`, `rustc -vV`,
+the target, the Cargo profile's settings (resolved through `inherits`),
+`RUSTFLAGS`, a hash over the profile settings, flags, target and
+compiler, the SHA-256 of the measured binary, a digest of
+`cargo tree -p quip-cli -e features` (checkout paths removed) and the
+harness's own hash. A `profiling` profile with symbols may be used for
+flamegraphs; its results are never gated or published as budget evidence.
+
+**Fixtures.** Every scenario runs against a synthetic history from
+`quip-bench`'s generator, chosen by profile and seed, never a real chat. A run
+copies the cached fixture's state into its own directory, so the fixture is
+never opened by a daemon. The report lists each fixture's profile, seed,
+generator version, digest, nominal tokens and node count. See
+[Synthetic performance fixtures](../development.md#synthetic-performance-fixtures).
+
+**Isolation.** Runs use their own state, configuration and home directories.
+The harness refuses the live and legacy installations, managed installations,
+bindings it did not create and sockets a live daemon answers on. Model
+engines and other Quip processes are recorded (command and footprint) and
+never stopped.
+
+**Samples.** Each scenario's samples are summarized as follows. Samples that
+never completed (timeouts) count as +inf.
+
+| Statistic | Definition |
+| --- | --- |
+| `n`, `timeouts` | Samples taken, and how many never completed |
+| `p50` | The median: the middle sample, or the mean of the two middle samples |
+| `p95`, `p99` | Nearest rank: the sample at rank ⌈p × n / 100⌉ in ascending order |
+| `max`, `mean` | Over all samples; infinite when one timed out |
+| `stddev` | Sample standard deviation (divisor n − 1); absent for one sample |
+| `ci95` | mean ± t(0.975, n − 1) × stddev / √n, with Student's t (a table to 30 degrees of freedom, the Cornish-Fisher expansion above); absent below two samples or after a timeout |
+| `mad` | Median absolute deviation from the median, unscaled. Criterion reports it scaled by 1.4826, so ingestion divides that back out |
+
+The statistic a budget and a baseline judge depends on the metric: p95 for
+latencies and frame times, the median for footprints, idle CPU and criterion
+results, and the maximum for allocation peaks and deterministic counts.
+Reported values are rounded to six decimal places (whole numbers from 10^9
+up), so a report's JSON reads back identically.
+
+**Tracing.** Gated passes run with tracing off. Frame causes, IPC and the
+timing breakdown come from a separate traced pass.
+
+**Qualification.** A run is qualified only when its host meets every
+precondition below. An unqualified run is still reported, with its reasons,
+but its timing, footprint, CPU and microbenchmark results are `unqualified`,
+it is never compared with a baseline, and it cannot become one without
+`--force`.
+
+- AC power.
+- On macOS, Low Power Mode off and `pmset -g therm` nominal.
+- At least 4 GiB of free disk where the run writes.
+- Memory pressure normal: macOS `kern.memorystatus_vm_pressure_level` 1;
+  Linux PSI `memory some avg10` below 1.
+- On Linux, PSI `cpu some avg10` below 10.
+- During each gated scenario, CPU used outside the measured processes averages
+  at most 0.5 cores and memory pressure stays normal. An idle loaded engine
+  does not disqualify a run; a busy one does, through this rule. The sampling
+  that checks this comes with the measuring commands.
+- Linux runs on a shared host pin the harness, daemon and TUI to two cores that
+  are idle at the start (`taskset`), run at `nice 10` and record the cpuset.
+  Live runs there need a coordinated window.
+
+A fact the harness cannot read (power source, thermal state, pressure) counts
+as a missed precondition, not a pass.
+
+## Modes
+
+| Mode | Builds | Gates |
+| --- | --- | --- |
+| `smoke` | Debug, in CI on macOS ARM64 and Linux x86_64 | Deterministic results only: allocation, IPC, terminal restored, zero idle frames, a complete trace. Latency, footprint and CPU are recorded as `info` |
+| `full` | Release, on a qualified local host | Every budget, and the comparison with the profile's baseline |
+| `live` | Release, against a real local engine through a recording proxy | Reported only; it records engine versions and the effective context ceiling |
+
+## Commands
+
+```sh
+cargo build --release --locked -p quip-bench --target-dir target/perf
+target/perf/release/quip-perf help
+```
+
+`quip-perf report <RUN>` reads `<RUN>/report.json`, sets each result's status
+from the mode and qualification, compares the run with its profile's baseline,
+redacts it and writes `report.json` and `report.md` back. It prints a summary
+and every failure and exits 0; the measuring commands are the gate.
+
+- `--ingest-criterion <DIR>` replaces the run's `micro.*` results with
+  criterion's output under `<DIR>` (each benchmark's `new/estimates.json`,
+  `benchmark.json` and `sample.json`). A benchmark `group/name` becomes
+  `micro.group/name`, in nanoseconds per iteration, with the benchmark's
+  declared throughput.
+- `--baselines <DIR>` names the baselines directory (default
+  `docs/performance/baselines` in the checkout).
+- `--publish <RUN> <DESTINATION>` also writes
+  `<DESTINATION>/<YYYY-MM-DD>-<profile-id>-<git short>.md` and its `.json`
+  sidecar and regenerates the index at the end of this file. A different report
+  under the same name needs `--replace`.
+- `--check <PATH>...` checks published reports and baselines, and this file's
+  index when given `docs/performance`, and exits 1 on any problem. A
+  publication must be named after its sidecar, at most 64 KiB, byte for byte
+  what `quip-perf` writes, already redacted, and its Markdown must be the
+  sidecar's rendering.
+
+`quip-perf baseline --accept <REPORT>` writes `<baselines>/<profile-id>.json`
+from a qualified full run (`--force` accepts an unqualified one, leaves out
+results with no finite value, or replaces a baseline measured on another
+host).
+
+`quip-perf fixtures [PROFILE]...` builds or verifies cached fixtures (default
+`tiny`, `tail` and `small`) and prints each key, its size and its directory.
+`--fixture-cache <DIR>`, `--seed <N>` and `--rebuild` change where, what and
+whether.
+
+A full local run will be:
+
+```sh
+cargo build --release --locked -p quip-cli
+cargo build --release --locked -p quip-bench --target-dir target/perf
+target/perf/release/quip-perf run --mode full --quip-bin target/release/quip \
+  --profile-id mac-m5max-128g --out .local/perf
+cargo bench --locked -p quip-bench --bench micro --target-dir target/perf
+target/perf/release/quip-perf report --ingest-criterion target/perf/criterion \
+  --publish .local/perf/<run> docs/performance/reports
+```
+
+## Hardware profiles
+
+A hardware profile ID names a class of machine, never a host:
+`mac-<chip>-<GiB>g` (`mac-m5max-128g`) or
+`linux-<arch>-<cpu class>-<GiB>g` (`linux-x86_64-ryzen-9-7950x-64g`). It is
+lowercase ASCII letters, digits, `-` and `_`, at most 64 characters. Each
+report also records the host fingerprint that Quip's capacity code computes:
+a SHA-256 over the platform, total memory and the processor and GPU models,
+with no host or user names. A baseline applies to a report only when both the
+profile ID and the fingerprint match.
+
+The hardware section records the OS and kernel, CPU, physical and performance
+cores, memory, the storage holding the run (its file system, SSD or
+rotational, and on macOS internal or external), power source, thermal state,
+Low Power Mode, virtualization, GPU and driver, the Linux CPU governor and the
+cpuset.
+
+## Reports
+
+A raw run lives in `.local/perf/<UTC timestamp>-<profile-id>-<git short>/`
+with `report.json`, `report.md`, its samples and traces. A published report is
+`reports/<YYYY-MM-DD>-<profile-id>-<git short>.md` plus a `.json` sidecar with
+summary statistics only.
+
+The JSON format is `quip-perf-report/1`. Its sections are: `mode`,
+`qualified` and `unqualified_reasons`; the `command`; `build`; `hardware`;
+`environment` (terminal size and replies, TUI mode, how the daemon ran, the
+backend, fixtures and neighbouring processes); `budgets`; `results`, one per
+metric with its samples' summary, budget, status and breakdown; `ipc`;
+`resources` (idle footprints, the attach peak and idle CPU per process);
+`timings` (harness, backend, queue, retry and tool time per scenario);
+`live`; `regressions`; and `notes`. The Markdown page shows the same sections
+as tables in a fixed order.
+
+**Redaction.** Before a report is written, every string in it and every map
+key is redacted, in this order:
+
+1. URLs to a host other than loopback, or with user information, lose their
+   authority (`https://<remote>/v1`).
+2. The home directory becomes `~`.
+3. Any other `/Users/<name>` or `/home/<name>` becomes `/Users/<user>` or
+   `/home/<user>`.
+4. IP addresses other than loopback and unspecified become `<ip>`, and MAC
+   addresses `<mac>`.
+5. The host's names (`uname -n`, and on macOS the computer, local host and
+   host names) become `<host>`, and the user's names `<user>`, as whole words
+   in any case. Names that identify no one, such as `localhost` and `root`,
+   are kept.
+
+Reports never hold environment values. `report --check` refuses a publication
+that redaction would still change.
+
+## Threshold policy
+
+Each result's class comes from the first segment of its ID:
+
+| Class | IDs | Budget | Gated in smoke | Needs a qualified run |
+| --- | --- | --- | --- | --- |
+| Budget | `attach.*`, `keystroke.*`, `frame.*`, `rss.*` | strictly below (`<`) | no | yes |
+| Idle CPU | `cpu.*` | none; baseline only | no | yes |
+| Microbenchmark | `micro.*` | none; baseline only | no | yes |
+| Allocation | `alloc.*` | at most (`≤`) | yes | no |
+| Deterministic | `ipc.*` | at most (`≤`) | yes | no |
+| Informational | anything else, such as `stream.*` | none | no | no |
+
+A result's status is `pass` or `fail` against its budget, `info` when it has
+no budget or is not gated in this mode, and `unqualified` for a timing,
+footprint or CPU result of an unqualified run. A timed-out sample makes the
+gated statistic infinite, so it fails.
+
+A run is compared with a baseline only when it is a qualified full run and its
+profile ID and host fingerprint match the baseline's. A metric is compared
+only when the baseline has it with the same unit and statistic. "Over the
+baseline by more than x" ignores differences within one part in 10^9, so a
+value exactly 10% over is not more than 10% over.
+
+| Class | Fail | Warn |
+| --- | --- | --- |
+| Budget (B1-B3, B2f) | over its budget, or more than max(10%, 3 × MAD) over the baseline | more than 5% over |
+| Microbenchmark | more than max(10%, criterion's noise threshold of 1%) over | more than 5% over |
+| Allocation (B4, B4a, B4t) | over its budget, or more than 5% over | more than 2% over |
+| Deterministic (B4i) | over its budget, or any increase | none |
+| Idle CPU (B3c) | more than max(25%, 3 × MAD) over | more than 10% over |
+
+MAD is the baseline run's. A baseline file records the tolerances it was
+accepted with, and comparisons use those. A value with no finite result fails.
+
+Baselines change only through `quip-perf baseline --accept`, which rewrites
+`baselines/<profile-id>.json` for a reviewed commit. The file
+(`quip-perf-baseline/1`) holds the profile ID, the host fingerprint, the
+accepted report's ID and commit, the tolerances, and for every gated result
+its unit, statistic, value and MAD. Criterion's own saved baselines under
+`target/` are a local convenience and never a comparison source.
+
+## Calibration
+
+Each constant below changes only with a report that shows its bounding
+metric before and after. The last column names the report that chose its
+current value; none has been measured yet.
+
+| Constant | Location | Bounding metrics | Chosen by |
+| --- | --- | --- | --- |
+| `MAX_NODES` 200, `MAX_WINDOW_BYTES` 2 MiB, `MAX_ROWS` 4096, `MAX_NODE_BYTES` 16 KiB | `crates/quip-tui/src/transcript.rs` | B2 `streaming_tools`, B2f `update`, B3 TUI share, B4 | |
+| `ReadBranch` page limit 100, `MAX_PAGE_BYTES` 2 MiB | `crates/quip-tui/src/network.rs`; `crates/quip-store/src/lib.rs` | B1, B4i bytes | |
+| Draw interval 33 ms | `crates/quip-tui/src/app.rs` | B2, B2f, B3c | |
+| Poll 250 ms, goal refresh 2 s | `crates/quip-tui/src/network.rs` | B2s, B3c, `ipc.poll_load` | |
+| Preview publish 100 ms, 16 KiB tails | `crates/quip-agent/src/executor/preview.rs` | B2s, B2f `tick` | |
+| Journal channel depth 64 | `crates/quip-runtime/src/server.rs` | `ipc.poll_load` p95, B1 under load | |
+| `SESSION_LIMIT` 4096 | `crates/quip-tui/src/network/picker.rs` | B1c, B1d | |
+| `MAX_FRAME_BYTES` 8 MiB | `crates/quip-types/src/protocol.rs` | `ipc.read_branch_page_2mib` | |
+| `RequestOptions` text, message and image bounds | `crates/quip-agent/src/bridge.rs` | harness time on `long-active` | |
+
+## Hardware requirements
+
+For each qualified hardware profile: the daemon and TUI footprint, idle CPU
+and attach latency, and whether it met B1-B3. The smallest profile that met
+every budget is the harness's hardware requirement. None has been measured
+yet.
+
+| Profile | Idle footprint (daemon + TUI) | Idle CPU | Attach p95 | B1-B3 |
+| --- | --- | --- | --- | --- |
+
+Model and engine hardware floors are not restated here; see
+[Linux qualification](../linux-feasibility.md).
+
+## Reports index
+
+<!-- quip-perf:reports -->
+No reports yet.
+<!-- /quip-perf:reports -->
