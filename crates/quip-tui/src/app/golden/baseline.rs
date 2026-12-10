@@ -326,6 +326,8 @@ fn start<F: FnMut(Visit<'_>, &mut App)>(
         _palette: installed,
     };
     apply_theme(&mut walk.app, palette);
+    // Pi 1.8's thinking, which the goldens record.
+    walk.app.apply_appearance(quip_types::Appearance::pi());
     (fixture, root, child, walk)
 }
 

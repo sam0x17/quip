@@ -155,12 +155,13 @@ In chat, `/settings` edits the system prompt and global skill discovery.
 Use the arrow keys to move and Space or Enter to toggle a checkbox. Fullscreen
 mode also accepts clicks. Choose **Save and apply changes** to save the draft.
 **Appearance** (also available as `/appearance`) sets the defaults for showing
-thinking blocks and expanding tool output. Ctrl-T and Ctrl-O toggle those views
-in the current client. Ctrl-T also saves its choice as the thinking default, as
-Pi saves `hideThinkingBlock`: only that field changes, the latest choice is
-saved last, and a failed save is silent. Without a settings file, Ctrl-T
-creates none, since a new file would hold every default; its choice holds for
-the current client. Ctrl-O is not saved, as in Pi.
+thinking blocks and expanding tool output. Thinking is hidden by default, as in
+Claude Code; Pi shows it. Ctrl-T and Ctrl-O toggle those views in the current
+client. Ctrl-T also saves its choice as the thinking default, as Pi saves
+`hideThinkingBlock`: only that field changes, the latest choice is saved last,
+and a failed save is silent. Without a settings file, Ctrl-T creates none,
+since a new file would hold every default; its choice holds for the current
+client. Ctrl-O is not saved, as in Pi.
 
 With
 managed oMLX, it also selects the model, sets the RAM-limited instance count,
@@ -210,7 +211,9 @@ The settings file keeps schema 1 while new tables are added to it, and a build
 refuses a file with a table it does not know. Before rolling back to a build
 without native extensions, remove every `[extensions.NAME]` table, even a
 disabled one, or that build's daemon will not start. Builds from this one on
-name the unknown table in the error.
+name the unknown table in the error. Likewise, before rolling back to a build
+without compact transcript rows, remove `[appearance.collapse]`; that build
+also shows thinking by default again.
 
 `quip engine stop` stops the managed inference backend while the daemon stays
 running. The stop inhibits automatic loading across daemon restarts.

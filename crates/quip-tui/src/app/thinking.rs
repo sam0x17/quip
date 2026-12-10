@@ -129,6 +129,7 @@ mod tests {
                 appearance: Appearance {
                     hide_thinking: false,
                     expand_tool_output: true,
+                    ..Appearance::default()
                 },
                 ..Draft::default()
             }),
@@ -166,6 +167,7 @@ mod tests {
             appearance: Appearance {
                 hide_thinking: true,
                 expand_tool_output: true,
+                ..Appearance::default()
             },
             ..settings.saved.lock().unwrap().clone()
         };

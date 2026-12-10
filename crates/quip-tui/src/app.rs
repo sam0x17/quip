@@ -475,7 +475,12 @@ impl Default for App {
             delete_dialog: None,
             import_prompt: None,
             editor: Editor::new(),
-            transcript: Transcript::new(),
+            transcript: {
+                let mut transcript = Transcript::new();
+                let appearance = quip_types::Appearance::default();
+                transcript.set_visibility(!appearance.hide_thinking, appearance.expand_tool_output);
+                transcript
+            },
             session: None,
             branch: None,
             run: None,
@@ -490,8 +495,8 @@ impl Default for App {
             input_queue: None,
             restoring_inputs: false,
             scroll: scroll::Scroll::default(),
-            thinking: true,
-            tools: false,
+            thinking: !quip_types::Appearance::default().hide_thinking,
+            tools: quip_types::Appearance::default().expand_tool_output,
             older: false,
             drafts: HashMap::new(),
             switching: false,
@@ -4428,6 +4433,8 @@ mod tests {
     #[test]
     fn a_preview_draws_nothing_its_committed_message_already_shows() {
         let (mut app, mut terminal) = fullscreen_chat(1, 60, 20);
+        // Pi's visible thinking and boxes, which count each copy.
+        app.apply_appearance(quip_types::Appearance::pi());
         let run = running(&app);
         app.run = Some(run.clone());
         let mut node = message(&app, Role::Assistant, "");

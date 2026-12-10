@@ -19,7 +19,7 @@ mod tool_target;
 mod transfer;
 
 pub use agent::*;
-pub use appearance::Appearance;
+pub use appearance::{Appearance, Collapse, TranscriptPreset};
 pub use chat_models::*;
 pub use command::*;
 pub use goal::*;
