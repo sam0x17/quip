@@ -34,7 +34,7 @@ use crate::{
     compaction::{
         self, CompactionError, CompactionPolicy, CompactionReason, ContextCosts, FixedContextCosts,
     },
-    context::{NativeProjection, ProjectionBuilder},
+    context::{NativeProjection, ProjectionBuilder, SYSTEM_OVERRIDE_SECTION},
 };
 use quip_models::{
     AssistantResponse, CompletionRequest, ErrorKind, ModelError, OpenAiProvider, PartialResponse,
@@ -166,6 +166,10 @@ pub struct Executor {
     /// Reconciled as a named section at the start of each accepted execution.
     /// An empty value removes the prior section without changing the base text.
     pub custom_system_prompt: String,
+    /// The user's global `SYSTEM.md`, which replaces the chat's base text
+    /// through the [`SYSTEM_OVERRIDE_SECTION`] section. Reconciled with the
+    /// custom prompt; `None` removes the section and restores the base text.
+    pub system_override: Option<String>,
     pub observer: Option<Arc<dyn TurnObserver>>,
     pub skill_catalog: Option<Arc<quip_tools::skills::SkillCatalog>>,
     pub browser: Option<Arc<dyn BrowserTools>>,
@@ -296,7 +300,16 @@ impl Executor {
                         ..SystemPatch::default()
                     }
                 };
+                self.system_override_patch(&loaded.projection, &mut patch);
                 self.custom_prompt_patch(&loaded.projection, &mut patch);
+                if serialized_size(&patch, quip_store::MAX_RECORD_BYTES / 2).is_none() {
+                    return self
+                        .block(
+                            lease,
+                            "the system prompt exceeds the journal record limit; shorten SYSTEM.md, APPEND_SYSTEM.md, the project instructions or the custom prompt",
+                        )
+                        .await;
+                }
                 let previous_goal = loaded
                     .projection
                     .system
@@ -766,6 +779,24 @@ impl Executor {
             _ => Err(ExecutorError::Invariant(
                 "completion returned an unexpected run state".into(),
             )),
+        }
+    }
+
+    fn system_override_patch(&self, projection: &NativeProjection, patch: &mut SystemPatch) {
+        let previous = projection
+            .system
+            .sections
+            .iter()
+            .find(|(name, _)| name == SYSTEM_OVERRIDE_SECTION)
+            .map(|(_, value)| value);
+        let desired = self
+            .system_override
+            .as_ref()
+            .filter(|text| !text.is_empty());
+        if previous != desired {
+            patch
+                .sections
+                .push((SYSTEM_OVERRIDE_SECTION.into(), desired.cloned()));
         }
     }
 

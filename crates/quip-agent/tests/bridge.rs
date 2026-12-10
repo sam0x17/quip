@@ -227,6 +227,38 @@ fn unsupported_context_and_resource_limits_fail_before_image_reads() {
 }
 
 #[test]
+fn a_system_override_is_sent_and_charged_in_place_of_the_base_text() {
+    let fixture = Fixture::new();
+    let replaced = "replaced product policy ".repeat(100);
+    let projection = project_native(&path(vec![
+        NodePayload::SystemPatch(SystemPatch {
+            text: Some(replaced.clone()),
+            sections: vec![
+                (
+                    quip_agent::context::SYSTEM_OVERRIDE_SECTION.into(),
+                    Some("user system".into()),
+                ),
+                ("custom_prompt".into(), Some("custom".into())),
+            ],
+            ..SystemPatch::default()
+        }),
+        NodePayload::Message(Message::text(Role::User, "hi")),
+    ]))
+    .unwrap();
+    // The budget holds the sent prompt and fails if the replaced text is charged too.
+    let options = RequestOptions {
+        max_text_bytes: 512,
+        ..RequestOptions::default()
+    };
+    assert!(replaced.len() > options.max_text_bytes);
+    let request = prepare_request(&projection, &fixture.blobs, &options).unwrap();
+    let RequestMessage::System { content } = &request.messages[0] else {
+        panic!("expected the system prompt first");
+    };
+    assert_eq!(content, "user system\n\ncustom");
+}
+
+#[test]
 fn only_complete_valid_assistant_responses_become_tool_messages() {
     let mut truncated = response();
     truncated.finish_reason = FinishReason::Length;

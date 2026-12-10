@@ -369,6 +369,37 @@ fn ceiling_shortfalls_name_the_smallest_ceiling_that_holds_fixed_costs() {
 }
 
 #[test]
+fn fixed_costs_charge_a_system_override_in_place_of_the_base_text() {
+    let mut system = quip_agent::context::SystemState {
+        content: "product policy ".repeat(400),
+        sections: vec![("custom_prompt".into(), "custom rule".into())],
+        tools: Vec::new(),
+    };
+    let base = FixedContextCosts::from_system(&system, 0, 0);
+    assert_eq!(
+        base.system_prompt,
+        estimate_text(&system.render_prompt()).tokens + 32
+    );
+    let user_system = "user system ".repeat(100);
+    system.sections.insert(
+        0,
+        (
+            quip_agent::context::SYSTEM_OVERRIDE_SECTION.into(),
+            user_system.clone(),
+        ),
+    );
+    let overridden = FixedContextCosts::from_system(&system, 0, 0);
+    // The prompt holds the override once and the replaced base text not at all.
+    let rendered = system.render_prompt();
+    assert_eq!(rendered, format!("{user_system}\n\ncustom rule"));
+    assert_eq!(
+        overridden.system_prompt,
+        estimate_text(&rendered).tokens + 32
+    );
+    assert!(overridden.system_prompt < base.system_prompt);
+}
+
+#[test]
 fn estimates_label_their_method_and_include_all_fixed_costs() {
     let mut projection = projection(vec![Message::text(Role::User, "history".repeat(100))]);
     projection.system.content = "Original system instruction".into();

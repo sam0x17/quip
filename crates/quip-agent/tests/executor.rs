@@ -438,6 +438,7 @@ impl Fixture {
             request_options: RequestOptions::default(),
             base_system_prompt: "Use the supplied tools to complete the request.".into(),
             custom_system_prompt: String::new(),
+            system_override: None,
             observer: None,
             skill_catalog: None,
             browser: None,

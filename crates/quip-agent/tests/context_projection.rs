@@ -1,5 +1,5 @@
 use quip_agent::context::{
-    IssueKind, ProjectionBuilder, ProjectionError,
+    IssueKind, ProjectionBuilder, ProjectionError, SYSTEM_OVERRIDE_SECTION, SystemState,
     pi::{PiImportLimits, PiLeaf, PiSession},
     project_native,
 };
@@ -383,6 +383,68 @@ fn native_context_replays_ordered_system_state_edits_and_hidden_messages() {
         (0, 2, true)
     );
     assert_eq!(path.nodes, original);
+}
+
+#[test]
+fn system_override_section_replaces_the_base_text_through_compaction_until_removed() {
+    let mut path = NativePath::new();
+    path.push(NodePayload::SystemPatch(SystemPatch {
+        text: Some("product policy".into()),
+        sections: vec![("custom_prompt".into(), Some("custom".into()))],
+        ..SystemPatch::default()
+    }));
+    path.push(NodePayload::Message(Message::text(Role::User, "first")));
+    path.push(NodePayload::SystemPatch(SystemPatch {
+        sections: vec![
+            (SYSTEM_OVERRIDE_SECTION.into(), Some("user system".into())),
+            ("skills".into(), Some("index".into())),
+        ],
+        ..SystemPatch::default()
+    }));
+    let projected = project_native(&path.nodes).unwrap();
+    assert_eq!(SYSTEM_OVERRIDE_SECTION, "quip:system");
+    assert_eq!(projected.system.content, "product policy");
+    assert_eq!(projected.system.base_text(), "user system");
+    assert_eq!(
+        projected.system.prompt_sections().collect::<Vec<_>>(),
+        ["custom", "index"]
+    );
+    assert_eq!(
+        projected.system.render_prompt(),
+        "user system\n\ncustom\n\nindex"
+    );
+
+    // A compaction checkpoint carries the section, so the override survives it.
+    let checkpoint = projected.system.checkpoint();
+    let mut restored = SystemState::default();
+    restored.apply(&checkpoint);
+    assert_eq!(restored, projected.system);
+    let kept = path.push(NodePayload::Message(Message::text(Role::User, "kept")));
+    path.push(NodePayload::Compaction {
+        summary: "summary".into(),
+        first_kept: Some(kept),
+        source_revision: 3,
+        system_checkpoint: checkpoint,
+    });
+    let compacted = project_native(&path.nodes).unwrap();
+    assert!(compacted.issues.is_empty());
+    assert_eq!(compacted.system, projected.system);
+    assert_eq!(
+        compacted.system.render_prompt(),
+        "user system\n\ncustom\n\nindex"
+    );
+
+    // Removing the section restores the chat's own base text.
+    path.push(NodePayload::SystemPatch(SystemPatch {
+        sections: vec![(SYSTEM_OVERRIDE_SECTION.into(), None)],
+        ..SystemPatch::default()
+    }));
+    let removed = project_native(&path.nodes).unwrap();
+    assert_eq!(removed.system.base_text(), "product policy");
+    assert_eq!(
+        removed.system.render_prompt(),
+        "product policy\n\ncustom\n\nindex"
+    );
 }
 
 #[test]

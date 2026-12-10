@@ -83,8 +83,8 @@ pub fn prepare_request(
         image_bytes: options.max_total_image_bytes,
     };
     // Charge each existing string before allocating the combined prompt.
-    budget.text(projection.system.content.len())?;
-    for (_, text) in &projection.system.sections {
+    budget.text(projection.system.base_text().len())?;
+    for text in projection.system.prompt_sections() {
         budget.text(text.len().saturating_add(2))?;
     }
     let prompt = projection.system.render_prompt();

@@ -12,7 +12,7 @@ mod system;
 
 pub use groups::MessageGroup;
 pub use native::{NativeProjection, NodeContribution, ProjectionBuilder, project_native};
-pub use system::SystemState;
+pub use system::{SYSTEM_OVERRIDE_SECTION, SystemState};
 
 use quip_types::{Message, Role, UserShellResult};
 use serde::{Deserialize, Serialize};

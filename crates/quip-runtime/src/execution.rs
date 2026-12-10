@@ -862,6 +862,7 @@ impl Supervisor {
             request_options: self.config.request_options.clone(),
             base_system_prompt,
             custom_system_prompt: self.config.custom_system_prompt.clone(),
+            system_override: None,
             observer: Some(previews.begin(lease)),
             skill_catalog: None,
             permissions: Some(permissions),

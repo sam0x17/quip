@@ -2,6 +2,11 @@ use quip_types::{SystemPatch, ToolDefinition};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// The section holding the user's global `SYSTEM.md`. While present, its
+/// value replaces `content` as the prompt's base text. The colon keeps the
+/// name apart from every section Quip or Pi generates.
+pub const SYSTEM_OVERRIDE_SECTION: &str = "quip:system";
+
 /// Sections and tools preserve insertion order. Replacing a name keeps its slot;
 /// deleting and adding it again places it at the end.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -18,9 +23,26 @@ impl SystemState {
         *self = state.finish();
     }
 
+    /// The text the prompt starts with: the override section when present,
+    /// otherwise `content`.
+    pub fn base_text(&self) -> &str {
+        self.sections
+            .iter()
+            .find(|(name, _)| name == SYSTEM_OVERRIDE_SECTION)
+            .map_or(self.content.as_str(), |(_, value)| value.as_str())
+    }
+
+    /// The section values the prompt carries after [`Self::base_text`].
+    pub fn prompt_sections(&self) -> impl Iterator<Item = &str> {
+        self.sections
+            .iter()
+            .filter(|(name, _)| name != SYSTEM_OVERRIDE_SECTION)
+            .map(|(_, value)| value.as_str())
+    }
+
     pub fn render_prompt(&self) -> String {
-        std::iter::once(self.content.as_str())
-            .chain(self.sections.iter().map(|(_, value)| value.as_str()))
+        std::iter::once(self.base_text())
+            .chain(self.prompt_sections())
             .filter(|text| !text.is_empty())
             .collect::<Vec<_>>()
             .join("\n\n")

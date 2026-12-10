@@ -77,12 +77,13 @@ impl FixedContextCosts {
             .saturating_add(self.other)
     }
 
+    /// Charges the prompt as it is sent: the base text, which is the
+    /// `SYSTEM.md` override when there is one, then the other sections.
     pub fn from_system(system: &SystemState, image_tokens: u64, other_tokens: u64) -> Self {
-        let prompt_bytes = system.content.len() as u64
+        let prompt_bytes = system.base_text().len() as u64
             + system
-                .sections
-                .iter()
-                .map(|(_, value)| value.len() as u64 + 2)
+                .prompt_sections()
+                .map(|value| value.len() as u64 + 2)
                 .sum::<u64>();
         let tools = system
             .tools
