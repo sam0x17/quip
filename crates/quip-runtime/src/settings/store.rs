@@ -16,8 +16,8 @@ use std::{
 };
 use toml_edit::{DocumentMut, Item, TableLike};
 
-const SETTINGS_FILE: &str = "settings.toml";
-const SETTINGS_LOCK: &str = "settings.lock";
+pub(super) const SETTINGS_FILE: &str = "settings.toml";
+pub(super) const SETTINGS_LOCK: &str = "settings.lock";
 const APPLIED_FILE: &str = "applied-settings.json";
 const APPLIED_LOCK: &str = "applied-settings.lock";
 
@@ -374,7 +374,7 @@ impl SettingsStore {
         read_applied(&state, self.directory(false)?.path())
     }
 
-    fn directory(&self, create: bool) -> SettingsResult<Arc<Directory>> {
+    pub(super) fn directory(&self, create: bool) -> SettingsResult<Arc<Directory>> {
         let mut pinned = self
             .inner
             .directory

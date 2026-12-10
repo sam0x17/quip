@@ -15,7 +15,7 @@ pub use mcp::{McpServerSettings, McpSettings};
 pub use quip_types::Appearance;
 pub use store::SettingsStore;
 pub(crate) use store::{SettingsActivation, SetupSettings};
-pub use tables::{AgentTables, AgentsRead};
+pub use tables::{AgentPermissionsError, AgentPermissionsWrite, AgentTables, AgentsRead};
 
 use crate::{AgentSettings, ExecutionConfig, execution::BackendModels};
 use quip_models::{EndpointConfig, catalog::catalog_entry};

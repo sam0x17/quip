@@ -38,6 +38,9 @@ use std::{
 };
 use toml_edit::{Document, DocumentMut, Item, Key, TableLike};
 
+mod permissions;
+pub use permissions::{AgentPermissionsError, AgentPermissionsWrite};
+
 /// How long a settings file that disappeared keeps its last contents in force.
 const VANISHED_GRACE: Duration = Duration::from_secs(1);
 /// The unknown keys one read of `[agents]` skips before it gives up.
