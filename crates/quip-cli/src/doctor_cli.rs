@@ -1,7 +1,8 @@
+use crate::capacity_view::CapacityView;
 use quip_runtime::{
     AppliedSettings, Client, CredentialMode, ExecutionSettings, RuntimeError, RuntimePaths,
     Settings, SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore,
-    capacity::{CapacityTarget, ContextCapacity, grouped, host::Eligibility},
+    capacity::{grouped, host::Eligibility},
     engine::{
         EngineIntent,
         omlx::{OmlxError, provision},
@@ -61,6 +62,9 @@ struct Check {
     name: &'static str,
     status: Status,
     detail: String,
+    /// Structured facts behind the detail, in JSON output only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -79,6 +83,7 @@ impl Report {
             name,
             status,
             detail: detail.into(),
+            data: None,
         });
     }
 
@@ -540,7 +545,7 @@ fn check_settings(
             credential_mode,
         );
         check_engine(report, &snapshot.settings, paths);
-        check_context(report, &snapshot.settings, paths, live_context, runs_saved);
+        check_capacity(report, &snapshot.settings, paths, live_context, runs_saved);
         check_previous_defaults(report, &snapshot.settings);
         check_lightpanda(report, &snapshot.settings);
     }
@@ -601,16 +606,17 @@ fn runs_saved_settings(
     })
 }
 
-/// Report the requested and effective context ceilings and why they differ.
-/// `runs_saved` says whether the running daemon applied the saved settings.
-fn check_context(
+/// Report the context ceiling and instance count the saved settings and
+/// capacity receipts give, why, and what the last probe did. `runs_saved`
+/// says whether the running daemon applied the saved settings.
+fn check_capacity(
     report: &mut Report,
     settings: &Settings,
     paths: &RuntimePaths,
     live_context: Option<u64>,
     runs_saved: bool,
 ) {
-    let Some(target) = CapacityTarget::for_installation(settings, &paths.config) else {
+    let Some(view) = CapacityView::read(settings, &paths.state, &paths.config) else {
         return;
     };
     let applies = match settings.execution {
@@ -618,8 +624,13 @@ fn check_context(
         _ if runs_saved => Applies::EngineStart,
         _ => Applies::SavedSettings,
     };
-    let (status, detail) = context_detail(&target.resolve(&paths.state), applies, live_context);
-    report.record("context", status, detail);
+    let (status, detail) = capacity_detail(&view, applies, live_context);
+    report.checks.push(Check {
+        name: "capacity",
+        status,
+        detail,
+        data: Some(view.json()),
+    });
 }
 
 /// When the ceiling that the saved settings and receipts resolve to now
@@ -636,32 +647,56 @@ enum Applies {
     SavedSettings,
 }
 
-/// The context check for `capacity`, which the saved settings and receipts
+/// The capacity check for `view`, which the saved settings and receipts
 /// resolve to now, against `live`, the running daemon's ceiling, which can
 /// be older.
-fn context_detail(
-    capacity: &ContextCapacity,
-    applies: Applies,
-    live: Option<u64>,
-) -> (Status, String) {
-    let mut status = if capacity.ignored.is_some() {
-        Status::Notice
+fn capacity_detail(view: &CapacityView, applies: Applies, live: Option<u64>) -> (Status, String) {
+    let capacity = &view.capacity;
+    let mut status = Status::Ok;
+    let requested = if capacity.automatic {
+        "automatic".to_owned()
+    } else if view.managed() {
+        format!(
+            "{} tokens (context_tokens pin)",
+            grouped(capacity.configured)
+        )
     } else {
-        Status::Ok
-    };
-    let when = if live == Some(capacity.limit) {
-        "the running daemon uses"
-    } else if applies == Applies::EngineStart {
-        "the next engine start uses"
-    } else {
-        "the next daemon start uses"
+        format!(
+            "{} tokens (the endpoint's context)",
+            grouped(capacity.configured)
+        )
     };
     let mut detail = format!(
-        "Requested {} tokens; {when} an effective ceiling of {} tokens ({}).",
-        grouped(capacity.configured),
-        grouped(capacity.limit),
-        capacity.cause()
+        "Context ceiling {}; requested {requested}. {}.",
+        view.ceiling(),
+        view.instances()
     );
+    let fallback = capacity.automatic && view.unmeasured();
+    if let Some(problem) = view.receipt_problem() {
+        status = Status::Notice;
+        detail.push(' ');
+        detail.push_str(&problem);
+        detail.push_str(&format!(" Using {} tokens", grouped(capacity.limit)));
+        detail.push_str(if fallback {
+            ", the conservative default, until it is measured again."
+        } else {
+            "."
+        });
+    } else if fallback && view.managed() {
+        status = Status::Notice;
+    }
+    if (fallback || view.receipt_problem().is_some()) && view.managed() {
+        detail.push_str(" Run `quip probe` to measure the largest context this host holds.");
+    }
+    if let Some(notice) = view.last_run_notice() {
+        status = Status::Notice;
+        detail.push(' ');
+        detail.push_str(&notice);
+    }
+    for unreadable in &view.unreadable {
+        status = Status::Notice;
+        detail.push_str(&format!(" Unreadable {unreadable}."));
+    }
     if let Some(live) = live.filter(|live| *live != capacity.limit) {
         status = Status::Notice;
         let live = grouped(live);
@@ -827,10 +862,18 @@ fn check_backend(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capacity_view::{
+        Change, Parts, stale_changes,
+        tests::{MEASURED_AT, mac_target, receipt, view},
+    };
     use quip_runtime::{
-        capacity::host::{
-            EligibilityOptions, GpuInventory, HostFacts, LinuxFacts, PlatformFacts,
-            gpu::{ComputeMode, GpuComputeApp, GpuDetails, GpuDevice, GpuFreeMemory, GpuUsage},
+        capacity::{
+            AppliedCapacity, CAPACITY_RECORD_SCHEMA_VERSION, CapacityProbeReport, CapacityReceipt,
+            HostFact, ProbeDecision, ProbePhase, ProbeRun, ReceiptLookup, fingerprint,
+            host::{
+                EligibilityOptions, GpuInventory, HostFacts, LinuxFacts, PlatformFacts,
+                gpu::{ComputeMode, GpuComputeApp, GpuDetails, GpuDevice, GpuFreeMemory, GpuUsage},
+            },
         },
         service::{CommandFuture, CommandOutput, ManagerCommand},
     };
@@ -954,35 +997,278 @@ mod tests {
         }
     }
 
+    /// A report of `receipt`'s measurement on a host with `facts`.
+    fn probe_report(receipt: &CapacityReceipt, facts: Vec<HostFact>) -> CapacityProbeReport {
+        CapacityProbeReport {
+            schema_version: CAPACITY_RECORD_SCHEMA_VERSION,
+            run_id: "r1".into(),
+            probe_version: 1,
+            build: "quip 0.1.0 (unknown)".into(),
+            measured_at_ms: receipt.measured_at_ms,
+            duration_ms: 1,
+            profile: receipt.profile.clone(),
+            host_facts: facts,
+            conditions: Default::default(),
+            steps: Vec::new(),
+            memory_model: None,
+            vram_model: None,
+            decision: ProbeDecision {
+                context_tokens: receipt.context_tokens,
+                output_tokens: 32_768,
+                instances: receipt.profile.instances,
+                parallel: 1,
+                quantization: None,
+                ple_ssd_offload: false,
+                limited_by: "fixture".into(),
+                reasons: Vec::new(),
+            },
+            alternatives: Vec::new(),
+            quantizations: Vec::new(),
+        }
+    }
+
+    fn run(phase: ProbePhase, detail: &str) -> ProbeRun {
+        ProbeRun {
+            schema_version: CAPACITY_RECORD_SCHEMA_VERSION,
+            run_id: "r2".into(),
+            phase,
+            backend: "omlx".into(),
+            model: "qwen4-abliterated".into(),
+            started_at_ms: MEASURED_AT,
+            updated_at_ms: MEASURED_AT,
+            engine: None,
+            previous_receipt: None,
+            candidate: None,
+            detail: Some(detail.into()),
+            measurements: None,
+        }
+    }
+
+    const CHOOSE: &str = " Chats can choose a lower ceiling in /model.";
+    const PROBE: &str = " Run `quip probe` to measure the largest context this host holds.";
+
+    /// The capacity check names the ceiling and where it comes from for
+    /// each receipt state: a measurement, a stale one with the changed
+    /// fact, none, one below the minimum, and a context pin.
     #[test]
-    fn a_managed_engine_applies_a_new_context_at_its_next_start() {
-        let capacity = ContextCapacity::configured(65_536);
-        let resolved = "Requested 65,536 tokens; {} an effective ceiling of 65,536 tokens \
-                        (configured backend limit; not measured on this host).";
-        let choose = " Chats can choose a lower ceiling in /model.";
+    fn the_capacity_check_explains_each_receipt_state() {
+        let target = mac_target(true);
+        let measured = receipt(&target, 589_824);
+        let check = |lookup, parts| {
+            capacity_detail(
+                &view(target.clone(), lookup, parts),
+                Applies::EngineStart,
+                None,
+            )
+        };
         assert_eq!(
-            context_detail(&capacity, Applies::EngineStart, None),
+            check(
+                ReceiptLookup::Matched(measured.clone()),
+                Parts {
+                    report: Some(probe_report(&measured, Vec::new())),
+                    ..Parts::default()
+                }
+            ),
             (
                 Status::Ok,
-                resolved.replace("{}", "the next engine start uses") + choose
+                "Context ceiling 589,824 tokens (measured 2026-12-09, probe v1); requested \
+                 automatic. 1 instance (recommended 1)."
+                    .to_owned()
+                    + CHOOSE
             )
         );
+
+        let fallback = "Context ceiling 262,144 tokens (conservative default; not measured); \
+                        requested automatic. 1 instance (automatic).";
         assert_eq!(
-            context_detail(&capacity, Applies::EngineStart, Some(65_536)),
-            (
-                Status::Ok,
-                resolved.replace("{}", "the running daemon uses") + choose
-            )
+            check(ReceiptLookup::Missing, Parts::default()),
+            (Status::Notice, fallback.to_owned() + PROBE + CHOOSE)
         );
         assert_eq!(
-            context_detail(&capacity, Applies::EngineStart, Some(32_768)),
+            check(
+                ReceiptLookup::Stale {
+                    receipt: measured.clone(),
+                    changed: Default::default(),
+                },
+                Parts {
+                    changes: vec![Change {
+                        label: "driver".into(),
+                        before: "595.91.07".into(),
+                        after: "600.12.01".into(),
+                    }],
+                    ..Parts::default()
+                }
+            ),
             (
                 Status::Notice,
-                resolved.replace("{}", "the next engine start uses")
+                fallback.to_owned()
+                    + " The saved measurement of 589,824 tokens from 2026-12-09 is for another \
+                       profile: driver 595.91.07 → 600.12.01. Using 262,144 tokens, the \
+                       conservative default, until it is measured again."
+                    + PROBE
+                    + CHOOSE
+            )
+        );
+        let small = receipt(&target, 8_192);
+        assert_eq!(
+            check(ReceiptLookup::BelowMinimum(small), Parts::default()),
+            (
+                Status::Notice,
+                fallback.to_owned()
+                    + " The saved measurement of 8,192 tokens is below the 16,384-token minimum \
+                       and is ignored. Using 262,144 tokens, the conservative default, until it \
+                       is measured again."
+                    + PROBE
+                    + CHOOSE
+            )
+        );
+
+        // A pin below the measurement sets the ceiling; without a
+        // measurement it is still the pin, and nothing asks for a probe.
+        let pinned = mac_target(false);
+        let check_pinned = |lookup| {
+            capacity_detail(
+                &view(pinned.clone(), lookup, Parts::default()),
+                Applies::EngineStart,
+                None,
+            )
+        };
+        assert_eq!(
+            check_pinned(ReceiptLookup::Matched(receipt(&pinned, 589_824))),
+            (
+                Status::Ok,
+                "Context ceiling 524,288 tokens (the context pin; measured 589,824 on \
+                 2026-12-09, probe v1); requested 524,288 tokens (context_tokens pin). 1 instance \
+                 (automatic)."
+                    .to_owned()
+                    + CHOOSE
+            )
+        );
+        assert_eq!(
+            check_pinned(ReceiptLookup::Missing),
+            (
+                Status::Ok,
+                "Context ceiling 524,288 tokens (configured backend limit; not measured on this \
+                 host); requested 524,288 tokens (context_tokens pin). 1 instance (automatic)."
+                    .to_owned()
+                    + CHOOSE
+            )
+        );
+    }
+
+    /// The JSON carries the receipt, pins, fallback, stale fields, last run
+    /// and the last launch, and no GPU UUID beyond its last four characters.
+    #[test]
+    fn the_capacity_json_names_its_sources_and_cuts_gpu_uuids() {
+        let uuid = |tail: &str| format!("GPU-0b3c56a1-1111-2222-3333-44445555{tail}");
+        let facts = |tail: &str| {
+            vec![
+                HostFact::new("os", "linux"),
+                HostFact::new("gpu.0.model", "NVIDIA GeForce RTX 4090"),
+                HostFact::new("gpu.0.uuid", uuid(tail)),
+            ]
+        };
+        let mut target = mac_target(true);
+        let mut measured_profile = target.profile.clone();
+        measured_profile.host = fingerprint(&facts("6789"));
+        target.profile.host = fingerprint(&facts("4321"));
+        let measured = CapacityReceipt::new(
+            measured_profile,
+            184_320,
+            MEASURED_AT,
+            "quip-probe v1 llama k=1: fixture; run r1",
+        );
+        let report = probe_report(&measured, facts("6789"));
+        let changes = stale_changes(&measured, Some(&report), &target, &facts("4321"));
+        assert_eq!(
+            changes,
+            [Change {
+                label: "GPU UUID".into(),
+                before: "…6789".into(),
+                after: "…4321".into(),
+            }]
+        );
+        let lookup = ReceiptLookup::Stale {
+            receipt: measured.clone(),
+            changed: Default::default(),
+        };
+        let applied = AppliedCapacity::new(
+            &target.profile,
+            &lookup,
+            &target.resolve_lookup(lookup.clone()),
+            1,
+            MEASURED_AT,
+        );
+        let view = view(
+            target.clone(),
+            lookup,
+            Parts {
+                changes,
+                pins: crate::capacity_view::Pins {
+                    instances: Some(1),
+                    ..Default::default()
+                },
+                report: Some(report),
+                run: Some(run(
+                    ProbePhase::Deferred,
+                    &format!("{} was in use by another process.", uuid("6789")),
+                )),
+                applied: Some(applied),
+                unreadable: Vec::new(),
+            },
+        );
+        let (status, detail) = capacity_detail(&view, Applies::EngineStart, None);
+        assert_eq!(status, Status::Notice);
+        assert!(
+            detail.contains("for another profile: GPU UUID …6789 → …4321. Using 262,144 tokens")
+                && detail.contains(
+                    "The last probe was deferred on 2026-12-09: GPU …6789 was in use by another \
+                 process."
+                ),
+            "{detail}"
+        );
+        let json = view.json();
+        let text = json.to_string();
+        assert!(!text.contains("0b3c56a1"), "{text}");
+        assert_eq!(json["receipt"]["state"], "stale");
+        assert_eq!(json["receipt"]["measured_at"], MEASURED_AT);
+        assert_eq!(
+            json["receipt"]["method"],
+            "quip-probe v1 llama k=1: fixture; run r1"
+        );
+        assert_eq!(json["pins"]["instances"], 1);
+        assert!(json["pins"]["context_tokens"].is_null());
+        assert_eq!(json["fallback"]["context_tokens"], 262_144);
+        assert_eq!(json["fallback"]["applies"], true);
+        assert_eq!(json["stale_fields"][0]["field"], "GPU UUID");
+        assert_eq!(json["stale_fields"][0]["after"], "…4321");
+        assert_eq!(json["last_run"]["phase"], "deferred");
+        assert_eq!(json["last_run"]["run_id"], "r2");
+        assert_eq!(json["health"]["context_tokens"], 262_144);
+        assert_eq!(json["health"]["receipt_applied"], false);
+        assert_eq!(json["context_tokens"], 262_144);
+    }
+
+    #[test]
+    fn a_managed_engine_applies_a_new_context_at_its_next_start() {
+        let target = mac_target(false);
+        let view = view(target, ReceiptLookup::Missing, Parts::default());
+        let resolved = "Context ceiling 524,288 tokens (configured backend limit; not measured on \
+                        this host); requested 524,288 tokens (context_tokens pin). 1 instance \
+                        (automatic).";
+        assert_eq!(
+            capacity_detail(&view, Applies::EngineStart, Some(524_288)),
+            (Status::Ok, resolved.to_owned() + CHOOSE)
+        );
+        assert_eq!(
+            capacity_detail(&view, Applies::EngineStart, Some(32_768)),
+            (
+                Status::Notice,
+                resolved.to_owned()
                     + " The running engine uses 32,768 tokens. The daemon reads capacity \
                        receipts each time it starts the engine, so `quip engine restart` \
                        applies a new one; settings apply when the daemon starts."
-                    + choose
+                    + CHOOSE
             )
         );
     }
@@ -1029,24 +1315,19 @@ mod tests {
     /// daemon start, not at `quip engine restart`.
     #[test]
     fn saved_settings_the_running_daemon_has_not_applied_wait_for_a_daemon_start() {
-        let capacity = ContextCapacity::configured(65_536);
+        let view = view(mac_target(false), ReceiptLookup::Missing, Parts::default());
         assert_eq!(
-            context_detail(&capacity, Applies::SavedSettings, Some(1_048_576)),
+            capacity_detail(&view, Applies::SavedSettings, Some(1_048_576)),
             (
                 Status::Notice,
-                "Requested 65,536 tokens; the next daemon start uses an effective ceiling of \
-                 65,536 tokens (configured backend limit; not measured on this host). The \
-                 running engine uses 1,048,576 tokens. The running daemon has not applied the \
-                 saved settings, so `quip engine restart` still uses the settings it started \
-                 with; restart the daemon to apply them. Chats can choose a lower ceiling in \
-                 /model."
+                "Context ceiling 524,288 tokens (configured backend limit; not measured on this \
+                 host); requested 524,288 tokens (context_tokens pin). 1 instance (automatic). \
+                 The running engine uses 1,048,576 tokens. The running daemon has not applied \
+                 the saved settings, so `quip engine restart` still uses the settings it \
+                 started with; restart the daemon to apply them. Chats can choose a lower \
+                 ceiling in /model."
                     .into()
             )
-        );
-        assert!(
-            context_detail(&capacity, Applies::SavedSettings, None)
-                .1
-                .contains("the next daemon start uses")
         );
 
         let stamp = |revision| SettingsStamp {

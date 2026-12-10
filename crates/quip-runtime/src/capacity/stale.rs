@@ -62,7 +62,8 @@ pub fn staleness(
     staleness_with_facts(receipt, report, target, &host_facts())
 }
 
-pub(super) fn staleness_with_facts(
+/// [`staleness`] against `current_facts` instead of this host's facts now.
+pub fn staleness_with_facts(
     receipt: &CapacityReceipt,
     report: Option<&CapacityProbeReport>,
     target: &CapacityTarget,

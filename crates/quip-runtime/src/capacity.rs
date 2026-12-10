@@ -40,7 +40,7 @@ pub use records::{
     append_capacity_event, read_applied, read_candidate, read_capacity_history, read_probe_run,
     read_report, report_path, write_applied, write_candidate, write_probe_run, write_report,
 };
-pub use stale::{StaleChange, StaleField, staleness};
+pub use stale::{StaleChange, StaleField, staleness, staleness_with_facts};
 
 use crate::{
     capacity::host::HostFacts,

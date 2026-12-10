@@ -239,13 +239,17 @@ fn doctor_compares_live_startup_settings_and_keeps_endpoint_secrets_private() {
     );
 }
 
-fn context_detail(report: &Value) -> (&str, &str) {
-    let check = report["checks"]
+fn capacity_check(report: &Value) -> &Value {
+    report["checks"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|check| check["name"] == "context")
-        .unwrap();
+        .find(|check| check["name"] == "capacity")
+        .unwrap()
+}
+
+fn capacity_detail(report: &Value) -> (&str, &str) {
+    let check = capacity_check(report);
     (
         check["status"].as_str().unwrap(),
         check["detail"].as_str().unwrap(),
@@ -278,12 +282,17 @@ fn doctor_reports_requested_and_effective_context_ceilings() {
     };
     let configured = report(&paths);
     assert_eq!(
-        context_detail(&configured),
+        capacity_detail(&configured),
         (
             "ok",
-            "Requested 200,000 tokens; the next daemon start uses an effective ceiling of 200,000 tokens (configured backend limit; not measured on this host). Chats can choose a lower ceiling in /model."
+            "Context ceiling 200,000 tokens (configured backend limit; not measured on this host); requested 200,000 tokens (the endpoint's context). 1 instance. Chats can choose a lower ceiling in /model."
         )
     );
+    let data = &capacity_check(&configured)["data"];
+    assert_eq!(data["receipt"]["state"], "missing");
+    assert_eq!(data["pins"]["context_tokens"], 200_000);
+    assert_eq!(data["fallback"]["applies"], false);
+    assert!(data["last_run"].is_null() && data["health"].is_null());
     assert!(!paths.state.exists(), "doctor must not create state");
 
     let target = CapacityTarget::for_settings(&settings).unwrap();
@@ -299,12 +308,16 @@ fn doctor_reports_requested_and_effective_context_ceilings() {
     assert!(!receipt_text.contains("quip-doctor-private"));
     let measured = report(&paths);
     assert_eq!(
-        context_detail(&measured),
+        capacity_detail(&measured),
         (
             "ok",
-            "Requested 200,000 tokens; the next daemon start uses an effective ceiling of 65,536 tokens (measured on 2026-12-09). Chats can choose a lower ceiling in /model."
+            "Context ceiling 65,536 tokens (measured 2026-12-09); requested 200,000 tokens (the endpoint's context). 1 instance. Chats can choose a lower ceiling in /model."
         )
     );
+    let data = &capacity_check(&measured)["data"];
+    assert_eq!(data["receipt"]["state"], "matched");
+    assert_eq!(data["receipt"]["measured_at"], 1_796_774_400_000_u64);
+    assert_eq!(data["receipt"]["method"], "test");
 
     let other_host = CapacityReceipt::new(
         CapacityProfile {
@@ -317,13 +330,22 @@ fn doctor_reports_requested_and_effective_context_ceilings() {
     );
     write_receipt(&paths.state, &other_host).unwrap();
     let stale = report(&paths);
-    let (status, detail) = context_detail(&stale);
+    let (status, detail) = capacity_detail(&stale);
     assert_eq!(status, "notice");
     assert!(
-        detail.contains("effective ceiling of 200,000 tokens"),
+        detail.starts_with("Context ceiling 200,000 tokens"),
         "{detail}"
     );
-    assert!(detail.contains("another host or profile"), "{detail}");
+    assert!(
+        detail.contains(
+            "The saved measurement of 65,536 tokens from 2026-12-09 is for another profile: host \
+             sha256:another-…"
+        ),
+        "{detail}"
+    );
+    let data = &capacity_check(&stale)["data"];
+    assert_eq!(data["receipt"]["state"], "stale");
+    assert_eq!(data["stale_fields"][0]["field"], "host");
 
     // A receipt below the usable minimum is ignored and reported.
     let small = CapacityReceipt::new(
@@ -341,11 +363,15 @@ fn doctor_reports_requested_and_effective_context_ceilings() {
     )
     .unwrap();
     let below = report(&paths);
-    let (status, detail) = context_detail(&below);
+    let (status, detail) = capacity_detail(&below);
     assert_eq!(status, "notice");
     assert!(
-        detail.contains("effective ceiling of 200,000 tokens"),
+        detail.starts_with("Context ceiling 200,000 tokens"),
         "{detail}"
+    );
+    assert_eq!(
+        capacity_check(&below)["data"]["receipt"]["state"],
+        "below_minimum"
     );
     assert!(
         detail.contains("below the 16,384-token minimum"),
@@ -383,10 +409,10 @@ fn doctor_says_when_the_running_daemon_uses_an_older_context_ceiling() {
     };
     let current = report();
     assert_eq!(
-        context_detail(&current),
+        capacity_detail(&current),
         (
             "ok",
-            "Requested 200,000 tokens; the running daemon uses an effective ceiling of 200,000 tokens (configured backend limit; not measured on this host). Chats can choose a lower ceiling in /model."
+            "Context ceiling 200,000 tokens (configured backend limit; not measured on this host); requested 200,000 tokens (the endpoint's context). 1 instance. Chats can choose a lower ceiling in /model."
         )
     );
 
@@ -399,10 +425,10 @@ fn doctor_says_when_the_running_daemon_uses_an_older_context_ceiling() {
     .unwrap();
     let measured = report();
     assert_eq!(
-        context_detail(&measured),
+        capacity_detail(&measured),
         (
             "notice",
-            "Requested 200,000 tokens; the next daemon start uses an effective ceiling of 65,536 tokens (measured on 2026-12-09). The running daemon uses 200,000 tokens; it reads settings and capacity receipts when it starts. Chats can choose a lower ceiling in /model."
+            "Context ceiling 65,536 tokens (measured 2026-12-09); requested 200,000 tokens (the endpoint's context). 1 instance. The running daemon uses 200,000 tokens; it reads settings and capacity receipts when it starts. Chats can choose a lower ceiling in /model."
         )
     );
     assert_eq!(

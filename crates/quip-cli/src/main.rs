@@ -9,6 +9,7 @@ use std::{
 
 mod agent_cli;
 mod asset_download;
+mod capacity_view;
 mod daemon_cli;
 mod doctor_cli;
 mod engine_cli;
@@ -587,14 +588,27 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         Action::Status => {
             let mut client = Client::connect(&paths).await?;
             let mut status = serde_json::to_value(client.request(ClientAction::Status).await?)?;
-            if let Some(wait) = engine_gpu_wait(&mut client).await
-                && let Some(data) = status
-                    .get_mut("data")
-                    .and_then(serde_json::Value::as_object_mut)
+            let gpu_wait = engine_gpu_wait(&mut client).await;
+            let capacity = capacity_line(&paths, &mut client).await;
+            if let Some(data) = status
+                .get_mut("data")
+                .and_then(serde_json::Value::as_object_mut)
             {
-                data.insert("gpu_wait".into(), wait.into());
+                if let Some(wait) = gpu_wait {
+                    data.insert("gpu_wait".into(), wait.into());
+                }
+                if let Some(line) = &capacity {
+                    data.insert("capacity".into(), line.clone().into());
+                }
             }
             println!("{}", serde_json::to_string_pretty(&status)?);
+            // The JSON stays parseable; a person at a terminal also sees
+            // the line.
+            if let Some(line) = capacity
+                && std::io::IsTerminal::is_terminal(&std::io::stderr())
+            {
+                eprintln!("{line}");
+            }
         }
         Action::Session {
             command: SessionAction::Import { path, cwd },
@@ -664,6 +678,28 @@ async fn engine_gpu_wait(client: &mut Client) -> Option<String> {
         Ok(Ok(ServerResult::Engine(status))) => status.gpu_wait,
         _ => None,
     }
+}
+
+/// `quip status`'s capacity line: the daemon's capacity and running probe,
+/// or what the saved settings and receipts give when the daemon does not
+/// answer, as a daemon from before the capacity protocol does not.
+async fn capacity_line(paths: &RuntimePaths, client: &mut Client) -> Option<String> {
+    let request = client.request(ClientAction::Capacity(Box::new(CapacityCommand::Status)));
+    let live = match tokio::time::timeout(ENGINE_STATUS_TIMEOUT, request).await {
+        Ok(Ok(ServerResult::Capacity(status))) => Some(*status),
+        _ => None,
+    };
+    let view = if live.as_ref().is_some_and(|status| status.current.is_some()) {
+        None
+    } else {
+        quip_runtime::SettingsStore::open(&paths.config)
+            .and_then(|store| store.load())
+            .ok()
+            .and_then(|snapshot| {
+                capacity_view::CapacityView::read(&snapshot.settings, &paths.state, &paths.config)
+            })
+    };
+    capacity_view::status_line(live.as_ref(), view.as_ref())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

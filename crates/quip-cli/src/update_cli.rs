@@ -1,6 +1,6 @@
 //! Apply an approved binary to the user service and its PATH entry.
 
-use crate::source_update;
+use crate::{capacity_view::CapacityView, source_update};
 use clap::Args;
 use quip_runtime::{
     RuntimePaths,
@@ -143,6 +143,11 @@ pub(crate) async fn run(paths: RuntimePaths, options: UpdateArgs) -> Result<()> 
         {
             Ok(Some(status)) => {
                 println!("{}", serde_json::to_string_pretty(&status)?);
+                if !options.automatic
+                    && let Some(notice) = capacity_notice(&paths)
+                {
+                    eprintln!("{notice}");
+                }
                 return Ok(());
             }
             Ok(None) => {
@@ -165,6 +170,18 @@ pub(crate) async fn run(paths: RuntimePaths, options: UpdateArgs) -> Result<()> 
             Err(error) => return Err(error),
         }
     }
+}
+
+/// What the activated daemon's capacity means for chats when it has no
+/// measurement for this host: a conservative ceiling, compaction above it,
+/// and `quip probe` to measure (design section 6.4 and Q16).
+fn capacity_notice(paths: &RuntimePaths) -> Option<String> {
+    let settings = quip_runtime::settings::SettingsStore::open(&paths.config)
+        .ok()?
+        .load()
+        .ok()?
+        .settings;
+    CapacityView::read(&settings, &paths.state, &paths.config)?.update_notice()
 }
 
 async fn discover(
