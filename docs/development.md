@@ -779,7 +779,9 @@ Mail to a root chat the user paused is held until the user resumes it. Check
 **Paused chats answer agent mail in one turn** under **Agent permissions and
 coordination** in `/settings`, or set `paused_root = "one_turn"` under
 `[agents.mail]` in `~/.quip/settings.toml`, to give such a root one answering
-turn instead. Mail to a root whose turn is blocked or
+turn instead. What you type while it answers is queued, as for any paused chat,
+and is sent when you resume the chat with `/run-resume`; the answering turn
+leaves the chat paused. Mail to a root whose turn is blocked or
 interrupted is held, and the result names the reason. A root whose goal is
 blocked, other than by an unknown effect, gets one answering turn for mail, and
 its goal stays blocked. A paused goal holds mail. A goal attempt that mail

@@ -1333,3 +1333,86 @@ fn an_answer_run_counts_its_requests_across_restarts() {
     let resumed = claim(&mut fixture, child.id, 12).expect("the answer run resumes");
     assert_eq!(resumed.answer.unwrap().requests, 3);
 }
+
+/// What the user types while a paused root answers mail waits, like input
+/// to any paused chat, until the user resumes the chat: the answer run
+/// answers its mail and the chat stays paused.
+#[test]
+fn input_typed_during_a_paused_roots_answer_run_waits_for_the_resume() {
+    let mut fixture = Fixture::new();
+    let (root, branch) = (fixture.root, fixture.branch);
+    let (child, _, actor) = running(&mut fixture);
+    let root_lease = fixture.run(root, branch);
+    let question = accepted(
+        fixture
+            .operation(
+                actor,
+                &send(child.id, root, MailKind::Question, None, "Which file?"),
+            )
+            .unwrap(),
+    );
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::RequestRunPause { lease: root_lease }),
+            8,
+        )
+        .unwrap();
+    run_state(&mut fixture, root_lease, RunState::Paused);
+    let AgentClaim::Started(answer) = fixture
+        .store
+        .try_claim_agent_turn_with(root, "fixture-qwen", PausedRootMail::OneTurn, 10)
+        .unwrap()
+    else {
+        panic!("expected an answer run");
+    };
+    let lease = answer.run.lease();
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::QueueInput {
+                session_id: root,
+                branch_id: branch,
+                lease,
+                input: QueuedInput {
+                    id: NodeId::new(),
+                    kind: QueuedInputKind::Steering,
+                    text: "Also check the tests.".into(),
+                    expanded: None,
+                    attachments: Vec::new(),
+                },
+            }),
+            11,
+        )
+        .unwrap();
+    assert!(matches!(
+        fixture.store.advance_input(lease, false, 12).unwrap(),
+        InputAdvance::Empty
+    ));
+    consume(&mut fixture, root, branch, lease, question.item.sequence);
+    let InputAdvance::Finished(ended) = fixture.store.advance_input(lease, true, 13).unwrap() else {
+        panic!("expected the answer run to end");
+    };
+    assert_eq!(ended.state, RunState::Paused);
+    fixture.store.settle_agent_turn(ended.id, 13).unwrap();
+    assert_eq!(fixture.store.queued_inputs(root, branch).unwrap().len(), 1);
+    // The user's resume sends it.
+    let receipt = fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::ResumeRun {
+                run_id: ended.id,
+                expected_epoch: ended.epoch,
+            }),
+            14,
+        )
+        .unwrap();
+    let CommandResult::Run(resumed) = receipt.result else {
+        panic!("expected the resumed run");
+    };
+    assert!(matches!(
+        fixture.store.advance_input(resumed.lease(), false, 15).unwrap(),
+        InputAdvance::Appended
+    ));
+    assert!(fixture.store.queued_inputs(root, branch).unwrap().is_empty());
+}
