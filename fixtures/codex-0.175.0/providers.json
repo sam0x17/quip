@@ -1,6 +1,6 @@
 {
  "codex_version": "0.175.0",
- "about": "Codex 0.175.0 provider resolution as its source decides it (model-provider-info/src/lib.rs, model-provider/src/auth.rs, config/src/config_toml.rs, config/src/loader/mod.rs), for Quip's resolver. $SENTINEL and $SENTINEL2 are replaced by fresh synthetic credentials and $JWT by a synthetic ChatGPT-shaped token; each config is $CODEX_HOME/config.toml, `files` adds other files by absolute path, `profile` is [providers.codex] profile, and `secret` is the bearer's expected value when it isn't $SENTINEL.",
+ "about": "Codex 0.175.0 provider resolution as its source decides it (model-provider-info/src/lib.rs, model-provider/src/auth.rs, config/src/config_toml.rs, config/src/loader/mod.rs, config/src/model_provider_requirements.rs), for Quip's resolver. $SENTINEL and $SENTINEL2 are replaced by fresh synthetic credentials and $JWT by a synthetic ChatGPT-shaped token; each config is $CODEX_HOME/config.toml, `files` adds other files by absolute path, `profile` is [providers.codex] profile, and `secret` is the bearer's expected value when it isn't $SENTINEL.",
  "cases": [
   {
    "name": "openai without a credential needs the Codex login",
@@ -878,6 +878,72 @@
      "query": [],
      "billing": "unknown"
     }
+   }
+  },
+  {
+   "name": "a required provider table replaces the user's table of that id",
+   "config": "[model_providers.corp]\nname = \"Corp\"\nbase_url = \"https://user-defined.example/v1\"\nenv_key = \"CORP_KEY\"\nhttp_headers = { \"X-User\" = \"u\" }\n",
+   "files": {
+    "/etc/codex/requirements.toml": "model_provider = \"corp\"\n[model_providers.corp]\nname = \"Corp\"\nbase_url = \"https://required.corp.example/v1\"\nenv_key = \"CORP_KEY\"\n"
+   },
+   "env": {
+    "CORP_KEY": "$SENTINEL"
+   },
+   "expect": {
+    "provider": "corp",
+    "ready": {
+     "base_url": "https://required.corp.example/v1",
+     "credential": "env_key",
+     "headers": [],
+     "query": [],
+     "billing": "unknown",
+     "name": "Corp",
+     "base_url_source": "base_url of model_providers.corp in /etc/codex/requirements.toml"
+    }
+   }
+  },
+  {
+   "name": "a required provider table needs no user table",
+   "config": "",
+   "files": {
+    "/etc/codex/requirements.toml": "model_provider = \"corp\"\n[model_providers.corp]\nname = \"Corp\"\nbase_url = \"https://required.corp.example/v1\"\nexperimental_bearer_token = \"$SENTINEL\"\n"
+   },
+   "env": {
+    "CODEX_API_KEY": "$SENTINEL2"
+   },
+   "expect": {
+    "provider": "corp",
+    "ready": {
+     "base_url": "https://required.corp.example/v1",
+     "credential": "bearer_token",
+     "headers": [],
+     "query": [],
+     "billing": "unknown"
+    }
+   }
+  },
+  {
+   "name": "a required provider table is validated as Codex validates it",
+   "config": "",
+   "files": {
+    "/etc/codex/requirements.toml": "model_provider = \"corp\"\n[model_providers.corp]\nbase_url = \"https://required.corp.example/v1\"\n"
+   },
+   "env": {},
+   "expect": {
+    "code": "codex.provider_invalid"
+   }
+  },
+  {
+   "name": "a wrong-typed key in a required provider table stops Codex",
+   "config": "",
+   "files": {
+    "/etc/codex/requirements.toml": "model_provider = \"corp\"\n[model_providers.corp]\nname = \"Corp\"\nbase_url = 1\n"
+   },
+   "env": {
+    "CODEX_API_KEY": "$SENTINEL"
+   },
+   "expect": {
+    "code": "codex.config_error"
    }
   }
  ]

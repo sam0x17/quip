@@ -6,7 +6,9 @@
 //! tables, `openai_base_url` and `chatgpt_base_url` of the system, user,
 //! profile and managed layers (project layers can't set them), with every
 //! value that can hold a credential in a [`Secret`]. Tables merge key by key
-//! across layers, as Codex merges its TOML layers.
+//! across layers, as Codex merges its TOML layers, and a table of the same
+//! id in `requirements.toml` then replaces the merged one, as Codex's
+//! `model_provider_requirements::apply` does.
 //!
 //! [`resolve`] then decides, in order:
 //!
@@ -247,15 +249,20 @@ impl CodexConfig {
         let mut openai_base_url = None;
         let mut chatgpt_base_url = None;
         for (visited, file, secrets) in files {
-            if visited != VisitedFile::Requirements {
-                for (id, mut table) in secrets.tables {
-                    table.base_url_file = table.base_url.as_ref().map(|_| file.clone());
-                    table.bearer_file = table.bearer.as_ref().map(|_| file.clone());
+            let required = visited == VisitedFile::Requirements;
+            for (id, mut table) in secrets.tables {
+                table.base_url_file = table.base_url.as_ref().map(|_| file.clone());
+                table.bearer_file = table.bearer.as_ref().map(|_| file.clone());
+                if required {
+                    // A required table replaces the layers' table of its id
+                    // whole (`model_provider_requirements::apply`).
+                    tables.insert(id, table);
+                } else {
                     tables.entry(id).or_default().merge(table);
                 }
-                if let Some(url) = secrets.openai_base_url {
-                    openai_base_url = Some((url, file.clone()));
-                }
+            }
+            if !required && let Some(url) = secrets.openai_base_url {
+                openai_base_url = Some((url, file.clone()));
             }
             if let Some(url) = secrets.chatgpt_base_url {
                 chatgpt_base_url = Some((url, file.clone()));
@@ -473,12 +480,11 @@ impl SecretReader<'_, '_> {
             chatgpt_base_url: self.secret(root, "chatgpt_base_url", "chatgpt_base_url"),
             ..LayerSecrets::default()
         };
-        if visited == VisitedFile::Requirements {
-            return secrets;
+        if visited != VisitedFile::Requirements {
+            secrets.openai_base_url = self
+                .secret(root, "openai_base_url", "openai_base_url")
+                .filter(|url| !url.value().trim().is_empty());
         }
-        secrets.openai_base_url = self
-            .secret(root, "openai_base_url", "openai_base_url")
-            .filter(|url| !url.value().trim().is_empty());
         let Some(item) = root.get("model_providers") else {
             return secrets;
         };
