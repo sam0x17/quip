@@ -168,17 +168,20 @@ to an apply class:
 | Class | Settings | Takes effect |
 |---|---|---|
 | `client` | `auto_update`, `external_editor`, `[appearance]` | In the terminal that saved it; other terminals when they start |
-| `next_use` | `lightpanda`, `[agents]`, `[mcp]`, `[extensions]`, `prompt_paths` | The next time the daemon uses it, such as before a tool call |
+| `immediate` | `[agents.permissions]`, `lightpanda` | At the daemon's next check: the next tool call and the tool list of the next model request, also in running chats and for a request already waiting for an inference slot. A goal blocked on a permission resumes when it is granted |
+| `next_use` | the rest of `[agents]`, `[mcp]`, `[extensions]`, `prompt_paths` | The next time the daemon uses it, such as before a tool call |
 | `next_turn` | `system_prompt`, `[skills]` | When the next turn starts; a running turn keeps its prompt and skills |
 | `next_daemon_start` | `[execution]`, `[model_storage]`, `lightpanda_executable`, `lightpanda_idle_timeout_seconds` | When the daemon next starts |
 | `unused` | `[context]`, `[thinking]`, `[goals]`, `[ui]`, `[images]` | Saved; nothing reads them yet |
 
 Each edit prints a receipt with the new `desired_stamp`, an `activation` naming
 the slowest class among the changes (or `none`), and a `changes` list of
-`{path, class}` for every changed key. The classes are this build's. A running
-daemon from before live settings reads `next_turn` settings only when it
-starts, so with such a daemon `activation` is `next_daemon_start` instead of
-`next_turn`. `settings show --json` prints the saved
+`{path, class}` for every changed key. Turning off the shell alone, for
+example, reads `"activation": "immediate"` with the change
+`{"path": "agents.permissions.shell", "class": "immediate"}`. The classes are
+this build's. A running daemon from before live settings reads `next_turn`
+settings only when it starts, so with such a daemon `activation` is
+`next_daemon_start` instead of `next_turn`. `settings show --json` prints the saved
 settings, `applied_record` (the daemon's startup record), `apply_classes` (the
 table above) and `live`. `live` is `null` when no daemon answers within two
 seconds. Otherwise it holds `settings`, the daemon's two applied revisions, and
@@ -187,8 +190,10 @@ seconds. Otherwise it holds `settings`, the daemon's two applied revisions, and
 `unrecorded`. `structural` is the revision the daemon started from. `hot` is
 the newest valid saved revision whose other settings are in effect.
 `restart_pending` lists saved paths that differ from `structural` and need a
-restart. If the saved file becomes invalid or is removed, the daemon keeps its
-last valid settings and reports the error, which names keys but never values.
+restart: only `next_daemon_start` paths, so a permission or other live change
+saved since the daemon started never makes it look out of date. If the saved
+file becomes invalid or is removed, the daemon keeps its last valid settings
+and reports the error, which names keys but never values.
 
 `settings apply` asks the running daemon to read the saved file and reports the
 same `applied` state. It exits 0 when the saved settings are in effect, 3 when
@@ -215,11 +220,12 @@ service activation that held the settings file meanwhile, unless they touch a
 setting the save changes; all of `[agents]` counts as one setting.
 
 A draft that also changes a `next_daemon_start` setting, such as the model,
-saves in two steps. The settings the daemon reads after it starts come first,
-in their own save: the agent permissions and the rest of `[agents]`, the
-Lightpanda switch, appearance, update checks, and the prompt and skills when
-the daemon reads them at each turn. They apply at once. The restart or service
-activation for the rest runs after them. When a busy managed service, a running
+saves in two steps. Every `immediate`, `next_use` and `client` setting it
+changes comes first, in its own save: the agent permissions and the rest of
+`[agents]`, the Lightpanda switch, appearance and update checks, and the prompt
+and skills when the daemon reads them at each turn. They apply at once. The
+restart or service activation for the rest runs after them, so only what the
+daemon reads at startup waits for it. When a busy managed service, a running
 setup or a model download keeps the rest from applying, the panel stays open
 with the rest of the draft and says what applied, for example `Agent
 permissions applied. The model change was not applied because the daemon is
