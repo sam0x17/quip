@@ -198,8 +198,6 @@ pub(crate) async fn run(
                         app.fullscreen = layout == TerminalMode::Fullscreen;
                     }
                     app.update(update);
-                    if app.failure.is_some() { break; }
-                    app.resend_after_directory(&actions);
                     app.apply_requested_chat_model(&actions);
                     dirty = true;
                 },
@@ -229,6 +227,9 @@ pub(crate) async fn run(
                     dirty = false;
                 }
             },
+        }
+        if app.directory_step(&actions, &mut terminal, layout)? {
+            break;
         }
         if !app.attachments.reading {
             paste_read = None;
@@ -289,18 +290,11 @@ pub(crate) async fn run(
     }
     app.logo_frame = 0;
     let size = terminal.terminal.size()?;
-    // Pi clears its startup question from the screen before it exits.
-    if layout == TerminalMode::Regular && app.startup_surface() {
-        terminal.draw_inline(size.width, size.height, Vec::new())?;
-    }
     terminal.finish(
         size.width,
         size.height,
         app.exit_document(size.width, size.height),
-    )?;
-    app.failure
-        .take()
-        .map_or(Ok(()), |failure| Err(TuiError::Failure(failure)))
+    )
 }
 
 /// Hold the front face between turns. The event loop sleeps until the next
@@ -393,8 +387,8 @@ struct App {
     /// The question was asked at launch, so until a chat is shown the
     /// surface holds only it.
     directory_startup: bool,
-    /// Pi's error for a launch that cannot continue. The client exits 1.
-    failure: Option<String>,
+    /// How the launch question ended the client before any chat was shown.
+    launch_end: Option<directory::LaunchEnd>,
     /// A command refused for a missing directory, sent again once the
     /// chat chosen for it is shown.
     directory_resend: Option<directory::Resend>,
@@ -474,7 +468,7 @@ impl Default for App {
             import_prompt: None,
             directory_prompt: None,
             directory_startup: false,
-            failure: None,
+            launch_end: None,
             directory_resend: None,
             editor: Editor::new(),
             transcript: Transcript::new(),

@@ -8,8 +8,10 @@ use super::{
     dialog::{Selector, SelectorKey},
 };
 use crate::{
+    TerminalMode, TuiError,
     network::{Action, DirectoryChoice, DirectoryQuestion, Refused},
     palette::role,
+    terminal::TerminalGuard,
     transcript::safe_text,
 };
 use crossterm::event::KeyEvent;
@@ -30,6 +32,16 @@ pub(super) struct Resend {
     shown: bool,
 }
 
+/// How a launch that asked about a missing directory ends before any chat
+/// is shown.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum LaunchEnd {
+    /// Cancel: exit 0 with nothing left on the screen, as Pi does.
+    Cancelled,
+    /// Pi's red error, and exit 1.
+    Failed(String),
+}
+
 impl Prompt {
     pub(super) fn rows(&self, width: u16) -> Vec<Line<'static>> {
         self.selector.render(width)
@@ -37,6 +49,31 @@ impl Prompt {
 }
 
 impl App {
+    /// The question's part in the client's loop, after each event or update.
+    /// A refused command goes again once the chat chosen for it is shown. A
+    /// launch the question ended clears the question from the screen, as Pi
+    /// does, and the client exits: quietly after Cancel, otherwise with Pi's
+    /// error. Returns whether the client exits.
+    pub(super) fn directory_step(
+        &mut self,
+        actions: &mpsc::Sender<Action>,
+        terminal: &mut TerminalGuard,
+        layout: TerminalMode,
+    ) -> Result<bool, TuiError> {
+        self.resend_after_directory(actions);
+        let Some(end) = self.launch_end.take() else {
+            return Ok(false);
+        };
+        if layout == TerminalMode::Regular && self.startup_surface() {
+            let size = terminal.terminal.size()?;
+            terminal.draw_inline(size.width, size.height, Vec::new())?;
+        }
+        match end {
+            LaunchEnd::Cancelled => Ok(true),
+            LaunchEnd::Failed(message) => Err(TuiError::Failure(message)),
+        }
+    }
+
     /// Whether the launch surface holds only the question, or nothing before
     /// it and while the chat chosen there opens. A launch error with no
     /// question open and no choice on its way shows the chat surface
@@ -85,7 +122,7 @@ impl App {
     /// in a chat it is the status, and the chat shown stays.
     pub(super) fn directory_failed(&mut self, message: String, startup: bool) {
         if startup {
-            self.failure = Some(message);
+            self.launch_end = Some(LaunchEnd::Failed(message));
             return;
         }
         self.leave_picker_for_question();
@@ -131,7 +168,9 @@ impl App {
         }
     }
 
-    /// Every key goes to the open question. Returns whether the client exits.
+    /// Every key goes to the open question. Returns whether the client exits
+    /// at once, as after a second Ctrl+C in a chat; Cancel at launch ends the
+    /// client through [`Self::directory_step`].
     pub(super) fn directory_key(
         &mut self,
         key: KeyEvent,
@@ -150,9 +189,9 @@ impl App {
             SelectorKey::Confirm => match prompt.selector.selected_index() {
                 0 => self.answer_directory(DirectoryChoice::Continue, actions),
                 1 => self.answer_directory(DirectoryChoice::Fork, actions),
-                _ => return self.cancel_directory(),
+                _ => self.cancel_directory(),
             },
-            SelectorKey::Cancel => return self.cancel_directory(),
+            SelectorKey::Cancel => self.cancel_directory(),
             SelectorKey::ToggleTools if !startup => self.toggle_tool_output(),
             SelectorKey::ToggleTools | SelectorKey::Moved | SelectorKey::Ignored => {}
         }
@@ -188,22 +227,22 @@ impl App {
     }
 
     /// Pi exits 0 at launch and keeps the chat shown otherwise.
-    fn cancel_directory(&mut self) -> bool {
+    fn cancel_directory(&mut self) {
         let Some(prompt) = self.directory_prompt.take() else {
-            return false;
+            return;
         };
         if prompt.question.startup {
-            return true;
+            self.launch_end = Some(LaunchEnd::Cancelled);
+            return;
         }
         // A refused command stays in the editor, with the refusal.
         if prompt.question.refused.is_some() {
             self.status = safe_text(&prompt.question.title);
-            return false;
+            return;
         }
         self.status.clear();
         self.transcript.add_notice("Resume cancelled".into(), true);
         self.scroll.scroll_to_end();
-        false
     }
 
     /// A chat was shown: the launch surface is over, and a refused command
@@ -395,21 +434,28 @@ mod tests {
             "{shown}"
         );
 
-        // Ctrl+O and pastes do nothing at launch; Escape and Ctrl+C exit.
+        // Ctrl+O and pastes do nothing at launch; Escape, Ctrl+C and Cancel
+        // end the launch quietly, once the loop has cleared the question.
         app.key(key(KeyCode::Char('o'), KeyModifiers::CONTROL), &tx);
         app.event(Event::Paste("text".into()), &tx);
         assert!(app.directory_prompt.is_some());
-        assert!(app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx));
-        app.update(Update::DirectoryMissing(question(true)));
-        assert!(app.key(key(KeyCode::Char('c'), KeyModifiers::CONTROL), &tx));
-        app.update(Update::DirectoryMissing(question(true)));
-        app.key(key(KeyCode::Up, KeyModifiers::NONE), &tx);
-        for _ in 0..3 {
-            app.key(key(KeyCode::Down, KeyModifiers::NONE), &tx);
-        }
-        assert!(app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx));
+        assert!(app.launch_end.is_none());
+        let cancel = |app: &mut App, keys: &[KeyEvent]| {
+            app.update(Update::DirectoryMissing(question(true)));
+            for key in keys {
+                assert!(!app.key(*key, &tx));
+            }
+            assert!(app.directory_prompt.is_none());
+            assert!(app.startup_surface(), "the loop clears the question");
+            assert_eq!(app.launch_end.take(), Some(LaunchEnd::Cancelled));
+        };
+        cancel(&mut app, &[key(KeyCode::Esc, KeyModifiers::NONE)]);
+        cancel(&mut app, &[key(KeyCode::Char('c'), KeyModifiers::CONTROL)]);
+        let mut keys = vec![key(KeyCode::Up, KeyModifiers::NONE)];
+        keys.extend([key(KeyCode::Down, KeyModifiers::NONE); 3]);
+        keys.push(key(KeyCode::Enter, KeyModifiers::NONE));
+        cancel(&mut app, &keys);
         assert!(rx.try_recv().is_err());
-        assert!(app.failure.is_none());
     }
 
     #[test]
@@ -439,9 +485,13 @@ mod tests {
                     .into(),
             startup: true,
         });
+        assert!(app.startup_surface(), "the loop clears the question");
         assert_eq!(
-            app.failure.as_deref(),
-            Some("Error: wait for the current response to finish before changing the session tree")
+            app.launch_end,
+            Some(LaunchEnd::Failed(
+                "Error: wait for the current response to finish before changing the session tree"
+                    .into()
+            ))
         );
 
         let mut app = attached();
@@ -575,7 +625,7 @@ mod tests {
             message: "branch contains unresolved read-only Pi history".into(),
             startup: false,
         });
-        assert!(app.failure.is_none());
+        assert!(app.launch_end.is_none());
         assert!(!app.pending && !app.switching);
         assert_eq!(
             app.status,
