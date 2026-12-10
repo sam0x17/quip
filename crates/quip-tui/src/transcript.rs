@@ -1376,8 +1376,9 @@ fn entry(node: &ConversationNode) -> Entry {
                 }
                 let mail = &item.item.mail;
                 let context = item.context.as_ref();
-                // Kind, origin, sender and the first eight characters of
-                // the ID. A chat's note to itself names no sender.
+                // Kind, origin, sender and the eight characters of the ID
+                // that `/agents reply` takes. A chat's note to itself names
+                // no sender.
                 let from = if mail.from == mail.to {
                     String::new()
                 } else {
@@ -1391,7 +1392,7 @@ fn entry(node: &ConversationNode) -> Entry {
                     "{} {}{from} · {}",
                     crate::agent_lines::origin_label(context.map(|context| context.origin)),
                     crate::agent_lines::kind_label(mail.kind),
-                    mail.id.to_string().chars().take(8).collect::<String>()
+                    crate::agents::short(mail.id)
                 );
                 if context.is_some_and(|context| context.sent_from.is_some()) {
                     title.push_str(" · sent from a one-turn answer run");
@@ -2156,14 +2157,21 @@ mod tests {
             "Build the parser.",
         ))));
         transcript.append(&node(reply("Paused here.")));
-        transcript.append(&node(named_mail(
+        let question = named_mail(
             (parent, "Parent chat"),
             child,
             MailKind::Question,
             "Which grammar?",
-            Some("You are paused by your parent. Quip woke you for one turn to read and answer the mail below."),
+            Some(
+                "You are paused by your parent. Quip woke you for one turn to read and answer the mail below.",
+            ),
             None,
-        )));
+        );
+        let NodePayload::AgentMail { items, .. } = &question else {
+            unreachable!();
+        };
+        let short = crate::agents::short(items[0].item.mail.id);
+        transcript.append(&node(question));
         transcript.append(&node(reply("The PEG one.")));
         let output = lines(&mut transcript, 120);
         let start = output
@@ -2173,9 +2181,10 @@ mod tests {
         let back = output.find("Back to paused").expect(&output);
         assert!(start < answer && answer < back, "{output}");
         assert!(!output.contains("Woken by mail from"), "{output}");
-        // Mail items show kind, origin, sender and an eight-character ID.
+        // Mail items show kind, origin, sender and the end of the ID that
+        // `/agents reply` takes.
         assert!(
-            output.contains("Agent question from Parent chat · "),
+            output.contains(&format!("Agent question from Parent chat · {short}")),
             "{output}"
         );
 

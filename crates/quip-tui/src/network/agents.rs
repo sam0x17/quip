@@ -8,8 +8,12 @@ use std::collections::{HashMap, hash_map::Entry};
 const ACTIVITY_PAGE: u32 = 8;
 /// The most messages the activity view shows, and reads from each mailbox.
 const ACTIVITY_ITEMS: u32 = 24;
-/// The most direct agents a name is resolved among.
+/// The most direct agents of one chat a name is resolved among.
 const CHILDREN: u32 = 64;
+/// How many levels below a chat a name is looked for.
+const LEVELS: usize = 8;
+/// The most pages of a mailbox a message ID is looked for in.
+const MAIL_PAGES: usize = 20;
 
 impl Worker {
     pub(super) async fn own_agent(
@@ -172,18 +176,34 @@ impl Worker {
                 self.emit(Update::AgentNotice(rows.join("\n\n"))).await;
             }
             agents::Action::Sent(child, after) => {
-                let (child, _) = self.resolve_child(session.id, &child).await?;
-                self.agent_inbox(child.id, after, Some(session.id)).await?;
+                let (child, _) = self.resolve_agent(session.id, &child).await?;
+                self.agent_inbox(child.id, after, Some(child.parent_id))
+                    .await?;
             }
-            agents::Action::Activity(child) => {
-                let children = match child {
-                    Some(child) => vec![self.resolve_child(session.id, &child).await?],
-                    None => self.children(session.id).await?,
-                };
+            agents::Action::Activity(None) => {
+                let children = self.children(session.id).await?;
                 self.agent_traffic(&session, &children).await?;
             }
+            agents::Action::Activity(Some(child)) => {
+                let child = self.resolve_agent(session.id, &child).await?;
+                // An agent further down is shown on its edge with its parent.
+                let parent = if child.0.parent_id == session.id {
+                    session.clone()
+                } else {
+                    match self
+                        .ask(ClientAction::GetSession {
+                            session_id: child.0.parent_id,
+                        })
+                        .await?
+                    {
+                        ServerResult::Session(parent) => parent,
+                        _ => return Err(TuiError::Message("Unexpected session response.".into())),
+                    }
+                };
+                self.agent_traffic(&parent, &[child]).await?;
+            }
             agents::Action::Open(child) => {
-                let (child, _) = self.resolve_child(session.id, &child).await?;
+                let (child, _) = self.resolve_agent(session.id, &child).await?;
                 self.attach(child.id).await?;
             }
             agents::Action::Parent => {
@@ -192,10 +212,17 @@ impl Worker {
                     .ok_or_else(|| TuiError::Message("This chat has no parent.".into()))?;
                 self.attach(parent).await?;
             }
-            agents::Action::Mail { to, kind, body } => {
-                let (child, _) = self.resolve_child(session.id, &to).await?;
+            agents::Action::Mail { kind, text } => {
+                let ((child, _), body) = self.resolve_leading(session.id, &text).await?;
+                if body.is_empty() {
+                    return Err(TuiError::Message(
+                        "Enter a message to send to the agent.".into(),
+                    ));
+                }
+                // The user writes as the agent's parent, which gets a quiet
+                // note of it when that is not this chat.
                 self.send_agent_mail(
-                    session.id,
+                    child.parent_id,
                     AgentSendArgs {
                         recipient: Some(child.id),
                         kind,
@@ -214,18 +241,26 @@ impl Worker {
                     .await?;
             }
             agents::Action::Wake(child) => {
-                let (child, name) = self.resolve_child(session.id, &child).await?;
-                self.agent_command(session.id, AgentUserCommand::Wake { agent_id: child.id })
-                    .await?;
+                let (child, name) = self.resolve_agent(session.id, &child).await?;
+                self.agent_command(
+                    child.parent_id,
+                    AgentUserCommand::Wake { agent_id: child.id },
+                )
+                .await?;
+                let parent = if child.parent_id == session.id {
+                    "this chat".to_owned()
+                } else {
+                    self.chat_name(child.parent_id).await
+                };
                 self.emit(Update::AgentNotice(format!(
-                    "Updates between this chat and {name} start turns again, and mail to {name} can start a turn again."
+                    "Updates between {parent} and {name} start turns again, and mail to {name} can start a turn again."
                 )))
                 .await;
             }
             agents::Action::Pause { child, stop } => {
-                let (child, name) = self.resolve_child(session.id, &child).await?;
+                let (child, name) = self.resolve_agent(session.id, &child).await?;
                 self.agent_command(
-                    session.id,
+                    child.parent_id,
                     AgentUserCommand::Pause {
                         agent_id: child.id,
                         expected_revision: child.revision,
@@ -243,9 +278,9 @@ impl Worker {
                 .await;
             }
             agents::Action::Resume(child) => {
-                let (child, name) = self.resolve_child(session.id, &child).await?;
+                let (child, name) = self.resolve_agent(session.id, &child).await?;
                 self.agent_command(
-                    session.id,
+                    child.parent_id,
                     AgentUserCommand::Resume {
                         agent_id: child.id,
                         expected_revision: child.revision,
@@ -256,9 +291,9 @@ impl Worker {
                     .await;
             }
             agents::Action::Cancel(child) => {
-                let (child, name) = self.resolve_child(session.id, &child).await?;
+                let (child, name) = self.resolve_agent(session.id, &child).await?;
                 self.agent_command(
-                    session.id,
+                    child.parent_id,
                     AgentUserCommand::Cancel {
                         agent_id: child.id,
                         expected_revision: child.revision,
@@ -276,7 +311,7 @@ impl Worker {
                 succeeded,
             } => {
                 let chat = match target {
-                    Some(child) => self.resolve_child(session.id, &child).await?.0.id,
+                    Some(child) => self.resolve_agent(session.id, &child).await?.0.id,
                     None => session.id,
                 };
                 let unknown = self.unknown_tools(chat).await?;
@@ -377,39 +412,119 @@ impl Worker {
         Ok(children)
     }
 
-    /// The direct agent of `parent` that `reference` names, with its name.
-    async fn resolve_child(
+    /// The agent below `chat` that `reference` names, with its name: a
+    /// direct agent of `chat` first, then one level further down at a time.
+    async fn resolve_agent(
         &mut self,
-        parent: SessionId,
+        chat: SessionId,
         reference: &agents::AgentRef,
     ) -> Result<(AgentRecord, String), TuiError> {
         if let Ok(id) = reference.0.trim().parse::<AgentId>() {
-            return match self.ask(ClientAction::GetAgent { agent_id: id }).await? {
-                ServerResult::Agent(agent) if agent.id == id && agent.parent_id == parent => {
-                    let name = self.chat_name(id).await;
-                    Ok((*agent, name))
-                }
-                _ => Err(TuiError::Message(
-                    "Expected an agent delegated by this chat.".into(),
-                )),
-            };
+            return self.below(chat, id).await;
         }
-        let children = self.children(parent).await?;
-        let named = children
-            .iter()
-            .map(|(record, name)| (record.id, name.clone()))
-            .collect::<Vec<_>>();
-        let (id, _) = agents::resolve(reference, &named).map_err(TuiError::Message)?;
-        let id = *id;
-        Ok(children
-            .into_iter()
-            .find(|(record, _)| record.id == id)
-            .expect("resolved among the children"))
+        self.search(chat, |named| {
+            agents::resolve(reference, named).map(|found| found.map(|(id, _)| (*id, ())))
+        })
+        .await?
+        .map(|(found, ())| found)
+        .ok_or_else(|| not_named(reference.0.trim()))
+    }
+
+    /// The agent below `chat` named at the start of `text`, as
+    /// [`agents::resolve_leading`] reads it level by level, and the rest of
+    /// `text`.
+    async fn resolve_leading(
+        &mut self,
+        chat: SessionId,
+        text: &str,
+    ) -> Result<((AgentRecord, String), String), TuiError> {
+        let (first, rest) = agents::word(text.trim());
+        if let Ok(id) = first.parse::<AgentId>() {
+            return Ok((self.below(chat, id).await?, rest.to_owned()));
+        }
+        self.search(chat, |named| {
+            agents::resolve_leading(text, named, agents::Naming::Prefix)
+                .map(|found| found.map(|((id, _), rest)| (*id, rest.to_owned())))
+        })
+        .await?
+        .ok_or_else(|| not_named(first))
+    }
+
+    /// The agent `id` with its name, when it is below `chat`.
+    async fn below(
+        &mut self,
+        chat: SessionId,
+        id: AgentId,
+    ) -> Result<(AgentRecord, String), TuiError> {
+        let not_below = || TuiError::Message("Expected an agent below this chat.".into());
+        let Some(agent) = self.agent(id).await? else {
+            return Err(not_below());
+        };
+        let mut parent = agent.parent_id;
+        for _ in 0..LEVELS {
+            if parent == chat {
+                let name = self.chat_name(id).await;
+                return Ok((agent, name));
+            }
+            match self.agent(parent).await? {
+                Some(above) => parent = above.parent_id,
+                None => break,
+            }
+        }
+        Err(not_below())
+    }
+
+    /// The agent record of `id`, or `None` for a chat that is not an agent.
+    async fn agent(&mut self, id: AgentId) -> Result<Option<AgentRecord>, TuiError> {
+        match self.ask(ClientAction::GetAgent { agent_id: id }).await {
+            Ok(ServerResult::Agent(agent)) if agent.id == id => Ok(Some(*agent)),
+            Err(TuiError::Runtime(RuntimeError::Remote(error)))
+                if error.code == ErrorCode::NotFound =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+            Ok(_) => Err(TuiError::Message("Unexpected agent response.".into())),
+        }
+    }
+
+    /// The first agent below `chat` that `pick` names, nearest level first,
+    /// with what `pick` returned beside it.
+    async fn search<T>(
+        &mut self,
+        chat: SessionId,
+        mut pick: impl FnMut(&[(AgentId, String)]) -> Result<Option<(AgentId, T)>, String>,
+    ) -> Result<Option<((AgentRecord, String), T)>, TuiError> {
+        let mut level = vec![chat];
+        for _ in 0..LEVELS {
+            let mut agents = Vec::new();
+            for parent in level {
+                agents.extend(self.children(parent).await?);
+            }
+            if agents.is_empty() {
+                break;
+            }
+            let named = agents
+                .iter()
+                .map(|(record, name)| (record.id, name.clone()))
+                .collect::<Vec<_>>();
+            if let Some((id, value)) = pick(&named).map_err(TuiError::Message)? {
+                let found = agents
+                    .into_iter()
+                    .find(|(record, _)| record.id == id)
+                    .expect("picked among the level");
+                return Ok(Some((found, value)));
+            }
+            level = agents.iter().map(|(record, _)| record.id).collect();
+        }
+        Ok(None)
     }
 
     /// An answer from `/agents reply [agent] [mail-id] <answer>`. With
     /// neither an agent nor a question, Quip binds it to the chat's only
-    /// open question, or says which questions are open.
+    /// open question, or says which questions are open. A word that looks
+    /// like a message ID always names one: an answer is never sent unbound
+    /// because the ID named nothing.
     async fn reply(&mut self, session: &Session, text: &str) -> Result<AgentSendArgs, TuiError> {
         let answer = |recipient, reply_to, body: &str| AgentSendArgs {
             recipient,
@@ -418,49 +533,96 @@ impl Worker {
             reply_to,
             attachments: Vec::new(),
         };
-        let (first, rest) = agents::word(text.trim());
+        let text = text.trim();
+        let (first, rest) = agents::word(text);
         if rest.is_empty() {
-            return Ok(answer(None, None, text.trim()));
+            return Ok(answer(None, None, text));
         }
         if let Ok(question) = first.parse::<MailId>() {
             return Ok(answer(None, Some(question), rest));
         }
-        // The eight characters of a question's ID that the transcript shows.
-        if first.len() == 8 && first.chars().all(|c| c.is_ascii_hexdigit()) {
-            let open = self
-                .inbox_page(session.id, false, None, 100)
-                .await?
-                .into_iter()
-                .filter(|item| {
-                    item.item.mail.kind == MailKind::Question
-                        && !matches!(item.state, Some(MailState::Answered { .. }))
-                        && item.item.mail.id.to_string().starts_with(first)
-                })
-                .collect::<Vec<_>>();
-            if let [question] = open.as_slice() {
-                return Ok(answer(None, Some(question.item.mail.id), rest));
-            }
+        // The eight characters of a message's ID that Quip shows, or more
+        // of it. The daemon refuses an answer to anything but an open
+        // question, naming the first answer when there is one.
+        if agents::mail_id_like(first) {
+            return match self.mail_named(session.id, None, first).await? {
+                Some(question) => Ok(answer(None, Some(question), rest)),
+                None => Err(TuiError::Message(format!(
+                    "No agent mail to this chat has the ID {first}. To answer with text that starts with it, name the agent first: /agents reply <agent> <answer>."
+                ))),
+            };
         }
-        // An agent named exactly, then optionally its question's ID.
-        let exact = match first.parse::<AgentId>() {
-            Ok(id) => Some(id),
-            Err(_) => self
-                .children(session.id)
-                .await?
-                .into_iter()
-                .find(|(_, name)| name.eq_ignore_ascii_case(first))
-                .map(|(record, _)| record.id),
+        // An agent named in full, then optionally its question's ID.
+        let named = self
+            .children(session.id)
+            .await?
+            .into_iter()
+            .map(|(record, name)| (record.id, name))
+            .collect::<Vec<_>>();
+        let Some(((child, name), rest)) =
+            agents::resolve_leading(text, &named, agents::Naming::Whole)
+                .map_err(TuiError::Message)?
+        else {
+            return Ok(answer(None, None, text));
         };
-        if let Some(child) = exact {
-            let (second, body) = agents::word(rest);
-            if let Ok(question) = second.parse::<MailId>()
-                && !body.is_empty()
-            {
-                return Ok(answer(Some(child), Some(question), body));
-            }
-            return Ok(answer(Some(child), None, rest));
+        if rest.is_empty() {
+            return Err(TuiError::Message(format!(
+                "Enter an answer for {name} after its name."
+            )));
         }
-        Ok(answer(None, None, text.trim()))
+        let (second, body) = agents::word(rest);
+        if !body.is_empty() {
+            if let Ok(question) = second.parse::<MailId>() {
+                return Ok(answer(Some(*child), Some(question), body));
+            }
+            if agents::mail_id_like(second)
+                && let Some(question) = self.mail_named(session.id, Some(*child), second).await?
+            {
+                return Ok(answer(Some(*child), Some(question), body));
+            }
+        }
+        Ok(answer(Some(*child), None, rest))
+    }
+
+    /// The message to `chat`, from `from` when given, that `word` names by
+    /// the start or the end of its ID, searching the whole mailbox newest
+    /// first. An error when it names several.
+    async fn mail_named(
+        &mut self,
+        chat: SessionId,
+        from: Option<SessionId>,
+        word: &str,
+    ) -> Result<Option<MailId>, TuiError> {
+        let mut found = Vec::new();
+        let mut before = None;
+        for _ in 0..MAIL_PAGES {
+            let page = self.inbox_page(chat, false, before, 100).await?;
+            found.extend(
+                page.iter()
+                    .map(|item| &item.item.mail)
+                    .filter(|mail| {
+                        from.is_none_or(|from| mail.from == from)
+                            && agents::names_mail(mail.id, word)
+                    })
+                    .map(|mail| mail.id),
+            );
+            match page.last() {
+                Some(last) if page.len() == 100 => before = Some(last.item.sequence),
+                _ => break,
+            }
+        }
+        match found.as_slice() {
+            [] => Ok(None),
+            [only] => Ok(Some(*only)),
+            several => Err(TuiError::Message(format!(
+                "{word} names several messages: {}. Use more of the ID.",
+                several
+                    .iter()
+                    .map(agents::short)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))),
+        }
     }
 
     /// One page of this chat's mailbox, newest first.
@@ -822,4 +984,9 @@ impl Worker {
         self.emit(Update::AgentNotice(rows.join("\n\n"))).await;
         Ok(())
     }
+}
+
+/// The refusal for a name that matches no agent below the chat.
+fn not_named(name: &str) -> TuiError {
+    TuiError::Message(format!("No agent below this chat is named {name}."))
 }
