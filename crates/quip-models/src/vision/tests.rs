@@ -467,7 +467,7 @@ fn claude_tokens_tile_the_resized_image_without_delimiters() {
 }
 
 #[test]
-fn external_tiers_choose_the_claude_profiles() {
+fn external_tiers_choose_their_profiles() {
     use quip_types::ImageTier;
     assert_eq!(
         ImageTokenProfile::for_image_tier(ImageTier::AnthropicHighRes),
@@ -477,7 +477,10 @@ fn external_tiers_choose_the_claude_profiles() {
         ImageTokenProfile::for_image_tier(ImageTier::AnthropicStandard),
         Some(ImageTokenProfile::AnthropicStandard)
     );
-    assert_eq!(ImageTokenProfile::for_image_tier(ImageTier::OpenAi), None);
+    assert_eq!(
+        ImageTokenProfile::for_image_tier(ImageTier::OpenAi),
+        Some(ImageTokenProfile::OpenAiResponses)
+    );
     use quip_external_config::claude::models::ImageTier as Claude;
     assert_eq!(
         claude_image_tier(Claude::HighRes),
@@ -496,4 +499,32 @@ fn external_tiers_choose_the_claude_profiles() {
         .unwrap(),
         serde_json::json!(["anthropic_high_res", "anthropic_standard", "openai"])
     );
+}
+
+#[test]
+fn openai_images_are_charged_per_patch_after_the_high_detail_fit() {
+    let profile = ImageTokenProfile::OpenAiResponses;
+    let tokens = |width, height| profile.image_tokens(Some(ImageDimensions { width, height }));
+    // Within both limits: one token per started 32 x 32 patch.
+    assert_eq!(tokens(32, 32), 1);
+    assert_eq!(tokens(33, 32), 2);
+    assert_eq!(tokens(1_024, 1_024), 1_024);
+    assert_eq!(tokens(1, 1), 1);
+    // 1600 x 1600 is 2,500 patches exactly.
+    assert_eq!(openai_size(1_600, 1_600), (1_600, 1_600));
+    assert_eq!(tokens(1_600, 1_600), 2_500);
+    // Over the patch budget: scaled by area, the grid rounded down.
+    assert_eq!(openai_size(2_048, 2_048), (1_600, 1_600));
+    let (width, height) = openai_size(2_048, 1_536);
+    assert!((1_820..=1_824).contains(&width) && (1_364..=1_368).contains(&height));
+    assert!(tokens(2_048, 1_536) <= OPENAI_MAX_PATCHES);
+    assert_eq!(tokens(1_920, 1_080), 60 * 34);
+    // Over the edge first: fit 2048 px, then the budget.
+    assert_eq!(openai_size(8_000, 1_000), (2_048, 256));
+    assert_eq!(tokens(8_000, 1_000), 512);
+    assert_eq!(tokens(6_000, 6_000), 2_500);
+    assert_eq!(openai_size(4_096, 32), (2_048, 16));
+    assert_eq!(tokens(4_096, 32), 64);
+    assert_eq!(profile.unknown_image_tokens(), OPENAI_MAX_PATCHES);
+    assert_eq!(tokens(0, 0), 1);
 }

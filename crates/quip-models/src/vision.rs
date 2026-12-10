@@ -56,6 +56,12 @@
 //! fits the image to its tier's longest edge and token limit, with no
 //! delimiters (the claude-api skill's `vision-coordinates.md`, which gives
 //! the `resized_size` fit that [`resized_size`] ports).
+//!
+//! An OpenAI Responses model charges one token per 32 x 32 patch of the
+//! image it sees. Codex 0.175 fits a high-detail image within 2048 px and
+//! 2,500 patches (`utils/image/src/lib.rs`, `PromptImageMode::HIGH_DETAIL`),
+//! the fit [`openai_size`] ports; Quip sends `detail: "auto"`, which the
+//! estimate takes as high, without a per-model multiplier [A].
 
 use quip_types::ImageTier;
 use std::io::{BufReader, Read, Seek};
@@ -84,6 +90,12 @@ pub const ANTHROPIC_HIGH_RES_TOKENS: u64 = 4_784;
 /// Claude's standard tier.
 pub const ANTHROPIC_STANDARD_EDGE: u32 = 1_568;
 pub const ANTHROPIC_STANDARD_TOKENS: u64 = 1_568;
+/// An OpenAI patch edge: one token per started 32 x 32 patch.
+pub const OPENAI_PATCH: u32 = 32;
+/// The longest edge of a high-detail OpenAI image.
+pub const OPENAI_MAX_EDGE: u32 = 2_048;
+/// The most patches of a high-detail OpenAI image.
+pub const OPENAI_MAX_PATCHES: u64 = 2_500;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ImageDimensions {
@@ -109,16 +121,18 @@ pub enum ImageTokenProfile {
     AnthropicHighRes,
     /// Older Claude models: fit 1568 px and 1,568 tokens.
     AnthropicStandard,
+    /// An OpenAI Responses model: fit 2048 px and 2,500 patches of 32 x 32,
+    /// one token each.
+    OpenAiResponses,
 }
 
 impl ImageTokenProfile {
-    /// The profile that charges images for an external tier. OpenAI's count
-    /// arrives with the Responses provider.
+    /// The profile that charges images for an external tier.
     pub fn for_image_tier(tier: ImageTier) -> Option<Self> {
         match tier {
             ImageTier::AnthropicHighRes => Some(Self::AnthropicHighRes),
             ImageTier::AnthropicStandard => Some(Self::AnthropicStandard),
-            ImageTier::OpenAi => None,
+            ImageTier::OpenAi => Some(Self::OpenAiResponses),
         }
     }
 
@@ -126,6 +140,12 @@ impl ImageTokenProfile {
     /// delimiters; Claude's has none. Unknown dimensions use the profile's
     /// per-image maximum.
     pub fn image_tokens(self, dimensions: Option<ImageDimensions>) -> u64 {
+        if self == Self::OpenAiResponses {
+            return dimensions.map_or(OPENAI_MAX_PATCHES, |dimensions| {
+                let (width, height) = openai_size(dimensions.width, dimensions.height);
+                openai_patches(width, height).min(OPENAI_MAX_PATCHES)
+            });
+        }
         if let Some((edge, limit)) = self.anthropic_limits() {
             return dimensions.map_or(limit, |dimensions| {
                 let (width, height) =
@@ -165,7 +185,9 @@ impl ImageTokenProfile {
             Self::Qwen4Conservative => omlx_patches(width, height)
                 .max(processor_patches(width, height))
                 .max(llama_cpp_patches(width, height)),
-            Self::AnthropicHighRes | Self::AnthropicStandard => self.image_tokens(Some(dimensions)),
+            Self::AnthropicHighRes | Self::AnthropicStandard | Self::OpenAiResponses => {
+                self.image_tokens(Some(dimensions))
+            }
         }
     }
 
@@ -178,6 +200,7 @@ impl ImageTokenProfile {
             Self::Qwen4Conservative => QWEN4_MAX_PIXELS / area,
             Self::AnthropicHighRes => ANTHROPIC_HIGH_RES_TOKENS,
             Self::AnthropicStandard => ANTHROPIC_STANDARD_TOKENS,
+            Self::OpenAiResponses => OPENAI_MAX_PATCHES,
         }
     }
 }
@@ -189,6 +212,41 @@ pub fn claude_image_tier(tier: quip_external_config::claude::models::ImageTier) 
         Claude::HighRes => ImageTier::AnthropicHighRes,
         Claude::Standard => ImageTier::AnthropicStandard,
     }
+}
+
+/// An OpenAI model's patches for an image of this size: one per started
+/// 32 x 32 patch.
+fn openai_patches(width: u32, height: u32) -> u64 {
+    u64::from(width.div_ceil(OPENAI_PATCH)) * u64::from(height.div_ceil(OPENAI_PATCH))
+}
+
+/// The size a high-detail OpenAI image is sent at: scaled to fit 2048 px,
+/// then by area to fit 2,500 patches with the patch grid rounded down. A
+/// port of Codex 0.175's `prompt_image_output_dimensions_for_limits`.
+pub fn openai_size(width: u32, height: u32) -> (u32, u32) {
+    let fits = |w: u32, h: u32| {
+        w <= OPENAI_MAX_EDGE && h <= OPENAI_MAX_EDGE && openai_patches(w, h) <= OPENAI_MAX_PATCHES
+    };
+    let (width, height) = (width.max(1), height.max(1));
+    if fits(width, height) {
+        return (width, height);
+    }
+    let edge_scale = (f64::from(OPENAI_MAX_EDGE) / f64::from(width.max(height))).min(1.0);
+    let width = ((f64::from(width) * edge_scale).round() as u32).max(1);
+    let height = ((f64::from(height) * edge_scale).round() as u32).max(1);
+    if fits(width, height) {
+        return (width, height);
+    }
+    let (w, h) = (f64::from(width), f64::from(height));
+    let patch = f64::from(OPENAI_PATCH);
+    let mut scale = (patch * patch * OPENAI_MAX_PATCHES as f64 / w / h).sqrt();
+    let wide = w * scale / patch;
+    let high = h * scale / patch;
+    scale *= (wide.floor() / wide).min(high.floor() / high);
+    (
+        ((w * scale).floor() as u32).max(1),
+        ((h * scale).floor() as u32).max(1),
+    )
 }
 
 /// Claude's tokens for an image of this size: one per started 28 x 28 tile.
