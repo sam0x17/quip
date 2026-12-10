@@ -767,13 +767,11 @@ fn every_rendered_plan_is_valid_for_the_writers_and_deterministic() {
                         codex_bytes(turns);
                     }
                 }
-                if !matches!(
-                    first.fit.outcome,
-                    FitOutcome::Tiered {
-                        over_budget: true,
-                        ..
-                    }
-                ) {
+                // Only the planner's own verdict excuses an overrun; the
+                // reported outcome also says so when the estimate is over.
+                let planned_over =
+                    matches!(&first.plan, Plan::Tiered(tiered) if tiered.over_budget);
+                if !planned_over {
                     assert!(
                         first.fit.estimated_tokens <= first.fit.budget_tokens,
                         "{turns} turns at {budget}: {:?}",

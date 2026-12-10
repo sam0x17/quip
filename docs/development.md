@@ -1026,11 +1026,13 @@ Codex's legacy item shapes.
  "sha256":"…","resume":["codex","resume","…"],"resume_cwd":"/…"}
 ```
 
-A dry run prints the same object with `"dry_run": true`, no `path` and a null
-`resume`. Without a TTY an export needs `--yes` (exit 6). Exit codes: 1 when
-another file has the export's name, 3 when the target is unusable or the
-daemon refuses, 7 when the store or chat is not found. Quip never runs the
-resume command; trying it is up to you.
+`fit.over_budget` is true when the latest request alone did not fit and was
+clipped, or when the rendered estimate ends up over the budget anyway; the
+notices say which. A dry run prints the same object with `"dry_run": true`,
+no `path` and a null `resume`. Without a TTY an export needs `--yes` (exit
+6). Exit codes: 1 when another file has the export's name, 3 when the target
+is unusable or the daemon refuses, 7 when the store or chat is not found.
+Quip never runs the resume command; trying it is up to you.
 
 #### Reading, converting and fitting transcripts
 

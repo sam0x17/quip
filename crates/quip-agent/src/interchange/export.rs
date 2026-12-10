@@ -777,6 +777,13 @@ fn note(facts: &NoteFacts<'_>, shown: Shown, condensed: bool) -> String {
 }
 
 /// Plans and renders an export.
+///
+/// The reported estimate is what the rendered document costs in the
+/// target's counter. As for an import fit, a tiered outcome is marked over
+/// budget when the planner expected it (the latest request alone does not
+/// fit, [`TieredPlan::over_budget`](super::plan::TieredPlan::over_budget)) or
+/// when the estimate ends up over the budget anyway; `plan` keeps the
+/// planner's own verdict apart.
 pub fn render_export(request: &ExportRequest<'_>) -> Result<RenderedExport, ExportError> {
     let capacity = request.capacity;
     let counter = capacity.counter;

@@ -14,9 +14,12 @@ use crate::{
     interchange::{secrets, valid_cwd},
     transfer::{StagedFile, TransferServices, blocking},
 };
-use quip_agent::interchange::export::{
-    ExportDocument, ExportError, ExportRequest, RenderedExport, drop_in_flight_step, export_name,
-    render_export, strip_model_prefix,
+use quip_agent::interchange::{
+    export::{
+        ExportDocument, ExportError, ExportRequest, RenderedExport, drop_in_flight_step,
+        export_name, render_export, strip_model_prefix,
+    },
+    plan::Plan,
 };
 use quip_external_session::{claude::write as claude, codex::write as codex};
 use quip_store::Store;
@@ -205,14 +208,16 @@ fn notices(rendered: &RenderedExport, capacity: &TargetCapacity, in_flight: bool
         notices
             .push("The step that was running when the chat was read is not included.".to_owned());
     }
-    if matches!(
-        rendered.fit.outcome,
-        FitOutcome::Tiered {
-            over_budget: true,
-            ..
-        }
-    ) {
+    // The planner's own verdict: the latest request does not fit beside the
+    // smallest summary.
+    let request_over = matches!(&rendered.plan, Plan::Tiered(tiered) if tiered.over_budget);
+    if request_over {
         notices.push("The latest request alone exceeds the budget; it was shortened.".to_owned());
+    } else if rendered.fit.estimated_tokens > rendered.fit.budget_tokens {
+        notices.push(format!(
+            "The export is estimated at {} tokens, over its budget of {}.",
+            rendered.fit.estimated_tokens, rendered.fit.budget_tokens
+        ));
     }
     if rendered.stats.items_over_cap
         && let Some(cap) = capacity.item_cap
@@ -372,6 +377,56 @@ mod tests {
             version: Some("2.1.340".into()),
             git_branch: Some("main".into()),
         }
+    }
+
+    fn rendered(plan: Plan, estimated_tokens: u64, over_budget: bool) -> RenderedExport {
+        RenderedExport {
+            plan,
+            fit: FitSummary {
+                budget_tokens: 10_000,
+                estimated_tokens,
+                counter: TokenCounter::ClaudeEstimate,
+                outcome: FitOutcome::Tiered {
+                    anchor: AnchorTier::PromptOnlyClipped,
+                    full_turns: 0,
+                    conversation_turns: 0,
+                    elided_turns: 3,
+                    summary_tokens: 2_000,
+                    over_budget,
+                },
+            },
+            document: ExportDocument::Claude(Vec::new()),
+            stats: Default::default(),
+        }
+    }
+
+    #[test]
+    fn only_the_planner_says_the_latest_request_was_shortened() {
+        let capacity = request(claude("/work/demo")).capacity;
+        let tiered = |over_budget| {
+            Plan::Tiered(quip_agent::interchange::plan::TieredPlan {
+                anchor: Some(3),
+                anchor_tier: AnchorTier::PromptOnlyClipped,
+                full: 3..3,
+                conversation: 3..3,
+                elided: 0..3,
+                summary_budget: 2_000,
+                max_prompt_tokens: Some(5_000),
+                over_budget,
+                items_over_cap: false,
+            })
+        };
+        let shortened = "The latest request alone exceeds the budget; it was shortened.";
+        let planned = notices(&rendered(tiered(true), 12_000, true), &capacity, false);
+        assert_eq!(planned, [shortened]);
+        // An estimate over the budget that the planner did not expect is
+        // reported as such, for any plan.
+        let estimate = "The export is estimated at 10500 tokens, over its budget of 10000.";
+        let unplanned = notices(&rendered(tiered(false), 10_500, true), &capacity, false);
+        assert_eq!(unplanned, [estimate]);
+        let verbatim = notices(&rendered(Plan::Verbatim, 10_500, false), &capacity, false);
+        assert_eq!(verbatim, [estimate]);
+        assert!(notices(&rendered(tiered(false), 9_000, false), &capacity, false).is_empty());
     }
 
     #[test]
