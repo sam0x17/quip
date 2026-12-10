@@ -716,6 +716,51 @@ fn http_servers_have_no_executable_and_no_credentials() {
 }
 
 #[test]
+fn an_http_summary_hides_what_the_url_carries_as_the_mcp_manager_does() {
+    let fixture = Fixture::new();
+    let shown = |url: &str| {
+        crate::mcp::view::target(&crate::settings::McpServerSettings::StreamableHttp {
+            enabled: true,
+            url: url.into(),
+            auth: None,
+        })
+    };
+    // The MCP client refuses userinfo, so this entry can never start, but
+    // its summary is still displayed.
+    let userinfo = "https://user:secret@host.example/mcp?token=abc";
+    let keyed = "https://host.example/mcp?token=abc&mode=x";
+    fixture.mcp(
+        ".quip/mcp.json",
+        json!({ "userinfo": { "url": userinfo }, "keyed": { "url": keyed } }),
+    );
+    let scan = fixture.scan();
+    let entry = scan.entry("mcp/userinfo").unwrap();
+    assert_eq!(entry.summary, "https://host.example/mcp?token=…");
+    assert_eq!(entry.summary, shown(userinfo));
+    assert!(entry.resolved().is_none());
+    let entry = scan.entry("mcp/keyed").unwrap();
+    assert_eq!(entry.summary, "https://host.example/mcp?token=…&mode=…");
+    assert_eq!(entry.summary, shown(keyed));
+
+    // The server is reached at the URL as written, and a decision binds to
+    // it, so a changed key changes the entry although its summary does not.
+    let resolved = entry.resolved().unwrap();
+    assert!(matches!(
+        &resolved.launch,
+        ProjectLaunch::Mcp(McpEndpoint::Http { url, .. }) if url == keyed
+    ));
+    let digest = resolved.entry_digest.clone();
+    fixture.mcp(
+        ".quip/mcp.json",
+        json!({ "keyed": { "url": keyed.replace("abc", "abd") } }),
+    );
+    let scan = fixture.scan();
+    let entry = scan.entry("mcp/keyed").unwrap();
+    assert_eq!(entry.summary, "https://host.example/mcp?token=…&mode=…");
+    assert_ne!(entry.resolved().unwrap().entry_digest, digest);
+}
+
+#[test]
 fn unreadable_and_malformed_files_give_diagnostics() {
     let fixture = Fixture::new();
     write(&fixture.root.join(".quip/mcp.json"), "{\"mcpServers\": ");

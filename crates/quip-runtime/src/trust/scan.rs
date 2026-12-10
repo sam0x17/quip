@@ -12,6 +12,7 @@ use super::{
     identity::{self, Definition, EntryParts},
     mcp_config::{self, Stdio},
 };
+use crate::mcp::view::redact_url;
 use quip_tools::{
     extension::validate_extension_name,
     native::{
@@ -123,7 +124,8 @@ pub struct ProjectEntry {
     pub source: String,
     /// The definition in one display-safe line of at most 128 bytes, such
     /// as `./server.sh --stdio`, `https://host/mcp` or
-    /// `.quip/extensions/lint`.
+    /// `.quip/extensions/lint`. A URL loses its userinfo and each query
+    /// value becomes `…`, as in the `/mcp` manager.
     pub summary: String,
     pub state: EntryState,
 }
@@ -392,7 +394,9 @@ impl Scanner<'_> {
             ),
             mcp_config::Definition::Http { url } => {
                 let state = self.http(&id, &name, source, &url);
-                (ResourceKind::McpHttp, url, state)
+                // As the `/mcp` manager shows a URL: a project file can hold
+                // a key in it, and the summary is displayed and saved.
+                (ResourceKind::McpHttp, redact_url(&url), state)
             }
         };
         Some(ProjectEntry {

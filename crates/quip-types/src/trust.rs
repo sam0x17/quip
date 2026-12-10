@@ -114,7 +114,9 @@ pub struct ProjectResourceInfo {
     pub source: String,
     /// The definition in one display-safe line of at most
     /// [`MAX_PROJECT_RESOURCE_SUMMARY_BYTES`], such as `./server.sh --stdio`,
-    /// `https://host/mcp` or `.quip/extensions/lint`.
+    /// `https://host/mcp` or `.quip/extensions/lint`. An HTTP server's URL is
+    /// redacted as in [`McpServerView`](crate::McpServerView)'s `target`: it
+    /// has no userinfo, and each query value is `…`.
     pub summary: String,
     pub state: ResourceTrustState,
     /// Whether the daemon starts the resource for this chat now: an approved
