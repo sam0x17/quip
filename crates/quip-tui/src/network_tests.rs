@@ -766,7 +766,8 @@ async fn goal_busy_rejection_returns_the_unchanged_draft() {
 
 /// `/agents list` shows what each child can use now: its cap within the
 /// settings read for the list, marked when the settings hold it below its
-/// cap. Without the settings, it shows the cap.
+/// cap. Without the settings, it shows the cap. A child with full access,
+/// as almost every child has, shows nothing more.
 #[tokio::test]
 async fn agent_list_shows_effective_permissions_and_when_settings_limit_them() {
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -799,7 +800,7 @@ async fn agent_list_shows_effective_permissions_and_when_settings_limit_them() {
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(socket);
-            for _ in 0..2 {
+            for _ in 0..3 {
                 let request = read_request(&mut stream).await;
                 assert!(matches!(request.action, ClientAction::ListAgents { .. }));
                 reply(&mut stream, &request, ServerResult::Agents(listed.clone())).await;
@@ -833,15 +834,13 @@ async fn agent_list_shows_effective_permissions_and_when_settings_limit_them() {
                 records[0].id, records[1].id
             )
         );
-        let rows = list(None).await;
-        assert_eq!(
-            rows,
-            format!(
-                "{} · running · full access · Fix the fixture.\n{} · running · read files, no \
-                 shell commands · Read the fixture.",
-                records[0].id, records[1].id
-            )
+        let expected = format!(
+            "{} · running · Fix the fixture.\n{} · running · read files, no shell commands · \
+             Read the fixture.",
+            records[0].id, records[1].id
         );
+        assert_eq!(list(None).await, expected);
+        assert_eq!(list(Some(AgentPermissions::FULL)).await, expected);
         server.await.unwrap();
     })
     .await

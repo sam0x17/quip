@@ -144,11 +144,14 @@ impl Worker {
                                 .chars()
                                 .take(240)
                                 .collect::<String>();
+                            let permissions =
+                                agents::permissions_label(record.permissions, ceiling)
+                                    .map_or_else(String::new, |label| format!("{label} · "));
                             format!(
-                                "{} · {} · {} · {}",
+                                "{} · {} · {}{}",
                                 record.id,
                                 agents::state_label(record.state),
-                                agents::permissions_label(record.permissions, ceiling),
+                                permissions,
                                 objective
                             )
                         }),

@@ -49,7 +49,8 @@ pub trait Source: Send + Sync {
     }
 
     /// The agent permissions the saved settings allow now, as the daemon
-    /// reads them before each check, or `None` while they cannot be read.
+    /// reads them before each check, or `None` while they cannot be read
+    /// whole.
     fn agent_permissions(&self, _paths: &RuntimePaths) -> Option<AgentPermissions> {
         None
     }

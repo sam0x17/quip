@@ -66,17 +66,20 @@ fn word(input: &str) -> (&str, &str) {
 
 /// What a child with the stored `cap` can use now within the settings'
 /// `ceiling`, and whether the settings hold it below its cap. Without the
-/// settings, the cap.
+/// settings, the cap. `None` for full access, as almost every child has.
 pub(super) fn permissions_label(
     cap: quip_types::AgentPermissions,
     ceiling: Option<quip_types::AgentPermissions>,
-) -> String {
+) -> Option<String> {
     let effective = ceiling.map_or(cap, |ceiling| cap.intersect(ceiling));
+    if effective == quip_types::AgentPermissions::FULL {
+        return None;
+    }
     let mut label = effective.summary();
     if effective != cap {
         label.push_str(" (limited by settings)");
     }
-    label
+    Some(label)
 }
 
 pub(super) fn state_label(state: AgentState) -> &'static str {

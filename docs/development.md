@@ -286,12 +286,14 @@ result and `agent_list` add `effective_permissions` while the settings hold a
 sub-agent below its cap. A spawn result that a restart recovers is the
 receipt alone; under full settings the two read the same. `/agents list`
 shows what each sub-agent can use now, read from the settings when it lists,
-and marks one the settings hold back `(limited by settings)`. A sub-agent in
-the shared directory whose cap allows file writes counts as writing there even
-while the settings deny writes, so a widening during its turn cannot start a
-second writer. `quip agent spawn --permissions` takes the same partial JSON.
-Sub-agents an older Quip started keep the narrower permissions it stored;
-start them again to follow the settings.
+and marks one the settings hold back `(limited by settings)`. A sub-agent with
+full access shows nothing more, and while the settings file cannot be read
+whole the list shows each cap. A sub-agent in the shared directory whose cap
+allows file writes counts as writing there even while the settings deny
+writes, so a widening during its turn cannot start a second writer. `quip
+agent spawn --permissions` takes the same partial JSON. Sub-agents an older
+Quip started keep the narrower permissions it stored; start them again to
+follow the settings.
 
 Quip checks the permissions before each call starts. A call they refuse at
 that check settles without starting, so it never needs reconciliation, even

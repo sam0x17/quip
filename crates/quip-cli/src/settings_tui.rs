@@ -30,10 +30,16 @@ impl Source for SettingsSource {
     fn agent_permissions(&self, paths: &RuntimePaths) -> Option<quip_types::AgentPermissions> {
         use quip_runtime::settings::AgentsRead;
         let store = SettingsStore::open(&paths.config).ok()?;
+        // A file read only in part, or saved by a newer Quip, is bounded by
+        // tables the daemon read before, which a store opened here has not.
         match store.load_agents() {
-            AgentsRead::Ready { tables, .. } => Some(tables.agents.permissions),
+            AgentsRead::Ready {
+                tables,
+                newer: None,
+                unread: None,
+            } => Some(tables.agents.permissions),
             AgentsRead::Missing => Some(quip_types::AgentSettings::default().permissions),
-            AgentsRead::Held(_) => None,
+            AgentsRead::Ready { .. } | AgentsRead::Held(_) => None,
         }
     }
 
@@ -547,8 +553,9 @@ mod tests {
     }
 
     /// `/agents list` reads the agent permissions as the daemon does: the
-    /// defaults without a file, the saved ones, and none while the file
-    /// cannot be read.
+    /// defaults without a file and the saved ones. While the file cannot be
+    /// read whole, as with an unknown key, it reads none, since the daemon
+    /// bounds such a file by one it read before.
     #[test]
     fn agent_permissions_are_read_as_the_daemon_reads_them() {
         let root = tempfile::tempdir().unwrap();
@@ -564,6 +571,10 @@ mod tests {
             SettingsSource.agent_permissions(&paths),
             Some(quip_types::AgentPermissions::RESEARCH)
         );
+        let saved = std::fs::read_to_string(paths.config.join("settings.toml")).unwrap();
+        let unknown = format!("{saved}\n[misspelled]\nkey = true\n");
+        std::fs::write(paths.config.join("settings.toml"), unknown).unwrap();
+        assert_eq!(SettingsSource.agent_permissions(&paths), None);
         std::fs::write(paths.config.join("settings.toml"), "[agents\n").unwrap();
         assert_eq!(SettingsSource.agent_permissions(&paths), None);
     }
