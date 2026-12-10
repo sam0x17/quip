@@ -992,9 +992,10 @@ async fn an_ended_probe_restores_the_old_receipt_and_production() {
     harness.stop().await;
 }
 
-/// A receipt-only apply that changes the automatic instance count stages
-/// two aliases; a launch that fails with the new receipt puts the previous
-/// one back and relaunches with one.
+/// A receipt-only apply that changes the automatic instance count from one
+/// to two stages two aliases. A launch that fails with the new receipt puts
+/// the previous one back and relaunches with its count: one slot after a
+/// failed change to two, two after a failed change back to one.
 #[tokio::test]
 async fn an_instance_count_change_applies_and_a_failed_launch_rolls_back() {
     let mut harness = Harness::new(Some(ScriptedResult {
@@ -1002,7 +1003,37 @@ async fn an_instance_count_change_applies_and_a_failed_launch_rolls_back() {
         instances: 2,
     }));
     harness.script.release();
+    harness.initialize().await;
+    harness.measure(1, 262_144);
+    let one = harness.receipt().unwrap();
     let mut client = harness.start().await;
+    let staged_one = (1, [262_144].into(), (262_144, 32_768));
+    assert_eq!(staged(&harness.newest_generation()), staged_one);
+
+    // The launch with two instances fails once.
+    fs::write(harness.python.join("fail-launches"), "1").unwrap();
+    capacity(&mut client, start(CapacityStart::Idle)).await;
+    let run = finished(&mut client).await;
+    assert_eq!(run.phase, CapacityPhase::Failed, "{run:?}");
+    assert!(
+        run.detail
+            .as_deref()
+            .unwrap()
+            .contains("previous limits are restored"),
+        "{run:?}"
+    );
+    assert_eq!(harness.receipt(), Some(one));
+    assert_eq!(staged(&harness.newest_generation()), staged_one);
+    let applied = read_applied(&harness.paths.state).unwrap().unwrap();
+    assert_eq!((applied.context_tokens, applied.instances), (262_144, 1));
+    assert!(
+        engine(&mut client, EngineCommand::Status)
+            .await
+            .unwrap()
+            .process_id
+            .is_some()
+    );
+
     capacity(&mut client, start(CapacityStart::Idle)).await;
     let run = finished(&mut client).await;
     assert_eq!(run.phase, CapacityPhase::Applied, "{run:?}");

@@ -41,12 +41,6 @@ impl ExecutionConfig {
             .collect();
     }
 
-    /// A lower bound on the tokens every persistent chat's requests spend
-    /// before conversation history: the base and custom prompts, the native
-    /// tool schemas and the coordinated-agent tool schemas. Project
-    /// instructions, skill indexes, browser and MCP tools add to this per
-    /// chat; a turn whose ceiling cannot hold them stops with a message
-    /// naming a size that can.
     /// The production request shape a capacity probe's prompts take: the
     /// base and custom prompts and the native and coordinated-agent tool
     /// schemas, with the filler `seed` and `image`.
@@ -70,6 +64,12 @@ impl ExecutionConfig {
         }
     }
 
+    /// A lower bound on the tokens every persistent chat's requests spend
+    /// before conversation history: the base and custom prompts, the native
+    /// tool schemas and the coordinated-agent tool schemas. Project
+    /// instructions, skill indexes, browser and MCP tools add to this per
+    /// chat; a turn whose ceiling cannot hold them stops with a message
+    /// naming a size that can.
     fn fixed_context_estimate(&self, tools: &NativeTools) -> u64 {
         let mut definitions = tools.definitions();
         definitions.extend(coordinated_tool_definitions());
