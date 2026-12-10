@@ -16,7 +16,7 @@ use crate::{
 use quip_agent::{
     bridge::{RequestOptions, StoredArtifacts},
     compaction::CompactionPolicy,
-    executor::{Executor, Journal},
+    executor::{AnswerMode, Executor, Journal, RunOptions},
 };
 use quip_models::{
     EndpointConfig, OpenAiProvider, ProviderProfile, StreamLimits, vision::ImageTokenProfile,
@@ -225,11 +225,13 @@ struct ActiveRun {
     ephemeral: Option<Arc<EphemeralChat>>,
     lease: RunLease,
     session_id: SessionId,
-    branch_id: BranchId,
     directory: PathBuf,
     shared_writer: bool,
     coordinated_turn: bool,
     cancellation: Cancellation,
+    /// Cancelled to pause the run at its next boundary; a child of
+    /// `cancellation`.
+    generation_stop: Cancellation,
     task: Id,
     goal: Option<GoalId>,
 }
@@ -442,8 +444,12 @@ impl Supervisor {
                 }
             }
         }
-        let (goal, coordinated_turn, shared_writer) =
-            (run.goal, run.coordinated_turn, run.shared_writer);
+        let (goal, coordinated_turn, shared_writer, ephemeral) = (
+            run.goal,
+            run.coordinated_turn,
+            run.shared_writer,
+            run.ephemeral.is_some(),
+        );
         if let Some(chat) = &run.ephemeral {
             self.journal
                 .call(move |store| store.fence_ephemeral_effects(id))
@@ -460,6 +466,14 @@ impl Supervisor {
         }
         if coordinated_turn {
             self.finish_agent_turn(id, self.stopping).await?;
+        }
+        if !ephemeral && !self.stopping {
+            // Agents whose mail this run left unread hear that it is held.
+            let engine_available = self.engine_available();
+            self.journal
+                .call(move |store| store.notify_held_senders(id, engine_available, crate::now_ms()))
+                .await
+                .map_err(|error| RuntimeError::State(error.to_string()))?;
         }
         if shared_writer {
             self.refresh_goal_wake()
@@ -705,6 +719,8 @@ impl Supervisor {
             };
             self.spawn_execution(run, prepared, None);
         }
+        // A resumed root may let agents paused only by its pause resume.
+        self.notify_agent_scheduler();
         Ok(ServerResult::Command(Box::new(execution.outcome)))
     }
 
@@ -784,7 +800,7 @@ impl Supervisor {
         prepared: PreparedExecution,
         goal: Option<(GoalId, String)>,
     ) {
-        self.spawn_run(run, prepared, goal, None, false);
+        self.spawn_run(run, prepared, goal, None, false, None);
     }
 
     fn spawn_run(
@@ -794,6 +810,7 @@ impl Supervisor {
         goal: Option<(GoalId, String)>,
         wake_prompt: Option<String>,
         coordinated_turn: bool,
+        answer: Option<AnswerMode>,
     ) {
         let PreparedExecution {
             ephemeral,
@@ -887,6 +904,8 @@ impl Supervisor {
         let preparation_admission = self.preparation_admission.clone();
         let cancellation = Cancellation::new();
         let token = cancellation.clone();
+        let generation_stop = cancellation.child_token();
+        let stop = generation_stop.clone();
         let task = self.tasks.spawn(async move {
             let result = async {
                 let discovery =
@@ -932,7 +951,15 @@ impl Supervisor {
                     }
                 }
                 executor
-                    .execute_with_goal_prompt(lease, token, prompt.as_deref())
+                    .execute_with(
+                        lease,
+                        token,
+                        RunOptions {
+                            goal_prompt: prompt.as_deref(),
+                            generation_stop: Some(stop),
+                            answer,
+                        },
+                    )
                     .await
                     .map(|_| ())
                     .map_err(|error| error.to_string())
@@ -946,11 +973,11 @@ impl Supervisor {
                 ephemeral,
                 lease,
                 session_id: run.session_id,
-                branch_id: run.branch_id,
                 directory,
                 shared_writer,
                 coordinated_turn,
                 cancellation,
+                generation_stop,
                 task: task.id(),
                 goal: goal_id,
             },

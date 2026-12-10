@@ -1,7 +1,7 @@
 //! Child admission, terminal settlement, and executor recovery.
 
 use super::*;
-use quip_store::{AgentClaim, AgentTurnClaim, AgentTurnTrigger};
+use quip_store::{AgentClaim, AgentTurnClaim, AgentTurnTrigger, RunFence};
 
 impl Supervisor {
     pub(crate) fn notify_agent_scheduler(&self) {
@@ -90,8 +90,31 @@ impl Supervisor {
                     .registered(id)
                     .await
                     .map_err(runtime_error)?;
-                let mut prepared = match self.prepare_execution(session) {
+                // A finished child only answers mail. When its worktree is
+                // gone it answers from its root's directory with mail tools.
+                let mut mail_only = false;
+                let mut prepared = match self.prepare_execution(session.clone()) {
                     Ok(prepared) => prepared,
+                    Err(_)
+                        if child.as_ref().is_some_and(|child| {
+                            matches!(child.state, AgentState::Complete | AgentState::Failed)
+                        }) =>
+                    {
+                        let root = self
+                            .journal
+                            .get_session(session.root_id)
+                            .await
+                            .map_err(runtime_error)?;
+                        let mut fallback = session.clone();
+                        fallback.cwd = root.cwd;
+                        match self.prepare_execution(fallback) {
+                            Ok(prepared) => {
+                                mail_only = true;
+                                prepared
+                            }
+                            Err(_) => continue,
+                        }
+                    }
                     Err(error) => {
                         if let Some(child) =
                             child.filter(|child| child.state == AgentState::Pending)
@@ -117,15 +140,24 @@ impl Supervisor {
                     continue;
                 }
                 let model = self.coordination.model.clone();
+                let paused_root = self.coordination.settings().mail.paused_root;
                 match self
                     .journal
-                    .call(move |store| store.try_claim_agent_turn(id, &model, crate::now_ms()))
+                    .call(move |store| {
+                        store.try_claim_agent_turn_with(id, &model, paused_root, crate::now_ms())
+                    })
                     .await
                 {
                     Ok(AgentClaim::Started(claim)) => {
                         let prompt = self.agent_wake_prompt(&claim).await?;
+                        let answer = match &claim.answer {
+                            Some(record) => {
+                                Some(self.answer_mode(claim.run.id, record, mail_only).await?)
+                            }
+                            None => None,
+                        };
                         prepared.child = claim.agent;
-                        self.spawn_run(&claim.run, prepared, None, prompt, true);
+                        self.spawn_run(&claim.run, prepared, None, prompt, true, answer);
                     }
                     Ok(AgentClaim::Deferred(until)) => {
                         self.agent_wake_at =
@@ -139,6 +171,33 @@ impl Supervisor {
         Ok(())
     }
 
+    /// How an answer run executes: its tools, narrowed to mail when its
+    /// directory is not its own, and the framing of its first mail.
+    async fn answer_mode(
+        &self,
+        run_id: RunId,
+        record: &AnswerRun,
+        mail_only: bool,
+    ) -> Result<AnswerMode> {
+        let tools = if mail_only {
+            AnswerTools::MailOnly
+        } else {
+            record.tools
+        };
+        let framing = self
+            .journal
+            .call(move |store| {
+                if mail_only {
+                    store.answer_with_mail_only(run_id)?;
+                }
+                store.answer_framing(run_id)
+            })
+            .await
+            .map_err(runtime_error)?
+            .unwrap_or_default();
+        Ok(AnswerMode { tools, framing })
+    }
+
     async fn agent_wake_prompt(&self, claim: &AgentTurnClaim) -> Result<Option<String>> {
         self.coordination
             .wake_prompt(&claim.trigger)
@@ -146,35 +205,41 @@ impl Supervisor {
             .map_err(runtime_error)
     }
 
+    /// Pause coordinated work at its next boundary when its agent was paused
+    /// or a chat above it was; abort work whose agent was cancelled or moved.
+    /// An answer run finishes its one turn.
     async fn stop_ineligible_children(&self) -> Result<()> {
         for active in self.active.values() {
             if !active.coordinated_turn || active.cancellation.is_cancelled() {
                 continue;
             }
-            let id = active.session_id;
-            let branch = active.branch_id;
             let lease = active.lease;
-            let cancel = self
+            let fence = self
                 .journal
                 .call(move |store| {
-                    if !store.agent_turn_permitted(id, branch)? {
-                        let run = store.get_run(lease.run_id)?;
-                        if matches!(run.state, RunState::Running | RunState::Waiting)
-                            && run.lease() == lease
-                        {
-                            store.execute(
-                                &CommandRequest::new(Command::RequestRunPause { lease }),
-                                crate::now_ms(),
-                            )?;
-                            return Ok(true);
-                        }
+                    let run = store.get_run(lease.run_id)?;
+                    if run.lease() != lease
+                        || !matches!(run.state, RunState::Running | RunState::Waiting)
+                    {
+                        return Ok(RunFence::None);
                     }
-                    Ok(false)
+                    let fence = store.run_fence(lease.run_id)?;
+                    let command = match fence {
+                        RunFence::None => return Ok(fence),
+                        RunFence::Boundary(cause) => {
+                            Command::RequestRunBoundaryPause { lease, cause }
+                        }
+                        RunFence::Stop => Command::RequestRunPause { lease },
+                    };
+                    store.execute(&CommandRequest::new(command), crate::now_ms())?;
+                    Ok(fence)
                 })
                 .await
                 .map_err(runtime_error)?;
-            if cancel {
-                active.cancellation.cancel();
+            match fence {
+                RunFence::None => {}
+                RunFence::Boundary(_) => active.generation_stop.cancel(),
+                RunFence::Stop => active.cancellation.cancel(),
             }
         }
         Ok(())
@@ -194,7 +259,9 @@ impl Supervisor {
                 let Some(claim) = store.agent_turn(run_id)? else {
                     return Ok(());
                 };
-                let AgentTurnClaim { run, agent, .. } = claim;
+                let AgentTurnClaim {
+                    run, agent, answer, ..
+                } = claim;
                 let now = crate::now_ms();
                 let unknown = store.session_has_unknown_tool_effects(run.session_id)?;
                 if agent
@@ -210,6 +277,28 @@ impl Supervisor {
                         }),
                         now,
                     )?;
+                    return store.settle_agent_turn(run_id, now);
+                }
+                // An answer run never changes its agent. A restart leaves it
+                // interrupted to resume as it began; otherwise it ends and
+                // returns its run to the state it resumed it from.
+                if answer.is_some() {
+                    if recover {
+                        if run.state == RunState::Paused {
+                            store.execute(
+                                &CommandRequest::new(Command::SetRunState {
+                                    lease: run.lease(),
+                                    state: RunState::Interrupted,
+                                    reason: Some("daemon stopped during an answer run".into()),
+                                }),
+                                now,
+                            )?;
+                        }
+                        if matches!(run.state, RunState::Paused | RunState::Interrupted) {
+                            return Ok(());
+                        }
+                    }
+                    store.end_stopped_answer_run(run_id, now)?;
                     return store.settle_agent_turn(run_id, now);
                 }
                 if !unknown && !run.pause_requested {

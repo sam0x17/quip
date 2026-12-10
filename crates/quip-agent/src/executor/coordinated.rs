@@ -58,7 +58,8 @@ pub struct AgentTargetArgs {
 #[serde(deny_unknown_fields)]
 pub struct AgentFollowUpArgs {
     pub agent_id: AgentId,
-    pub objective: String,
+    #[serde(default)]
+    pub objective: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -204,14 +205,14 @@ impl ModelTool {
                 &["kind"],
             ),
             Self::Interrupt => schema(
-                "Pause a direct child and request cancellation of its active turn.",
+                "Pause a direct child at its next boundary: its model response stops, a tool it started finishes, and it starts nothing new. It still answers mail in one turn. Resume it with agent_follow_up.",
                 json!({"agent_id": id()}),
                 &["agent_id"],
             ),
             Self::FollowUp => schema(
-                "Give a direct child a new objective and resume eligible work in its existing session.",
+                "Resume a direct child you paused, reopen a finished child with a new objective, or give a running child a new objective. The objective is sent as redirect mail.",
                 json!({"agent_id": id(), "objective": text()}),
-                &["agent_id", "objective"],
+                &["agent_id"],
             ),
             Self::Result => schema(
                 "Read the current state and result of a direct child.",

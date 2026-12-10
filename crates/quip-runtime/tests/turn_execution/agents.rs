@@ -72,6 +72,16 @@ async fn child_at(client: &mut Client, child: AgentId, expected: AgentState) -> 
         .unwrap_or_else(|_| panic!("child {child} should reach {expected:?}, last state {last:?}"))
 }
 
+/// Whether the session has no live turn executing.
+async fn client_idle(client: &mut Client, session_id: SessionId) -> bool {
+    match ask(client, ClientAction::GetActiveRun { session_id }).await {
+        ServerResult::ActiveRun(Some(run)) => {
+            !matches!(run.state, RunState::Running | RunState::Waiting)
+        }
+        _ => true,
+    }
+}
+
 async fn active_run(client: &mut Client, session_id: SessionId) -> Run {
     let ServerResult::ActiveRun(Some(run)) =
         ask(client, ClientAction::GetActiveRun { session_id }).await
@@ -134,7 +144,8 @@ fn assert_model_mail(request: &Value, body: &str, origin: AgentMailOrigin) {
             })
     }));
     let content = envelope["content"].as_str().unwrap();
-    let (_, json) = content.split_once('\n').expect("mail has a JSON envelope");
+    // An answer run's framing opens the mail; the envelope is the last line.
+    let (_, json) = content.rsplit_once('\n').expect("mail has a JSON envelope");
     let items: Vec<AgentInboxItem> = serde_json::from_str(json).unwrap();
     let item = items
         .iter()
@@ -731,11 +742,33 @@ async fn paused_child_keeps_answer_across_restart_and_consumes_a_replayed_comman
     assert_eq!(answer.context.origin, AgentMailOrigin::User);
     assert_eq!(answer.context.correlation_id, correlation);
     assert_eq!(inbox(&mut client, child.id).await.len(), 1);
-    let cursor = mailbox(&mut client, child.id).await;
+    // The paused child reads the answer in a one-turn answer run and stays
+    // paused.
+    let (mut call, body) = request(&listener).await;
+    assert!(from_child(&body));
+    assert_model_mail(&body, ANSWER, AgentMailOrigin::User);
+    assert!(
+        body["messages"]
+            .to_string()
+            .contains("You are paused by the user. Quip woke you for one turn")
+    );
+    say(&mut call, "Thanks; I will use it when I am resumed.").await;
+    let cursor = timeout(Duration::from_secs(5), async {
+        loop {
+            let cursor = mailbox(&mut client, child.id).await;
+            if cursor.consumed == 1 && client_idle(&mut client, child.id).await {
+                return cursor;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the answer run ends");
     assert_eq!(
         (cursor.accepted, cursor.delivered, cursor.consumed),
-        (1, 0, 0)
+        (1, 1, 1)
     );
+    let paused = child_at(&mut client, child.id, AgentState::Paused).await;
     assert!(
         timeout(Duration::from_millis(80), listener.accept())
             .await
@@ -759,6 +792,7 @@ async fn paused_child_keeps_answer_across_restart_and_consumes_a_replayed_comman
         let text = body["messages"].to_string();
         if from_child(&body) {
             assert!(!child_done, "the child must run once");
+            // The answer it read while paused stays in its context once.
             assert_model_mail(&body, ANSWER, AgentMailOrigin::User);
             assert!(text.contains("The user resumed you."));
             say(&mut call, RESULT).await;
@@ -2936,3 +2970,6 @@ async fn deferred_mail_starts_its_turn_when_the_spacing_ends() {
     acknowledge(&mut client, call, &run).await;
     daemon.stop().await;
 }
+
+#[path = "answers.rs"]
+mod answers;

@@ -125,20 +125,18 @@ pub(crate) fn request_boundary_pause(
     now: TimestampMs,
 ) -> Result<Run> {
     let mut run = commands::executing_run(c, lease, true)?;
-    let reason = cause.as_str().to_owned();
-    if run.pause_requested {
-        match run
-            .pause_reason
-            .as_deref()
-            .and_then(PauseCause::from_pause_reason)
-        {
-            Some(existing) if cause.rank() > existing.rank() => {}
-            _ => return Ok(run),
-        }
+    let stronger = run
+        .pause_reason
+        .as_deref()
+        .and_then(PauseCause::from_pause_reason)
+        .is_some_and(|existing| cause.rank() > existing.rank());
+    // A repeated request keeps the pause it found; the journal still records
+    // that the command applied.
+    if !run.pause_requested || stronger {
+        run.pause_requested = true;
+        run.pause_reason = Some(cause.as_str().to_owned());
+        put_run(c, &run)?;
     }
-    run.pause_requested = true;
-    run.pause_reason = Some(reason);
-    put_run(c, &run)?;
     emit(c, run.session_id, Event::RunChanged(run.clone()), now)?;
     Ok(run)
 }
@@ -325,6 +323,17 @@ pub(crate) fn end_answer(c: &Connection, mut run: Run, now: TimestampMs) -> Resu
     let Some(record) = answer_record(c, run.id)? else {
         return Ok(run);
     };
+    // The executor's end already restored the run: the controller's end
+    // after it changes nothing.
+    let ended = c.query_row(
+        "SELECT responded IS NOT NULL FROM agent_turns WHERE run_id = ?1",
+        [run.id.to_string()],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if ended {
+        emit(c, run.session_id, Event::RunChanged(run.clone()), now)?;
+        return Ok(run);
+    }
     let executing = matches!(run.state, RunState::Running | RunState::Waiting);
     // A run its executor stopped without the user's pause failed.
     record_responded(c, run.id, !executing && !run.pause_requested)?;

@@ -110,7 +110,7 @@ impl Supervisor {
                         .map_err(runtime_error)?,
                     None => None,
                 };
-                self.spawn_run(&run, prepared, Some((record.id, prompt)), wake, false);
+                self.spawn_run(&run, prepared, Some((record.id, prompt)), wake, false, None);
             }
             Ok(None) => {}
             Err(

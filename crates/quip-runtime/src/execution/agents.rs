@@ -95,6 +95,7 @@ impl Coordination {
         policy.max_fan_out = settings.max_fan_out;
         policy.max_depth = settings.max_depth;
         policy.root_permissions = settings.permissions;
+        policy.paused_root = settings.mail.paused_root;
         policy.engine_available = self
             .engine_routes
             .as_ref()
@@ -498,26 +499,39 @@ impl CoordinatedTools for ModelCoordination {
                     mail_output(&mail)
                 }
                 CoordinatedCall::FollowUp(args) => {
+                    let mail = args.objective.map(|objective| {
+                        Box::new(AgentMail {
+                            id: MailId(operation.0),
+                            from: session,
+                            to: args.agent_id,
+                            reply_to: None,
+                            kind: MailKind::Redirect,
+                            body: objective,
+                            attachments: Vec::new(),
+                        })
+                    });
+                    let policy = coordination.policy(coordination.settings());
                     let outcome = coordination
-                        .send_known(
+                        .apply_known(
                             actor,
-                            operation,
-                            session,
-                            AgentSendArgs {
-                                recipient: Some(args.agent_id),
-                                kind: MailKind::Redirect,
-                                body: args.objective,
-                                reply_to: None,
-                                attachments: Vec::new(),
+                            AgentRequest {
+                                id: operation,
+                                command: AgentCommand::FollowUp {
+                                    id: args.agent_id,
+                                    mail,
+                                },
                             },
+                            policy,
+                            Act::Change,
                         )
                         .await?;
-                    let AgentCommandResult::Mail(mail) = outcome.result else {
-                        return Err(ToolError::Uncertain(
-                            "unexpected coordinated follow-up receipt".into(),
-                        ));
-                    };
-                    mail_output(&mail)
+                    match outcome.result {
+                        AgentCommandResult::Mail(mail) => mail_output(&mail),
+                        AgentCommandResult::Agent(child) => ToolResult::text(format!(
+                            "Resumed {}; it continues its assignment.",
+                            child.id
+                        )),
+                    }
                 }
                 CoordinatedCall::List(args) => {
                     let records = coordination
@@ -741,6 +755,36 @@ impl Supervisor {
         self.coordination.signal.clone()
     }
 
+    /// Abort the session's executing turn, as Esc does.
+    async fn stop_session_run(
+        &mut self,
+        session: SessionId,
+    ) -> std::result::Result<(), ProtocolError> {
+        let Some(active) = self
+            .active
+            .values()
+            .find(|active| active.session_id == session && active.ephemeral.is_none())
+        else {
+            return Ok(());
+        };
+        let (lease, cancellation) = (active.lease, active.cancellation.clone());
+        let stopped = self
+            .journal
+            .call(move |store| {
+                store.execute(
+                    &CommandRequest::new(Command::RequestRunPause { lease }),
+                    crate::now_ms(),
+                )
+            })
+            .await;
+        match stopped {
+            Ok(_) | Err(StoreError::Conflict(_)) => {}
+            Err(error) => return Err(store_error(error)),
+        }
+        cancellation.cancel();
+        Ok(())
+    }
+
     pub(super) async fn control_agent(
         &mut self,
         request: AgentControlRequest,
@@ -794,9 +838,10 @@ impl Supervisor {
             User::Pause {
                 agent_id,
                 expected_revision,
-                ..
+                stop,
             } => {
-                self.coordination
+                let result = self
+                    .coordination
                     .change_child(
                         actor,
                         parent,
@@ -805,7 +850,13 @@ impl Supervisor {
                         expected_revision,
                         AgentState::Paused,
                     )
-                    .await
+                    .await;
+                // A stop aborts the child's turn now, as Esc does; a plain
+                // pause lets it reach its boundary.
+                if stop && result.is_ok() {
+                    self.stop_session_run(agent_id).await?;
+                }
+                result
             }
             User::Resume {
                 agent_id,
