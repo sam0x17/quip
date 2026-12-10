@@ -295,7 +295,7 @@ impl Answer {
 /// Runs `work`, which may block for seconds, without stalling a Tokio
 /// worker: on a multi-thread runtime the worker hands its other tasks to
 /// another thread first. Elsewhere it just runs.
-fn off_the_worker<T>(work: impl FnOnce() -> T) -> T {
+pub(crate) fn off_the_worker<T>(work: impl FnOnce() -> T) -> T {
     match tokio::runtime::Handle::try_current() {
         Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
             tokio::task::block_in_place(work)
@@ -304,15 +304,16 @@ fn off_the_worker<T>(work: impl FnOnce() -> T) -> T {
     }
 }
 
+/// A program's identity: its path, size and modification time.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct Binary {
+pub(crate) struct Binary {
     path: PathBuf,
     size: u64,
     modified: Option<SystemTime>,
 }
 
 impl Binary {
-    fn of(path: &Path) -> Option<Self> {
+    pub(crate) fn of(path: &Path) -> Option<Self> {
         let metadata = std::fs::metadata(path).ok()?;
         Some(Self {
             path: path.to_owned(),

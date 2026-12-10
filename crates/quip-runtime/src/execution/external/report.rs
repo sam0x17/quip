@@ -14,7 +14,7 @@ use quip_external_config::{
     EnvView, Notice, Platform, RealFs, Spawner,
     claude::{
         self as claude_config,
-        auth_status::{self, AuthStatus},
+        auth_status::{self, AuthStatus, LoginState},
         credentials::{self, ClaudeConfig, CredentialKind, Verdict},
         models::{self, ModelSource},
         settings,
@@ -74,6 +74,10 @@ pub enum LoginCheck {
     Refined(&'static str),
     /// It said something that neither agrees nor refines.
     Reported(String),
+    /// It named no claude.ai login, so the Anthropic profile on disk is the
+    /// one Claude Code uses (EP §4.2.4 step 3): the answer's label and the
+    /// profile's.
+    UsesProfile { reported: String, profile: String },
     /// `claude` is not on `PATH`.
     NoCli,
     /// The command failed; the text is scrubbed and cut.
@@ -144,13 +148,24 @@ pub struct ClaudeReport {
     provider: Option<AnthropicProvider>,
     config: Option<ClaudeConfig>,
     env: EnvView,
+    /// What settling a profile on disk found, which [`Self::check_login`]
+    /// gives instead of asking again.
+    settled: Option<LoginCheck>,
 }
 
 impl ClaudeReport {
-    /// Resolves Claude for `env` and `cwd` under `settings`, reading files
-    /// only. Nothing is spawned and nothing is sent: a credential command
-    /// runs only when [`Self::probe`] sends.
-    pub fn resolve(env: EnvView, cwd: &Path, settings: &ProvidersSettings) -> Self {
+    /// Resolves Claude for `env` and `cwd` under `settings`, reading files.
+    /// Nothing is sent, and a credential command runs only when
+    /// [`Self::probe`] sends. Only an Anthropic profile on disk runs
+    /// anything: it is settled as the daemon settles it, with `claude auth
+    /// status --json` through `spawner`, which must allow explicit queries,
+    /// so a claude.ai login takes the profile's place (EP §4.2.4 step 3).
+    pub fn resolve(
+        env: EnvView,
+        cwd: &Path,
+        settings: &ProvidersSettings,
+        spawner: &dyn Spawner,
+    ) -> Self {
         let settings = &settings.claude;
         let mut report = Self {
             enabled: settings.enabled,
@@ -171,6 +186,7 @@ impl ClaudeReport {
             provider: None,
             config: None,
             env,
+            settled: None,
         };
         let Ok(dir) = claude_config::config_dir(&report.env) else {
             report.code = Some("claude.no_home");
@@ -207,7 +223,38 @@ impl ClaudeReport {
                 .notices
                 .extend(settings::project_notice(&RealFs, cwd, &report.env));
         }
-        let resolved = credentials::resolve(&config, &report.env, &RealFs);
+        let mut resolved = credentials::resolve(&config, &report.env, &RealFs);
+        if resolved.profile_pending() {
+            let label = resolved
+                .profile
+                .as_ref()
+                .map(|profile| profile.label().to_owned())
+                .unwrap_or_default();
+            let dir = report.config_dir.clone().unwrap_or_default();
+            let outcome = if find_program("claude", &report.env).is_some() {
+                auth_status::check(spawner, &report.env, &config.scrubber(&report.env))
+            } else {
+                Err(auth_status::AuthStatusError::Spawn(
+                    quip_external_config::SpawnError::NotFound,
+                ))
+            };
+            resolved = resolved.settle_profile(&outcome, &dir);
+            report.settled = Some(match outcome {
+                Ok(status) => match status.login() {
+                    LoginState::Subscription | LoginState::KeychainKey => {
+                        LoginCheck::Refined(resolved.verdict.code().unwrap_or_default())
+                    }
+                    LoginState::SignedOut | LoginState::Other => LoginCheck::UsesProfile {
+                        reported: status.label(),
+                        profile: label,
+                    },
+                },
+                Err(auth_status::AuthStatusError::Spawn(
+                    quip_external_config::SpawnError::NotFound,
+                )) => LoginCheck::NoCli,
+                Err(error) => LoginCheck::Failed(error.to_string()),
+            });
+        }
         report.notices.extend(resolved.notices);
         let endpoint = match resolved.verdict {
             Verdict::Ready(endpoint) => endpoint,
@@ -362,8 +409,13 @@ impl ClaudeReport {
 
     /// Runs the explicit `claude auth status --json` cross-check (EP §4.7)
     /// through `spawner`, which must allow explicit queries. A
-    /// `claude.no_usable_credential` verdict is refined by the answer.
+    /// `claude.no_usable_credential` verdict is refined by the answer. When
+    /// [`Self::resolve`] already asked about a profile on disk, that answer
+    /// is given again without running anything.
     pub fn check_login(&mut self, spawner: &dyn Spawner) -> LoginCheck {
+        if let Some(settled) = &self.settled {
+            return settled.clone();
+        }
         let Some(config) = &self.config else {
             return LoginCheck::Failed("Claude Code's configuration could not be read".into());
         };
@@ -384,6 +436,7 @@ impl ClaudeReport {
                 }),
                 notices: Vec::new(),
                 user_settings: Vec::new(),
+                profile: None,
             }
             .refine(&status, &dir);
             return match refined.verdict {
@@ -496,7 +549,8 @@ mod tests {
                 .into_iter()
                 .chain(vars.iter().copied()),
         );
-        ClaudeReport::resolve(env, home, &providers(enabled))
+        let spawner = quip_external_config::ProcessSpawner::new(std::env::temp_dir());
+        ClaudeReport::resolve(env, home, &providers(enabled), &spawner)
     }
 
     /// Every label a report gives, for the no-secret assertion.

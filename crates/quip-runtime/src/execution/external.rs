@@ -15,9 +15,14 @@
 //! resolution and chat whose command is the same reuses one value within
 //! its refresh interval and runs one process at a time, and a chat's
 //! redactor knows every value the command printed lately (EP §4.2.5, §10.3).
+//!
+//! An Anthropic profile on disk counts only once `claude auth status
+//! --json` names no claude.ai login ([`profile`], EP §4.2.4 step 3); that
+//! answer is kept for ten minutes per binary, config dir and environment.
 
 pub(crate) mod codex;
 pub(crate) mod codex_report;
+pub(crate) mod profile;
 pub(crate) mod report;
 
 use super::*;
@@ -406,6 +411,7 @@ pub(crate) struct ExternalProviders {
     permits: Mutex<Permits>,
     codex_permits: Mutex<Permits>,
     codex_statics: codex::CodexStatics,
+    profile_checks: profile::ProfileChecks,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -475,21 +481,30 @@ impl ExternalProviders {
         let state = if settings.enabled == ProviderEnabled::Off {
             ClaudeState::Disabled
         } else {
-            self.endpoint(&config, &view, settings, &mut credentials)
+            self.endpoint(&config, &view, &dir.path, settings, &mut credentials)
         };
         ClaudeResolution::new(state, credentials, settings)
     }
 
     /// The usable endpoint and models, or why there are none. The values a
-    /// usable endpoint sends join `credentials`.
+    /// usable endpoint sends join `credentials`. A profile on disk is
+    /// settled with Claude Code's answer first ([`profile`]).
     fn endpoint(
         &self,
         config: &ClaudeConfig,
         view: &EnvView,
+        config_dir: &std::path::Path,
         settings: &ClaudeProviderSettings,
         credentials: &mut Credentials,
     ) -> ClaudeState {
-        let resolved = credentials::resolve(config, view, &RealFs);
+        let mut resolved = credentials::resolve(config, view, &RealFs);
+        if resolved.profile_pending() {
+            let spawner = quip_external_config::ProcessSpawner::new(std::env::temp_dir())
+                .allow_explicit_queries();
+            let outcome = self.profile_checks.ask(&spawner, config, view, config_dir);
+            let label = quip_external_config::label(config_dir, view);
+            resolved = resolved.settle_profile(&outcome, label.as_str());
+        }
         let mut endpoint = match resolved.verdict {
             Verdict::Ready(endpoint) => endpoint,
             Verdict::NotConfigured(reason) => {

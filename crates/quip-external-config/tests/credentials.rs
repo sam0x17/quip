@@ -6,10 +6,10 @@ mod support;
 
 use quip_external_config::command::{CommandCredential, CommandKind, DEFAULT_TTL};
 use quip_external_config::{
-    EnvView, Platform, Secret,
+    EnvView, Platform, Secret, SpawnError,
     claude::{
         self,
-        auth_status::AuthStatus,
+        auth_status::{AuthStatus, AuthStatusError},
         credentials::{
             ANT_ORIGIN, Billing, ClaudeConfig, ClaudeCredentials, Credential, CredentialKind,
             HELPER_ORIGIN, PROFILE_BASE_URL_ORIGIN, Verdict, resolve,
@@ -515,9 +515,14 @@ fn without_a_slot_the_other_logins_get_their_codes() {
         ],
     );
     assert_eq!(resolved.verdict.code(), Some("claude.ant_missing"));
+    // A profile on disk waits for Claude Code's login, and its own verdict
+    // comes after.
     let tree = Tree::new();
     tree.file("/home/u/.config/anthropic/active_config", "work");
+    tree.file("/home/u/.config/anthropic/configs/work.json", "{}");
     let (_, resolved) = run(&tree, &[]);
+    assert_eq!(resolved.verdict.code(), Some("claude.no_usable_credential"));
+    let resolved = resolved.without_claude_cli();
     assert!(
         resolved
             .verdict
@@ -528,8 +533,18 @@ fn without_a_slot_the_other_logins_get_their_codes() {
     );
     let tree = Tree::new();
     tree.file("/xdg/anthropic/active_config", "work");
+    tree.file("/xdg/anthropic/configs/work.json", "{}");
     let (_, resolved) = run(&tree, &[("XDG_CONFIG_HOME", "/xdg")]);
-    assert_eq!(resolved.verdict.code(), Some("claude.ant_missing"));
+    assert_eq!(
+        resolved.without_claude_cli().verdict.code(),
+        Some("claude.ant_missing")
+    );
+    // A marker naming a profile without settings is no profile, as in the
+    // SDKs.
+    let tree = Tree::new();
+    tree.file("/home/u/.config/anthropic/active_config", "work");
+    let (_, resolved) = run(&tree, &[]);
+    assert!(!resolved.profile_pending());
 
     let (_, resolved) = run(&Tree::new(), &[]);
     let Verdict::NotConfigured(reason) = &resolved.verdict else {
@@ -572,12 +587,14 @@ fn a_profile_takes_its_token_from_ant_on_the_absolute_path() {
     );
     assert!(rendered(&config, &resolved).contains("Command"));
 
-    // The active profile file counts too; a key in the environment comes
-    // first.
+    // The active profile file counts too, once Claude Code's login can't
+    // take its place; a key in the environment comes first.
     let tree = Tree::new();
     tree.file("/opt/ant/bin/ant", "");
     tree.file("/home/u/.config/anthropic/active_config", "work");
+    tree.file("/home/u/.config/anthropic/configs/work.json", "{}");
     let (_, resolved) = run(&tree, &[("PATH", "/opt/ant/bin")]);
+    let resolved = resolved.without_claude_cli();
     let bearer = ready(&resolved).auth.bearer.as_ref().unwrap();
     assert_eq!(bearer.origin.source, EnvSource::Shell);
     assert!(bearer.value.command().is_some());
@@ -726,6 +743,11 @@ fn the_active_profile_marker_follows_the_config_dir() {
         r#"{"base_url":"https://gateway.example"}"#,
     );
     let (_, resolved) = run(&tree, &[("PATH", "/opt/ant/bin")]);
+    assert_eq!(
+        resolved.profile.as_ref().unwrap().label(),
+        "the active profile in ~/profiles"
+    );
+    let resolved = resolved.without_claude_cli();
     let endpoint = ready(&resolved);
     assert_eq!(endpoint.base_url.as_string(), "https://gateway.example");
     assert_eq!(
@@ -742,8 +764,181 @@ fn the_active_profile_marker_follows_the_config_dir() {
         &settings_env(&[("ANTHROPIC_CONFIG_DIR", "/home/u/profiles")]),
     );
     tree.file("/home/u/.config/anthropic/active_config", "work");
+    tree.file("/home/u/.config/anthropic/configs/work.json", "{}");
     let (_, resolved) = run(&tree, &[("PATH", "/opt/ant/bin")]);
     assert_eq!(resolved.verdict.code(), Some("claude.no_usable_credential"));
+    assert!(!resolved.profile_pending());
+}
+
+/// A profile on disk (an `active_config` file or the default profile) comes
+/// after Claude Code's claude.ai login, so it waits for `claude auth status`
+/// as `claude.no_usable_credential`; `ANTHROPIC_PROFILE` and federation come
+/// before that login and resolve at once (EP §4.2.4 step 3).
+#[test]
+fn a_profile_on_disk_waits_for_claude_codes_login() {
+    let tree = Tree::new();
+    tree.file("/opt/ant/bin/ant", "");
+    tree.file("/home/u/.config/anthropic/active_config", "work\n");
+    tree.file(
+        "/home/u/.config/anthropic/configs/work.json",
+        r#"{"base_url":"http://gateway.example:8080"}"#,
+    );
+    let path = [("PATH", "/opt/ant/bin")];
+    let resolve = || run(&tree, &path).1;
+    let resolved = resolve();
+    assert_eq!(resolved.login_kind(), LoginKind::NoUsableCredential);
+    assert!(resolved.profile_pending());
+    assert_eq!(
+        resolved.profile.as_ref().unwrap().label(),
+        "the active profile in ~/.config/anthropic"
+    );
+    // The profile's notices wait with it.
+    assert!(resolved.notices.is_empty(), "{:?}", resolved.notices);
+
+    // A claude.ai login takes the profile's place, and so does a key
+    // Claude Code keeps.
+    let refined = resolve().refine(&auth("claude-ai"), "~/.claude");
+    assert_eq!(refined.verdict.code(), Some("claude.subscription"));
+    assert!(!refined.profile_pending());
+    assert!(refined.notices.is_empty());
+    let refined = resolve().refine(&auth("login-managed-key"), "~/.claude");
+    assert_eq!(refined.verdict.code(), Some("claude.keychain_key"));
+
+    // Signed out, or any other answer: the profile is what Claude Code
+    // would use.
+    for name in ["none", "auth-token"] {
+        let refined = resolve().refine(&auth(name), "~/.claude");
+        let endpoint = ready(&refined);
+        assert_eq!(
+            endpoint.auth.bearer.as_ref().unwrap().origin.variable,
+            ANT_ORIGIN
+        );
+        assert_eq!(endpoint.base_url.as_string(), "http://gateway.example:8080");
+        assert_eq!(
+            refined
+                .notices
+                .iter()
+                .map(|notice| notice.code)
+                .collect::<Vec<_>>(),
+            ["claude.plain_http"],
+            "{name}"
+        );
+    }
+    // Without Claude Code there is no claude.ai login to prefer.
+    assert!(matches!(
+        resolve().without_claude_cli().verdict,
+        Verdict::Ready(_)
+    ));
+    // Without an answer Quip can't tell.
+    let unconfirmed = resolve().unconfirmed("claude auth status: timed out");
+    let Verdict::Unsupported(reason) = &unconfirmed.verdict else {
+        panic!("{:?}", unconfirmed.verdict.code());
+    };
+    assert_eq!(reason.code, "claude.profile_unconfirmed");
+    assert_eq!(
+        reason.text,
+        "Claude Code uses the active profile in ~/.config/anthropic only when it isn't signed \
+         in to claude.ai, and Quip couldn't ask it which login it uses (claude auth status: \
+         timed out). Set ANTHROPIC_PROFILE to that profile's name to use it in both, or fix \
+         `claude auth status --json` and try again."
+    );
+    // A run's outcome settles it the same ways.
+    let settle = |outcome: Result<AuthStatus, AuthStatusError>| {
+        resolve().settle_profile(&outcome, "~/.claude")
+    };
+    assert_eq!(
+        settle(Ok(auth("claude-ai"))).verdict.code(),
+        Some("claude.subscription")
+    );
+    assert!(matches!(
+        settle(Err(AuthStatusError::Spawn(SpawnError::NotFound))).verdict,
+        Verdict::Ready(_)
+    ));
+    let failed = settle(Err(AuthStatusError::Unreadable {
+        status: Some(2),
+        stderr: "config locked".into(),
+    }));
+    assert!(
+        failed
+            .verdict
+            .reason()
+            .unwrap()
+            .text
+            .contains("(claude auth status printed no status (exit status 2): config locked)"),
+        "{:?}",
+        failed.verdict.reason()
+    );
+    // Without a profile on disk those change nothing.
+    let (_, plain) = run(&Tree::new(), &path);
+    let plain = plain
+        .unconfirmed("x")
+        .without_claude_cli()
+        .settle_profile(&Ok(auth("claude-ai")), "~/.claude");
+    assert_eq!(plain.verdict.code(), Some("claude.no_usable_credential"));
+
+    // The default profile counts without a marker, as in the SDKs; an empty
+    // marker names it too.
+    for marker in [None, Some("  \n")] {
+        let tree = Tree::new();
+        tree.file("/opt/ant/bin/ant", "");
+        tree.file("/home/u/.config/anthropic/configs/default.json", "{}");
+        if let Some(marker) = marker {
+            tree.file("/home/u/.config/anthropic/active_config", marker);
+        }
+        let (_, resolved) = run(&tree, &path);
+        let label = resolved.profile.as_ref().unwrap().label().to_owned();
+        let expected = if marker.is_some() {
+            "active"
+        } else {
+            "default"
+        };
+        assert_eq!(
+            label,
+            format!("the {expected} profile in ~/.config/anthropic")
+        );
+        let resolved = resolved.refine(&auth("none"), "~/.claude");
+        assert_eq!(
+            ready(&resolved).base_url.as_string(),
+            "https://api.anthropic.com"
+        );
+    }
+
+    // A profile on disk's own refusals wait too: without `ant`, or with a
+    // name `ant` refuses, a claude.ai login still wins.
+    for (marker, code) in [
+        ("work", "claude.ant_missing"),
+        ("../work", "claude.profile_unreadable"),
+    ] {
+        let tree = Tree::new();
+        tree.file("/home/u/.config/anthropic/active_config", marker);
+        tree.file("/home/u/.config/anthropic/configs/work.json", "{}");
+        let (_, resolved) = run(&tree, &[]);
+        assert_eq!(resolved.verdict.code(), Some("claude.no_usable_credential"));
+        let subscription = run(&tree, &[]).1.refine(&auth("claude-ai"), "~/.claude");
+        assert_eq!(subscription.verdict.code(), Some("claude.subscription"));
+        assert_eq!(resolved.without_claude_cli().verdict.code(), Some(code));
+    }
+
+    // ANTHROPIC_PROFILE and federation choose that sign-in over a claude.ai
+    // login, so nothing waits.
+    let (_, resolved) = run(
+        &tree,
+        &[("PATH", "/opt/ant/bin"), ("ANTHROPIC_PROFILE", "work")],
+    );
+    assert!(!resolved.profile_pending());
+    let resolved = resolved.refine(&auth("claude-ai"), "~/.claude");
+    assert!(matches!(resolved.verdict, Verdict::Ready(_)));
+    let (_, resolved) = run(
+        &tree,
+        &[
+            ("PATH", "/opt/ant/bin"),
+            ("ANTHROPIC_FEDERATION_RULE_ID", "fdrl_review"),
+            ("ANTHROPIC_ORGANIZATION_ID", "org_review"),
+            ("ANTHROPIC_IDENTITY_TOKEN_FILE", "/run/token"),
+        ],
+    );
+    assert!(!resolved.profile_pending());
+    assert!(matches!(resolved.verdict, Verdict::Ready(_)));
 }
 
 /// Workload identity federation counts only with the set the SDKs need,
@@ -1331,6 +1526,9 @@ fn auth(name: &str) -> AuthStatus {
         "none" => include_str!("../../../fixtures/claude-2.1.340/auth-status/none.json"),
         "api-key-helper" => {
             include_str!("../../../fixtures/claude-2.1.340/auth-status/api-key-helper.json")
+        }
+        "auth-token" => {
+            include_str!("../../../fixtures/claude-2.1.340/auth-status/auth-token.json")
         }
         _ => unreachable!(),
     };

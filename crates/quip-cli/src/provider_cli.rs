@@ -138,7 +138,8 @@ fn directory(cwd: Option<PathBuf>) -> std::result::Result<PathBuf, Box<dyn Error
 }
 
 /// Claude for this process's environment, in `cwd` or the current
-/// directory.
+/// directory. An Anthropic profile on disk is settled with `claude auth
+/// status --json`, as the daemon settles it (EP §4.2.4 step 3).
 pub fn resolve(
     settings: &ProvidersSettings,
     cwd: Option<PathBuf>,
@@ -148,6 +149,7 @@ pub fn resolve(
         EnvView::from_vars(std::env::vars_os()),
         &cwd,
         settings,
+        &spawner(),
     ))
 }
 
@@ -1082,6 +1084,13 @@ pub async fn claude_checks(
         )),
         LoginCheck::Reported(label) => (mode == Mode::Check)
             .then(|| (Level::Ok, format!("claude auth status reports {label}"))),
+        LoginCheck::UsesProfile { reported, profile } => Some((
+            Level::Notice,
+            format!(
+                "claude auth status reports {reported}, no claude.ai login, so Quip uses \
+                 {profile}"
+            ),
+        )),
         LoginCheck::NoCli => None,
         LoginCheck::Failed(text) => Some((Level::Notice, text)),
     };

@@ -7,9 +7,11 @@ Every function works over injected inputs: an `Fs` for file reads, an
 of these CLIs Quip may run (`claude --version`, `codex --version` and
 `codex debug models --bundled`, each with a fresh, empty, owner-only temporary
 home). One more command, `claude auth status --json`, runs with the user's
-real configuration, so it is explicit-only: a spawner runs it only when built
-with `allow_explicit_queries`, which only explicit checks such as `quip
-provider check` and doctor do, and its stderr is scrubbed with the
+real configuration, so a spawner runs it only when built with
+`allow_explicit_queries`. Explicit checks such as `quip provider check` and
+doctor build one, and so does the settling of an Anthropic profile on disk,
+which Claude Code puts after its claude.ai login
+(`ClaudeCredentials::settle_profile`). Its stderr is scrubbed with the
 resolution's known secrets (`Scrubber`) and cut to 512 bytes.
 The crate has no Tokio and no HTTP and reads no environment of its own; only
 process timeouts and the credential cache (below) read a clock.

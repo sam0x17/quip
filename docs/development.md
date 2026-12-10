@@ -829,7 +829,8 @@ use it). The CLI calls them through `quip_runtime::interchange_client`.
 Tests use synthetic stores. `fixtures/fake-cli/{claude,codex}` are POSIX sh
 stand-ins that answer only `claude --version`, `codex --version` and
 `codex debug models --bundled`, the only commands of these CLIs Quip may
-spawn, plus the explicit-only `claude auth status --json` and `codex login status`. The fake
+spawn, plus `claude auth status --json` (explicit checks, and the settling of an Anthropic
+profile on disk) and the explicit-only `codex login status`. The fake
 `codex login status` prints Codex 0.175's line for `FAKE_CODEX_LOGIN`
 (`chatgpt`, `apikey`, `token`, `pat`, `bedrock` or `error`; anything else is
 signed out); Quip keeps only its leading phrase. They log their arguments and home to
@@ -1510,12 +1511,23 @@ max_concurrent_requests = 4
 - **Credential commands.** `apiKeyHelper` from the managed or user settings
   (managed wins) fills each header slot that `ANTHROPIC_AUTH_TOKEN` and
   `ANTHROPIC_API_KEY` leave empty, as Claude Code does. With both slots
-  empty, an Anthropic profile (`ANTHROPIC_PROFILE`, the federation
-  variables or an active profile) takes a bearer token from
-  `ant auth print-credentials --access-token`; without `ant` in an absolute
-  `PATH` entry the chat is `claude.ant_missing`. Listing, resolving and
-  `quip provider show` run neither command; a chat's request, and the
-  reachability check of `quip provider check` and the doctor, do. A helper
+  empty, an Anthropic profile (`ANTHROPIC_PROFILE`, a complete set of
+  federation variables, or the active or default profile under
+  `ANTHROPIC_CONFIG_DIR`, else `~/.config/anthropic`) takes a bearer token
+  from `ant auth print-credentials --access-token` and sends it to the
+  profile's own `base_url` unless `ANTHROPIC_BASE_URL` is set; without `ant`
+  in an absolute `PATH` entry the chat is `claude.ant_missing`. Claude Code
+  puts its claude.ai login ahead of a profile on disk (but not of
+  `ANTHROPIC_PROFILE` or federation), so for one of those Quip runs `claude
+  auth status --json` first: the daemon keeps the answer for ten minutes per
+  binary, config dir and environment (30 seconds after a failure), and
+  `quip provider show`, `check` and the model flags ask it each time. A
+  claude.ai login gives `claude.subscription`, a key Claude Code keeps gives
+  `claude.keychain_key`, any other answer or no `claude` on `PATH` uses the
+  profile, and no answer gives `claude.profile_unconfirmed`. Listing,
+  resolving and `quip provider show` run neither credential command; a
+  chat's request, and the reachability check of `quip provider check` and
+  the doctor, do. A helper
   runs as `/bin/sh -c <helper>` from `$HOME`, never from the chat's folder
   (`claude.command_no_home` without an absolute `HOME`), and one whose first
   word is a relative path such as `./get-key` is refused

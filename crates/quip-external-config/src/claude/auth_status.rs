@@ -1,4 +1,5 @@
-//! `claude auth status --json`, the explicit-only cross-check (EP §4.1.4,
+//! `claude auth status --json`, the explicit cross-check, which also
+//! settles an Anthropic profile on disk on the route path (EP §4.1.4,
 //! §4.2.4 step 3).
 //!
 //! Only `loggedIn`, `authMethod`, `apiKeySource` and `apiProvider` are read,

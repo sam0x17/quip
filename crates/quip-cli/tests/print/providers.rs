@@ -416,6 +416,113 @@ fn provider_check_exits_with_what_the_endpoint_and_claude_code_said() {
     assert_eq!(fake.requests().len(), before);
 }
 
+/// An Anthropic profile on disk comes after Claude Code's claude.ai login:
+/// `quip provider show` and `check` ask `claude auth status --json`, as the
+/// daemon does, and with that login give `claude.subscription`; without it
+/// they use the profile's `ant` token and base_url (EP §4.2.4 step 3, §4.4).
+#[test]
+fn provider_show_and_check_put_a_claude_ai_login_ahead_of_a_profile_on_disk() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let fake = runtime.block_on(FakeAnthropic::start());
+    let fixture = Providers::new(ProviderEnabled::Auto);
+    fixture.install("ant");
+    let profiles = fixture.home.join(".config/anthropic");
+    std::fs::create_dir_all(profiles.join("configs")).unwrap();
+    std::fs::write(profiles.join("active_config"), "work\n").unwrap();
+    let base = fake.base_url();
+    std::fs::write(
+        profiles.join("configs/work.json"),
+        json!({ "base_url": base, "authentication": { "type": "user_oauth" } }).to_string(),
+    )
+    .unwrap();
+    let log = fixture.home.join("fake-cli.log");
+    let log_text = log.display().to_string();
+    let runs = |program: &str| {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.starts_with(&format!("{program}\t")))
+            .count()
+    };
+    let claude_ai = auth_fixture("claude-ai");
+    let signed_in = [
+        ("FAKE_CLAUDE_AUTH", claude_ai.as_str()),
+        ("FAKE_CLI_LOG", log_text.as_str()),
+        ("FAKE_ANT_TOKEN", TOKEN),
+    ];
+
+    let show = fixture.run(&["provider", "show", "claude"], &signed_in);
+    assert_eq!(show.status.code(), Some(3), "{show:?}");
+    let text = stdout(&show);
+    assert!(
+        text.contains("  reason      Claude Code is signed in with a Claude subscription"),
+        "{text}"
+    );
+    let check = fixture.run(&["provider", "check", "claude"], &signed_in);
+    assert_eq!(check.status.code(), Some(3), "{check:?}");
+    let text = stdout(&check);
+    assert!(
+        text.contains(
+            "[notice] providers.claude.login  claude auth status narrows the reason to \
+             claude.subscription\n"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("reachable"), "{text}");
+    assert_eq!(runs("ant"), 0);
+    assert!(fake.requests().is_empty());
+
+    // Signed out: the profile is what Claude Code uses.
+    let none = auth_fixture("none");
+    let signed_out = [
+        ("FAKE_CLAUDE_AUTH", none.as_str()),
+        ("FAKE_CLAUDE_AUTH_EXIT", "1"),
+        ("FAKE_CLI_LOG", log_text.as_str()),
+        ("FAKE_ANT_TOKEN", TOKEN),
+    ];
+    let show = fixture.run(&["provider", "show", "claude"], &signed_out);
+    assert_eq!(show.status.code(), Some(0), "{show:?}");
+    assert_no_secret(&show);
+    let text = stdout(&show);
+    for line in [
+        "  status      ready",
+        &format!("  endpoint    {base}  (base_url, Anthropic profile)"),
+    ] {
+        assert!(
+            text.lines().any(|candidate| candidate == line),
+            "{line}\n{text}"
+        );
+    }
+    let before = runs("claude");
+    fake.push(Scripted::json(200, json!({ "data": [] })));
+    let check = fixture.run(&["provider", "check", "claude"], &signed_out);
+    assert_eq!(check.status.code(), Some(0), "{check:?}");
+    assert_no_secret(&check);
+    let text = stdout(&check);
+    assert!(
+        text.contains(
+            "[notice] providers.claude.login  claude auth status reports authMethod none, \
+             apiProvider firstParty, no claude.ai login, so Quip uses the active profile in \
+             ~/.config/anthropic\n"
+        ),
+        "{text}"
+    );
+    // One status run for the check (its `claude --version` aside), reused
+    // for the login line.
+    let statuses = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .skip(before)
+        .filter(|line| line.ends_with("auth status --json"))
+        .count();
+    assert_eq!(statuses, 1);
+    let requests = fake.requests();
+    assert_eq!(
+        requests.last().unwrap().header("authorization"),
+        Some(format!("Bearer {TOKEN}").as_str())
+    );
+}
+
 /// A gateway whose answer carries Claude subscription rate-limit headers
 /// gets EP §4.1.7's notice, and nothing is refused (§19 D1).
 #[test]

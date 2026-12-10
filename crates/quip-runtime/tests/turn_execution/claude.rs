@@ -1011,3 +1011,116 @@ async fn a_failing_helper_runs_three_times_per_message_on_the_first_party_endpoi
     assert_eq!(fs::read_to_string(&runs).unwrap().lines().count(), 6);
     daemon.stop().await;
 }
+
+/// An Anthropic profile on disk comes after Claude Code's claude.ai login,
+/// as in Claude Code: with that login a chat gets `claude.subscription` and
+/// `ant` never runs; without it the profile's `ant` token goes to the
+/// profile's own base_url. The daemon asks `claude auth status --json`
+/// once per environment (EP §4.2.4 step 3, §4.4).
+#[tokio::test]
+async fn a_profile_on_disk_yields_to_a_claude_ai_login() {
+    const ANT_TOKEN: &str = "quip-sentinel-ant-token-0008";
+    let (_listener, endpoint) = listener().await;
+    let claude = FakeAnthropic::start().await;
+    let fixture = Fixture::new();
+    let home = home(&fixture, "profile home");
+    let bin = home.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    for (name, script) in [
+        (
+            "claude",
+            include_str!("../../../../fixtures/fake-cli/claude"),
+        ),
+        ("ant", include_str!("../../../../fixtures/fake-cli/ant")),
+    ] {
+        use std::os::unix::fs::PermissionsExt;
+        let program = bin.join(name);
+        fs::write(&program, script).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let profiles = home.join(".config/anthropic");
+    fs::create_dir_all(profiles.join("configs")).unwrap();
+    fs::write(profiles.join("active_config"), "work\n").unwrap();
+    fs::write(
+        profiles.join("configs/work.json"),
+        json!({"base_url": claude.base_url(), "authentication": {"type": "user_oauth"}})
+            .to_string(),
+    )
+    .unwrap();
+    let log = home.join("fake-cli.log");
+    let statuses = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/claude-2.1.340/auth-status");
+    let variables = |status: &str| {
+        [
+            ("SHELL", "/bin/sh".to_owned()),
+            ("PATH", format!("{}:/usr/bin:/bin", bin.display())),
+            ("HOME", home.display().to_string()),
+            ("FAKE_CLI_LOG", log.display().to_string()),
+            ("FAKE_ANT_TOKEN", ANT_TOKEN.to_owned()),
+            (
+                "FAKE_CLAUDE_AUTH",
+                statuses
+                    .join(format!("{status}.json"))
+                    .display()
+                    .to_string(),
+            ),
+        ]
+        .into_iter()
+        .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+        .collect::<Vec<_>>()
+    };
+    let mut config = local_config(&endpoint);
+    config.providers.claude.enabled = quip_runtime::settings::ProviderEnabled::On;
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let runs = |program: &str| {
+        fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.starts_with(&format!("{program}\t")))
+            .map(|line| line.rsplit('\t').next().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+
+    // Signed in to claude.ai: that login takes the profile's place.
+    let session = fixture
+        .session_with_environment(&mut client, variables("claude-ai"))
+        .await;
+    let status = state(&mut client, session.id).await.providers[0].clone();
+    assert_eq!(status.state, ProviderState::Unavailable);
+    assert_eq!(status.code, "claude.subscription");
+    state(&mut client, session.id).await;
+    assert_eq!(runs("claude"), ["auth status --json"]);
+    assert!(runs("ant").is_empty());
+
+    // Signed out: the profile is what Claude Code uses.
+    let session = fixture
+        .session_with_environment(&mut client, variables("none"))
+        .await;
+    let initial = state(&mut client, session.id).await;
+    let status = &initial.providers[0];
+    assert_eq!(status.state, ProviderState::Ready, "{}", status.guidance);
+    assert_eq!(status.endpoint, "127.0.0.1");
+    let layers: Vec<_> = status
+        .credentials
+        .iter()
+        .map(|slot| (slot.source.as_str(), slot.layer.as_str()))
+        .collect();
+    assert_eq!(layers, [("ant", "ant CLI")]);
+    assert_eq!(runs("claude").len(), 2);
+    change(&mut client, &initial, ChatModelChange::Model(OPUS.into()))
+        .await
+        .unwrap();
+    claude.push(anthropic::text("claude-opus-5-5", "Hello."));
+    let run = turn(&mut client, &session, "hello").await;
+    let run = finished_run(&mut client, run.id).await;
+    assert_eq!(run.state, RunState::Completed, "{:?}", run.reason);
+    let requests = claude.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].header("authorization"),
+        Some(format!("Bearer {ANT_TOKEN}").as_str())
+    );
+    assert_eq!(runs("ant"), ["auth print-credentials --access-token"]);
+    assert_eq!(runs("claude").len(), 2, "the answer is reused");
+    daemon.stop().await;
+}

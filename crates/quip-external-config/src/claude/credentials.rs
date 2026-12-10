@@ -23,12 +23,15 @@
 //! 5. with neither slot: `CLAUDE_CODE_OAUTH_TOKEN` gives
 //!    `Unsupported(claude.setup_token)`; an Anthropic profile
 //!    (`ANTHROPIC_PROFILE`, then complete workload identity federation, then
-//!    the active profile on disk) fills the bearer slot with the token
-//!    `ant auth print-credentials --access-token` prints (EP §4.4), or gives
-//!    `NotConfigured(claude.ant_missing)` when `ant` isn't on `PATH`; a
+//!    the active or default profile on disk) fills the bearer slot with the
+//!    token `ant auth print-credentials --access-token` prints (EP §4.4), or
+//!    gives `NotConfigured(claude.ant_missing)` when `ant` isn't on `PATH`; a
 //!    federation rule without the rest of its set gives
 //!    `NotConfigured(claude.federation_incomplete)`; anything else gives
-//!    `NotConfigured(claude.no_usable_credential)`;
+//!    `NotConfigured(claude.no_usable_credential)`. A profile on disk gives
+//!    `claude.no_usable_credential` too, holding what it would give in
+//!    [`ClaudeCredentials::profile`]: Claude Code prefers its own claude.ai
+//!    login to it, which only `claude auth status` can tell (EP §4.2.4);
 //! 6. the base URL (`ANTHROPIC_BASE_URL`, else a profile's own `base_url`,
 //!    else the first-party API), custom headers, betas, transport variables
 //!    and billing.
@@ -38,8 +41,9 @@
 //! onto its [`crate::command::CredentialCache`], and the request path runs
 //! it.
 //!
-//! An explicit check (`claude auth status --json`) can then refine
-//! `claude.no_usable_credential` with [`ClaudeCredentials::refine`], and
+//! A check (`claude auth status --json`) can then refine
+//! `claude.no_usable_credential` with [`ClaudeCredentials::refine`]: an
+//! explicit one always, the route path only for a profile on disk.
 //! [`ClaudeCredentials::login_kind`] and
 //! [`ClaudeCredentials::session_user_settings`] feed the transport rule.
 //!
@@ -48,7 +52,7 @@
 //!
 //! [`CommandCredential`]: crate::command::CommandCredential
 
-use super::auth_status::{AuthStatus, LoginState};
+use super::auth_status::{AuthStatus, AuthStatusError, LoginState};
 use super::env::{ClaudeEnv, EnvSource, IGNORED_WHEN_MANAGED_BY_HOST, effective, managed_by_host};
 use super::settings::{ClaudeLayerKind, ClaudeSettings, JsString, plain_label};
 use super::transport::LoginKind;
@@ -725,6 +729,32 @@ pub struct ClaudeCredentials {
     /// block of user settings, set or removed there, whatever the verdict.
     /// Names only.
     pub user_settings: Vec<&'static str>,
+    /// An Anthropic profile on disk (an `active_config` file or the
+    /// default profile, without `ANTHROPIC_PROFILE` or federation), held
+    /// back while the verdict is `claude.no_usable_credential`: Claude Code
+    /// uses its claude.ai login ahead of such a profile (EP §4.2.4 step 3),
+    /// so the profile counts only once `claude auth status` names no such
+    /// login ([`Self::refine`]) or Claude Code isn't installed
+    /// ([`Self::without_claude_cli`]).
+    pub profile: Option<Box<DeferredProfile>>,
+}
+
+/// What an Anthropic profile on disk would give, while
+/// [`ClaudeCredentials::profile`] holds it back: the verdict (an `ant`
+/// token or why there is none) and the notices that came with it.
+#[derive(Debug)]
+pub struct DeferredProfile {
+    verdict: Verdict,
+    notices: Vec<Notice>,
+    label: String,
+}
+
+impl DeferredProfile {
+    /// How the profile was found: `the active profile in
+    /// ~/.config/anthropic`.
+    pub fn label(&self) -> &str {
+        &self.label
+    }
 }
 
 impl ClaudeCredentials {
@@ -739,25 +769,90 @@ impl ClaudeCredentials {
         self.user_settings.first().copied()
     }
 
-    /// Refines `claude.no_usable_credential` with an explicit check's answer
-    /// (EP §4.2.4 step 3): `claude.subscription`, `claude.keychain_key` or
-    /// `claude.none`. Every other verdict, and an answer that names none of
-    /// those, is kept. `config_dir` is the label of Claude Code's config dir.
+    /// Whether a profile on disk waits for Claude Code's answer.
+    pub fn profile_pending(&self) -> bool {
+        self.profile.is_some()
+    }
+
+    /// Refines `claude.no_usable_credential` with a check's answer (EP
+    /// §4.2.4 step 3): `claude.subscription`, `claude.keychain_key` or
+    /// `claude.none`. With a profile on disk, an answer that names neither a
+    /// claude.ai login nor a key Claude Code keeps gives the profile's own
+    /// verdict instead. Every other verdict, and an answer that names
+    /// nothing, is kept. `config_dir` is the label of Claude Code's config
+    /// dir.
     pub fn refine(mut self, status: &AuthStatus, config_dir: &str) -> Self {
         if self.verdict.code() != Some(guidance::CLAUDE_NO_USABLE_CREDENTIAL.code) {
             return self;
         }
-        self.verdict = match status.login() {
-            LoginState::Subscription => {
+        let profile = self.profile.take();
+        self.verdict = match (status.login(), profile) {
+            (LoginState::Subscription, _) => {
                 Verdict::Unsupported(reason(guidance::CLAUDE_SUBSCRIPTION, &[]))
             }
-            LoginState::KeychainKey => Verdict::Unsupported(reason(
+            (LoginState::KeychainKey, _) => Verdict::Unsupported(reason(
                 guidance::CLAUDE_KEYCHAIN_KEY,
                 &[("config dir", config_dir)],
             )),
-            LoginState::SignedOut => Verdict::NotConfigured(reason(guidance::CLAUDE_NONE, &[])),
-            LoginState::Other => return self,
+            (LoginState::SignedOut | LoginState::Other, Some(profile)) => {
+                return self.with_profile(*profile);
+            }
+            (LoginState::SignedOut, None) => {
+                Verdict::NotConfigured(reason(guidance::CLAUDE_NONE, &[]))
+            }
+            (LoginState::Other, None) => return self,
         };
+        self
+    }
+
+    /// Claude Code is not on `PATH`, so no claude.ai login can take a
+    /// profile's place: a profile on disk gives its own verdict.
+    pub fn without_claude_cli(mut self) -> Self {
+        match self.profile.take() {
+            Some(profile) => self.with_profile(*profile),
+            None => self,
+        }
+    }
+
+    /// `claude auth status` gave no answer (`detail`, scrubbed), so Quip
+    /// can't tell whether Claude Code uses a profile on disk or its
+    /// claude.ai login: `Unsupported(claude.profile_unconfirmed)`. Without
+    /// a profile on disk nothing changes.
+    pub fn unconfirmed(mut self, detail: &str) -> Self {
+        if let Some(profile) = self.profile.take() {
+            self.verdict = Verdict::Unsupported(reason(
+                guidance::CLAUDE_PROFILE_UNCONFIRMED,
+                &[("source", &profile.label), ("detail", detail)],
+            ));
+        }
+        self
+    }
+
+    /// Settles a profile on disk with a `claude auth status --json` run's
+    /// outcome (EP §4.2.4 step 3): an answer [refines](Self::refine), a
+    /// `claude` not on `PATH` gives the profile's verdict
+    /// ([`Self::without_claude_cli`]), and any other failure gives
+    /// `claude.profile_unconfirmed` ([`Self::unconfirmed`]). Without a
+    /// profile on disk nothing changes. `config_dir` is the label of Claude
+    /// Code's config dir.
+    pub fn settle_profile(
+        self,
+        outcome: &Result<AuthStatus, AuthStatusError>,
+        config_dir: &str,
+    ) -> Self {
+        if !self.profile_pending() {
+            return self;
+        }
+        match outcome {
+            Ok(status) => self.refine(status, config_dir),
+            Err(AuthStatusError::Spawn(crate::SpawnError::NotFound)) => self.without_claude_cli(),
+            Err(error) => self.unconfirmed(&error.to_string()),
+        }
+    }
+
+    fn with_profile(mut self, profile: DeferredProfile) -> Self {
+        self.verdict = profile.verdict;
+        self.notices.extend(profile.notices);
         self
     }
 }
@@ -776,12 +871,35 @@ const CLOUD_SWITCHES: [(&str, &str); 4] = [
 /// request needs its value.
 pub fn resolve(config: &ClaudeConfig, snapshot: &EnvView, fs: &dyn Fs) -> ClaudeCredentials {
     let mut notices = Vec::new();
-    let verdict = verdict(config, snapshot, fs, &mut notices);
+    let mut on_disk = None;
+    let verdict = verdict(config, snapshot, fs, &mut notices, &mut on_disk);
+    let (verdict, profile) = match on_disk {
+        Some(OnDisk {
+            notices_from,
+            label,
+        }) => (
+            Verdict::NotConfigured(reason(guidance::CLAUDE_NO_USABLE_CREDENTIAL, &[])),
+            Some(Box::new(DeferredProfile {
+                verdict,
+                notices: notices.split_off(notices_from),
+                label,
+            })),
+        ),
+        None => (verdict, None),
+    };
     ClaudeCredentials {
         verdict,
         notices,
         user_settings: user_settings_names(config, snapshot),
+        profile,
     }
+}
+
+/// Where [`verdict`] chose a profile on disk: everything it decides from
+/// there on, the notices included, is that profile's.
+struct OnDisk {
+    notices_from: usize,
+    label: String,
 }
 
 /// The credential, endpoint and transport names the user layer sets or
@@ -813,6 +931,7 @@ fn verdict(
     snapshot: &EnvView,
     fs: &dyn Fs,
     notices: &mut Vec<Notice>,
+    on_disk: &mut Option<OnDisk>,
 ) -> Verdict {
     if let Some((variable, provider)) = CLOUD_SWITCHES
         .iter()
@@ -865,6 +984,12 @@ fn verdict(
             }
             Err(verdict) => return verdict,
         };
+        if !found.explicit {
+            *on_disk = Some(OnDisk {
+                notices_from: notices.len(),
+                label: found.label.clone(),
+            });
+        }
         if found.unusable_name {
             return Verdict::Unsupported(reason(
                 guidance::CLAUDE_PROFILE_UNREADABLE,
@@ -1116,6 +1241,9 @@ struct Profile {
     /// A name `ant` and the SDKs refuse: empty, `.`, `..`, or with a
     /// character other than a letter, digit, `_`, `.` or `-`.
     unusable_name: bool,
+    /// Chosen by `ANTHROPIC_PROFILE` or federation, which Claude Code puts
+    /// ahead of its claude.ai login; a profile on disk comes after it.
+    explicit: bool,
 }
 
 impl Profile {
@@ -1210,17 +1338,22 @@ fn profile_dir(env: &CredentialEnv, snapshot: &EnvView) -> Option<std::path::Pat
 }
 
 /// `ANTHROPIC_PROFILE`, complete workload identity federation, or the
-/// active profile in [`profile_dir`], in `ant`'s order. A federation rule
+/// profile on disk in [`profile_dir`], in `ant`'s order. A federation rule
 /// without the rest of its set is
 /// `NotConfigured(claude.federation_incomplete)`: the SDKs would skip it, and
 /// `ant` would print the token of whatever profile is active.
+///
+/// The profile on disk is the one `active_config` names (trimmed; empty
+/// names `default`), else `default`, as in the SDKs, and it counts only when
+/// its `configs/<name>.json` exists: without that file the SDKs find no
+/// profile.
 fn profile_source(
     env: &CredentialEnv,
     snapshot: &EnvView,
     fs: &dyn Fs,
 ) -> Result<Option<Profile>, Verdict> {
     let dir = profile_dir(env, snapshot);
-    let named = |name: &str, label: String, source: EnvSource| {
+    let named = |name: &str, label: String, source: EnvSource, explicit: bool| {
         let unusable_name = !plain_profile_name(name);
         Profile {
             label,
@@ -1230,6 +1363,7 @@ fn profile_source(
                 .filter(|_| !unusable_name)
                 .map(|dir| (name.to_owned(), dir)),
             unusable_name,
+            explicit,
         }
     };
     if let Some((value, origin)) = env.get("ANTHROPIC_PROFILE") {
@@ -1237,6 +1371,7 @@ fn profile_source(
             value.value().trim(),
             origin.label(),
             origin.source,
+            true,
         )));
     }
     if let Some((_, origin)) = env.get("ANTHROPIC_FEDERATION_RULE_ID") {
@@ -1259,22 +1394,38 @@ fn profile_source(
             source: origin.source,
             config: None,
             unusable_name: false,
+            explicit: true,
         }));
     }
     let Some(dir) = dir.clone() else {
         return Ok(None);
     };
     let marker = dir.join("active_config");
-    if !fs.kind(&marker).is_ok_and(|kind| kind == FileKind::File) {
-        return Ok(None);
-    }
-    let name = fs
-        .read(&marker, MAX_PROFILE_FILE_BYTES)
-        .ok()
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .unwrap_or_default();
-    let label = format!("the active profile in {}", crate::label(&dir, snapshot));
-    Ok(Some(named(name.trim(), label, EnvSource::Shell)))
+    let (name, label) = if fs.kind(&marker).is_ok_and(|kind| kind == FileKind::File) {
+        let name = fs
+            .read(&marker, MAX_PROFILE_FILE_BYTES)
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .unwrap_or_default();
+        let name = match name.trim() {
+            "" => "default".to_owned(),
+            name => name.to_owned(),
+        };
+        let label = format!("the active profile in {}", crate::label(&dir, snapshot));
+        (name, label)
+    } else {
+        let label = format!("the default profile in {}", crate::label(&dir, snapshot));
+        ("default".to_owned(), label)
+    };
+    let profile = named(&name, label, EnvSource::Shell, false);
+    let exists = match &profile.config {
+        Some((name, dir)) => fs
+            .kind(&dir.join("configs").join(format!("{name}.json")))
+            .is_ok_and(|kind| kind == FileKind::File),
+        // A name the SDKs refuse is still the profile `ant` would try.
+        None => true,
+    };
+    Ok(exists.then_some(profile))
 }
 
 /// Parses `Name: value` lines. Credential and framing headers, malformed

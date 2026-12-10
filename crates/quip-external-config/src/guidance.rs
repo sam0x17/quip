@@ -130,6 +130,15 @@ pub const CLAUDE_PROFILE_UNREADABLE: Guidance = Guidance {
     text: "Quip can't use the Anthropic profile settings in <file>: <problem>. Quip doesn't know where that profile sends requests; fix the profile, or set ANTHROPIC_BASE_URL to its endpoint.",
 };
 
+/// An Anthropic profile on disk while `claude auth status` gave no answer:
+/// Claude Code uses its claude.ai login ahead of such a profile, so Quip
+/// can't tell which one it would use (EP §4.2.4 step 3). `<detail>` is the
+/// check's scrubbed error.
+pub const CLAUDE_PROFILE_UNCONFIRMED: Guidance = Guidance {
+    code: "claude.profile_unconfirmed",
+    text: "Claude Code uses <source> only when it isn't signed in to claude.ai, and Quip couldn't ask it which login it uses (<detail>). Set ANTHROPIC_PROFILE to that profile's name to use it in both, or fix `claude auth status --json` and try again.",
+};
+
 /// `apiKeyHelper` or `ant` without an absolute `HOME` to run it in (slice
 /// 3).
 pub const CLAUDE_COMMAND_NO_HOME: Guidance = Guidance {

@@ -16,8 +16,11 @@
 //! Two more commands, [`ExplicitQuery::ClaudeAuthStatus`] (`claude auth
 //! status --json`) and [`ExplicitQuery::CodexLoginStatus`] (`codex login
 //! status`), run with the user's real configuration. They refine a verdict
-//! only on an explicit user action (`quip provider check`, doctor), never
-//! during resolution, so only a spawner built with
+//! on an explicit user action (`quip provider`, doctor), never during
+//! resolution, and `claude auth status` also settles an Anthropic profile on
+//! disk, which Claude Code puts after its claude.ai login, wherever Quip
+//! resolves Claude (EP §4.2.4 step 3; the daemon keeps that answer for ten
+//! minutes). Only a spawner built with
 //! [`ProcessSpawner::allow_explicit_queries`] runs them, and
 //! [`Spawner::run`] and [`Spawner::run_argv`] refuse them.
 //!
@@ -324,7 +327,8 @@ impl ProcessSpawner {
     }
 
     /// Lets this spawner run [`ExplicitQuery`] rows. Only explicit user
-    /// actions (`quip provider check`, doctor) build one.
+    /// actions (`quip provider`, doctor) and the settling of an Anthropic
+    /// profile on disk build one.
     pub fn allow_explicit_queries(mut self) -> Self {
         self.explicit = true;
         self
