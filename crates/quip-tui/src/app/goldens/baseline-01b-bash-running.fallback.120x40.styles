@@ -1,6 +1,5 @@
 cursor hidden
-0 1..5 bold
-0 6..16 fg=magenta
+0 1..8 dim
 3 0..120 dim italic
 6 1..6 bold
 6 7..15 fg=magenta

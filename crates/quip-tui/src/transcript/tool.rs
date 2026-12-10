@@ -1,8 +1,22 @@
 use super::{
-    Entry, EntryKind, MAX_SCAN_BYTES, MUTED, Rows, ToolPreview, fragment, json_preview, sanitize,
+    EditDiff, Entry, EntryKind, Item, MAX_SCAN_BYTES, MUTED, Rows, ToolPreview,
+    diff::{DiffRole, DiffView},
+    fragment, json_preview, sanitize,
 };
-use ratatui::{style::Style, text::Span};
+use ratatui::{
+    style::{Modifier, Style},
+    text::Span,
+};
 
+const LOADING: &str = "Loading diff…";
+const UNAVAILABLE: &str = "Diff unavailable from this daemon; quip restart to update";
+
+/// A Pi tool box: a separator row, then a padded box of the title and body.
+/// A settled edit's body is its diff, as in Pi, whatever `expanded` says.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a Pi tool box is drawn from all of these"
+)]
 pub(super) fn render_tool(
     rows: &mut Rows,
     width: u16,
@@ -11,6 +25,7 @@ pub(super) fn render_tool(
     args: &str,
     result: Option<&Entry>,
     expanded: bool,
+    diff: Option<&EditDiff>,
 ) {
     let failed =
         result.is_some_and(|entry| matches!(entry.kind, EntryKind::Tool { failed: true, .. }));
@@ -19,6 +34,7 @@ pub(super) fn render_tool(
         (_, true) => rows.theme.tool_error,
         (_, false) => rows.theme.tool_success,
     };
+    let start = rows.pushed;
     rows.blank(Style::new());
     rows.blank(base);
     let shell = matches!(name, "bash" | "shell");
@@ -61,7 +77,18 @@ pub(super) fn render_tool(
         rows.blank(base);
         rows.padded(args, width, rows.theme.tool_output, base, false);
     }
-    if let Some(result) = result {
+    let edited = name == "edit" && result.is_some() && !failed;
+    if edited {
+        if let Some(diff) = diff {
+            rows.blank(base);
+            let dim = crate::palette::role("dim");
+            match diff {
+                EditDiff::Loading => rows.padded(LOADING, width, dim, base, true),
+                EditDiff::Unavailable => rows.padded(UNAVAILABLE, width, dim, base, true),
+                EditDiff::Ready(view) => render_diff(rows, width, view, base),
+            }
+        }
+    } else if let Some(result) = result {
         let limit = match (expanded, failed, name) {
             (true, false, "write") => 0,
             (true, _, _) => usize::MAX,
@@ -91,6 +118,41 @@ pub(super) fn render_tool(
         }
     }
     rows.blank(base);
+    // Pi's box is clickable between its padding rows, inside its padding
+    // columns; the separator above it is not part of it.
+    if let Some(id) = &call.id {
+        rows.region(start + 2..rows.pushed - 1, true, Item::Tool(id.clone()));
+    }
+}
+
+/// Pi's `renderDiff` lines, wrapped like its `Text`.
+fn render_diff(rows: &mut Rows, width: u16, view: &DiffView, base: Style) {
+    for line in &view.lines {
+        let style = match line.role {
+            DiffRole::Added => rows.theme.diff_added,
+            DiffRole::Removed => rows.theme.diff_removed,
+            DiffRole::Context => rows.theme.diff_context,
+        };
+        let mut spans = Vec::with_capacity(line.inverse.len() * 2 + 1);
+        let mut at = 0;
+        for range in &line.inverse {
+            if range.start > at {
+                spans.push(Span::styled(&line.text[at..range.start], style));
+            }
+            spans.push(Span::styled(
+                &line.text[range.clone()],
+                style.add_modifier(Modifier::REVERSED),
+            ));
+            at = range.end;
+        }
+        if at < line.text.len() {
+            spans.push(Span::styled(&line.text[at..], style));
+        }
+        rows.styled(&spans, width, base, true);
+    }
+    if let Some(end) = &view.truncated {
+        rows.padded(end, width, crate::palette::role("dim"), base, true);
+    }
 }
 
 fn render_tool_body(

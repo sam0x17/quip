@@ -1,0 +1,6160 @@
+[
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -15,8 +15,11 @@\n line 15 ;}  \n line 16   \t'let\n line 17 ->42foo\n line 18 ->\n+line 1 　—🙂\n+line 2 ,=->return.\n+line 3 -=naïve'   \n line 19 \"\n line 20 🙂,naïve.;\n line 21 bazfoo}\n line 22   foo\n@@ -30,9 +33,9 @@\n line 30    return世界'\n line 31 _tmp\n line 32 café(foo\n line 33 foo­café\n-line 34 caféΩmega' 　\n+ 34 caféΩmega' 　\n line 35 ->\n line 36 foo\n line 37  \n line 38 let\n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 15 line 15 ;}  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 16 line 16      'let",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 17 line 17 ->42foo",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 18 line 18 ->",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+19 line 1 　—🙂",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+20 line 2 ,=->return.",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+21 line 3 -=naïve'   ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 19 line 19 \"",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 20 line 20 🙂,naïve.;",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 21 line 21 bazfoo}",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 22 line 22   foo",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 30 line 30    return世界'",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 31 line 31 _tmp",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 32 line 32 café(foo",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 33 line 33 foo­café",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-34 line 34 caféΩmega' 　",
+    "inverse": [
+     [
+      4,
+      8
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+37  34 caféΩmega' 　",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 35 line 35 ->",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 36 line 36 foo",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 37 line 37  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 38 line 38 let",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -1,10 +1,10 @@\n line 1 \"}­\n line 2 ..(—x1\n line 3 世界\n line 4 {x1let   \n-line 5 ­\n-line 6  —café\n+ ­\n+inserted\n line 7 　\n line 8 ­fn(   ;\n line 9 café\n line 10 ­cafécaféletnaïve\n@@ -23,9 +23,9 @@\n line 23 returnnaïve­\n line 24 42   ; \n line 25 0,foo🙂\"\n line 26 +­->=\t\n-line 27 \"\n+ \"\n line 28 {+_tmp\n line 29 世界')return \n line 30 {\n line 31 　    \n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "  1 line 1 \"}­",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  2 line 2 ..(—x1",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  3 line 3 世界",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  4 line 4 {x1let   ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 5 line 5 ­",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 6 line 6  —café",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 5  ­",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 6 inserted",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  7 line 7 　",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  8 line 8 ­fn(   ;",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  9 line 9 café",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 10 line 10 ­cafécaféletnaïve",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 23 line 23 returnnaïve­",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 24 line 24 42   ; ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 25 line 25 0,foo🙂\"",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 26 line 26 +­->=   ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-27 line 27 \"",
+    "inverse": [
+     [
+      4,
+      11
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+27  \"",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 28 line 28 {+_tmp",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 29 line 29 世界')return ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 30 line 30 {",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 31 line 31 　    ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -11,16 +11,16 @@\n line 11 ).­\n line 12 Ωmeganaïve=　,\n line 13 +foo{+;\n line 14   \n-line 15 ,　}\n+line21 \n line 16 -\"foo{bar\n line 17 世界'}\n line 18 \t—0\n-line 19 .return \n+line  .return \n line 20 fncafé_tmp\n line 21 -\n line 22   Ωmega—42­\n-line 23 42naïve_tmp'—\n+line  42naïve_tmp'—\n line 24  cafécafé=fn\n line 25 .bazcafé\n line 26 { \tfnfn\n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 11 line 11 ).­",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 12 line 12 Ωmeganaïve=　,",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 13 line 13 +foo{+;",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 14 line 14   ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-15 line 15 ,　}",
+    "inverse": [
+     [
+      4,
+      17
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+15 line21 ",
+    "inverse": [
+     [
+      4,
+      11
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 16 line 16 -\"foo{bar",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 17 line 17 世界'}",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 18 line 18    —0",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-19 line 19 .return ",
+    "inverse": [
+     [
+      9,
+      11
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+19 line  .return ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 20 line 20 fncafé_tmp",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 21 line 21 -",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 22 line 22   Ωmega—42­",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-23 line 23 42naïve_tmp'—",
+    "inverse": [
+     [
+      9,
+      11
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+23 line  42naïve_tmp'—",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 24 line 24  cafécafé=fn",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 25 line 25 .bazcafé",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 26 line 26 {    fnfn",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -1,17 +1,17 @@\n line 1  ;(   0\n line 2 .\n line 3 ;+->baznaïve\n line 4 }   café{­\n-line 5 naïve0_tmp\n-line 6 Ωmega\n-line 7 Ωmega0(\n+ 5 naïve0_tmp\n+inserted\n+ 15 café\n line 8 returnbaz{caféΩmega\n line 9 bar){\n line 10 —;=) \n line 11 .let{=_tmp\n line 12 '\t ; \n-line 13 —->foo\n+line  —->foo\n line 14 )世界'\n line 15 café\n line 16 '\n line 17 +=foo.—\n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "  1 line 1  ;(   0",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  2 line 2 .",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  3 line 3 ;+->baznaïve",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  4 line 4 }   café{­",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 5 line 5 naïve0_tmp",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 6 line 6 Ωmega",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 7 line 7 Ωmega0(",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 5  5 naïve0_tmp",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 6 inserted",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 7  15 café",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  8 line 8 returnbaz{caféΩmega",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  9 line 9 bar){",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 10 line 10 —;=) ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 11 line 11 .let{=_tmp",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 12 line 12 '    ; ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-13 line 13 —->foo",
+    "inverse": [
+     [
+      9,
+      11
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+13 line  —->foo",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 14 line 14 )世界'",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 15 line 15 café",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 16 line 16 '",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 17 line 17 +=foo.—",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -5,9 +5,8 @@\n line 5 'selfΩmegafoo \n line 6 '\n line 7 return\n line 8 let\n-line 9 \t\"­\n line 10 (_tmp;\n line 11 barself-> let\n line 12 )\n line 13 ;\n@@ -27,8 +26,8 @@\n line 27   ) +   \n line 28 (café )fn\n line 29 Ωmegareturn \n line 30 Ωmega\n-line 31 \t\n+19 \n line 32 ,=;\n line 33 　\n line 34 Ωmega  -\n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  5 line 5 'selfΩmegafoo ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  6 line 6 '",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  7 line 7 return",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  8 line 8 let",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 9 line 9    \"­",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 10 line 10 (_tmp;",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 11 line 11 barself-> let",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 12 line 12 )",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 13 line 13 ;",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 27 line 27   ) +   ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 28 line 28 (café )fn",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 29 line 29 Ωmegareturn ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 30 line 30 Ωmega",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-31 line 31    ",
+    "inverse": [
+     [
+      4,
+      15
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+30 19 ",
+    "inverse": [
+     [
+      4,
+      7
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 32 line 32 ,=;",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 33 line 33 　",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 34 line 34 Ωmega  -",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -9,11 +9,8 @@\n line 9 selfreturnnaïve_tmp \n line 10  ­,\n line 11 naïve{{return.\n line 12 🙂return{  bar\n-line 13 café\n-line 14 bar=世界   foo\n-line 15  }00}\n line 16 foo baz(—\n line 17 (\n line 18 bar\n line 19 42fn.\n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  9 line 9 selfreturnnaïve_tmp ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 10 line 10  ­,",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 11 line 11 naïve{{return.",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 12 line 12 🙂return{  bar",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-13 line 13 café",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-14 line 14 bar=世界   foo",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-15 line 15  }00}",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 16 line 16 foo baz(—",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 17 line 17 (",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 18 line 18 bar",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 19 line 19 42fn.",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -5,8 +5,9 @@\n line 5  —bazcafénaïve\n line 6 🙂\n line 7 \"foo   \n line 8 bar\n+line 1 ;,)\n line 9 }\n line 10 (\n line 11 🙂'.\n line 12 42—fn\n@@ -15,12 +16,10 @@\n line 15 )­ \n line 16 ->()Ωmega=\n line 17 x1bar(->self\n line 18 　->\t\n-line 19 )\"-\n-line 20 naïve{ 　=\n+line 19 \n+inserted\n line 21  =—,42\n line 22 🙂 _tmp\n-line 23 42\n-line 24 _tmp\n line 25 ;\n line 26 selfbar世界+=\n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  5 line 5  —bazcafénaïve",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  6 line 6 🙂",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  7 line 7 \"foo   ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  8 line 8 bar",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 9 line 1 ;,)",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  9 line 9 }",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 10 line 10 (",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 11 line 11 🙂'.",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 12 line 12 42—fn",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 15 line 15 )­ ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 16 line 16 ->()Ωmega=",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 17 line 17 x1bar(->self",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 18 line 18 　->   ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-19 line 19 )\"-",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-20 line 20 naïve{ 　=",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+20 line 19 ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+21 inserted",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 21 line 21  =—,42",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 22 line 22 🙂 _tmp",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-23 line 23 42",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-24 line 24 _tmp",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 25 line 25 ;",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 26 line 26 selfbar世界+=",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -1,10 +1,10 @@\n line 1  \n line 2 \"- \n line 3 )🙂  \n line 4 42🙂\"=   \n-line 5 fn\n-line 6 .   }\n+5 fn\n+inserted\n line 7  -.\n line 8 baz naïve\n line 9 ;{}\n line 10 0\tlet\n@@ -13,6 +13,8 @@\n line 13 0\n line 14 —Ωmega  \n line 15 }-{return)\n line 16 _tmp(—\n+line 1 -=\"42 \n+line 2 ->(naïve->Ωmega\n line 17 \t\n line 18  })\n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "  1 line 1  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  2 line 2 \"- ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  3 line 3 )🙂  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  4 line 4 42🙂\"=   ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 5 line 5 fn",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 6 line 6 .   }",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 5 5 fn",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 6 inserted",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  7 line 7  -.",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  8 line 8 baz naïve",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  9 line 9 ;{}",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 10 line 10 0   let",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 13 line 13 0",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 14 line 14 —Ωmega  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 15 line 15 }-{return)",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 16 line 16 _tmp(—",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+17 line 1 -=\"42 ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+18 line 2 ->(naïve->Ωmega",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 17 line 17    ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 18 line 18  })",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -3,8 +3,10 @@\n line 3 =\n line 4 ->\n line 5 fn　 0世界\n line 6 naïveselfbar\n+line 1 fn _tmp\n+line 2 return\n line 7  return'caféfoo\n line 8 (\n line 9 Ωmega\n line 10 foo­  \"naïve\n@@ -27,8 +29,8 @@\n line 27 ­x1x1­foo\n line 28 +—self{,\n line 29 　 　\n line 30 (self　,bar\n-line 31 ,­café 🙂\n-line 32 —baz　\n+ 31 ,­café 🙂\n+inserted\n line 33 )\n line 34 café= \n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  3 line 3 =",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  4 line 4 ->",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  5 line 5 fn　 0世界",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  6 line 6 naïveselfbar",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 7 line 1 fn _tmp",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 8 line 2 return",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  7 line 7  return'caféfoo",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  8 line 8 (",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  9 line 9 Ωmega",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 10 line 10 foo­  \"naïve",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 27 line 27 ­x1x1­foo",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 28 line 28 +—self{,",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 29 line 29 　 　",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 30 line 30 (self　,bar",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-31 line 31 ,­café 🙂",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-32 line 32 —baz　",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+33  31 ,­café 🙂",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+34 inserted",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 33 line 33 )",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 34 line 34 café= ",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -1,9 +1,9 @@\n line 1 Ωmega->=   \"\n line 2 café->bar\n line 3 let   caféreturnfn\n line 4 Ωmega \"self—\n-line 5 —🙂café,=\n+ 17 \n line 6 }\n line 7 0—0\n line 8 bar  世界\n line 9 caféfn­\n@@ -13,6 +13,6 @@\n line 13  42=0­\n line 14 0fn=\n line 15 ;\n line 16 0)\"\n-line 17 -\n+13  \n line 18  \n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "  1 line 1 Ωmega->=   \"",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  2 line 2 café->bar",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  3 line 3 let   caféreturnfn",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  4 line 4 Ωmega \"self—",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 5 line 5 —🙂café,=",
+    "inverse": [
+     [
+      4,
+      25
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 5  17 ",
+    "inverse": [
+     [
+      5,
+      8
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  6 line 6 }",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  7 line 7 0—0",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  8 line 8 bar  世界",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  9 line 9 caféfn­",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 13 line 13  42=0­",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 14 line 14 0fn=",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 15 line 15 ;",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 16 line 16 0)\"",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-17 line 17 -",
+    "inverse": [
+     [
+      4,
+      13
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+17 13  ",
+    "inverse": [
+     [
+      4,
+      8
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 18 line 18  ",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -27,10 +27,10 @@\n line 27 ,042\n line 28 \t \t\n line 29 —\n line 30 0={café)\n-line 31 (, \n-line 32 ­\n+line31 (, \n+inserted\n line 33 fn\n line 34 —\t   \n line 35   　\n line 36   fn;\n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 27 line 27 ,042",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 28 line 28        ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 29 line 29 —",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 30 line 30 0={café)",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-31 line 31 (, ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-32 line 32 ­",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+31 line31 (, ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+32 inserted",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 33 line 33 fn",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 34 line 34 —      ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 35 line 35   　",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 36 line 36   fn;",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -1,13 +1,13 @@\n line 1 ++fn=42\n line 2  -_tmp\n line 3 (.\"\n line 4 self—=\n-line 5 \t\n+line   ->self)\n line 6 {      世界   \n line 7 ­\n line 8 fn'fncafé—\n-line 9    foo\n+ 1 ++fn=42\n line 10 0　42'x1\n line 11 }let42\n line 12 42 🙂\n line 13  ->self)\t\n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "  1 line 1 ++fn=42",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  2 line 2  -_tmp",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  3 line 3 (.\"",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  4 line 4 self—=",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 5 line 5    ",
+    "inverse": [
+     [
+      9,
+      14
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 5 line   ->self)",
+    "inverse": [
+     [
+      11,
+      18
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  6 line 6 {      世界   ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  7 line 7 ­",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  8 line 8 fn'fncafé—",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 9 line 9    foo",
+    "inverse": [
+     [
+      4,
+      17
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 9  1 ++fn=42",
+    "inverse": [
+     [
+      5,
+      14
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 10 line 10 0　42'x1",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 11 line 11 }let42",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 12 line 12 42 🙂",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 13 line 13  ->self)   ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -5,14 +5,13 @@\n line 5    )return\n line 6 fn)­\n line 7 ' )let­\n line 8 +\n-line 9 -——\n-line 10 }bar)',\n+line  }bar)',\n line 11 café-{0 \n line 12 ->\n line 13 , ,\n line 14 ,naïve—\n line 15 letbar+\n-line 16 \"\n-line 17 \"   \t\n+ 16\n+inserted\n line 18 ­ letΩmega \n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  5 line 5    )return",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  6 line 6 fn)­",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  7 line 7 ' )let­",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  8 line 8 +",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 9 line 9 -——",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-10 line 10 }bar)',",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 9 line  }bar)',",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 11 line 11 café-{0 ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 12 line 12 ->",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 13 line 13 , ,",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 14 line 14 ,naïve—",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 15 line 15 letbar+",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-16 line 16 \"",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-17 line 17 \"      ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+15  16",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+16 inserted",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 18 line 18 ­ letΩmega ",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -1,5 +1,4 @@\n-line 1  \n line 2  0\tlet)\n line 3 Ωmega-> \n line 4  ;42\n line 5 ->+return🙂self\n@@ -12,11 +11,8 @@\n line 12 Ωmega\n line 13  {naïve\n line 14    bar(     \n line 15 x1\n-line 16 🙂café \n-line 17 .=  \n-line 18 ',_tmp   _tmp\n line 19 {\n line 20 Ωmegabaz(\n line 21 ;' return\"\n line 22 _tmp\n",
+  "pi": [
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 1 line 1  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  2 line 2  0   let)",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  3 line 3 Ωmega-> ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  4 line 4  ;42",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  5 line 5 ->+return🙂self",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 12 line 12 Ωmega",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 13 line 13  {naïve",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 14 line 14    bar(     ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 15 line 15 x1",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-16 line 16 🙂café ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-17 line 17 .=  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-18 line 18 ',_tmp   _tmp",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 19 line 19 {",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 20 line 20 Ωmegabaz(",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 21 line 21 ;' return\"",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 22 line 22 _tmp",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -1,5 +1,5 @@\n-line 1 ­\n+line6 \n line 2 let baz (\n line 3 世界selfself 🙂\n line 4 {;'\n line 5   \n@@ -9,11 +9,10 @@\n line 9 bazfnfn} \n line 10 ;{foo\n line 11 ; \"­naïve\n line 12 selfx1 　+\n-line 13 {->'\n-line 14 0\n-line 15 ­_tmp42\n+line 14 \n+inserted\n line 16    \"bar\n line 17  \n line 18 baz,return   baz\n line 19 let\n",
+  "pi": [
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 1 line 1 ­",
+    "inverse": [
+     [
+      4,
+      13
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 1 line6 ",
+    "inverse": [
+     [
+      4,
+      10
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  2 line 2 let baz (",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  3 line 3 世界selfself 🙂",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  4 line 4 {;'",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  5 line 5   ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  9 line 9 bazfnfn} ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 10 line 10 ;{foo",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 11 line 11 ; \"­naïve",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 12 line 12 selfx1 　+",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-13 line 13 {->'",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-14 line 14 0",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-15 line 15 ­_tmp42",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+13 line 14 ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+14 inserted",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 16 line 16    \"bar",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 17 line 17  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 18 line 18 baz,return   baz",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 19 line 19 let",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -7,15 +7,15 @@\n line 7 ­('42  \n line 8 \t🙂->\n line 9     }—\t\n line 10    \" _tmp \n-line 11 —{_tmp\n-line 12 (caféreturn —\n+ —{_tmp\n+inserted\n line 13 ,x1 fn{\n line 14 +return,return \n line 15 Ωmega}.\n line 16 +_tmp­\n-line 17      \n+line  -\n line 18 .naïvecafé+{\n line 19 -\n line 20 🙂{0.­\n line 21 x1  self\n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  7 line 7 ­('42  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  8 line 8    🙂->",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  9 line 9     }—   ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 10 line 10    \" _tmp ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-11 line 11 —{_tmp",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-12 line 12 (caféreturn —",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+11  —{_tmp",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+12 inserted",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 13 line 13 ,x1 fn{",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 14 line 14 +return,return ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 15 line 15 Ωmega}.",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 16 line 16 +_tmp­",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-17 line 17      ",
+    "inverse": [
+     [
+      9,
+      18
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+17 line  -",
+    "inverse": [
+     [
+      10,
+      11
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 18 line 18 .naïvecafé+{",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 19 line 19 -",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 20 line 20 🙂{0.­",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 21 line 21 x1  self",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -1,14 +1,17 @@\n line 1 🙂\n line 2 Ωmega  ->return\n+line 1 x1\n line 3  \n line 4  café42}\"\n line 5  42.\n line 6 x1 \"' \n line 7 世界;  \n line 8 bar\n line 9 +(　 fn\n line 10    \n+line 1 naïve\n+line 2 return }fn,\n line 11 fn\n line 12 -> =  　\n line 13 baz+­ {\n line 14 —foo     \n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "  1 line 1 🙂",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  2 line 2 Ωmega  ->return",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 3 line 1 x1",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  3 line 3  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  4 line 4  café42}\"",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  5 line 5  42.",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  6 line 6 x1 \"' ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  7 line 7 世界;  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  8 line 8 bar",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  9 line 9 +(　 fn",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 10 line 10    ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+12 line 1 naïve",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+13 line 2 return }fn,",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 11 line 11 fn",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 12 line 12 -> =  　",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 13 line 13 baz+­ {",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 14 line 14 —foo     ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -23,9 +23,9 @@\n line 23 世界+­\n line 24 {\n line 25 naïve🙂_tmp\n line 26 baz'= ->\n-line 27    x1\n+line     x1\n line 28 🙂­­\n line 29 self\"\"\n line 30  \t)\n line 31 bar) \n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 23 line 23 世界+­",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 24 line 24 {",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 25 line 25 naïve🙂_tmp",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 26 line 26 baz'= ->",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-27 line 27    x1",
+    "inverse": [
+     [
+      9,
+      11
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+27 line     x1",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 28 line 28 🙂­­",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 29 line 29 self\"\"",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 30 line 30     )",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 31 line 31 bar) ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -1,10 +1,10 @@\n-line 1 .selffoo\n+line  .selffoo\n line 2 -🙂.\n-line 3  (()世界\n+9 \t\n line 4 x1\n line 5 'x10\n line 6 ,-42\n line 7 ,.—42bar\n line 8 )042 =\n-line 9 \tbar0\n-line 10   let returnfoo\n+ 9 \tbar0\n+inserted\n",
+  "pi": [
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 1 line 1 .selffoo",
+    "inverse": [
+     [
+      9,
+      10
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 1 line  .selffoo",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  2 line 2 -🙂.",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 3 line 3  (()世界",
+    "inverse": [
+     [
+      4,
+      21
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 3 9    ",
+    "inverse": [
+     [
+      4,
+      9
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  4 line 4 x1",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  5 line 5 'x10",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  6 line 6 ,-42",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  7 line 7 ,.—42bar",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  8 line 8 )042 =",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 9 line 9    bar0",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-10 line 10   let returnfoo",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 9  9    bar0",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+10 inserted",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -1,17 +1,17 @@\n line 1 世界­—}baz\n line 2 Ωmega🙂let\n line 3 )\n line 4  bar　\n-line 5  \n+5  \n line 6 '\".{=\n line 7 returnreturn　\n line 8  self'(fn\n line 9 ­\n line 10   _tmp    let\n line 11 Ωmega\n line 12 returnself-\n-line 13    　self\n+ 13    　self\n line 14 —café\"((\n line 15 {  ;世界\n line 16 .;,naïvebar\n line 17 Ωmegafoo  Ωmega🙂\n@@ -25,8 +25,11 @@\n line 25 naïve\n line 26   —café\n line 27 foo\n line 28 +.baz\n+line 1 }\n+line 2 🙂42+_tmp \n+line 3 ,=)0foo\n line 29 self_tmpfn0　\n line 30 return\n line 31   \n line 32 {\n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "  1 line 1 世界­—}baz",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  2 line 2 Ωmega🙂let",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  3 line 3 )",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  4 line 4  bar　",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 5 line 5  ",
+    "inverse": [
+     [
+      4,
+      9
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 5 5  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  6 line 6 '\".{=",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  7 line 7 returnreturn　",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  8 line 8  self'(fn",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  9 line 9 ­",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 10 line 10   _tmp    let",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 11 line 11 Ωmega",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 12 line 12 returnself-",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-13 line 13    　self",
+    "inverse": [
+     [
+      4,
+      8
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+13  13    　self",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 14 line 14 —café\"((",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 15 line 15 {  ;世界",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 16 line 16 .;,naïvebar",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 17 line 17 Ωmegafoo  Ωmega🙂",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 25 line 25 naïve",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 26 line 26   —café",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 27 line 27 foo",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 28 line 28 +.baz",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+29 line 1 }",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+30 line 2 🙂42+_tmp ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+31 line 3 ,=)0foo",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 29 line 29 self_tmpfn0　",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 30 line 30 return",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 31 line 31   ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 32 line 32 {",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -21,9 +21,9 @@\n line 21 (   +.baz\n line 22 0_tmpbar(.\n line 23 , 世界\n line 24 {—{\n-line 25 \t ->\"foo\n+line  \t \n line 26 42\n line 27 —­let\n line 28  x1self　世界\n line 29 .self=世界🙂\n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 21 line 21 (   +.baz",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 22 line 22 0_tmpbar(.",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 23 line 23 , 世界",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 24 line 24 {—{",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-25 line       25     ->\"foo",
+    "inverse": [
+     [
+      16,
+      30
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+25 line      ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 26 line 26 42",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 27 line 27 —­let",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 28 line 28  x1self　世界",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 29 line 29 .self=世界🙂",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -1,10 +1,10 @@\n line 1 =return_tmp foo\n line 2 +42foo\n line 3  \n line 4 ­ \t\n-line 5 x1\t\" bar\n-line 6  \n+line  x1\t\" bar\n+inserted\n line 7 (\n line 8 '\n line 9 ­   =\n line 10 '.Ωmega\n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "  1 line 1 =return_tmp foo",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  2 line 2 +42foo",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  3 line 3  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  4 line 4 ­    ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 5 line 5 x1   \" bar",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 6 line 6  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 5 line  x1   \" bar",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 6 inserted",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  7 line 7 (",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  8 line 8 '",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  9 line 9 ­   =",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 10 line 10 '.Ωmega",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -1,8 +1,12 @@\n line 1 \"\n+line 1 {\n line 2 ;　 self.\n-line 3 ''++ \n-line 4 }🙂()—\n+3  \n+inserted\n+line 1 let\n+line 2    \"returnx1 \n+line 3 ,}}\n line 5 ; 42fnbar\n line 6 let Ωmeganaïve{\n line 7 42naïve \n line 8  ->­ 　\n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "  1 line 1 \"",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 2 line 1 {",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  2 line 2 ;　 self.",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 3 line 3 ''++ ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 4 line 4 }🙂()—",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 4 3  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 5 inserted",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 6 line 1 let",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 7 line 2    \"returnx1 ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 8 line 3 ,}}",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  5 line 5 ; 42fnbar",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  6 line 6 let Ωmeganaïve{",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  7 line 7 42naïve ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  8 line 8  ->­ 　",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -1,10 +1,6 @@\n line 1 fnself   (\n line 2 }Ωmega-\n-line 3  \n-line 4 foofoo,café  \n-line 5  _tmp{🙂 \n-line 6 ;\"(\n-line 7 —}let\n-line 8 -\n+line  —}let\n+inserted\n line 9 ,.+0café\n line 10 Ωmegalet{\n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "  1 line 1 fnself   (",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  2 line 2 }Ωmega-",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 3 line 3  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 4 line 4 foofoo,café  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 5 line 5  _tmp{🙂 ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 6 line 6 ;\"(",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 7 line 7 —}let",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 8 line 8 -",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 3 line  —}let",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 4 inserted",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  9 line 9 ,.+0café",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 10 line 10 Ωmegalet{",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -1,10 +1,8 @@\n-line 1 x1_tmp🙂\n-line 2 '\n+ 1 x1_tmp🙂\n+inserted\n line 3  \n line 4 ->let_tmp\n line 5 bar\"+-(\n line 6 .0->fnlet\n-line 7  {x1\n-line 8 {\n line 9 letlet)foo.\n line 10 }\n",
+  "pi": [
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 1 line 1 x1_tmp🙂",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 2 line 2 '",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 1  1 x1_tmp🙂",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 2 inserted",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  3 line 3  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  4 line 4 ->let_tmp",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  5 line 5 bar\"+-(",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  6 line 6 .0->fnlet",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 7 line 7  {x1",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 8 line 8 {",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  9 line 9 letlet)foo.",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 10 line 10 }",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -1,6 +1,6 @@\n-line 1 =-x1   ;\n-line 2 _tmp\n+ 1 =-x1   \n+inserted\n line 3 ;fn42{bar\n line 4 {\n line 5 naïvefoo'\n line 6 ,\n@@ -9,9 +9,9 @@\n line 9 {\n line 10 naïve(;\n line 11 (—0\n line 12 naïve'Ωmega naïve\n-line 13 }世界}\n+line 13 \n line 14 )naïve+\n line 15 _tmp\n line 16 baz世界,\n line 17 \t-\t='\n",
+  "pi": [
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 1 line 1 =-x1   ;",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 2 line 2 _tmp",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 1  1 =-x1   ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 2 inserted",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  3 line 3 ;fn42{bar",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  4 line 4 {",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  5 line 5 naïvefoo'",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  6 line 6 ,",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  9 line 9 {",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 10 line 10 naïve(;",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 11 line 11 (—0",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 12 line 12 naïve'Ωmega naïve",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-13 line 13 }世界}",
+    "inverse": [
+     [
+      12,
+      20
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+13 line 13 ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 14 line 14 )naïve+",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 15 line 15 _tmp",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 16 line 16 baz世界,",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 17 line 17    -   ='",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -5,8 +5,11 @@\n line 5 )_tmplet\n line 6 _tmpreturn \n line 7 '\n line 8 (x1café­self\n+line 1 -\n+line 2  returnbaz\"fn\n+line 3 '\n line 9 return—0\n line 10  let->self \n line 11 {returncafé\n line 12 foo_tmp,\n@@ -15,9 +18,9 @@\n line 15 🙂\"Ωmega 42\n line 16  \n line 17  }🙂\n line 18 let  +=\n-line 19 Ωmega— —return\n+  Ωmega— \n line 20  fn  \n line 21 bazfoobar\n line 22 +bar　(_tmp\n line 23   +return世界0\n@@ -36,7 +39,7 @@\n line 36 self\n line 37 ';fnfn)\n line 38 -\n line 39 self {\n-line 40 _tmpselffoo\n+line 30\n line 41 let世界baz\n line 42 naïve\n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  5 line 5 )_tmplet",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  6 line 6 _tmpreturn ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  7 line 7 '",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  8 line 8 (x1café­self",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 9 line 1 -",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+10 line 2  returnbaz\"fn",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+11 line 3 '",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  9 line 9 return—0",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 10 line 10  let->self ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 11 line 11 {returncafé",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 12 line 12 foo_tmp,",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 15 line 15 🙂\"Ωmega 42",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 16 line 16  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 17 line 17  }🙂",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 18 line 18 let  +=",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-19 line 19  Ωmega— —return",
+    "inverse": [
+     [
+      4,
+      11
+     ],
+     [
+      23,
+      32
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+22   Ωmega— ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 20 line 20  fn  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 21 line 21 bazfoobar",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 22 line 22 +bar　(_tmp",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 23 line 23   +return世界0",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 36 line 36 self",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 37 line 37 ';fnfn)",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 38 line 38 -",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 39 line 39 self {",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-40 line 40 _tmpselffoo",
+    "inverse": [
+     [
+      9,
+      23
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+43 line 30",
+    "inverse": [
+     [
+      9,
+      11
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 41 line 41 let世界baz",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 42 line 42 naïve",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -1,14 +1,17 @@\n line 1 _tmp\n line 2 \"\n+line 1 42 Ωmega 42\n+line 2 　\n line 3 self　}\n line 4 　\n line 5 café  'x1—\n line 6 self­=, \n line 7 ­bar->\n line 8 4242(\n line 9    '\n line 10 ;42+-baz\n+line 1 let,;\n line 11 ­,;0bar\n line 12 let.\"\n line 13 .naïve0x1 \n line 14 bar\"return\n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "  1 line 1 _tmp",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  2 line 2 \"",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 3 line 1 42 Ωmega 42",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 4 line 2 　",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  3 line 3 self　}",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  4 line 4 　",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  5 line 5 café  'x1—",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  6 line 6 self­=, ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  7 line 7 ­bar->",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  8 line 8 4242(",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  9 line 9    '",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 10 line 10 ;42+-baz",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+13 line 1 let,;",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 11 line 11 ­,;0bar",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 12 line 12 let.\"",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 13 line 13 .naïve0x1 ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 14 line 14 bar\"return",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -28,7 +28,6 @@\n line 28 42 return}(\n line 29 x1+-\n line 30  -  {+\n line 31    \n-line 32 (­bazΩmega;\n-line 33    (fn}=\n-line 34 )\n+\n+inserted\n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 28 line 28 42 return}(",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 29 line 29 x1+-",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 30 line 30  -  {+",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 31 line 31    ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-32 line 32 (­bazΩmega;",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-33 line 33    (fn}=",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-34 line 34 )",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+32 ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+33 inserted",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -11,8 +11,13 @@\n line 11 _tmpfooreturn return\n line 12 fn 　;->\n line 13 42\n line 14 {\n+line 1 \t\n+line 2 selfx1 -­\n+line 1 ,{\"}🙂\n+line 2 x1 let\n+line 3 世界\n line 15 _tmp;{baz'\n line 16   🙂\n line 17 0fnself\n line 18 return     foo \n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 11 line 11 _tmpfooreturn return",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 12 line 12 fn 　;->",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 13 line 13 42",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 14 line 14 {",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+15 line 1    ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+16 line 2 selfx1 -­",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+17 line 1 ,{\"}🙂",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+18 line 2 x1 let",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+19 line 3 世界",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 15 line 15 _tmp;{baz'",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 16 line 16   🙂",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 17 line 17 0fnself",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 18 line 18 return     foo ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -7,11 +7,8 @@\n line 7 Ωmegax1->\n line 8 { Ωmega)fn\n line 9 letx1.baz   \n line 10 ,x1fnlet;\n-line 11 ­\n-line 12 café　.  (\n-line 13 selfx1\"\n line 14 +\n line 15 —\n line 16   )_tmp;­\n line 17 42　42\n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  7 line 7 Ωmegax1->",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  8 line 8 { Ωmega)fn",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  9 line 9 letx1.baz   ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 10 line 10 ,x1fnlet;",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-11 line 11 ­",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-12 line 12 café　.  (",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-13 line 13 selfx1\"",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 14 line 14 +",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 15 line 15 —",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 16 line 16   )_tmp;­",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 17 line 17 42　42",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -3,17 +3,20 @@\n line 3    \n line 4 baz}->'🙂\n line 5 -bar(naïve\"\n line 6 .\n+line 1 (=\t\n+line 2 \t(0\"naïve\n+line 3 foo\n line 7 café\n line 8 - .\n line 9 —\n line 10 naïve\n line 11 Ωmega0bar— \n-line 12 self .}naïve\n-line 13  \n+ 12 self.}naïve\n+inserted\n line 14 世界+Ωmegaself  \n-line 15 returnΩmega}     \n+ 15 returnΩmega}\n line 16 returnfoo{  Ωmega\n line 17 .Ωmegabar\n line 18 {(baz0　\n line 19 ­letΩmega   baz\n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  3 line 3    ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  4 line 4 baz}->'🙂",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  5 line 5 -bar(naïve\"",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  6 line 6 .",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 7 line 1 (=   ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 8 line 2    (0\"naïve",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 9 line 3 foo",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  7 line 7 café",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  8 line 8 - .",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  9 line 9 —",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 10 line 10 naïve",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 11 line 11 Ωmega0bar— ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-12 line 12 self .}naïve",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-13 line 13  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+15  12 self.}naïve",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+16 inserted",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 14 line 14 世界+Ωmegaself  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-15 line 15 returnΩmega}",
+    "inverse": [
+     [
+      4,
+      8
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+18  15 returnΩmega}",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 16 line 16 returnfoo{  Ωmega",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 17 line 17 .Ωmegabar",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 18 line 18 {(baz0　",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 19 line 19 ­letΩmega   baz",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -1,13 +1,16 @@\n line 1 x1->fn_tmp'\n line 2 \t}foo\n line 3 naïve0café­🙂\n line 4 foo\n+line 1 naïvelet=\n line 5 42\n line 6 \t\n line 7 {naïve🙂\n line 8 —->0->return\n line 9   fn0 \n+line 1 🙂\"Ωmega\n+line 2 }\n line 10 caféreturn \n line 11 0\n line 12 .\n line 13 café­\t  \n@@ -21,9 +24,9 @@\n line 21 _tmpΩmegafn\n line 22  +-\n line 23 \"\n line 24 '\n-line 25 🙂Ωmega　foo_tmp\n+ \"\n line 26 }\n line 27 naïve=\"42self\n line 28 _tmpselfnaïvebaz'\n line 29 　 0\n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "  1 line 1 x1->fn_tmp'",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  2 line 2    }foo",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  3 line 3 naïve0café­🙂",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  4 line 4 foo",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 5 line 1 naïvelet=",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  5 line 5 42",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  6 line 6    ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  7 line 7 {naïve🙂",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  8 line 8 —->0->return",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  9 line 9   fn0 ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+11 line 1 🙂\"Ωmega",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+12 line 2 }",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 10 line 10 caféreturn ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 11 line 11 0",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 12 line 12 .",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 13 line 13 café­     ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 21 line 21 _tmpΩmegafn",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 22 line 22  +-",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 23 line 23 \"",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 24 line 24 '",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-25 line 25 🙂Ωmega　foo_tmp",
+    "inverse": [
+     [
+      4,
+      32
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+28  \"",
+    "inverse": [
+     [
+      5,
+      6
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 26 line 26 }",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 27 line 27 naïve=\"42self",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 28 line 28 _tmpselfnaïvebaz'",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 29 line 29 　 0",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -1,9 +1,9 @@\n line 1   \n line 2 -> baz    \n line 3    (    —\n line 4 +caféreturn🙂42\n-line 5 ;🙂;0 \n+line 9(\n line 6  naïve+}}\n line 7 _tmp\n line 8 return\n line 9 (　 \n@@ -13,8 +13,10 @@\n line 13 　\n line 14 -->}x10\n line 15   \n line 16 .\n+line 1 \")\"\n+line 2  \n line 17 ­; —{\n line 18 x1  ;­\n line 19 .\n line 20 \"\n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "  1 line 1   ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  2 line 2 -> baz    ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  3 line 3    (    —",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  4 line 4 +caféreturn🙂42",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 5 line 5 ;🙂;0 ",
+    "inverse": [
+     [
+      9,
+      20
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 5 line 9(",
+    "inverse": [
+     [
+      9,
+      11
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  6 line 6  naïve+}}",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  7 line 7 _tmp",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  8 line 8 return",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  9 line 9 (　 ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 13 line 13 　",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 14 line 14 -->}x10",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 15 line 15   ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 16 line 16 .",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+17 line 1 \")\"",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+18 line 2  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 17 line 17 ­; —{",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 18 line 18 x1  ;­",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 19 line 19 .",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 20 line 20 \"",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -1,4 +1,7 @@\n+line 1 }\n+line 2 =\n+line 3 \tfnfn}+\n line 1 )  )\"\n line 2 00—-'\n line 3  .bar}}\n line 4 =\n@@ -7,9 +10,8 @@\n line 7 foo.=🙂naïve\n line 8   -\t\n line 9 }+{\n line 10  \n-line 11 })—\n line 12    \n line 13  \n line 14  ,_tmp\n line 15  \n",
+  "pi": [
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 1 line 1 }",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 2 line 2 =",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 3 line 3    fnfn}+",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  1 line 1 )  )\"",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  2 line 2 00—-'",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  3 line 3  .bar}}",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  4 line 4 =",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  7 line 7 foo.=🙂naïve",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  8 line 8   -   ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  9 line 9 }+{",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 10 line 10  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-11 line 11 })—",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 12 line 12    ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 13 line 13  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 14 line 14  ,_tmp",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 15 line 15  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -1,6 +1,7 @@\n+line 1 =\n line 1 x1}0 \t\n-line 2  bazreturn\n+   bazreturn\n line 3  let(\n line 4 }0­naïve  \n line 5 42\n line 6 42Ωmega \n@@ -8,9 +9,9 @@\n line 8 42\n line 9 =returnfoo\n line 10 '.cafébar+\n line 11 barx1naïve­}\n-line 12 naïve\n+12 \n line 13 fnfnlet　_tmp\n line 14 x1\n line 15 ­\n line 16 '\n",
+  "pi": [
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 1 line 1 =",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  1 line 1 x1}0    ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 2 line 2   bazreturn",
+    "inverse": [
+     [
+      4,
+      10
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 3    bazreturn",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  3 line 3  let(",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  4 line 4 }0­naïve  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  5 line 5 42",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  6 line 6 42Ωmega ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  8 line 8 42",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  9 line 9 =returnfoo",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 10 line 10 '.cafébar+",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 11 line 11 barx1naïve­}",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-12 line 12 naïve",
+    "inverse": [
+     [
+      4,
+      9
+     ],
+     [
+      12,
+      18
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+13 12 ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 13 line 13 fnfnlet　_tmp",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 14 line 14 x1",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 15 line 15 ­",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 16 line 16 '",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -1,8 +1,8 @@\n line 1 世界\n line 2 foo, \n-line 3 ,   ,0\n-line 4 x1   (\n+ 3    ,0\n+inserted\n line 5 +Ωmega  \n line 6 　->   \n line 7  baz­🙂self\n line 8 -)return\n@@ -13,8 +13,9 @@\n line 13   }0\n line 14 .\n line 15    \"+\n line 16 ->  {\t\n+line 1 　\n line 17  \n line 18 ,\n line 19 (\n line 20  00\n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "  1 line 1 世界",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  2 line 2 foo, ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 3 line 3 ,   ,0",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 4 line 4 x1   (",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 3  3    ,0",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 4 inserted",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  5 line 5 +Ωmega  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  6 line 6 　->   ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  7 line 7  baz­🙂self",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  8 line 8 -)return",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 13 line 13   }0",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 14 line 14 .",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 15 line 15    \"+",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 16 line 16 ->  {   ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+17 line 1 　",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 17 line 17  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 18 line 18 ,",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 19 line 19 (",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 20 line 20  00",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -1,17 +1,19 @@\n line 1 café­+= \n line 2 +　42 =\n-line 3  \n+line 3\n line 4 (\n line 5 \"x10\n line 6 　bazcafé\n line 7 return=}\n line 8 =\n+line 1   \n+line 2 }fn,Ωmegax1\n line 9 +})\n line 10 return.+foo   \n line 11 +🙂   \n line 12 fn\n-line 13   \n+line13   \n line 14 —}-—café\n line 15 (.+-x1\n line 16 　self-{=\n line 17 —\n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "  1 line 1 café­+= ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  2 line 2 +　42 =",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 3 line 3",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 3 line 3",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  4 line 4 (",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  5 line 5 \"x10",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  6 line 6 　bazcafé",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  7 line 7 return=}",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  8 line 8 =",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 9 line 1   ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+10 line 2 }fn,Ωmegax1",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  9 line 9 +})",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 10 line 10 return.+foo   ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 11 line 11 +🙂   ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 12 line 12 fn",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-13 line 13   ",
+    "inverse": [
+     [
+      4,
+      14
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+15 line13   ",
+    "inverse": [
+     [
+      4,
+      13
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 14 line 14 —}-—café",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 15 line 15 (.+-x1",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 16 line 16 　self-{=",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 17 line 17 —",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -1,17 +1,17 @@\n line 1 42letbazreturnbaz\n line 2 naïve­(\"42\n line 3 -\n line 4 + '  世界\n-line 5 =\n+line 17 \n line 6 -🙂42\n line 7    -­\n line 8   -\"\n line 9 +{   \n line 10 (42   fn\n line 11 ;->　x1Ωmega\n line 12  }let\n-line 13 naïve\n+ 13 naïve\n line 14 🙂baz-\n line 15 0\"return\n line 16 ;'{\n line 17 {let)=café\n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "  1 line 1 42letbazreturnbaz",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  2 line 2 naïve­(\"42",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  3 line 3 -",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  4 line 4 + '  世界",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 5 line 5 =",
+    "inverse": [
+     [
+      9,
+      12
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 5 line 17 ",
+    "inverse": [
+     [
+      9,
+      12
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  6 line 6 -🙂42",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  7 line 7    -­",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  8 line 8   -\"",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  9 line 9 +{   ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 10 line 10 (42   fn",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 11 line 11 ;->　x1Ωmega",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 12 line 12  }let",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-13 line 13 naïve",
+    "inverse": [
+     [
+      4,
+      8
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+13  13 naïve",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 14 line 14 🙂baz-",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 15 line 15 0\"return",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 16 line 16 ;'{",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 17 line 17 {let)=café",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -1,18 +1,16 @@\n-line 1 }return baz \n+line 1}return baz \n line 2 bar🙂\t\n line 3 bar  bar.Ωmega\n line 4 \" ->)}\n line 5 ->-> \n line 6 naïve\t'baz(\n-line 7 0baznaïve; \n-line 8  café  \n line 9 0   \n line 10 )\n line 11 Ωmega-_tmp🙂self\n line 12 caféself　  ,\n line 13 \"\n line 14 \"\n-line 15 -barreturn;café\n+line  -barreturn;café\n line 16 　\n line 17 ­\n line 18 café\n",
+  "pi": [
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 1 line 1}return baz ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 1 line 1}return baz ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  2 line 2 bar🙂   ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  3 line 3 bar  bar.Ωmega",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  4 line 4 \" ->)}",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  5 line 5 ->-> ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  6 line 6 naïve   'baz(",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 7 line 7 0baznaïve; ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 8 line 8  café  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  9 line 9 0   ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 10 line 10 )",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 11 line 11 Ωmega-_tmp🙂self",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 12 line 12 caféself　  ,",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 13 line 13 \"",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 14 line 14 \"",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-15 line 15 -barreturn;café",
+    "inverse": [
+     [
+      9,
+      11
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+13 line  -barreturn;café",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 16 line 16 　",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 17 line 17 ­",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 18 line 18 café",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -3,15 +3,14 @@\n line 3  \n line 4 -)naïvefn=\n line 5 '\n line 6 🙂\"=\n-line 7 =x1🙂\n line 8 ,baz-baz.\n line 9   \n line 10 ,self    naïve\n line 11 {\n line 12 naïve\n-line 13 self\" \n+7 \n line 14   ,->\n line 15 naïve\n line 16 }\n line 17 naïvefoo   \n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  3 line 3  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  4 line 4 -)naïvefn=",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  5 line 5 '",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  6 line 6 🙂\"=",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 7 line 7 =x1🙂",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  8 line 8 ,baz-baz.",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  9 line 9   ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 10 line 10 ,self    naïve",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 11 line 11 {",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 12 line 12 naïve",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-13 line 13 self\" ",
+    "inverse": [
+     [
+      4,
+      18
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+12 7 ",
+    "inverse": [
+     [
+      4,
+      6
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 14 line 14   ,->",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 15 line 15 naïve",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 16 line 16 }",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 17 line 17 naïvefoo   ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -9,9 +9,9 @@\n line 9 ++\t=}\n line 10 _tmp—'\"baz\n line 11 　\n line 12 _tmpnaïve42     \n-line 13 naïve\n+ naïve\n line 14 foo    \n line 15 \t return 🙂\n line 16 Ωmega\n line 17 fnbazΩmega} \n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  9 line 9 ++   =}",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 10 line 10 _tmp—'\"baz",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 11 line 11 　",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 12 line 12 _tmpnaïve42     ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-13 line 13 naïve",
+    "inverse": [
+     [
+      4,
+      11
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+13  naïve",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 14 line 14 foo    ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 15 line 15     return 🙂",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 16 line 16 Ωmega",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 17 line 17 fnbazΩmega} ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -1,16 +1,14 @@\n-line 1    \n-line 2 caféletfoo\n+\n+inserted\n line 3 '\n line 4 0\n line 5 ((''self\n line 6 +fooΩmega\n line 7 \t\n line 8 42  cafélet\n line 9 café　let\n line 10 foo\n-line 11  \n-line 12 \treturnreturncafé_tmp\n line 13 self—;x1　\n line 14 　+->(­\n line 15 baz🙂fooselfnaïve\n line 16 _tmp\n",
+  "pi": [
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 1 line 1    ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 2 line 2 caféletfoo",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 1 ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 2 inserted",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  3 line 3 '",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  4 line 4 0",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  5 line 5 ((''self",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  6 line 6 +fooΩmega",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  7 line 7    ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  8 line 8 42  cafélet",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  9 line 9 café　let",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 10 line 10 foo",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-11 line 11  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-12 line 12    returnreturncafé_tmp",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 13 line 13 self—;x1　",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 14 line 14 　+->(­",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 15 line 15 baz🙂fooselfnaïve",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 16 line 16 _tmp",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -1,10 +1,8 @@\n-line 1 0\n-line 2 foo\n+line 1 \n+inserted\n line 3 cafénaïve->世界;\n line 4 '—Ωmega\n line 5    \n line 6 -\n-line 7 =café      .\n+ 7 =café      .\n line 8 café. Ωmega->\n-line 9  \n-line 10 ->  bar世界\n",
+  "pi": [
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 1 line 1 0",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 2 line 2 foo",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 1 line 1 ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 2 inserted",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  3 line 3 cafénaïve->世界;",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  4 line 4 '—Ωmega",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  5 line 5    ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  6 line 6 -",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 7 line 7 =café      .",
+    "inverse": [
+     [
+      4,
+      8
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 7  7 =café      .",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  8 line 8 café. Ωmega->",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 9 line 9  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-10 line 10 ->  bar世界",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -5,14 +5,14 @@\n line 5 0­'\n line 6 naïvecafébaz->->\n line 7 \t世界Ωmega\n line 8  \n-line 9 ->->->\n+line 9 \n line 10 \"\n line 11 naïve\n line 12 let\n line 13 naïve'naïvebar}\n line 14  \tnaïve\n-line 15 foo '\n-line 16 ) ;世界baz\n+ 15 foo '\n+inserted\n line 17 　'0;foo\n line 18 \"\n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  5 line 5 0­'",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  6 line 6 naïvecafébaz->->",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  7 line 7    世界Ωmega",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  8 line 8  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 9 line 9 ->->->",
+    "inverse": [
+     [
+      11,
+      17
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 9 line 9 ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 10 line 10 \"",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 11 line 11 naïve",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 12 line 12 let",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 13 line 13 naïve'naïvebar}",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 14 line 14     naïve",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-15 line 15 foo '",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-16 line 16 ) ;世界baz",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+15  15 foo '",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+16 inserted",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 17 line 17 　'0;foo",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 18 line 18 \"",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -3,8 +3,8 @@\n line 3  \n line 4  ->'\n line 5 bar\n line 6 世界\n-line 7 ;Ωmega—   ->\n+line  bar\n line 8 ­ +🙂}\n line 9 =\n line 10 {fn\tfoo{\n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  3 line 3  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  4 line 4  ->'",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  5 line 5 bar",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  6 line 6 世界",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 7 line 7 ;Ωmega—   ->",
+    "inverse": [
+     [
+      9,
+      26
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 7 line  bar",
+    "inverse": [
+     [
+      10,
+      13
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  8 line 8 ­ +🙂}",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  9 line 9 =",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 10 line 10 {fn   foo{",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -27,10 +27,10 @@\n line 27 let　return\n line 28 ­42baz,)\n line 29 naïvenaïvenaïve\t   \n line 30 ;foo)Ωmega.\n-line 31 🙂naïve世界return+\n-line 32 {　->\n+line 31 \n+inserted\n line 33 ->self-\n line 34 let\n line 35 _tmp\n line 36  \n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 27 line 27 let　return",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 28 line 28 ­42baz,)",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 29 line 29 naïvenaïvenaïve      ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 30 line 30 ;foo)Ωmega.",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-31 line 31 🙂naïve世界return+",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-32 line 32 {　->",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+31 line 31 ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+32 inserted",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 33 line 33 ->self-",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 34 line 34 let",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 35 line 35 _tmp",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 36 line 36  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -1,9 +1,9 @@\n line 1 　\n line 2 _tmp\n line 3 {\n line 4 let\n-line 5 return    \n+ 3 \n line 6 }baz­foo­\n line 7  世界fn\n line 8 　　(\n line 9     -\"}\n@@ -15,10 +15,10 @@\n line 15 ;\n line 16 ­.'\"(\n line 17 '\n line 18 .café🙂\n-line 19 baz\"42\n-line 20 \"naïvereturn\n+line 19 \n+inserted\n line 21  \n line 22 \"naïvebaz世界baz\n line 23  \n line 24 letcafé   \n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "  1 line 1 　",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  2 line 2 _tmp",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  3 line 3 {",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  4 line 4 let",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 5 line 5 return    ",
+    "inverse": [
+     [
+      4,
+      22
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 5  3 ",
+    "inverse": [
+     [
+      5,
+      7
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  6 line 6 }baz­foo­",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  7 line 7  世界fn",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  8 line 8 　　(",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  9 line 9     -\"}",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 15 line 15 ;",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 16 line 16 ­.'\"(",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 17 line 17 '",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 18 line 18 .café🙂",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-19 line 19 baz\"42",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-20 line 20 \"naïvereturn",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+19 line 19 ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+20 inserted",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 21 line 21  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 22 line 22 \"naïvebaz世界baz",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 23 line 23  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 24 line 24 letcafé   ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -9,9 +9,9 @@\n line 9 Ωmega\t0,self\n line 10 世界 Ωmega\n line 11  let(0café\n line 12 =\n-line 13 foo\n+7 \n line 14 barreturnbar\n line 15 🙂\n line 16 baz-fn;}\n line 17  x1 \n@@ -19,10 +19,10 @@\n line 19 (0café{ \n line 20 \tΩmega}　}\n line 21  .bar   +\n line 22  \n-line 23 -, café \n-line 24 foo\n+ 23 -,café \n+inserted\n line 25 ;——\n line 26 =->return    \n line 27 0+—\n line 28 0\n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  9 line 9 Ωmega   0,self",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 10 line 10 世界 Ωmega",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 11 line 11  let(0café",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 12 line 12 =",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-13 line 13 foo",
+    "inverse": [
+     [
+      4,
+      15
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+13 7 ",
+    "inverse": [
+     [
+      4,
+      6
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 14 line 14 barreturnbar",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 15 line 15 🙂",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 16 line 16 baz-fn;}",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 17 line 17  x1 ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 19 line 19 (0café{ ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 20 line 20    Ωmega}　}",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 21 line 21  .bar   +",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 22 line 22  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-23 line 23 -, café ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-24 line 24 foo",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+23  23 -,café ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+24 inserted",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 25 line 25 ;——",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 26 line 26 =->return    ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 27 line 27 0+—",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 28 line 28 0",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -7,9 +7,9 @@\n line 7 caféfoo.\n line 8 ,\n line 9 +=x1bar(\n line 10 　\n-line 11 )\n+line 5\n line 12 -\n line 13  　 -  \n line 14   \n line 15 _tmp 　\n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  7 line 7 caféfoo.",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  8 line 8 ,",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  9 line 9 +=x1bar(",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 10 line 10 　",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-11 line 11 )",
+    "inverse": [
+     [
+      9,
+      13
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+11 line 5",
+    "inverse": [
+     [
+      9,
+      10
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 12 line 12 -",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 13 line 13  　 -  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 14 line 14   ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 15 line 15 _tmp 　",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -3,16 +3,18 @@\n line 3 世界}_tmp　\t\n line 4 ->　_tmp\n line 5 =\n line 6 baz){\n+line 1 (bar{->世界\n+line 2 'barself\n line 7  + return,\n line 8 　x1let}­\n line 9 baz\n line 10 return\n line 11 \t\n line 12 ->x1naïve\n line 13 世界fn   　self\n line 14 Ωmega\n-line 15 foo}(\n+ foo}(\n line 16 '\n line 17 —cafélet\n line 18 =   \n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  3 line 3 世界}_tmp　   ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  4 line 4 ->　_tmp",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  5 line 5 =",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  6 line 6 baz){",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 7 line 1 (bar{->世界",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 8 line 2 'barself",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  7 line 7  + return,",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  8 line 8 　x1let}­",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  9 line 9 baz",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 10 line 10 return",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 11 line 11    ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 12 line 12 ->x1naïve",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 13 line 13 世界fn   　self",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 14 line 14 Ωmega",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-15 line 15 foo}(",
+    "inverse": [
+     [
+      4,
+      11
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+17  foo}(",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 16 line 16 '",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 17 line 17 —cafélet",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 18 line 18 =   ",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -11,11 +11,8 @@\n line 11 }\n line 12  fn.\n line 13 bar\n line 14 -café}returnfn\n-line 15  x1 ,naïve\n-line 16  \n-line 17 {returnΩmega　—\n line 18 _tmp   fn\n line 19 ->bar—\n line 20 \t\n line 21 42x1,— \n@@ -25,10 +22,11 @@\n line 25 ->\n line 26 世界  foo  \n line 27 )\n line 28 (\n+line 1 🙂_tmplet\n+line 2 }foocafé_tmp—\n+line 3  (Ωmega\n line 29 (\n line 30 {世界self🙂Ωmega\n line 31 (fn{->->\n line 32 {🙂let\n-line 33 Ωmega'bar.=\n-line 34 _tmp\n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 11 line 11 }",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 12 line 12  fn.",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 13 line 13 bar",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 14 line 14 -café}returnfn",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-15 line 15  x1 ,naïve",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-16 line 16  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-17 line 17 {returnΩmega　—",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 18 line 18 _tmp   fn",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 19 line 19 ->bar—",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 20 line 20    ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 21 line 21 42x1,— ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 25 line 25 ->",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 26 line 26 世界  foo  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 27 line 27 )",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 28 line 28 (",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+26 line 1 🙂_tmplet",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+27 line 2 }foocafé_tmp—",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+28 line 3  (Ωmega",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 29 line 29 (",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 30 line 30 {世界self🙂Ωmega",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 31 line 31 (fn{->->",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 32 line 32 {🙂let",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-33 line 33 Ωmega'bar.=",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-34 line 34 _tmp",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -9,8 +9,10 @@\n line 9 \t\n line 10  \n line 11 -let \n line 12 return- \n+line 1 barbarself\n+line 2 )self;\n line 13 ( 🙂\n line 14  \n line 15  \n line 16 =return0-世界\n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  9 line 9    ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 10 line 10  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 11 line 11 -let ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 12 line 12 return- ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+13 line 1 barbarself",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+14 line 2 )self;",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 13 line 13 ( 🙂",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 14 line 14  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 15 line 15  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 16 line 16 =return0-世界",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -1,6 +1,9 @@\n line 1 ,\n line 2 \t\n+line 1   \n+line 2 +selfnaïve,bar\n+line 3 ­\n line 3 }Ωmega\"\n line 4  \n line 5 café.}\n line 6 } 42\n@@ -15,10 +18,10 @@\n line 15 \" barbaznaïve\n line 16 let\n line 17 }\n line 18 naïvenaïve naïve;\n-line 19 baz\" \n-line 20 +_tmp naïve,\n+line19baz\" \n+inserted\n line 21 naïve— let+\n line 22 selflet \n line 23 　café_tmpcafé'\n line 24  \n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "  1 line 1 ,",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  2 line 2    ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 3 line 1   ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 4 line 2 +selfnaïve,bar",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 5 line 3 ­",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  3 line 3 }Ωmega\"",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  4 line 4  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  5 line 5 café.}",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  6 line 6 } 42",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 15 line 15 \" barbaznaïve",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 16 line 16 let",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 17 line 17 }",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 18 line 18 naïvenaïve naïve;",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-19 line 19 baz\" ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-20 line 20 +_tmp naïve,",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+22 line19baz\" ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+23 inserted",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 21 line 21 naïve— let+",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 22 line 22 selflet ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 23 line 23 　café_tmpcafé'",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 24 line 24  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -9,12 +9,11 @@\n line 9 0let->\n line 10 　0}\n line 11 x1\n line 12 barcafé  \n-line 13 —\n-line 14 世界  　naïveself\n-line 15 bar— \n line 16 naïve ; ->\n+line 1  \n+line 2 世界foofoo\n line 17 '   \n line 18 \"\n line 19 世界  ­\n line 20 42\n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  9 line 9 0let->",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 10 line 10 　0}",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 11 line 11 x1",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 12 line 12 barcafé  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-13 line 13 —",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-14 line 14 世界  　naïveself",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-15 line 15 bar— ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 16 line 16 naïve ; ->",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+14 line 1  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+15 line 2 世界foofoo",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 17 line 17 '   ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 18 line 18 \"",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 19 line 19 世界  ­",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 20 line 20 42",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -1,8 +1,11 @@\n line 1 }—　　x1\n line 2 世界­->_tmp->\n line 3 0foo \n line 4  \n+line 1 \t; naïvebar\n+line 2  \t'.—\n+line 1 naïve-café\n line 5 ;letlet\n line 6 ,\n line 7 let(  \n line 8 Ωmega     +\n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "  1 line 1 }—　　x1",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  2 line 2 世界­->_tmp->",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  3 line 3 0foo ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  4 line 4  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 5 line 1    ; naïvebar",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 6 line 2     '.—",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 7 line 1 naïve-café",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  5 line 5 ;letlet",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  6 line 6 ,",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  7 line 7 let(  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  8 line 8 Ωmega     +",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -11,10 +11,10 @@\n line 11 \t= 世界  \n line 12 ,.,\n line 13 .->Ωmega\n line 14 fnself   \n-line 15 ->}foo\n-line 16 café\n+line  ->}foo\n+inserted\n line 17 ­\n line 18 foo\n line 19 ->_tmpfn\n line 20  \n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 11 line 11    = 世界  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 12 line 12 ,.,",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 13 line 13 .->Ωmega",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 14 line 14 fnself   ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-15 line 15 ->}foo",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-16 line 16 café",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+15 line  ->}foo",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+16 inserted",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 17 line 17 ­",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 18 line 18 foo",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 19 line 19 ->_tmpfn",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 20 line 20  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -3,9 +3,9 @@\n line 3 'self_tmp\n line 4 Ωmega0 x142\n line 5 \"+　\n line 6 0->\"\n-line 7 \"0{,x1\n+  \"0{,x1\n line 8 世界\n line 9 —Ωmega \n line 10 　🙂世界\n line 11 fn\n@@ -15,11 +15,11 @@\n line 15 .returnfnΩmega=\n line 16 ;café　\tfn\n line 17 café\n line 18 42)世界+-\n-line 19  letcafé)_tmp\n+line   letcafé)_tmp\n line 20 baz\n-line 21  \n+line 21\n line 22    \n line 23 ,\n line 24 _tmpreturn+\n line 25 =let­\n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  3 line 3 'self_tmp",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  4 line 4 Ωmega0 x142",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  5 line 5 \"+　",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  6 line 6 0->\"",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "- 7 line 7  \"0{,x1",
+    "inverse": [
+     [
+      4,
+      10
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 7   \"0{,x1",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  8 line 8 世界",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  9 line 9 —Ωmega ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 10 line 10 　🙂世界",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 11 line 11 fn",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 15 line 15 .returnfnΩmega=",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 16 line 16 ;café　   fn",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 17 line 17 café",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 18 line 18 42)世界+-",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-19 line 19  letcafé)_tmp",
+    "inverse": [
+     [
+      9,
+      11
+     ]
+    ]
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+19 line   letcafé)_tmp",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 20 line 20 baz",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-21 line 21",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+21 line 21",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 22 line 22    ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 23 line 23 ,",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 24 line 24 _tmpreturn+",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 25 line 25 =let­",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -3,8 +3,11 @@\n line 3 ——;0}\n line 4 )Ωmegafn+\"\n line 5 ;;=naïve🙂\n line 6 )x1}\n+line 1 self \t_tmp,\n+line 2 x1fn-foo'\n+line 3 Ωmega\n line 7 foo\n line 8 self}-{0\n line 9 　\n line 10 Ωmega\n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  3 line 3 ——;0}",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  4 line 4 )Ωmegafn+\"",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  5 line 5 ;;=naïve🙂",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  6 line 6 )x1}",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 7 line 1 self    _tmp,",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 8 line 2 x1fn-foo'",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 9 line 3 Ωmega",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  7 line 7 foo",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  8 line 8 self}-{0",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  9 line 9 　",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 10 line 10 Ωmega",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   }
+  ]
+ },
+ {
+  "patch": "--- a/f\n+++ b/f\n@@ -1,8 +1,9 @@\n line 1 foo\n line 2 return   0—\n line 3 },baz,{\n line 4 }\t{   —\n+line 1  return->\"self\n line 5 0　.\n line 6 café    \n line 7 -fncafé\n line 8 _tmp\n@@ -14,11 +15,8 @@\n line 14 (\n line 15  }  \n line 16  42naïve\n line 17 ­=naïve-{\n-line 18 🙂\n-line 19 　  \n-line 20 　\n line 21 +\n line 22 (return}\n line 23 café\n line 24 x1\n",
+  "pi": [
+   {
+    "role": "toolDiffContext",
+    "text": "  1 line 1 foo",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  2 line 2 return   0—",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  3 line 3 },baz,{",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  4 line 4 }   {   —",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffAdded",
+    "text": "+ 5 line 1  return->\"self",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  5 line 5 0　.",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  6 line 6 café    ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  7 line 7 -fncafé",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "  8 line 8 _tmp",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 14 line 14 (",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 15 line 15  }  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 16 line 16  42naïve",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 17 line 17 ­=naïve-{",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-18 line 18 🙂",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-19 line 19 　  ",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffRemoved",
+    "text": "-20 line 20 　",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 21 line 21 +",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 22 line 22 (return}",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 23 line 23 café",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": " 24 line 24 x1",
+    "inverse": []
+   },
+   {
+    "role": "toolDiffContext",
+    "text": "    ...",
+    "inverse": []
+   }
+  ]
+ }
+]

@@ -37,13 +37,17 @@ struct Surface {
     cursor: Option<(u16, u16)>,
 }
 
-/// What the last fullscreen frame showed besides the viewport itself.
+/// What the last frame showed besides the viewport itself.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct TranscriptView {
     /// Document rows where prompt jumps stop.
     pub prompts: Vec<usize>,
     /// The row and columns of the "Jump to latest message" button.
     pub jump_button: Option<(u16, std::ops::Range<u16>)>,
+    /// The document rows that hold the transcript.
+    pub transcript: std::ops::Range<usize>,
+    /// The document rows on screen.
+    pub shown: std::ops::Range<usize>,
 }
 
 /// Where drawing reads the time: the spinner frame and the picker's ages.
@@ -112,10 +116,9 @@ impl App {
         } else {
             self.visible_document(&mut surface.document, area.width, height, top, scrollbar)
         };
-        self.view = TranscriptView {
-            prompts: std::mem::take(&mut surface.prompts),
-            jump_button: None,
-        };
+        self.view.prompts = std::mem::take(&mut surface.prompts);
+        self.view.jump_button = None;
+        self.view.shown = top.min(rows)..(top + height).min(rows);
         render_rows(frame, area, 0, document);
         // Pi highlights the scroll view before compositing overlays, and
         // leaves the scrollbar column alone.
@@ -370,6 +373,7 @@ impl App {
         );
         let offset = lines.len();
         lines.extend_from_slice(self.transcript.rows(width));
+        self.view.transcript = offset..lines.len();
         let mut prompts: Vec<usize> = self
             .transcript
             .prompt_rows()
@@ -445,6 +449,7 @@ impl App {
         let mut surface = self.surface(width, height);
         let first_visible = (surface.document.len() + surface.dock.len())
             .saturating_sub(usize::from(height.saturating_sub(1)));
+        self.view.shown = first_visible.min(surface.document.len())..surface.document.len();
         self.logo_visible = height > 0 && self.logo_in_view(width, first_visible);
         if let Some((column, row)) = surface.cursor
             && let Some(line) = surface.dock.get_mut(usize::from(row))

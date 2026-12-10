@@ -1,0 +1,251 @@
+use super::super::tests::attached;
+use super::*;
+use crate::network::Update;
+use quip_types::{ContentBlock, ConversationNode, Message, NodeId, NodePayload, Role, ToolSummary};
+use ratatui::{Terminal, backend::TestBackend};
+
+const PATCH: &str = "--- a/f.txt\n+++ b/f.txt\n@@ -1,2 +1,2 @@\n-old line\n+new line\n same\n";
+
+/// `count` edits, each answered, with facts saying each has a patch.
+fn edits(app: &mut App, count: usize) -> Vec<ToolSummary> {
+    let branch = app.branch.clone().unwrap();
+    let node = |message| ConversationNode {
+        id: NodeId::new(),
+        parent: None,
+        session_id: branch.session_id,
+        branch_id: branch.id,
+        created_at: 1,
+        payload: NodePayload::Message(message),
+    };
+    let mut nodes = Vec::new();
+    let mut summaries = Vec::new();
+    for index in 0..count {
+        let call_id = format!("call_{index:02}");
+        nodes.push(node(Message {
+            content: vec![ContentBlock::ToolCall {
+                call_id: call_id.clone(),
+                name: "edit".into(),
+                arguments: serde_json::json!({"path": format!("file_{index:02}.txt")}),
+            }],
+            ..Message::text(Role::Assistant, "")
+        }));
+        nodes.push(node(Message {
+            tool_call_id: Some(call_id.clone()),
+            ..Message::text(Role::Tool, "Replaced 1 block(s).")
+        }));
+        summaries.push(ToolSummary {
+            call_id,
+            tool_id: ToolInvocationId::new(),
+            name: "edit".into(),
+            state: ToolState::Settled,
+            is_error: Some(false),
+            uncertain: false,
+            exit_code: None,
+            wall_ms: None,
+            lines: None,
+            diff: None,
+            created: None,
+            has_patch: true,
+        });
+    }
+    app.update(Update::History {
+        branch,
+        nodes,
+        older: false,
+        summaries: summaries.clone(),
+    });
+    summaries
+}
+
+fn draw(app: &mut App, width: u16, height: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let buffer = terminal.backend().buffer();
+    buffer
+        .content
+        .chunks(usize::from(buffer.area.width))
+        .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The tool IDs of every patch list sent, oldest first.
+fn sent(received: &mut mpsc::Receiver<Action>) -> Vec<Vec<ToolInvocationId>> {
+    std::iter::from_fn(|| received.try_recv().ok())
+        .filter_map(|action| match action {
+            Action::ToolPatches { tool_ids, .. } => Some(tool_ids),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn an_edit_shows_that_its_diff_is_loading_until_the_patch_arrives() {
+    let mut app = attached();
+    app.fullscreen = true;
+    let (actions, mut received) = mpsc::channel(16);
+    let summaries = edits(&mut app, 1);
+    let tool_id = summaries[0].tool_id;
+    draw(&mut app, 80, 24);
+    app.sync_patches(&actions);
+    assert_eq!(sent(&mut received), [vec![tool_id]]);
+    let screen = draw(&mut app, 80, 24);
+    assert!(screen.contains(" edit file_00.txt"), "{screen}");
+    assert!(screen.contains(" Loading diff…"), "{screen}");
+    // The same list is not sent again.
+    app.sync_patches(&actions);
+    assert!(sent(&mut received).is_empty());
+
+    app.update(Update::ToolPatch {
+        tool_id,
+        view: Some(Arc::new(DiffView::new(PATCH, false, None))),
+    });
+    app.sync_patches(&actions);
+    let screen = draw(&mut app, 80, 24);
+    assert!(!screen.contains("Loading diff"), "{screen}");
+    assert!(screen.contains(" -1 old line"), "{screen}");
+    assert!(screen.contains(" +1 new line"), "{screen}");
+    assert!(screen.contains("  2 same"), "{screen}");
+    assert_eq!(sent(&mut received), [Vec::<ToolInvocationId>::new()]);
+}
+
+#[test]
+fn edits_on_screen_are_asked_for_first_then_the_rest_of_the_window_newest_first() {
+    let mut app = attached();
+    app.fullscreen = true;
+    let (actions, mut received) = mpsc::channel(16);
+    let summaries = edits(&mut app, 30);
+    let ids = summaries
+        .iter()
+        .map(|summary| summary.tool_id)
+        .collect::<Vec<_>>();
+    // At the end of the chat the newest edits are on screen.
+    draw(&mut app, 80, 24);
+    app.sync_patches(&actions);
+    let lists = sent(&mut received);
+    let newest_first = ids.iter().rev().copied().collect::<Vec<_>>();
+    assert_eq!(lists, std::slice::from_ref(&newest_first));
+
+    // Scrolled to the top, the oldest edits come first.
+    app.scroll.scroll_to_start();
+    let screen = draw(&mut app, 80, 24);
+    app.sync_patches(&actions);
+    let list = sent(&mut received).pop().expect("a new list");
+    let shown = ids
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| screen.contains(&format!("edit file_{index:02}.txt")))
+        .map(|(_, id)| *id)
+        .collect::<Vec<_>>();
+    assert!(!shown.is_empty() && shown.len() < 30, "{screen}");
+    let on_screen = shown.iter().rev().copied().collect::<Vec<_>>();
+    assert_eq!(list[..on_screen.len()], on_screen[..]);
+    let rest = newest_first
+        .iter()
+        .filter(|id| !shown.contains(id))
+        .copied()
+        .collect::<Vec<_>>();
+    assert_eq!(list[on_screen.len()..], rest[..]);
+}
+
+#[test]
+fn the_cache_stays_under_its_bound_and_asks_again_only_for_evicted_edits_on_screen() {
+    let mut app = attached();
+    app.fullscreen = true;
+    let (actions, mut received) = mpsc::channel(16);
+    let summaries = edits(&mut app, 30);
+    // Each patch is about 600 KiB once converted.
+    let line = format!("-{}\n", "x".repeat(600));
+    let patch = format!("@@ -1,1000 +1,0 @@\n{}", line.repeat(1000));
+    let large = DiffView::new(&patch, false, None);
+    assert!(large.bytes() > 512 * 1024, "{}", large.bytes());
+    let large = Arc::new(large);
+    for summary in &summaries {
+        app.update(Update::ToolPatch {
+            tool_id: summary.tool_id,
+            view: Some(large.clone()),
+        });
+        assert!(app.patches.bytes() <= MAX_PATCH_CACHE_BYTES);
+    }
+    assert!(app.patches.bytes() > MAX_PATCH_CACHE_BYTES / 2);
+    // The oldest were evicted. Smaller patches for the rest keep the
+    // transcript short enough to scroll through.
+    let evicted = summaries
+        .iter()
+        .filter(|summary| app.patches.evicted.contains(&summary.tool_id))
+        .map(|summary| summary.tool_id)
+        .collect::<Vec<_>>();
+    assert_eq!(evicted.len(), 30 - MAX_PATCH_CACHE_BYTES / large.bytes());
+    assert!(evicted.contains(&summaries[0].tool_id));
+    let small = Arc::new(DiffView::new(PATCH, false, None));
+    for summary in &summaries[evicted.len()..] {
+        app.update(Update::ToolPatch {
+            tool_id: summary.tool_id,
+            view: Some(small.clone()),
+        });
+    }
+    // Off screen, evicted patches are not asked for.
+    draw(&mut app, 80, 24);
+    app.sync_patches(&actions);
+    let list = sent(&mut received).pop().expect("a list");
+    assert!(list.is_empty(), "{list:?}");
+    // Scrolled into view, they are.
+    app.scroll.scroll_to_start();
+    let screen = draw(&mut app, 80, 24);
+    app.sync_patches(&actions);
+    let list = sent(&mut received).pop().expect("a list");
+    assert!(list.contains(&summaries[0].tool_id), "{screen}");
+    assert!(list.iter().all(|tool_id| evicted.contains(tool_id)));
+    assert!(screen.contains("Loading diff…"), "{screen}");
+}
+
+#[test]
+fn a_daemon_too_old_for_patches_shows_that_diffs_are_unavailable() {
+    let mut app = attached();
+    app.fullscreen = true;
+    let (actions, mut received) = mpsc::channel(16);
+    edits(&mut app, 1);
+    app.update(Update::ToolPatchSupport(false));
+    draw(&mut app, 80, 24);
+    app.sync_patches(&actions);
+    assert_eq!(sent(&mut received), [Vec::<ToolInvocationId>::new()]);
+    let screen = draw(&mut app, 100, 24);
+    assert!(
+        screen.contains(" Diff unavailable from this daemon; quip restart to update"),
+        "{screen}"
+    );
+    // Without facts, an edit cannot be fetched either.
+    app.tool_summaries.clear();
+    app.sync_patches(&actions);
+    assert!(draw(&mut app, 100, 24).contains("Diff unavailable"));
+
+    // A newer daemon after a reconnection.
+    app.update(Update::History {
+        branch: app.branch.clone().unwrap(),
+        nodes: Vec::new(),
+        older: false,
+        summaries: Vec::new(),
+    });
+    let summaries = edits(&mut app, 1);
+    app.update(Update::ToolPatchSupport(true));
+    draw(&mut app, 80, 24);
+    app.sync_patches(&actions);
+    assert_eq!(sent(&mut received).pop(), Some(vec![summaries[0].tool_id]));
+    assert!(draw(&mut app, 80, 24).contains("Loading diff…"));
+}
+
+#[test]
+fn failed_and_unsettled_edits_and_other_tools_ask_for_nothing() {
+    let mut app = attached();
+    app.fullscreen = true;
+    let (actions, mut received) = mpsc::channel(16);
+    let mut summaries = edits(&mut app, 3);
+    summaries[0].has_patch = false;
+    summaries[1].is_error = Some(true);
+    summaries[2].state = ToolState::Started;
+    app.update(Update::ToolSummaries(summaries));
+    draw(&mut app, 80, 24);
+    app.sync_patches(&actions);
+    assert_eq!(sent(&mut received), [Vec::<ToolInvocationId>::new()]);
+    assert!(!draw(&mut app, 80, 24).contains("Loading diff"));
+}

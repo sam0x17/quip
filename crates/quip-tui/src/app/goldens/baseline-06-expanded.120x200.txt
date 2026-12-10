@@ -1,10 +1,3 @@
-  ⣠⣤⣤⣤⣤⣄⡀
- ⣾⣿⠋⠉⠉⠙⢿⣿⡄   v<version>
- ⣿⣿  ⢤⣤⣌⠻⡇   escape to interrupt
- ⠻⢿⣷⣶⣶⣿⣿⣷⡀    ctrl+c to clear
-   ⠉⠉⠉⠉⠉⠛⠛⠂   ctrl+c twice to exit
- ctrl+d to exit (empty)
- ctrl+z to suspend
  ctrl+k to delete to end
  shift+tab to cycle thinking level
  ctrl+p/shift+ctrl+p to cycle models
@@ -32,7 +25,30 @@
 
  edit src/app.py
 
- Replaced 2 block(s) in src/app.py.
+     ...
+   4 def handler_2(request):
+   5     return "value 2"
+   6
+   7 def handler_3(request):
+ + 8     """Return the third value, now validated."""
+ + 9     if request is None:
+ +10         raise ValueError("missing request")
+   8     return "value 3"
+   9
+  10 def handler_4(request):
+  11     return "value 4"
+     ...
+  19 def handler_7(request):
+  20     return "value 7"
+  21
+  22 def handler_8(request):
+ -23     return "value 8"
+ +26     return "value eight"
+  24
+  25 def handler_9(request):
+  26     return "value 9"
+  27
+     ...
 
 
  I will edit, write, run the build, then delegate.
@@ -176,22 +192,6 @@
  Fixture scenario finished. The child reported value 42.
 
  Tool output: expanded
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 

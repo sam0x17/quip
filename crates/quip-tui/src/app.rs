@@ -7,6 +7,7 @@ mod extensions;
 mod golden;
 mod input;
 mod models;
+mod patches;
 mod picker;
 pub(crate) mod render;
 mod scroll;
@@ -200,6 +201,7 @@ pub(crate) async fn run(
                     }
                     app.update(update);
                     app.apply_requested_chat_model(&actions);
+                    app.sync_patches(&actions);
                     dirty = true;
                 },
                 None => return Err(TuiError::Message("terminal client worker stopped".into())),
@@ -225,6 +227,8 @@ pub(crate) async fn run(
                     } else {
                         terminal.terminal.draw(|frame| app.draw(frame))?;
                     }
+                    // What is on screen decides which patches come first.
+                    app.sync_patches(&actions);
                     dirty = false;
                 }
             },
@@ -439,8 +443,9 @@ struct App {
     view: render::TranscriptView,
     /// Display facts for the window's tool calls, by call ID. They arrive
     /// with the history they describe.
-    #[allow(dead_code, reason = "no transcript row shows tool facts yet")]
     tool_summaries: HashMap<String, ToolSummary>,
+    /// The window's edit patches.
+    patches: patches::Patches,
 }
 
 impl Default for App {
@@ -510,6 +515,7 @@ impl Default for App {
             search: None,
             view: render::TranscriptView::default(),
             tool_summaries: HashMap::new(),
+            patches: Default::default(),
         }
     }
 }
@@ -528,6 +534,9 @@ impl App {
             accent: role("accent"),
             error: role("error"),
             warning: role("warning"),
+            diff_added: role("toolDiffAdded"),
+            diff_removed: role("toolDiffRemoved"),
+            diff_context: role("toolDiffContext"),
         });
     }
 
@@ -955,6 +964,11 @@ impl App {
                 for summary in summaries {
                     self.tool_summaries.insert(summary.call_id.clone(), summary);
                 }
+            }
+            Update::ToolPatch { tool_id, view } => self.patches.insert(tool_id, view),
+            Update::ToolPatchSupport(supported) => {
+                self.patches.unsupported = !supported;
+                self.patches.resend();
             }
             Update::Run(run) => {
                 if run

@@ -3,6 +3,7 @@
 mod agents;
 mod extensions;
 mod goals;
+mod patches;
 mod picker;
 mod shell;
 mod summaries;
@@ -130,6 +131,12 @@ pub(crate) enum Action {
     CommitImport,
     /// Discard the staged import.
     CancelImport,
+    /// Fetch these edit patches of the attached chat, in this order,
+    /// instead of any asked for before.
+    ToolPatches {
+        session_id: SessionId,
+        tool_ids: Vec<ToolInvocationId>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,6 +175,13 @@ pub(crate) enum Update {
     },
     /// Display facts that changed for calls already painted.
     ToolSummaries(Vec<ToolSummary>),
+    /// An edit's patch, converted for display. `None`: the daemon has none.
+    ToolPatch {
+        tool_id: ToolInvocationId,
+        view: Option<std::sync::Arc<crate::transcript::DiffView>>,
+    },
+    /// Whether the daemon can send patches; it is too old when it cannot.
+    ToolPatchSupport(bool),
     Session(Session),
     Renamed(Session),
     Deleted(Session),
@@ -418,6 +432,7 @@ pub(crate) async fn work(
         viewing_older: false,
         staged_import: None,
         tool_summaries: Default::default(),
+        patches: Default::default(),
     };
     let initial = match mode {
         LaunchMode::New {
@@ -492,6 +507,7 @@ struct Worker {
     viewing_older: bool,
     staged_import: Option<StagedImport>,
     tool_summaries: summaries::Summaries,
+    patches: patches::Patches,
 }
 
 /// The directory Pi offers for an import whose recorded one is missing.
@@ -551,7 +567,10 @@ impl Worker {
                 }
             }
             self.client = Some(client);
-            self.tool_summaries.reconnected();
+            self.patches.reconnected();
+            if self.tool_summaries.reconnected() {
+                self.emit(Update::ToolPatchSupport(true)).await;
+            }
         }
         let result = exchange(self.client.as_mut().expect("connected"), action).await;
         if result.as_ref().is_err_and(|error| {
@@ -774,6 +793,14 @@ impl Worker {
         if let Action::CancelSummary(id) = action {
             return self.cancel_summary(id).await;
         }
+        if let Action::ToolPatches {
+            session_id,
+            tool_ids,
+        } = action
+        {
+            self.want_patches(session_id, tool_ids);
+            return Ok(());
+        }
         if let Action::CancelImport = action {
             // Closing the transfer connection discards the staged file.
             self.staged_import = None;
@@ -939,7 +966,9 @@ impl Worker {
                     .await;
                 }
             },
-            Action::CancelImport => unreachable!("handled before action admission"),
+            Action::CancelImport | Action::ToolPatches { .. } => {
+                unreachable!("handled before action admission")
+            }
             Action::Picker => self.picker().await?,
             Action::ReadChatModels(_)
             | Action::SetChatModels(_)
@@ -1730,6 +1759,7 @@ impl Worker {
         self.shell = None;
         self.viewing_older = false;
         self.tool_summaries.forget();
+        self.patches.forget();
         if self.pending_attach == Some(id) {
             self.pending_attach = None;
         }

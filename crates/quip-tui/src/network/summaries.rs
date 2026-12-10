@@ -35,9 +35,10 @@ pub(super) struct Summaries {
 }
 
 impl Summaries {
-    /// A new connection may reach a newer daemon.
-    pub(super) fn reconnected(&mut self) {
-        self.unsupported = false;
+    /// A new connection may reach a newer daemon. Returns whether the last
+    /// one was too old.
+    pub(super) fn reconnected(&mut self) -> bool {
+        std::mem::take(&mut self.unsupported)
     }
 
     /// Let the next refresh ask again at once.
@@ -177,7 +178,10 @@ impl Worker {
                         ErrorCode::InvalidRequest | ErrorCode::VersionMismatch
                     ) =>
                 {
-                    self.tool_summaries.unsupported = true;
+                    // A daemon without summaries has no patches either.
+                    if !std::mem::replace(&mut self.tool_summaries.unsupported, true) {
+                        self.emit(Update::ToolPatchSupport(false)).await;
+                    }
                     break;
                 }
                 // Busy, a refusal, a lost connection or an odd reply: the

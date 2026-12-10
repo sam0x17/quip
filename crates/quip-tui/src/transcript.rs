@@ -1,8 +1,10 @@
 //! Bounded transcript previews. The journal remains the full source of history.
 
+mod diff;
 mod session;
 mod shell;
 mod tool;
+mod word_diff;
 
 use crate::markdown::{MarkdownOptions, render_markdown};
 
@@ -17,8 +19,12 @@ use ratatui::{
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io::Write,
+    ops::Range,
+    sync::Arc,
 };
 use tool::{call_details, render_tool, tool_argument_preview};
+
+pub(crate) use diff::DiffView;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -53,6 +59,9 @@ pub(crate) struct TranscriptTheme {
     pub(crate) accent: Style,
     pub(crate) error: Style,
     pub(crate) warning: Style,
+    pub(crate) diff_added: Style,
+    pub(crate) diff_removed: Style,
+    pub(crate) diff_context: Style,
 }
 
 impl Default for TranscriptTheme {
@@ -69,8 +78,48 @@ impl Default for TranscriptTheme {
             accent: ACCENT,
             error: ERROR,
             warning: WARNING,
+            diff_added: Style::new().fg(Color::Green),
+            diff_removed: Style::new().fg(Color::Red),
+            diff_context: MUTED,
         }
     }
+}
+
+/// What an edit's box shows below its title: Pi shows the diff.
+#[derive(Clone, Debug)]
+pub(crate) enum EditDiff {
+    /// The patch was asked for and has not arrived.
+    Loading,
+    /// The daemon is too old to send patches.
+    Unavailable,
+    Ready(Arc<DiffView>),
+}
+
+impl PartialEq for EditDiff {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Loading, Self::Loading) | (Self::Unavailable, Self::Unavailable) => true,
+            (Self::Ready(left), Self::Ready(right)) => Arc::ptr_eq(left, right),
+            _ => false,
+        }
+    }
+}
+
+/// A transcript item and the rows it covers, where a click toggles it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Region {
+    /// Rows of [`Transcript::rows`].
+    pub(crate) rows: Range<usize>,
+    /// Whether the first and last columns are left out, as they are from
+    /// the inside of a Pi box.
+    pub(crate) inner: bool,
+    pub(crate) item: Item,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Item {
+    /// A tool call's box, by call ID.
+    Tool(String),
 }
 
 #[derive(Debug)]
@@ -147,6 +196,9 @@ pub(crate) struct Transcript {
     cached_width: Option<u16>,
     cached_rows: Vec<Line<'static>>,
     cached_prompts: Vec<usize>,
+    cached_regions: Vec<Region>,
+    /// What each edit's box shows, by call ID.
+    diffs: HashMap<String, EditDiff>,
 }
 
 impl Default for Transcript {
@@ -162,6 +214,8 @@ impl Default for Transcript {
             cached_width: None,
             cached_rows: Vec::new(),
             cached_prompts: Vec::new(),
+            cached_regions: Vec::new(),
+            diffs: HashMap::new(),
         }
     }
 }
@@ -211,6 +265,38 @@ impl Transcript {
         }
     }
 
+    /// Set what each edit's box shows below its title.
+    pub(crate) fn set_diffs(&mut self, diffs: HashMap<String, EditDiff>) {
+        if self.diffs != diffs {
+            self.diffs = diffs;
+            self.cached_width = None;
+        }
+    }
+
+    /// Call IDs of the window's edits that succeeded, newest first.
+    pub(crate) fn edits(&self) -> Vec<String> {
+        let (results, _) = self.tool_results();
+        let mut edits = Vec::new();
+        for (entry_index, entry) in self.entries.iter().enumerate().rev() {
+            for (section_index, section) in entry.sections.iter().enumerate().rev() {
+                if let Kind::Tool(ToolPreview { id: Some(id), .. }) = &section.kind
+                    && section.title == "edit"
+                    && results
+                        .get(&(entry_index, section_index))
+                        .is_some_and(|&result| {
+                            matches!(
+                                self.entries[result].kind,
+                                EntryKind::Tool { failed: false, .. }
+                            )
+                        })
+                {
+                    edits.push(id.clone());
+                }
+            }
+        }
+        edits
+    }
+
     pub(crate) fn assistant_preview_rows(
         &self,
         text: &str,
@@ -223,7 +309,14 @@ impl Transcript {
         builder.reasoning("", thinking, 2048, 0);
         builder.section("", text, Kind::Markdown, Color::Reset);
         let entry = builder.finish(NodeId::new(), EntryKind::Assistant);
-        entry.render(&mut rows, width, show_thinking, false, |_| None);
+        entry.render(
+            &mut rows,
+            width,
+            show_thinking,
+            false,
+            &HashMap::new(),
+            |_| None,
+        );
         rows.finish(width)
     }
 
@@ -254,7 +347,9 @@ impl Transcript {
             detail,
             range,
         };
-        render_tool(&mut rows, width, &name, &call, &arguments, None, self.tools);
+        render_tool(
+            &mut rows, width, &name, &call, &arguments, None, self.tools, None,
+        );
         rows.finish(width)
     }
 
@@ -430,6 +525,7 @@ impl Transcript {
                         width,
                         self.thinking,
                         self.tools,
+                        &self.diffs,
                         |section_index| {
                             results
                                 .get(&(entry_index, section_index))
@@ -439,10 +535,18 @@ impl Transcript {
                 }
                 self.render_notices(&mut rows, width, Some(entry.id));
             }
-            (self.cached_rows, self.cached_prompts) = rows.finish_with_marks(width);
+            let finished = rows.finish_with_marks(width);
+            self.cached_rows = finished.rows;
+            self.cached_prompts = finished.marks;
+            self.cached_regions = finished.regions;
             self.cached_width = Some(width);
         }
         &self.cached_rows
+    }
+
+    /// The items in the rows from the last `rows` call, in row order.
+    pub(crate) fn regions(&self) -> &[Region] {
+        &self.cached_regions
     }
 
     /// Rows from the last `rows` call where Pi places an OSC 133 prompt
@@ -483,6 +587,7 @@ impl Entry {
         width: u16,
         thinking: bool,
         tools: bool,
+        diffs: &HashMap<String, EditDiff>,
         result: impl Fn(usize) -> Option<&'a Entry>,
     ) {
         if self.sections.is_empty()
@@ -605,6 +710,7 @@ impl Entry {
                             &section.body,
                             result(index),
                             tools,
+                            call.id.as_ref().and_then(|id| diffs.get(id)),
                         );
                     }
                 }
@@ -646,7 +752,16 @@ impl Entry {
                     detail: id.as_deref().map(fragment).unwrap_or_default(),
                     range: String::new(),
                 };
-                render_tool(rows, width, "Tool result", &call, "", Some(self), tools);
+                render_tool(
+                    rows,
+                    width,
+                    "Tool result",
+                    &call,
+                    "",
+                    Some(self),
+                    tools,
+                    None,
+                );
             }
             EntryKind::Shell(card) => card.render(rows, width, tools, ' '),
         }
@@ -666,6 +781,15 @@ struct Rows {
     pushed: usize,
     /// Pushed-row positions where a prompt starts.
     marks: Vec<usize>,
+    /// Items by pushed-row positions.
+    regions: Vec<Region>,
+}
+
+/// Rows rendered once, with where prompts start and where items lie.
+struct Finished {
+    rows: Vec<Line<'static>>,
+    marks: Vec<usize>,
+    regions: Vec<Region>,
 }
 
 impl Rows {
@@ -855,11 +979,18 @@ impl Rows {
         }
     }
 
-    fn finish(self, width: u16) -> Vec<Line<'static>> {
-        self.finish_with_marks(width).0
+    /// Record an item over `rows`, values of `pushed`.
+    fn region(&mut self, rows: Range<usize>, inner: bool, item: Item) {
+        if rows.start < rows.end && rows.end <= self.pushed {
+            self.regions.push(Region { rows, inner, item });
+        }
     }
 
-    fn finish_with_marks(mut self, width: u16) -> (Vec<Line<'static>>, Vec<usize>) {
+    fn finish(self, width: u16) -> Vec<Line<'static>> {
+        self.finish_with_marks(width).rows
+    }
+
+    fn finish_with_marks(mut self, width: u16) -> Finished {
         let mut dropped = self.pushed - self.rows.len();
         let mut shift = 0;
         if self.omitted {
@@ -880,7 +1011,21 @@ impl Rows {
             .filter(|&&row| row >= dropped)
             .map(|row| row - dropped + shift)
             .collect();
-        (self.rows.into_iter().collect(), marks)
+        let regions = self
+            .regions
+            .into_iter()
+            .filter(|region| region.rows.end > dropped)
+            .map(|region| Region {
+                rows: region.rows.start.max(dropped) - dropped + shift
+                    ..region.rows.end - dropped + shift,
+                ..region
+            })
+            .collect();
+        Finished {
+            rows: self.rows.into_iter().collect(),
+            marks,
+            regions,
+        }
     }
 }
 
@@ -1609,7 +1754,9 @@ mod tests {
             }
         }
         rows.mark(rows.pushed);
-        let (lines, marks) = rows.finish_with_marks(80);
+        let Finished {
+            rows: lines, marks, ..
+        } = rows.finish_with_marks(80);
         assert_eq!(lines.len(), MAX_ROWS);
         assert!(
             lines[0]

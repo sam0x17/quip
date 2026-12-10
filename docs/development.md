@@ -772,6 +772,28 @@ scroll down to the end to return to the newest output. Prompt jumps stop at
 each user prompt and at each reply without tool calls, including one that is
 still streaming.
 
+An edit's box shows its diff as Pi 1.8 does, whether tool output is expanded
+or not: removed lines as `-12 text`, added lines as `+12 text`, four lines of
+context as ` 13 text`, and `...` where lines are skipped. When one line is
+replaced by one line, the words that changed are shown in inverse video, chosen
+as jsdiff's `diffWords` chooses them. The diff comes from the patch the edit
+recorded, which the terminal fetches with `GetToolPatch` once the call's
+display facts say it has one. Until it arrives, the box shows `Loading diff…`.
+A daemon too old to send patches shows `Diff unavailable from this daemon; quip
+restart to update`. A patch the edit displayed only in part ends with `...
+(diff truncated; the full patch is saved as blob <sha12>)`. Line numbers are
+padded to the last line a hunk covers, where Pi pads them to the file's line
+count, and a final `...` is shown when the last hunk ends with four lines of
+context, which Pi shows only when more lines follow. Pi also draws the pending
+edit's diff from the file before the tool runs; Quip's terminal does not read
+your files, so a pending edit shows only its title.
+
+Patches are fetched by a task of their own, on separate connections, so the
+250 ms refresh never waits for them. At most two are fetched at a time: edits
+on screen first, then the rest of the history window, newest first. Converted
+diffs are cached by tool ID, up to 8 MiB; a diff dropped from the cache is
+fetched again only when its edit is on screen.
+
 `/rename` opens a blank chat-name field. Enter saves the name and Esc cancels.
 You can also supply the name inline with `/rename NAME`. Use `/copy` to copy
 the last assistant reply on the active branch, including its full stored text.
@@ -993,8 +1015,9 @@ The request needs no protocol change: a daemon too old for it answers
 error, until it reconnects. The terminal asks for the calls of each history
 page before it draws the page. On a refresh it asks again, at most once a
 second, for calls that were cut, refused as busy or not yet settled, and for
-calls without a result while the chat has a run. The terminal does not draw
-these facts yet. The tests are in `crates/quip-store/tests/tool_summaries.rs`,
+calls without a result while the chat has a run. The terminal uses an edit's
+facts to fetch its patch and draws no other fact yet. The tests are in
+`crates/quip-store/tests/tool_summaries.rs`,
 `crates/quip-runtime/tests/turn_execution/tool_summaries.rs` (run with
 `--features server`) and `crates/quip-tui/src/network/summaries_tests.rs`.
 
@@ -1009,7 +1032,11 @@ parses. `max_bytes` is 1 to 1 MiB; a longer patch is cut after its last whole
 line, and `truncated` is set. The scope is that of `GetTool`: an ephemeral
 chat's patches are read only on its bound connection. The tests are in
 `crates/quip-store/tests/tool_patch.rs` and
-`crates/quip-runtime/tests/turn_execution/tool_patch.rs`.
+`crates/quip-runtime/tests/turn_execution/tool_patch.rs`. The terminal's side
+is tested in `crates/quip-tui/src/transcript/diff_tests.rs` (against fixtures
+generated from Pi's own modules by `diff_fixtures/generate.mjs`),
+`crates/quip-tui/src/app/patches_tests.rs` and
+`crates/quip-tui/src/network/patches_tests.rs`.
 
 ### Skills and captured environments
 
@@ -1183,7 +1210,9 @@ size for the long screens, and the fallback palette at 120x40. The test also
 checks that the pending, success, custom message and user message backgrounds
 appear on given screens, so the goldens cannot lose them unnoticed. They record
 the transcript as it is before the transcript-ui work, including a running tool
-call shown twice while its message is still the preview.
+call shown twice while its message is still the preview. The walk sends the
+edit's display facts with each history page and answers the patch the terminal
+asks for, so the edit shows its diff.
 
 Regular mode has its own model test. The inline renderer plans each update
 (unchanged, rows repainted in place, or a reprint from a row) and then writes

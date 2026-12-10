@@ -13,6 +13,7 @@
 //! the run loop does, and the named screens only label the draws.
 
 use super::{super::*, Goldens, apply_theme, color_name};
+use crate::transcript::DiffView;
 use crate::{
     app::render::Clock,
     network::SummaryUpdate,
@@ -20,11 +21,18 @@ use crate::{
     terminal::model::Replay,
 };
 use crossterm::event::KeyEvent;
-use std::cell::{Cell, RefCell};
+use std::{
+    cell::{Cell, RefCell},
+    sync::Arc,
+};
 
 const PROJECT: &str = "/work/fixture/project";
 const OBJECTIVE: &str = "Survey notes.txt and report the fixture value.";
 const BUILD: &str = "cat .gates/build >/dev/null; seq 1 60 | sed 's/^/build step /'";
+/// The root's edit of `src/app.py`, and the patch the edit tool recorded.
+const EDIT_CALL: &str = "call_01a25f00-ccdf-7167-a7c3-ca38c77776a7";
+const EDIT_TOOL: &str = "01a25f00-ccdf-7167-a7c3-ca38c77776a8";
+const EDIT_PATCH: &str = "--- a/src/app.py\n+++ b/src/app.py\n@@ -4,8 +4,11 @@\n def handler_2(request):\n     return \"value 2\"\n \n def handler_3(request):\n+    \"\"\"Return the third value, now validated.\"\"\"\n+    if request is None:\n+        raise ValueError(\"missing request\")\n     return \"value 3\"\n \n def handler_4(request):\n     return \"value 4\"\n@@ -19,9 +22,9 @@\n def handler_7(request):\n     return \"value 7\"\n \n def handler_8(request):\n-    return \"value 8\"\n+    return \"value eight\"\n \n def handler_9(request):\n     return \"value 9\"\n \n";
 const SIZES: [(u16, u16); 2] = [(120, 40), (80, 24)];
 /// Background roles that screens must show with the dark palette, so the
 /// goldens cannot lose their backgrounds unnoticed.
@@ -112,6 +120,35 @@ impl Fixture {
         }
     }
 
+    /// The facts the worker sends with `nodes`: the edit's, once settled.
+    fn summaries(nodes: &[ConversationNode]) -> Vec<ToolSummary> {
+        let settled = nodes.iter().any(|node| {
+            matches!(&node.payload, NodePayload::Message(message)
+                if message.tool_call_id.as_deref() == Some(EDIT_CALL))
+        });
+        settled
+            .then(|| ToolSummary {
+                call_id: EDIT_CALL.into(),
+                tool_id: EDIT_TOOL.parse().expect("a tool ID"),
+                name: "edit".into(),
+                state: ToolState::Settled,
+                is_error: Some(false),
+                uncertain: false,
+                exit_code: None,
+                wall_ms: None,
+                lines: None,
+                diff: Some(DiffStat {
+                    added: 4,
+                    removed: 1,
+                    hunks: 2,
+                }),
+                created: None,
+                has_patch: true,
+            })
+            .into_iter()
+            .collect()
+    }
+
     /// Shortly after the last node, so every age in the picker reads `now`.
     fn now_ms(&self) -> u64 {
         self.root
@@ -168,12 +205,35 @@ impl<F: FnMut(Visit<'_>, &mut App)> Walk<F> {
         (self.visit)(Visit::Screen(name), &mut self.app);
     }
 
+    /// The run loop draws, then asks for the patches the frame needs.
     fn step(&mut self) {
         (self.visit)(Visit::Step, &mut self.app);
+        self.app.sync_patches(&self.actions);
     }
 
     fn update(&mut self, update: Update) {
         self.app.update(update);
+        self.app.sync_patches(&self.actions);
+        self.step();
+    }
+
+    /// The worker's patch task answers the patches asked for.
+    fn serve_patches(&mut self) {
+        let mut answered = false;
+        while let Ok(action) = self.received.try_recv() {
+            if let Action::ToolPatches { tool_ids, .. } = action {
+                for tool_id in tool_ids {
+                    assert_eq!(tool_id.to_string(), EDIT_TOOL);
+                    self.app.update(Update::ToolPatch {
+                        tool_id,
+                        view: Some(Arc::new(DiffView::new(EDIT_PATCH, false, None))),
+                    });
+                    answered = true;
+                }
+            }
+        }
+        assert!(answered, "the edit's patch was asked for");
+        self.app.sync_patches(&self.actions);
         self.step();
     }
 
@@ -184,10 +244,11 @@ impl<F: FnMut(Visit<'_>, &mut App)> Walk<F> {
             branch: branch(session, nodes),
             nodes: nodes.to_vec(),
             run: None,
-            summaries: Vec::new(),
+            summaries: Fixture::summaries(nodes),
         });
         // The worker reads the branch from the chat's directory.
         self.app.git_branch = Some("main".into());
+        self.app.sync_patches(&self.actions);
         self.step();
     }
 
@@ -196,7 +257,7 @@ impl<F: FnMut(Visit<'_>, &mut App)> Walk<F> {
             branch: branch(session, nodes),
             nodes: nodes.to_vec(),
             older: false,
-            summaries: Vec::new(),
+            summaries: Fixture::summaries(nodes),
         });
     }
 
@@ -279,6 +340,7 @@ fn walk(palette: TestPalette, fullscreen: bool, visit: impl FnMut(Visit<'_>, &mu
     let running = run(&root, RunState::Running);
     walk.update(Update::Run(Some(running.clone())));
     walk.history(&root, &fixture.root[..7]);
+    walk.serve_patches();
     walk.update(Update::Preview(TurnPreview {
         lease: running.lease(),
         stream_id: "fixture".into(),
@@ -424,8 +486,9 @@ fn baseline_screens_match_their_goldens() {
 
 /// Regular mode prints the same walk inline, drawing after every update and
 /// key as the run loop does. While each change starts inside the rewind
-/// window, the terminal shows exactly the document. On `main`, Ctrl+O
-/// changes rows above that window and they stay as they were (P5); the test
+/// window, the terminal shows exactly the document. On `main`, Ctrl+O, or
+/// a patch arriving for an edit, changes rows above that window and they
+/// stay as they were (P5); the test
 /// names the first screen at or after the first draw that differs. Every
 /// draw, before and after that, leaves the screen ending with the document
 /// and showing its changes. On a terminal tall enough for the whole chat,
@@ -434,8 +497,10 @@ fn baseline_screens_match_their_goldens() {
 fn regular_mode_shows_the_document_until_a_change_above_the_window() {
     for (width, height, diverges) in [
         (120, 40, Some("06-expanded")),
-        (80, 24, Some("06-expanded")),
-        (120, 200, None),
+        // The edit's diff arrives after its box was drawn, and grows it
+        // above the window.
+        (80, 24, Some("01b-bash-running")),
+        (120, 240, None),
     ] {
         let mut replay = Replay::new(width, height);
         let (mut draws, mut differs, mut first_difference) = (0, false, None);
