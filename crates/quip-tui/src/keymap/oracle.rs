@@ -4,6 +4,7 @@
 use super::{
     Action, KeyId, Keymap, Platform,
     actions::{LEGACY_NAMES, PI_ACTIONS},
+    file::{self, Format},
     key::format_key_text,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -147,6 +148,71 @@ fn key_grammar_matches_pi() {
             case["accepted"].as_bool().unwrap(),
             "{text:?}"
         );
+    }
+}
+
+#[test]
+fn key_values_in_files_match_pi() {
+    // Values that are not strings only arise in files: Pi drops the entry unless it is a key
+    // or a list of keys that all follow the grammar.
+    for case in array(&oracle()["grammar"]) {
+        let document = serde_json::json!({ "app.session.new": case["value"] }).to_string();
+        let read = file::parse(&document, Format::Json).unwrap();
+        assert_eq!(
+            read.overrides.len() == 1,
+            case["accepted"].as_bool().unwrap(),
+            "{document}"
+        );
+        assert_eq!(read.issues.len(), read.overrides.len() ^ 1, "{document}");
+    }
+}
+
+#[test]
+fn keybinding_files_resolve_as_pi_does() {
+    for (name, platform) in platforms() {
+        let defaults = array(&oracle()["keybindings"][name]);
+        for case in array(&oracle()["files"][name]) {
+            let label = format!("{name} {}", case["label"].as_str().unwrap());
+            let source = case["source"].as_str().unwrap();
+            let changed = case["changed"].as_object().unwrap();
+            // Pi keeps the entries it accepts under their action IDs, before normalizing.
+            let accepted: BTreeSet<&str> = case["user"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .filter(|id| Action::from_id(id).is_some_and(|action| action.is_pi()))
+                .collect();
+            let read = match file::parse(source, Format::Json) {
+                Ok(read) => read,
+                Err(error) => {
+                    // Pi ignores a file it cannot parse, or whose root is not an object.
+                    assert!(
+                        changed.is_empty() && accepted.is_empty(),
+                        "{label}: {error}"
+                    );
+                    continue;
+                }
+            };
+            let overridden: BTreeSet<&str> = read
+                .overrides
+                .iter()
+                .map(|(action, _)| action.id())
+                .collect();
+            assert_eq!(overridden, accepted, "{label}");
+            let keymap = Keymap::new(platform, read.overrides);
+            for (action, pi) in Action::ALL[..PI_ACTIONS].iter().zip(defaults) {
+                let expected = changed.get(action.id()).unwrap_or(&pi["defaults"]);
+                let keys: Vec<&str> = keymap.keys(*action).iter().map(KeyId::raw).collect();
+                assert_eq!(keys, strings(expected), "{label} {}", action.id());
+                assert_eq!(
+                    keymap.configured(*action),
+                    accepted.contains(action.id()),
+                    "{label} {}",
+                    action.id()
+                );
+            }
+        }
     }
 }
 
