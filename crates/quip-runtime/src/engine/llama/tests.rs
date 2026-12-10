@@ -188,8 +188,12 @@ fn model_state_reads_a_failed_load_and_its_exit_code() {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
+    use crate::engine::llama::fake_router::memory;
     use quip_types::EngineActivity;
-    use std::io::{BufRead, BufReader};
+    use std::{
+        io::{BufRead, BufReader},
+        net::TcpStream,
+    };
 
     #[test]
     fn router_fixture_child() {
@@ -202,6 +206,16 @@ mod linux {
         let mut initializing = true;
         // Stands in for the router's per-model llama-server child.
         let mut model: Option<std::process::Child> = None;
+        // Open `/models/sse` streams.
+        let mut streams: Vec<TcpStream> = Vec::new();
+        let publish = |streams: &mut Vec<TcpStream>, data: serde_json::Value| {
+            let event = serde_json::json!({
+                "model": "local-qwen4",
+                "event": "status_change",
+                "data": data,
+            });
+            streams.retain_mut(|stream| write!(stream, "data: {event}\n\n").is_ok());
+        };
         for incoming in listener.incoming() {
             let mut incoming = incoming.unwrap();
             let mut request = BufReader::new(&incoming);
@@ -226,6 +240,15 @@ mod linux {
             }
             let mut payload = vec![0; length];
             std::io::Read::read_exact(&mut request, &mut payload).unwrap();
+            if authorized && method == "GET" && path == "/models/sse" {
+                write!(
+                    incoming,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+                streams.push(incoming);
+                continue;
+            }
             let state = fs::read_to_string("model-state").unwrap_or_else(|_| "unloaded".into());
             let (status, body) = if !authorized {
                 ("401 Unauthorized", "{}".to_owned())
@@ -238,6 +261,12 @@ mod linux {
                 if body != serde_json::json!({"model": "local-qwen4"}) || state != "unloaded" {
                     ("400 Bad Request", "{}".into())
                 } else {
+                    publish(
+                        &mut streams,
+                        serde_json::json!({"status": "loading", "progress": {
+                            "stages": ["text_model"], "current": "text_model", "value": 0.0,
+                        }}),
+                    );
                     let child = std::process::Command::new("/bin/sleep")
                         .arg("600")
                         .spawn()
@@ -245,6 +274,12 @@ mod linux {
                     fs::write("model-pid", child.id().to_string()).unwrap();
                     fs::write("model-state", "loaded").unwrap();
                     model = Some(child);
+                    // The worker's memory report, as the test wrote it.
+                    let mut loaded = serde_json::json!({"status": "loaded"});
+                    if let Ok(memory) = fs::read("memory") {
+                        loaded["memory"] = serde_json::from_slice(&memory).unwrap();
+                    }
+                    publish(&mut streams, loaded);
                     ("200 OK", r#"{"success":true}"#.into())
                 }
             } else if method == "POST" && path == "/v1/chat/completions" {
@@ -297,6 +332,15 @@ mod linux {
     }
 
     async fn launch_router(config: LlamaConfig, check_gpu: LlamaGpuCheck) -> LlamaEngine {
+        launch_router_on(config, None, check_gpu, None).await
+    }
+
+    async fn launch_router_on(
+        config: LlamaConfig,
+        device: Option<&str>,
+        check_gpu: LlamaGpuCheck,
+        gpu_free: Option<GpuFree>,
+    ) -> LlamaEngine {
         let runner = std::env::current_exe().unwrap();
         let wrapper = format!(
             "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do\n\
@@ -307,7 +351,7 @@ mod linux {
         fs::write(&config.executable, wrapper).unwrap();
         fs::set_permissions(&config.executable, Permissions::from_mode(0o700)).unwrap();
 
-        LlamaEngine::launch(config, None, check_gpu, None)
+        LlamaEngine::launch(config, device, check_gpu, gpu_free)
             .await
             .unwrap()
     }
@@ -539,6 +583,71 @@ mod linux {
         assert!(gate.acquire().is_err());
         assert!(engine_lease(generation.parent().unwrap()).is_ok());
         drop(lease);
+    }
+
+    #[tokio::test]
+    async fn a_gpu_launch_checks_each_load_and_unloads_a_spilled_one() {
+        let root = private_temp();
+        let config = fixture(root.path());
+        let generation = config.working_directory.clone();
+        // Production wiring: a GPU device turns on the placement check, the
+        // event stream reader and the free-memory reading.
+        let mut engine = launch_router_on(
+            config,
+            Some("GPU-00000001-2345-6789-abcd-ef0123456789"),
+            Arc::new(|_| Ok(())),
+            Some(Arc::new(|| Some(1_162))),
+        )
+        .await;
+        let gate = engine.gate();
+        // The worker's memory report puts the expert tensors of one layer
+        // (330 MiB) on the host instead of CUDA0.
+        let layer = 346_030_080;
+        let spilled = memory(17_157_376_512 - layer, 12_060_602_368 + layer);
+        fs::write(generation.join("memory"), spilled.to_string()).unwrap();
+        fs::write(
+            generation.join("metrics"),
+            "llamacpp:requests_processing 0\nllamacpp:requests_deferred 0\n",
+        )
+        .unwrap();
+
+        let lease = gate.acquire().unwrap();
+        let error = gate.check_dispatch().await.unwrap_err();
+        assert_eq!(
+            error,
+            "llama.cpp loaded local-qwen4 with part of it on the CPU instead of the GPU (the \
+             router reports 16,032 MiB of weights on the GPU; full offload puts at least 16,198 \
+             MiB there), so Quip unloaded it. The weights and the 4,096-token context must fit \
+             in free GPU memory; free GPU memory or lower context_tokens"
+        );
+        let first = model_pid(&generation);
+        assert_eq!(unloads(&generation), 1);
+        assert!(rustix::process::test_kill_process(first).is_err());
+        assert_eq!(
+            fs::read_to_string(generation.join("model-state")).unwrap(),
+            "unloaded"
+        );
+        drop(lease);
+
+        // A full report verifies the next load, and the verified worker is
+        // kept.
+        fs::write(
+            generation.join("memory"),
+            memory(17_157_376_512, 12_060_602_368).to_string(),
+        )
+        .unwrap();
+        let lease = gate.acquire().unwrap();
+        gate.check_dispatch().await.unwrap();
+        let second = model_pid(&generation);
+        assert_ne!(first, second);
+        gate.check_dispatch().await.unwrap();
+        assert_eq!(model_pid(&generation), second);
+        assert_eq!(unloads(&generation), 1);
+        assert!(rustix::process::test_kill_process(second).is_ok());
+        drop(lease);
+
+        engine.stop(false).await.unwrap();
+        kill_process(second, Signal::KILL).unwrap();
     }
 
     #[tokio::test]
