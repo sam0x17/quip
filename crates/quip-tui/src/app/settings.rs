@@ -132,6 +132,7 @@ impl Modal {
             models,
             max_instances,
             session,
+            theme_paths: _,
         } = source.open(paths)?;
         Ok(Self {
             path: paths.config.join("settings.toml"),
@@ -1031,6 +1032,7 @@ mod tests {
                 ],
                 max_instances: self.max_instances,
                 session: self.session.clone(),
+                theme_paths: Vec::new(),
             })
         }
     }

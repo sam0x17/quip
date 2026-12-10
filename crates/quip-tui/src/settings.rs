@@ -54,6 +54,10 @@ pub struct Snapshot {
     pub models: Vec<ModelSummary>,
     pub max_instances: Option<u32>,
     pub session: Arc<dyn Session>,
+    /// The saved `theme_paths`, as written. A relative entry starts at the
+    /// config directory and a leading `~` names the home directory; the
+    /// terminal resolves them when it loads themes.
+    pub theme_paths: Vec<PathBuf>,
 }
 
 pub trait Session: Send + Sync {

@@ -94,6 +94,7 @@ impl Source for SettingsSource {
             draft,
             models,
             max_instances,
+            theme_paths: original.theme_paths.clone(),
             session: Arc::new(EditSession {
                 paths: paths.clone(),
                 store,
@@ -579,7 +580,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_appearance_save_keeps_the_theme_and_its_comment() {
+    async fn an_appearance_save_keeps_the_theme_its_comment_and_the_theme_paths() {
         let root = tempfile::tempdir().unwrap();
         let paths =
             RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
@@ -587,12 +588,23 @@ mod tests {
         let initial = store.initialize(Settings::default()).unwrap();
         let document = format!(
             "{}\n[appearance]\ntheme = \"light/dark\" # follow the terminal\n",
-            initial.toml
+            initial.toml.replace(
+                "revision = 0\n",
+                "revision = 0\ntheme_paths = [\"~/themes\", \"work/solarized.json\"]\n"
+            )
         );
         store.update_document(&initial.stamp, &document).unwrap();
         let Snapshot {
-            mut draft, session, ..
+            mut draft,
+            session,
+            theme_paths,
+            ..
         } = SettingsSource.open(&paths).unwrap();
+        // The terminal gets the paths as written and resolves them itself.
+        assert_eq!(
+            theme_paths,
+            [PathBuf::from("~/themes"), "work/solarized.json".into()]
+        );
         assert_eq!(draft.appearance.theme.as_deref(), Some("light/dark"));
         draft.appearance.hide_thinking = true;
         let result = session.save(Some(draft)).await.unwrap();
@@ -603,6 +615,7 @@ mod tests {
             saved.settings.appearance.theme.as_deref(),
             Some("light/dark")
         );
+        assert_eq!(saved.settings.theme_paths, theme_paths);
         assert!(
             saved
                 .toml

@@ -686,6 +686,85 @@ fn a_theme_setting_is_checked_for_its_bounds_only() {
 }
 
 #[test]
+fn theme_paths_round_trip_with_their_comments_within_their_bounds() {
+    use std::os::unix::ffi::OsStrExt;
+    // A version-1 file from before either key loads without them.
+    let earlier = Settings::from_toml(include_str!("fixtures/settings/v1-commented.toml")).unwrap();
+    assert!(earlier.theme_paths.is_empty());
+    assert_eq!(earlier.appearance.theme, None);
+
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let initial = store.initialize(Settings::default()).unwrap();
+    assert!(initial.settings.theme_paths.is_empty());
+    assert!(!initial.toml.contains("theme_paths"), "{}", initial.toml);
+    let document = initial.toml.replace(
+        "revision = 0\n",
+        "revision = 0\n# Terminal themes\n\
+         theme_paths = [\"~/themes\", \"work/solarized.json\"] # mine first\n",
+    );
+    let edited = store.update_document(&initial.stamp, &document).unwrap();
+    assert_eq!(
+        edited.settings.theme_paths,
+        [PathBuf::from("~/themes"), "work/solarized.json".into()]
+    );
+    let mut settings = edited.settings.clone();
+    settings.system_prompt = "unrelated".into();
+    let unrelated = store.update(&edited.stamp, settings).unwrap();
+    assert!(
+        unrelated.toml.contains(
+            "# Terminal themes\ntheme_paths = [\"~/themes\", \"work/solarized.json\"] # mine first\n"
+        ),
+        "{}",
+        unrelated.toml
+    );
+    let mut settings = unrelated.settings.clone();
+    settings.theme_paths.clear();
+    let cleared = store.update(&unrelated.stamp, settings).unwrap();
+    assert!(cleared.settings.theme_paths.is_empty());
+    assert!(!cleared.toml.contains("theme_paths"), "{}", cleared.toml);
+
+    // At most 128 paths, each nonempty UTF-8 of at most 4096 bytes without
+    // NUL. A refused list leaves the file as it was.
+    let accepted = |paths: Vec<PathBuf>| {
+        let settings = Settings {
+            theme_paths: paths,
+            ..Settings::default()
+        };
+        settings.validate().is_ok()
+    };
+    assert!(accepted(vec!["themes".into(); 128]));
+    assert!(accepted(vec!["t".repeat(4096).into()]));
+    let message = "invalid settings: theme paths must be bounded UTF-8 paths";
+    let before = fs::read(fixture.settings()).unwrap();
+    for refused in [
+        vec![PathBuf::from("themes"); 129],
+        vec![PathBuf::new()],
+        vec!["t".repeat(4097).into()],
+        vec!["themes\0".into()],
+        vec![PathBuf::from(std::ffi::OsStr::from_bytes(b"themes\xff"))],
+    ] {
+        assert!(!accepted(refused.clone()));
+        let mut settings = cleared.settings.clone();
+        settings.theme_paths = refused;
+        let error = store.update(&cleared.stamp, settings).unwrap_err();
+        assert_eq!(error.to_string(), message);
+        assert_eq!(fs::read(fixture.settings()).unwrap(), before);
+    }
+    let revision = format!("revision = {}\n", cleared.stamp.revision);
+    let error = store
+        .update_document(
+            &cleared.stamp,
+            &cleared
+                .toml
+                .replace(&revision, &format!("{revision}theme_paths = [\"\"]\n")),
+        )
+        .unwrap_err();
+    assert_eq!(error.to_string(), message);
+    assert_eq!(fs::read(fixture.settings()).unwrap(), before);
+}
+
+#[test]
 fn unsafe_directory_permissions_are_rejected_without_chmod() {
     let fixture = Fixture::new();
     fs::DirBuilder::new()

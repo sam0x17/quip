@@ -174,7 +174,7 @@ to an apply class:
 
 | Class | Settings | Takes effect |
 |---|---|---|
-| `client` | `auto_update`, `external_editor`, `[appearance]` | In the terminal that saved it; other terminals when they start |
+| `client` | `auto_update`, `external_editor`, `[appearance]`, `theme_paths` | In the terminal that saved it; other terminals when they start |
 | `next_use` | `lightpanda`, `[agents]` (with its own row for `[agents.mail]`), `[mcp]`, `[extensions]`, `prompt_paths` | The next time the daemon uses it, such as before a tool call or the next mail decision |
 | `next_turn` | `system_prompt`, `[skills]` | When the next turn starts; a running turn keeps its prompt and skills |
 | `next_daemon_start` | `[execution]`, `[model_storage]`, `lightpanda_executable`, `lightpanda_idle_timeout_seconds` | When the daemon next starts |
@@ -218,15 +218,6 @@ change is saved and the panel reports that its application is pending.
 **Appearance** (also available as `/appearance`) sets the defaults for showing
 thinking blocks and expanding tool output. Ctrl-T and Ctrl-O toggle those views
 in the current client.
-
-`theme` under `[appearance]` holds Pi's theme setting: a theme name such as
-`"dark"` or `"light"`, or two names as `"light/dark"`, the first for a light
-terminal and the second for a dark one. Leaving it out means Pi's generated
-`system` theme. Only its length is checked, at most 4096 bytes without NUL, so
-a misspelled or missing theme never makes the settings unreadable; the terminal
-will fall back to `system` for a name it cannot load, as Pi does. The terminal
-does not apply the setting yet. A build from before this key refuses a file
-that sets it, so remove it before rolling back to one.
 
 With
 managed oMLX, it also selects the model, sets the RAM-limited instance count,
@@ -294,6 +285,21 @@ limit applies: a build from before these tables refuses a file that contains
 one, even an empty one, and names it, so remove them before rolling back.
 `applied-settings.json` keeps its own record format, version 1, so a rolled-back
 daemon still reads it.
+
+`theme` under `[appearance]` holds Pi's theme setting: a theme name such as
+`"dark"` or `"light"`, or two names as `"light/dark"`, the first for a light
+terminal and the second for a dark one. Leaving it out means Pi's generated
+`system` theme. Only its length is checked, at most 4096 bytes without NUL, so
+a misspelled or missing theme never makes the settings unreadable; the terminal
+will fall back to `system` for a name it cannot load, as Pi does. The
+top-level `theme_paths = ["~/themes", "work/solarized.json"]` lists more Pi
+theme files or directories, as Pi's `themes` setting does. A relative entry
+starts at the config directory, not at the chat's working directory as
+`prompt_paths` does, and a leading `~` names the home directory. It takes at
+most 128 nonempty UTF-8 paths of at most 4096 bytes each, without NUL. The
+terminal does not apply either setting yet. Neither is written at its default.
+A build from before these keys refuses a file that sets one, so remove them
+before rolling back to one.
 
 `quip engine stop` stops the managed inference backend while the daemon stays
 running. The stop inhibits automatic loading across daemon restarts.

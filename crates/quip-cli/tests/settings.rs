@@ -71,6 +71,7 @@ fn init_show_and_long_prompt_update_preserve_private_state_and_cas() {
         ("execution", "next_daemon_start"),
         ("agents", "next_use"),
         ("appearance", "client"),
+        ("theme_paths", "client"),
         ("ui", "unused"),
     ] {
         assert!(

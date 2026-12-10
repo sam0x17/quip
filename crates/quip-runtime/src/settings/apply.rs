@@ -46,6 +46,7 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     ("auto_update", ApplyClass::Client),
     ("external_editor", ApplyClass::Client),
     ("appearance", ApplyClass::Client),
+    ("theme_paths", ApplyClass::Client),
     ("lightpanda", ApplyClass::NextUse),
     ("agents", ApplyClass::NextUse),
     // The agent scheduler and every mail view read it at each decision, so
@@ -105,6 +106,7 @@ pub fn changes(before: &Settings, after: &Settings) -> SettingsResult<Vec<Settin
         execution: _,
         system_prompt: _,
         prompt_paths: _,
+        theme_paths: _,
         external_editor: _,
         appearance: _,
         skills: _,
@@ -349,6 +351,7 @@ mod tests {
 auto_update = false
 system_prompt = "prompt"
 prompt_paths = ["prompts"]
+theme_paths = ["themes"]
 external_editor = "editor"
 lightpanda = false
 lightpanda_executable = "/bin/lightpanda"
@@ -418,6 +421,7 @@ command = "/bin/true"
         ("auto_update", ApplyClass::Client),
         ("external_editor", ApplyClass::Client),
         ("appearance", ApplyClass::Client),
+        ("theme_paths", ApplyClass::Client),
         ("lightpanda", ApplyClass::NextUse),
         ("agents", ApplyClass::NextUse),
         ("mcp", ApplyClass::NextUse),
@@ -517,6 +521,7 @@ command = "/bin/true"
         );
         assert_eq!(class_of(&path("ui.tui_mode")), ApplyClass::Unused);
         assert_eq!(class_of(&path("appearance.theme")), ApplyClass::Client);
+        assert_eq!(class_of(&path("theme_paths")), ApplyClass::Client);
         assert_eq!(
             class_of(&path("lightpanda_executable")),
             ApplyClass::DaemonStart
